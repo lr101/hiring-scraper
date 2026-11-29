@@ -58,6 +58,11 @@ from hiring_scraper.app.board_scope import (
 _LOG = logging.getLogger(__name__)
 _SEARCH_SNAPSHOT_REFRESH_DELAY_SECONDS = 2.0
 _SEARCH_SNAPSHOT_REFRESH_LEASE_SECONDS = 15 * 60
+# A failing refresh waits 5s, 10s, 20s ... up to 10 minutes, and is dropped after
+# this many consecutive failures; the next search request enqueues it afresh.
+_SEARCH_SNAPSHOT_RETRY_BASE_SECONDS = 5.0
+_SEARCH_SNAPSHOT_RETRY_MAX_SECONDS = 600.0
+_SEARCH_SNAPSHOT_MAX_FAILURES = 8
 SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS = 15 * 60
 WORK_LOCATION_GEOGRAPHY_VERSION = 'work-location-text-v2'
 
@@ -452,44 +457,68 @@ def _search_scope(job, latitude, longitude, radius_km, place, country,
     return scope
 
 
+class _ScopedWinners:
+    """Incremental scope checks and duplicate grouping over streamed candidate ids.
+
+    ``add`` scores only the newly fetched ids; the duplicate groups seen so far
+    are kept, so paging through a ranked stream stays linear.
+    """
+
+    def __init__(self, latitude, longitude, radius_km, place, country, location_scope,
+                 state, employer_country, posting_status='open'):
+        self.args = (latitude, longitude, radius_km, place, country, location_scope,
+                     state, employer_country, posting_status)
+        self.groups: dict[int, dict[str, Any]] = {}
+        self.seen: dict[tuple, int] = {}
+        self.filtered = {'expired': 0, 'remote_country': 0, 'outside_area': 0,
+                         'remote_not_selected': 0, 'not_remote': 0}
+        self.scoped_count = 0
+
+    def add(self, session, candidate_ids) -> None:
+        latitude, longitude, radius_km, place, country, location_scope, state, employer_country, \
+            posting_status = self.args
+        groups, seen = self.groups, self.seen
+        for start in range(0, len(candidate_ids), 200):
+            batch_ids = candidate_ids[start:start + 200]
+            jobs = session.scalars(select(Job).where(Job.id.in_(batch_ids)).options(
+                joinedload(Job.feed).joinedload(JobFeed.company),
+                joinedload(Job.employer_company), selectinload(Job.locations),
+            )).unique().all()
+            for job in jobs:
+                scope = _search_scope(job, latitude, longitude, radius_km, place, country,
+                                      location_scope, state, employer_country, posting_status)
+                if not scope['eligible']:
+                    self.filtered[scope['reason']] += 1
+                    continue
+                self.scoped_count += 1
+                keys = vacancy_keys(job)
+                existing = {seen[key] for key in keys if key in seen}
+                group_id = min(existing) if existing else job.id
+                quality = (job.is_active and not expiry(job)['expired'],
+                           len(job.description or ''), len(job.locations), -job.id)
+                merged_keys = set(keys)
+                winner = (job.id, quality, scope)
+                for old_group in existing:
+                    previous = groups.pop(old_group)
+                    merged_keys.update(previous['keys'])
+                    if previous['winner'][1] > winner[1]:
+                        winner = previous['winner']
+                groups[group_id] = {'keys': merged_keys, 'winner': winner}
+                for key in merged_keys:
+                    seen[key] = group_id
+
+    def result(self):
+        winners = sorted((group['winner'][0], group['winner'][2]) for group in self.groups.values())
+        return winners, self.scoped_count, dict(self.filtered)
+
+
 def _scoped_candidate_winners(session, candidate_ids, latitude, longitude, radius_km,
                               place, country, location_scope, state, employer_country, posting_status='open'):
     """Stream scope checks and retain only the canonical job from each duplicate group."""
-    groups: dict[int, dict[str, Any]] = {}
-    seen: dict[tuple, int] = {}
-    filtered = {'expired': 0, 'remote_country': 0, 'outside_area': 0,
-                'remote_not_selected': 0, 'not_remote': 0}
-    scoped_count = 0
-    for start in range(0, len(candidate_ids), 200):
-        batch_ids = candidate_ids[start:start + 200]
-        jobs = session.scalars(select(Job).where(Job.id.in_(batch_ids)).options(
-            joinedload(Job.feed).joinedload(JobFeed.company),
-            joinedload(Job.employer_company), selectinload(Job.locations),
-        )).unique().all()
-        for job in jobs:
-            scope = _search_scope(job, latitude, longitude, radius_km, place, country,
-                                  location_scope, state, employer_country, posting_status)
-            if not scope['eligible']:
-                filtered[scope['reason']] += 1
-                continue
-            scoped_count += 1
-            keys = vacancy_keys(job)
-            existing = {seen[key] for key in keys if key in seen}
-            group_id = min(existing) if existing else job.id
-            quality = (job.is_active and not expiry(job)['expired'],
-                       len(job.description or ''), len(job.locations), -job.id)
-            merged_keys = set(keys)
-            winner = (job.id, quality, scope)
-            for old_group in existing:
-                previous = groups.pop(old_group)
-                merged_keys.update(previous['keys'])
-                if previous['winner'][1] > winner[1]:
-                    winner = previous['winner']
-            groups[group_id] = {'keys': merged_keys, 'winner': winner}
-            for key in merged_keys:
-                seen[key] = group_id
-    winners = sorted((group['winner'][0], group['winner'][2]) for group in groups.values())
-    return winners, scoped_count, filtered
+    accumulator = _ScopedWinners(latitude, longitude, radius_km, place, country, location_scope,
+                                 state, employer_country, posting_status)
+    accumulator.add(session, candidate_ids)
+    return accumulator.result()
 
 
 def _jobs_page(jobs, sort, offset, limit, latitude, longitude, radius_km,
@@ -1056,10 +1085,12 @@ def enqueue_search_snapshot_refresh(session: Session, criteria: dict[str, Any], 
     )
     statement = insert(JobSearchRefresh).values(
         key=signature, criteria=criteria, requested_at=requested_at,
-        lease_token=None, lease_until=None, prewarm=prewarm,
+        lease_token=None, lease_until=None, prewarm=prewarm, interactive=not prewarm,
     ).on_conflict_do_update(index_elements=['key'], set_={
         'criteria': criteria,
         'prewarm': or_(refresh_table.c.prewarm, prewarm),
+        # A user search on a queued prewarm item promotes it ahead of background work.
+        'interactive': or_(refresh_table.c.interactive, not prewarm),
         # Keep the original debounce start for an idle item so steady search
         # traffic cannot postpone it forever. During a live lease, move this
         # timestamp to mark that a follow-up pass is needed after the lease.
@@ -1156,13 +1187,34 @@ def _claim_search_snapshot_refresh() -> tuple[str, dict[str, Any], str, datetime
         refresh = session.scalars(select(JobSearchRefresh).where(
             JobSearchRefresh.requested_at <= now - timedelta(seconds=_SEARCH_SNAPSHOT_REFRESH_DELAY_SECONDS),
             or_(JobSearchRefresh.lease_until.is_(None), JobSearchRefresh.lease_until <= now),
-        ).order_by(JobSearchRefresh.requested_at, JobSearchRefresh.key)
+        ).order_by(JobSearchRefresh.interactive.desc(), JobSearchRefresh.requested_at, JobSearchRefresh.key)
             .with_for_update(skip_locked=True).limit(1)).first()
         if refresh is None:
             return None
         refresh.lease_token = token
         refresh.lease_until = now + timedelta(seconds=_SEARCH_SNAPSHOT_REFRESH_LEASE_SECONDS)
         return refresh.key, dict(refresh.criteria), token, refresh.requested_at, refresh.prewarm
+
+
+def search_refresh_retry_delay(failures: int) -> float:
+    """Capped exponential delay before retry number ``failures`` (1-based)."""
+    exponent = min(max(int(failures) - 1, 0), 16)
+    return min(_SEARCH_SNAPSHOT_RETRY_MAX_SECONDS, _SEARCH_SNAPSHOT_RETRY_BASE_SECONDS * (2 ** exponent))
+
+
+def _search_refresh_retry_at(failure_count_column):
+    """SQL ``requested_at`` that delays the next claim by the retry backoff.
+
+    Claims wait ``_SEARCH_SNAPSHOT_REFRESH_DELAY_SECONDS`` past ``requested_at``,
+    so the backoff is added on top of that debounce.
+    """
+    now = utcnow()
+    delays = [search_refresh_retry_delay(failures) for failures in range(1, _SEARCH_SNAPSHOT_MAX_FAILURES + 1)]
+    return case(
+        *((failure_count_column == index, now + timedelta(seconds=delay))
+          for index, delay in enumerate(delays)),
+        else_=now + timedelta(seconds=_SEARCH_SNAPSHOT_RETRY_MAX_SECONDS),
+    )
 
 
 def _finish_search_snapshot_refresh(key: str, token: str, requested_at: datetime,
@@ -1174,13 +1226,24 @@ def _finish_search_snapshot_refresh(key: str, token: str, requested_at: datetime
             removed = session.execute(delete(JobSearchRefresh).where(*unchanged))
             if removed.rowcount:
                 return
+        else:
+            # Give up on a refresh that keeps failing unless a newer request
+            # arrived meanwhile; a later search simply enqueues it again.
+            dropped = session.execute(delete(JobSearchRefresh).where(
+                *unchanged, JobSearchRefresh.failure_count >= _SEARCH_SNAPSHOT_MAX_FAILURES - 1))
+            if dropped.rowcount:
+                _LOG.error("Dropped search snapshot refresh %s after %s consecutive failures",
+                           key, _SEARCH_SNAPSHOT_MAX_FAILURES)
+                return
         # Conditional DML rechecks ownership after any concurrent enqueue or
         # reclaim. A follow-up request keeps its timestamp and stays queued.
         session.execute(update(JobSearchRefresh).where(*owned).values(
             lease_token=None, lease_until=None,
-            requested_at=case((JobSearchRefresh.requested_at == requested_at, utcnow()),
+            requested_at=case((JobSearchRefresh.requested_at == requested_at,
+                               _search_refresh_retry_at(JobSearchRefresh.failure_count)),
                               else_=JobSearchRefresh.requested_at) if retry
                          else JobSearchRefresh.requested_at,
+            failure_count=JobSearchRefresh.failure_count + 1 if retry else 0,
         ))
 
 
@@ -1320,18 +1383,20 @@ def semantic_jobs_page(session: Session, vector: list[float], *,
     status_by_job = {}
     status_filtered_ids: list[int] = []
     scopes: dict[int, dict[str, Any]] = {}
+    scoped_winners = _ScopedWinners(latitude, longitude, radius_km, place, country,
+                                    location_scope, state, employer_country, posting_status)
     while fetch_offset < candidate_count:
         candidates = session.execute(filtered_statement.order_by(
             distance, Job.id).offset(fetch_offset).limit(batch_size)).all()
         if not candidates:
             break
-        candidate_ids.extend(int(row.id) for row in candidates)
+        chunk_ids = [int(row.id) for row in candidates]
+        candidate_ids.extend(chunk_ids)
         score_by_id.update({int(row.id): float(row.semantic_distance) for row in candidates})
         fetch_offset += len(candidates)
-        winners, scoped_count, geo_filtered = _scoped_candidate_winners(
-            session, candidate_ids, latitude, longitude, radius_km, place, country,
-            location_scope, state, employer_country, posting_status,
-        )
+        # Score only the new chunk; earlier duplicate groups carry over.
+        scoped_winners.add(session, chunk_ids)
+        winners, scoped_count, geo_filtered = scoped_winners.result()
         scopes = dict(winners)
         ordered_ids = sorted((job_id for job_id, _scope in winners),
                              key=lambda job_id: (score_by_id.get(job_id, 1.0), job_id))

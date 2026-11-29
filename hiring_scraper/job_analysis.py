@@ -15,6 +15,7 @@ from typing import Any
 
 from hiring_scraper.requirements import (
     is_source_instruction,
+    requirement_polarity,
     scoped_sentences,
     structured_requirement_texts,
     structured_text,
@@ -125,11 +126,29 @@ def job_line_entries(job: dict) -> list[tuple[str, str]]:
                 previous = scope
             if not is_source_instruction(sentence):
                 add(sentence, section)
-    # Keep the prompt bounded while preserving the end of long postings, where
-    # requirements and benefits usually live.
-    while sum(len(line) + 6 for line, _ in lines) > MAX_PROMPT_CHARS and len(lines) > 2:
-        lines.pop(len(lines) // 2)
-    return lines
+    return _bounded(lines)
+
+
+# Trimmed first when a posting is too long: benefit lines (never cited), then unlabelled
+# lines (company text, application instructions), each from the end; duties and
+# requirements are cut last, also from the end.
+_TRIM_ORDER = (EXCLUDED_SCOPES, frozenset({'neutral'}), None)
+
+
+def _bounded(lines: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Keep the prompt within ``MAX_PROMPT_CHARS`` without cutting the middle of a posting."""
+    size = sum(len(line) + 6 for line, _ in lines)
+    if size <= MAX_PROMPT_CHARS:
+        return lines
+    keep = [True] * len(lines)
+    for scopes in _TRIM_ORDER:
+        for index in range(len(lines) - 1, 0, -1):  # The title (line 0) always stays.
+            if size <= MAX_PROMPT_CHARS:
+                break
+            if keep[index] and (scopes is None or lines[index][1] in scopes):
+                keep[index] = False
+                size -= len(lines[index][0]) + 6
+    return [entry for entry, kept in zip(lines, keep) if kept]
 
 
 def job_lines(job: dict) -> list[str]:
@@ -172,13 +191,17 @@ def ground_quote(quote: str, line: str) -> str | None:
     Small models sometimes drop a word or change case. The quote's words must appear
     in the line in order (at least 85% of them) within a span of at most two extra
     words; the stored text is always that span of the posting, never the model's
-    wording. A span with a negation the quote left out ("not required") is rejected.
+    wording. A span with a negation the quote left out ("not required"), or one the
+    line waives around it ("Python is not required"), is rejected.
     """
     quote = _clean(quote).strip(' -•*')
     if not quote:
         return None
     position = line.casefold().find(quote.casefold())
     if position >= 0:
+        # An exact quote can still sit inside a waiver ("Python is not required").
+        if requirement_polarity(line, position, position + len(quote)) == 'waived':
+            return None
         return line[position:position + len(quote)]
     words = [word for word in _words(quote) if word]
     if not words:
@@ -205,7 +228,7 @@ def ground_quote(quote: str, line: str) -> str | None:
             continue
         if best is None or matched > best[0]:
             best = (matched, token[0], tokens[last][1])
-    if best is None:
+    if best is None or requirement_polarity(line, best[1], best[2]) == 'waived':
         return None
     return line[best[1]:best[2]]
 

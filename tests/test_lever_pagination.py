@@ -65,10 +65,20 @@ class LeverFeedTests(unittest.TestCase):
         self.assertEqual(paced, [FEED, FEED + '&skip=100'])
         self.assertEqual(client.requests, [(FEED, {'If-None-Match': 'old'}), (FEED + '&skip=100', None)])
 
-    def test_exact_default_bound_keeps_all_1000_jobs_incomplete_without_eleventh_request(self):
-        urls = [FEED] + [FEED + f'&skip={i}' for i in range(100, 1000, 100)]
+    def test_exact_default_bound_keeps_all_pages_incomplete_without_extra_request(self):
+        limit = ats.LEVER_PAGE_LIMIT
+        urls = [FEED] + [FEED + f'&skip={i}' for i in range(100, limit * 100, 100)]
         client = FeedClient({url: ok(page(i * 100, 100)) for i, url in enumerate(urls)})
         metadata, _ = self.read(client)
+        self.assertEqual(len(metadata['parsed_feed']['jobs']), limit * 100)
+        self.assertFalse(metadata['parsed_feed']['complete'])
+        self.assertIn('cap', metadata['pagination']['error'])
+        self.assertEqual(len(client.requests), limit)
+
+    def test_explicit_page_limit_caps_pagination_early(self):
+        urls = [FEED] + [FEED + f'&skip={i}' for i in range(100, 1200, 100)]
+        client = FeedClient({url: ok(page(i * 100, 100)) for i, url in enumerate(urls)})
+        metadata, _ = self.read(client, page_limit=10)
         self.assertEqual(len(metadata['parsed_feed']['jobs']), 1000)
         self.assertFalse(metadata['parsed_feed']['complete'])
         self.assertIn('cap', metadata['pagination']['error'])

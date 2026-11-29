@@ -87,6 +87,24 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(body,b'')
             self.assertEqual(client.records,[])
 
+    def test_feed_requests_allow_larger_bodies_than_plain_html_requests(self):
+        with tempfile.TemporaryDirectory() as folder:
+            client = Client(folder, delay=0, persist_captures=False)
+            four_mb = b'x' * (4_000_000)
+            with patch('hiring_scraper.http._resolve_public_addresses', return_value=['8.8.8.8']), \
+                    patch.object(client, '_open_pinned_response', return_value=(200, {}, four_mb)) as open_resp:
+                html_meta, _ = client.get('https://example.com/careers')
+                self.assertEqual(html_meta['state'], 'body_too_large')
+                feed_meta, feed_body = client.get_feed('https://api.ashbyhq.com/posting-api/job-board/DeepL')
+                self.assertEqual(feed_meta['state'], 'ok')
+                self.assertEqual(len(feed_body), 4_000_000)
+                self.assertEqual(open_resp.call_args.kwargs.get('max_bytes'), Client.FEED_MAX_BODY_BYTES)
+            over_feed_cap = b'x' * (Client.FEED_MAX_BODY_BYTES + 1)
+            with patch('hiring_scraper.http._resolve_public_addresses', return_value=['8.8.8.8']), \
+                    patch.object(client, '_open_pinned_response', return_value=(200, {}, over_feed_cap)):
+                too_big_meta, _ = client.get_feed('https://api.ashbyhq.com/posting-api/job-board/HugeCo')
+                self.assertEqual(too_big_meta['state'], 'body_too_large')
+
 class PublicCrawlTests(unittest.TestCase):
     def test_follows_public_redirect_without_robots_request(self):
         records = {'https://example.org/': ({'status': 302, 'state': 'http_error', 'location': '/jobs'}, b''),

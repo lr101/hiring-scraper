@@ -278,6 +278,39 @@ class CodexRuntimeTests(unittest.TestCase):
         with patch.dict(os.environ, {**clean, 'RADIUS_APPLICATION_AI_CONCURRENCY': 'not-a-number'}, clear=True):
             self.assertEqual(runtime.inference_concurrency(), 25)
 
+    def test_connected_status_is_cached_and_invalidated_on_logout_or_auth_change(self):
+        runtime = self.module(); self.connect()
+        real_run = runtime.subprocess.run
+        status_calls = 0
+
+        def counting_run(cmd, *args, **kwargs):
+            nonlocal status_calls
+            if 'status' in cmd:
+                status_calls += 1
+            return real_run(cmd, *args, **kwargs)
+
+        with patch.object(runtime.subprocess, 'run', side_effect=counting_run):
+            self.assertEqual(runtime.generate('CV 1', {'type': 'object'}), {'answer': 'prepared'})
+            self.assertEqual(runtime.generate('CV 2', {'type': 'object'}), {'answer': 'prepared'})
+            self.assertEqual(status_calls, 1)
+            # Modifying home/auth.json busts the cached fingerprint.
+            auth = self.root / 'home' / 'auth.json'
+            auth.parent.mkdir(parents=True, exist_ok=True)
+            auth.write_text('{"auth_mode":"chatgpt","token":"rotated"}', encoding='utf-8')
+            self.assertEqual(runtime.generate('CV 3', {'type': 'object'}), {'answer': 'prepared'})
+            self.assertEqual(status_calls, 2)
+            # Auth failure during generate invalidates cache so next call re-checks status.
+            (self.root / 'fixture.json').write_text(json.dumps({'fail': True, 'stderr': 'ERROR: HTTP 401 Unauthorized'}))
+            with self.assertRaises(HTTPException):
+                runtime.generate('CV 4', {'type': 'object'})
+            (self.root / 'fixture.json').unlink()
+            self.assertEqual(runtime.generate('CV 5', {'type': 'object'}), {'answer': 'prepared'})
+            self.assertEqual(status_calls, 3)
+            # Logout removes auth.json and invalidates cache immediately without spawning status.
+            runtime.logout()
+            self.assertFalse(runtime._connected(self.root))
+            self.assertEqual(status_calls, 3)
+
     def test_native_runtime_cannot_advertise_shell_files_browser_or_agent_tools(self):
         native = shutil.which('codex')
         if not native: self.skipTest('Pinned Codex binary is not installed')

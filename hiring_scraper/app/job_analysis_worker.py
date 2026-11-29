@@ -16,11 +16,13 @@ reranker. The homelab containers keep one call at a time.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from http.client import HTTPException
 import math
 import os
+import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -37,7 +39,9 @@ from hiring_scraper.app.analysis_gate import (
     analysis_rule_out,
     current_profile_set_hash,
     explore_every,
+    feedback_adjustment,
     fresh_job_clause,
+    load_feedback_centroids,
     min_similarity,
     potentially_german_workplace_clause,
     prerank_order,
@@ -75,9 +79,12 @@ POLL_SECONDS = max(1.0, float(os.getenv('JOB_ANALYSIS_POLL_SECONDS', '5')))
 EVIDENCE_PAIRS_PER_CYCLE = max(1, int(os.getenv('JOB_ANALYSIS_EVIDENCE_PAIRS', '6')))
 PRERANK_BATCH_SIZE = max(50, int(os.getenv('JOB_ANALYSIS_PRERANK_BATCH', '500')))
 CANDIDATE_WINDOW = 400
+EMBED_MAX_CHARS = 2400
 _SCORED_PICKS = 0  # scored LLM slots handed out by this process (exploration rotation)
 MAX_RETRY_HOURS = 24
 _DEFAULT_AREA = (49.0068705, 8.4034195, 15.0)
+# Set by SIGTERM/SIGINT: the worker finishes the batch in flight, starts no new stage, and exits.
+STOP = threading.Event()
 _COUNTRY_LABELS = {'de', 'germany', 'deutschland'}
 
 
@@ -87,7 +94,8 @@ def embed(texts: list[str], kind: str) -> list[list[float]]:
     """E5 vectors from the semantic search worker (prefixes are added there)."""
     base = os.getenv('SEMANTIC_EMBEDDING_URL', 'http://127.0.0.1:8001/embed').rstrip('/')
     url = base.removesuffix('/embed') + '/embed/batch'
-    texts = [text.strip()[:900] or '-' for text in texts]
+    # The service truncates to the model's 512-token window; this only bounds the request.
+    texts = [text.strip()[:EMBED_MAX_CHARS] or '-' for text in texts]
     request = Request(url, data=json.dumps({'texts': texts, 'kind': kind}).encode(),
                       headers={'Content-Type': 'application/json'}, method='POST')
     try:
@@ -127,6 +135,7 @@ def _profile_inputs(profile) -> dict:
     embed_hash = profile_embedding_hash(embed_text) if embed_text else None
     value = {
         'preferences': preferences,
+        'title_roles': title_roles(preferences),
         'source': source,
         'digest': units_hash(source),
         'embed_text': embed_text,
@@ -134,6 +143,38 @@ def _profile_inputs(profile) -> dict:
     }
     _PROFILE_CACHE[profile.id] = (stamp, value)
     return value
+
+
+# Journey feedback centroids per profile. A short TTL instead of a revision check: decisions
+# change often and only nudge the pre-rank, so a few minutes of lag costs nothing.
+FEEDBACK_TTL_SECONDS = 300.0
+_FEEDBACK_CACHE: dict = {'loaded_at': None, 'centroids': {}}
+
+
+def _feedback_centroids(session, profile_ids: list[int]) -> dict:
+    loaded_at = _FEEDBACK_CACHE['loaded_at']
+    if loaded_at is None or time.monotonic() - loaded_at >= FEEDBACK_TTL_SECONDS:
+        try:
+            centroids = load_feedback_centroids(session)
+        except Exception as error:  # Feedback is optional: pre-ranking goes on without it.
+            log_worker_failure(LOG, 'Could not load Journey feedback for pre-ranking', error)
+            session.rollback()
+            centroids = {}
+        _FEEDBACK_CACHE.update(loaded_at=time.monotonic(), centroids=centroids)
+        active = sorted(pid for pid, value in centroids.items() if value.active)
+        if active:
+            LOG.info('Journey feedback shapes the pre-rank for profiles %s', active)
+    return {pid: value for pid, value in _FEEDBACK_CACHE['centroids'].items()
+            if pid in profile_ids and value.active}
+
+
+def _job_embeddings(session, job_ids) -> dict[int, list[float]]:
+    return {entity_id: embedding for entity_id, embedding in session.execute(
+        select(SemanticSearchDocument.entity_id, SemanticSearchDocument.embedding).where(
+            SemanticSearchDocument.entity_type == 'job',
+            SemanticSearchDocument.model_revision == EMBEDDING_MODEL_KEY,
+            SemanticSearchDocument.entity_id.in_(list(job_ids)),
+        ))}
 
 
 # --- scope and priority -------------------------------------------------------------
@@ -485,28 +526,49 @@ def refresh_prerank_scores_once(*, batch_size: int = PRERANK_BATCH_SIZE) -> int:
         if not rows:
             return 0
         scores = _prerank_scores(session, {row.job_id: row.max_sim for row in rows})
-        # A posting re-queued meanwhile (new ``queued_at``) keeps its reset score for the next batch.
-        for row in rows:
-            session.execute(
-                update(JobAnalysisQueue)
-                .where(JobAnalysisQueue.job_id == row.job_id, JobAnalysisQueue.queued_at == row.queued_at)
-                .values(similarity=scores[row.job_id], raw_similarity=row.max_sim, profile_set_hash=profile_hash))
+        _store_prerank_scores(session, rows, scores, profile_hash)
         session.commit()
         return len(rows)
+
+
+def _store_prerank_scores(session, rows, scores: dict[int, float], profile_hash: str) -> None:
+    """One ``UPDATE ... FROM (VALUES ...)`` per batch instead of one statement per posting.
+    A posting re-queued meanwhile (new ``queued_at``) keeps its reset score for the next batch."""
+    if not rows:
+        return
+    params: dict[str, object] = {'profile_hash': profile_hash}
+    values = []
+    for index, row in enumerate(rows):
+        values.append(f'(CAST(:j{index} AS bigint), CAST(:q{index} AS timestamptz), '
+                      f'CAST(:s{index} AS double precision), CAST(:r{index} AS double precision))')
+        params.update({f'j{index}': row.job_id, f'q{index}': row.queued_at,
+                       f's{index}': float(scores[row.job_id]), f'r{index}': float(row.max_sim)})
+    session.execute(text(f"""
+        UPDATE job_analysis_queue AS q
+           SET similarity = v.similarity, raw_similarity = v.raw_similarity, profile_set_hash = :profile_hash
+          FROM (VALUES {', '.join(values)}) AS v(job_id, queued_at, similarity, raw_similarity)
+         WHERE q.job_id = v.job_id AND q.queued_at = v.queued_at
+    """), params)
 
 
 def _prerank_scores(session, similarities: dict[int, float]) -> dict[int, float]:
     """Pre-rank score per posting; ``RULED_OUT_SIMILARITY`` for postings above the threshold
     that cheap rules hide for every profile, so they never consume LLM time."""
     profiles = _profiles(session)
-    roles = [title_roles(profile.matching_preferences) for profile in profiles]
+    # Cached per profile revision: parsing the CV for every batch is the expensive part.
+    roles = [_profile_inputs(profile)['title_roles'] for profile in profiles]
     jobs = session.scalars(select(Job).where(Job.id.in_(list(similarities)))
                            .options(selectinload(Job.locations))).all()
     threshold = min_similarity()
     scores = dict(similarities)
     reasons: dict[str, int] = {}
+    feedback = _feedback_centroids(session, [profile.id for profile in profiles])
+    vectors = _job_embeddings(session, similarities) if feedback else {}
     for job in jobs:
-        score = prerank_score(similarities[job.id], job.title or '', roles)
+        # Best profile wins, as for similarity: a posting liked by one profile is not buried by another.
+        delta = max((feedback_adjustment(vectors.get(job.id), centroids) for centroids in feedback.values()),
+                    default=0.0)
+        score = prerank_score(similarities[job.id], job.title or '', roles, delta)
         if score >= threshold and (reason := analysis_rule_out(job, profiles)):
             score = RULED_OUT_SIMILARITY
             reasons[reason] = reasons.get(reason, 0) + 1
@@ -541,20 +603,46 @@ def _analyse_fitting(lines: list[str], scopes: list[str], analyse) -> dict:
         return analysis_payload(lines, output, scopes)
 
 
-def _reusable_payload(session, job, lines: list[str], scopes: list[str], digest: str) -> dict | None:
+def payload_provider(payload) -> str:
+    """Model that produced an analysis or evidence payload: ``luna`` or ``local`` (unstamped)."""
+    return 'luna' if isinstance(payload, dict) and payload.get('provider') == 'luna' else 'local'
+
+
+def active_provider(*, injected: bool = False) -> str:
+    """Model that new analyses and evidence come from right now."""
+    return 'luna' if _luna_selected(injected) else 'local'
+
+
+def _reusable_payload(session, job, lines: list[str], scopes: list[str], digest: str,
+                      provider: str = 'local') -> dict | None:
     """A current analysis of identical posting text, so the LLM never reads the same posting
     twice: the same text on another board, or the same description under another title (one
-    posting per city). The title line never yields items, so only the stored lines change."""
+    posting per city). The title line never yields items, so only the stored lines change.
+
+    Only an analysis by the active ``provider`` is reused: Luna and the local model extract
+    differently, and a copied payload would silently score with the other model's items.
+    The version strings stay provider-free (the API and source tracking compare them), so
+    the provider is read from the stored payload instead."""
     same_text = (select(JobAnalysis.job_id, JobAnalysis.payload)
                  .where(JobAnalysis.source_hash == digest, JobAnalysis.job_id != job.id))
-    same_description = (select(JobAnalysis.job_id, JobAnalysis.payload)
-                        .join(Job, Job.id == JobAnalysis.job_id)
-                        .where(Job.feed_id == job.feed_id, Job.id != job.id,
-                               Job.description == job.description))
-    for statement in (same_text, same_description):
+    statements = [same_text]
+    if job.feed_id is not None and job.description:
+        # Match ``ix_jobs_feed_description_md5`` (``feed_id, md5(description) WHERE description IS NOT NULL``)
+        # before comparing full text, so identical-description reuse (one posting per city)
+        # uses the expression index instead of scanning every job on the feed.
+        description_md5 = hashlib.md5(job.description.encode('utf-8')).hexdigest()
+        statements.append(
+            select(JobAnalysis.job_id, JobAnalysis.payload)
+            .join(Job, Job.id == JobAnalysis.job_id)
+            .where(Job.feed_id == job.feed_id, Job.id != job.id,
+                   Job.description.is_not(None),
+                   func.md5(Job.description) == description_md5,
+                   Job.description == job.description))
+    for statement in statements:
         for source_id, stored in session.execute(statement.where(
                 JobAnalysis.version == ANALYSIS_VERSION, JobAnalysis.status == 'ok').limit(5)):
-            if isinstance(stored, dict) and stored.get('lines', [None])[1:] == lines[1:] and len(lines) > 1:
+            if (isinstance(stored, dict) and payload_provider(stored) == provider
+                    and stored.get('lines', [None])[1:] == lines[1:] and len(lines) > 1):
                 payload = {**stored, 'lines': lines, 'scopes': scopes, 'reused_from': source_id}
                 payload['duties'] = [item for item in stored.get('duties') or [] if item.get('line', 0) > 0]
                 payload['requirements'] = [item for item in stored.get('requirements') or [] if item.get('line', 0) > 0]
@@ -573,17 +661,42 @@ def _analyse(lines: list[str], scopes: list[str], analyse) -> dict:
     An unreachable model raises ``OSError`` so the job stays queued."""
     if _luna_selected(analyse is not analyse_lines):
         from hiring_scraper.app import remote_matching
-        payload = analysis_payload(lines, remote_matching.analyse_lines(prompt_lines(lines, scopes)), scopes)
+
+        def luna(prompt: list[str]) -> str:
+            try:
+                return remote_matching.analyse_lines(prompt)
+            except remote_matching.LunaContextLimit as error:
+                raise ModelRequestRejected(str(error)) from error  # Trimmed and retried below.
+
+        payload = _analyse_fitting(lines, scopes, luna)
         payload['provider'] = 'luna'
         return payload
-    return _analyse_fitting(lines, scopes, analyse)
+    return _analyse_fitting(lines, scopes, _homelab_gated('llm', analyse) if analyse is analyse_lines else analyse)
 
 
-def _evidence(payload_in, title, source, vectors, embed_fn, rerank_fn) -> dict:
+# One call at a time on each homelab container: a batch sized for the laptop's slots that
+# fails over mid-way (laptop asleep) must not flood the single-slot homelab CPU.
+_HOMELAB_LOCKS = {'llm': threading.Lock(), 'reranker': threading.Lock()}
+
+
+def _homelab_gated(kind: str, call):
+    """``call`` serialised while ``kind`` is served by the homelab container, parallel on the laptop."""
+    def gated(*args, **kwargs):
+        if laptop_gpu.endpoint(kind)[1] > 1:
+            return call(*args, **kwargs)
+        with _HOMELAB_LOCKS[kind]:
+            return call(*args, **kwargs)
+    return gated
+
+
+def _evidence(payload_in, title, source, vectors, embed_fn, rerank_fn, rerank_workers: int = 1) -> dict:
     """Pair evidence from the selected model (Luna, or the local reranker)."""
     if _luna_selected(rerank_fn is not rerank):
         from hiring_scraper.app import remote_matching
         return remote_matching.compute_evidence(payload_in, title, source)
+    if rerank_fn is rerank:
+        return compute_evidence(payload_in, title, source, vectors, embed=embed_fn,
+                                rerank=_homelab_gated('reranker', rerank_fn), rerank_workers=rerank_workers)
     return compute_evidence(payload_in, title, source, vectors, embed=embed_fn, rerank=rerank_fn)
 
 
@@ -611,9 +724,27 @@ def analyse_next_job(*, analyse=analyse_lines) -> int | None:
     return done[0] if done else None
 
 
+DEFAULT_LUNA_PARALLEL = 4
+
+
+def luna_parallel() -> int:
+    """Concurrent Luna calls for background scoring, bounded by Codex inference slots."""
+    from hiring_scraper.app import codex_runtime
+    raw = os.getenv('JOB_ANALYSIS_LUNA_PARALLEL', str(DEFAULT_LUNA_PARALLEL)).strip()
+    try:
+        configured = max(1, int(raw))
+    except ValueError:
+        configured = DEFAULT_LUNA_PARALLEL
+    return min(configured, codex_runtime.inference_concurrency())
+
+
 def analysis_parallel(*, analyse=analyse_lines) -> int:
-    """Postings to analyse at once: the laptop GPU's slots, else one (Luna, homelab, tests)."""
-    return 1 if _luna_selected(analyse is not analyse_lines) or analyse is not analyse_lines else llm_parallel()
+    """Postings to analyse at once: Luna workers, laptop GPU slots, or one in tests."""
+    if analyse is not analyse_lines:
+        return 1
+    if _luna_selected(False):
+        return luna_parallel()
+    return llm_parallel()
 
 
 def analyse_next_jobs(limit: int, *, analyse=analyse_lines) -> list[int]:
@@ -639,7 +770,8 @@ def analyse_job(job_id: int, *, analyse=analyse_lines) -> int:
         attempts = previous.attempts if previous is not None and previous.version == ANALYSIS_VERSION else 0
         lines, scopes = [line for line, _ in entries], [scope for _, scope in entries]
         digest = source_hash(lines)
-        reused = _reusable_payload(session, job, lines, scopes, digest)
+        reused = _reusable_payload(session, job, lines, scopes, digest,
+                                   active_provider(injected=analyse is not analyse_lines))
     started = time.monotonic()
     try:
         payload = reused if reused is not None else _analyse(lines, scopes, analyse)
@@ -702,12 +834,14 @@ def analyse_job(job_id: int, *, analyse=analyse_lines) -> int:
 # --- stage 3: pair evidence --------------------------------------------------------
 
 def _queued_pairs(session, limit: int, job_ids: list[int] | None = None) -> list[tuple[int, int, object]]:
-    """Queued (profile, job, queued_at) pairs whose profile units are current, in-area jobs first."""
+    """Queued (profile, job, queued_at) pairs whose profile units are current, in-area jobs
+    first within each profile. Profiles take turns, so a large backlog for the first profile
+    never starves the others."""
     profiles = _profiles(session)
     units = dict(session.execute(select(ProfileEvidenceUnits.profile_id, ProfileEvidenceUnits.source_hash).where(
         ProfileEvidenceUnits.version == UNITS_VERSION)).all())
     now = utcnow()
-    pairs: list[tuple[int, int, object]] = []
+    per_profile: list[list[tuple[int, int, object]]] = []
     for profile in profiles:
         if units.get(profile.id) != _profile_inputs(profile)['digest']:
             continue  # Units are refreshed first; evidence waits for them.
@@ -726,10 +860,21 @@ def _queued_pairs(session, limit: int, job_ids: list[int] | None = None) -> list
             seen = {job.id for job, _ in rows}
             rows += [(job, queued_at) for job, queued_at in session.execute(query.limit(limit + len(seen)))
                      if job.id not in seen]
-        pairs.extend((profile.id, job.id, queued_at) for job, queued_at in rows[:limit])
-        if len(pairs) >= limit:
-            break
-    return pairs[:limit]
+        if rows:
+            per_profile.append([(profile.id, job.id, queued_at) for job, queued_at in rows[:limit]])
+    return interleave(per_profile, limit)
+
+
+def interleave(groups: list[list], limit: int) -> list:
+    """Round-robin over ``groups`` (first of each, then second of each, ...) up to ``limit``."""
+    result: list = []
+    for index in range(max((len(group) for group in groups), default=0)):
+        for group in groups:
+            if index < len(group):
+                result.append(group[index])
+                if len(result) >= limit:
+                    return result
+    return result
 
 
 def _locked_request(session, profile_id: int, job_id: int, queued_at):
@@ -741,8 +886,12 @@ def _locked_request(session, profile_id: int, job_id: int, queued_at):
 
 
 def evidence_parallel(*, rerank_fn=rerank) -> int:
-    """Pairs to check at once: the laptop's reranker slots, else one (Luna, homelab, tests)."""
-    return 1 if _luna_selected(rerank_fn is not rerank) or rerank_fn is not rerank else rerank_parallel()
+    """Pairs to check at once: Luna workers, laptop reranker slots, or one in tests."""
+    if rerank_fn is not rerank:
+        return 1
+    if _luna_selected(False):
+        return luna_parallel()
+    return rerank_parallel()
 
 
 def refresh_evidence_once(*, limit: int = EVIDENCE_PAIRS_PER_CYCLE, job_ids: list[int] | None = None,
@@ -751,11 +900,15 @@ def refresh_evidence_once(*, limit: int = EVIDENCE_PAIRS_PER_CYCLE, job_ids: lis
     workers = evidence_parallel(rerank_fn=rerank_fn)
     with SessionLocal() as session:
         pairs = _queued_pairs(session, max(limit, 2 * workers), job_ids)
-    return len(_run_parallel(lambda pair: _evidence_pair(*pair, embed_fn=embed_fn, rerank_fn=rerank_fn),
+    # Fewer pairs than reranker slots: pipeline each pair's reranker calls over the spare
+    # slots, so total concurrency never exceeds the slots.
+    per_pair = max(1, workers // max(1, len(pairs))) if rerank_fn is rerank and not _luna_selected(False) else 1
+    return len(_run_parallel(lambda pair: _evidence_pair(*pair, embed_fn=embed_fn, rerank_fn=rerank_fn,
+                                                         rerank_workers=per_pair),
                              pairs, workers))
 
 
-def _evidence_pair(profile_id: int, job_id: int, queued_at, *, embed_fn, rerank_fn) -> None:
+def _evidence_pair(profile_id: int, job_id: int, queued_at, *, embed_fn, rerank_fn, rerank_workers: int = 1) -> None:
     """Compute and publish one pair's evidence (dropped when it is current or unusable)."""
     with SessionLocal() as session:
         analysis = session.get(JobAnalysis, job_id)
@@ -764,7 +917,10 @@ def _evidence_pair(profile_id: int, job_id: int, queued_at, *, embed_fn, rerank_
         existing = session.get(MatchEvidence, (profile_id, job_id))
         usable = (analysis is not None and analysis.status in USABLE_ANALYSIS_STATUSES and unit_row is not None
                   and job is not None and job.is_active)
+        # Evidence by the other model is recomputed when its pair is queued: Luna and the
+        # reranker support lines differently, and each score uses its provider's calibration.
         current = (existing is not None and usable and existing.version == EVIDENCE_VERSION
+                   and payload_provider(existing.payload) == active_provider(injected=rerank_fn is not rerank)
                    and (existing.analysis_hash, existing.units_hash) == (analysis.result_hash, unit_row.source_hash))
         if not usable or current:
             # Closed postings are re-queued on reopen (source_changes), so dropping is safe.
@@ -777,7 +933,7 @@ def _evidence_pair(profile_id: int, job_id: int, queued_at, *, embed_fn, rerank_
         payload_in, title = dict(analysis.payload), job.title or ''
         source, vectors = dict(unit_row.payload), bytes(unit_row.vectors)
     try:
-        evidence = _evidence(payload_in, title, source, vectors, embed_fn, rerank_fn)
+        evidence = _evidence(payload_in, title, source, vectors, embed_fn, rerank_fn, rerank_workers)
     except OSError:
         raise
     except Exception as error:  # A poison pair must not block the queue; retry it later.
@@ -827,7 +983,37 @@ class _Stage:
         return worked
 
 
+    def reset(self) -> None:
+        self.paused_until, self.backoff = 0.0, POLL_SECONDS
+
+
 _STAGES = {name: _Stage(name) for name in ('profile units', 'evidence', 'job analysis')}
+_ROUTE: tuple | None = None
+
+
+def _model_route() -> tuple:
+    """Which machine serves the models: Luna, the laptop GPU, or the homelab containers."""
+    from hiring_scraper.app import remote_matching
+    if remote_matching.use_luna():
+        return ('luna',)
+    return ('local', laptop_gpu.serving())
+
+
+def reset_backoff_on_route_change() -> bool:
+    """A switch between Luna, laptop and homelab ends every outage pause at once: the
+    new model is a different service, so its stages start fresh. True when it switched."""
+    global _ROUTE
+    try:
+        route = _model_route()
+    except Exception:  # Settings unreadable: keep the current pauses.
+        return False
+    changed = _ROUTE is not None and route != _ROUTE
+    _ROUTE = route
+    if changed:
+        for stage in _STAGES.values():
+            stage.reset()
+        LOG.info('Matching model route changed to %s; outage pauses cleared', '/'.join(map(str, route)))
+    return changed
 PRUNE_INTERVAL_SECONDS = 3600.0
 
 
@@ -854,7 +1040,11 @@ def laptop_serving() -> bool:
 def run_evidence_cycle() -> bool:
     def cycle() -> bool:
         worked = _STAGES['profile units'].run(refresh_profile_units_once)
+        if STOP.is_set():
+            return worked
         worked = bool(refresh_prerank_scores_once()) or worked
+        if STOP.is_set():
+            return worked
         return _STAGES['evidence'].run(refresh_evidence_once) or worked
     return _exclusive(cycle)
 
@@ -862,7 +1052,10 @@ def run_evidence_cycle() -> bool:
 def run_cycle(*, with_evidence: bool = True) -> bool:
     """One bounded pass; returns True when any work was done. Without evidence, only
     postings are analysed (the evidence thread handles the rest)."""
+    reset_backoff_on_route_change()
     worked = run_evidence_cycle() if with_evidence else False
+    if STOP.is_set():
+        return worked  # Draining: start no new model batch.
     analysed: list[int] = []
     limit = analysis_parallel()
 
@@ -873,7 +1066,7 @@ def run_cycle(*, with_evidence: bool = True) -> bool:
 
     if _STAGES['job analysis'].run(analyse_step):
         worked = True
-        if with_evidence:
+        if with_evidence and not STOP.is_set():
             # New postings become visible fastest when their evidence follows directly.
             _exclusive(lambda: _STAGES['evidence'].run(lambda: refresh_evidence_once(limit=50, job_ids=analysed)))
     return worked
@@ -882,20 +1075,21 @@ def run_cycle(*, with_evidence: bool = True) -> bool:
 def _laptop_evidence_loop() -> None:
     """While the laptop serves, check evidence alongside job analysis so the GPU keeps
     analysing postings instead of waiting for the reranker."""
-    while True:
+    while not STOP.is_set():
         try:
             worked = laptop_serving() and run_evidence_cycle()
         except Exception as error:
             log_worker_failure(LOG, 'Evidence cycle failed; retrying', error)
             worked = False
         if not worked:
-            time.sleep(POLL_SECONDS)
+            STOP.wait(POLL_SECONDS)
 
 
 def _hold_single_worker_lock():
     """One active analysis worker: overlapping instances (a rolling deploy) would repeat
-    the same minutes of inference. The session-level lock lives as long as this connection."""
-    while True:
+    the same minutes of inference. The session-level lock lives as long as this connection.
+    Returns None when asked to stop while waiting."""
+    while not STOP.is_set():
         try:
             connection = engine.connect()
             if connection.scalar(text('SELECT pg_try_advisory_lock(85793011, 9)')):
@@ -905,33 +1099,70 @@ def _hold_single_worker_lock():
             LOG.info('Another job analysis worker is active; waiting')
         except Exception as error:
             log_worker_failure(LOG, 'Could not take the job analysis worker lock; retrying', error)
-        time.sleep(30)
+        STOP.wait(30)
+    return None
 
 
-def main() -> None:
-    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
-    LOG.info('job analysis worker started (%s)', ANALYSIS_VERSION)
-    lock_connection = _hold_single_worker_lock()  # noqa: F841 - held for the process lifetime
-    while True:
-        try:
-            reconcile_queues()
-            break
-        except Exception as error:
-            log_worker_failure(LOG, 'Could not reconcile job analysis queues; retrying', error)
-            time.sleep(POLL_SECONDS)
-    next_prune = time.monotonic() + PRUNE_INTERVAL_SECONDS
-    threading.Thread(target=_laptop_evidence_loop, name='laptop-evidence', daemon=True).start()
-    while True:
+def install_stop_handlers(stop: threading.Event = STOP, logger: logging.Logger = LOG) -> bool:
+    """SIGTERM/SIGINT set ``stop`` so the loop drains the batch in flight and exits; a second
+    signal exits at once. Only the main thread can install handlers (False elsewhere)."""
+    if threading.current_thread() is not threading.main_thread():
+        return False
+
+    def handle(signum, _frame) -> None:
+        if stop.is_set():
+            raise SystemExit(128 + signum)
+        logger.info('Received %s; finishing the work in flight before exiting', signal.Signals(signum).name)
+        stop.set()
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(signum, handle)
+    return True
+
+
+def run_forever(*, prune_interval: float = PRUNE_INTERVAL_SECONDS) -> None:
+    """Analysis loop until ``STOP`` is set; each pass finishes before the flag is checked."""
+    next_prune = time.monotonic() + prune_interval
+    while not STOP.is_set():
         try:
             worked = run_cycle(with_evidence=not laptop_serving())
-            if time.monotonic() >= next_prune:
+            if not STOP.is_set() and time.monotonic() >= next_prune:
                 prune_expired_queue_rows()
-                next_prune = time.monotonic() + PRUNE_INTERVAL_SECONDS
+                next_prune = time.monotonic() + prune_interval
         except Exception as error:
             log_worker_failure(LOG, 'Job analysis cycle failed; retrying', error)
             worked = False
         if not worked:
-            time.sleep(POLL_SECONDS)
+            STOP.wait(POLL_SECONDS)
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+    install_stop_handlers()
+    LOG.info('job analysis worker started (%s)', ANALYSIS_VERSION)
+    lock_connection = _hold_single_worker_lock()
+    if lock_connection is None:
+        LOG.info('job analysis worker stopped before taking its lock')
+        return
+    try:
+        while not STOP.is_set():
+            try:
+                reconcile_queues()
+                break
+            except Exception as error:
+                log_worker_failure(LOG, 'Could not reconcile job analysis queues; retrying', error)
+                STOP.wait(POLL_SECONDS)
+        evidence_thread = threading.Thread(target=_laptop_evidence_loop, name='laptop-evidence', daemon=True)
+        evidence_thread.start()
+        run_forever()
+        # The evidence thread finishes its pair batch; daemon, so a hung model call cannot block exit.
+        evidence_thread.join(timeout=60)
+    finally:
+        try:
+            lock_connection.close()  # Releases the advisory lock for the next instance at once.
+        except Exception:
+            pass
+    LOG.info('job analysis worker stopped')
 
 
 if __name__ == '__main__':

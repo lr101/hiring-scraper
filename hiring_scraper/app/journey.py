@@ -164,10 +164,11 @@ def set_job_application(profile_id: int, job_id: int, request: ApplicationReques
                 event_type=momentum_event_type,
                 occurred_at=now,
             ))
-    from hiring_scraper.app.analysis_gate import enqueue_priority_if_needed
-    target_active = (job.is_active if target_job_id == job.id
-                     else bool(session.scalar(select(Job.is_active).where(Job.id == target_job_id))))
-    enqueue_priority_if_needed(session, target_job_id, is_active=target_active)
+    from hiring_scraper.app.analysis_gate import DISMISSED_APPLICATION_STATUSES, enqueue_priority_if_needed
+    if request.status not in DISMISSED_APPLICATION_STATUSES:
+        target_active = (job.is_active if target_job_id == job.id
+                         else bool(session.scalar(select(Job.is_active).where(Job.id == target_job_id))))
+        enqueue_priority_if_needed(session, target_job_id, is_active=target_active)
     session.commit()
     application = session.scalar(select(JobApplication).where(
         JobApplication.profile_id == profile_id, JobApplication.job_id == target_job_id)

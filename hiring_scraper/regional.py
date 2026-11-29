@@ -14,6 +14,7 @@ import re
 import time
 import unicodedata
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -27,6 +28,56 @@ DEFAULT_TERMS = ('Projektmanager', 'Projektkoordinator', 'PMO', 'Produktmanager'
                  'Produktentwicklung', 'Prozessoptimierung', 'Personalentwicklung',
                  'Schulungskoordinator', 'Program Coordinator', 'Project Coordinator',
                  'Business Analyst', 'Product Operations', 'UX Designer', 'Training Coordinator')
+# Longest throttle the adapter waits out inside one scan. A longer Retry-After or
+# origin backoff ends the scan as throttled so the feed is rescheduled instead.
+MAX_THROTTLE_WAIT_SECONDS = 30.0
+MAX_PROFILE_TERMS = 20
+
+
+def profile_search_terms(role_lists, *, limit=MAX_PROFILE_TERMS, default=DEFAULT_TERMS):
+    """BA search terms from profile target roles, falling back to ``default``.
+
+    ``role_lists`` is an iterable of role lists in priority order (desired roles
+    before secondary ones). Duplicates are removed case-insensitively and the
+    result is bounded so a large profile cannot multiply the request budget.
+    """
+    terms, seen = [], set()
+    for roles in role_lists or ():
+        if isinstance(roles, str):
+            roles = [roles]
+        if not isinstance(roles, (list, tuple)):
+            continue
+        for role in roles:
+            term = re.sub(r'\s+', ' ', _text(role))[:80]
+            key = term.casefold()
+            if not term or key in seen:
+                continue
+            seen.add(key)
+            terms.append(term)
+            if len(terms) >= limit:
+                return tuple(terms)
+    return tuple(terms) if terms else tuple(default)
+
+
+def _retry_after_seconds(value):
+    """Seconds from a Retry-After header (delta-seconds or HTTP date)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    else:
+        text = str(value).strip()
+        try:
+            seconds = float(text)
+        except ValueError:
+            try:
+                moment = parsedate_to_datetime(text)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            seconds = (moment - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, seconds) if math.isfinite(seconds) else None
 
 
 def _now():
@@ -163,11 +214,14 @@ def parse_search(payload: dict) -> dict:
 
 class RegionalClient:
     """Fixed public endpoint with a budget covering every retry attempt."""
-    def __init__(self, transport, max_requests=300, retries=2, retry_delay=1, progress=None):
+    def __init__(self, transport, max_requests=300, retries=2, retry_delay=1, progress=None,
+                 max_throttle_wait=MAX_THROTTLE_WAIT_SECONDS, sleep=None):
         if not 1 <= max_requests <= 10000 or not 0 <= retries <= 5 or not 0 <= retry_delay <= 10:
             raise ValueError('Invalid request or retry bounds')
         self.transport = transport
         self.max_requests, self.retries, self.retry_delay = max_requests, retries, retry_delay
+        self.max_throttle_wait = max(0.0, float(max_throttle_wait))
+        self._sleep = sleep or time.sleep
         self.used = 0
         self.attempts = []
         self.progress = progress
@@ -189,9 +243,14 @@ class RegionalClient:
             if isinstance(self.transport, Client):
                 self.transport.cache.pop(url, None)
                 self.transport.out = self.capture_root / f'attempt-{self.used:05d}'
-                self.transport.out.mkdir()
+                # An origin_backoff refusal writes nothing and reuses its slot.
+                self.transport.out.mkdir(exist_ok=True)
             record, body = self.transport._raw(url, {'X-API-Key': 'jobboerse-jobsuche', 'Accept': 'application/json'})
             result = {**record, 'url': url, 'attempt': attempt + 1}
+            if record.get('state') == 'origin_backoff':
+                # The shared pacer refused to send: no request reached the
+                # source, so it neither spends budget nor counts as a retry.
+                self.used -= 1
             payload = None
             if is_bot_challenge(body, record.get('cf_mitigated')):
                 result.update(state='bot_challenge', error='The source returned a bot or CAPTCHA challenge.')
@@ -208,12 +267,36 @@ class RegionalClient:
                 self.progress()
             if result['state'] == 'ok':
                 return result, payload
-            retryable = result['state'] == 'network_error' or record.get('status') in {429, 500, 502, 503, 504}
+            throttled = result['state'] == 'origin_backoff' or record.get('status') in {429, 503}
+            if throttled:
+                # Honor Retry-After and the shared origin backoff (60s default
+                # in http.Client) instead of retrying into it after 1-2s.
+                wait = self._throttle_wait(url, record, attempt)
+                result['retry_after_seconds'] = wait
+                if wait > self.max_throttle_wait or attempt == self.retries:
+                    result['state'] = 'throttled'
+                    return result, None
+                self._sleep(wait)
+                if self.progress is not None:
+                    self.progress()
+                continue
+            retryable = result['state'] == 'network_error' or record.get('status') in {500, 502, 504}
             if not retryable or attempt == self.retries:
                 return result, None
             if self.used < self.max_requests:
-                time.sleep(min(10, self.retry_delay * (attempt + 1)))
+                self._sleep(min(10, self.retry_delay * (attempt + 1)))
         return result, None
+
+    def _throttle_wait(self, url, record, attempt):
+        candidates = [_retry_after_seconds(record.get('retry_after')),
+                      _retry_after_seconds(record.get('retry_after_seconds'))]
+        pacer = getattr(self.transport, 'origin_pacer', None)
+        if pacer is not None:
+            parsed = urlsplit(url)
+            candidates.append(pacer.backoff_remaining((parsed.scheme, parsed.netloc.lower())))
+        known = [value for value in candidates if value is not None]
+        # Without any server or pacer hint keep the short linear retry delay.
+        return max(known) if known else min(10, self.retry_delay * (attempt + 1))
 
 
 def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3, page_size=100,
@@ -273,6 +356,10 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
                 partial = True
                 if record.get('state') == 'bot_challenge':
                     stop_reason = 'bot_challenge'
+                elif record.get('state') == 'throttled':
+                    # Further terms would only hit the same origin backoff.
+                    stop_reason = 'throttled'
+                    manifest['retry_after_seconds'] = record.get('retry_after_seconds')
                 break
             try:
                 parsed = parse_search(payload)
@@ -316,6 +403,7 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
                 selected.append(refs[index])
                 seen.add(refs[index])
     if stop_reason:
+        # Summaries already captured are kept; only detail requests are skipped.
         selected = []
     if len(selected) > max_details:
         partial = True
@@ -341,6 +429,10 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
         save()
         if record.get('state') == 'bot_challenge':
             stop_reason = 'bot_challenge'
+            break
+        if record.get('state') == 'throttled':
+            # Remaining details would only meet the same origin backoff.
+            manifest['retry_after_seconds'] = record.get('retry_after_seconds')
             break
     manifest.update(finished_at=_now(), requests_used=client.used, attempts=client.attempts,
                     unique_summaries=len(summaries), detail_count=len(full),

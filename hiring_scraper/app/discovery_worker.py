@@ -6,18 +6,23 @@ import logging
 import hashlib
 import os
 import random
+import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as DatabasePoolTimeout
 from sqlalchemy.orm import selectinload
 
 from hiring_scraper.app.enrichment import refresh_enrichment, preserve_verified_detail
-from hiring_scraper.app.applications import close_job_applications
+from hiring_scraper.app.applications import (
+    MISSING_COMPLETE_SCANS_TO_CLOSE, close_job_applications, reopen_job_applications,
+)
+from hiring_scraper.app.board_scope import resolve_german_city_centroid
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import (
     SessionLocal, is_transient_database_error, log_worker_failure, retry_transient,
@@ -40,6 +45,7 @@ from hiring_scraper.app.employers import EmployerUpsertDeferred, upsert_job_empl
 from hiring_scraper.discovery import discover, trusted_html_jobs, trusted_html_source
 from hiring_scraper.http import Client
 from hiring_scraper.crawl_policy import ORIGIN_PACER
+from hiring_scraper.app.worker_lifecycle import LeaseHeartbeat, install_stop_handlers
 from hiring_scraper.location_discovery import (
     LocationSearchCancelled,
     fetch_location_companies, is_retryable_overpass_error, resolve_missing_company_websites,
@@ -70,7 +76,14 @@ TIMEOUT_SECONDS = max(5, float(os.getenv("CAREER_DISCOVERY_TIMEOUT_SECONDS", "15
 CAPTURE_DIR = Path(os.getenv("CAREER_DISCOVERY_CAPTURE_DIR", "/tmp/hiring-scraper-discovery-captures"))
 USER_AGENT = os.getenv("HIRING_USER_AGENT", "HiringScraper/0.2 (public career discovery)")
 FEED_INTERVAL_HOURS = max(1, int(os.getenv("FEED_SCAN_INTERVAL_HOURS", "6")))
+# Batch slots kept for missing-homepage resolution (see process_batch).
+HOMEPAGE_RESOLUTION_SLOTS = min(4, max(0, int(os.getenv("HOMEPAGE_RESOLUTION_SLOTS", "1"))))
 _ORIGIN_PACER = ORIGIN_PACER
+# Renew a running discovery's lease this often so slow multi-page or browser
+# crawls keep their company claim.
+LEASE_HEARTBEAT_SECONDS = max(30.0, LEASE_MINUTES * 60 / 3)
+# Set by SIGTERM/SIGINT: finish the claimed batch, then exit.
+STOP = threading.Event()
 
 _CAREER_STATUS = {
     "career_content_found": "career_page_found",
@@ -145,6 +158,20 @@ def _claim_due_company() -> tuple[int, int] | None:
         session.add(run)
         session.flush()
         return company.id, run.id
+
+
+def _renew_discovery_lease(company_id: int, run_id: int) -> bool:
+    """Extend a live discovery's company lease; False once the run lost it."""
+    now = utcnow()
+    with SessionLocal.begin() as session:
+        running = select(DiscoveryRun.id).where(
+            DiscoveryRun.id == run_id, DiscoveryRun.company_id == company_id,
+            DiscoveryRun.status == "running")
+        result = session.execute(update(Company).where(
+            Company.id == company_id, Company.discovery_lease_until.is_not(None), running.exists(),
+        ).values(discovery_lease_until=now + timedelta(minutes=LEASE_MINUTES))
+            .execution_options(synchronize_session=False))
+        return bool(result.rowcount)
 
 
 def _retry_time(attempt: int) -> datetime:
@@ -277,12 +304,10 @@ def _job_locations(job_data: dict, old_locations: list[JobLocation]) -> list[dic
         if latitude is None and old:
             latitude, longitude = old.latitude, old.longitude
             precision, country = old.precision, old.country_code
-        key = label.casefold().strip()
-        locality = key.split(" - ", 1)[0].split(",", 1)[0].strip()
-        if locality == "karlsruhe" and latitude is None:
-            latitude, longitude, precision, country = 49.0068705, 8.4034195, "city_centroid", "de"
-        elif locality == "berlin" and latitude is None:
-            latitude, longitude, precision, country = 52.5200, 13.4050, "city_centroid", "de"
+        if latitude is None:
+            centroid = resolve_german_city_centroid(label, country)
+            if centroid is not None:
+                latitude, longitude, precision, country = centroid[0], centroid[1], "city_centroid", country or "de"
         output.append({"label": label, "latitude": latitude, "longitude": longitude,
                        "precision": precision, "country_code": country})
     return output
@@ -301,8 +326,50 @@ def _lock_current_discovery_run(session, company_id: int, run_id: int) -> Discov
     return run if latest_id == run_id else None
 
 
+# Structured ATS sources with a public jobs API. A new one can duplicate the
+# company's existing HTML-crawled postings under different URLs.
+NATIVE_ATS_PROVIDERS = frozenset({
+    "ashby", "breezy", "greenhouse", "helix", "lever", "onlyfy", "personio", "recruitee",
+    "smartrecruiters", "softgarden", "successfactors", "workable", "workday",
+})
+_HTML_FEED_PROVIDERS = frozenset({"html_jobs", "browser_html"})
+_GENDER_MARKER = re.compile(r"\b(?:m|w|d|f|x|i|div|divers|mwd|mfd|wmd|all genders?|gn)\b")
+
+
+def _alias_title(value) -> str:
+    from hiring_scraper.app.board_scope import _vacancy_text
+    return " ".join(_GENDER_MARKER.sub(" ", _vacancy_text(value)).split())
+
+
+def native_jobs_cover_html(html_jobs: list[tuple[str, str]], native_jobs: list[dict]) -> bool:
+    """Whether every active HTML posting has an ATS twin by canonical URL or title."""
+    from hiring_scraper.app.board_scope import canonical_vacancy_url
+    urls = {canonical_vacancy_url(value) for row in native_jobs
+            for value in (row.get("url"), (row.get("raw_metadata") or {}).get("careers_url"))
+            if isinstance(value, str) and value}
+    urls.discard(None)
+    titles = {title for row in native_jobs if (title := _alias_title(row.get("title")))}
+    for title, url in html_jobs:
+        if (isinstance(url, str) and canonical_vacancy_url(url) in urls) or _alias_title(title) in titles:
+            continue
+        return False
+    return True
+
+
+def _defer_native_feed(session, company_id: int, jobs: list[dict]) -> bool:
+    html_jobs = session.execute(select(Job.title, Job.url).join(JobFeed).where(
+        JobFeed.company_id == company_id, JobFeed.provider.in_(_HTML_FEED_PROVIDERS),
+        Job.is_active.is_(True)).order_by(Job.id).limit(501)).all()
+    if not html_jobs:
+        return False
+    # Too many rows to compare cheaply is not evidence of aliases.
+    return len(html_jobs) > 500 or not native_jobs_cover_html(
+        [(row[0], row[1]) for row in html_jobs], jobs)
+
+
 def _upsert_jobs(session, feed: JobFeed, rows: list[dict], complete: bool,
-                 now: datetime) -> tuple[set[int], set[int], set[int]]:
+                 now: datetime, *, reopened_closed_at: dict[int, datetime | None] | None = None,
+                 ) -> tuple[set[int], set[int], set[int]]:
     existing = {job.external_id: job for job in session.scalars(
         select(Job).where(Job.feed_id == feed.id).options(selectinload(Job.locations))).all()}
     seen: set[str] = set()
@@ -312,6 +379,9 @@ def _upsert_jobs(session, feed: JobFeed, rows: list[dict], complete: bool,
     from hiring_scraper.postings import merge_duplicate_postings
     from hiring_scraper.app.html_feed_rules import feed_company_address, with_company_address
     rows = merge_duplicate_postings(rows)
+    # A posting whose id moved to its dedicated URL keeps its stored row.
+    from hiring_scraper.html_jobs import adopt_legacy_external_ids
+    adopt_legacy_external_ids(existing, rows)
     company_address = feed_company_address(session, feed, rows)
     for data in rows:
         external_id, title, url = data.get("id"), data.get("title"), data.get("url")
@@ -321,6 +391,8 @@ def _upsert_jobs(session, feed: JobFeed, rows: list[dict], complete: bool,
         seen.add(external_id)
         job = existing.get(external_id)
         created = job is None
+        was_closed = False
+        old_closed_at = None
         if created:
             job = Job(feed_id=feed.id, external_id=external_id, title=title, url=url,
                       first_seen_at=now, last_seen_at=now)
@@ -329,6 +401,8 @@ def _upsert_jobs(session, feed: JobFeed, rows: list[dict], complete: bool,
             existing[external_id] = job
             old_locations = []
         else:
+            was_closed = not job.is_active
+            old_closed_at = job.closed_at
             old_locations = list(job.locations)
         before_signature = None if created else job_search_signature(job)
         seen_job_ids.add(job.id)
@@ -346,12 +420,16 @@ def _upsert_jobs(session, feed: JobFeed, rows: list[dict], complete: bool,
             job.employer_company_id = employer.id
         data = with_company_address(data, job, company_address, employer, feed)
         refresh_enrichment(job)
+        if was_closed:
+            job.first_seen_at = now
+            if reopened_closed_at is not None:
+                reopened_closed_at[job.id] = old_closed_at
         job.last_seen_at = now
         job.is_active = True
         job.missing_complete_scans = 0
         job.closed_at = None
         replace_job_locations(job, _job_locations(data, old_locations))
-        if created or job_search_signature(job) != before_signature:
+        if created or was_closed or job_search_signature(job) != before_signature:
             touched_job_ids.add(job.id)
 
     if complete:
@@ -359,9 +437,9 @@ def _upsert_jobs(session, feed: JobFeed, rows: list[dict], complete: bool,
             if external_id in seen:
                 continue
             job.missing_complete_scans += 1
-            # Only complete listings establish removal; partial discovery must
-            # leave existing jobs active. Keep the first closure timestamp.
-            if job.is_active:
+            # Require consecutive complete-scan misses before closing so a single
+            # transient feed glitch never hides a live posting or closes user applications.
+            if job.is_active and job.missing_complete_scans >= MISSING_COMPLETE_SCANS_TO_CLOSE:
                 job.is_active = False
                 job.closed_at = now
                 closed_job_ids.add(job.id)
@@ -468,6 +546,10 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                 continue
             external_ids = {str(row.get("id")) for row in board.get("jobs", [])
                             if row.get("id") not in (None, "")}
+            # Rows re-keyed from a legacy title-based id are updated too.
+            external_ids.update(legacy for row in board.get("jobs", [])
+                                if isinstance(legacy := (row.get("raw_metadata") or {}).get(
+                                    "legacy_external_id"), str))
             source_query = select(Job.id).where(Job.feed_id == feed.id)
             if not board.get("complete") and external_ids:
                 source_query = source_query.where(Job.external_id.in_(external_ids))
@@ -493,6 +575,7 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
         observed_job_ids: set[int] = set()
         touched_job_ids: set[int] = set()
         closed_job_ids: set[int] = set()
+        reopened_closed_at: dict[int, datetime | None] = {}
         updated_feed_ids = set()
         changed_feeds: list[JobFeed] = []  # new feeds or edited provider/tenant
         for board in parsed_boards:
@@ -517,16 +600,14 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                         changed_feeds.append(feed)
                     feed_by_key[key] = feed
             if feed is None:
-                if (board["provider"] == "recruitee" and session.scalar(
-                        select(Job.id).join(JobFeed).where(
-                            JobFeed.company_id == company_id,
-                            JobFeed.provider.in_({"html_jobs", "browser_html"}),
-                            Job.is_active.is_(True)).limit(1)) is not None):
-                    # HTML and XML may describe the same jobs with different
-                    # public URLs. Preserve the existing rows until aliases are
-                    # verified; existing supported feeds still refresh normally.
-                    LOG.info("Deferred new Recruitee feed for company %s: active HTML jobs lack verified aliases (%s)",
-                             company_id, board["feed_url"])
+                if board["provider"] in NATIVE_ATS_PROVIDERS and _defer_native_feed(
+                        session, company_id, jobs):
+                    # HTML and the ATS API may describe the same jobs with
+                    # different public URLs. Preserve the existing rows until
+                    # aliases are verified; existing supported feeds still
+                    # refresh normally.
+                    LOG.info("Deferred new %s feed for company %s: active HTML jobs lack verified aliases (%s)",
+                             board["provider"], company_id, board["feed_url"])
                     continue
                 feed = JobFeed(company_id=company_id, provider=board["provider"],
                                tenant=board.get("tenant"), board_url=board.get("board_url"),
@@ -537,11 +618,23 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                 feed_by_key[key] = feed
                 changed_feeds.append(feed)
             else:
+                if feed.status == "gone" and not feed.enabled and jobs:
+                    # A feed auto-paused after repeated 404/410 answers is live
+                    # again: discovery just read postings from it.
+                    feed.enabled = True
+                    feed.status = "parsed"
+                    feed.last_error = None
+                    feed.attempt_count = 0
+                    feed.next_scan_at = now + timedelta(hours=FEED_INTERVAL_HOURS)
+                    changed_feeds.append(feed)
                 if (board.get("tenant") or feed.tenant) != feed.tenant:
                     changed_feeds.append(feed)
                 feed.tenant = board.get("tenant") or feed.tenant
                 feed.board_url = board.get("board_url") or feed.board_url
-            observed, touched, closed = _upsert_jobs(session, feed, jobs, bool(board.get("complete")), now)
+            observed, touched, closed = _upsert_jobs(
+                session, feed, jobs, bool(board.get("complete")), now,
+                reopened_closed_at=reopened_closed_at,
+            )
             observed_job_ids.update(observed)
             touched_job_ids.update(touched)
             closed_job_ids.update(closed)
@@ -560,10 +653,15 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
         session.flush()
         source_changes.feeds_changed(session, [feed.id for feed in (*new_feeds, *changed_feeds)])
         if touched_job_ids:
+            def _sync_application_lifecycle(publish_session) -> None:
+                if closed_job_ids:
+                    close_job_applications(publish_session, closed_job_ids, now)
+                if reopened_closed_at:
+                    reopen_job_applications(publish_session, reopened_closed_at, now)
+
             refresh_application_matches_for_jobs(
                 session, touched_job_ids,
-                before_publish=(lambda publish_session: close_job_applications(
-                    publish_session, closed_job_ids, now)) if closed_job_ids else None,
+                before_publish=_sync_application_lifecycle if (closed_job_ids or reopened_closed_at) else None,
             )
 
         run.finished_at = now
@@ -1390,7 +1488,9 @@ def _process_claimed_company(claim: tuple[int, int, int | None, int | None]) -> 
         capture_dir = CAPTURE_DIR / f"company-{company_id}"
         client = Client(capture_dir, persist_captures=False, timeout=TIMEOUT_SECONDS, delay=REQUEST_DELAY_SECONDS,
                         max_requests=MAX_REQUESTS, user_agent=USER_AGENT, origin_pacer=_ORIGIN_PACER)
-        result = discover(seed, client, max_pages=MAX_PAGES, max_depth=MAX_DEPTH)
+        with LeaseHeartbeat(lambda: _renew_discovery_lease(company_id, run_id),
+                            LEASE_HEARTBEAT_SECONDS, name=f"discovery-{company_id}"):
+            result = discover(seed, client, max_pages=MAX_PAGES, max_depth=MAX_DEPTH)
 
         def persist_result() -> int | None:
             jobs = _persist_discovery(company_id, run_id, result, campaign_item_id=item_id)
@@ -1456,47 +1556,68 @@ def process_batch(*, location_jobs_only: bool = False,
         return True
 
     worker_count = min(MAX_CRAWL_WORKER_LIMIT, max(1, int(max_workers)))
-    claims = []
-    for _ in range(worker_count):
-        try:
-            claim = _claim_campaign_company()
-            if claim is not None:
-                claims.append(claim)
-                continue
-            if location_jobs_only:
-                break
-            due_company = _claim_due_company()
-            if due_company is None:
-                break
-            claims.append((*due_company, None, None))
-        except (DBAPIError, DatabasePoolTimeout) as error:
-            if not is_transient_database_error(error):
-                raise
-            LOG.warning('Discovery claim failed; finishing already claimed work', exc_info=True)
-            break
+    # Reserve slots for missing-homepage resolution so a steady backlog of due
+    # career checks can never starve it. Unused reserved slots fall back to
+    # career work, so throughput is unchanged when no homepage is due.
+    reserved = min(HOMEPAGE_RESOLUTION_SLOTS, worker_count - 1)
+    claims: list = []
+    career_exhausted = False
 
-    # Keep reverse lookups behind due career-page checks and cap their throughput
-    # to one company per batch, independently of the crawl worker count.
-    homepage_claim = None
-    if len(claims) < worker_count:
+    def claim_career(limit: int) -> None:
+        nonlocal career_exhausted
+        while len(claims) < limit and not career_exhausted:
+            try:
+                claim = _claim_campaign_company()
+                if claim is not None:
+                    claims.append(claim)
+                    continue
+                if location_jobs_only:
+                    career_exhausted = True
+                    break
+                due_company = _claim_due_company()
+                if due_company is None:
+                    career_exhausted = True
+                    break
+                claims.append((*due_company, None, None))
+            except (DBAPIError, DatabasePoolTimeout) as error:
+                if not is_transient_database_error(error):
+                    raise
+                LOG.warning('Discovery claim failed; finishing already claimed work', exc_info=True)
+                career_exhausted = True
+                break
+
+    claim_career(worker_count - reserved)
+
+    # Without reserved slots, reverse lookups stay behind due career checks
+    # and are capped at one company per batch.
+    homepage_budget = reserved if reserved else (1 if len(claims) < worker_count else 0)
+    homepage_claims = []
+    for _ in range(homepage_budget):
         try:
             homepage_claim = _claim_due_homepage_resolution()
         except (DBAPIError, DatabasePoolTimeout) as error:
             if not is_transient_database_error(error):
                 raise
             LOG.warning('Homepage claim failed; finishing already claimed work', exc_info=True)
+            break
+        if homepage_claim is None:
+            break
+        homepage_claims.append(homepage_claim)
 
-    if not claims:
-        return _process_homepage_resolution(homepage_claim) if homepage_claim is not None else False
-    if len(claims) == 1:
-        _process_claimed_company(claims[0])
+    claim_career(worker_count - len(homepage_claims))
+
+    if not claims and not homepage_claims:
+        return False
+    tasks = ([(_process_claimed_company, claim) for claim in claims] +
+             [(_process_homepage_resolution, claim) for claim in homepage_claims])
+    if len(tasks) == 1:
+        function, claim = tasks[0]
+        function(claim)
     else:
-        with ThreadPoolExecutor(max_workers=len(claims), thread_name_prefix="career-discovery") as pool:
-            futures = [pool.submit(_process_claimed_company, claim) for claim in claims]
+        with ThreadPoolExecutor(max_workers=len(tasks), thread_name_prefix="career-discovery") as pool:
+            futures = [pool.submit(function, claim) for function, claim in tasks]
             for future in futures:
                 future.result()
-    if homepage_claim is not None:
-        _process_homepage_resolution(homepage_claim)
     return True
 
 
@@ -1513,15 +1634,23 @@ def main() -> None:
         return
     LOG.info("career discovery worker started; interval=%s days pages=%s depth=%s workers=%s location_jobs_only=%s",
              INTERVAL_DAYS, MAX_PAGES, MAX_DEPTH, MAX_CRAWL_WORKERS, args.location_jobs_only)
-    while True:
+    install_stop_handlers(STOP, name="career discovery worker")
+    run_forever(STOP, location_jobs_only=args.location_jobs_only)
+
+
+def run_forever(stop: threading.Event | None = None, *, location_jobs_only: bool = False) -> None:
+    """Process discovery batches until ``stop`` is set, finishing the claimed batch."""
+    stop = stop or STOP
+    while not stop.is_set():
         try:
-            worked = process_batch(location_jobs_only=args.location_jobs_only)
+            worked = process_batch(location_jobs_only=location_jobs_only)
         except (DBAPIError, DatabasePoolTimeout) as error:
             if not is_transient_database_error(error):
                 raise
             log_worker_failure(LOG, 'Discovery database cycle failed; backing off before retry', error)
             worked = False
-        time.sleep(CRAWL_BATCH_DELAY_SECONDS if worked else POLL_SECONDS)
+        stop.wait(CRAWL_BATCH_DELAY_SECONDS if worked else POLL_SECONDS)
+    LOG.info("career discovery worker stopped")
 
 
 if __name__ == "__main__":

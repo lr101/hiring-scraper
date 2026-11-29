@@ -208,6 +208,14 @@ def ensure_rollback_safe_schema(migration_url: str) -> None:
     """Every additive step applied after Alembic (entrypoint, dev migrate and tests)."""
     _ensure_profile_vote_weight(migration_url)
     _ensure_preparation_retry_schema(migration_url)
+    _ensure_runtime_schema(migration_url)
+
+
+def _ensure_runtime_schema(migration_url: str) -> None:
+    """Hot-path indexes and additive queue columns (see database.RUNTIME_INDEXES)."""
+    from hiring_scraper.app.database import ensure_runtime_schema
+
+    ensure_runtime_schema(migration_url)
 
 
 def _bootstrap(*, rollback_application_documents: bool = False) -> str:
@@ -264,7 +272,12 @@ WORKER_MODULES = (
     "job_analysis_worker",
     "application_preparation_worker",
 )
-WORKER_POOL = {"HIRING_DB_POOL_SIZE": "5", "HIRING_DB_MAX_OVERFLOW": "5"}
+# PostgreSQL's default max_connections is 100 (3 reserved for superusers).
+# Every process sizes its pool to the threads that actually hold sessions, so
+# the whole stack stays well below that limit (about 80 at the defaults) while
+# no worker waits on its own pool (DatabasePoolTimeout).
+# Single-lane workers process one item at a time with short nested sessions.
+WORKER_POOL = {"HIRING_DB_POOL_SIZE": "3", "HIRING_DB_MAX_OVERFLOW": "2"}
 # Inference lane + render lane threads, each with short sessions.
 PREPARATION_POOL = {"HIRING_DB_POOL_SIZE": "3", "HIRING_DB_MAX_OVERFLOW": "0"}
 API_POOL = {"HIRING_DB_POOL_SIZE": "30", "HIRING_DB_MAX_OVERFLOW": "10"}
@@ -278,10 +291,30 @@ def _workers_enabled() -> bool:
     return setting == "true"
 
 
+def _bounded_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        value = default
+    return min(high, max(low, value))
+
+
+def _discovery_pool() -> dict[str, str]:
+    """One connection per concurrent crawl/homepage task plus the claim loop."""
+    # Mirrors the clamps in hiring_scraper.app.discovery_worker.
+    crawl_workers = _bounded_int("CAREER_DISCOVERY_WORKERS", 8, 1, 32)
+    homepage_slots = min(_bounded_int("HOMEPAGE_RESOLUTION_SLOTS", 1, 0, 4), crawl_workers - 1)
+    return {"HIRING_DB_POOL_SIZE": str(crawl_workers + homepage_slots + 1), "HIRING_DB_MAX_OVERFLOW": "2"}
+
+
 def _worker_pool(module: str) -> dict[str, str]:
     # Both run one item at a time; a small pool keeps the stack under max_connections.
     small = {"application_preparation_worker", "job_analysis_worker"}
-    return PREPARATION_POOL if module in small else WORKER_POOL
+    if module in small:
+        return PREPARATION_POOL
+    if module == "discovery_worker":
+        return _discovery_pool()
+    return WORKER_POOL
 
 
 def _worker_command(module: str) -> list[str]:

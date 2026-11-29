@@ -16,7 +16,8 @@ import onnxruntime as ort
 from fastapi import FastAPI, HTTPException
 from huggingface_hub import hf_hub_download
 from pydantic import BaseModel, Field
-from sqlalchemy import delete, exists, func, or_, select, update
+from sqlalchemy import delete, exists, func, or_, select, tuple_, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.dialects.postgresql import insert
 from tokenizers import Tokenizer
 
@@ -38,8 +39,15 @@ QUEUE_LEASE_SECONDS = 15 * 60
 # Backfill probes this many ids per query and at most this many windows per batch.
 BACKFILL_WINDOW = max(100, int(os.getenv("SEMANTIC_BACKFILL_WINDOW", "5000")))
 BACKFILL_MAX_WINDOWS = 40
+# The 512-token E5 model reads roughly the first 2,000-2,500 characters.
+# Tokenizing a 12k-character description only to truncate it wastes CPU.
+JOB_TEXT_CHARS = 2_500
 _backfill_cursor: dict[str, int] = {"company": 0, "job": 0}
+# Entity types whose cursor was resumed from the database in this process.
+_backfill_loaded: set[str] = set()
 _embedder: LocalE5 | None = None
+# Set on application shutdown so the indexer stops between batches.
+_stop = threading.Event()
 
 
 class EmbedRequest(BaseModel):
@@ -123,14 +131,26 @@ def _company_text(company: Company) -> str:
 
 
 def _job_text(job: Job) -> str:
-    values = [f"Job title: {job.title}"]
-    for label, value in (("description", job.description), ("location", job.location_text),
+    """Passage text bounded to what the model reads.
+
+    Short facts keep their place after the description; the description is cut
+    so that the facts still fit within ``JOB_TEXT_CHARS``.
+    """
+    facts = []
+    for label, value in (("location", job.location_text),
                          ("employment type", job.employment_type), ("schedule", job.schedule),
                          ("work arrangement", job.work_arrangement), ("department", job.department),
                          ("seniority", job.seniority)):
         if value:
-            values.append(f"{label}: {str(value)[:12000]}")
-    return "passage: " + ". ".join(values)
+            facts.append(f"{label}: {str(value)[:300]}")
+    head = f"passage: Job title: {str(job.title or '')[:300]}"
+    if job.description:
+        budget = JOB_TEXT_CHARS - len(head) - sum(len(fact) + 2 for fact in facts) - len(". description: ")
+        description = str(job.description)[:max(500, budget)]
+        values = [head, f"description: {description}", *facts]
+    else:
+        values = [head, *facts]
+    return ". ".join(values)[:JOB_TEXT_CHARS]
 
 
 def _content_hash(value: str) -> str:
@@ -150,12 +170,62 @@ def _claim_refreshes() -> tuple[str, list[tuple[str, int]]] | None:
             .with_for_update(skip_locked=True).limit(INDEX_BATCH_SIZE)).all()
         if not rows:
             return None
-        for entity_type, entity_id in rows:
-            session.execute(update(SemanticSearchRefresh).where(
-                SemanticSearchRefresh.entity_type == entity_type,
-                SemanticSearchRefresh.entity_id == entity_id,
-            ).values(lease_token=token, lease_until=now + timedelta(seconds=QUEUE_LEASE_SECONDS)))
-        return token, [(row[0], row[1]) for row in rows]
+        keys = [(row[0], row[1]) for row in rows]
+        # One statement leases the whole batch instead of one UPDATE per row.
+        session.execute(update(SemanticSearchRefresh).where(
+            tuple_(SemanticSearchRefresh.entity_type, SemanticSearchRefresh.entity_id).in_(keys),
+        ).values(lease_token=token, lease_until=now + timedelta(seconds=QUEUE_LEASE_SECONDS))
+            .execution_options(synchronize_session=False))
+        return token, keys
+
+
+def _delete_refreshes(session, rows: list[tuple[str, int]], token: str) -> None:
+    """Remove this lease's queue rows in one statement."""
+    if not rows:
+        return
+    session.execute(delete(SemanticSearchRefresh).where(
+        tuple_(SemanticSearchRefresh.entity_type, SemanticSearchRefresh.entity_id).in_(list(rows)),
+        SemanticSearchRefresh.lease_token == token,
+    ).execution_options(synchronize_session=False))
+
+
+def _resume_backfill_cursor(session, entity_type: str) -> None:
+    """Resume the scan from the persisted cursor once per process.
+
+    Without the runtime column (a database not yet upgraded) the scan keeps its
+    in-memory cursor, which only costs a rescan after restarts.
+    """
+    if entity_type in _backfill_loaded:
+        return
+    _backfill_loaded.add(entity_type)
+    try:
+        with session.begin_nested():
+            stored = session.scalar(select(SemanticSearchIndexState.backfill_cursor).where(
+                SemanticSearchIndexState.entity_type == entity_type,
+                SemanticSearchIndexState.model_revision == MODEL_KEY,
+            ))
+    except DBAPIError:
+        LOG.warning("semantic backfill cursor is not persisted yet; resuming %s from memory", entity_type)
+        return
+    if stored:
+        _backfill_cursor[entity_type] = max(_backfill_cursor[entity_type], int(stored))
+
+
+def _persist_backfill_cursor(entity_type: str, cursor: int) -> None:
+    now = utcnow()
+    try:
+        with SessionLocal.begin() as session:
+            statement = insert(SemanticSearchIndexState).values(
+                entity_type=entity_type, model_revision=MODEL_KEY,
+                backfill_complete=False, updated_at=now, backfill_cursor=cursor,
+            )
+            session.execute(statement.on_conflict_do_update(
+                index_elements=["entity_type", "model_revision"],
+                set_={"backfill_cursor": cursor, "updated_at": now},
+            ))
+    except DBAPIError as error:
+        # The cursor is an optimization; never fail an indexed batch over it.
+        log_worker_failure(LOG, "Could not persist semantic backfill cursor", error)
 
 
 def _backfill_complete(session, entity_type: str) -> bool:
@@ -210,6 +280,8 @@ def _find_unindexed() -> tuple[list[tuple[str, int]], dict[str, tuple[int, bool]
     progress: dict[str, tuple[int, bool]] = {}
     with SessionLocal() as session:
         pending = [kind for kind in ("company", "job") if not _backfill_complete(session, kind)]
+        for kind in pending:
+            _resume_backfill_cursor(session, kind)
         budget = INDEX_BATCH_SIZE
         for index, kind in enumerate(pending):
             share = budget // (len(pending) - index)
@@ -238,6 +310,8 @@ def _find_unindexed() -> tuple[list[tuple[str, int]], dict[str, tuple[int, bool]
 
 def _commit_backfill_progress(rows: list[tuple[str, int]], progress: dict[str, tuple[int, bool]]) -> None:
     for kind, (cursor, finished) in progress.items():
+        if cursor != _backfill_cursor[kind]:
+            _persist_backfill_cursor(kind, cursor)
         _backfill_cursor[kind] = cursor
         if finished and not any(row[0] == kind for row in rows) and not _has_pending_refreshes(kind):
             _mark_backfill_complete(kind)
@@ -311,12 +385,7 @@ def _save_vectors(rows: list[tuple[str, int]], token: str | None,
                   (value["entity_type"] == "job" and value["entity_id"] in live_jobs)]
         if not values:
             if token:
-                for entity_type, entity_id in rows:
-                    session.execute(delete(SemanticSearchRefresh).where(
-                        SemanticSearchRefresh.entity_type == entity_type,
-                        SemanticSearchRefresh.entity_id == entity_id,
-                        SemanticSearchRefresh.lease_token == token,
-                    ))
+                _delete_refreshes(session, rows, token)
             return
         statement = insert(SemanticSearchDocument).values(values)
         session.execute(statement.on_conflict_do_update(
@@ -336,12 +405,7 @@ def _save_vectors(rows: list[tuple[str, int]], token: str | None,
                 .values(similarity=None, raw_similarity=None, profile_set_hash=None)
             )
         if token:
-            for entity_type, entity_id in rows:
-                session.execute(delete(SemanticSearchRefresh).where(
-                    SemanticSearchRefresh.entity_type == entity_type,
-                    SemanticSearchRefresh.entity_id == entity_id,
-                    SemanticSearchRefresh.lease_token == token,
-                ))
+            _delete_refreshes(session, rows, token)
 
 
 def process_index_batch() -> bool:
@@ -361,22 +425,12 @@ def process_index_batch() -> bool:
             _commit_backfill_progress(rows, progress)
         if token:
             with SessionLocal.begin() as session:
-                for entity_type, entity_id in rows:
-                    session.execute(delete(SemanticSearchRefresh).where(
-                        SemanticSearchRefresh.entity_type == entity_type,
-                        SemanticSearchRefresh.entity_id == entity_id,
-                        SemanticSearchRefresh.lease_token == token,
-                    ))
+                _delete_refreshes(session, rows, token)
         return True
     missing = [item for item in rows if item not in payloads]
     if token and missing:
         with SessionLocal.begin() as session:
-            for entity_type, entity_id in missing:
-                session.execute(delete(SemanticSearchRefresh).where(
-                    SemanticSearchRefresh.entity_type == entity_type,
-                    SemanticSearchRefresh.entity_id == entity_id,
-                    SemanticSearchRefresh.lease_token == token,
-                ))
+            _delete_refreshes(session, missing, token)
     work = [(entity_type, entity_id) for entity_type, entity_id in rows
             if (entity_type, entity_id) in payloads]
     embedder = _embedder
@@ -390,14 +444,17 @@ def process_index_batch() -> bool:
     return True
 
 
-def _index_loop() -> None:
-    while True:
+def _index_loop(stop: threading.Event | None = None) -> None:
+    """Index until ``stop`` is set; each batch commits atomically, so stopping
+    between batches never leaves a half-saved batch (leases expire otherwise)."""
+    stop = stop or _stop
+    while not stop.is_set():
         try:
             if not process_index_batch():
-                time.sleep(INDEX_POLL_SECONDS)
+                stop.wait(INDEX_POLL_SECONDS)
         except Exception as error:
             log_worker_failure(LOG, "Semantic search indexing batch failed", error)
-            time.sleep(INDEX_POLL_SECONDS)
+            stop.wait(INDEX_POLL_SECONDS)
 
 
 app = FastAPI(title="Local semantic search embedding worker")
@@ -407,16 +464,25 @@ app = FastAPI(title="Local semantic search embedding worker")
 def start_model_and_indexer() -> None:
     def load_and_index() -> None:
         global _embedder
-        while _embedder is None:
+        while _embedder is None and not _stop.is_set():
             try:
                 _embedder = LocalE5()
                 LOG.info("loaded %s for CPU semantic search", MODEL_KEY)
             except Exception:
                 LOG.exception("Could not load local multilingual embedding model")
-                time.sleep(30)
+                _stop.wait(30)
+        if _stop.is_set():
+            return
         threading.Thread(target=_index_loop, name="semantic-indexer", daemon=True).start()
 
     threading.Thread(target=load_and_index, name="semantic-model-loader", daemon=True).start()
+
+
+@app.on_event("shutdown")
+def stop_indexer() -> None:
+    # Uvicorn turns SIGTERM/SIGINT into this event; the indexer finishes its
+    # current batch transaction and exits instead of being killed mid-write.
+    _stop.set()
 
 
 @app.get("/health/ready")

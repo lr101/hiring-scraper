@@ -7,7 +7,7 @@ import random
 import time
 from collections.abc import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.exc import DBAPIError, OperationalError, TimeoutError as DatabasePoolTimeout
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -94,6 +94,58 @@ def retry_transient(operation, *, action: str, attempts: int = 4, retry_on: tupl
             LOG.warning("Contention while %s (%s); retrying in %.2fs (%s/%s)",
                         action, type(getattr(error, 'orig', error)).__name__, delay, attempt + 1, attempts)
             time.sleep(delay)
+
+
+# Additive, rollback-safe schema steps applied after Alembic by the container
+# entrypoint, the dev migrate script and the PostgreSQL test harness. They do not
+# advance Alembic's revision, so a previous image still starts on this database.
+RUNTIME_COLUMNS = (
+    "ALTER TABLE job_search_snapshot_refreshes "
+    "ADD COLUMN IF NOT EXISTS failure_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE job_search_snapshot_refreshes "
+    "ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NULL DEFAULT false",
+    # Semantic backfill resumes from its last committed id after a restart.
+    "ALTER TABLE semantic_search_index_state "
+    "ADD COLUMN IF NOT EXISTS backfill_cursor BIGINT NOT NULL DEFAULT 0",
+)
+# (name, CREATE INDEX statement). Built CONCURRENTLY so large tables keep
+# accepting writes; an INVALID leftover from an interrupted build is rebuilt.
+RUNTIME_INDEXES = (
+    # _claim_due_company groups due companies by lower(domain).
+    ("ix_companies_lower_domain",
+     "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_companies_lower_domain ON companies (lower(domain))"),
+    # Analysis reuse of an identical posting text.
+    ("ix_job_analyses_source_hash",
+     "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_job_analyses_source_hash ON job_analyses (source_hash)"),
+    # Analysis reuse of an identical description within one feed.
+    ("ix_jobs_feed_description_md5",
+     "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_jobs_feed_description_md5 "
+     "ON jobs (feed_id, md5(description)) WHERE description IS NOT NULL"),
+)
+
+
+def _ensure_concurrent_index(connection, name: str, create_sql: str) -> None:
+    valid = connection.execute(text(
+        "SELECT i.indisvalid FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.relname = :name AND n.nspname = current_schema()"
+    ), {"name": name}).scalar()
+    if valid is False:
+        connection.execute(text(f"DROP INDEX CONCURRENTLY IF EXISTS {name}"))
+    connection.execute(text(create_sql))
+
+
+def ensure_runtime_schema(database_url: str) -> None:
+    """Apply RUNTIME_COLUMNS and RUNTIME_INDEXES idempotently (safe to rerun)."""
+    schema_engine = create_engine(database_url, isolation_level="AUTOCOMMIT")
+    try:
+        with schema_engine.connect() as connection:
+            for statement in RUNTIME_COLUMNS:
+                connection.execute(text(statement))
+            for name, create_sql in RUNTIME_INDEXES:
+                _ensure_concurrent_index(connection, name, create_sql)
+    finally:
+        schema_engine.dispose()
 
 
 engine = create_runtime_engine(DATABASE_URL)

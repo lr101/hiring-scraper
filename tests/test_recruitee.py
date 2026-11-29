@@ -111,12 +111,22 @@ class RecruiteeTests(unittest.TestCase):
                    {'careers_url': 'https://careers.example.org:8443/o/system-engineer'},
                    {'careers_url': 'https://careers.example.org/o/system-engineer#frag'},
                    {'apply_url': 'https://other.example.org/o/system-engineer/c/new'},
-                   {'apply_url': BOARD + '/o/other/c/new'}, {'remote': 'perhaps'}, {'close_at': '2020-01-01'}]
+                   {'apply_url': BOARD + '/o/other/c/new'}, {'remote': 'perhaps'}, {'close_at': 'not-a-date'}]
         for change in changes:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 parse_feed('recruitee', feed(offer(**change)), BOARD)
         with self.assertRaises(ValueError):
             parse_feed('recruitee', feed(offer()), 'https://other.example.org')
+
+    def test_valid_close_at_populates_valid_through_metadata(self):
+        for raw, expected in (
+            ('2026-12-31 23:59:59 UTC', '2026-12-31T23:59:59+00:00'),
+            ('2020-01-01', '2020-01-01'),
+        ):
+            with self.subTest(close_at=raw):
+                parsed = parse_feed('recruitee', feed(offer(close_at=raw)), BOARD)
+                self.assertEqual(len(parsed['jobs']), 1)
+                self.assertEqual(parsed['jobs'][0]['raw_metadata']['valid_through'], expected)
 
     def test_nested_pagination_or_ambiguous_locations_cannot_claim_completeness(self):
         for extra in ('<locations><next_page>2</next_page></locations>',

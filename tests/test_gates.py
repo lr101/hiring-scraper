@@ -554,5 +554,32 @@ class TestReviewRegressions(unittest.TestCase):
                 self.assertEqual(res['eligible'], expected_eligible)
 
 
+class AuthorizationCompletenessTests(unittest.TestCase):
+    def test_eu_member_codes_cover_all_27_states(self):
+        from hiring_scraper.gates.authorization import _EU_MEMBER_CODES
+        self.assertEqual(len(_EU_MEMBER_CODES), 27)
+        self.assertTrue({'PT', 'FI', 'CZ', 'RO', 'GR', 'MT', 'CY', 'LU', 'HR'} <= _EU_MEMBER_CODES)
+
+    def test_authorized_profile_without_a_sponsorship_answer_passes_the_permit_gate(self):
+        text = 'Candidates must hold an existing work permit for Germany.'
+        for sponsorship in (None, False):
+            preferences = {'authorized_to_work': True, 'authorization_country': 'Germany'}
+            if sponsorship is not None:
+                preferences['sponsorship_required'] = sponsorship
+            with self.subTest(sponsorship_required=sponsorship):
+                gates = self._gates(_strong_po_job(description=text), _base_profile(application_preferences=preferences))
+                self.assertTrue(gates['eligible'])
+                self.assertFalse(gates['authorization_review'])
+        needs = _base_profile(application_preferences={
+            'authorized_to_work': True, 'sponsorship_required': True, 'authorization_country': 'Germany'})
+        self.assertTrue(self._gates(_strong_po_job(description=text), needs)['authorization_review'])
+
+    @staticmethod
+    def _gates(job, profile):
+        from hiring_scraper.gates import evaluate_gates
+        from hiring_scraper.matching_v3.score import lightweight_enrichment
+        return evaluate_gates(job, profile, lightweight_enrichment(job))
+
+
 if __name__ == '__main__':
     unittest.main()

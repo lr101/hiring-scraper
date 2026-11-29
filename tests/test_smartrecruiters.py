@@ -163,6 +163,54 @@ class SmartRecruitersTests(unittest.TestCase):
                 with self.subTest(url=url):
                     self.assertEqual(client.get_feed(url)[0]['state'], 'unsupported_api')
 
+    def test_reader_tolerates_total_found_drift_and_paginates_past_eight_pages(self):
+        # 1. Upward drift with one shifted duplicate between page 1 and page 2.
+        page0 = [posting(str(i)) for i in range(100)]
+        page1 = [posting('99')] + [posting(str(i)) for i in range(100, 105)]
+
+        class DriftUpClient:
+            def get_feed(self, url, headers=None):
+                if 'offset=0' in url:
+                    return {'state': 'ok', 'status': 200}, page(page0, offset=0, total=105)
+                return {'state': 'ok', 'status': 200}, page(page1, offset=100, total=106)
+
+        metadata, _ = fetch_feed(DriftUpClient(), 'smartrecruiters', FEED, BOARD)
+        self.assertTrue(metadata['parsed_feed']['complete'])
+        self.assertTrue(metadata['pagination']['total_found_drifted'])
+        self.assertEqual(len(metadata['parsed_feed']['jobs']), 105)
+
+        # 2. Downward drift finishes cleanly on the shorter second page.
+        page1_short = [posting(str(i)) for i in range(100, 102)]
+
+        class DriftDownClient:
+            def get_feed(self, url, headers=None):
+                if 'offset=0' in url:
+                    return {'state': 'ok', 'status': 200}, page(page0, offset=0, total=105)
+                return {'state': 'ok', 'status': 200}, page(page1_short, offset=100, total=102)
+
+        metadata_down, _ = fetch_feed(DriftDownClient(), 'smartrecruiters', FEED, BOARD)
+        self.assertTrue(metadata_down['parsed_feed']['complete'])
+        self.assertTrue(metadata_down['pagination']['total_found_drifted'])
+        self.assertEqual(len(metadata_down['parsed_feed']['jobs']), 102)
+
+        # 3. 12 pages (1,150 jobs) complete past the previous 8-page limit.
+        class TwelvePageClient:
+            def __init__(self):
+                self.requests = 0
+
+            def get_feed(self, url, headers=None):
+                self.requests += 1
+                offset = int(url.split('offset=')[1].split('&')[0])
+                end = min(offset + 100, 1150)
+                rows = [posting(str(i)) for i in range(offset, end)]
+                return {'state': 'ok', 'status': 200}, page(rows, offset=offset, total=1150)
+
+        big_client = TwelvePageClient()
+        big_meta, _ = fetch_feed(big_client, 'smartrecruiters', FEED, BOARD)
+        self.assertTrue(big_meta['parsed_feed']['complete'])
+        self.assertEqual(len(big_meta['parsed_feed']['jobs']), 1150)
+        self.assertEqual(big_client.requests, 12)
+
 
 if __name__ == '__main__':
     unittest.main()
