@@ -252,6 +252,12 @@ try {
   assert.match(settings, /href="#applications">Applications</)
   assert.match(settings, /role="radiogroup" aria-labelledby="theme-heading"/)
   assert.doesNotMatch(settings, /class="eyebrow"/)
+
+  // Before the first progress response the card keeps its loading frame instead of vanishing.
+  const { default: AnalysisProgressCard } = await server.ssrLoadModule('/src/AnalysisProgress.tsx')
+  const pendingTile = renderToStaticMarkup(React.createElement(AnalysisProgressCard, { base: '', profileIds: [1] }))
+  assert.match(pendingTile, /id="matching-status-heading">Matching</)
+  assert.match(pendingTile, /Loading matching progress/)
   console.log('Settings layout assertions passed')
 } finally {
   await server.close()
