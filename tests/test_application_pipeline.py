@@ -931,12 +931,13 @@ class PipelineTests(unittest.TestCase):
         bullets['u-base-bullet'] = {'relevance': 'high', 'text': 'Designed a hands-on workshop with librarians.',
                                     'source': 'cv:work-1:b1'}
         response.model_validate(draft)
-        # Any relevant bullet may be rewritten; its main source stays its own base bullet, and
-        # support may only add profile evidence, never another bullet or the job.
-        medium = deepcopy(draft)
-        medium['entries']['work-1']['bullets']['u-base-bullet']['relevance'] = 'medium'
-        response.model_validate(medium)
-        for key, value in [('relevance', 'low'), ('source', 'cv:work-1:i1'), ('support', ['job'])]:
+        # Any bullet may be rewritten, whatever its relevance; its main source stays its own base
+        # bullet, and support may only add evidence of this entry or the profile, never the job.
+        for relevance in ('medium', 'low'):
+            candidate = deepcopy(draft)
+            candidate['entries']['work-1']['bullets']['u-base-bullet']['relevance'] = relevance
+            response.model_validate(candidate)
+        for key, value in [('source', 'cv:work-1:i1'), ('support', ['job'])]:
             candidate = deepcopy(draft)
             candidate['entries']['work-1']['bullets']['u-base-bullet'][key] = value
             with self.assertRaises(ValidationError):
@@ -988,6 +989,47 @@ class PipelineTests(unittest.TestCase):
         dropped_bullet['entries']['work-1']['bullets'] = {}
         with self.assertRaises(ValidationError):
             response.model_validate(dropped_bullet)
+
+    def test_cv_bullets_can_be_dropped_added_and_merged(self):
+        units = self.inp.base_cv['sections'][1]['entries'][0]['units']
+        units.append({'id': 'u-visit', 'text': 'Surveyed visiting teachers about exhibition access.'})
+        base = CvDocument.model_validate(self.inp.base_cv)
+        _, response, slot_map = pipeline._cv_contract(base)
+        reply = cv_reply()
+        entry = reply['entries']['work-1']
+        entry['order'] = ['u-base-bullet', 'u-visit']
+        # Merge the survey into the workshop bullet and drop it; add two new bullets.
+        entry['bullets']['u-base-bullet']['support'] = ['cv:work-1:b2']
+        entry['bullets']['u-visit'] = {'relevance': 'low', 'drop': True}
+        entry['added'] = [
+            {'text': 'Led workshop sessions for teachers.', 'sources': ['cv:work-1:b2'], 'after': 'start'},
+            {'text': 'Shared survey results with library staff.', 'sources': ['cv:work-1:b2'], 'after': None},
+        ]
+        doc, findings = pipeline._cv_from_slots(reply, response, slot_map, base)
+        units = doc.sections[1].entries[0].units
+        visible = [u for u in units if not u.hidden]
+        self.assertEqual([u.text for u in visible], [
+            'Led workshop sessions for teachers.', 'Designed a public workshop with librarians.',
+            'Shared survey results with library staff.'])
+        self.assertTrue(all(u.origin == 'ai' for u in visible))
+        self.assertEqual(visible[1].sources, ['cv:work-1:b1', 'cv:work-1:b2'])
+        dropped = [u for u in units if u.hidden]
+        self.assertEqual([(u.id, u.origin) for u in dropped], [('u-visit', 'source')])
+        self.assertTrue(any(f.unit_id == 'u-visit' for f in findings))
+        self.assertEqual(len({u.id for u in units}), len(units))
+        # The fallback coverage pass keeps the drop and the additions.
+        before = doc.model_copy(deep=True)
+        self.assertEqual(pipeline._check_cv_coverage(doc, base, restore=True), [])
+        self.assertEqual(doc, before)
+
+    def test_added_cv_bullet_must_cite_evidence_of_its_entry(self):
+        base = CvDocument.model_validate(self.inp.base_cv)
+        _, response, _ = pipeline._cv_contract(base)
+        for sources in ([], ['job'], ['cv:headline']):
+            reply = cv_reply()
+            reply['entries']['work-1']['added'] = [{'text': 'New.', 'sources': sources}]
+            with self.assertRaises(ValidationError):
+                response.model_validate(reply)
 
     def test_auto_apply_requires_untouched_ai_unit_and_no_new_high_finding(self):
         patches = [

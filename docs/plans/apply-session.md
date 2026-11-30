@@ -10,7 +10,8 @@ application link in a headless Chromium on the server. Radius streams the page
 live into the panel. Codex (`codex exec`) does all the filling. There is no
 deterministic prefill. It uses one restricted MCP server with the tools
 `observe`, `fill`, `type_text`, `select_option`, `set_checked`, `click`,
-`upload_file`, `press_key`, `wait` and `finish`. It cannot use the shell, the
+`upload_file`, `press_key`, `wait`, `click_text`, `navigate`, `go_back`, `switch_tab`, `scroll`
+and `finish`. It cannot use the shell, the
 web or its own browser. When Codex finishes, the user reviews the form in the
 live view, edits by clicking and typing, and submits. **Take over** stops Codex.
 **Let Codex continue** resumes from the current page with an optional note.
@@ -19,7 +20,8 @@ Guards, all enforced in the session rather than the prompt:
 
 - Final-submit clicks on a filled form are refused (`is_final_submit`).
 - Enter in a filled text field is refused.
-- While Codex drives, every non-GET navigation is aborted, which catches scripted posts.
+- While Codex drives, non-GET navigations are aborted unless they directly follow an approved
+  click or key (multi-step forms post between steps); this still catches scripted posts.
 - Consent, privacy, terms, talent-pool and marketing choices are refused in both
   directions (`is_consent`).
 - Requests to non-public addresses are always aborted, so there is no SSRF into the deployment network.

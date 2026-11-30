@@ -16,6 +16,8 @@ no historical releases have been reconstructed.
 
 ### Changed
 
+- **Fill application with Codex** can now browse the employer's site to find the real form: it opens links and URLs (`navigate`), clicks elements by their visible text when they have no ref (script links, styled divs), scrolls, goes back and switches tabs. `observe` lists up to 150 links and buttons with application links first, and returns 6000 characters of page text. Multi-step forms that post between steps work: a post right after a click Radius approved is let through, while every other post is still blocked as before. Codex has 25 minutes per run (was 15), and longer `needs_user` notes are no longer cut off.
+- CV tailoring no longer limits how many bullets change. The model may rewrite any bullet (also low-relevance ones), merge bullets of the same entry, add new bullets backed by evidence about that role, and drop bullets. Dropped bullets stay hidden in the CV with a review note, so you can restore them from **Hidden units**.
 - The bundled Codex runtime is now 0.172.0 (was 0.163.0). The image also ships `codex-code-mode-host`, which current Codex releases need to run MCP tools.
 
 ### Changed

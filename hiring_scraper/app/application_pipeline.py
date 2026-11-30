@@ -110,7 +110,17 @@ class _KeepBullet(_Response):
 
 
 class _RewriteBullet(_Text):
-    relevance: Literal['high', 'medium']
+    relevance: Literal['high', 'medium', 'low']
+    keywords: list[str] = Field(default_factory=list)
+
+
+class _DropBullet(_Response):
+    """Leave a base bullet out of this CV; it stays hidden so the applicant can restore it."""
+    relevance: Literal['high', 'medium', 'low']
+    drop: Literal[True]
+
+
+class _AddedBullet(_Text):
     keywords: list[str] = Field(default_factory=list)
 
 
@@ -520,7 +530,7 @@ def cv_format(base: CvDocument) -> dict:
 
 
 def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tuple[list[dict], type[_CvSlots], dict[str, dict[str, tuple[str, Unit]]]]:
-    """Build relevance-gated bullet slots and source-cited profile sentences."""
+    """Build per-entry bullet slots (keep, rewrite, drop, add) and source-cited profile sentences."""
     if evidence is None:
         evidence = build_evidence(base)
     profile_sources = {'cv:headline', 'profile:education', 'profile:certifications'}
@@ -560,6 +570,7 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
             bullet_fields: dict[str, tuple] = {}
             entry_slots: dict[str, tuple[str, Unit]] = {}
             support = tuple(sorted(intros)) + tuple(bullet_support)
+            own_sources = tuple(source for source, _ in bank)
             for bullet_index, (source, unit) in enumerate(bank, 1):
                 entry_slots[unit.id] = (source, unit)
                 item = {'bullet_id': unit.id, 'source': source, 'text': unit.text}
@@ -567,20 +578,28 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
                     item['lead_in'] = unit.lead_in.strip()
                 prompt_bullets.append(item)
                 rewrite_fields: dict = {'source': (Literal[source], ...)}
-                if support:
-                    rewrite_fields['support'] = (list[Literal[support]], Field(default_factory=list))
+                # Other bullets of this entry may be cited too, so two bullets can be merged.
+                bullet_extra = tuple(other for other in own_sources if other != source) + support
+                if bullet_extra:
+                    rewrite_fields['support'] = (list[Literal[bullet_extra]], Field(default_factory=list))
                 rewrite_model = create_model(
                     f'CvRewrite{entry_index}Bullet{bullet_index}', __base__=_RewriteBullet, **rewrite_fields,
                 )
                 bullet_fields[f'b{bullet_index}'] = (
-                    Union[_KeepBullet, rewrite_model], Field(alias=unit.id),
+                    Union[_KeepBullet, rewrite_model, _DropBullet], Field(alias=unit.id),
                 )
             ids = tuple(unit.id for _, unit in bank)
             bullets_model = create_model(f'CvBullets{entry_index}', __base__=_Response, **bullet_fields)
+            added_model = create_model(
+                f'CvAdded{entry_index}', __base__=_AddedBullet,
+                sources=(list[Literal[own_sources + support]], Field(min_length=1)),
+                after=(Literal[ids + ('start',)] | None, None),
+            )
             entry_model = create_model(
                 f'CvEntry{entry_index}', __base__=_Response,
                 order=(list[Literal[ids]], ...),
                 bullets=(bullets_model, ...),
+                added=(list[added_model], Field(default_factory=list)),
             )
             entry_fields[f'e{entry_index}'] = (entry_model, Field(alias=entry.id))
             slot_map[entry.id] = entry_slots
@@ -616,7 +635,13 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
 
 
 def _bullet_coverage(base: Entry, entry: Entry) -> tuple[dict[str, Unit], list[Unit]]:
-    """Assign each output bullet to its primary cited base bullet and exact duplicates."""
+    """Find base bullets no output bullet cites, and the output bullets worth keeping.
+
+    Bullets may be rewritten, merged, split, added or dropped freely: every base source just
+    has to be cited by some bullet, visible or hidden (a dropped bullet stays hidden so the
+    applicant can restore it). A bullet without any citation, or one that cites a project
+    bullet as its main fact but lost its lead-in, is not kept.
+    """
     caption = editorial.study_project_intro(base)
     promoted = caption is not None and any(unit.id == caption.id and not unit.hidden for unit in entry.intro)
     base_bullets = {source: unit for source, unit in entry_bullets(base) if not (promoted and unit is caption)}
@@ -625,20 +650,17 @@ def _bullet_coverage(base: Entry, entry: Entry) -> tuple[dict[str, Unit], list[U
     for unit in entry.units:
         if unit.hidden or not unit_full_text(unit):
             kept.append(unit)
+            for source in unit.sources if unit.hidden else ():
+                missing.pop(source, None)
+            continue
+        if not unit.sources:
             continue
         primary = next((source for source in unit.sources if source in base_bullets), None)
-        if primary is None:
+        if primary is not None and base_bullets[primary].lead_in.strip() and not unit.lead_in.strip():
             continue
-        original = base_bullets[primary]
-        base_text = unit_full_text(original)
-        if original.lead_in.strip() and not unit.lead_in.strip():
-            continue
-        covered = [source for source in unit.sources if source in missing
-                   and unit_full_text(missing[source]).casefold() == base_text.casefold()]
-        if covered:
-            kept.append(unit)
-            for source in covered:
-                missing.pop(source, None)
+        kept.append(unit)
+        for source in unit.sources:
+            missing.pop(source, None)
     return missing, kept
 
 
@@ -656,8 +678,8 @@ def _check_cv_coverage(doc: CvDocument, base: CvDocument, *, restore: bool = Fal
             if missing:
                 issues.append(_ProseIssue(
                     'cv_missing_base_bullet',
-                    f'Entry {entry.id}: give each of these sources a distinct visible bullet with its citation first, '
-                    f'keeping any project lead-in: {", ".join(missing)}.',
+                    f'Entry {entry.id}: keep, rewrite or drop each of these base bullets, keeping any project '
+                    f'lead-in: {", ".join(missing)}.',
                     'review_coverage',
                     'Restored base bullets whose rewrites lacked a distinct citation or project lead-in.',
                     unit_id=next(iter(missing.values())).id,
@@ -665,9 +687,9 @@ def _check_cv_coverage(doc: CvDocument, base: CvDocument, *, restore: bool = Fal
             elif not restore and len(kept) != len(entry.units):
                 issues.append(_ProseIssue(
                     'cv_unmatched_bullet',
-                    f'Entry {entry.id}: use one bullet per base source and cite the corresponding source first.',
+                    f'Entry {entry.id}: cite at least one source for every bullet and keep project lead-ins.',
                     'review_coverage',
-                    'Removed extra rewrites that did not cover a distinct base bullet.',
+                    'Removed bullets without a citation or without their project lead-in.',
                 ))
     return issues
 
@@ -758,9 +780,21 @@ def _cv_from_slots(
                     [bid for bid in entry_reply['order'] if bid in entry_slots] + list(entry_slots),
                 ))
                 built_units: list[Unit] = []
+                dropped: list[Unit] = []
                 for bullet_id in ordered_ids:
                     base_source, base_unit = entry_slots[bullet_id]
                     choice = bullet_choices[bullet_id]
+                    if choice.get('drop'):
+                        dropped.append(base_unit.model_copy(update={
+                            'origin': 'source', 'sources': [base_source], 'hidden': True,
+                        }))
+                        findings.append(_finding(
+                            'cv', 'review_coverage',
+                            'This bullet was left out as less relevant for this posting.',
+                            unit_id=base_unit.id,
+                            suggestion='Show hidden units and restore it if you want to keep it.',
+                        ))
+                        continue
                     if 'text' not in choice:  # kept verbatim, whatever its relevance
                         built_units.append(base_unit.model_copy(update={
                             'origin': 'source',
@@ -780,8 +814,22 @@ def _cv_from_slots(
                         sources=list(dict.fromkeys([choice['source'], *(choice.get('support') or [])]))
                         if changed else [base_source],
                     ))
+                for added in entry_reply.get('added') or []:
+                    text = _plain(added['text'])
+                    if not text:
+                        continue
+                    unit = Unit(id=new_id(('u-' + re.sub(r'[^a-z0-9-]+', '-', entry.id.lower()))[:50] + '-new'), text=text, origin='ai',
+                                sources=list(dict.fromkeys(added['sources'])))
+                    after = added.get('after')
+                    if after == 'start':
+                        position = 0
+                    else:
+                        position = next((index + 1 for index, built in enumerate(built_units)
+                                         if built.id == after), len(built_units))
+                    built_units.insert(position, unit)
                 entry.units = [
                     *built_units,
+                    *dropped,
                     *(unit for unit in entry.units if unit.hidden),
                 ]
         if section.id in skills:
@@ -831,7 +879,7 @@ def keyword_coverage(output: dict, doc: CvDocument) -> dict:
     """Posting terms the model says it used, split by whether the CV text really contains them."""
     used: list[str] = []
     for entry in (output.get('entries') or {}).values():
-        for choice in (entry.get('bullets') or {}).values():
+        for choice in [*(entry.get('bullets') or {}).values(), *(entry.get('added') or [])]:
             used.extend(str(term) for term in choice.get('keywords') or [] if str(term).strip())
     text = _visible_text(doc)
     terms = list(dict.fromkeys(' '.join(term.split()) for term in used))

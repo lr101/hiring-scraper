@@ -14,8 +14,8 @@ _REF = {'type': 'string', 'description': 'Element ref from the latest observe re
 
 TOOLS = [
     {'name': 'observe', 'description': (
-        'Describe the current page: URL, visible text (3500 chars from text_offset) and every visible '
-        'field, button and link with a ref, label, current value, options, required flag and validation '
+        'Describe the current page: URL, visible text (6000 chars from text_offset), open tabs and every '
+        'visible field, button and link with a ref, label, current value, options, required flag and validation '
         'error. Refs change after navigation; call observe again after each step.'),
      'inputSchema': {'type': 'object', 'properties': {
          'text_offset': {'type': 'integer', 'minimum': 0, 'description': 'Read more page text from here.'}}}},
@@ -37,6 +37,25 @@ TOOLS = [
         'Click a button, link, tab or custom dropdown option. Refused for controls that would submit '
         'the application.'),
      'inputSchema': {'type': 'object', 'required': ['ref'], 'properties': {'ref': _REF}}},
+    {'name': 'click_text', 'description': (
+        'Click the visible element whose text matches, e.g. "Jetzt bewerben", when observe lists no ref '
+        'for it (script links, styled divs). Same submit guard as click.'),
+     'inputSchema': {'type': 'object', 'required': ['text'], 'properties': {
+         'text': {'type': 'string'},
+         'exact': {'type': 'boolean', 'description': 'Match the whole text instead of a substring.'}}}},
+    {'name': 'navigate', 'description': (
+        'Open a public http(s) URL in the current tab, e.g. a link href, the careers page or an ATS '
+        'application URL found in the page text.'),
+     'inputSchema': {'type': 'object', 'required': ['url'], 'properties': {'url': {'type': 'string'}}}},
+    {'name': 'go_back', 'description': 'Go back one page in the current tab.',
+     'inputSchema': {'type': 'object', 'properties': {}}},
+    {'name': 'switch_tab', 'description': 'Show and work in another open tab (index from observe.tabs).',
+     'inputSchema': {'type': 'object', 'required': ['index'], 'properties': {'index': {'type': 'integer', 'minimum': 0}}}},
+    {'name': 'scroll', 'description': (
+        'Scroll the page (direction up/down/top/bottom) or scroll an element into view (ref), to load '
+        'lazy content or reveal more fields.'),
+     'inputSchema': {'type': 'object', 'properties': {
+         'direction': {'type': 'string', 'enum': ['up', 'down', 'top', 'bottom']}, 'ref': _REF}}},
     {'name': 'upload_file', 'description': 'Attach one of the applicant\'s prepared PDFs to a file input.',
      'inputSchema': {'type': 'object', 'required': ['ref', 'document'], 'properties': {
          'ref': _REF, 'document': {'type': 'string', 'enum': ['cv', 'cover_letter']}}}},
