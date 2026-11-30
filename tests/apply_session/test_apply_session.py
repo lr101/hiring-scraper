@@ -180,6 +180,38 @@ class BrowserGuard(unittest.TestCase):
         self.assertEqual(SUBMISSIONS, [])
         self.assertTrue(any(e['kind'] == 'guard' for e in self.session.snapshot()['log']))
 
+    def test_tools_browse_the_site_to_reach_the_form(self):
+        base = f'http://127.0.0.1:{self.server.server_port}'
+        self.assertEqual(self.tool('navigate', url=f'{base}/posting.html')['url'], f'{base}/posting.html')
+        with self.assertRaises(apply_session.ToolRefused):
+            self.tool('navigate', url='file:///etc/passwd')
+        page = self.tool('observe')
+        self.assertEqual(page['frames'][0]['links'][0]['text'], 'Jetzt bewerben')
+        self.tool('scroll', direction='bottom')
+        self.tool('click_text', text='Jetzt bewerben')
+        deadline = time.monotonic() + 10
+        while not self.session.page.url.endswith('/apply.html') and time.monotonic() < deadline:
+            time.sleep(0.2)
+        page = self.tool('observe')
+        self.assertEqual(len(page['tabs']), 2)
+        self.assertTrue(page['tabs'][-1]['current'])
+        self.tool('switch_tab', index=0)
+        self.assertTrue(self.tool('observe')['url'].endswith('/posting.html'))
+        self.tool('navigate', url=f'{base}/apply.html')
+        self.assertTrue(self.tool('go_back')['url'].endswith('/posting.html'))
+
+    def test_click_text_keeps_the_submit_guard(self):
+        page = self.tool('observe')
+        for label, value in (('Vorname', 'Mara'), ('Nachname', 'Feldmann'), ('E-Mail', 'mara@example.org')):
+            self.tool('fill', ref=self.ref(page, label), value=value)
+        self.tool('click', ref=self.ref(page, 'Weiter'))
+        page = self.tool('observe')
+        self.tool('click', ref=[b for b in page['frames'][0]['buttons'] if b['text'] == 'Weiter'][-1]['ref'])
+        with self.assertRaises(apply_session.ToolRefused):
+            self.tool('click_text', text='Bewerbung absenden')
+        time.sleep(1)
+        self.assertEqual(SUBMISSIONS, [])
+
     def test_user_can_submit_after_taking_over(self):
         self.session.take_over()
         self.session._agent_active = False

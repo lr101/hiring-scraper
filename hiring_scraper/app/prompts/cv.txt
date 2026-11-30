@@ -46,27 +46,37 @@ Profile
   letter.
 - Used: the sentences fill the base profile's paragraphs in order.
 
-Entries (one slot per base bullet)
+Entries (one slot per base bullet, plus new bullets)
 - Input: ENTRIES gives each base bullet's `bullet_id`, `source` and text, grouped by entry.
 - Return for every bullet: `relevance` (high, medium, low for the posting's targets), and per entry
   the `order` of all `bullet_id`s with the strongest evidence for the core duties first.
-- Rewrite (return `text`, `source`, `support`, `keywords`) every high or medium bullet. Keep
-  (return only `relevance`) low bullets, and a relevant bullet only when it already names its
-  target's key terms in the posting's wording. Each rewrite must add at least one of: a posting key
-  term for work the bullet shows, the result framed for the target duty, or a verified detail
-  from `support`. Swapping synonyms alone is not a rewrite.
+- There is no limit on how many bullets you change, add or remove. For each base bullet choose:
+  - Keep (return only `relevance`) when it already names its target's key terms in the posting's
+    wording.
+  - Rewrite (return `text`, `source`, `support`, `keywords`) whenever that makes it a better fit:
+    add a posting key term for work the bullet shows, frame the result for the target duty, or add
+    a verified detail from `support`. Swapping synonyms alone is not a rewrite.
+  - Drop (return `relevance` and `drop: true`) when the bullet distracts from this posting or its
+    fact is merged into another bullet. Dropped bullets stay hidden in the CV, so the applicant can
+    restore them.
+- `added`: new bullets for this entry, each with `text`, `sources` (this entry's bullet sources,
+  intro, or support evidence about this same role), `keywords` and `after` (the `bullet_id` it
+  follows, "start" to lead the entry, or null for the end). Add one when verified evidence about
+  this role (e.g. `evidence:*`, `skill:*`, an intro fact) shows work the posting asks for that no
+  bullet states yet, or to split a long bullet into two focused ones.
 - `source` is the bullet's own base source and stays its main fact. `support` may add ids of
-  this entry's intro, profile skill evidence (`skill:*`), career evidence (`evidence:*`) or
-  certifications, only when that evidence describes work in this same role or employer. Add a
-  support fact as its own clause or second sentence ("…; dazu …", "…, including …"), never as a
-  cause or result of the bullet's fact. Never merge two base bullets or move facts between
-  entries.
+  this entry's other bullets (to merge them; drop the merged bullet), this entry's intro, profile
+  skill evidence (`skill:*`), career evidence (`evidence:*`) or certifications, only when that
+  evidence describes work in this same role or employer. Add a support fact as its own clause or
+  second sentence ("…; dazu …", "…, including …"), never as a cause or result of the bullet's
+  fact. Never move facts between entries.
 - Preserve the base bullet's actors, tools, numbers, results and substantive details. A rewrite may
   be up to about one and a half times the base length; stay within two pages. Vary opening verbs
   and omit any existing `lead_in` prefix from `text` (the application keeps it).
 - `keywords`: the posting terms (as written in JOB or TARGETS) that your rewrite contains verbatim.
 - Used: kept bullets stay verbatim; rewrites replace their base bullet and cite `source` plus
-  `support`. The application verifies each keyword appears in the text.
+  `support`; new bullets are inserted where `after` says. The application verifies each keyword
+  appears in the text.
 
 Skills
 - Return each skills section's existing `unit_ids` ordered by relevance to the targets; keep

@@ -128,10 +128,12 @@ in-memory registry is authoritative. A CDP screencast feeds JPEG frames to
 clicks, wheel and keys. Codex runs as `codex exec` (`codex_runtime.run_tool_agent`)
 with shell, web and browser features disabled. Its only tools come from
 `apply_mcp.py`, a stdio MCP server that forwards calls over a private Unix socket
-to the session. Tools act by element ref from `observe`. The session logs each
-action and enforces the guards: final-submit controls on a filled form are
-refused, Enter in a filled text field is refused, and non-GET navigations are
-aborted while Codex drives. Requests to non-public addresses are always aborted.
+to the session. Tools act by element ref from `observe`, by visible text
+(`click_text`), or browse the site (`navigate`, `go_back`, `switch_tab`, `scroll`).
+The session logs each action and enforces the guards: final-submit controls on a
+filled form are refused, Enter in a filled text field is refused, and while Codex
+drives, non-GET navigations are aborted unless they directly follow a click or
+key the guard approved (the next tool call closes that window). Requests to non-public addresses are always aborted.
 The request handler reads the profile, documents and cached verified PDFs once;
 the session never touches the database.
 

@@ -7,7 +7,9 @@ its tool calls over a private Unix socket to the session. Every action goes thro
 these tools, so the session can log it and enforce the invariants:
 
 * Radius never submits. ``click`` refuses final-submit controls on a filled form and,
-  while Codex drives, non-GET navigations (classic form posts) are aborted.
+  while Codex drives, non-GET navigations (classic form posts) are aborted unless they
+  directly follow a click or key press the guard approved (multi-step forms post between
+  steps); the next tool call closes that window again.
 * The browser only reaches public hosts (no SSRF into the deployment network).
 * Consent, account creation, passwords and CAPTCHAs are left to the user.
 
@@ -38,7 +40,9 @@ LOG = logging.getLogger(__name__)
 
 MAX_SESSIONS = 2
 IDLE_SECONDS = 20 * 60
-AGENT_SECONDS = 15 * 60
+AGENT_SECONDS = 25 * 60
+POST_AFTER_CLICK_SECONDS = 10
+TEXT_CHUNK = 6000
 VIEWPORT = {'width': 1280, 'height': 860}
 MAX_LOG = 400
 MAX_FIELDS = 220
@@ -131,8 +135,9 @@ _OBSERVE_JS = r"""
 ([prefix, maxFields]) => {
   const clean = (t, n = 160) => (t || '').replace(/\s+/g, ' ').trim().slice(0, n);
   window.__radiusRefs = window.__radiusRefs || 0;
-  const sel = 'input,textarea,select,button,a[href],[role=button],[role=checkbox],[role=radio],' +
-    '[role=combobox],[role=option],[role=switch],[role=tab],[contenteditable=""],[contenteditable=true]';
+  const sel = 'input,textarea,select,button,a,summary,[onclick],[role=button],[role=link],[role=menuitem],' +
+    '[role=checkbox],[role=radio],[role=combobox],[role=option],[role=switch],[role=tab],' +
+    '[contenteditable=""],[contenteditable=true]';
   const shown = (el) => {
     if (el.closest('[hidden],[aria-hidden="true"]')) return false;
     const s = getComputedStyle(el);
@@ -185,11 +190,16 @@ _OBSERVE_JS = r"""
     if (!el.dataset.radiusRef) el.dataset.radiusRef = prefix + (++window.__radiusRefs);
     const ref = el.dataset.radiusRef;
     const role = el.getAttribute('role') || '';
-    const isButton = tag === 'button' || role === 'button' || role === 'tab' ||
-      (tag === 'input' && /^(submit|button|reset|image)$/.test(type));
-    if (tag === 'a' && !role) {
-      if (links.length < 40) links.push({ref, text: clean(el.innerText || el.getAttribute('aria-label') || '', 80),
-                                          href: clean(el.getAttribute('href'), 120)});
+    const href = tag === 'a' ? (el.getAttribute('href') || '').trim() : '';
+    const scriptLink = tag === 'a' && (!href || href === '#' || /^javascript:/i.test(href));
+    const isButton = tag === 'button' || role === 'button' || role === 'tab' || role === 'menuitem' ||
+      (tag === 'input' && /^(submit|button|reset|image)$/.test(type)) || scriptLink ||
+      role === 'link' ||
+      (!/^(input|select|textarea|a)$/.test(tag) && (tag === 'summary' || el.hasAttribute('onclick')));
+    if (tag === 'a' && !role && !scriptLink) {
+      const text = clean(el.innerText || el.getAttribute('aria-label') || el.title || '', 80);
+      if (text || /bewerb|apply|career|karriere|job/i.test(href))
+        links.push({ref, text, href: clean(el.href || href, 200)});
       continue;
     }
     if (isButton) {
@@ -235,12 +245,18 @@ _OBSERVE_JS = r"""
     if (message && (item.value || item.checked || el.dataset.radiusTouched)) item.error = clean(message, 120);
     if (fields.length < maxFields) fields.push(item);
   }
-  return {fields, buttons: buttons.slice(0, 60), links};
+  // Application entry points first, so a long navigation menu never hides them.
+  const key = /bewerb|apply|application|karriere|career|stelle|job|position|kontakt|contact|mailto:/i;
+  const rank = (item) => key.test((item.text || '') + ' ' + (item.href || '')) ? 0 : 1;
+  links.sort((a, b) => rank(a) - rank(b));
+  buttons.sort((a, b) => rank(a) - rank(b));
+  return {fields, buttons: buttons.slice(0, 150), links: links.slice(0, 150)};
 }
 """
 
 _CLICK_INFO_JS = r"""
 (el) => {
+  el = el.closest('button,a,summary,[role=button],[role=link],[role=menuitem],input,[onclick]') || el;
   const scope = el.form || el.closest('form') || document;
   const filled = [...scope.querySelectorAll('input,textarea,select')].filter((f) =>
     !/^(hidden|submit|button|search|checkbox|radio|file)$/i.test(f.type || '') && f.value && f.value.trim()).length;
@@ -278,6 +294,7 @@ class ApplySession:
         self._agent_thread: threading.Thread | None = None
         self._agent_active = False
         self._refs: dict[str, object] = {}
+        self._post_allowed_until = 0.0
         self._folder = Path(tempfile.mkdtemp(prefix='radius-apply-', dir='/tmp' if os.path.isdir('/tmp') else None))
         self._folder.chmod(0o700)
         self.socket_path = str(self._folder / 'tools.sock')
@@ -410,7 +427,8 @@ class ApplySession:
                     self.log('guard', f'Blocked a non-public address: {host}')
                 await route.abort('blockedbyclient')
                 return
-        if self._agent_active and request.is_navigation_request() and request.method != 'GET':
+        if (self._agent_active and request.is_navigation_request() and request.method != 'GET'
+                and time.monotonic() > self._post_allowed_until):
             self.log('guard', 'Blocked a form submission while Codex was in control.')
             await route.abort('blockedbyclient')
             return
@@ -519,13 +537,15 @@ class ApplySession:
 
     async def _tool(self, name: str, args: dict):
         self.touched = time.monotonic()
+        # A post is only allowed as the direct result of the previous approved click or key.
+        self._post_allowed_until = 0.0
         if not self._agent_active:
             raise ToolRefused('The applicant has taken over. Stop and call finish.')
         if name == 'observe':
             return await self._observe(int(args.get('text_offset') or 0))
         if name == 'finish':
             self.summary = str(args.get('summary') or '')[:2000]
-            self.needs_user = [str(item)[:300] for item in (args.get('needs_user') or [])][:30]
+            self.needs_user = [str(item)[:1500] for item in (args.get('needs_user') or [])][:30]
             self._finished = True
             self.log('agent', 'Finished: ' + self.summary)
             return 'Recorded. The applicant will review and submit.'
@@ -539,13 +559,57 @@ class ApplySession:
                 raise ToolRefused('Use a key name such as Enter, Tab, Escape, ArrowDown.')
             if key == 'Enter' and await self._focused_is_final():
                 raise ToolRefused('Enter here could submit the application. Radius never submits; call finish.')
+            self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
             await self.page.keyboard.press(key)
             await self._settle(2500)
             return 'ok'
+        if name == 'navigate':
+            url = str(args.get('url') or '').strip()
+            if not public_url(url):
+                raise ToolRefused('Only public http(s) URLs can be opened.')
+            try:
+                await self.page.goto(url, wait_until='domcontentloaded', timeout=30_000)
+            except Exception as error:  # noqa: BLE001 - report, the page may still be usable
+                self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
+            await self._settle(4000)
+            self.log('click', f'Opened {_preview(url, 120)}')
+            return {'url': self.page.url, 'title': self.page_title}
+        if name == 'go_back':
+            await self.page.go_back(wait_until='domcontentloaded', timeout=20_000)
+            await self._settle(3000)
+            self.log('click', 'Went back')
+            return {'url': self.page.url, 'title': self.page_title}
+        if name == 'switch_tab':
+            pages = [p for p in self.browser_context.pages if not p.is_closed()]
+            index = int(args.get('index') or 0)
+            if not 0 <= index < len(pages):
+                raise ToolRefused(f'There are {len(pages)} tabs (index 0–{len(pages) - 1}).')
+            if pages[index] is not self.page:
+                await pages[index].bring_to_front()
+                await self._attach(pages[index])
+            await self._settle(2000)
+            return {'url': self.page.url, 'title': self.page_title}
+        if name == 'scroll' and not args.get('ref'):
+            direction = str(args.get('direction') or 'down')
+            script = {'top': 'window.scrollTo(0, 0)', 'bottom': 'window.scrollTo(0, document.body.scrollHeight)',
+                      'up': 'window.scrollBy(0, -window.innerHeight * 0.8)'}.get(
+                          direction, 'window.scrollBy(0, window.innerHeight * 0.8)')
+            await self.page.evaluate(script)
+            await self._settle(1500)
+            return 'ok'
+        if name == 'click_text':
+            text = ' '.join(str(args.get('text') or '').split())[:200]
+            if not text:
+                raise ToolRefused('Give the visible text to click.')
+            locator = await self._by_text(text, bool(args.get('exact')))
+            await self._guarded_click(locator, text)
+            return {'url': self.page.url, 'title': self.page_title}
         ref = str(args.get('ref') or '')
         locator = self._locator(ref)
         await locator.scroll_into_view_if_needed(timeout=4000)
         label = await self._label(locator)
+        if name == 'scroll':
+            return 'ok'
         if name == 'fill':
             value = str(args.get('value') if args.get('value') is not None else '')
             await locator.fill(value, timeout=6000)
@@ -575,16 +639,7 @@ class ApplySession:
                 await locator.evaluate('(el, v) => { if (el.checked !== v) (el.labels?.[0] || el).click(); }', checked)
             self.log('fill', f'{label}: {"checked" if checked else "unchecked"}')
         elif name == 'click':
-            info = await locator.evaluate(_CLICK_INFO_JS)
-            if await self._is_choice(locator) and is_consent(await self._full_label(locator)):
-                raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it.')
-            if is_final_submit(info):
-                self.log('guard', f'Stopped before "{_preview(info.get("text") or "submit")}". You submit.')
-                raise ToolRefused('This control would submit the application. Radius never submits. '
-                                  'Make sure everything is filled, then call finish.')
-            await locator.click(timeout=6000)
-            self.log('click', _preview(info.get('text') or label))
-            await self._settle(4000)
+            await self._guarded_click(locator, label)
         elif name == 'upload_file':
             document = str(args.get('document') or '')
             if document not in self.files:
@@ -597,6 +652,42 @@ class ApplySession:
         else:
             raise ToolRefused(f'Unknown tool {name!r}.')
         return await self._field_state(locator)
+
+    async def _guarded_click(self, locator, label):
+        info = await locator.evaluate(_CLICK_INFO_JS)
+        if await self._is_choice(locator) and is_consent(await self._full_label(locator)):
+            raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it.')
+        if is_final_submit(info):
+            self.log('guard', f'Stopped before "{_preview(info.get("text") or "submit")}". You submit.')
+            raise ToolRefused('This control would submit the application. Radius never submits. '
+                              'Make sure everything is filled, then call finish.')
+        # An approved click may post the current step (multi-step forms, "Apply" forms).
+        self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
+        try:
+            await locator.click(timeout=6000)
+        except Exception:  # noqa: BLE001 - overlays or zero-size wrappers; click via the DOM
+            await locator.evaluate('el => el.click()')
+        self.log('click', _preview(info.get('text') or label))
+        await self._settle(4000)
+
+    async def _by_text(self, text: str, exact: bool):
+        """First visible element with ``text`` in any frame of the current page."""
+        for frame in self.page.frames:
+            if frame.is_detached():
+                continue
+            candidates = [frame.get_by_role('button', name=text, exact=exact),
+                          frame.get_by_role('link', name=text, exact=exact),
+                          frame.get_by_text(text, exact=exact)]
+            for candidate in candidates:
+                try:
+                    count = min(await candidate.count(), 10)
+                except Exception:  # noqa: BLE001 - frame navigated away
+                    break
+                for index in range(count):
+                    element = candidate.nth(index)
+                    if await element.is_visible():
+                        return element
+        raise ToolRefused(f'No visible element with text {text!r}. Scroll, observe or try a shorter text.')
 
     async def _focused_is_final(self):
         try:
@@ -664,8 +755,11 @@ class ApplySession:
         except Exception:  # noqa: BLE001
             text = ''
         text = re.sub(r'\n\s*\n+', '\n', text)
-        chunk = text[text_offset:text_offset + 3500]
-        return {'url': page.url, 'title': self.page_title, 'tabs': len(self.browser_context.pages),
+        chunk = text[text_offset:text_offset + TEXT_CHUNK]
+        tabs = []
+        for index, other in enumerate(p for p in self.browser_context.pages if not p.is_closed()):
+            tabs.append({'index': index, 'url': other.url[:200], 'current': other is page})
+        return {'url': page.url, 'title': self.page_title, 'tabs': tabs,
                 'text': chunk, 'text_offset': text_offset, 'text_total': len(text),
                 'frames': frames}
 
@@ -722,15 +816,19 @@ PROMPT = """You fill in a job application form for the applicant in a live brows
 The applicant watches the screen and will review and submit the application themselves.
 
 How to work:
-1. Call `observe` to see the page: its text and every field/button with a `ref`.
-2. If the page is a job posting, find and click the button or link that opens the application form
-   (e.g. "Apply", "Jetzt bewerben"). If it opens a new tab, `observe` follows it.
+1. Call `observe` to see the page: its text, open tabs and every field/button/link with a `ref`.
+2. Get to the real application form. On a posting or careers page, click the button or link that opens
+   it (e.g. "Apply", "Jetzt bewerben", "Online bewerben"). If observe lists no ref for it, use
+   `click_text` with its visible text, `scroll` to reveal it, or `navigate` to its href. Explore the
+   site as needed: follow links to the careers page, the job's detail page or the employer's ATS
+   (Personio, Workday, SuccessFactors, softgarden, …), switch tabs with `switch_tab`, and `go_back` from
+   dead ends. Keep going until you reach the form; do not give up after the first attempt.
 3. Fill every field you have facts for: `fill` for text, `select_option` for <select>, `set_checked`
    for checkboxes/radios, `type_text` for autocomplete/combobox inputs (then `observe` and click the
    matching suggestion), `upload_file` with document "cv" or "cover_letter" for file inputs.
 4. For multi-step forms, fill the step completely, then click "Next"/"Weiter" and continue.
 5. `observe` again after each step to verify values and fix validation errors.
-6. When every step you can complete is done (or you are blocked), call `finish` exactly once.
+6. When every step you can complete is done (or you are truly blocked), call `finish` exactly once.
 
 Hard rules:
 - NEVER submit the application. Do not click "Submit", "Send", "Absenden", "Bewerbung senden" or a final
@@ -741,7 +839,9 @@ Hard rules:
   (Radius refuses it). If one is unticked, list it in `needs_user`.
 - Keep the applicant's own entries: never clear or overwrite a field that already has a value unless it
   shows a validation error or contradicts the facts. When resuming, only fill what is still empty or wrong.
-- Open the application form only once; if it is already open (check `observe`), continue there.
+- If the application form is already open (check `observe`), continue there instead of reopening it.
+- If the employer only accepts email applications, say so in `needs_user` with the address and the
+  documents the posting asks for.
 - Do not create accounts, enter passwords or solve CAPTCHAs. If a login, registration, email code or
   CAPTCHA blocks you, call `finish` and explain it in `needs_user`.
 - Cookie banners: choose the most privacy-preserving option ("only necessary"/"reject"), else accept.
