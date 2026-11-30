@@ -151,5 +151,34 @@ class ReviewHardeningTests(unittest.TestCase):
         self.assertNotEqual(result_hash('v1', payload), result_hash('v2', payload))
 
 
+class P1GroundingAndTrimTests(unittest.TestCase):
+    def test_exact_quote_inside_a_waiver_is_not_a_requirement(self):
+        self.assertIsNone(ground_quote('Python', 'Python is not required'))
+        self.assertIsNone(ground_quote('Python experience', 'No Python experience needed'))
+        self.assertIsNone(ground_quote('SAP-Kenntnisse', 'SAP-Kenntnisse sind nicht erforderlich'))
+        self.assertEqual(ground_quote('Python', 'Strong Python skills'), 'Python')
+        self.assertEqual(ground_quote('Docker', 'Kubernetes required, Docker optional'), 'Docker')
+
+    def test_long_posting_drops_benefits_and_tail_instead_of_the_middle(self):
+        from hiring_scraper.job_analysis import MAX_PROMPT_CHARS
+        duties = [f'Duty number {i} with enough words to fill the prompt budget quickly {"x" * 200}' for i in range(30)]
+        requirements = [f'Requirement number {i} with enough words to fill {"y" * 200}' for i in range(30)]
+        benefits = [f'Benefit number {i} for you {"z" * 200}' for i in range(20)]
+        description = ('Ihre Aufgaben:\n' + '\n'.join(duties) + '\nIhr Profil:\n' + '\n'.join(requirements)
+                       + '\nWir bieten:\n' + '\n'.join(benefits))
+        entries = job_line_entries({'title': 'Engineer', 'description': description})
+        texts = [text for text, _ in entries]
+        self.assertLessEqual(sum(len(text) + 6 for text in texts), MAX_PROMPT_CHARS)
+        self.assertTrue(texts[0].startswith('Job title'))
+        self.assertFalse(any(text.startswith('Benefit number') for text in texts))
+        kept_duties = [text for text in texts if text.startswith('Duty number')]
+        # Lines are kept as one contiguous block from the start (no gap in the middle).
+        self.assertEqual(kept_duties, [text for text in texts if text.startswith('Duty number')])
+        self.assertTrue(any(text.startswith('Duty number 0 ') for text in texts))
+        numbers = [int(text.split()[2]) for text in texts if text.startswith(('Duty number', 'Requirement number'))
+                   and text.startswith('Duty')]
+        self.assertEqual(numbers, list(range(len(numbers))))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+import threading
 from threading import Lock
 from urllib.parse import urlsplit
 
@@ -24,8 +25,11 @@ from hiring_scraper.app.database import (
 )
 from hiring_scraper.app.crawl_ranking import refresh_company_rank, next_company_due, next_feed_due
 from hiring_scraper.app.models import (Company, ConfiguredLocation, Job, JobFeed, JobLocation,
-                                      ScanRun, utcnow)
-from hiring_scraper.app.applications import close_job_applications
+                                      ScanRun, UserProfile, utcnow)
+from hiring_scraper.app.applications import (
+    MISSING_COMPLETE_SCANS_TO_CLOSE, close_job_applications, reopen_job_applications,
+)
+from hiring_scraper.app.board_scope import resolve_german_city_centroid
 from hiring_scraper.app.job_search import (
     ProfileIndexChanged, job_search_signature, refresh_application_matches_for_jobs, replace_job_locations,
 )
@@ -35,11 +39,14 @@ from hiring_scraper.app.feed_schedules import (
 from hiring_scraper.geography import haversine_m
 from hiring_scraper.app.employers import EmployerUpsertDeferred, upsert_job_employer
 from hiring_scraper.app.default_job_feeds import ensure_default_job_feeds
-from hiring_scraper.ats import fetch_feed, parse_feed
+from hiring_scraper.ats import (
+    expected_partial_feed, fetch_feed, lever_page_limit, parse_feed, smartrecruiters_page_limit,
+)
 from hiring_scraper.app.html_feed_rules import feed_company_address, with_company_address
 from hiring_scraper.browser import BROWSER_CLIENT_REQUEST_BUDGET
 from hiring_scraper.http import Client
 from hiring_scraper.crawl_policy import ORIGIN_PACER
+from hiring_scraper.app.worker_lifecycle import LeaseHeartbeat, install_stop_handlers
 
 
 LOG = logging.getLogger("hiring_scraper.worker")
@@ -54,6 +61,31 @@ USER_AGENT = os.getenv("HIRING_USER_AGENT", "HiringScraper/0.2 (public job-feed 
 _ORIGIN_LOCK = Lock()
 _LAST_ORIGIN_REQUEST: dict[str, float] = {}
 PROFILE_INDEX_RETRIES = 3
+# A feed answering 404/410 on this many consecutive scans, spread over at least
+# GONE_FEED_MIN_SPAN_HOURS, is treated as permanently removed and paused so it
+# stops consuming crawl budget. Rediscovery or a manual resume re-enables it.
+GONE_FEED_CONSECUTIVE_SCANS = max(2, int(os.getenv("GONE_FEED_CONSECUTIVE_SCANS", "6")))
+GONE_FEED_MIN_SPAN_HOURS = max(0.0, float(os.getenv("GONE_FEED_MIN_SPAN_HOURS", "72")))
+GONE_HTTP_STATUSES = frozenset({404, 410})
+# Renew a running scan's lease this often, well inside LEASE_MINUTES, so slow
+# multi-page ATS or browser crawls keep their claim.
+LEASE_HEARTBEAT_SECONDS = max(10.0, LEASE_MINUTES * 60 / 3)
+# Set by SIGTERM/SIGINT: finish the current scan, then exit.
+STOP = threading.Event()
+
+
+def _renew_feed_lease(feed_id: int, run_id: int, source_revision: int) -> bool:
+    """Extend a live scan's lease; False once this scan no longer owns the feed."""
+    now = utcnow()
+    with SessionLocal.begin() as session:
+        running = select(ScanRun.id).where(
+            ScanRun.id == run_id, ScanRun.feed_id == feed_id, ScanRun.status == "running")
+        result = session.execute(update(JobFeed).where(
+            JobFeed.id == feed_id, JobFeed.source_revision == source_revision,
+            JobFeed.lease_until.is_not(None), running.exists(),
+        ).values(lease_until=now + timedelta(minutes=LEASE_MINUTES))
+            .execution_options(synchronize_session=False))
+        return bool(result.rowcount)
 
 
 def _claim_due_feed() -> tuple[int, int, int, dict | None] | None:
@@ -113,12 +145,15 @@ def _claim_due_feed() -> tuple[int, int, int, dict | None] | None:
 def _pace_origin(url: str) -> None:
     parts = urlsplit(url)
     origin = f"{parts.scheme}://{parts.netloc.lower()}"
+    # Reserve this origin's next slot under the lock, then sleep outside it so
+    # pacing one slow origin never stalls requests to unrelated origins.
     with _ORIGIN_LOCK:
         now = time.monotonic()
-        wait = REQUEST_DELAY_SECONDS - (now - _LAST_ORIGIN_REQUEST.get(origin, 0.0))
-        if wait > 0:
-            time.sleep(wait)
-        _LAST_ORIGIN_REQUEST[origin] = time.monotonic()
+        slot = max(now, _LAST_ORIGIN_REQUEST.get(origin, float("-inf")) + REQUEST_DELAY_SECONDS)
+        _LAST_ORIGIN_REQUEST[origin] = slot
+    wait = slot - now
+    if wait > 0:
+        time.sleep(wait)
 
 
 def _retry_after(value: str | None, now: datetime) -> datetime | None:
@@ -150,7 +185,8 @@ def _request(feed: JobFeed, search_scope: dict | None = None,
     if feed.provider == "arbeitsagentur":
         return _request_arbeitsagentur(feed, search_scope, run_id=run_id)
     max_requests = (BROWSER_CLIENT_REQUEST_BUDGET if feed.provider == "browser_html" else
-                    10 if feed.provider == "lever" else 8)
+                    max(10, lever_page_limit()) if feed.provider == "lever" else
+                    max(8, smartrecruiters_page_limit()) if feed.provider == "smartrecruiters" else 8)
     client = Client(CAPTURE_DIR, persist_captures=False, timeout=20, delay=REQUEST_DELAY_SECONDS, origin_pacer=ORIGIN_PACER,
                     max_requests=max_requests, user_agent=USER_AGENT)
     headers = {}
@@ -189,7 +225,7 @@ def _heartbeat_adapter_feed(feed: JobFeed, run_id: int | None) -> None:
 def _request_arbeitsagentur(feed: JobFeed, search_scope: dict | None = None,
                            *, run_id: int | None = None) -> tuple[dict, bytes]:
     """Capture a bounded BA Jobsuche query as an ordinary scheduled feed scan."""
-    from hiring_scraper.regional import DEFAULT_TERMS, acquire
+    from hiring_scraper.regional import acquire
 
     source_config = feed.source_config if isinstance(feed.source_config, dict) else {}
     scope = search_scope if isinstance(search_scope, dict) else {}
@@ -207,7 +243,7 @@ def _request_arbeitsagentur(feed: JobFeed, search_scope: dict | None = None,
             capture_dir,
             city=city,
             radius_km=radius_km,
-            terms=source_config.get("terms") or DEFAULT_TERMS,
+            terms=_arbeitsagentur_terms(source_config),
             max_pages=2,
             page_size=100,
             max_details=50,
@@ -247,6 +283,15 @@ def _request_arbeitsagentur(feed: JobFeed, search_scope: dict | None = None,
         return ({"state": "bot_challenge", "status": None,
                  "error": "The source returned a bot or CAPTCHA challenge."}, snapshot_bytes)
     capture_state = manifest.get("state")
+    if capture_state == "throttled":
+        if not jobs:
+            # Reschedule after the source's Retry-After instead of a fixed backoff.
+            retry_after = manifest.get("retry_after_seconds")
+            return ({"state": "http_error", "status": 429,
+                     "retry_after": str(int(max(1, float(retry_after)))) if retry_after is not None else None,
+                     "error": "The source rate-limited this search."}, snapshot_bytes)
+        # Summaries captured before the throttle remain useful observations.
+        capture_state = "partial"
     complete_capture = capture_state == "complete_selected_search"
     # A bounded or truncated capture still contains useful observations. Keep
     # it as a rolling window so the scope queue can advance, while the false
@@ -256,6 +301,39 @@ def _request_arbeitsagentur(feed: JobFeed, search_scope: dict | None = None,
              "parsed_feed": {"jobs": jobs, "complete": False, "windowed": windowed_capture},
              "pagination": {"complete": complete_capture, "state": capture_state,
                             "search_scope": scope_type or "country"}}, snapshot_bytes)
+
+
+def _profile_role_lists() -> list:
+    """Target-role lists of every profile, desired roles before secondary ones."""
+    with SessionLocal() as session:
+        preferences = session.scalars(select(UserProfile.preferences).order_by(UserProfile.id)).all()
+    desired, secondary = [], []
+    for item in preferences:
+        if not isinstance(item, dict):
+            continue
+        desired.append(item.get("desired_roles"))
+        secondary.append(item.get("secondary_roles"))
+        localized = item.get("localized_content")
+        for content in (localized.values() if isinstance(localized, dict) else ()):
+            if isinstance(content, dict):
+                desired.append(content.get("desired_roles"))
+                secondary.append(content.get("secondary_roles"))
+    return desired + secondary
+
+
+def _arbeitsagentur_terms(source_config: dict) -> tuple[str, ...]:
+    """Explicit feed terms, else profile target roles, else the default terms."""
+    from hiring_scraper.regional import DEFAULT_TERMS, profile_search_terms
+
+    configured = source_config.get("terms")
+    if configured:
+        return tuple(configured)
+    try:
+        role_lists = _profile_role_lists()
+    except (DBAPIError, DatabasePoolTimeout):
+        LOG.warning("Could not read profile roles for BA search terms; using defaults", exc_info=True)
+        return DEFAULT_TERMS
+    return profile_search_terms(role_lists, default=DEFAULT_TERMS)
 
 
 def _matches_location_filter(job_data: dict, location_filter: dict) -> bool:
@@ -303,13 +381,24 @@ def _title_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
 
 
+def _previous_jobs(feed_id: int, external_ids: list[str]) -> dict[str, Job]:
+    """Load only the existing rows a feed response refers to, with locations."""
+    wanted = sorted({value for value in external_ids if value})
+    if not wanted:
+        return {}
+    with SessionLocal() as session:
+        rows = session.scalars(select(Job).options(selectinload(Job.locations)).where(
+            Job.feed_id == feed_id, Job.external_id.in_(wanted))).all()
+        return {job.external_id: job for job in rows}
+
+
 def _enrich_default_rss_jobs(client: Client, feed: JobFeed, jobs: list[dict]) -> None:
     """Read a few linked posting pages for employer and structured job evidence."""
     from hiring_scraper.app.employers import hiring_organization
     from hiring_scraper.app.board_scope import canonical_vacancy_url
     from hiring_scraper.html_jobs import extract_html_jobs
 
-    previous = {job.external_id: job for job in feed.jobs}
+    previous = _previous_jobs(feed.id, [str(data.get("id") or "") for data in jobs])
     crawled = 0
     for data in jobs:
         raw = data.get("raw_metadata")
@@ -410,11 +499,10 @@ def _location_rows(job_data: dict, existing: list[JobLocation]) -> list[dict]:
         if latitude is None and old:
             latitude, longitude = old.latitude, old.longitude
             precision, country = old.precision, old.country_code
-        normalized = label.casefold().strip()
-        if normalized in {"karlsruhe", "karlsruhe, deutschland", "karlsruhe, germany"} and latitude is None:
-            latitude, longitude, precision, country = 49.0068705, 8.4034195, "city_centroid", "de"
-        elif normalized in {"berlin", "berlin, deutschland", "berlin, germany"} and latitude is None:
-            latitude, longitude, precision, country = 52.5200, 13.4050, "city_centroid", "de"
+        if latitude is None:
+            centroid = resolve_german_city_centroid(label, country)
+            if centroid is not None:
+                latitude, longitude, precision, country = centroid[0], centroid[1], "city_centroid", country or "de"
         rows.append({"label": label, "latitude": latitude, "longitude": longitude,
                      "precision": precision, "country_code": country})
     return rows
@@ -434,6 +522,54 @@ def _set_failure(feed: JobFeed, run: ScanRun, status: str, metadata: dict, error
     run.status = status
     run.http_status = metadata.get("status")
     run.error = error[:2000]
+
+
+def _aware_utc(value: datetime | None) -> datetime | None:
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _feed_is_gone(session, feed: JobFeed, run: ScanRun, status: int | None, now: datetime) -> bool:
+    """Return whether the feed has answered 404/410 on enough consecutive scans.
+
+    Only runs that reached the origin (an HTTP status was recorded) count, so a
+    network outage or a stale-source discard neither proves nor resets "gone".
+    """
+    if status not in GONE_HTTP_STATUSES:
+        return False
+    previous = session.execute(
+        select(ScanRun.http_status, ScanRun.started_at)
+        .where(ScanRun.feed_id == feed.id, ScanRun.id != run.id,
+               ScanRun.status != "running", ScanRun.http_status.is_not(None))
+        .order_by(ScanRun.id.desc())
+        .limit(GONE_FEED_CONSECUTIVE_SCANS - 1)
+    ).all()
+    if len(previous) < GONE_FEED_CONSECUTIVE_SCANS - 1:
+        return False
+    if any(row.http_status not in GONE_HTTP_STATUSES for row in previous):
+        return False
+    starts = [_aware_utc(row.started_at) for row in previous if row.started_at is not None]
+    if not starts:
+        return GONE_FEED_MIN_SPAN_HOURS <= 0
+    return now - min(starts) >= timedelta(hours=GONE_FEED_MIN_SPAN_HOURS)
+
+
+def _pause_gone_feed(feed: JobFeed, run: ScanRun, status: int | None, now: datetime) -> None:
+    detail = (f"Feed answered HTTP {status} on {GONE_FEED_CONSECUTIVE_SCANS} consecutive scans; "
+              "paused as permanently gone. Rediscovery or a manual resume re-enables it.")
+    feed.enabled = False
+    feed.status = "gone"
+    feed.last_error = detail
+    feed.next_scan_at = None
+    feed.lease_until = None
+    feed.pending_search_scopes = []
+    run.finished_at = now
+    run.status = "gone"
+    run.http_status = status
+    run.error = detail
+    LOG.warning("Paused gone feed id=%s url=%s after %s consecutive HTTP %s responses",
+                feed.id, feed.feed_url, GONE_FEED_CONSECUTIVE_SCANS, status)
 
 
 def _schedule_career_revisit(company: Company, now: datetime) -> None:
@@ -554,12 +690,16 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
 
         if state == "not_modified" or status == 304:
             feed.last_checked_at = now
+            # An unchanged response is a healthy scan: reset the failure streak so
+            # a later transient error starts from the shortest backoff again.
+            feed.attempt_count = 0
             if feed.status != "incomplete":
                 feed.last_error = None
             refresh_company_rank(session, feed.company, now,
                                  {'complete': True, 'status': 'complete_empty'}
                                  if feed.status == 'complete_empty' else None)
-            due = (_backoff(1, incomplete=True) if feed.status == "incomplete" else
+            expected_partial = expected_partial_feed(feed.provider, feed.board_url or feed.feed_url)
+            due = (_backoff(1, incomplete=True) if feed.status == "incomplete" and not expected_partial else
                    next_feed_due(feed.company, feed, now))
             feed.next_scan_at = _next_scan_after_success(session, feed, due, now, run.search_scope)
             _schedule_career_revisit(feed.company, now)
@@ -583,7 +723,11 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             else:
                 failure_status = "failed"
             detail = metadata.get("error") or state or f"HTTP {status}"
-            _requeue_search_scope(feed, run, _backoff(1, incomplete=True))
+            if feed.provider != "arbeitsagentur" and _feed_is_gone(session, feed, run, status, now):
+                _pause_gone_feed(feed, run, status, now)
+                return
+            _requeue_search_scope(feed, run, _retry_after(metadata.get("retry_after"), now)
+                                  or _backoff(1, incomplete=True))
             _set_failure(feed, run, failure_status, metadata, detail)
             return
 
@@ -599,12 +743,15 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
                     # Several explicitly linked postings can share one XML feed.
                     # Preserve every authorized scope without admitting group jobs.
                     authorized = {scope[1]}
-                    for existing in session.scalars(select(Job).where(Job.feed_id == feed.id)).all():
-                        marker = (existing.raw_metadata or {}).get('personio_posting_scope')
-                        if marker == existing.external_id and re.fullmatch(r'\d+', marker):
+                    # Only identity columns are needed; full rows load once below.
+                    for external_id, raw_metadata in session.execute(select(
+                            Job.external_id, Job.raw_metadata).where(Job.feed_id == feed.id)).all():
+                        marker = (raw_metadata or {}).get('personio_posting_scope')
+                        if isinstance(marker, str) and marker == external_id and re.fullmatch(r'\d+', marker):
                             authorized.add(marker)
                     parsed = parse_feed('personio', body, f'{parts.scheme}://{parts.netloc}')
-                    parsed = {'jobs':[job for job in parsed['jobs'] if job['id'] in authorized], 'complete':False}
+                    parsed = {'jobs':[job for job in parsed['jobs'] if job['id'] in authorized], 'complete':False,
+                              'expected_partial': True}
                     for job in parsed['jobs']:
                         job.setdefault('raw_metadata', {})['personio_posting_scope'] = job['id']
                 else:
@@ -633,10 +780,19 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             complete = False
             windowed = True
         successful = complete or windowed
-        if not successful:
+        # Some sources only ever expose a capped or scoped selection. Retrying
+        # them hourly cannot make them complete, so they follow the ranked
+        # cadence like a successful scan while still never closing absent jobs.
+        expected_partial = not successful and feed.provider != "arbeitsagentur" and bool(
+            parsed.get("expected_partial") or
+            expected_partial_feed(feed.provider, feed.board_url or feed.feed_url))
+        if not successful and not expected_partial:
             _requeue_search_scope(feed, run, _backoff(1, incomplete=True))
         current = {job.external_id: job for job in session.scalars(
             select(Job).where(Job.feed_id == feed.id).options(selectinload(Job.locations))).all()}
+        # A posting whose id moved to its dedicated URL keeps its stored row.
+        from hiring_scraper.html_jobs import adopt_legacy_external_ids
+        adopt_legacy_external_ids(current, incoming)
         # Employer/new-row upserts can flush before the entire feed is staged.
         # Reserve the full existing source/owner union in ascending order first.
         from hiring_scraper.app.models import reserve_job_source_rows
@@ -644,6 +800,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
         seen = set()
         touched_jobs: set[Job] = set()
         closed_jobs: set[Job] = set()
+        reopened_closed_at: dict[Job, datetime | None] = {}
         company_address = feed_company_address(session, feed, incoming)
         for data in incoming:
             if (feed.provider == "rss" and not data.get("locations")
@@ -665,6 +822,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             seen.add(external_id)
             job = current.get(external_id)
             created = job is None
+            was_closed = False
             if created:
                 job = Job(feed_id=feed.id, external_id=external_id, title=data["title"], url=data["url"],
                           first_seen_at=now, last_seen_at=now)
@@ -673,6 +831,10 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
                 old_locations = []
             else:
                 old_locations = list(job.locations)
+                if not job.is_active:
+                    was_closed = True
+                    reopened_closed_at[job] = job.closed_at
+                    job.first_seen_at = now
             before_signature = None if created else job_search_signature(job)
             data = preserve_verified_detail(job, data)
             job.title = data["title"]
@@ -698,7 +860,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             job.missing_complete_scans = 0
             job.closed_at = None
             replace_job_locations(job, _location_rows(data, old_locations))
-            if created or job_search_signature(job) != before_signature:
+            if created or was_closed or job_search_signature(job) != before_signature:
                 touched_jobs.add(job)
 
         if complete:
@@ -706,9 +868,11 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
                 if external_id in seen:
                     continue
                 job.missing_complete_scans += 1
-                # A complete listing confirms removal immediately. Preserve the
-                # original closure time on subsequent scans of the same source.
-                if job.is_active:
+                # Require consecutive complete-scan misses before closing so a
+                # single transient upstream hiccup does not silently close active
+                # postings or discard user applications. Preserve the original
+                # closure time on subsequent scans of the same source.
+                if job.is_active and job.missing_complete_scans >= MISSING_COMPLETE_SCANS_TO_CLOSE:
                     job.is_active = False
                     job.closed_at = now
                     closed_jobs.add(job)
@@ -718,7 +882,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
         feed.status = (("parsed" if incoming else "complete_empty") if complete else
                        ("windowed" if incoming else "windowed_empty") if windowed else "incomplete") if feed.enabled else "paused"
         feed.last_checked_at = now
-        feed.last_error = None if successful else (
+        feed.last_error = None if successful or expected_partial else (
             (metadata.get("pagination") or {}).get("error") or
             "Feed returned a partial page. No jobs were closed.")
         feed.attempt_count = 0
@@ -728,11 +892,16 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
         session.flush()
         touched_job_ids = {job.id for job in touched_jobs if job.id is not None}
         closed_job_ids = {job.id for job in closed_jobs if job.id is not None}
+        reopened_by_id = {
+            job.id: old_closed_at
+            for job, old_closed_at in reopened_closed_at.items()
+            if job.id is not None
+        }
         refresh_company_rank(session, feed.company, now,
                              {'complete': True, 'status': 'complete_empty'} if complete and not incoming else None)
-        due = (next_feed_due(feed.company, feed, now) if successful else
+        due = (next_feed_due(feed.company, feed, now) if successful or expected_partial else
                _backoff(1, incomplete=True))
-        if successful:
+        if successful or expected_partial:
             feed.next_scan_at = _next_scan_after_success(session, feed, due, now, run.search_scope)
         elif feed.provider == "arbeitsagentur":
             # Keep other due locations moving while this failed scope waits
@@ -740,7 +909,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             feed.next_scan_at = next_scope_due(feed.pending_search_scopes, now) if feed.enabled else None
         else:
             feed.next_scan_at = due if feed.enabled else None
-        if successful:
+        if successful or expected_partial:
             _schedule_career_revisit(feed.company, now)
         run.finished_at = now
         run.status = feed.status
@@ -750,10 +919,15 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
         session.flush()
         if touched_job_ids:
             session.flush()
+            def _sync_application_lifecycle(publish_session) -> None:
+                if closed_job_ids:
+                    close_job_applications(publish_session, closed_job_ids, now)
+                if reopened_by_id:
+                    reopen_job_applications(publish_session, reopened_by_id, now)
+
             refresh_application_matches_for_jobs(
                 session, touched_job_ids,
-                before_publish=(lambda publish_session: close_job_applications(
-                    publish_session, closed_job_ids, now)) if closed_job_ids else None,
+                before_publish=_sync_application_lifecycle if (closed_job_ids or reopened_by_id) else None,
             )
 
 
@@ -827,9 +1001,10 @@ def scan_once() -> bool:
         return False
     feed_id, run_id, source_revision, search_scope = claimed
     with SessionLocal() as session:
+        # Job rows are loaded once, inside the persistence transaction. Only the
+        # default RSS enrichment needs previous rows, and it loads matching ids.
         feed = session.scalars(select(JobFeed).options(
             selectinload(JobFeed.company),
-            selectinload(JobFeed.jobs).selectinload(Job.locations),
         ).where(JobFeed.id == feed_id)).first()
     if feed is None:
         return True
@@ -840,7 +1015,9 @@ def scan_once() -> bool:
         )
         return True
     try:
-        metadata, body = _request(feed, search_scope, run_id=run_id)
+        with LeaseHeartbeat(lambda: _renew_feed_lease(feed_id, run_id, source_revision),
+                            LEASE_HEARTBEAT_SECONDS, name=f"feed-{feed_id}"):
+            metadata, body = _request(feed, search_scope, run_id=run_id)
         retry_transient(
             lambda: _persist_result(feed_id, run_id, metadata, body, source_revision),
             action=f"saving scan result for feed {feed_id}",
@@ -876,11 +1053,11 @@ def scan_once() -> bool:
     return True
 
 
-def main() -> None:
-    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
-                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
+def run_forever(stop: threading.Event | None = None) -> None:
+    """Scan due feeds until ``stop`` is set, finishing the scan in progress."""
+    stop = stop or STOP
     initialized = False
-    while True:
+    while not stop.is_set():
         try:
             if not initialized:
                 added_defaults = ensure_default_job_feeds()
@@ -896,7 +1073,15 @@ def main() -> None:
             log_worker_failure(LOG, 'Feed database cycle failed; backing off before retry', error)
             worked = False
         if not worked:
-            time.sleep(POLL_SECONDS)
+            stop.wait(POLL_SECONDS)
+    LOG.info("feed worker stopped")
+
+
+def main() -> None:
+    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
+                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    install_stop_handlers(STOP, name="feed worker")
+    run_forever(STOP)
 
 
 if __name__ == "__main__":

@@ -239,6 +239,95 @@ def _stable_id(title: str, url: str, *, destination_identity: bool = False) -> s
     return hashlib.sha1(value.encode()).hexdigest()[:20]
 
 
+# Query parameters that name one posting. Generic names need a digit in the value.
+_IDENTITY_PARAM = re.compile(
+    r"^(?:job_?id|jobid|vacancy_?id|posting_?id|stellen_?id|req(?:uisition)?_?id|requisition|offer_?id|"
+    r"ausschreibungs?_?id|anzeigen_?id|job_?ref|jobnr|stellennr|gh_jid|ashby_jid|lever_?id|"
+    r"position_?id|opening_?id)$", re.I)
+_GENERIC_IDENTITY_PARAM = re.compile(r"^(?:id|job|vacancy|posting|stelle|offer|ausschreibung|anzeige)$", re.I)
+_PATH_IDENTITY = re.compile(
+    r"(?:^|[/_.-])\d{3,}(?=[/_.-]|$)|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+_GENERIC_DESTINATION = re.compile(
+    r"/(?:apply|application|bewerb(?:en|ung)|kontakt|contact|login|register)$", re.I)
+
+
+def _dedicated_destination(url: str, page_url: str) -> str | None:
+    """The posting's own address when the URL alone identifies it, without its title.
+
+    A dedicated identity is a posting query parameter (?gh_jid=123), a numeric or
+    UUID path token (/jobs/4711-engineer), or a detail route separate from the
+    page that lists it. A shared listing URL is never dedicated.
+    """
+    try:
+        parts, page = urlsplit(url), urlsplit(page_url)
+    except ValueError:
+        return None
+    host = (parts.hostname or "").casefold()
+    if not host:
+        return None
+    path = parts.path.rstrip("/").casefold() or "/"
+    params = sorted((key.casefold(), value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+                    if value and (_IDENTITY_PARAM.match(key) or
+                                  (_GENERIC_IDENTITY_PARAM.match(key) and re.search(r"\d", value))))
+    if params:
+        return f"{host}{path}?{urlencode(params)}"
+    if path == "/" or _GENERIC_DESTINATION.search(path):
+        return None
+    page_path = page.path.rstrip("/").casefold() or "/"
+    if _PATH_IDENTITY.search(path) or (host, path) != ((page.hostname or "").casefold(), page_path):
+        return f"{host}{path}"
+    return None
+
+
+def _stabilize_ids(jobs: list[dict], page_url: str) -> None:
+    """Key title-derived ids by a dedicated URL so a title edit keeps the posting.
+
+    Only ids that came from ``_stable_id(title, url)`` change; source ids stay.
+    A destination shared by several postings on this page keeps the title-based
+    id. The previous id is kept as ``legacy_external_id`` so stored rows can be
+    re-keyed instead of closed and duplicated.
+    """
+    owners: dict[str, list[dict]] = {}
+    for job in jobs:
+        title, url = job.get("title"), job.get("url")
+        if not isinstance(title, str) or not isinstance(url, str):
+            continue
+        if str(job.get("id") or "") != _stable_id(title, url):
+            continue
+        identity = _dedicated_destination(url, page_url)
+        if identity:
+            owners.setdefault(identity, []).append(job)
+    for identity, owned in owners.items():
+        if len(owned) != 1:
+            continue
+        job = owned[0]
+        legacy = str(job["id"])
+        job["id"] = hashlib.sha1(("url\n" + identity).encode()).hexdigest()[:20]
+        job.setdefault("raw_metadata", {})["legacy_external_id"] = legacy
+
+
+def adopt_legacy_external_ids(current: dict, rows: list[dict]) -> list[tuple[str, str]]:
+    """Re-key stored jobs whose id moved from title-based to URL-based identity.
+
+    ``current`` maps external ids to stored rows (objects with ``external_id``).
+    A row is re-keyed only when its new id is unused, its old id is stored, and
+    no incoming posting still claims the old id. Returns the (old, new) pairs.
+    """
+    incoming = {str(row.get("id")) for row in rows if row.get("id") not in (None, "")}
+    moved = []
+    for row in rows:
+        new_id = str(row.get("id") or "")
+        legacy = (row.get("raw_metadata") or {}).get("legacy_external_id")
+        if (not new_id or not isinstance(legacy, str) or new_id in current or
+                legacy not in current or legacy in incoming):
+            continue
+        job = current.pop(legacy)
+        job.external_id = new_id
+        current[new_id] = job
+        moved.append((legacy, new_id))
+    return moved
+
+
 def _absolute_http(url: str, base: str) -> str | None:
     try:
         target = urljoin(base, url.strip())
@@ -1703,6 +1792,7 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
 
     page_locations = _locations(visible_text)
     jobs = _merge(jobs)
+    _stabilize_ids(jobs, page_url)
     if len(page_locations) == 1:
         page_vacancy = _destination_key(page_url) if _POSTING_QUERY.search(urlsplit(page_url).query) else None
         for job in main_reading(jobs):

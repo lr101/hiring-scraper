@@ -51,31 +51,43 @@ _TITLE_LEVELS: tuple[tuple[int, str, re.Pattern[str]], ...] = (
 _PROFILE_LEVELS = {'student': 0, 'junior': 1, 'senior': 3, 'lead': 4}
 
 
-def title_level(job: dict) -> tuple[int, str, str] | None:
-    """(level, label, quote) of the most accessible career level the title states, or None."""
+def _stated_levels(job: dict) -> list[tuple[int, str, str]]:
+    """Every career level the title (else the seniority field) states, lowest first."""
     for field in ('title', 'seniority'):
         text = _OPTIONAL_LEVEL_RE.sub(' ', str(job.get(field) or ''))
         found = [(level, label, match.group(0)) for level, label, pattern in _TITLE_LEVELS
                  if (match := pattern.search(text))]
         if found:
-            return min(found)
-    return None
+            return sorted(found)
+    return []
+
+
+def title_level(job: dict) -> tuple[int, str, str] | None:
+    """(level, label, quote) of the most accessible career level the title states, or None."""
+    found = _stated_levels(job)
+    return found[0] if found else None
 
 
 def seniority_penalty(job: dict, profile: dict) -> dict[str, Any] | None:
-    """Bounded raw-point deduction for a title level outside the profile's chosen levels."""
+    """Bounded raw-point deduction for a title level outside the profile's chosen levels.
+
+    A title naming several levels ("Junior / Senior Developer") is open to each of them,
+    so it is penalised only when none of them fits, by the closest one."""
     wanted = [_PROFILE_LEVELS[level] for level in profile.get('seniority_levels') or [] if level in _PROFILE_LEVELS]
-    stated = title_level(job)
-    if not wanted or stated is None:
+    stated = _stated_levels(job)
+    if not wanted or not stated:
         return None
-    level, label, quote = stated
     low, high = min(wanted), max(wanted)
-    if level > high:
-        amount = sum(W.SENIORITY_STEP_UP[step] for step in range(high, level))
-    elif level < low:
-        amount = W.SENIORITY_STEP_DOWN * (low - level)
-    else:
+    if any(low <= level <= high for level, _, _ in stated):
         return None
+    above = [row for row in stated if row[0] > high]
+    below = [row for row in stated if row[0] < low]
+    up = sum(W.SENIORITY_STEP_UP[step] for step in range(high, above[0][0])) if above else math.inf
+    down = W.SENIORITY_STEP_DOWN * (low - below[-1][0]) if below else math.inf
+    if up <= down:
+        amount, (_, label, quote) = up, above[0]
+    else:
+        amount, (_, label, quote) = down, below[-1]
     if amount <= 0:
         return None
     return {'signal': 'penalty:seniority', 'amount': amount,
@@ -147,6 +159,9 @@ def local_context(job: dict, profile: dict, gate_result: dict[str, Any]) -> dict
     fully_remote = (not gate_result['location'].get('onsite_evidence')
                     and (job.get('is_remote') is True or job.get('work_arrangement') == 'remote'))
     vote_results = [] if fully_remote else job_city_vote_results(job)
+    # Remote work does not depend on the office's surroundings: the adjustment stays neutral.
+    remote = job.get('is_remote') is True or job.get('work_arrangement') == 'remote'
+
     scoring = [row for row in vote_results if row.get('postal_ballots_included')]
     defaults = profile.get('matching_defaults') or {}
     try:
@@ -156,7 +171,7 @@ def local_context(job: dict, profile: dict, gate_result: dict[str, Any]) -> dict
     average = (round(sum(row['vote_share_percent'] for row in scoring) / len(scoring), 2)
                if scoring else None)
     adjustment = (int(max(-weight, min(weight, round((25 - average) / 25 * weight))))
-                  if average is not None and weight else 0)
+                  if average is not None and weight and not remote else 0)
     return {'city_election_results': vote_results, 'average_afd_vote_share_percent': average,
             'score_adjustment': adjustment, 'weight': weight}
 
@@ -373,6 +388,24 @@ def _unscorable_result(job: dict, profile: dict, enriched: dict, gate_result: di
     }
 
 
+# Journey feedback (``analysis_gate.feedback_score_points``) moves a score by at most this many
+# points: enough to reorder close fits, never enough to change a weak match into a strong one.
+FEEDBACK_MAX_POINTS = 6.0
+FEEDBACK_SIGNAL = 'feedback:journey'
+_POST_CALIBRATION_SIGNALS = frozenset({'local_context:afd_vote_share', FEEDBACK_SIGNAL})
+
+
+def clamp_feedback_points(value) -> float:
+    """``value`` limited to +-``FEEDBACK_MAX_POINTS``; 0.0 for missing or non-finite input."""
+    try:
+        points = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(points):
+        return 0.0
+    return round(max(-FEEDBACK_MAX_POINTS, min(FEEDBACK_MAX_POINTS, points)), 2)
+
+
 def match_job_v3(
     job: dict,
     profile: dict,
@@ -383,7 +416,11 @@ def match_job_v3(
     weights: Mapping[str, float] = W.COMPONENT_WEIGHTS,
     knots: Sequence[tuple[float, float]] | None = None,
     tail_slope: float = W.CALIBRATION_TAIL_SLOPE,
+    feedback_adjustment: float = 0.0,
 ) -> dict[str, Any]:
+    """Explainable v3 match. ``feedback_adjustment`` (score points, from the profile's own
+    Journey decisions) is clamped to ``FEEDBACK_MAX_POINTS`` and added after calibration, so
+    it nudges ties without overriding the evidence; 0.0 leaves the score unchanged."""
     if knots is None:
         # Each evidence provider has its own calibration so scores stay comparable.
         luna = isinstance(evidence, dict) and evidence.get('provider') == 'luna'
@@ -467,8 +504,20 @@ def match_job_v3(
                        f"(weight {local['weight']}, adjustment {local['score_adjustment']:+d})"),
             'job_quote': '', 'profile_source': 'profile.matching_defaults.low_afd_vote_share_weight', 'profile_quote': '',
         })
-    total_raw = round(sum(entry['contribution'] for entry in explanation), 2)
-    score = int(round(calibrate(total_raw, knots, tail_slope)))
+    feedback = clamp_feedback_points(feedback_adjustment)
+    if feedback:
+        explanation.append({
+            'signal': FEEDBACK_SIGNAL, 'contribution': feedback,
+            'detail': (f'Similar to postings you {"progressed" if feedback > 0 else "dismissed"} '
+                       f'in your Journey ({feedback:+.1f})'),
+            'job_quote': '', 'profile_source': 'journey', 'profile_quote': '',
+        })
+    # The optional election and Journey feedback adjustments are applied after calibration, in
+    # plain score points: added before, the steep middle of the calibration curve amplified them.
+    total_raw = round(sum(entry['contribution'] for entry in explanation
+                          if entry['signal'] not in _POST_CALIBRATION_SIGNALS), 2)
+    score = int(round(max(0.0, min(100.0, calibrate(total_raw, knots, tail_slope)
+                                   + local['score_adjustment'] + feedback))))
 
     eligible = bool(gate_result['eligible'])
     conflicts = [item['detail'] for item in gate_result['hard_fails']]

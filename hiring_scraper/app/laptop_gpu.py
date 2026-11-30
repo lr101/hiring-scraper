@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+from http.client import HTTPException
 import os
 import re
 import threading
@@ -96,9 +97,10 @@ def _probe(url: str, model_key: str) -> int | None:
             response.read(4096)
         with urlopen(f'{url}/props', timeout=PROBE_TIMEOUT_SECONDS) as response:
             props = json.loads(response.read(1_000_000))
-    except (OSError, URLError, ValueError):
+    except (OSError, URLError, ValueError, HTTPException):
+        # HTTPException: the laptop reset or dropped the connection mid-response.
         return None
-    if props.get('model_alias') != model_key:
+    if not isinstance(props, dict) or props.get('model_alias') != model_key:
         return None  # Another model answers on this port; never mix its results in.
     try:
         return max(1, int(props.get('total_slots') or 1))

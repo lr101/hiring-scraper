@@ -176,3 +176,82 @@ class RegionalBoundsTests(unittest.TestCase):
         self.assertEqual(result['state'], 'partial')
         self.assertEqual(result['searches'][0]['state'], 'invalid_response')
         self.assertEqual(snapshot['jobs'], [])
+
+
+class RegionalProfileTermsTests(unittest.TestCase):
+    def test_profile_roles_become_bounded_deduplicated_terms(self):
+        from hiring_scraper.regional import DEFAULT_TERMS, profile_search_terms
+        terms = profile_search_terms([['Data Engineer', ' data  engineer ', 'Analytics Lead'],
+                                      None, 'Projektleiter', ['Analytics lead', 42]])
+        self.assertEqual(terms, ('Data Engineer', 'Analytics Lead', 'Projektleiter'))
+        self.assertEqual(profile_search_terms([], default=DEFAULT_TERMS), DEFAULT_TERMS)
+        self.assertEqual(profile_search_terms([[' ', None]]), DEFAULT_TERMS)
+        self.assertEqual(len(profile_search_terms([[f'Role {index}' for index in range(40)]])), 20)
+
+    def test_feed_terms_prefer_configuration_then_profiles_then_defaults(self):
+        from hiring_scraper.app import worker
+        from hiring_scraper.regional import DEFAULT_TERMS
+        with patch.object(worker, '_profile_role_lists', return_value=[['Data Engineer'], ['Analyst']]) as roles:
+            self.assertEqual(worker._arbeitsagentur_terms({'terms': ['Fixed']}), ('Fixed',))
+            roles.assert_not_called()
+            self.assertEqual(worker._arbeitsagentur_terms({}), ('Data Engineer', 'Analyst'))
+        with patch.object(worker, '_profile_role_lists', return_value=[]):
+            self.assertEqual(worker._arbeitsagentur_terms({}), DEFAULT_TERMS)
+
+
+class RegionalThrottleTests(unittest.TestCase):
+    URL = 'https://rest.arbeitsagentur.de/jobboerse/jobsuche-service/pc/v6/jobs?was=Project'
+
+    def test_short_retry_after_is_waited_out(self):
+        sleeps = []
+        transport = ScriptedTransport([({'state': 'http_error', 'status': 429, 'retry_after': '7'}, b''),
+                                       ok({'ergebnisliste': []})])
+        client = RegionalClient(transport, max_requests=5, retries=2, sleep=sleeps.append)
+        record, payload = client.request_json(self.URL)
+        self.assertEqual(record['state'], 'ok')
+        self.assertEqual(payload, {'ergebnisliste': []})
+        self.assertEqual(sleeps, [7.0])
+
+    def test_long_retry_after_or_origin_backoff_stops_without_hammering(self):
+        sleeps = []
+        transport = ScriptedTransport([({'state': 'http_error', 'status': 429, 'retry_after': '120'}, b'')])
+        client = RegionalClient(transport, max_requests=5, retries=2, sleep=sleeps.append)
+        record, payload = client.request_json(self.URL)
+        self.assertIsNone(payload)
+        self.assertEqual(record['state'], 'throttled')
+        self.assertEqual(record['retry_after_seconds'], 120.0)
+        self.assertEqual((sleeps, len(transport.urls)), ([], 1))
+
+    def test_pacer_refusal_spends_no_budget(self):
+        transport = ScriptedTransport([({'state': 'origin_backoff', 'retry_after_seconds': 55.0}, b'')])
+        client = RegionalClient(transport, max_requests=5, retries=2, sleep=lambda _s: None)
+        record, _payload = client.request_json(self.URL)
+        self.assertEqual(record['state'], 'throttled')
+        self.assertEqual(client.used, 0)
+
+    def test_real_client_origin_backoff_after_503_is_respected(self):
+        from hiring_scraper.http import Client, OriginPacer
+        sleeps = []
+        with tempfile.TemporaryDirectory() as directory:
+            transport = Client(Path(directory)/'http', delay=0, max_requests=3, origin_pacer=OriginPacer())
+            client = RegionalClient(transport, max_requests=3, retries=2, sleep=sleeps.append)
+            with patch('hiring_scraper.http.socket.getaddrinfo', return_value=[(2, 1, 6, '', ('1.1.1.1', 443))]), \
+                 patch.object(transport, '_open_pinned_response',
+                              return_value=(503, {'content-type': 'application/json'}, b'busy')) as opened:
+                record, payload = client.request_json(self.URL)
+        self.assertIsNone(payload)
+        self.assertEqual(record['state'], 'throttled')
+        self.assertGreater(record['retry_after_seconds'], 30)
+        self.assertEqual((opened.call_count, sleeps), (1, []))
+
+    def test_throttled_search_stops_remaining_terms_and_keeps_summaries(self):
+        transport = ScriptedTransport([ok({'ergebnisliste': [ROW], 'maxErgebnisse': 1}),
+                                       ({'state': 'http_error', 'status': 429, 'retry_after': '600'}, b'')])
+        client = RegionalClient(transport, max_requests=10, retries=1, sleep=lambda _s: None)
+        with tempfile.TemporaryDirectory() as directory:
+            result = acquire(Path(directory)/'run', terms=['One', 'Two', 'Three'], max_details=0, client=client)
+            snapshot = json.loads((Path(directory)/'run'/'snapshot.json').read_text())
+        self.assertEqual(result['state'], 'throttled')
+        self.assertEqual(result['retry_after_seconds'], 600.0)
+        self.assertEqual(len(transport.urls), 2)
+        self.assertEqual(len(snapshot['jobs']), 1)

@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper.app import discovery_worker, worker
-from hiring_scraper.app.applications import close_job_applications
+from hiring_scraper.app.applications import close_job_applications, reopen_job_applications
 from hiring_scraper.app.models import Base, Company, Job, JobApplication, JobFeed, ScanRun, UserProfile, utcnow
 from tests import pg
 
@@ -34,13 +34,19 @@ class JobClosureTests(unittest.TestCase):
     def scan(self, path, jobs, *, complete=True, state='ok', status=200, body=None):
         if path == 'discovery':
             with self.factory.begin() as session:
+                reopened_closed_at = {}
                 _, touched_job_ids, closed_job_ids = discovery_worker._upsert_jobs(
-                    session, session.get(JobFeed, self.feed_id), jobs, complete, self.now)
+                    session, session.get(JobFeed, self.feed_id), jobs, complete, self.now,
+                    reopened_closed_at=reopened_closed_at)
                 if touched_job_ids:
+                    def _sync(publish_session):
+                        if closed_job_ids:
+                            close_job_applications(publish_session, closed_job_ids, self.now)
+                        if reopened_closed_at:
+                            reopen_job_applications(publish_session, reopened_closed_at, self.now)
                     discovery_worker.refresh_application_matches_for_jobs(
                         session, touched_job_ids,
-                        before_publish=(lambda publish_session: close_job_applications(
-                            publish_session, closed_job_ids, self.now)) if closed_job_ids else None,
+                        before_publish=_sync if (closed_job_ids or reopened_closed_at) else None,
                     )
                 return touched_job_ids
         with self.factory.begin() as session:
@@ -54,12 +60,22 @@ class JobClosureTests(unittest.TestCase):
                 'parsed_feed': {'jobs': jobs, 'complete': complete} if body is None else None}, body or b'')
 
     def assert_closure_lifecycle(self, path, remaining):
+        # First complete-scan miss stays active (grace period for transient hiccups).
+        self.scan(path, remaining)
+        with self.factory() as session:
+            job = session.get(Job, self.job_id)
+            self.assertTrue(job.is_active)
+            self.assertIsNone(job.closed_at)
+            self.assertEqual(job.missing_complete_scans, 1)
+        # Second consecutive complete-scan miss closes the job.
+        self.now += timedelta(hours=6)
+        closed_time = self.now
         self.scan(path, remaining)
         with self.factory() as session:
             job = session.get(Job, self.job_id)
             self.assertFalse(job.is_active)
-            self.assertEqual(job.closed_at.replace(tzinfo=timezone.utc), self.now)
-            self.assertEqual(job.missing_complete_scans, 1)
+            self.assertEqual(job.closed_at.replace(tzinfo=timezone.utc), closed_time)
+            self.assertEqual(job.missing_complete_scans, 2)
             active_urls = set(session.scalars(select(Job.url).where(Job.is_active.is_(True))).all())
             self.assertEqual(active_urls, {row['url'] for row in remaining})
         # Repeated scans must preserve when the job first closed.
@@ -67,23 +83,27 @@ class JobClosureTests(unittest.TestCase):
         self.scan(path, remaining)
         with self.factory() as session:
             self.assertEqual(session.get(Job, self.job_id).closed_at.replace(tzinfo=timezone.utc),
-                             self.now - timedelta(hours=6))
+                             closed_time)
+        # Reopening refreshes first_seen_at so the reopened posting resurfaces.
+        self.now += timedelta(hours=6)
+        reopen_time = self.now
         self.scan(path, [{'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}])
         with self.factory() as session:
             job = session.get(Job, self.job_id)
             self.assertTrue(job.is_active)
             self.assertIsNone(job.closed_at)
             self.assertEqual(job.missing_complete_scans, 0)
+            self.assertEqual(job.first_seen_at.replace(tzinfo=timezone.utc), reopen_time)
             self.assertEqual(session.scalars(select(Job).where(Job.external_id == 'old')).all(), [job])
 
-    def test_feed_scan_closes_missing_job_immediately_and_reopens_same_job(self):
+    def test_feed_scan_closes_missing_job_after_grace_and_reopens_same_job(self):
         self.assert_closure_lifecycle('feed', [
             {'id': 'new', 'title': 'New role', 'url': 'https://example.test/jobs/new'}])
 
     def test_empty_feed_scan_closes_missing_job(self):
         self.assert_closure_lifecycle('feed', [])
 
-    def test_discovery_closes_missing_job_immediately_and_reopens_same_job(self):
+    def test_discovery_closes_missing_job_after_grace_and_reopens_same_job(self):
         self.assert_closure_lifecycle('discovery', [
             {'id': 'new', 'title': 'New role', 'url': 'https://example.test/jobs/new'}])
 
@@ -106,6 +126,14 @@ class JobClosureTests(unittest.TestCase):
             for application in session.scalars(select(JobApplication)):
                 self.assertEqual(application.status, application.profile.name)
                 self.assertIsNone(application.previous_status)
+        # First complete miss does not close applications yet.
+        self.scan(path, [])
+        with self.factory() as session:
+            for application in session.scalars(select(JobApplication)):
+                self.assertEqual(application.status, application.profile.name)
+                self.assertIsNone(application.previous_status)
+        # Second consecutive complete miss closes applications.
+        self.now += timedelta(hours=6)
         self.scan(path, [])
         with self.factory() as session:
             applications = session.scalars(select(JobApplication)).all()
@@ -119,10 +147,12 @@ class JobClosureTests(unittest.TestCase):
         with self.factory() as session:
             for application in session.scalars(select(JobApplication)):
                 self.assertEqual(application.updated_at, timestamps[application.id])
+        # Reopening restores auto-closed/auto-rejected applications to their pre-closure stage.
+        self.now += timedelta(hours=6)
         self.scan(path, [{'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}])
         with self.factory() as session:
             for application in session.scalars(select(JobApplication)):
-                self.assertEqual(application.status, stages[application.profile.name])
+                self.assertEqual(application.status, application.profile.name)
 
     def test_feed_closure_updates_each_profiles_journey(self):
         self.assert_journey_closure('feed')
@@ -143,6 +173,12 @@ class JobClosureTests(unittest.TestCase):
                     self.assertEqual(session.get(JobFeed, self.feed_id).status, 'incomplete')
 
     def test_explicit_empty_html_page_closes_missing_job(self):
+        self.scan('feed', [], body=b'<h1>Careers</h1><p>No open positions at this time.</p>')
+        with self.factory() as session:
+            self.assertTrue(session.get(Job, self.job_id).is_active)
+            self.assertEqual(session.get(Job, self.job_id).missing_complete_scans, 1)
+            self.assertEqual(session.get(JobFeed, self.feed_id).status, 'complete_empty')
+        self.now += timedelta(hours=6)
         self.scan('feed', [], body=b'<h1>Careers</h1><p>No open positions at this time.</p>')
         with self.factory() as session:
             self.assertFalse(session.get(Job, self.job_id).is_active)

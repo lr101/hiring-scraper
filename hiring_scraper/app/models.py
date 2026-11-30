@@ -33,6 +33,8 @@ class Company(Base):
     __table_args__ = (
         UniqueConstraint("source", "source_id", name="uq_company_source_record"),
         Index("ix_companies_latitude_longitude", "latitude", "longitude"),
+        # Discovery groups due companies by lower(domain); see database.RUNTIME_INDEXES.
+        Index("ix_companies_lower_domain", text("lower(domain)")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -225,6 +227,10 @@ class Job(Base):
     __table_args__ = (
         UniqueConstraint("feed_id", "external_id", name="uq_job_feed_external_id"),
         Index("ix_jobs_remote_active", "is_remote", "is_active"),
+        # Analysis reuse looks up identical descriptions within a feed; hashing
+        # keeps the index small and below btree's row-size limit.
+        Index("ix_jobs_feed_description_md5", "feed_id", text("md5(description)"),
+              postgresql_where=text("description IS NOT NULL")),
         Index("ix_jobs_active_id", "id", postgresql_where=text("is_active")),
         Index("ix_jobs_germany_candidate", "is_active", "id", postgresql_where=text("germany_candidate IS TRUE")),
         Index(
@@ -528,7 +534,8 @@ class JobAnalysis(Base):
 
     job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True)
     version: Mapped[str] = mapped_column(String(200), nullable=False)
-    source_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Indexed for identical-text analysis reuse (see database.RUNTIME_INDEXES).
+    source_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     # Identity of this output (version + payload); pair evidence is valid only for the same value.
     result_hash: Mapped[str] = mapped_column(String(64), nullable=False, default='')
     status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)  # ok | stale | failed
@@ -651,6 +658,11 @@ class JobSearchRefresh(Base):
     lease_token: Mapped[str | None] = mapped_column(String(36))
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     prewarm: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    # Consecutive failed refreshes; drives capped exponential retry backoff.
+    # Added by database.ensure_runtime_schema, so a rollback image still starts.
+    failure_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    # A user search is waiting on this refresh; claimed before background prewarm.
+    interactive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
 
 class SemanticSearchDocument(Base):
@@ -690,6 +702,10 @@ class SemanticSearchIndexState(Base):
     model_revision: Mapped[str] = mapped_column(String(128), primary_key=True)
     backfill_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    # Highest id the backfill scan has passed, so a restart resumes there.
+    # Added by database.ensure_runtime_schema (server default only), so a
+    # rollback image still starts and inserts that omit it keep working.
+    backfill_cursor: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
 
 
 class JobSearchResult(Base):

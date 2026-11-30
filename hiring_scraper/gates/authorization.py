@@ -191,8 +191,10 @@ def authorization_jurisdictions(text: str, hit: re.Match) -> frozenset[str]:
     return frozenset(found)
 
 
+# All 27 EU member states.
 _EU_MEMBER_CODES: frozenset[str] = frozenset({
-    'DE', 'AT', 'FR', 'NL', 'ES', 'IT', 'PL', 'BE', 'SE', 'DK', 'IE',
+    'AT', 'BE', 'BG', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES', 'FI', 'FR', 'GR', 'HR', 'HU',
+    'IE', 'IT', 'LT', 'LU', 'LV', 'MT', 'NL', 'PL', 'PT', 'RO', 'SE', 'SI', 'SK',
 })
 
 _SPONSORSHIP_OFFER = re.compile(
@@ -604,7 +606,9 @@ def _evaluate_authorization(
                     )
                 )
 
-                authorized = bool(req_jurs) and authorized_scope and auth_flag is True and spons_req is False
+                # Unset ``sponsorship_required`` with ``authorized_to_work=True`` means no
+                # sponsorship is needed: being authorized already covers the requirement.
+                authorized = bool(req_jurs) and authorized_scope and auth_flag is True and spons_req is not True
                 denied = (not sponsorship_for_req) and denied_scope and auth_flag is False
 
                 prof_quote = (

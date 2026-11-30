@@ -26,6 +26,12 @@ MODES = ('luna', 'local')
 DEFAULT_MODE = 'luna'
 _LEGACY_MODES = {'luna_first': 'luna'}
 CALL_TIMEOUT_SECONDS = 240
+# CV lines that can show an occupational field: the same sources as the local reranker.
+WORK_UNIT_SOURCES = ('cv.', 'experience', 'summary')
+
+
+class LunaContextLimit(ValueError):
+    """The prompt is longer than Luna's context: the posting's own problem, fixed by trimming."""
 
 
 class LunaUnavailable(OSError):
@@ -75,15 +81,31 @@ def status() -> dict:
             'reason': '' if connected else 'Connect ChatGPT below; matching waits until then.'}
 
 
+def usage_limit_percent() -> int | None:
+    """Optional subscription usage ceiling for background Luna scoring (e.g. 90)."""
+    raw = os.getenv('RADIUS_LUNA_USAGE_LIMIT_PERCENT', '').strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    return max(1, min(100, value))
+
+
 def _generate(prompt: str, schema: dict) -> dict:
     """One Luna call. Service problems raise ``LunaUnavailable``; only a prompt that is too
     long for the model is the posting's own failure."""
+    kwargs: dict[str, Any] = {'timeout': CALL_TIMEOUT_SECONDS, 'model': MODEL}
+    limit = usage_limit_percent()
+    if limit is not None:
+        kwargs['usage_limit_percent'] = limit
     try:
-        return codex_runtime.generate(prompt, schema, timeout=CALL_TIMEOUT_SECONDS, model=MODEL)
+        return codex_runtime.generate(prompt, schema, **kwargs)
     except HTTPException as error:
         detail = str(error.detail)
         if 'context limit' in detail:
-            raise ValueError(detail) from None
+            raise LunaContextLimit(detail) from None
         raise LunaUnavailable(detail) from None
 
 
@@ -121,35 +143,53 @@ def evidence_prompt(analysis: dict, title: str, source: dict) -> str:
             'this requirement in a comparable field, and give support = probability (0-1) that it really does. '
             'Use 0-0.1 when no line shows it; do not reward keyword overlap without the actual skill. '
             f'role: the candidate role most like the job title "{title}" and the probability it is the same kind of role. '
-            f'domain: the work CV line that best shows professional background in "{field or "this field"}" '
-            'and its probability. Return JSON only.')
+            f'domain: the work CV line (job, experience or summary) that best shows professional background in '
+            f'"{field or "this field"}" and its probability. Return JSON only.')
 
 
 def evidence_from_reply(reply: dict, analysis: dict, title: str, source: dict) -> dict:
     """Map Luna's answer onto the reranker evidence shape (same refs, quotes and sources)."""
     units, roles = source['units'], source['roles']
-    clamp = lambda value: max(0.0, min(1.0, float(value)))  # noqa: E731
+    def clamp(value) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return max(0.0, min(1.0, number)) if number == number else 0.0
     by_ref = {row.get('ref'): row for row in reply.get('items') or [] if isinstance(row, dict)}
     result: dict[str, Any] = {'items': [], 'role': None, 'domain': None, 'provider': 'luna',
                               'context': _job_context(analysis, clean_text(title))}
     for item in scored_items(analysis):
         row = by_ref.get(item['ref'])
         line = row.get('line') if row else None
-        unit = units[line] if isinstance(line, int) and 0 <= line < len(units) else None
-        result['items'].append({'ref': item['ref'], 'support': clamp(row['support']) if row and unit else 0.0,
+        valid = isinstance(line, int) and not isinstance(line, bool) and 0 <= line < len(units)
+        unit = units[line] if valid else None
+        result['items'].append({'ref': item['ref'], 'support': clamp(row.get('support', 0)) if row and unit else 0.0,
                                 'similarity': None, 'quote': unit['text'][:240] if unit else '',
                                 'source': unit['source'] if unit else ''})
     if roles and title:
-        index = reply.get('role', {}).get('index')
-        role = roles[index] if isinstance(index, int) and 0 <= index < len(roles) else roles[0]
-        result['role'] = {'support': clamp(reply.get('role', {}).get('support', 0)), 'role': role}
+        # An invalid role index cites no role, so it earns no support (never role 0 by default).
+        role_reply = reply.get('role') if isinstance(reply.get('role'), dict) else {}
+        index = role_reply.get('index')
+        valid = isinstance(index, int) and not isinstance(index, bool) and 0 <= index < len(roles)
+        result['role'] = {'support': clamp(role_reply.get('support', 0)) if valid else 0.0,
+                          'role': roles[index] if valid else roles[0]}
     field = '; '.join(part for part in (analysis.get('occupation'), analysis.get('industry')) if part)
-    if field and units:
-        line = reply.get('domain', {}).get('line')
-        unit = units[line] if isinstance(line, int) and 0 <= line < len(units) else units[0]
-        result['domain'] = {'support': clamp(reply.get('domain', {}).get('support', 0)), 'quote': unit['text'][:240],
-                            'source': unit['source'], 'field': field}
+    # Like the local reranker, the field is shown only by work lines (jobs, experience, summary).
+    work_units = [index for index, unit in enumerate(units) if _is_work_unit(unit)]
+    if field and work_units:
+        domain_reply = reply.get('domain') if isinstance(reply.get('domain'), dict) else {}
+        line = domain_reply.get('line')
+        valid = isinstance(line, int) and not isinstance(line, bool) and line in work_units
+        unit = units[line] if valid else units[work_units[0]]
+        result['domain'] = {'support': clamp(domain_reply.get('support', 0)) if valid else 0.0,
+                            'quote': unit['text'][:240] if valid else '',
+                            'source': unit['source'] if valid else '', 'field': field}
     return result
+
+
+def _is_work_unit(unit: dict) -> bool:
+    return str(unit.get('source') or '').startswith(WORK_UNIT_SOURCES)
 
 
 def compute_evidence(analysis: dict, title: str, source: dict) -> dict:

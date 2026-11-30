@@ -195,7 +195,11 @@ class Client:
                     raise ValueError('Corrupt cache capture: '+str(path))
                 self.cache[record['url']] = ({**record,'reused_from':str(path)},body)
 
-    def _open_pinned_response(self, url, addresses, request_headers=None):
+    DEFAULT_MAX_BODY_BYTES = 3_000_000
+    FEED_MAX_BODY_BYTES = 15_000_000
+
+    def _open_pinned_response(self, url, addresses, request_headers=None, max_bytes=None):
+        body_limit = self.DEFAULT_MAX_BODY_BYTES if max_bytes is None else max(1, int(max_bytes))
         parts = urlsplit(url)
         port = parts.port or (443 if parts.scheme == 'https' else 80)
         connection_type = _PinnedHTTPSConnection if parts.scheme == 'https' else _PinnedHTTPConnection
@@ -209,7 +213,7 @@ class Client:
         try:
             connection.request('GET', path, headers=headers)
             response = connection.getresponse()
-            body = response.read(3_000_001)
+            body = response.read(body_limit + 1)
             response_headers = {}
             for name, value in response.getheaders():
                 key = name.casefold()
@@ -219,7 +223,8 @@ class Client:
         finally:
             connection.close()
 
-    def _raw(self, url, request_headers=None):
+    def _raw(self, url, request_headers=None, *, max_bytes=None):
+        body_limit = self.DEFAULT_MAX_BODY_BYTES if max_bytes is None else max(1, int(max_bytes))
         if url in self.cache:
             record, body = self.cache[url]
             if url not in self.used:
@@ -257,7 +262,10 @@ class Client:
             else:
                 time.sleep(max(0, self.last.get(origin,0)+self.delay-time.monotonic()))
             headers = dict(request_headers or {})
-            status, response_headers, body = self._open_pinned_response(url, addresses, headers)
+            if max_bytes is None:
+                status, response_headers, body = self._open_pinned_response(url, addresses, headers)
+            else:
+                status, response_headers, body = self._open_pinned_response(url, addresses, headers, max_bytes=body_limit)
             record.update(status=status, content_type=response_headers.get('content-type',''),
                           etag=response_headers.get('etag'), last_modified=response_headers.get('last-modified'),
                           cf_mitigated=response_headers.get('cf-mitigated'),
@@ -265,7 +273,7 @@ class Client:
                           location=response_headers.get('location'), headers=response_headers,
                           bytes=len(body),
                           state='not_modified' if status==304 else
-                                'body_too_large' if len(body)>3_000_000 else
+                                'body_too_large' if len(body)>body_limit else
                                 'ok' if status==200 else 'http_error')
             if self.origin_pacer is not None and status in {429, 503}:
                 self.origin_pacer.defer(origin, record.get('retry_after'))
@@ -331,7 +339,7 @@ class Client:
         )
         if p.scheme != 'https' or p.username or p.password or p.port not in (None,443) or not allowed:
             return {'url':url,'state':'unsupported_api'},b''
-        record, body = self._raw(url, conditional_headers)
+        record, body = self._raw(url, conditional_headers, max_bytes=self.FEED_MAX_BODY_BYTES)
         if is_bot_challenge(body, record.get('cf_mitigated')):
             return {**record, 'state': 'bot_challenge',
                     'error': 'The source returned a bot or CAPTCHA challenge.',

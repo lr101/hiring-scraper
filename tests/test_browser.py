@@ -185,6 +185,148 @@ class BrowserTransportTests(unittest.TestCase):
         self.assertIn("sandbox", metadata["error"])
         self.assertEqual(body, b"<html></html>")
 
+    def test_blocked_assets_do_not_consume_request_limit_and_browser_is_reused(self):
+        from hiring_scraper import browser as browser_mod
+        page_url = "https://jobs.example/careers"
+        script_url = "https://cdn.example/app.js"
+        html = b"<html><body>Jobs</body></html>"
+
+        class FakeClient:
+            user_agent = "HiringScraper test"
+
+            def __init__(self):
+                self.calls = []
+
+            def get(self, url):
+                return {"state": "ok", "status": 200, "final_url": url}, html
+
+            def _raw(self, url, headers):
+                self.calls.append(url)
+                body = html if url == page_url else b"window.ready = true;"
+                ct = "text/html" if url == page_url else "application/javascript"
+                return {"state": "ok", "status": 200, "headers": {"content-type": ct}}, body
+
+        class Request:
+            def __init__(self, url, resource_type="document"):
+                self.url = url
+                self.resource_type = resource_type
+                self.method = "GET"
+                self.headers = {}
+                self.frame = types.SimpleNamespace(parent_frame=None if resource_type == "document" else object())
+
+            def is_navigation_request(self):
+                return self.resource_type == "document"
+
+        class Route:
+            def __init__(self, request):
+                self.request = request
+                self.aborted = False
+                self.fulfilled = False
+
+            def fulfill(self, **_response):
+                self.fulfilled = True
+
+            def abort(self):
+                self.aborted = True
+
+        state = {"launches": 0, "pages_closed": 0, "contexts_closed": 0, "fail_goto": False}
+
+        class Page:
+            url = page_url
+
+            def route(self, _pattern, handler):
+                self.handler = handler
+
+            def route_web_socket(self, _pattern, handler):
+                self.ws_handler = handler
+
+            def set_default_navigation_timeout(self, _timeout):
+                pass
+
+            def goto(self, _url, **_options):
+                if state["fail_goto"]:
+                    raise RuntimeError("page crashed")
+                self.handler(Route(Request(page_url, "document")))
+                for i in range(50):
+                    r = Route(Request(f"https://cdn.example/img-{i}.png", "image" if i % 2 == 0 else "font"))
+                    self.handler(r)
+                    assert r.aborted
+                s = Route(Request(script_url, "script"))
+                self.handler(s)
+                assert s.fulfilled
+                return types.SimpleNamespace(status=200, headers={"content-type": "text/html"})
+
+            def content(self):
+                return html.decode("utf-8")
+
+            def wait_for_load_state(self, *_args, **_kwargs):
+                pass
+
+            def close(self):
+                state["pages_closed"] += 1
+
+        class Context:
+            def new_page(self):
+                return Page()
+
+            def close(self):
+                state["contexts_closed"] += 1
+
+        class Browser:
+            def is_connected(self):
+                return True
+
+            def new_context(self, **_options):
+                return Context()
+
+            def close(self):
+                pass
+
+        class Chromium:
+            def launch(self, **_options):
+                state["launches"] += 1
+                return Browser()
+
+        class Manager:
+            def __enter__(self):
+                return types.SimpleNamespace(chromium=Chromium())
+
+            def __exit__(self, *_args):
+                return False
+
+        sync_api = types.ModuleType("playwright.sync_api")
+        sync_api.sync_playwright = lambda: Manager()
+        playwright = types.ModuleType("playwright")
+        playwright.__path__ = []
+        client = FakeClient()
+
+        browser_mod.close_browser_pool()
+        try:
+            with patch.dict(sys.modules, {"playwright": playwright, "playwright.sync_api": sync_api}), \
+                    patch("hiring_scraper.browser.os.geteuid", return_value=10001):
+                # 50 blocked assets + 2 real requests must succeed even with request_limit=5.
+                m1, b1 = render_public_page(client, page_url, request_limit=5)
+                m2, b2 = render_public_page(client, page_url, request_limit=5)
+                self.assertEqual(m1["state"], "ok")
+                self.assertEqual(m2["state"], "ok")
+                self.assertEqual(b1, html)
+                self.assertEqual(b2, html)
+                self.assertEqual(m1["browser_requests"], 2)
+                self.assertEqual(state["launches"], 1)
+                self.assertEqual(state["pages_closed"], 2)
+                self.assertEqual(state["contexts_closed"], 2)
+
+                # A crash resets the pooled browser so the next render relaunches cleanly.
+                state["fail_goto"] = True
+                m3, _ = render_public_page(client, page_url, request_limit=5)
+                self.assertEqual(m3["state"], "browser_error")
+                state["fail_goto"] = False
+                m4, _ = render_public_page(client, page_url, request_limit=5)
+                self.assertEqual(m4["state"], "ok")
+                self.assertEqual(state["launches"], 2)
+        finally:
+            browser_mod.close_browser_pool()
+
 
 if __name__ == "__main__":
     unittest.main()

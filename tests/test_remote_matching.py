@@ -55,6 +55,26 @@ class ModeTests(unittest.TestCase):
                 luna.analyse_lines(['Job title: PO'])
         self.assertNotIsInstance(raised.exception, OSError)
 
+    def test_optional_usage_limit_percent_is_forwarded_only_when_set(self):
+        captured = []
+
+        def fake_generate(*args, **kwargs):
+            captured.append(kwargs)
+            return {'analysis': 'OCC Product\nIND Software\nDUTIES\nREQUIREMENTS\nEND'}
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('RADIUS_LUNA_USAGE_LIMIT_PERCENT', None)
+            self.assertIsNone(luna.usage_limit_percent())
+            with mock.patch.object(luna.codex_runtime, 'generate', side_effect=fake_generate):
+                luna.analyse_lines(['Job title: PO'])
+            self.assertNotIn('usage_limit_percent', captured[-1])
+
+        with mock.patch.dict(os.environ, {'RADIUS_LUNA_USAGE_LIMIT_PERCENT': '85'}):
+            self.assertEqual(luna.usage_limit_percent(), 85.0)
+            with mock.patch.object(luna.codex_runtime, 'generate', side_effect=fake_generate):
+                luna.analyse_lines(['Job title: PO'])
+            self.assertEqual(captured[-1].get('usage_limit_percent'), 85.0)
+
 
 ANALYSIS = {'occupation': 'Product management', 'industry': 'Software',
             'duties': [{'text': 'Run discovery interviews'}],
@@ -86,6 +106,26 @@ class EvidenceMappingTests(unittest.TestCase):
         self.assertEqual(evidence['items'][0]['support'], 0.0)
         self.assertEqual(evidence['items'][1]['support'], 0.0)  # r0 missing from the reply
 
+    def test_invalid_role_or_domain_index_gives_no_support_instead_of_index_zero(self):
+        for role, domain in (({'index': 5, 'support': 0.9}, {'line': 7, 'support': 0.9}),
+                             ({'index': True, 'support': 0.9}, {'line': None, 'support': 0.9}),
+                             ({'index': 'x', 'support': 0.9}, {'line': -1, 'support': 0.9})):
+            reply = {'items': [], 'role': role, 'domain': domain}
+            evidence = luna.evidence_from_reply(reply, ANALYSIS, 'Product Owner', SOURCE)
+            self.assertEqual(evidence['role']['support'], 0.0)
+            self.assertEqual(evidence['domain']['support'], 0.0)
+            self.assertEqual(evidence['domain']['quote'], '')
+
+    def test_domain_must_cite_a_work_line_like_the_local_reranker(self):
+        reply = {'items': [], 'role': {'index': 0, 'support': 0.8}, 'domain': {'line': 0, 'support': 0.9}}
+        evidence = luna.evidence_from_reply(reply, ANALYSIS, 'Product Owner', SOURCE)
+        self.assertEqual(evidence['domain']['support'], 0.0)  # line 0 is a skill note, not work
+        reply['domain'] = {'line': 1, 'support': 0.9}
+        evidence = luna.evidence_from_reply(reply, ANALYSIS, 'Product Owner', SOURCE)
+        self.assertEqual((evidence['domain']['support'], evidence['domain']['source']), (0.9, 'cv.experiences[0]'))
+        skills_only = {'units': [SOURCE['units'][0]], 'roles': SOURCE['roles']}
+        self.assertIsNone(luna.evidence_from_reply(reply, ANALYSIS, 'Product Owner', skills_only)['domain'])
+
     def test_prompt_lists_items_cv_lines_and_roles(self):
         prompt = luna.evidence_prompt(ANALYSIS, 'Product Owner', SOURCE)
         self.assertIn('r0 [requirement] Erfahrung in der Koordination von Teams', prompt)
@@ -113,6 +153,34 @@ class WorkerModelSelectionTests(unittest.TestCase):
             self.assertEqual(worker._evidence(ANALYSIS, 'PO', SOURCE, b'', worker.embed, worker.rerank),
                              {'provider': 'luna'})
         local_reranker.assert_not_called()
+
+    def test_luna_prompt_too_long_is_trimmed_and_retried(self):
+        lines = ['Job title: Product Owner'] + [f'Line {index}' for index in range(1, 40)]
+        lines[2] = 'Run discovery interviews'
+        seen = []
+
+        def fake(prompt):
+            seen.append(len(prompt))
+            if len(prompt) > 20:
+                raise luna.LunaContextLimit('The application exceeds the model context limit.')
+            return self.LUNA_OUTPUT
+
+        with mock.patch.object(luna, 'use_luna', return_value=True), \
+                mock.patch.object(luna, 'analyse_lines', side_effect=fake):
+            payload = worker._analyse(lines, ['title'] + ['duty'] * 39, worker.analyse_lines)
+        self.assertEqual(payload['provider'], 'luna')
+        self.assertEqual(payload['lines'], lines)  # Full lines stored; only the prompt was cut.
+        self.assertEqual([row['text'] for row in payload['duties']], ['Run discovery interviews'])
+        self.assertEqual(seen[0], 40)
+        self.assertLessEqual(seen[-1], 20)
+
+    def test_context_limit_is_a_posting_error_not_an_outage(self):
+        from fastapi import HTTPException
+        error = HTTPException(status_code=400, detail='The application exceeds the model context limit.')
+        with mock.patch.object(luna.codex_runtime, 'generate', side_effect=error):
+            with self.assertRaises(luna.LunaContextLimit) as raised:
+                luna.analyse_lines(['Job title: PO'])
+        self.assertNotIsInstance(raised.exception, OSError)
 
     def test_unreachable_luna_raises_os_error_instead_of_falling_back(self):
         # OSError pauses the stage and keeps the job queued (see _Stage.run).

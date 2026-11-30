@@ -2,6 +2,7 @@
 import html
 import hashlib
 import json
+import os
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -9,6 +10,76 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from .description import description_text
+
+SMARTRECRUITERS_PAGE_LIMIT = 25
+LEVER_PAGE_LIMIT = 25
+
+
+def _env_page_limit(name: str, default: int) -> int:
+    raw = os.getenv(name, '').strip()
+    if not raw:
+        return default
+    try:
+        return max(1, min(100, int(raw)))
+    except ValueError:
+        return default
+
+
+def smartrecruiters_page_limit() -> int:
+    return _env_page_limit('SMARTRECRUITERS_PAGE_LIMIT', SMARTRECRUITERS_PAGE_LIMIT)
+
+
+def lever_page_limit() -> int:
+    return _env_page_limit('LEVER_PAGE_LIMIT', LEVER_PAGE_LIMIT)
+
+
+# Providers whose public source only ever exposes a capped or scoped selection.
+# A scan of one can never become "complete", so it follows the ranked crawl
+# cadence instead of an hourly incomplete rescan.
+_SOFTGARDEN_HOST = re.compile(r'[a-z0-9-]+\.softgarden\.(?:io|de)', re.I)
+_SINGLE_REQUEST_HTML_PROVIDERS = frozenset({'schema_org', 'html_jobs', 'external_html', 'rss', 'telekom'})
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def expected_partial_feed(provider, board_url):
+    """Whether a feed is inherently partial (capped endpoint or scoped board)."""
+    if provider == 'telekom':
+        return True
+    try:
+        parts = urlsplit(board_url or '')
+    except (TypeError, ValueError):
+        return False
+    if provider == 'personio':
+        return re.fullmatch(r'/job/\d+/?', parts.path or '') is not None
+    if provider in {'html_jobs', 'external_html', 'browser_html'}:
+        return _SOFTGARDEN_HOST.fullmatch(parts.hostname or '') is not None
+    return False
+
+
+def _get_conditional(client, url, headers):
+    """``client.get`` with validators, following redirects like the client does.
+
+    ``Client.get`` sends no conditional headers, so single-request HTML/RSS feeds
+    re-downloaded unchanged pages on every scan. Validators are sent on every hop
+    because the stored ETag/Last-Modified describe the final resource.
+    """
+    raw = getattr(client, '_raw', None)
+    if not headers or raw is None:
+        return client.get(url)
+    from .challenges import is_bot_challenge
+    chain = []
+    for _ in range(6):
+        record, body = raw(url, headers)
+        chain.append(url)
+        if is_bot_challenge(body, record.get('cf_mitigated')):
+            return {**record, 'state': 'bot_challenge',
+                    'error': 'The source returned a bot or CAPTCHA challenge.',
+                    'final_url': url, 'redirect_chain': chain}, body
+        if record.get('status') in _REDIRECT_STATUSES and record.get('location'):
+            url = urljoin(url, record['location'])
+            continue
+        return {**record, 'final_url': url, 'redirect_chain': chain, 'access_mode': 'public_http'}, body
+    return {'url': url, 'state': 'redirect_limit', 'redirect_chain': chain}, b''
 
 
 def _smartrecruiters_feed_parts(feed_url, board_url):
@@ -38,16 +109,19 @@ def _smartrecruiters_feed_parts(feed_url, board_url):
     return parts, query
 
 
-def _fetch_smartrecruiters_pages(client, feed_url, board_url, first_metadata, first_body, request, parts, query):
+def _fetch_smartrecruiters_pages(client, feed_url, board_url, first_metadata, first_body, request, parts, query,
+                                 *, page_limit: int | None = None):
     """Enumerate public SmartRecruiters offsets within the client request budget."""
+    limit = smartrecruiters_page_limit() if page_limit is None else max(1, int(page_limit))
     metadata = dict(first_metadata)
-    pagination = {'complete': False, 'page_limit': 8, 'pages': [], 'error': None}
+    pagination = {'complete': False, 'page_limit': limit, 'pages': [], 'error': None}
     metadata['pagination'] = pagination
     jobs, seen = [], set()
     current_url, page_meta, page_body = feed_url, first_metadata, first_body
     expected_total = None
+    drifted = False
     offset = 0
-    for page_index in range(pagination['page_limit']):
+    for page_index in range(limit):
         evidence = {key: page_meta[key] for key in ('state', 'status', 'capture') if key in page_meta}
         evidence['url'] = current_url
         pagination['pages'].append(evidence)
@@ -62,7 +136,9 @@ def _fetch_smartrecruiters_pages(client, feed_url, board_url, first_metadata, fi
             if expected_total is None:
                 expected_total = data['totalFound']
             elif data['totalFound'] != expected_total:
-                raise ValueError('SmartRecruiters totalFound changed during pagination')
+                drifted = True
+                expected_total = data['totalFound']
+                pagination['total_found_drifted'] = True
         except (ValueError, TypeError, KeyError) as error:
             pagination['error'] = 'SmartRecruiters schema error: ' + str(error)
             if page_index == 0:
@@ -73,19 +149,23 @@ def _fetch_smartrecruiters_pages(client, feed_url, board_url, first_metadata, fi
         if expected_total > offset and not page_jobs:
             pagination['error'] = 'SmartRecruiters pagination made no progress before totalFound'
             break
-        if any(job['id'] in seen for job in page_jobs):
+        new_jobs = [job for job in page_jobs if job['id'] not in seen]
+        if page_jobs and not new_jobs:
             pagination['error'] = 'SmartRecruiters duplicate IDs or non-progress during offset enumeration'
             break
-        for job in page_jobs:
+        if not drifted and len(new_jobs) != len(page_jobs):
+            pagination['error'] = 'SmartRecruiters duplicate IDs or non-progress during offset enumeration'
+            break
+        for job in new_jobs:
             seen.add(job['id'])
             jobs.append(job)
-        if len(jobs) == expected_total:
+        if offset + len(page_jobs) >= expected_total:
             pagination['complete'] = True
             break
-        if len(jobs) > expected_total:
+        if not drifted and len(jobs) > expected_total:
             pagination['error'] = 'SmartRecruiters returned more jobs than totalFound'
             break
-        if page_index == pagination['page_limit'] - 1:
+        if page_index == limit - 1:
             pagination['error'] = 'SmartRecruiters pagination page cap reached'
             break
         offset += len(page_jobs)
@@ -99,8 +179,8 @@ def _fetch_smartrecruiters_pages(client, feed_url, board_url, first_metadata, fi
     return metadata, first_body
 
 
-def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=None, pace=None):
-    """Read one feed, retaining the first response and bounded Lever scan evidence.
+def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=None, pace=None, page_limit=None):
+    """Read one feed, retaining the first response and bounded pagination evidence.
 
     ``parsed_feed`` carries aggregated jobs without rewriting the raw capture.
     Other providers retain their existing single-response parsing behavior.
@@ -149,8 +229,8 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
         if provider == 'browser_html':
             from .browser import render_public_page
             return render_public_page(client, url)
-        if provider in {'schema_org', 'html_jobs', 'external_html', 'rss', 'telekom'}:
-            return client.get(url)
+        if provider in _SINGLE_REQUEST_HTML_PROVIDERS:
+            return _get_conditional(client, url, headers)
         return client.get_feed(url, headers) if headers else client.get_feed(url)
 
     metadata, body = request(feed_url, conditional_headers)
@@ -158,15 +238,17 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
         if metadata.get('state') != 'ok' or metadata.get('status') == 304:
             return metadata, body
         return _fetch_smartrecruiters_pages(client, feed_url, board_url, metadata, body, request,
-                                             smartrecruiters_parts, smartrecruiters_query)
+                                             smartrecruiters_parts, smartrecruiters_query,
+                                             page_limit=page_limit)
     if provider != 'lever' or metadata.get('state') != 'ok' or metadata.get('status') == 304:
         return metadata, body
+    limit = lever_page_limit() if page_limit is None else max(1, int(page_limit))
     metadata = dict(metadata)
-    pagination = {'complete': False, 'page_limit': 10, 'pages': [], 'error': None}
+    pagination = {'complete': False, 'page_limit': limit, 'pages': [], 'error': None}
     metadata['pagination'] = pagination
     jobs, seen = [], set()
     current_url, page_meta, page_body = feed_url, metadata, body
-    for page_index in range(10):
+    for page_index in range(limit):
         evidence = {key: page_meta[key] for key in ('state', 'status', 'capture') if key in page_meta}
         evidence['url'] = current_url
         pagination['pages'].append(evidence)
@@ -236,7 +318,7 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
         if len(parsed['jobs']) < 100:
             pagination['complete'] = True
             break
-        if page_index == 9:
+        if page_index == limit - 1:
             pagination['error'] = 'Lever pagination page cap reached'
             break
         next_query = {**query, 'skip': str((page_index + 1) * 100)}
@@ -573,8 +655,23 @@ def _parse_recruitee(body, board_url):
         for flag in ('remote', 'hybrid', 'on_site'):
             if values.get(flag, '') not in ('', 'true', 'false'):
                 raise ValueError('Unexpected Recruitee work arrangement flag')
+        close_at_iso = None
         if values.get('close_at'):
-            raise ValueError('Unsupported Recruitee closing-date evidence')
+            close_at_raw = values['close_at']
+            try:
+                if re.fullmatch(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC', close_at_raw):
+                    parsed_close = datetime.strptime(close_at_raw, '%Y-%m-%d %H:%M:%S UTC').replace(tzinfo=timezone.utc)
+                    close_at_iso = parsed_close.isoformat()
+                elif re.fullmatch(r'\d{4}-\d{2}-\d{2}', close_at_raw):
+                    datetime.strptime(close_at_raw, '%Y-%m-%d')
+                    close_at_iso = close_at_raw
+                else:
+                    parsed_close = datetime.fromisoformat(close_at_raw.replace('Z', '+00:00'))
+                    if parsed_close.tzinfo is None:
+                        parsed_close = parsed_close.replace(tzinfo=timezone.utc)
+                    close_at_iso = parsed_close.isoformat()
+            except ValueError as error:
+                raise ValueError('Invalid Recruitee close_at timestamp') from error
         # Initiative/talent rows are feed members but are not active vacancies.
         if re.search(r'\binitiativ(?:bewerbung(?:en)?|application)\b', title, re.I) or re.fullmatch(
                 r'(?:initiative|unsolicited|general|speculative|open)\s+application(?:\s*\([^)]*\))?|(?:join (?:our )?)?talent (?:pool|community|network)(?:\s*\([^)]*\))?', title, re.I):
@@ -592,7 +689,6 @@ def _parse_recruitee(body, board_url):
                             if values.get(flag) == 'true'), None)
         date = values.get('published_at')
         if date:
-            from datetime import datetime
             date = datetime.strptime(date, '%Y-%m-%d %H:%M:%S UTC').date().isoformat()
         job = {'id': job_id, 'title': title, 'url': 'https://' + board.hostname + '/o/' + slug,
                'location': values.get('location') or values.get('city') or ''}
@@ -601,6 +697,7 @@ def _parse_recruitee(body, board_url):
             'department': values.get('department'), 'employment_type': values.get('employment_type_code'),
             'date_posted': date, 'work_arrangement': arrangement,
             'is_remote': arrangement == 'remote' if arrangement else None,
+            **({'valid_through': close_at_iso} if close_at_iso else {}),
             **{key: values.get(key) for key in ('careers_url', 'apply_url', 'company_name', 'country', 'country_code', 'remote', 'hybrid', 'on_site')},
         })
         jobs.append(job)
@@ -881,7 +978,7 @@ def parse_feed(provider, body, board_url):
                 jobs.append(job)
             # This observed endpoint returns a capped selection without a total
             # or a verified continuation contract. Never close absent jobs.
-            return {'jobs':jobs, 'complete':False}
+            return {'jobs':jobs, 'complete':False, 'expected_partial':True}
         if provider == 'recruitee':
             return _parse_recruitee(body, board_url)
         if provider in {'html_jobs', 'external_html', 'browser_html'}:
@@ -938,7 +1035,7 @@ def parse_feed(provider, body, board_url):
                 })
                 jobs.append(job)
             if posting_scope:
-                return {'jobs':jobs,'complete':False}
+                return {'jobs':jobs,'complete':False,'expected_partial':True}
         else:
             data = json.loads(body)
             if provider == 'schema_org':

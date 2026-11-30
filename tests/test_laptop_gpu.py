@@ -94,6 +94,12 @@ class LaptopGpuTests(unittest.TestCase):
         self.assertIsNone(laptop_gpu._probe(f'http://127.0.0.1:{wrong.server_port}', LLM_MODEL_KEY))
         self.assertIsNone(laptop_gpu._probe('http://127.0.0.1:9', LLM_MODEL_KEY))
 
+    def test_probe_treats_a_dropped_connection_as_offline(self):
+        from http.client import IncompleteRead, RemoteDisconnected
+        for error in (RemoteDisconnected('closed'), IncompleteRead(b'')):
+            with mock.patch.object(laptop_gpu, 'urlopen', side_effect=error):
+                self.assertIsNone(laptop_gpu._probe('http://laptop:8091', LLM_MODEL_KEY))
+
     def test_status_reports_each_laptop_server(self):
         self.assertEqual(laptop_gpu.status(), {'enabled': False, 'address': '', 'llm': None, 'reranker': None})
         laptop_gpu.save(True, '100.64.0.7')
@@ -135,16 +141,62 @@ class ParallelRunTests(unittest.TestCase):
         self.assertEqual(worker._run_parallel(lambda item: barrier.wait() is not None and item, [1, 2, 3], 3),
                          [1, 2, 3])
 
-    def test_injected_models_and_homelab_run_one_at_a_time(self):
+    def test_injected_models_run_one_at_a_time_and_luna_scales_in_parallel(self):
         with mock.patch.object(worker, 'llm_parallel', return_value=3), \
                 mock.patch.object(worker, 'rerank_parallel', return_value=3), \
                 mock.patch.object(worker, '_luna_selected', return_value=False):
             self.assertEqual(worker.analysis_parallel(), 3)
             self.assertEqual(worker.evidence_parallel(), 3)
             self.assertEqual(worker.analysis_parallel(analyse=lambda lines: ''), 1)
+            self.assertEqual(worker.evidence_parallel(rerank_fn=lambda q, d: []), 1)
         with mock.patch.object(worker, 'llm_parallel', return_value=3), \
-                mock.patch.object(worker, '_luna_selected', return_value=True):
-            self.assertEqual(worker.analysis_parallel(), 1)
+                mock.patch.object(worker, '_luna_selected', return_value=True), \
+                mock.patch('hiring_scraper.app.codex_runtime.inference_concurrency', return_value=8), \
+                mock.patch.dict(worker.os.environ, {}, clear=False):
+            worker.os.environ.pop('JOB_ANALYSIS_LUNA_PARALLEL', None)
+            self.assertEqual(worker.analysis_parallel(), worker.DEFAULT_LUNA_PARALLEL)
+            self.assertEqual(worker.evidence_parallel(), worker.DEFAULT_LUNA_PARALLEL)
+            self.assertEqual(worker.analysis_parallel(analyse=lambda lines: ''), 1)
+            self.assertEqual(worker.evidence_parallel(rerank_fn=lambda q, d: []), 1)
+        with mock.patch.object(worker, '_luna_selected', return_value=True), \
+                mock.patch('hiring_scraper.app.codex_runtime.inference_concurrency', return_value=5), \
+                mock.patch.dict(worker.os.environ, {'JOB_ANALYSIS_LUNA_PARALLEL': '12'}):
+            self.assertEqual(worker.analysis_parallel(), 5)
+            self.assertEqual(worker.evidence_parallel(), 5)
+
+    def test_failover_to_homelab_serialises_calls_from_a_laptop_sized_batch(self):
+        active, peak, lock = [0], [0], threading.Lock()
+
+        def call(item):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            threading.Event().wait(0.02)
+            with lock:
+                active[0] -= 1
+            return item
+
+        with mock.patch.object(worker.laptop_gpu, 'endpoint', return_value=('http://homelab', 1)):
+            gated = worker._homelab_gated('llm', call)
+            self.assertEqual(worker._run_parallel(gated, [1, 2, 3, 4], 4), [1, 2, 3, 4])
+        self.assertEqual(peak[0], 1)
+        peak[0] = 0
+        with mock.patch.object(worker.laptop_gpu, 'endpoint', return_value=('http://laptop', 4)):
+            barrier = threading.Barrier(4, timeout=5)
+            gated = worker._homelab_gated('llm', lambda item: barrier.wait() is not None and item)
+            self.assertEqual(worker._run_parallel(gated, [1, 2, 3, 4], 4), [1, 2, 3, 4])
+
+    def test_route_change_clears_outage_pauses(self):
+        routes = iter([('luna',), ('luna',), ('local', False)])
+        with mock.patch.object(worker, '_model_route', side_effect=lambda: next(routes)), \
+                mock.patch.object(worker, '_ROUTE', None):
+            self.assertFalse(worker.reset_backoff_on_route_change())
+            stage = worker._STAGES['job analysis']
+            stage.paused_until, stage.backoff = worker.time.monotonic() + 300, 300.0
+            self.assertFalse(worker.reset_backoff_on_route_change())
+            self.assertGreater(stage.paused_until, worker.time.monotonic())
+            self.assertTrue(worker.reset_backoff_on_route_change())
+            self.assertEqual((stage.paused_until, stage.backoff), (0.0, worker.POLL_SECONDS))
 
     def test_evidence_runs_in_one_thread_at_a_time(self):
         with worker._EVIDENCE_LOCK:

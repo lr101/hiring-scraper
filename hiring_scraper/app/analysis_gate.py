@@ -8,8 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 
 from sqlalchemy import Integer, and_, cast, exists, func, literal_column, not_, or_, select
@@ -21,6 +24,7 @@ from hiring_scraper.app.models import (
 )
 from hiring_scraper.job_analysis import VERSION as ANALYSIS_VERSION
 from hiring_scraper.matching_v3.profile_text import profile_roles, profile_sources
+from hiring_scraper.matching_v3.score import FEEDBACK_MAX_POINTS
 from hiring_scraper.semantic_matching import MODEL_KEY as EMBEDDING_MODEL_KEY
 
 DEFAULT_MAX_AGE_DAYS = 14
@@ -35,16 +39,24 @@ ISO_DATE_PREFIX_PG = r'^[0-9]{4}-[0-9]{2}-[0-9]{2}'
 # Two-letter tokens in unstructured text could be state or region abbreviations.
 _FOREIGN_COUNTRY = (
     r"^([[:alpha:][:blank:].’'-]+,[[:blank:]]*)?"
-    r'(australia|austria|belgium|brazil|canada|china|costa rica|denmark|finland|france|'
-    r'india|ireland|israel|italy|japan|mexico|netherlands|new zealand|norway|philippines|'
-    r'poland|portugal|spain|sweden|switzerland|taiwan|united kingdom|united states|usa)$'
+    r'(argentina|argentinien|australia|australien|austria|belgien|belgium|brasilien|brazil|'
+    r'bulgaria|bulgarien|canada|chile|china|colombia|costa rica|croatia|czech republic|czechia|'
+    r'denmark|dänemark|england|estland|estonia|finland|finnland|france|frankreich|greece|'
+    r'griechenland|großbritannien|hungary|india|indien|ireland|irland|israel|italien|italy|'
+    r'japan|kanada|kolumbien|kroatien|latvia|lettland|litauen|lithuania|luxembourg|luxemburg|'
+    r'mexico|mexiko|netherlands|neuseeland|new zealand|niederlande|norway|norwegen|philippines|'
+    r'philippinen|poland|polen|portugal|romania|rumänien|schweden|schweiz|scotland|singapore|'
+    r'singapur|slovakia|slovenia|slowakei|slowenien|south africa|south korea|spain|spanien|'
+    r'sweden|switzerland|südafrika|südkorea|taiwan|tschechien|turkey|türkei|uae|uk|ungarn|'
+    r'united kingdom|united states|usa|vereinigte staaten|vereinigtes königreich|österreich)$'
 )
 _AMBIGUOUS_LOCATION = r'[/;|&+\n]|\m(and|or|und|oder|remote|anywhere|worldwide|germany|deutschland|de)\M'
+DISMISSED_APPLICATION_STATUSES = ('not_interested', 'rejected', 'closed')
 # Pre-rank score stored for a posting that cheap rules rule out (see ``analysis_rule_out``):
 # below any configurable threshold, so it is skipped exactly like a low-similarity posting.
 RULED_OUT_SIMILARITY = -2.0
 # Bump when ``analysis_rule_out`` changes so queued postings are checked again.
-RULE_OUT_VERSION = 'rule-out-1'
+RULE_OUT_VERSION = 'rule-out-2'
 DEFAULT_ANALYSIS_COUNTRY = 'DE'
 # Below this many description characters the model has nothing to read: the posting
 # would be "Not enough text to score" anyway.
@@ -226,10 +238,144 @@ def prerank_order(*, explore: bool = False):
     return (score - AGE_PENALTY_PER_DAY * age_days).desc().nulls_last()
 
 
-def prerank_score(similarity: float, title: str, roles_by_profile: list[list[tuple[str, float]]]) -> float:
-    """Stored pre-rank score: best profile E5 similarity plus the title boost of the best profile."""
+def prerank_score(similarity: float, title: str, roles_by_profile: list[list[tuple[str, float]]],
+                  feedback: float = 0.0) -> float:
+    """Stored pre-rank score: best profile E5 similarity plus the title boost of the best profile,
+    plus the (bounded) Journey feedback adjustment from ``feedback_adjustment``."""
     fit = max((title_role_fit(title, roles) for roles in roles_by_profile), default=0.0)
-    return float(similarity) + TITLE_BOOST * fit
+    return float(similarity) + TITLE_BOOST * fit + _clamp_feedback(feedback)
+
+
+# --- Journey feedback ------------------------------------------------------------------
+# What the user does with postings is the most direct taste signal there is. Stages that show
+# interest pull similar postings up; "not interested" pushes similar ones down. Rejected and
+# closed are left out: the employer or a closed posting decided those, not the user's taste.
+POSITIVE_FEEDBACK_WEIGHTS = {
+    'open': 1.0, 'in_gots_hand': 1.0, 'waiting_for_reply': 1.0, 'automated_application': 1.0,
+    'interview': 2.0, 'accepted': 2.0,
+}
+NEGATIVE_FEEDBACK_WEIGHTS = {'not_interested': 1.0}
+FEEDBACK_STATUSES = tuple(sorted({*POSITIVE_FEEDBACK_WEIGHTS, *NEGATIVE_FEEDBACK_WEIGHTS}))
+# Fewer embedded examples than this on a side leave that side out: one stray click is noise.
+FEEDBACK_MIN_SAMPLES = 2
+# Most recent decisions per profile that shape the centroids (bounds the query and lets taste drift).
+FEEDBACK_MAX_EXAMPLES = 200
+# E5 cosines are compressed (~0.75-0.93, see DEFAULT_MIN_SIMILARITY); only similarity above this
+# to a centroid counts as "like those postings". At the gain below, 0.93 gives about +0.04.
+FEEDBACK_NEUTRAL_SIMILARITY = 0.85
+FEEDBACK_GAIN = 0.5
+# Bound in cosine space: below TITLE_BOOST, so feedback reorders close fits but never outranks
+# a title naming a target role on its own.
+FEEDBACK_MAX_PRERANK = 0.04
+
+
+def _clamp_feedback(value) -> float:
+    try:
+        value = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return max(-FEEDBACK_MAX_PRERANK, min(FEEDBACK_MAX_PRERANK, value))
+
+
+def _unit(vector: Sequence[float]) -> tuple[float, ...] | None:
+    values = tuple(float(x) for x in vector)
+    norm = math.sqrt(sum(x * x for x in values))
+    if not norm or not math.isfinite(norm):
+        return None
+    return tuple(x / norm for x in values)
+
+
+@dataclass(frozen=True)
+class FeedbackCentroids:
+    """Normalised weighted centroids of a profile's Journey decisions (None below the minimum)."""
+    positive: tuple[float, ...] | None = None
+    negative: tuple[float, ...] | None = None
+    positive_count: int = 0
+    negative_count: int = 0
+
+    @property
+    def active(self) -> bool:
+        return self.positive is not None or self.negative is not None
+
+
+def feedback_centroids(examples: Iterable[tuple[str, Sequence[float]]], *,
+                       min_samples: int = FEEDBACK_MIN_SAMPLES) -> FeedbackCentroids:
+    """Centroids from ``(status, job embedding)`` pairs. Interview and accepted count double;
+    statuses outside the feedback sets (new, rejected, closed) and empty vectors are ignored."""
+    sums: dict[str, list[float]] = {}
+    counts = {'positive': 0, 'negative': 0}
+    for status, vector in examples:
+        side, weight = (('positive', POSITIVE_FEEDBACK_WEIGHTS[status]) if status in POSITIVE_FEEDBACK_WEIGHTS
+                        else ('negative', NEGATIVE_FEEDBACK_WEIGHTS[status]) if status in NEGATIVE_FEEDBACK_WEIGHTS
+                        else (None, 0.0))
+        unit = _unit(vector) if side and vector is not None else None
+        if unit is None:
+            continue
+        total = sums.setdefault(side, [0.0] * len(unit))
+        if len(total) != len(unit):
+            continue  # A vector of another model; never mix dimensions.
+        for index, value in enumerate(unit):
+            total[index] += weight * value
+        counts[side] += 1
+
+    def centroid(side: str) -> tuple[float, ...] | None:
+        return _unit(sums[side]) if counts[side] >= max(1, min_samples) and side in sums else None
+
+    return FeedbackCentroids(centroid('positive'), centroid('negative'), counts['positive'], counts['negative'])
+
+
+def feedback_adjustment(vector: Sequence[float] | None, centroids: FeedbackCentroids | None) -> float:
+    """Bounded pre-rank delta: closeness to liked postings minus closeness to dismissed ones,
+    counting only cosine above ``FEEDBACK_NEUTRAL_SIMILARITY``. 0.0 without enough feedback."""
+    if vector is None or centroids is None or not centroids.active:
+        return 0.0
+    unit = _unit(vector)
+    if unit is None:
+        return 0.0
+
+    def pull(centroid) -> float:
+        if centroid is None or len(centroid) != len(unit):
+            return 0.0
+        return max(0.0, sum(a * b for a, b in zip(unit, centroid)) - FEEDBACK_NEUTRAL_SIMILARITY)
+
+    return _clamp_feedback(FEEDBACK_GAIN * (pull(centroids.positive) - pull(centroids.negative)))
+
+
+def feedback_score_points(adjustment: float) -> float:
+    """A pre-rank feedback delta in match-score points (``match_job_v3(feedback_adjustment=...)``)."""
+    return round(_clamp_feedback(adjustment) / FEEDBACK_MAX_PRERANK * FEEDBACK_MAX_POINTS, 2)
+
+
+def load_feedback_centroids(session, profile_ids: Iterable[int] | None = None, *,
+                            max_examples: int = FEEDBACK_MAX_EXAMPLES) -> dict[int, FeedbackCentroids]:
+    """Per-profile feedback centroids from Journey decisions joined to current job embeddings.
+    Auto-created rows still in ``new`` carry no decision and never match the feedback statuses."""
+    ranked = (
+        select(
+            JobApplication.profile_id.label('profile_id'),
+            JobApplication.status.label('status'),
+            SemanticSearchDocument.embedding.label('embedding'),
+            func.row_number().over(partition_by=JobApplication.profile_id,
+                                   order_by=(JobApplication.updated_at.desc(), JobApplication.id.desc()))
+            .label('rank'),
+        )
+        .join(SemanticSearchDocument, and_(
+            SemanticSearchDocument.entity_type == 'job',
+            SemanticSearchDocument.entity_id == JobApplication.job_id,
+            SemanticSearchDocument.model_revision == EMBEDDING_MODEL_KEY,
+        ))
+        .where(JobApplication.status.in_(FEEDBACK_STATUSES))
+    )
+    if profile_ids is not None:
+        ranked = ranked.where(JobApplication.profile_id.in_(list(profile_ids)))
+    ranked = ranked.subquery()
+    examples: dict[int, list[tuple[str, Sequence[float]]]] = {}
+    for profile_id, status, embedding in session.execute(
+            select(ranked.c.profile_id, ranked.c.status, ranked.c.embedding).where(ranked.c.rank <= max_examples)):
+        examples.setdefault(profile_id, []).append((status, embedding))
+    return {profile_id: feedback_centroids(rows) for profile_id, rows in examples.items()}
 
 
 def fresh_job_clause(max_days: int | None = None):
@@ -252,9 +398,10 @@ def fresh_job_clause(max_days: int | None = None):
 
 
 def user_intent_job_exists(job_id_col=Job.id):
-    """Whether any profile saved this posting or moved it past auto-created ``new``."""
+    """Whether any profile saved or progressed this posting (excluding dismissed/terminal states)."""
     return exists(select(1).where(
         JobApplication.job_id == job_id_col,
+        JobApplication.status.not_in(DISMISSED_APPLICATION_STATUSES),
         not_(and_(JobApplication.auto_created.is_(True), JobApplication.status == 'new')),
     ))
 
@@ -351,8 +498,30 @@ def enqueue_priority_if_needed(session, job_id: int, *, is_active: bool) -> bool
     return True
 
 
+# Characters of profile text for the pre-rank vector: about the 512-token window of the
+# shared multilingual E5 model (which truncates the rest), so work history is not cut off.
+PROFILE_EMBEDDING_CHARS = 1800
+# Per-snippet cap, so one long job description cannot crowd out the rest of the history.
+_PROFILE_SNIPPET_CHARS = 280
+_PROFILE_SUMMARY_CHARS = 420
+
+
+def _clip(text: str, limit: int) -> str:
+    """``text`` cut at a word boundary to at most ``limit`` characters."""
+    text = ' '.join(text.split()).rstrip(' .')
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    space = cut.rfind(' ')
+    return (cut[:space] if space > limit // 2 else cut).rstrip(' ,;:.')
+
+
 def profile_embedding_text(preferences: dict) -> str:
-    """Compact career-fact query text for embedding a profile with the shared E5 model."""
+    """Compact career-fact query text for embedding a profile with the shared E5 model.
+
+    Target roles and skills come first, then the summary and every past role (title and
+    the start of its description), so the pre-rank similarity reflects the whole work
+    history, not only the first job, within the model's input window."""
     parts: list[str] = []
     roles = profile_roles(preferences)
     if roles:
@@ -363,16 +532,18 @@ def profile_embedding_text(preferences: dict) -> str:
         parts.append('Skills: ' + ', '.join(skills[:30]))
     summary = preferences.get('summary')
     if isinstance(summary, str) and summary.strip():
-        parts.append('Summary: ' + ' '.join(summary.split()))
+        parts.append('Summary: ' + _clip(summary, _PROFILE_SUMMARY_CHARS))
+    seen = {part.casefold() for part in parts} | {role.casefold() for role in roles[:10]}
     for source_key, snippet in profile_sources(preferences):
         if source_key in ('summary', 'skills'):
             continue
-        clean = ' '.join(snippet.split())
-        if clean:
+        clean = _clip(snippet, _PROFILE_SNIPPET_CHARS)
+        if clean and clean.casefold() not in seen:
+            seen.add(clean.casefold())
             parts.append(clean)
-        if sum(len(part) for part in parts) >= 1000:
+        if sum(len(part) + 2 for part in parts) >= PROFILE_EMBEDDING_CHARS:
             break
-    return '. '.join(parts).strip()[:900]
+    return _clip('. '.join(parts).strip(), PROFILE_EMBEDDING_CHARS)
 
 
 def profile_embedding_hash(text: str) -> str:

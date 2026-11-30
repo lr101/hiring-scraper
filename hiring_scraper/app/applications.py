@@ -156,6 +156,9 @@ def vacancy_group_ids_for_jobs(session, job_ids):
     return groups
 
 
+MISSING_COMPLETE_SCANS_TO_CLOSE = 2
+
+
 def close_job_applications(session, job_ids, now):
     """Apply journey outcomes once, when the source transitions a job to closed."""
     ids = sorted(set(job_ids))
@@ -166,6 +169,27 @@ def close_job_applications(session, job_ids, now):
         ).values(
             previous_status=JobApplication.status,
             status=case((JobApplication.status.in_(APPLIED_STATUSES), 'rejected'), else_='closed'),
+            updated_at=now,
+        ).execution_options(synchronize_session=False))
+
+
+def reopen_job_applications(session, reopened_closed_at, now):
+    """Restore applications that were automatically closed when a job reopens.
+
+    Only applications whose ``updated_at`` matches the job's closure timestamp and still
+    record a ``previous_status`` are restored, so manual user rejections or dismissals
+    are never overwritten.
+    """
+    pairs = [(job_id, closed_at) for job_id, closed_at in reopened_closed_at.items() if closed_at is not None]
+    for job_id, closed_at in sorted(pairs):
+        session.execute(update(JobApplication).where(
+            JobApplication.job_id == job_id,
+            JobApplication.status.in_(('closed', 'rejected')),
+            JobApplication.previous_status.is_not(None),
+            JobApplication.updated_at == closed_at,
+        ).values(
+            status=JobApplication.previous_status,
+            previous_status=None,
             updated_at=now,
         ).execution_options(synchronize_session=False))
 

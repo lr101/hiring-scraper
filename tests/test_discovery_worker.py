@@ -508,7 +508,9 @@ class FeedWorkerSafetyTests(unittest.TestCase):
         feed_id, run_id = self._feed_and_run()
         with self.factory.begin() as session:
             profile = UserProfile(name='Concurrent closure', preferences={})
-            job = Job(feed_id=feed_id, external_id='closing', title='Closing role', url='https://acme.example/jobs/closing')
+            # One earlier complete miss: this scan is the one that closes the job.
+            job = Job(feed_id=feed_id, external_id='closing', title='Closing role', url='https://acme.example/jobs/closing',
+                      missing_complete_scans=1)
             session.add_all([profile, job])
             session.flush()
             profile_id, job_id = profile.id, job.id

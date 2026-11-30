@@ -57,11 +57,11 @@ def _job_locations(job: dict) -> list[dict]:
         label = str(location["label"]).strip()
         lat, lon, precision, country = location.get("latitude"), location.get("longitude"), location.get("precision"), location.get("country_code")
         locality = label.casefold().strip()
-        city_key = locality.split(" - ", 1)[0].split(",", 1)[0].strip()
-        if city_key == "karlsruhe":
-            lat, lon, precision, country = 49.0068705, 8.4034195, "city_centroid", "de"
-        elif city_key == "berlin":
-            lat, lon, precision, country = 52.5200, 13.4050, "city_centroid", "de"
+        if lat is None:
+            from hiring_scraper.app.board_scope import resolve_german_city_centroid
+            centroid = resolve_german_city_centroid(label, country)
+            if centroid is not None:
+                lat, lon, precision, country = centroid[0], centroid[1], "city_centroid", country or "de"
         if locality == "remote":
             precision = "remote_scope_unspecified"
         normalized.append({"label": label, "latitude": lat, "longitude": lon,

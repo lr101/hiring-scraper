@@ -306,5 +306,100 @@ class WeightsTests(unittest.TestCase):
         self.assertLessEqual(W.SOFT_PENALTIES['language_visa_flag_max'], 5.0)
 
 
+class P1ScoringAccuracyTests(unittest.TestCase):
+    def test_technical_terms_are_not_mistaken_for_personal_traits(self):
+        for text in ('Site Reliability Engineering', 'Erfahrung mit customer engagement Plattformen',
+                     'Customer engagement strategy', 'Reliability engineering for rail systems'):
+            self.assertFalse(is_soft_requirement({'text': text, 'kind': 'skill'}), text)
+        for text in ('Hohes Engagement', 'Teamfähigkeit', 'Reliable and proactive', 'Eigenmotivation',
+                     'Strong communication skills'):
+            self.assertTrue(is_soft_requirement({'text': text, 'kind': 'skill'}), text)
+
+    def test_title_open_to_several_levels_fits_each_of_them(self):
+        senior = {**PROFILE, 'seniority_levels': ['senior']}
+        junior = {**PROFILE, 'seniority_levels': ['junior']}
+        for title in ('Junior / Senior Software Engineer', 'Software Engineer (Junior or Senior)',
+                      'Junior/Senior Developer'):
+            self.assertIsNone(seniority_penalty({'title': title}, senior), title)
+            self.assertIsNone(seniority_penalty({'title': title}, junior), title)
+        # Out of range on both sides: the closest stated level decides.
+        lead = seniority_penalty({'title': 'Senior / Director Engineering'}, junior)
+        self.assertEqual(lead['job_quote'], 'Senior')
+
+    def _local(self, weight, average, **job):
+        from unittest import mock
+        from hiring_scraper.matching_v3 import score as S
+        rows = [{'vote_share_percent': average, 'postal_ballots_included': True}]
+        profile = {**PROFILE, 'matching_defaults': {'low_afd_vote_share_weight': weight}}
+        with mock.patch.object(S, 'job_city_vote_results', return_value=rows):
+            return match_job_v3({**JOB, **job}, profile, analysis=ANALYSIS, evidence=evidence(0.6, 0.3, 0.5, 0.4))
+
+    def test_election_adjustment_is_added_after_calibration_in_plain_points(self):
+        base = self._local(0, 40.0)
+        adjusted = self._local(10, 40.0)  # 40% => -6 points at weight 10
+        self.assertEqual(base['calibration']['raw'], adjusted['calibration']['raw'])
+        entry = next(row for row in adjusted['explanation'] if row['signal'] == 'local_context:afd_vote_share')
+        self.assertEqual(adjusted['score'], max(0, base['score'] + int(entry['contribution'])))
+
+    def test_election_adjustment_is_neutral_for_remote_jobs(self):
+        base = self._local(0, 40.0, is_remote=True)
+        remote = self._local(20, 40.0, is_remote=True, work_arrangement='remote')
+        self.assertEqual(base['score'], remote['score'])
+        self.assertFalse(any(row['signal'] == 'local_context:afd_vote_share' for row in remote['explanation']))
+
+
+class RerankThroughputTests(unittest.TestCase):
+    SOURCE = {'units': [{'source': 'cv.experiences[0]', 'text': f'Did task {i}'} for i in range(3)],
+              'roles': [f'Role {i}' for i in range(8)]}
+    ANALYSIS = {'occupation': 'Product', 'industry': 'Software',
+                'duties': [{'text': 'Run discovery'}, {'text': 'Write specs'}], 'requirements': []}
+
+    def test_role_vectors_are_embedded_once_per_role_list(self):
+        from hiring_scraper.matching_v3.evidence import embed_units
+        role_batches = []
+
+        def embed(texts, kind):
+            if any(text in self.SOURCE['roles'] for text in texts):
+                role_batches.append(list(texts))
+            return [[float(len(text) % 7) + 1.0, float(i)] + [0.0] * 382 for i, text in enumerate(texts)]
+
+        vectors = embed_units(self.SOURCE, embed)
+        for title in ('Product Owner', 'Product Manager', 'Product Lead'):
+            result = compute_evidence(self.ANALYSIS, title, self.SOURCE, vectors, embed=embed,
+                                      rerank=lambda q, d: [0.5] * len(d))
+            self.assertIn(result['role']['role'], self.SOURCE['roles'])
+        self.assertEqual(len(role_batches), 1)
+
+    def test_rerank_all_dedupes_keeps_order_and_pipelines(self):
+        import threading
+        from hiring_scraper.matching_v3.evidence import rerank_all
+        calls, threads = [], set()
+
+        def rerank(query, documents):
+            calls.append(query)
+            threads.add(threading.get_ident())
+            return [float(len(query))] * len(documents)
+
+        requests = [('a', ['x']), ('bb', ['y', 'z']), ('a', ['x']), ('ccc', [])]
+        self.assertEqual(rerank_all(rerank, requests), [[1.0], [2.0, 2.0], [1.0], []])
+        self.assertEqual(calls, ['a', 'bb'])
+        self.assertEqual(rerank_all(rerank, requests, workers=3), [[1.0], [2.0, 2.0], [1.0], []])
+
+    def test_parallel_rerank_gives_the_same_evidence(self):
+        from hiring_scraper.matching_v3.evidence import embed_units
+
+        def embed(texts, kind):
+            return [[1.0, float(len(text))] + [0.0] * 382 for text in texts]
+
+        def rerank(query, documents):
+            return [round(0.1 * (len(query) + len(text)) % 1, 3) for text in documents]
+
+        vectors = embed_units(self.SOURCE, embed)
+        serial = compute_evidence(self.ANALYSIS, 'PO', self.SOURCE, vectors, embed=embed, rerank=rerank)
+        parallel = compute_evidence(self.ANALYSIS, 'PO', self.SOURCE, vectors, embed=embed, rerank=rerank,
+                                    rerank_workers=4)
+        self.assertEqual(serial, parallel)
+
+
 if __name__ == '__main__':
     unittest.main()

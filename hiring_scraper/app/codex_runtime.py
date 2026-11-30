@@ -4,6 +4,7 @@ Never reuse the developer's CODEX_HOME, inherited API credentials, or repo confi
 """
 from contextlib import contextmanager
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -136,13 +137,55 @@ def _read(root):
     except (OSError, ValueError): return {}
 
 
+_CONNECTED_CACHE_TTL = 60.0
+_CONNECTED_CACHE_LOCK = threading.Lock()
+_CONNECTED_CACHE: dict[tuple[str, str], tuple[str, float, bool]] = {}
+
+
+def _auth_fingerprint(auth_path: Path) -> str | None:
+    try:
+        stat = auth_path.stat()
+        if not auth_path.is_file():
+            return None
+        if stat.st_size <= 256 * 1024:
+            return hashlib.sha256(auth_path.read_bytes()).hexdigest()
+        return f'{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}'
+    except OSError:
+        return None
+
+
+def _invalidate_connected_cache(root=None):
+    with _CONNECTED_CACHE_LOCK:
+        if root is None:
+            _CONNECTED_CACHE.clear()
+        else:
+            root_key = str(root)
+            for key in [k for k in _CONNECTED_CACHE if k[0] == root_key]:
+                _CONNECTED_CACHE.pop(key, None)
+
+
 def _connected(root):
-    if not (root / 'home/auth.json').is_file(): return False
+    auth_path = root / 'home/auth.json'
+    fingerprint = _auth_fingerprint(auth_path)
+    if fingerprint is None:
+        _invalidate_connected_cache(root)
+        return False
+    binary = shutil.which(os.environ.get('RADIUS_CODEX_BIN', 'codex')) or ''
+    cache_key = (str(root), binary)
+    now = time.monotonic()
+    with _CONNECTED_CACHE_LOCK:
+        cached = _CONNECTED_CACHE.get(cache_key)
+        if cached is not None and cached[0] == fingerprint and now - cached[1] < _CONNECTED_CACHE_TTL:
+            return cached[2]
     try:
         result = subprocess.run(_command('login') + ['status'], env=_environment(root),
                                 cwd=root, capture_output=True, text=True, timeout=8)
-        return result.returncode == 0 and 'logged in using chatgpt' in (result.stdout + result.stderr).lower()
-    except (OSError, subprocess.TimeoutExpired): return False
+        connected = result.returncode == 0 and 'logged in using chatgpt' in (result.stdout + result.stderr).lower()
+    except (OSError, subprocess.TimeoutExpired):
+        connected = False
+    with _CONNECTED_CACHE_LOCK:
+        _CONNECTED_CACHE[cache_key] = (fingerprint, time.monotonic(), connected)
+    return connected
 
 
 def selected_model():
@@ -246,6 +289,7 @@ def start_login():
         try:
             process.wait(timeout=LOGIN_SECONDS)
             reader.join(timeout=2)
+            _invalidate_connected_cache(root)
             _write(root, {'state': 'connected' if process.returncode == 0 and _connected(root) else 'error'})
         except subprocess.TimeoutExpired:
             _stop(process); reader.join(timeout=2)
@@ -266,6 +310,7 @@ def logout():
             if result.returncode: raise OSError()
         except (OSError, subprocess.TimeoutExpired):
             raise HTTPException(503, 'Could not disconnect ChatGPT. Try again from this Radius instance.') from None
+        _invalidate_connected_cache(root)
         _write(root, {'state': 'disconnected'})
     return status()
 
@@ -459,6 +504,8 @@ def generate(prompt, schema, *, timeout=GENERATION_SECONDS, cancelled=None, mode
                         stdout.seek(max(0, stdout.tell() - 65536))
                         diagnostic = stderr + '\n' + stdout.read().decode('utf-8', errors='replace')
                     detail = _generation_failure(diagnostic, process.returncode)
+                    if 'authentication failed or expired' in detail.lower():
+                        _invalidate_connected_cache(root)
                     LOG.warning('ChatGPT preparation failed: %s', detail)
                     provider_error = _provider_error_detail(diagnostic, prompt)
                     if provider_error:

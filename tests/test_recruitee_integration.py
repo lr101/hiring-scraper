@@ -189,6 +189,15 @@ class RecruiteeIntegrationTests(unittest.TestCase):
             self.assertEqual((supported.status, supported.job_count), ('parsed', 3))
             supported.next_scan_at = utcnow() - timedelta(minutes=1)
             self.assertEqual(session.get(Job, missing_id).missing_complete_scans, 1)
+            self.assertTrue(session.get(Job, missing_id).is_active)
+            self.assertIsNone(session.get(Job, missing_id).closed_at)
+        with patch.object(worker, 'Client', return_value=self.client('rescan2')):
+            self.assertTrue(worker.scan_once())
+        with self.factory.begin() as session:
+            supported = session.get(JobFeed, self.feed_id)
+            self.assertEqual((supported.status, supported.job_count), ('parsed', 3))
+            supported.next_scan_at = utcnow() - timedelta(minutes=1)
+            self.assertEqual(session.get(Job, missing_id).missing_complete_scans, 2)
             self.assertFalse(session.get(Job, missing_id).is_active)
             closed_at = session.get(Job, missing_id).closed_at
             self.assertIsNotNone(closed_at)
@@ -198,7 +207,7 @@ class RecruiteeIntegrationTests(unittest.TestCase):
         with self.factory() as session:
             self.assertEqual(session.get(JobFeed, self.feed_id).status, 'schema_error')
             missing = session.get(Job, missing_id)
-            self.assertEqual(missing.missing_complete_scans, 1)
+            self.assertEqual(missing.missing_complete_scans, 2)
             self.assertFalse(missing.is_active)
             self.assertEqual(missing.closed_at, closed_at)
 
