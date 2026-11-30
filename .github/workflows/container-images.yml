@@ -183,6 +183,12 @@ jobs:
           --top-level-directory tests
           --shard ${{ matrix.shard }} --shards 2
 
+      - name: Test apply-session guards in Chromium
+        if: matrix.shard == 1
+        env:
+          RADIUS_APPLY_BROWSER_TESTS: '1'
+        run: uv run python -m unittest -v tests.apply_session.test_apply_session
+
       - name: Upload failed browser traces
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

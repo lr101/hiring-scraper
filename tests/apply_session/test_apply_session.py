@@ -1,0 +1,196 @@
+"""Apply-session invariants: Radius never submits and the browser stays on public hosts."""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from unittest import mock
+
+from hiring_scraper.app import apply_mcp, apply_session
+from tests.apply_session.smoke import SUBMISSIONS, Handler
+
+
+class FinalSubmitClassification(unittest.TestCase):
+    def test_apply_on_posting_page_is_allowed(self):
+        self.assertFalse(apply_session.is_final_submit({'text': 'Jetzt bewerben', 'type': '', 'filled': 0}))
+
+    def test_step_buttons_are_allowed(self):
+        for text in ('Weiter', 'Next', 'Continue', 'Speichern und weiter', 'Alle akzeptieren', 'Datei hochladen'):
+            self.assertFalse(apply_session.is_final_submit({'text': text, 'type': 'submit', 'filled': 6}), text)
+
+    def test_final_submit_on_filled_form_is_refused(self):
+        for text in ('Bewerbung absenden', 'Submit application', 'Send', 'Apply', 'Jetzt bewerben',
+                     'Bewerbung abschicken', 'Einreichen', 'Weiter und absenden'):
+            self.assertTrue(apply_session.is_final_submit({'text': text, 'type': 'button', 'filled': 4}), text)
+
+    def test_nameless_submit_on_filled_form_is_refused(self):
+        self.assertTrue(apply_session.is_final_submit({'text': '', 'type': 'submit', 'filled': 3}))
+
+
+class ConsentClassification(unittest.TestCase):
+    def test_consent_choices_belong_to_the_applicant(self):
+        for label in ('Ich habe die Datenschutzerklärung gelesen und stimme der Verarbeitung zu.',
+                      'Ich möchte in den Talentpool aufgenommen werden.', 'I agree to the Terms',
+                      'Send me the newsletter', 'Einwilligung zur Speicherung'):
+            self.assertTrue(apply_session.is_consent(label), label)
+
+    def test_ordinary_questions_are_not_consent(self):
+        for label in ('Ja', 'Besitzen Sie eine Arbeitserlaubnis für Deutschland?', 'Führerschein Klasse B',
+                      'Willing to relocate'):
+            self.assertFalse(apply_session.is_consent(label), label)
+
+
+class AgentOutcome(unittest.TestCase):
+    def run_agent(self, behaviour):
+        session = apply_session.ApplySession(profile_id=-2, job_id=-2, url='https://example.com/', title='t',
+                                             context={}, files={})
+        self.addCleanup(lambda: __import__('shutil').rmtree(session._folder, ignore_errors=True))
+        session.state = 'ready'
+        with mock.patch('hiring_scraper.app.codex_runtime.run_tool_agent', side_effect=lambda *a, **k: behaviour(session)):
+            session.start_agent()
+            session._agent_thread.join(10)
+        return session
+
+    def test_a_run_without_finish_is_not_presented_as_ready_for_review(self):
+        session = self.run_agent(lambda s: None)
+        self.assertEqual(session.state, 'user')
+        self.assertIn('stopped before finishing', session.message)
+
+    def test_a_finished_run_is_ready_for_review(self):
+        def finish(session):
+            session._finished, session.needs_user = True, ['Consent']
+        session = self.run_agent(finish)
+        self.assertEqual(session.state, 'review')
+        self.assertFalse(session.snapshot()['agent_running'])
+
+
+class PublicHosts(unittest.TestCase):
+    def test_private_and_loopback_hosts_are_blocked(self):
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '0'}):
+            for host in ('127.0.0.1', '10.0.0.5', '192.168.1.1', '[::1]', '169.254.169.254'):
+                self.assertFalse(apply_session._public_host(host), host)
+
+    def test_urls_need_http_and_no_credentials(self):
+        self.assertTrue(apply_session.public_url('https://jobs.example.com/apply'))
+        self.assertFalse(apply_session.public_url('file:///etc/passwd'))
+        self.assertFalse(apply_session.public_url('https://user:pw@example.com/'))
+
+
+class McpBridge(unittest.TestCase):
+    def test_lists_tools_and_forwards_calls(self):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        path = f'/tmp/radius-mcp-test-{os.getpid()}.sock'
+        server.bind(path)
+        server.listen(1)
+        self.addCleanup(os.unlink, path)
+        self.addCleanup(server.close)
+
+        def session():
+            connection, _ = server.accept()
+            stream = connection.makefile('rwb')
+            request = json.loads(stream.readline())
+            stream.write(json.dumps({'ok': True, 'result': {'echo': request}}).encode() + b'\n')
+            stream.flush()
+            stream.close()
+            connection.close()
+        threading.Thread(target=session, daemon=True).start()
+        messages = [{'jsonrpc': '2.0', 'id': 0, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18'}},
+                    {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
+                    {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+                     'params': {'name': 'fill', 'arguments': {'ref': 'f0e1', 'value': 'x'}}}]
+        process = subprocess.run([sys.executable, '-m', 'hiring_scraper.app.apply_mcp', path], timeout=20,
+                                 input=''.join(json.dumps(m) + '\n' for m in messages), capture_output=True, text=True)
+        replies = [json.loads(line) for line in process.stdout.splitlines()]
+        self.assertEqual({tool['name'] for tool in replies[1]['result']['tools']},
+                         {tool['name'] for tool in apply_mcp.TOOLS})
+        self.assertNotIn('submit', {tool['name'] for tool in apply_mcp.TOOLS})
+        echoed = json.loads(replies[2]['result']['content'][0]['text'])['echo']
+        self.assertEqual(echoed, {'tool': 'fill', 'args': {'ref': 'f0e1', 'value': 'x'}})
+
+
+@unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
+class BrowserGuard(unittest.TestCase):
+    """Drive the tools exactly as Codex would, on the fictional ATS fixture."""
+
+    def setUp(self):
+        os.environ['RADIUS_APPLY_ALLOW_PRIVATE'] = '1'
+        SUBMISSIONS.clear()
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.session = apply_session.create(
+            profile_id=-1, job_id=-1, url=f'http://127.0.0.1:{self.server.server_port}/apply.html',
+            title='Fixture', context={}, files={'cv': ('cv.pdf', b'%PDF-1.4\n%%EOF\n')}, autostart=False)
+        deadline = time.monotonic() + 60
+        while self.session.state != 'ready' and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(self.session.state, 'ready')
+        self.session._agent_active = True  # the tools refuse to act unless Codex is in control
+
+    def tearDown(self):
+        self.session.close()
+        self.server.shutdown()
+        self.server.server_close()
+
+    def tool(self, name, **args):
+        return self.session.call(self.session._tool(name, args), timeout=60)
+
+    def ref(self, observed, label):
+        for frame in observed['frames']:
+            for item in frame['fields'] + frame['buttons']:
+                if label in (item.get('label') or item.get('text') or '') or label in item.get('context', ''):
+                    return item['ref']
+        raise AssertionError(f'{label} not found')
+
+    def test_tools_fill_but_never_submit(self):
+        page = self.tool('observe')
+        self.assertIn('Anrede', [f['label'] for f in page['frames'][0]['fields'] if f['kind'] == 'select'][0])
+        self.assertNotIn('Herr', [f['label'] for f in page['frames'][0]['fields'] if f['kind'] == 'select'][0])
+        self.tool('select_option', ref=self.ref(page, 'Anrede'), option='Frau')
+        for label, value in (('Vorname', 'Mara'), ('Nachname', 'Feldmann'), ('E-Mail', 'mara@example.org')):
+            self.assertEqual(self.tool('fill', ref=self.ref(page, label), value=value)['value'], value)
+        self.tool('click', ref=self.ref(page, 'Weiter'))
+        page = self.tool('observe')
+        self.tool('upload_file', ref=self.ref(page, 'Lebenslauf'), document='cv')
+        with self.assertRaises(apply_session.ToolRefused):
+            self.tool('upload_file', ref=self.ref(page, 'Anschreiben'), document='cover_letter')
+        self.tool('click', ref=[b for b in page['frames'][0]['buttons'] if b['text'] == 'Weiter'][-1]['ref'])
+        page = self.tool('observe')
+        with self.assertRaises(apply_session.ToolRefused):
+            self.tool('click', ref=self.ref(page, 'Bewerbung absenden'))
+        # Consent is the applicant's decision in both directions, via set_checked or click.
+        privacy = self.ref(page, 'Datenschutzerklärung')
+        for action in (lambda: self.tool('set_checked', ref=privacy, checked=True),
+                       lambda: self.tool('click', ref=privacy)):
+            with self.assertRaises(apply_session.ToolRefused):
+                action()
+        self.assertFalse(self.session.call(self.session.page.is_checked('input[name=privacy]')))
+        # Enter in a filled text field would submit the form too.
+        self.session.call(self.session.page.focus('input[name=first]'))
+        with self.assertRaises(apply_session.ToolRefused):
+            self.tool('press_key', key='Enter')
+        # Even a scripted submit is blocked at the network layer while Codex is in control.
+        self.session.call(self.session.page.evaluate("document.getElementById('application').submit()"))
+        time.sleep(1.5)
+        self.assertEqual(SUBMISSIONS, [])
+        self.assertTrue(any(e['kind'] == 'guard' for e in self.session.snapshot()['log']))
+
+    def test_user_can_submit_after_taking_over(self):
+        self.session.take_over()
+        self.session._agent_active = False
+        with self.assertRaises(apply_session.ToolRefused):
+            self.tool('observe')
+        self.session.call(self.session.page.evaluate("document.getElementById('application').submit()"))
+        deadline = time.monotonic() + 10
+        while not SUBMISSIONS and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertEqual(SUBMISSIONS, ['/submitted'])
+
+
+if __name__ == '__main__':
+    unittest.main()

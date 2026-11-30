@@ -10,6 +10,14 @@ no historical releases have been reconstructed.
 
 ## [Unreleased]
 
+### Added
+
+- **Fill application with Codex** on the application preparation page. Radius opens the job's application link in a headless Chromium on the server and shows it live on the page. Codex fills the form from your profile, application details and cover letter, and attaches the tailored CV and cover letter PDFs. You then review, edit by clicking and typing in the live view, and submit it yourself. **Take over** stops Codex. **Let Codex continue** resumes from the current page with an optional note. Radius never submits. It refuses final-submit clicks, Enter in a filled form and consent, privacy or talent-pool choices. While Codex is in control it also blocks form posts. The browser reaches only public hosts. Sessions run in the API container (at most two at a time) and close after 20 idle minutes. The API container needs the Chromium seccomp and AppArmor settings it already uses. New endpoints: `POST`/`GET /api/v1/profiles/{id}/apply-session`, `GET`/`DELETE /api/v1/apply-sessions/{id}`, `POST …/takeover`, `POST …/resume` and the WebSocket `…/live`. See `docs/application-preparation.md`.
+
+### Changed
+
+- The bundled Codex runtime is now 0.172.0 (was 0.163.0). The image also ships `codex-code-mode-host`, which current Codex releases need to run MCP tools.
+
 ### Changed
 
 - Local LLM capacity goes to the postings most likely to matter, since the queue holds far more postings than the model can read in their 14-day window. Pre-ranking adds up to `0.06` when a title names a target role (desired roles in full; secondary roles, past titles and partial matches less), matching German and English role words both ways and using roles from both profile tabs. Fresher postings win near-ties (`0.003` per day since first seen), and every fourth pick (`RADIUS_ANALYSIS_EXPLORE_EVERY`) takes the best plain similarity so fits with an unusual title are still read. Pre-ranking also rules out postings the LLM cannot help with: no description, every workplace clearly outside `RADIUS_ANALYSIS_COUNTRY` (default `DE`; this also uses the location parser's country and coordinate evidence, on top of the clearly-foreign skip), or hidden for every profile by the eligibility gates. A posting whose text matches one already analysed (also the same description under another title in the same feed) reuses that analysis, and benefit, company and application lines are no longer sent to the model. Settings shows how many lower-ranked postings will likely age out unread at the current pace. Migration `0048` adds `job_analysis_queue.raw_similarity`.

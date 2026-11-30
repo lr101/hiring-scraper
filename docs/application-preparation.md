@@ -40,6 +40,28 @@ capture the current form's question labels and constraints. Download v2 PDFs
 in Radius and attach them on the employer's form. Existing v1 packages retained
 by the companion can still be used through its legacy package tools.
 
+## Fill the application form with Codex
+
+Below the documents, **Fill application with Codex** opens the job's application
+page in a browser that runs on the Radius server and shows it live on the page.
+Codex dismisses cookie banners with the most restrictive option, opens the form
+and fills every answer it can support from your profile, application details and
+cover letter. It attaches the tailored CV and cover letter PDFs. Each action
+appears in the progress line and the Activity log.
+
+When Codex finishes, the panel shows **Ready for your review** and lists what
+needs you. This includes questions without saved facts, consent and talent-pool
+boxes, logins, email codes and CAPTCHAs. Click into the live view to edit the
+form. Typing, scrolling and pasting work there too. **Take over** stops Codex at
+any time. **Let Codex continue** resumes from the current page, for example after
+you sign in, with an optional note. You press the employer's submit button
+yourself. Radius refuses final-submit clicks and blocks form posts while Codex
+is in control.
+
+Sessions run in the API process, at most two at a time. A session closes after
+20 minutes without a viewer. The browser reaches only public hosts. Each session
+starts without saved cookies, so an employer login lasts only for that session.
+
 ## Data and deployment
 
 - Radius sends the selected base CV, relevant profile preferences and job

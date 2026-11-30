@@ -34,7 +34,7 @@ COPY --from=uv /uv /uvx /bin/
 COPY --from=codex-build /codex-runtime /opt/radius-codex
 ENV RADIUS_CODEX_BIN=/opt/radius-codex/bin/codex \
     RADIUS_CODEX_STATE_DIR=/var/lib/radius/codex
-RUN /opt/radius-codex/bin/codex --version
+RUN /opt/radius-codex/bin/codex --version && test -x /opt/radius-codex/bin/codex-code-mode-host
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev --no-install-project
 RUN /app/.venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download(repo_id='intfloat/multilingual-e5-small', revision='ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3', local_dir='/opt/models/multilingual-e5-small', allow_patterns=['onnx/model_O4.onnx', 'tokenizer.json'])"

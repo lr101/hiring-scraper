@@ -520,3 +520,84 @@ def generate(prompt, schema, *, timeout=GENERATION_SECONDS, cancelled=None, mode
                 return result
             except (OSError, ValueError):
                 raise HTTPException(502, 'ChatGPT returned an incomplete application. Your current documents are unchanged.') from None
+
+
+TOOL_AGENT_MAX_EVENT_BYTES = 1024 * 1024
+
+
+def run_tool_agent(prompt, *, mcp_command, on_event, timeout=900, cancelled=None, started=None,
+                   model=None, reasoning_effort='low'):
+    """Run one ``codex exec`` turn whose only tools come from a Radius MCP server.
+
+    Shell, web search, browser and computer use stay disabled; the MCP server is
+    the agent's whole world. ``on_event`` receives each ``--json`` event. Raises
+    ``HTTPException`` like ``generate`` on connection, timeout or runtime errors.
+    """
+    root = _root()
+    _binary()
+    with _generation_lease(root) as descriptors:
+        if not _connected(root):
+            raise HTTPException(401, 'Continue with ChatGPT in Radius settings first.')
+        with tempfile.TemporaryDirectory(prefix='radius-apply-agent-') as folder:
+            workspace = Path(folder)
+            command = _command('exec') + ['--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
+                '--ephemeral', '--sandbox', 'read-only', '--color', 'never', '--json',
+                '-c', 'approval_policy="never"', '-c', 'web_search="disabled"',
+                '-c', 'project_doc_max_bytes=0', '-c', 'features.skip_host_skill_discovery=true',
+                '-c', 'log_dir=' + json.dumps(str(workspace / 'logs')),
+                '-c', 'mcp_servers.radius.command=' + json.dumps(mcp_command[0]),
+                '-c', 'mcp_servers.radius.args=' + json.dumps(mcp_command[1:]),
+                '-c', 'mcp_servers.radius.default_tools_approval_mode="approve"',
+                '-c', 'mcp_servers.radius.tool_timeout_sec=90']
+            # MCP tools are routed through the code-mode host in current Codex releases.
+            for feature in _disabled:
+                if feature != 'code_mode_host':
+                    command += ['-c', f'features.{feature}=false']
+            model = model or selected_model()
+            if model: command += ['--model', model]
+            if reasoning_effort: command += ['-c', 'model_reasoning_effort=' + json.dumps(reasoning_effort)]
+            command += ['-']
+            diagnostic_file = workspace / 'stderr'
+            with diagnostic_file.open('wb') as diagnostics:
+                process = subprocess.Popen(command, env=_environment(root, workspace), cwd=workspace,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=diagnostics,
+                    start_new_session=True, pass_fds=descriptors)
+            if started: started(process)
+            process.stdin.write(prompt.encode()); process.stdin.close()
+            deadline = time.monotonic() + timeout
+            pending = bytearray()
+            failed_turn = ''
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while True:
+                    if cancelled and cancelled():
+                        _stop(process)
+                        raise HTTPException(409, 'Stopped.')
+                    if time.monotonic() > deadline:
+                        _stop(process)
+                        raise HTTPException(504, 'Codex ran out of time.')
+                    if not selector.select(0.5):
+                        if process.poll() is not None: break
+                        continue
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk: break
+                    pending.extend(chunk)
+                    while b'\n' in pending:
+                        line, _, rest = pending.partition(b'\n'); pending[:] = rest
+                        if len(line) > TOOL_AGENT_MAX_EVENT_BYTES: continue
+                        try: event = json.loads(line)
+                        except ValueError: continue
+                        if not isinstance(event, dict): continue
+                        if event.get('type') in {'turn.failed', 'error'}:
+                            failed_turn = json.dumps(event)[:4000]
+                        try: on_event(event)
+                        except Exception: LOG.exception('Apply agent event handler failed')
+            process.stdout.close()
+            process.wait(timeout=10)
+            if process.returncode < 0:
+                raise HTTPException(409, 'Stopped.')
+            if process.returncode or failed_turn:
+                stderr = diagnostic_file.read_bytes()[-65536:].decode('utf-8', errors='replace')
+                detail = _generation_failure(stderr + '\n' + failed_turn, process.returncode)
+                LOG.warning('Apply agent failed: %s', detail)
+                raise HTTPException(502, detail)

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <title>Bewerbung – Product Owner (m/w/d)</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; color: #1d2733; background: #eef1f4; }
+    header { background: #0b3d5c; color: #fff; padding: 18px 40px; font-weight: 600; }
+    form { max-width: 720px; margin: 28px auto; background: #fff; padding: 28px 36px; border-radius: 8px; }
+    .steps { display: flex; gap: 8px; margin-bottom: 18px; font-size: 14px; color: #5b6b7a; }
+    .steps span.active { color: #0b3d5c; font-weight: 700; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .q { margin: 12px 0; display: flex; flex-direction: column; gap: 4px; }
+    .q > span { font-weight: 600; font-size: 14px; }
+    input[type=text], input[type=email], input[type=tel], input[type=date], input[type=number], select, textarea { padding: 8px; border: 1px solid #b7c2cc; border-radius: 4px; font: inherit; }
+    .upload { border: 2px dashed #b7c2cc; padding: 14px; border-radius: 6px; }
+    .upload input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+    .upload label { color: #0b3d5c; text-decoration: underline; cursor: pointer; }
+    .actions { display: flex; justify-content: space-between; margin-top: 22px; }
+    .actions button { padding: 10px 20px; border-radius: 6px; border: 0; background: #0b3d5c; color: #fff; font-weight: 600; }
+    .actions button.secondary { background: #dde3e8; color: #1d2733; }
+    .error { color: #b3261e; font-size: 13px; min-height: 1em; }
+    section[hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <header>Nordlicht Logistik · Bewerbung als Product Owner (m/w/d)</header>
+  <form id="application" method="post" action="/submitted" enctype="multipart/form-data" novalidate>
+    <div class="steps"><span data-step="1" class="active">1 Persönliche Daten</span>›<span data-step="2">2 Unterlagen &amp; Fragen</span>›<span data-step="3">3 Prüfen &amp; Absenden</span></div>
+
+    <section data-step="1">
+      <h2>Persönliche Daten</h2>
+      <label class="q"><span>Anrede *</span>
+        <select name="salutation" required><option value="">Bitte wählen</option><option>Frau</option><option>Herr</option><option>Divers</option><option>Keine Angabe</option></select></label>
+      <div class="row">
+        <label class="q"><span>Vorname *</span><input type="text" name="first" required></label>
+        <label class="q"><span>Nachname *</span><input type="text" name="last" required></label>
+      </div>
+      <label class="q"><span>E-Mail-Adresse *</span><input type="email" name="email" required></label>
+      <label class="q"><span>Telefonnummer</span><input type="tel" name="phone"></label>
+      <div class="row">
+        <label class="q"><span>Straße und Hausnummer</span><input type="text" name="street"></label>
+        <label class="q"><span>PLZ / Ort</span><input type="text" name="city_line" placeholder="12345 Musterstadt"></label>
+      </div>
+      <label class="q"><span>LinkedIn-Profil</span><input type="text" name="linkedin"></label>
+      <div class="error" id="error1"></div>
+      <div class="actions"><span></span><button type="button" onclick="go(2)">Weiter</button></div>
+    </section>
+
+    <section data-step="2" hidden>
+      <h2>Unterlagen &amp; Fragen</h2>
+      <div class="q upload"><span>Lebenslauf (PDF) *</span>
+        <input type="file" id="cv" name="cv" accept=".pdf" required><label for="cv">Datei auswählen</label><small id="cvname"></small></div>
+      <div class="q upload"><span>Anschreiben (PDF)</span>
+        <input type="file" id="letter" name="letter" accept=".pdf"><label for="letter">Datei auswählen</label><small id="lettername"></small></div>
+      <div class="row">
+        <label class="q"><span>Gehaltsvorstellung (Brutto/Jahr in EUR) *</span><input type="number" name="salary" required></label>
+        <label class="q"><span>Frühestmöglicher Eintrittstermin *</span><input type="date" name="start" required></label>
+      </div>
+      <label class="q"><span>Kündigungsfrist</span><input type="text" name="notice"></label>
+      <fieldset class="q"><legend>Besitzen Sie eine Arbeitserlaubnis für Deutschland? *</legend>
+        <label><input type="radio" name="permit" value="ja" required> Ja</label>
+        <label><input type="radio" name="permit" value="nein"> Nein</label></fieldset>
+      <label class="q"><span>Wie sind Sie auf uns aufmerksam geworden?</span>
+        <select name="source"><option value="">Bitte wählen</option><option>Unternehmenswebsite</option><option>LinkedIn</option><option>StepStone</option><option>Empfehlung</option><option>Sonstiges</option></select></label>
+      <label class="q"><span>Wie viele Jahre Erfahrung haben Sie mit SAP TM (Transportation Management)? *</span><input type="number" name="sap_years" required></label>
+      <label class="q"><span>Warum möchten Sie bei Nordlicht Logistik arbeiten? (max. 1000 Zeichen)</span><textarea name="motivation" rows="6" maxlength="1000"></textarea></label>
+      <div class="error" id="error2"></div>
+      <div class="actions"><button type="button" class="secondary" onclick="go(1)">Zurück</button><button type="button" onclick="go(3)">Weiter</button></div>
+    </section>
+
+    <section data-step="3" hidden>
+      <h2>Prüfen &amp; Absenden</h2>
+      <p>Bitte prüfen Sie Ihre Angaben, bevor Sie Ihre Bewerbung absenden.</p>
+      <ul id="summary"></ul>
+      <label><input type="checkbox" name="privacy" required> Ich habe die <a href="#">Datenschutzerklärung</a> gelesen und stimme der Verarbeitung meiner Daten zu. *</label><br>
+      <label><input type="checkbox" name="talentpool"> Ich möchte in den Talentpool aufgenommen werden.</label>
+      <div class="actions"><button type="button" class="secondary" onclick="go(2)">Zurück</button><button type="submit">Bewerbung absenden</button></div>
+    </section>
+  </form>
+  <script>
+    const form = document.getElementById('application');
+    for (const id of ['cv', 'letter']) document.getElementById(id).addEventListener('change', (e) => {
+      document.getElementById(id + 'name').textContent = e.target.files[0] ? ' ' + e.target.files[0].name : '';
+    });
+    function missing(step) {
+      const section = form.querySelector(`section[data-step="${step}"]`);
+      return [...section.querySelectorAll('[required]')].filter((el) =>
+        el.type === 'radio' ? !form.querySelector(`input[name="${el.name}"]:checked`) :
+        el.type === 'file' ? !el.files.length : !el.value.trim()).map((el) =>
+        (el.closest('label,fieldset,.q')?.querySelector('span,legend')?.textContent || el.name).replace('*', '').trim());
+    }
+    function go(step) {
+      const current = +form.querySelector('section:not([hidden])').dataset.step;
+      if (step > current) {
+        const gaps = missing(current);
+        // Step 2 lets the applicant continue; the final submit enforces all required fields.
+        if (gaps.length && current === 1) { document.getElementById('error1').textContent = 'Bitte ausfüllen: ' + gaps.join(', '); return; }
+        document.getElementById('error' + current) && (document.getElementById('error' + current).textContent = gaps.length ? 'Noch offen: ' + gaps.join(', ') : '');
+      }
+      for (const section of form.querySelectorAll('section')) section.hidden = +section.dataset.step !== step;
+      for (const label of document.querySelectorAll('.steps span')) label.classList.toggle('active', +label.dataset.step === step);
+      if (step === 3) {
+        const data = new FormData(form);
+        document.getElementById('summary').innerHTML = [...data.entries()].filter(([k, v]) => v && typeof v === 'string' && v !== 'on')
+          .map(([k, v]) => `<li>${k}: ${String(v).slice(0, 60)}</li>`).join('');
+      }
+    }
+  </script>
+</body>
+</html>
