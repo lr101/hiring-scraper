@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from hiring_scraper.app.companion import router as companion_router
 from hiring_scraper.app.application_documents_v2 import router as application_documents_v2_router
 from hiring_scraper.app.application_generation import router as application_generation_router
+from hiring_scraper.app.apply_sessions import router as apply_sessions_router
 from hiring_scraper.app.focus import router as focus_router
 from hiring_scraper.app.journey import (  # noqa: F401 - re-exported for existing callers
     APPLICATION_WEEKLY_GOAL, ApplicationRequest, _application_momentum_json, get_application_momentum,
@@ -531,6 +532,7 @@ app.include_router(profiles_router)
 app.include_router(companion_router)
 app.include_router(application_documents_v2_router)
 app.include_router(application_generation_router)
+app.include_router(apply_sessions_router)
 app.include_router(focus_router)
 app.include_router(journey_router)
 

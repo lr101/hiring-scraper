@@ -75,7 +75,7 @@ flowchart LR
   which `scripts/dev/migrate.py` and the test harness apply too). Write sites declare source changes through
   `source_changes.py`, which invalidates caches, queues rematching and publishes search generations. Routers live beside their domain: `journey.py`
   (stages, Journey list, momentum), `focus.py` (Today's focus), `profiles.py`,
-  `companion.py`, `application_documents_v2.py`; `api.py` keeps search, companies,
+  `companion.py`, `application_documents_v2.py`, `apply_sessions.py` (live Codex form filling); `api.py` keeps search, companies,
   feeds and discovery.
 - `frontend/` — React + TypeScript + Vite single-page app.
 - `extensions/application-companion/` — Chrome extension that fills application
@@ -118,6 +118,22 @@ Removing the base CV clears the profile's inference tasks and document versions,
 including each version's render task and cached PDF by cascade. The companion
 fills saved profile facts and can capture employer form questions. See the
 [application preparation guide](application-preparation.md).
+
+### Apply sessions
+
+`apply_session.py` runs one headless Chromium per session on its own asyncio
+thread inside the API process. The API runs a single uvicorn process, so the
+in-memory registry is authoritative. A CDP screencast feeds JPEG frames to
+`/api/v1/apply-sessions/{id}/live`, a WebSocket that also carries the viewer's
+clicks, wheel and keys. Codex runs as `codex exec` (`codex_runtime.run_tool_agent`)
+with shell, web and browser features disabled. Its only tools come from
+`apply_mcp.py`, a stdio MCP server that forwards calls over a private Unix socket
+to the session. Tools act by element ref from `observe`. The session logs each
+action and enforces the guards: final-submit controls on a filled form are
+refused, Enter in a filled text field is refused, and non-GET navigations are
+aborted while Codex drives. Requests to non-public addresses are always aborted.
+The request handler reads the profile, documents and cached verified PDFs once;
+the session never touches the database.
 
 ## Invariants
 

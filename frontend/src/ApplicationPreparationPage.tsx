@@ -11,6 +11,7 @@ import {
 import type { DocumentKind, Documents, Language, Mode, Revision, Structure, Task, Version } from './applicationDocuments'
 import { readApplicationForm } from './applicationForm'
 import { useApplicationDraft } from './useApplicationDraft'
+import ApplySessionPanel from './ApplySessionPanel'
 import type { Profile } from './profile'
 import './application-preparation.css'
 
@@ -319,6 +320,11 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
         <a href={postingUrl} target="_blank" rel="noopener noreferrer">Open job posting ↗</a>
       </div>}
     </section>}
+
+    {postingUrl && <ApplySessionPanel profileId={profile.id!} jobId={job.id} connected={connected} closed={closed}
+      pdfUrls={[cv, letter].flatMap((draft, index) => draft.draft ? [
+        `${documentsUrl}/${KINDS[index]}/pdf${query}&version=${draft.draft.saved.version}&revision=${draft.draft.saved.revision}`,
+      ] : [])} />}
   </div>
 }
 

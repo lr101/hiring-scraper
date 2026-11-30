@@ -13,7 +13,8 @@ if (targets.length !== 1) throw new Error('Unexpected Codex native package layou
 const source = join(vendor, targets[0])
 const destination = resolve(process.argv[2] ?? '/codex-runtime')
 mkdirSync(destination, { recursive: true })
-for (const item of ['bin/codex', 'codex-resources/bwrap', 'codex-path/rg', 'codex-package.json']) {
+// codex-code-mode-host runs MCP tools (apply sessions); Codex looks for it next to bin/codex.
+for (const item of ['bin/codex', 'bin/codex-code-mode-host', 'codex-resources/bwrap', 'codex-path/rg', 'codex-package.json']) {
   mkdirSync(dirname(join(destination, item)), { recursive: true })
   cpSync(join(source, item), join(destination, item))
 }

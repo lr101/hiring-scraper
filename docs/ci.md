@@ -102,6 +102,7 @@ npm --prefix frontend run build
 export TEST_POSTGRES_URL=postgresql+psycopg://...@127.0.0.1:5432/radius_test DATABASE_URL="$TEST_POSTGRES_URL"
 RADIUS_EXTENSION_BROWSER_TESTS=1 uv run python scripts/ci/test_shard.py --top-level-directory tests --shard 1 --shards 2
 RADIUS_EXTENSION_BROWSER_TESTS=1 uv run python scripts/ci/test_shard.py --top-level-directory tests --shard 2 --shards 2
+RADIUS_APPLY_BROWSER_TESTS=1 uv run python -m unittest -v tests.apply_session.test_apply_session
 ```
 
 The GitHub browser jobs build that database from `docker/Dockerfile.postgres` in the checkout and run it on `127.0.0.1:5432`.
