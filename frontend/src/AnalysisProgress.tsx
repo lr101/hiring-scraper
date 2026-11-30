@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import type { ReactNode } from 'react'
 
 export type ProgressCounts = {
   done: number; queued: number; retrying: number; failed?: number; skipped?: number; last_hour: number
@@ -83,11 +84,20 @@ export function AnalysisProgressView({ data }: { data: AnalysisProgressData }) {
   </section>
 }
 
-/** Polls while the local models still have work, then stops. */
+/** Same frame as the progress card while there is nothing to chart, so the tile never vanishes. */
+export function MatchingStatusTile({ status, children }: { status: string; children: ReactNode }) {
+  return <section className="usage-tile" aria-labelledby="matching-status-heading">
+    <div className="usage-tile-head"><h2 id="matching-status-heading">Matching</h2><span>{status}</span></div>
+    <p className="usage-tile-empty">{children}</p>
+  </section>
+}
+
+/** Polls while the models still have work, then stops. Keeps retrying after errors. */
 export default function AnalysisProgress({ base, profileIds, onProgress }: {
   base: string; profileIds: number[]; onProgress?: (data: AnalysisProgressData) => void
 }) {
   const [data, setData] = useState<AnalysisProgressData | null>(null)
+  const [failed, setFailed] = useState(false)
   const key = profileIds.join(',')
   useEffect(() => {
     if (!key) return
@@ -95,18 +105,25 @@ export default function AnalysisProgress({ base, profileIds, onProgress }: {
     let timer: ReturnType<typeof setTimeout> | undefined
     const tick = () => loadAnalysisProgress(base, key.split(',').map(Number), controller.signal).then(next => {
       setData(next)
+      setFailed(false)
       onProgress?.(next)
       if (waiting(next.postings) + waiting(next.matches) > 0) timer = setTimeout(tick, POLL_MS)
     }).catch(() => {
-      if (!controller.signal.aborted) timer = setTimeout(tick, POLL_MS * 3)
+      if (controller.signal.aborted) return
+      setFailed(true)
+      timer = setTimeout(tick, POLL_MS * 3)
     })
     tick()
     return () => { controller.abort(); if (timer) clearTimeout(timer) }
   // onProgress is a notification hook; re-polling when its identity changes is not wanted.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [base, key])
-  if (!data) return null
+  if (!data) return failed
+    ? <MatchingStatusTile status="Unavailable">Matching progress is not available right now. Trying again shortly.</MatchingStatusTile>
+    : <MatchingStatusTile status="Checking…">Loading matching progress…</MatchingStatusTile>
   const total = (row: ProgressCounts) => row.done + row.queued + row.retrying + (row.failed ?? 0)
-  if (!total(data.postings) && !(data.postings.skipped ?? 0) && !total(data.matches)) return null
+  if (!total(data.postings) && !(data.postings.skipped ?? 0) && !total(data.matches)) {
+    return <MatchingStatusTile status="Up to date">No open postings to match yet. New jobs are scored as they are found.</MatchingStatusTile>
+  }
   return <AnalysisProgressView data={data} />
 }

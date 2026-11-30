@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import AnalysisProgress from './AnalysisProgress'
+import AnalysisProgress, { MatchingStatusTile } from './AnalysisProgress'
 import SiteHeader from './SiteHeader'
 import { getThemePreference, setThemePreference } from './theme'
 import type { ThemePreference } from './theme'
@@ -311,10 +311,9 @@ export default function SettingsPage() {
       <section className="settings-overview" aria-label="Status">
         {profileIds && profileIds.length > 0
           ? <AnalysisProgress base={API} profileIds={profileIds} />
-          : <section className="usage-tile" aria-labelledby="matching-status-heading">
-            <div className="usage-tile-head"><h2 id="matching-status-heading">Matching</h2><span>{profileIds ? 'No profile yet' : 'Checking…'}</span></div>
-            <p className="usage-tile-empty">{profileIds ? <>Create a <a href="/profile">job profile</a> to start matching.</> : 'Loading matching progress…'}</p>
-          </section>}
+          : <MatchingStatusTile status={profileIds ? 'No profile yet' : 'Checking…'}>
+            {profileIds ? <>Create a <a href="/profile">job profile</a> to start matching.</> : 'Loading matching progress…'}
+          </MatchingStatusTile>}
         <UsageTile key={modelRevision} />
       </section>
 
