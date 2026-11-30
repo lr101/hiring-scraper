@@ -9,6 +9,18 @@ from hiring_scraper.app import job_search, models, source_changes
 from tests import pg
 
 
+def _stop_on_first_pause(worker, error):
+    """End the worker loop at its first idle/backoff pause, without touching process signal handlers."""
+    from contextlib import ExitStack
+    import threading
+    stack = ExitStack()
+    stop = threading.Event()
+    stack.enter_context(patch.object(worker, 'STOP', stop))
+    stack.enter_context(patch.object(stop, 'wait', side_effect=error))
+    stack.enter_context(patch.object(worker, 'install_stop_handlers', lambda *args, **kwargs: False))
+    return stack
+
+
 class MatchProgressTests(unittest.TestCase):
     def setUp(self):
         self.engine = pg.engine(self)
@@ -87,14 +99,17 @@ class MatchProgressTests(unittest.TestCase):
         with patch.object(job_search, 'SessionLocal', self.factory), \
                 patch.object(job_search, '_MATCH_WORK_PAGE_SIZE', 2), \
                 patch.object(profile_match_worker, 'prepare_once', expensive_work), \
-                patch.object(profile_match_worker.time, 'sleep', side_effect=EndIteration):
+                _stop_on_first_pause(profile_match_worker, EndIteration):
             with self.assertLogs(profile_match_worker.LOG, level='INFO') as logs:
                 with self.assertRaises(EndIteration):
                     profile_match_worker.main()
             self.assertFalse(any('ERROR' in line for line in logs.output), logs.output)
+        # Preparation ran after the first committed page, and the worker kept
+        # draining the backfill without pausing until it was idle.
         self.assertEqual(observed_cursors, [self.job_ids[1]])
         with self.factory() as session:
-            self.assertIsNotNone(session.get(models.ProfileMatchProgress, self.profile_id))
+            self.assertIsNone(session.get(models.ProfileMatchProgress, self.profile_id))
+            self.assertEqual(len(session.scalars(select(models.ProfileJobMatch)).all()), 5)
 
     def test_unrelated_ingestion_does_not_discard_a_verified_page(self):
         original = job_search.match_job
@@ -155,7 +170,7 @@ class MatchProgressTests(unittest.TestCase):
         with patch.object(job_search, 'SessionLocal', self.factory), \
                 patch.object(profile_match_worker, 'refresh_profile_match_indexes_once',
                              side_effect=job_search.ProfileIndexChanged('retry page')), \
-                patch.object(profile_match_worker.time, 'sleep', side_effect=EndIteration), \
+                _stop_on_first_pause(profile_match_worker, EndIteration), \
                 patch.object(profile_match_worker, 'prepare_once', lambda: None):
             with self.assertLogs(profile_match_worker.LOG):
                 with self.assertRaises(EndIteration):
@@ -172,13 +187,15 @@ class MatchProgressTests(unittest.TestCase):
         events = []
         with patch.object(job_search, 'SessionLocal', self.factory), \
                 patch.object(job_search, '_MATCH_WORK_PAGE_SIZE', 2), \
-                patch.object(profile_match_worker.time, 'sleep', side_effect=EndIteration), \
+                _stop_on_first_pause(profile_match_worker, EndIteration), \
                 patch.object(profile_match_worker, 'prepare_once', lambda: events.append('prepare')):
             with self.assertRaises(EndIteration):
                 profile_match_worker.main()
+        # Preparation got its turn after the first dirty page; the worker then
+        # drained the rest of the queue before its first idle pause.
         self.assertEqual(events, ['prepare'])
         with self.factory() as session:
-            self.assertEqual(len(session.scalars(select(models.MatchDirtyJob)).all()), 3)
+            self.assertEqual(len(session.scalars(select(models.MatchDirtyJob)).all()), 0)
 
     def test_each_source_and_evidence_event_keeps_a_durable_refresh(self):
         from sqlalchemy import delete

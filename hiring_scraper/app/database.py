@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import re
 import time
 from collections.abc import Generator
 
@@ -135,15 +136,28 @@ def _ensure_concurrent_index(connection, name: str, create_sql: str) -> None:
     connection.execute(text(create_sql))
 
 
+_RUNTIME_TABLE = re.compile(r"\b(?:ALTER TABLE|ON)\s+([a-z_][a-z0-9_]*)\b")
+
+
+def _table_exists(connection, statement: str) -> bool:
+    """Skip a step whose table is absent (an older schema, e.g. mid-rollback); the next start applies it."""
+    table = _RUNTIME_TABLE.search(statement)
+    if table is None:
+        return True
+    return connection.execute(text("SELECT to_regclass(:name) IS NOT NULL"), {"name": table.group(1)}).scalar()
+
+
 def ensure_runtime_schema(database_url: str) -> None:
     """Apply RUNTIME_COLUMNS and RUNTIME_INDEXES idempotently (safe to rerun)."""
     schema_engine = create_engine(database_url, isolation_level="AUTOCOMMIT")
     try:
         with schema_engine.connect() as connection:
             for statement in RUNTIME_COLUMNS:
-                connection.execute(text(statement))
+                if _table_exists(connection, statement):
+                    connection.execute(text(statement))
             for name, create_sql in RUNTIME_INDEXES:
-                _ensure_concurrent_index(connection, name, create_sql)
+                if _table_exists(connection, create_sql):
+                    _ensure_concurrent_index(connection, name, create_sql)
     finally:
         schema_engine.dispose()
 
