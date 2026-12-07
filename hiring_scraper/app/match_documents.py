@@ -9,6 +9,7 @@ not hide existing matches; a job that was never analysed stays pending.
 from __future__ import annotations
 
 import hashlib
+import json
 
 from typing import Any
 
@@ -38,14 +39,23 @@ def load_match_documents(session, jobs, profiles) -> MatchDocuments:
     profile_ids = sorted({profile.id for profile in profiles if profile.id is not None})
     for start in range(0, len(job_ids), 800):
         batch = job_ids[start:start + 800]
-        for row in session.scalars(select(JobAnalysis).where(JobAnalysis.job_id.in_(batch))):
+        for row in session.scalars(
+            select(JobAnalysis).where(JobAnalysis.job_id.in_(batch)).execution_options(populate_existing=True)
+        ):
             if _usable_analysis(row):
                 documents[('job', row.job_id)] = row
         if profile_ids:
             for row in session.scalars(select(MatchEvidence).where(
-                    MatchEvidence.job_id.in_(batch), MatchEvidence.profile_id.in_(profile_ids))):
+                    MatchEvidence.job_id.in_(batch), MatchEvidence.profile_id.in_(profile_ids)
+            ).execution_options(populate_existing=True)):
                 documents[('pair', row.profile_id, row.job_id)] = row
     return documents
+
+
+def evidence_output_digest(payload: dict) -> str:
+    """Hash the produced evidence, including the scoring provider stored in its payload."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 
 def evidence_stamp(analysis_hash: str | None, evidence_analysis_hash: str | None,

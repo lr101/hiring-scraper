@@ -61,6 +61,25 @@ def _unplaced(data: dict) -> bool:
     return not data.get("locations") and not (data.get("location") or "").strip()
 
 
+def apply_company_address(
+    data: dict,
+    *,
+    is_remote: bool,
+    employer_id: int | None,
+    feed_company_id: int | None,
+    address: dict | None,
+) -> dict:
+    """Return a copy of ``data`` placed at the employer's site without mutating ``Job``."""
+    if address is None or is_remote or not _unplaced(data) or employer_id not in {None, feed_company_id}:
+        return data
+    return {
+        **data,
+        "location": address["label"],
+        "locations": [address],
+        "raw_metadata": {**(data.get("raw_metadata") or {}), "location_source": "company_address"},
+    }
+
+
 def with_company_address(data: dict, job: Job, address: dict | None, employer: Company | None,
                          feed: JobFeed) -> dict:
     """Place a posting at its own employer's site when the page names no place.

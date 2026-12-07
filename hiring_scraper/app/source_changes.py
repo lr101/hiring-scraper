@@ -30,9 +30,9 @@ import os
 from collections.abc import Iterable
 from uuid import uuid4
 
-from sqlalchemy import delete, event, exists, func, inspect, insert, literal, select, text, true, update
+from sqlalchemy import and_, delete, event, exists, func, inspect, insert, literal, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from hiring_scraper.app.models import (
     Company, Job, JobAnalysis, JobAnalysisQueue, JobFeed, JobLocation, JobSearchState, MatchDirtyJob, MatchEvidence,
@@ -44,6 +44,11 @@ LOG = logging.getLogger(__name__)
 _DECLARED = 'source_changes_declared'
 _DETECTED = 'source_changes_detected'
 _DIRTY = 'source_changes_search_dirty'
+_PRERANK_INPUT_CHANGED = 'source_changes_prerank_input_changed'
+_FLUSHED_FEEDS = 'source_changes_flushed_feeds'
+_MATCH_FEEDS = 'source_changes_match_feeds'
+_FLUSHED_COMPANIES = 'source_changes_flushed_companies'
+_MATCH_COMPANIES = 'source_changes_match_companies'
 
 # Fields whose changes affect search or matching.
 TRACKED_FIELDS = {
@@ -53,12 +58,15 @@ TRACKED_FIELDS = {
           "location_text", "is_remote", "work_arrangement", "employment_type", "schedule",
           "department", "seniority", "date_posted", "salary", "raw_metadata", "enrichment",
           "first_seen_at", "is_active", "closed_at"},
-    JobLocation: {"job_id", "label", "latitude", "longitude", "country_code"},
+    JobLocation: {"job_id", "label", "latitude", "longitude", "precision", "country_code"},
     UserProfile: {"preferences"},
     ProfileCV: {"extracted_text", "variants"},
     JobAnalysis: {"source_hash", "version", "status", "payload"},
     MatchEvidence: {"version", "analysis_hash", "units_hash", "payload"},
 }
+# Subsets of Company/JobFeed tracked fields that matching or deduplication reads.
+FEED_MATCH_FIELDS = frozenset({"company_id", "provider", "tenant"})
+COMPANY_MATCH_FIELDS = frozenset({"state", "country_code", "category", "source"})
 
 
 def tracked_values(item) -> tuple:
@@ -101,8 +109,13 @@ def queue_stale_rematch(session: Session, job_ids: Iterable[int]) -> None:
     session.execute(statement.on_conflict_do_nothing(index_elements=['job_id']))
 
 
-def _mark_stale_analyses(session: Session, jobs: list[Job]) -> None:
-    """Flag analyses whose posting text changed. They stay in use until re-analysed."""
+def _mark_stale_analyses(session: Session, jobs: list[Job], filtered: set[int] | None = None) -> None:
+    """Flag analyses whose posting text changed. They stay in use until re-analysed.
+
+    Postings the profile filter hides (``filtered``, see ``scrape_filter``) are not
+    queued for analysis or evidence, and leave the analysis queue, unless the user
+    saved or progressed them or asked for their analysis.
+    """
     from sqlalchemy import or_
 
     from hiring_scraper.app.analysis_gate import fresh_job_clause, user_intent_job_exists
@@ -116,36 +129,68 @@ def _mark_stale_analyses(session: Session, jobs: list[Job]) -> None:
         session.execute(update(JobAnalysis).where(JobAnalysis.job_id.in_(stale)).values(status='stale'))
     # New, edited or never successfully analysed postings enter the queue only when
     # fresh, user-intent, or already marked priority.
+    filtered = set(filtered or ())
+    if filtered:
+        from hiring_scraper.app.analysis_gate import user_intent_job_exists as _intent
+        session.execute(delete(JobAnalysisQueue).where(
+            JobAnalysisQueue.job_id.in_(sorted(filtered)),
+            JobAnalysisQueue.priority.is_(False),
+            ~_intent(JobAnalysisQueue.job_id),
+        ))
     needed = [job.id for job in jobs if job.is_active and (job.id not in stored or job.id in stale
                                                            or stored[job.id][1] != 'ok')]
-    if needed:
+    prerank_changed = set(stale) | session.info.get(_PRERANK_INPUT_CHANGED, set())
+    reset_needed = [job.id for job in jobs if job.is_active and job.id in prerank_changed]
+    keep_needed = [job_id for job_id in needed if job_id not in prerank_changed]
+    if reset_needed or keep_needed:
         intent = user_intent_job_exists(Job.id)
         already_priority = exists(select(1).where(
             JobAnalysisQueue.job_id == Job.id,
             JobAnalysisQueue.priority.is_(True),
         ))
-        eligible = select(Job.id, literal(utcnow()), intent).where(
-            Job.id.in_(needed),
-            or_(intent, already_priority, fresh_job_clause()),
-        )
-        statement = pg_insert(JobAnalysisQueue).from_select(['job_id', 'queued_at', 'priority'], eligible)
-        # A newer queued_at tells an in-flight analysis of the old text not to dequeue.
-        # Reset pre-rank similarity so edited text is re-scored, while preserving priority.
-        session.execute(statement.on_conflict_do_update(
-            index_elements=['job_id'],
-            set_={
-                'retry_at': None,
-                'queued_at': statement.excluded.queued_at,
-                'priority': or_(JobAnalysisQueue.priority, statement.excluded.priority),
-                'similarity': None,
-                'raw_similarity': None,
-                'profile_set_hash': None,
-            },
-        ))
+        if reset_needed:
+            already_queued = exists(select(1).where(JobAnalysisQueue.job_id == Job.id))
+            eligible = select(Job.id, literal(utcnow()), intent).where(
+                Job.id.in_(reset_needed),
+                or_(already_queued, and_(Job.id.in_(needed), or_(intent, fresh_job_clause()))),
+                or_(intent, already_priority, Job.id.not_in(sorted(filtered) or [-1])),
+            )
+            statement = pg_insert(JobAnalysisQueue).from_select(['job_id', 'queued_at', 'priority'], eligible)
+            # A newer queued_at tells an in-flight analysis of the old text not to dequeue.
+            # Reset pre-rank similarity when its text, title or eligibility inputs changed.
+            session.execute(statement.on_conflict_do_update(
+                index_elements=['job_id'],
+                set_={
+                    'retry_at': None,
+                    'queued_at': statement.excluded.queued_at,
+                    'priority': or_(JobAnalysisQueue.priority, statement.excluded.priority),
+                    'similarity': None,
+                    'raw_similarity': None,
+                    'profile_set_hash': None,
+                },
+            ))
+        if keep_needed:
+            eligible = select(Job.id, literal(utcnow()), intent).where(
+                Job.id.in_(keep_needed),
+                or_(intent, already_priority, fresh_job_clause()),
+                or_(intent, already_priority, Job.id.not_in(sorted(filtered) or [-1])),
+            )
+            statement = pg_insert(JobAnalysisQueue).from_select(['job_id', 'queued_at', 'priority'], eligible)
+            # Non-text edits (salary, dates, etc.) preserve cached pre-rank similarity.
+            session.execute(statement.on_conflict_do_update(
+                index_elements=['job_id'],
+                set_={'priority': True},
+                where=and_(JobAnalysisQueue.priority.is_(False), statement.excluded.priority.is_(True)),
+            ))
     # Reopened postings keep their analysis, but their pair evidence may have been
     # dropped while closed: queue pairs without evidence for the current output.
     analysed = [job.id for job in jobs if job.is_active and job.id in stored and job.id not in stale
                 and stored[job.id][1] in ('ok', 'stale')]
+    if filtered and analysed:
+        from hiring_scraper.app.analysis_gate import user_intent_job_exists as _intent
+        wanted = set(session.scalars(select(Job.id).where(
+            Job.id.in_(sorted(filtered & set(analysed))), _intent(Job.id))))
+        analysed = [job_id for job_id in analysed if job_id not in filtered or job_id in wanted]
     if analysed:
         from hiring_scraper.matching_v3.evidence import VERSION as EVIDENCE_VERSION
         matching = exists(select(1).where(
@@ -177,35 +222,97 @@ def jobs_changed(session: Session, job_ids: Iterable[int]) -> None:
     session.flush()
     _declare(session, 'job', ids)
     jobs = session.scalars(
-        select(Job).where(Job.id.in_(ids)).execution_options(populate_existing=True)
+        select(Job).where(Job.id.in_(ids)).options(
+            selectinload(Job.locations), joinedload(Job.feed).joinedload(JobFeed.company),
+            joinedload(Job.employer_company))
+        .execution_options(populate_existing=True)
     ).all()
     if jobs:
-        _mark_stale_analyses(session, jobs)
+        from hiring_scraper.app import scrape_filter
+        scrape_filter.stamp(session, jobs)
+        _mark_stale_analyses(session, jobs, scrape_filter.filtered_ids(session, ids))
         _queue_rematch(session, [job.id for job in jobs])
     session.info[_DIRTY] = True
 
 
+def filters_changed(session: Session, jobs: list[Job]) -> None:
+    """Postings whose profile filter verdict changed (``scrape_filter.reconcile_once``).
+
+    Queue or drop their analysis and evidence work and rematch them. Browse
+    snapshots do not use the verdict, so the search generation stays.
+    """
+    if not jobs:
+        return
+    from hiring_scraper.app import scrape_filter
+    ids = [job.id for job in jobs]
+    _mark_stale_analyses(session, jobs, scrape_filter.filtered_ids(session, ids))
+    _queue_rematch(session, ids)
+
+
+def _forget_filters(session: Session, job_ids_query) -> None:
+    """Drop filter verdicts that may depend on an edited feed or company.
+
+    The area and country checks fall back to the company's country and state when
+    a posting names no workplace, so its verdict can be out of date. Without the
+    verdict the posting is matched again and queued like an unfiltered one; its
+    next content change or filter sweep decides again. Only ``job_filters`` rows
+    are written, never the job rows.
+    """
+    from hiring_scraper.app.models import JobFilter
+    ids = sorted(session.scalars(delete(JobFilter).where(JobFilter.job_id.in_(job_ids_query))
+                                 .returning(JobFilter.job_id)))
+    if not ids:
+        return
+    jobs = session.scalars(select(Job).where(Job.id.in_(ids)).options(
+        selectinload(Job.locations), joinedload(Job.feed).joinedload(JobFeed.company),
+        joinedload(Job.employer_company)).execution_options(populate_existing=True)).unique().all()
+    _mark_stale_analyses(session, list(jobs), set())
+
+
 def feeds_changed(session: Session, feed_ids: Iterable[int]) -> None:
-    """Declare feed edits (owner, provider, tenant or source revision)."""
+    """Declare feed edits (owner, provider, tenant or source revision).
+
+    Company, provider and tenant edits queue the feed's active jobs for matching
+    and vacancy identity indexing. A source revision alone invalidates search snapshots.
+    """
     ids = _ids(feed_ids)
     if not ids:
         return
     session.flush()
     _declare(session, 'feed', ids)
-    _queue_rematch(session, select(Job.id).where(Job.feed_id.in_(ids)))
+    flushed = session.info.get(_FLUSHED_FEEDS, set())
+    match_feeds = session.info.get(_MATCH_FEEDS, set())
+    rematch_ids = [feed_id for feed_id in ids if feed_id in match_feeds or feed_id not in flushed]
+    if rematch_ids:
+        affected = select(Job.id).where(Job.feed_id.in_(rematch_ids), Job.is_active.is_(True))
+        _forget_filters(session, affected)
+        _queue_rematch(session, affected)
     session.info[_DIRTY] = True
 
 
 def companies_changed(session: Session, company_ids: Iterable[int]) -> None:
-    """Declare company edits that change search facts (name, domain, state, ...)."""
+    """Declare company edits that change search facts (name, domain, state, ...).
+
+    Only active jobs of companies whose match-relevant fields (``state``,
+    ``country_code``, ``category``, ``source``) changed are queued for rematching;
+    name and domain edits only invalidate search snapshots.
+    """
     ids = _ids(company_ids)
     if not ids:
         return
     session.flush()
     _declare(session, 'company', ids)
-    feeds = select(JobFeed.id).where(JobFeed.company_id.in_(ids))
-    _queue_rematch(session, select(Job.id).where(
-        Job.feed_id.in_(feeds) | Job.employer_company_id.in_(ids)))
+    flushed = session.info.get(_FLUSHED_COMPANIES, set())
+    match_companies = session.info.get(_MATCH_COMPANIES, set())
+    rematch_ids = [cid for cid in ids if cid in match_companies or cid not in flushed]
+    if rematch_ids:
+        feeds = select(JobFeed.id).where(JobFeed.company_id.in_(rematch_ids))
+        affected = select(Job.id).where(
+            Job.is_active.is_(True),
+            Job.feed_id.in_(feeds) | Job.employer_company_id.in_(rematch_ids),
+        )
+        _forget_filters(session, affected)
+        _queue_rematch(session, affected)
     session.info[_DIRTY] = True
 
 
@@ -222,14 +329,15 @@ def profile_changed(
     worker notices changed CV lines by hash and refreshes the pair evidence. When
     ``presentation_only`` is true (only ``min_match_score`` / ``include_unknown``
     or non-scoring fields changed), bumps ``source_version`` to serialize against
-    in-flight workers without touching ``match_index_version``.
+    in-flight workers without touching ``match_index_version``. Browse snapshots
+    are profileless, so profile edits do not bump the global search generation;
+    a missing default-area snapshot is queued for prewarm directly instead.
     """
     session.flush()
     _declare(session, 'profile', [profile_id])
     # The version bump locks the row until commit; publishers verify the version.
     _bump_profiles(session, [profile_id])
     if presentation_only:
-        session.info[_DIRTY] = True
         return
     profile = session.scalar(select(UserProfile).where(UserProfile.id == profile_id)
                              .execution_options(populate_existing=True))
@@ -237,18 +345,22 @@ def profile_changed(
         return
     if career_facts_changed:
         profile.match_index_version = None
-    session.info[_DIRTY] = True
+    from hiring_scraper.app.search_snapshots import enqueue_profile_area_prewarm
+    enqueue_profile_area_prewarm(session, profile)
 
 
 def analysis_changed(session: Session, job_ids: Iterable[int]) -> None:
-    """Declare published job analyses or pair evidence: rematch those jobs."""
+    """Declare published job analyses or pair evidence: rematch those jobs.
+
+    Browse snapshots are profileless and do not read analyses or evidence, so
+    publishing model outputs does not bump the global search generation.
+    """
     jobs = _ids(job_ids)
     if not jobs:
         return
     session.flush()
     _declare(session, 'job', jobs)
     _queue_rematch(session, jobs)
-    session.info[_DIRTY] = True
 
 
 def finish(session: Session) -> None:
@@ -296,7 +408,102 @@ def _from_test_code() -> bool:
     return False
 
 
+def _job_prerank_inputs_changed(session: Session, item: Job) -> bool:
+    from hiring_scraper.app.analysis_gate import PRERANK_JOB_FIELDS, rule_out_posting_text_inputs
+
+    if item in session.new:
+        return True
+    state = inspect(item)
+    if any(state.attrs[name].history.has_changes() for name in PRERANK_JOB_FIELDS):
+        return True
+    if state.attrs.locations.history.has_changes():
+        return True
+    desc_history = state.attrs['description'].history
+    meta_history = state.attrs['raw_metadata'].history
+    if not desc_history.has_changes() and not meta_history.has_changes():
+        return False
+    from hiring_scraper.job_analysis import job_lines, source_hash
+    if any(history.has_changes() and not history.deleted for history in (desc_history, meta_history)):
+        return True
+    old_description = desc_history.deleted[0] if desc_history.deleted else item.description
+    old_metadata = meta_history.deleted[0] if meta_history.deleted else item.raw_metadata
+    if rule_out_posting_text_inputs(old_description, old_metadata) != rule_out_posting_text_inputs(
+        item.description, item.raw_metadata
+    ):
+        return True
+    old_hash = source_hash(job_lines({'title': item.title, 'description': old_description, 'raw_metadata': old_metadata}))
+    new_hash = source_hash(job_lines({'title': item.title, 'description': item.description, 'raw_metadata': item.raw_metadata}))
+    return old_hash != new_hash
+
+
+def _location_job_ids(location: JobLocation) -> set[int]:
+    state = inspect(location)
+    owner_ids = (*state.attrs.job_id.history.deleted, location.job_id)
+    owners = (*state.attrs.job.history.deleted, *state.attrs.job.history.added)
+    return {value for value in (*owner_ids, *(owner.id for owner in owners if owner is not None))
+            if value is not None}
+
+
+def _invalidate_ingestion_hashes(session: Session, _flush_context, _instances) -> None:
+    """Invalidate source hashes on edits that do not supply a fresh ingestion hash."""
+    from hiring_scraper.app.job_ingestion import JOB_CONTENT_FIELDS
+
+    jobs = set()
+    location_job_ids = set()
+    job_fields = (*JOB_CONTENT_FIELDS, 'feed_id', 'feed', 'employer_company_id', 'employer_company', 'locations')
+    for item in (*session.new, *session.dirty, *session.deleted):
+        state = inspect(item)
+        if isinstance(item, Job) and item not in session.deleted and any(
+            state.attrs[name].history.has_changes() for name in job_fields
+        ):
+            jobs.add(item)
+        elif isinstance(item, JobLocation) and _changed(session, item):
+            location_job_ids.update(_location_job_ids(item))
+    location_job_ids.difference_update(job.id for job in jobs)
+    if location_job_ids:
+        jobs.update(session.scalars(select(Job).where(
+            Job.id.in_(location_job_ids), Job.source_content_hash.is_not(None),
+        )))
+    for job in jobs.difference(session.deleted):
+        # Ingestion supplies a hash in the same flush as its covered values.
+        if not inspect(job).attrs.source_content_hash.history.has_changes():
+            job.source_content_hash = None
+
+
+def _record_field_changes(session: Session) -> None:
+    """Record narrow change flags from live ORM attribute history during flush."""
+    from hiring_scraper.app.analysis_gate import PRERANK_LOCATION_FIELDS
+
+    prerank_changed = session.info.setdefault(_PRERANK_INPUT_CHANGED, set())
+    flushed_feeds = session.info.setdefault(_FLUSHED_FEEDS, set())
+    match_feeds = session.info.setdefault(_MATCH_FEEDS, set())
+    flushed_companies = session.info.setdefault(_FLUSHED_COMPANIES, set())
+    match_companies = session.info.setdefault(_MATCH_COMPANIES, set())
+    for item in (*session.new, *session.dirty, *session.deleted):
+        if isinstance(item, Job):
+            if item not in session.deleted and item.id is not None and _job_prerank_inputs_changed(session, item):
+                prerank_changed.add(item.id)
+        elif isinstance(item, JobLocation):
+            if item in session.new or item in session.deleted or any(
+                inspect(item).attrs[name].history.has_changes() for name in (*PRERANK_LOCATION_FIELDS, 'job')
+            ):
+                prerank_changed.update(_location_job_ids(item))
+        elif isinstance(item, JobFeed) and item.id is not None:
+            flushed_feeds.add(item.id)
+            if item not in session.new:
+                state = inspect(item)
+                if item in session.deleted or any(state.attrs[name].history.has_changes() for name in FEED_MATCH_FIELDS):
+                    match_feeds.add(item.id)
+        elif isinstance(item, Company) and item.id is not None:
+            flushed_companies.add(item.id)
+            if item not in session.new:
+                state = inspect(item)
+                if item in session.deleted or any(state.attrs[name].history.has_changes() for name in COMPANY_MATCH_FIELDS):
+                    match_companies.add(item.id)
+
+
 def _detect(session: Session, _flush_context) -> None:
+    _record_field_changes(session)
     # Strict mode checks application write paths; test fixtures that insert
     # rows directly simulate existing data and are not write paths.
     if strict() and _from_test_code():
@@ -343,7 +550,17 @@ def _verify(session: Session) -> None:
 
 
 def _reset(session: Session) -> None:
-    for key in (_DECLARED, _DETECTED, _DIRTY, 'source_changes_finished'):
+    for key in (
+        _DECLARED,
+        _DETECTED,
+        _DIRTY,
+        _PRERANK_INPUT_CHANGED,
+        _FLUSHED_FEEDS,
+        _MATCH_FEEDS,
+        _FLUSHED_COMPANIES,
+        _MATCH_COMPANIES,
+        'source_changes_finished',
+    ):
         session.info.pop(key, None)
 
 
@@ -363,6 +580,7 @@ def _transaction_end(session: Session, transaction) -> None:
         _reset(session)
 
 
+event.listen(Session, "before_flush", _invalidate_ingestion_hashes)
 event.listen(Session, "after_flush", _detect)
 event.listen(Session, "before_commit", _before_commit)
 event.listen(Session, "after_transaction_end", _transaction_end)

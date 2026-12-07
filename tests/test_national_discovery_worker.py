@@ -184,6 +184,161 @@ class NationalDiscoveryWorkerTests(unittest.TestCase):
         self.assertEqual(second[0],companies[0].id)
         self.assertIsNone(worker._claim_campaign_company(now=now),'A company whose ranked revisit is in the future must remain queued')
 
+    def _career_campaign(self, total):
+        with self.factory.begin() as session:
+            job=session.get(DiscoveryJob,self.job_id)
+            job.status='running';job.stage='career_page_discovery';job.candidate_total=total
+
+    def test_parked_companies_queued_tasks_are_skipped_by_a_bounded_sweep(self):
+        now=utcnow();self._career_campaign(2)
+        with self.factory.begin() as session:
+            parked=Company(source='openstreetmap',source_id='way/parked-sweep',name='Parked',
+                website_url='https://parked-sweep-test.de/',crawl_paused=True,next_discovery_at=now-timedelta(hours=1))
+            active=Company(source='openstreetmap',source_id='way/active-sweep',name='Active',
+                website_url='https://active-sweep-test.de/',next_discovery_at=now-timedelta(hours=1))
+            session.add_all([parked,active]);session.flush()
+            session.add_all(DiscoveryJobCompany(discovery_job_id=self.job_id,company_id=c.id,status='queued')
+                for c in (parked,active))
+            parked_id,active_id=parked.id,active.id
+        with patch.dict(worker._PAUSED_SWEEP,{'cursor':0,'next_at':0.0}):
+            claims=worker._claim_campaign_companies(4,now=now)
+        self.assertEqual([claim[0] for claim in claims],[active_id])
+        with self.factory() as session:
+            item=session.scalar(select(DiscoveryJobCompany).where(DiscoveryJobCompany.company_id==parked_id))
+            job=session.get(DiscoveryJob,self.job_id)
+            self.assertEqual(item.status,'skipped')
+            self.assertEqual(job.processed_count,1)
+            self.assertEqual(job.status,'running')
+
+    def _stale_running_task(self, *, lease, run_status, jobs_found=0):
+        from hiring_scraper.app.models import DiscoveryRun
+        now=utcnow();self._career_campaign(1)
+        with self.factory.begin() as session:
+            company=Company(source='openstreetmap',source_id='way/stale',name='Stale',
+                website_url='https://stale-task-test.de/',next_discovery_at=now+timedelta(days=20),
+                discovery_lease_until=lease)
+            session.add(company);session.flush()
+            run=DiscoveryRun(company_id=company.id,started_at=now-timedelta(hours=2),status=run_status,
+                jobs_found=jobs_found,finished_at=None if run_status=='running' else now-timedelta(hours=1))
+            session.add(run);session.flush()
+            item=DiscoveryJobCompany(discovery_job_id=self.job_id,company_id=company.id,status='running',
+                started_at=now-timedelta(hours=2),discovery_run_id=run.id)
+            session.add(item);session.flush()
+            return now,item.id
+
+    def test_stale_task_whose_result_was_saved_is_finished_not_crawled_again(self):
+        now,item_id=self._stale_running_task(lease=None,run_status='jobs_extracted',jobs_found=3)
+        self.assertEqual(worker._claim_campaign_companies(4,now=now),[])
+        with self.factory() as session:
+            item=session.get(DiscoveryJobCompany,item_id);job=session.get(DiscoveryJob,self.job_id)
+            self.assertEqual((item.status,item.jobs_found),('completed',3))
+            self.assertEqual((job.processed_count,job.jobs_found,job.status),(1,3,'completed'))
+
+    def test_stale_check_leaves_a_task_whose_heartbeat_keeps_its_lease(self):
+        now,item_id=self._stale_running_task(lease=utcnow()+timedelta(minutes=10),run_status='running')
+        worker._claim_campaign_companies(4,now=now)
+        with self.factory() as session:
+            self.assertEqual(session.get(DiscoveryJobCompany,item_id).status,'running')
+
+    def test_expired_stale_task_is_requeued(self):
+        now,item_id=self._stale_running_task(lease=utcnow()-timedelta(minutes=1),run_status='running')
+        worker._claim_campaign_companies(4,now=now)
+        with self.factory() as session:
+            self.assertEqual(session.get(DiscoveryJobCompany,item_id).status,'queued')
+
+    def test_queued_office_alias_is_canonicalized_before_any_crawl(self):
+        now=utcnow();self._career_campaign(1)
+        with self.factory.begin() as session:
+            root=Company(source='openstreetmap',source_id='way/root',name='Root',country_code='DE',
+                website_url='https://alias-claim-test.de/',domain='alias-claim-test.de',
+                next_discovery_at=now+timedelta(days=3))
+            session.add(root);session.flush()
+            alias=Company(source='openstreetmap',source_id='way/alias',name='Alias',country_code='DE',
+                website_url='https://www.alias-claim-test.de/',domain='www.alias-claim-test.de',
+                next_discovery_at=now-timedelta(hours=1))
+            session.add(alias);session.flush()
+            item=DiscoveryJobCompany(discovery_job_id=self.job_id,company_id=alias.id,status='queued')
+            session.add(item);session.flush();root_id,item_id=root.id,item.id
+        self.assertEqual(worker._claim_campaign_companies(4,now=now),[])
+        with self.factory() as session:
+            item=session.get(DiscoveryJobCompany,item_id)
+            self.assertEqual((item.company_id,item.status),(root_id,'queued'))
+
+    def test_national_task_behind_a_full_due_window_is_still_claimed(self):
+        # Older due companies without a national task fill the whole window; a
+        # location-only worker never drains them, so the campaign must continue
+        # from its own queue instead of waiting forever.
+        now=utcnow();self._career_campaign(1)
+        with self.factory.begin() as session:
+            session.add_all(Company(source='openstreetmap',source_id=f'way/older-{index}',name=f'Older {index}',
+                website_url=f'https://older-{index}-window-test.de/',next_discovery_at=now-timedelta(days=10))
+                for index in range(5))
+            target=Company(source='openstreetmap',source_id='way/behind',name='Behind',
+                website_url='https://behind-window-test.de/',next_discovery_at=now-timedelta(hours=1))
+            session.add(target);session.flush()
+            session.add(DiscoveryJobCompany(discovery_job_id=self.job_id,company_id=target.id,status='queued'))
+            target_id=target.id
+        with patch.object(worker,'CLAIM_WINDOW',3), patch.dict(worker._COUNTRY_QUEUE_CURSOR,{},clear=True):
+            claims=worker._claim_campaign_companies(2,now=now)
+        self.assertEqual([claim[0] for claim in claims],[target_id])
+
+    def test_two_offices_of_one_website_take_its_task_once_without_a_conflict(self):
+        now=utcnow();self._career_campaign(2)
+        with self.factory.begin() as session:
+            root=Company(source='openstreetmap',source_id='way/two-root',name='Root',country_code='DE',
+                website_url='https://two-alias-test.de/',domain='two-alias-test.de',
+                next_discovery_at=now+timedelta(days=3))
+            session.add(root);session.flush()
+            aliases=[Company(source='openstreetmap',source_id=f'way/two-alias-{index}',name=f'Office {index}',
+                country_code='DE',website_url='https://www.two-alias-test.de/',domain=domain,
+                next_discovery_at=now-timedelta(hours=1))
+                for index,domain in enumerate(('www.two-alias-test.de','WWW.two-alias-test.de'))]
+            session.add_all(aliases);session.flush()
+            session.add_all(DiscoveryJobCompany(discovery_job_id=self.job_id,company_id=alias.id,status='queued')
+                            for alias in aliases)
+            root_id=root.id
+        with patch.dict(worker._COUNTRY_QUEUE_CURSOR,{},clear=True):
+            self.assertEqual(worker._claim_campaign_companies(4,now=now),[])
+        with self.factory() as session:
+            items=session.scalars(select(DiscoveryJobCompany).order_by(DiscoveryJobCompany.id)).all()
+            # One office now stands for the website; the other is a recorded duplicate.
+            self.assertEqual(sorted(item.status for item in items),['queued','skipped'])
+            self.assertEqual([item.company_id for item in items if item.status=='queued'],[root_id])
+
+    def test_stale_recovery_leaves_a_campaign_cancelled_while_it_ran(self):
+        from sqlalchemy import event, text
+        now,item_id=self._stale_running_task(lease=None,run_status='jobs_extracted',jobs_found=3)
+        cancelled=[]
+
+        def cancel_after_the_stale_query(_conn,_cursor,statement,*_):
+            # The API cancels the campaign right after recovery selected its task.
+            if cancelled or 'started_at <' not in statement:
+                return
+            cancelled.append(True)
+            with self.engine.begin() as other:
+                other.execute(text("UPDATE discovery_jobs SET status='cancelled' WHERE id=:id"),{'id':self.job_id})
+
+        event.listen(self.engine,'after_cursor_execute',cancel_after_the_stale_query)
+        try:
+            worker._claim_campaign_companies(4,now=now)
+        finally:
+            event.remove(self.engine,'after_cursor_execute',cancel_after_the_stale_query)
+        self.assertEqual(cancelled,[True])
+        with self.factory() as session:
+            item=session.get(DiscoveryJobCompany,item_id);job=session.get(DiscoveryJob,self.job_id)
+            self.assertEqual((item.status,job.status,job.processed_count),('running','cancelled',0))
+
+    def test_claim_skips_a_row_another_worker_leased_after_the_window_was_read(self):
+        now=utcnow()
+        free=Company(name='Free',website_url='https://free.de/',crawl_paused=False,next_discovery_at=None)
+        leased=Company(name='Leased',website_url='https://leased.de/',crawl_paused=False,next_discovery_at=None,
+                       discovery_lease_until=now+timedelta(minutes=30))
+        later=Company(name='Later',website_url='https://later.de/',crawl_paused=False,
+                      next_discovery_at=now+timedelta(days=1))
+        self.assertTrue(worker._claimable(free,now))
+        self.assertFalse(worker._claimable(leased,now))
+        self.assertFalse(worker._claimable(later,now))
+
     def test_national_inventory_crawls_shared_employer_domain_once(self):
         attempt=worker._claim_location_company_search()
         with self.factory.begin() as session:

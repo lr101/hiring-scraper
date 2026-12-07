@@ -216,10 +216,14 @@ class MatchProgressTests(unittest.TestCase):
                         job.locations.append(models.JobLocation(label='Berlin', country_code='DE'))
                         source_changes.jobs_changed(session, [job.id])
                     elif kind == 'feed':
-                        job.feed.provider = 'greenhouse'
+                        other = models.Company(source='test', source_id='moved-owner', name='New owner',
+                                               country_code='DE')
+                        session.add(other)
+                        session.flush()
+                        job.feed.company_id = other.id
                         source_changes.feeds_changed(session, [job.feed_id])
                     elif kind == 'company':
-                        job.feed.company.name = 'Renamed employer'
+                        job.feed.company.state = 'Bayern'
                         source_changes.companies_changed(session, [job.feed.company_id])
                     elif kind == 'analysis':
                         session.add(models.JobAnalysis(job_id=job.id, source_hash='source', version='test',
@@ -231,3 +235,147 @@ class MatchProgressTests(unittest.TestCase):
                 with self.factory() as session:
                     self.assertEqual(session.scalars(select(models.MatchDirtyJob.job_id)
                         .order_by(models.MatchDirtyJob.job_id)).all(), expected)
+
+    def test_unchanged_match_refresh_writes_nothing(self):
+        from sqlalchemy import event
+        with self.factory.begin() as session:
+            job_search._refresh_application_matches_for_jobs(session, self.job_ids, verify_sources=True)
+        writes = []
+
+        def record(_conn, _cursor, statement, *_args):
+            sql = statement.lstrip().upper()
+            if sql.startswith(('INSERT', 'UPDATE', 'DELETE')):
+                writes.append(sql)
+
+        event.listen(self.engine, 'before_cursor_execute', record)
+        try:
+            with self.factory.begin() as session:
+                job_search._refresh_application_matches_for_jobs(session, self.job_ids, verify_sources=True)
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', record)
+        self.assertEqual(writes, [], f'Expected zero writes on unchanged match refresh, got: {writes}')
+
+    def test_profile_match_index_rebuild_skips_closed_jobs(self):
+        with self.factory.begin() as session:
+            closed = session.get(models.Job, self.job_ids[0])
+            closed.is_active = False
+            profile = session.get(models.UserProfile, self.profile_id)
+            profile.match_index_version = None
+            session.execute(select(1))
+        seen_ids = []
+        real_refresh = job_search._refresh_application_matches_for_jobs
+
+        def capture(session, job_ids, **kwargs):
+            seen_ids.extend(job_ids)
+            return real_refresh(session, job_ids, **kwargs)
+
+        with patch.object(job_search, 'SessionLocal', self.factory), \
+                patch.object(job_search, '_refresh_application_matches_for_jobs', side_effect=capture):
+            while job_search.refresh_profile_match_indexes_once():
+                pass
+        self.assertNotIn(self.job_ids[0], seen_ids)
+        self.assertEqual(sorted(seen_ids), sorted(self.job_ids[1:]))
+
+
+    def seed_pair_evidence(self, job_id):
+        from hiring_scraper.job_analysis import result_hash
+
+        digest = result_hash('test', {})
+        with self.factory.begin() as session:
+            session.add(models.JobAnalysis(job_id=job_id, version='test', source_hash='source',
+                                           result_hash=digest, status='ok', payload={}))
+            session.add(models.MatchEvidence(profile_id=self.profile_id, job_id=job_id, version='same',
+                                             analysis_hash=digest, units_hash='same',
+                                             payload={'provider': 'reranker', 'points': 31}))
+
+    def test_evidence_output_change_recomputes_match_with_identical_input_hashes(self):
+        job_id = self.job_ids[0]
+        self.seed_pair_evidence(job_id)
+
+        def match(job, profile, documents, **kwargs):
+            payload = documents[('pair', profile.id, job.id)].payload
+            return {'eligible': True, 'score': payload['points'], 'tier': 'possible', 'uncertain': False}
+
+        with patch.object(job_search, 'compute_match', side_effect=match):
+            with self.factory.begin() as session:
+                job_search._refresh_application_matches_for_jobs(session, [job_id], verify_sources=True)
+            with self.factory.begin() as session:
+                evidence = session.get(models.MatchEvidence, (self.profile_id, job_id))
+                evidence.payload = {'provider': 'luna', 'points': 72}
+                source_changes.analysis_changed(session, [job_id])
+            with self.factory.begin() as session:
+                job_search._refresh_application_matches_for_jobs(session, [job_id], verify_sources=True)
+                self.assertEqual(session.get(models.ProfileJobMatch, (self.profile_id, job_id)).match_score, 72)
+
+    def test_evidence_output_change_during_matching_prevents_publication(self):
+        job_id = self.job_ids[0]
+        self.seed_pair_evidence(job_id)
+
+        def replace_evidence(_session):
+            with self.factory.begin() as writer:
+                writer.get(models.MatchEvidence, (self.profile_id, job_id)).payload = {'provider': 'luna'}
+                source_changes.analysis_changed(writer, [job_id])
+
+        with self.factory() as session, self.assertRaises(job_search.ProfileIndexChanged):
+            job_search._refresh_application_matches_for_jobs(
+                session, [job_id], verify_sources=True, before_publish=replace_evidence)
+        with self.factory() as session:
+            self.assertIsNone(session.get(models.ProfileJobMatch, (self.profile_id, job_id)))
+
+    def test_unchanged_match_retracts_expired_automatic_new(self):
+        from datetime import datetime, timedelta, timezone
+
+        job_id = self.job_ids[0]
+        now = datetime.now(timezone.utc)
+        with self.factory.begin() as session:
+            session.get(models.Job, job_id).raw_metadata = {'validThrough': (now + timedelta(hours=1)).isoformat()}
+        with self.factory.begin() as session, patch.object(job_search, 'compute_match', return_value={
+            'eligible': True, 'score': 85, 'tier': 'strong', 'uncertain': False,
+        }):
+            job_search._refresh_application_matches_for_jobs(session, [job_id], verify_sources=True)
+        with self.factory() as session:
+            self.assertIsNotNone(session.scalar(select(models.JobApplication.id)))
+
+        with patch('hiring_scraper.app.board_scope.datetime', wraps=datetime) as clock:
+            clock.now.return_value = now + timedelta(hours=2)
+            clock.fromisoformat = datetime.fromisoformat
+            with self.factory.begin() as session, patch.object(job_search, 'compute_match', side_effect=AssertionError):
+                job_search._refresh_application_matches_for_jobs(session, [job_id], verify_sources=True)
+                self.assertIsNone(session.scalar(select(models.JobApplication.id)))
+                row = session.get(models.ProfileJobMatch, (self.profile_id, job_id))
+                self.assertEqual(row.match_score, 85)
+
+    def test_feed_identity_edit_consolidates_existing_new_rows_without_recomputing(self):
+        from sqlalchemy import delete
+
+        first_id, second_id = self.job_ids[:2]
+        with self.factory.begin() as session:
+            first = session.get(models.Job, first_id)
+            first.feed = models.JobFeed(
+                company=first.feed.company, provider='greenhouse', tenant='old',
+                feed_url='https://example.test/greenhouse', status='parsed',
+            )
+            first.raw_metadata = {'requisition_id': '42'}
+            second = session.get(models.Job, second_id)
+            second.feed = models.JobFeed(
+                company=models.Company(source='test', source_id='two', name='Second Employer'),
+                provider='greenhouse', tenant='shared', feed_url='https://other.example/jobs', status='parsed',
+            )
+            second.raw_metadata = {'requisition_id': '42'}
+        with self.factory.begin() as session, patch.object(job_search, 'compute_match', return_value={
+            'eligible': True, 'score': 85, 'tier': 'strong', 'uncertain': False,
+        }):
+            job_search._refresh_application_matches_for_jobs(session, [first_id, second_id], verify_sources=True)
+            session.execute(delete(models.MatchDirtyJob))
+        with self.factory.begin() as session:
+            self.assertEqual(len(session.scalars(select(models.JobApplication.id)).all()), 2)
+            first = session.get(models.Job, first_id)
+            first.feed.tenant = 'shared'
+            source_changes.feeds_changed(session, [first.feed_id])
+        with patch.object(job_search, 'compute_match', side_effect=AssertionError):
+            self.assertTrue(job_search.refresh_dirty_job_matches_once(self.factory))
+        with self.factory() as session:
+            groups = session.scalars(select(models.JobVacancyGroup.vacancy_group_id)
+                                     .where(models.JobVacancyGroup.job_id.in_([first_id, second_id]))).all()
+            self.assertEqual(groups, [first_id, first_id])
+            self.assertEqual(len(session.scalars(select(models.JobApplication.id)).all()), 1)

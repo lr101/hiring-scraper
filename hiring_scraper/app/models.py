@@ -35,6 +35,13 @@ class Company(Base):
         Index("ix_companies_latitude_longitude", "latitude", "longitude"),
         # Discovery groups due companies by lower(domain); see database.RUNTIME_INDEXES.
         Index("ix_companies_lower_domain", text("lower(domain)")),
+        Index("ix_companies_discovery_due", text("next_discovery_at ASC NULLS FIRST"),
+              text("crawl_priority DESC"), "id", postgresql_include=["discovery_lease_until"],
+              postgresql_where=text("website_url IS NOT NULL AND website_url <> '' AND crawl_paused IS false "
+                                    "AND (category IS NULL OR category <> 'job_board_source')")),
+        Index("ix_companies_homepage_resolution_due", "homepage_resolution_next_at", "id",
+              postgresql_include=["homepage_resolution_attempts", "homepage_resolution_lease_until"],
+              postgresql_where=text("website_url IS NULL AND homepage_source_tags IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -83,6 +90,10 @@ class Company(Base):
 
 class DiscoveryRun(Base):
     __tablename__ = "discovery_runs"
+    __table_args__ = (
+        Index("ix_discovery_runs_finished_cleanup", "finished_at", "id",
+              postgresql_where=text("status <> 'running' AND finished_at IS NOT NULL")),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     company_id: Mapped[int] = mapped_column(ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -173,6 +184,10 @@ class DiscoveryJobCompany(Base):
     __table_args__ = (
         UniqueConstraint("discovery_job_id", "company_id", name="uq_discovery_job_company"),
         Index("ix_discovery_job_companies_claim", "status", "discovery_job_id"),
+        Index("ix_discovery_job_companies_active_company", "company_id",
+              postgresql_where=text("status IN ('queued', 'running')")),
+        Index("ix_discovery_job_companies_queued", "discovery_job_id", "id",
+              postgresql_where=text("status = 'queued'")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -248,6 +263,12 @@ class Job(Base):
                 "OR (is_remote IS TRUE AND work_arrangement IS NULL))"
             ),
         ),
+        Index(
+            "ix_jobs_closed_cleanup",
+            "closed_at",
+            "id",
+            postgresql_where=text("is_active IS FALSE AND closed_at IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -255,7 +276,7 @@ class Job(Base):
     employer_company_id: Mapped[int | None] = mapped_column(
         ForeignKey("companies.id", ondelete="SET NULL"), index=True)
     external_id: Mapped[str] = mapped_column(String(255), nullable=False)
-    title: Mapped[str] = mapped_column(String(1000), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(1000), nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
     location_text: Mapped[str | None] = mapped_column(Text)
@@ -277,6 +298,7 @@ class Job(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     missing_complete_scans: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    source_content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, deferred=True)
 
     feed: Mapped[JobFeed] = relationship(back_populates="jobs")
     employer_company: Mapped[Company | None] = relationship(
@@ -474,7 +496,7 @@ class JobApplicationDeduplicationArchive(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     original_application_id: Mapped[int] = mapped_column(Integer, nullable=False)
     profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), nullable=False, index=True)
-    job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), nullable=False)
+    job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     previous_status: Mapped[str | None] = mapped_column(String(24))
     auto_created: Mapped[bool] = mapped_column(Boolean, nullable=False)
@@ -526,6 +548,7 @@ class ProfileJobMatch(Base):
     match_uncertain: Mapped[bool] = mapped_column(Boolean, nullable=False)
     explanation: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     score_version: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    match_input_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, deferred=True)
 
 
 class JobAnalysis(Base):
@@ -613,6 +636,30 @@ class MatchDirtyJob(Base):
     queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
 
 
+class JobFilter(Base):
+    """Postings the profile filter hides (scrape_filter); absent means not filtered.
+
+    Kept beside ``jobs`` so stamping or re-checking a verdict never rewrites a wide
+    job row. A filtered posting skips analysis, evidence and match rows unless the
+    user acted on it.
+    """
+    __tablename__ = "job_filters"
+    job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
+    reason: Mapped[str] = mapped_column(String(24), nullable=False)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ScrapeFilterProgress(Base):
+    """Keyset sweep that re-checks active postings after the filter inputs change."""
+    __tablename__ = "scrape_filter_progress"
+    key: Mapped[str] = mapped_column(String(16), primary_key=True)
+    profiles_key: Mapped[str] = mapped_column(String(16), nullable=False)
+    spec_hash: Mapped[str] = mapped_column(String(16), nullable=False)
+    # Next page starts after this id; NULL when the sweep is complete.
+    cursor: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class ProfileMatchProgress(Base):
     """Restartable high-water scan; one committed inventory page per worker step."""
     __tablename__ = "profile_match_progress"
@@ -635,6 +682,7 @@ class JobSearchSnapshot(Base):
     __tablename__ = "job_search_snapshots"
     __table_args__ = (
         Index("ix_job_search_snapshots_criteria_created", "criteria_hash", "created_at"),
+        Index("ix_job_search_snapshots_cleanup", "is_prewarmed", "created_at", "key"),
     )
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -719,7 +767,7 @@ class JobSearchResult(Base):
     snapshot_key: Mapped[str] = mapped_column(
         ForeignKey("job_search_snapshots.key", ondelete="CASCADE"), primary_key=True)
     job_id: Mapped[int] = mapped_column(
-        ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
+        ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True, index=True)
     scope: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     scope_uncertain: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     posted_rank: Mapped[float] = mapped_column(Float, nullable=False)
@@ -815,6 +863,12 @@ def reserve_job_source_rows(session: Session, job_ids) -> None:
 
 class ScanRun(Base):
     __tablename__ = "scan_runs"
+    __table_args__ = (
+        Index("ix_scan_runs_finished_cleanup", "finished_at", "id",
+              postgresql_where=text("status <> 'running' AND finished_at IS NOT NULL")),
+        Index("ix_scan_runs_feed_http_id", "feed_id", "id",
+              postgresql_where=text("status <> 'running' AND http_status IS NOT NULL")),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     feed_id: Mapped[int] = mapped_column(ForeignKey("job_feeds.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -827,11 +881,34 @@ class ScanRun(Base):
     error: Mapped[str | None] = mapped_column(Text)
 
 
-class ApplicationPreparationTask(Base):
-    __tablename__ = 'application_document_preparation_tasks'
+class LegacyApplicationPreparationTask(Base):
+    """Preparation records kept for binary rollback to the old worker."""
+
+    __tablename__ = 'application_preparation_tasks'
 
     profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
-    job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True, index=True)
+    record: Mapped[dict] = mapped_column(JSON, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    lease_token: Mapped[str | None] = mapped_column(String(32))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class ApplicationPreparationTask(Base):
+    __tablename__ = 'application_document_preparation_tasks'
+    __table_args__ = (
+        Index('ix_app_prep_tasks_finished_cleanup', 'updated_at', 'profile_id', 'job_id',
+              postgresql_where=text(
+                  "state NOT IN ('running', 'cancelling') "
+                  "AND NOT COALESCE(jsonb_typeof(record::jsonb->'held') = 'object' "
+                  "AND record::jsonb->'held' <> '{}'::jsonb, false)"
+              )),
+    )
+
+    profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True, index=True)
     record: Mapped[dict] = mapped_column(JSON, nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -848,6 +925,8 @@ class ApplicationDocument(Base):
         CheckConstraint('version > 0', name='ck_application_documents_version'),
         # Latest-version lookups read the PK backwards; this covers per-profile cleanup.
         Index('ix_application_documents_job', 'job_id'),
+        Index('ix_application_documents_ai_created_at', 'created_at', 'profile_id', 'job_id', 'kind', 'version',
+              postgresql_where=text("origin = 'ai'")),
     )
 
     profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
@@ -874,6 +953,8 @@ class ApplicationDocumentRender(Base):
             ['application_documents.profile_id', 'application_documents.job_id',
              'application_documents.kind', 'application_documents.version'],
             ondelete='CASCADE', name='fk_application_document_renders_document'),
+        Index('ix_application_document_renders_created_at',
+              'created_at', 'profile_id', 'job_id', 'kind', 'version', 'template'),
     )
 
     profile_id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -901,6 +982,8 @@ class ApplicationRenderTask(Base):
              'application_documents.kind', 'application_documents.version'],
             ondelete='CASCADE', name='fk_application_render_tasks_document'),
         Index('ix_application_render_tasks_available_at', 'available_at'),
+        Index('ix_app_render_tasks_failed_cleanup', 'updated_at', 'profile_id', 'job_id', 'kind', 'version', 'template',
+              postgresql_where=text("state = 'failed'")),
     )
 
     profile_id: Mapped[int] = mapped_column(Integer, primary_key=True)

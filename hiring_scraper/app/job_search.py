@@ -7,7 +7,7 @@ from datetime import datetime
 from tempfile import SpooledTemporaryFile
 from typing import Callable
 
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import Text, and_, case, cast, delete, func, or_, select, text, tuple_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from hiring_scraper.app import source_changes
@@ -21,14 +21,16 @@ from hiring_scraper.app.match_compute import (
     active_matcher_version,
     compute_match,
     current_score_version,
+    job_revision,
     load_stored_match_snapshots,
+    match_input_hash,
     match_row_payload,
     snapshot_explanation_is_current,
 )
 from hiring_scraper.app.models import (
     ProfileIndexChanged, hold_profiles,
     Company, Job, JobApplication, JobFeed, JobLocation, JobSearchState, MatchDirtyJob,
-    JobAnalysis, MatchEvidence, ProfileMatchProgress, ProfileJobMatch, UserProfile, utcnow,
+    JobAnalysis, JobFilter, MatchEvidence, ProfileMatchProgress, ProfileJobMatch, UserProfile, utcnow,
     reserve_job_source_rows,
 )
 from hiring_scraper.app.match_documents import load_match_documents
@@ -149,9 +151,10 @@ def refresh_profile_match_indexes_once() -> bool:
                       if state is not None else None)
         if state is None or state.version != version:
             state = ProfileMatchProgress(profile_id=profile.id, version=version, cursor=0,
-                high_water=int(session.scalar(select(func.max(Job.id))) or 0))
+                high_water=int(session.scalar(select(func.max(Job.id)).where(Job.is_active.is_(True))) or 0))
             # Persist only after the publication verifies the profile below.
         ids = session.scalars(select(Job.id).where(
+            Job.is_active.is_(True),
             Job.id > state.cursor, Job.id <= state.high_water).order_by(Job.id)
             .limit(_MATCH_WORK_PAGE_SIZE)).all()
         _refresh_application_matches_for_jobs(session, ids, profile_ids=[profile.id], verify_sources=True,
@@ -225,16 +228,17 @@ def _batch_source_snapshot(session: Session, ids, profile_ids) -> str:
     statements = [
         select(Job.id, *(getattr(Job, name) for name in sorted(_JOB_MATCH_FIELDS)))
             .where(Job.id.in_(ids)).order_by(Job.id),
+        select(JobFilter.job_id, JobFilter.reason).where(JobFilter.job_id.in_(ids)).order_by(JobFilter.job_id),
         select(JobLocation.__table__).where(JobLocation.job_id.in_(ids)).order_by(JobLocation.id),
-        select(JobFeed.id, JobFeed.company_id, JobFeed.provider, JobFeed.tenant, JobFeed.source_revision)
+        select(JobFeed.id, JobFeed.company_id, JobFeed.provider, JobFeed.tenant)
             .where(JobFeed.id.in_(job_feeds)).order_by(JobFeed.id),
-        select(Company.id, Company.name, Company.domain, Company.state, Company.country_code,
+        select(Company.id, Company.state, Company.country_code,
                Company.category, Company.source)
             .where(Company.id.in_(employers) | Company.id.in_(feed_companies)).order_by(Company.id),
         select(JobAnalysis.job_id, JobAnalysis.version, JobAnalysis.status, JobAnalysis.result_hash)
             .where(JobAnalysis.job_id.in_(ids)).order_by(JobAnalysis.job_id),
         select(MatchEvidence.profile_id, MatchEvidence.job_id, MatchEvidence.version,
-               MatchEvidence.analysis_hash, MatchEvidence.units_hash)
+               MatchEvidence.analysis_hash, MatchEvidence.units_hash, func.md5(cast(MatchEvidence.payload, Text)))
             .where(MatchEvidence.job_id.in_(ids), MatchEvidence.profile_id.in_(profile_ids))
             .order_by(MatchEvidence.profile_id, MatchEvidence.job_id),
     ]
@@ -242,14 +246,28 @@ def _batch_source_snapshot(session: Session, ids, profile_ids) -> str:
                       sort_keys=True, separators=(',', ':'))
 
 
-def refresh_application_matches_for_jobs(session: Session, job_ids, *, before_publish=None) -> None:
+def _filtered_without_user_state(session: Session, job_ids) -> set[int]:
+    """Filtered postings without a saved or progressed Journey entry."""
+    from hiring_scraper.app import scrape_filter
+    if not scrape_filter.enabled():
+        return set()
+    acted = select(1).where(
+        JobApplication.job_id == Job.id,
+        ~((JobApplication.auto_created.is_(True)) & (JobApplication.status == "new")),
+    ).exists()
+    return set(session.scalars(select(Job.id).join(JobFilter, JobFilter.job_id == Job.id).where(
+        Job.id.in_(list(job_ids)), ~acted)))
+
+
+def refresh_application_matches_for_jobs(session: Session, job_ids, *, before_publish=None, sources_reserved=False) -> None:
     """Queue jobs for the match worker; run ``before_publish`` (job retirement) now."""
     ids = sorted({int(job_id) for job_id in job_ids if job_id is not None})
     if not ids:
         return
-    session.flush()
-    reserve_job_source_rows(session, ids)
-    # Declares the jobs: drops stale vectors and queues the rematch.
+    if not sources_reserved:
+        session.flush()
+        reserve_job_source_rows(session, ids)
+    # Declare the jobs for rematching.
     source_changes.jobs_changed(session, ids)
     if before_publish is not None:
         # Only owners of affected saved stages participate in short retirement.
@@ -258,9 +276,8 @@ def refresh_application_matches_for_jobs(session: Session, job_ids, *, before_pu
         before_publish(session)
 
 
-def application_match_allowed(job: Job, profile: UserProfile, result: dict) -> bool:
-    """Apply the profile's default area and match threshold before creating user state."""
-    preferences = profile.matching_preferences
+def profile_area_scope(job: Job, preferences: dict) -> dict:
+    """The profile's default-area scope for a job, with the unknown-location fallback."""
     area = preferences.get("search_area") or {}
     try:
         latitude = float(area.get("latitude", 49.0068705))
@@ -277,6 +294,13 @@ def application_match_allowed(job: Job, profile: UserProfile, result: dict) -> b
         # A posting that states no workplace is shown in Journey, flagged as
         # location unknown, when its employer is in the profile's country.
         scope = unknown_location_scope(job, country=area_country) or scope
+    return scope
+
+
+def application_match_allowed(job: Job, profile: UserProfile, result: dict) -> bool:
+    """Apply the profile's default area and match threshold before creating user state."""
+    preferences = profile.matching_preferences
+    scope = profile_area_scope(job, preferences)
     defaults = preferences.get("matching_defaults") or {}
     min_score = defaults.get("min_match_score", 0)
     try:
@@ -349,6 +373,7 @@ def _upsert_profile_matches(session: Session, matches: list[dict]) -> None:
                 "match_uncertain": statement.excluded.match_uncertain,
                 "explanation": statement.excluded.explanation,
                 "score_version": statement.excluded.score_version,
+                "match_input_hash": statement.excluded.match_input_hash,
             },
         ))
 
@@ -431,6 +456,7 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
             for job in jobs:
                 source = job_input(job)
                 enrichment = current_enrichment(job)
+                job_rev = job_revision(job, source=source)
                 for profile in stale_profiles:
                     result = compute_match(
                         job, profile, match_documents,
@@ -438,10 +464,17 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
                     )
                     if not result.get("eligible"):
                         continue
+                    pair_hash = match_input_hash(
+                        job, profile, match_documents,
+                        profile_index_version=expected_versions[profile.id],
+                        score_version=score_version,
+                        source=source, job_rev=job_rev,
+                    )
                     pending_matches.append(
                         match_row_payload(
                             profile.id, job.id, result, score_version,
                             job=job, documents=match_documents, source=source,
+                            input_hash=pair_hash,
                         )
                     )
                     if application_match_allowed(job, profile, result):
@@ -557,6 +590,15 @@ def _refresh_application_matches_for_jobs(
     source_snapshot = _batch_source_snapshot(session, ids, list(profile_versions)) if verify_sources else None
     search_generation = int(session.scalar(select(func.max(JobSearchState.id))) or 0)
     now = utcnow()
+    explanation = ProfileJobMatch.explanation
+    # The presentation predicate only needs these flags. Keep the bounded
+    # refresh's in-memory batch independent of the size of full explanations.
+    journey_flags = case(
+        (func.jsonb_typeof(explanation) == "object", func.jsonb_strip_nulls(func.jsonb_build_object(
+            "eligible", explanation["eligible"], "pending", explanation["pending"],
+            "unscorable", explanation["unscorable"],
+        ))),
+    ).label("explanation")
     with SpooledTemporaryFile(max_size=_PENDING_MATCH_MAX_BYTES, mode="w+t", encoding="utf-8") as pending_spool:
         for start in range(0, len(ids), _MATCH_JOB_BATCH_SIZE):
             job_batch = ids[start:start + _MATCH_JOB_BATCH_SIZE]
@@ -570,33 +612,82 @@ def _refresh_application_matches_for_jobs(
             match_documents = load_match_documents(session, jobs, profiles)
             score_version = current_score_version()
             matcher = None if match_job is _DEFAULT_MATCH_JOB else match_job
+            # Postings the profile filter hides (scrape_filter) are retired like closed
+            # ones unless the user acted on them, so no match rows are kept for them.
+            hidden = _filtered_without_user_state(session, job_batch)
             matching_jobs = [
                 (job, job_input(job), current_enrichment(job))
-                for job in jobs if job.is_active
+                for job in jobs if job.is_active and job.id not in hidden
             ]
+            active_job_ids = {job.id for job, _, _ in matching_jobs}
+            inactive_job_ids = [job_id for job_id in job_batch if job_id not in active_job_ids]
+            job_revisions = {job.id: job_revision(job, source=source) for job, source, _ in matching_jobs}
             for profile_start in range(0, len(profiles), _MATCH_PROFILE_BATCH_SIZE):
                 profile_batch = profiles[profile_start:profile_start + _MATCH_PROFILE_BATCH_SIZE]
+                profile_batch_ids = [profile.id for profile in profile_batch]
+                existing_matches = {
+                    (row.profile_id, row.job_id): row
+                    for row in session.execute(
+                        select(
+                            ProfileJobMatch.profile_id, ProfileJobMatch.job_id, ProfileJobMatch.match_input_hash,
+                            ProfileJobMatch.match_score, ProfileJobMatch.match_uncertain, journey_flags,
+                            JobApplication.id.label("application_id"), JobApplication.status, JobApplication.auto_created,
+                        ).outerjoin(JobApplication, and_(
+                            JobApplication.profile_id == ProfileJobMatch.profile_id,
+                            JobApplication.job_id == ProfileJobMatch.job_id,
+                        )).where(
+                            ProfileJobMatch.profile_id.in_(profile_batch_ids),
+                            ProfileJobMatch.job_id.in_(job_batch),
+                        )
+                    )
+                }
                 matches: list[dict] = []
                 states: list[dict] = []
-                qualifying_job_ids: dict[int, list[int]] = {
-                    profile.id: [] for profile in profile_batch
-                }
-                for job, source, enrichment in matching_jobs:
+                delete_match_pairs: list[list[int]] = []
+                retract_app_pairs: list[list[int]] = []
+                for job_id in inactive_job_ids:
                     for profile in profile_batch:
-                        result = compute_match(
+                        if (profile.id, job_id) in existing_matches:
+                            delete_match_pairs.append([profile.id, job_id])
+                        retract_app_pairs.append([profile.id, job_id])
+                for job, source, enrichment in matching_jobs:
+                    job_rev = job_revisions[job.id]
+                    for profile in profile_batch:
+                        pair_hash = match_input_hash(
                             job, profile, match_documents,
-                            source=source, enrichment=enrichment, matcher=matcher,
+                            profile_index_version=profile_versions[profile.id],
+                            score_version=score_version,
+                            source=source, job_rev=job_rev,
                         )
-                        if not result.get("eligible"):
-                            continue
-                        matches.append(
-                            match_row_payload(
-                                profile.id, job.id, result, score_version,
-                                job=job, documents=match_documents, source=source,
+                        pair_key = (profile.id, job.id)
+                        stored = existing_matches.get(pair_key)
+                        is_current = stored is not None and stored.match_input_hash == pair_hash
+                        decision = evaluate_stored_new_application(job, profile, stored, is_current=is_current)
+                        if decision == "defer":
+                            result = compute_match(
+                                job, profile, match_documents,
+                                source=source, enrichment=enrichment, matcher=matcher,
                             )
-                        )
-                        if application_match_allowed(job, profile, result):
-                            qualifying_job_ids[profile.id].append(job.id)
+                            if not result.get("eligible"):
+                                if pair_key in existing_matches:
+                                    delete_match_pairs.append([profile.id, job.id])
+                                retract_app_pairs.append([profile.id, job.id])
+                                continue
+                            matches.append(
+                                match_row_payload(
+                                    profile.id, job.id, result, score_version,
+                                    job=job, documents=match_documents, source=source,
+                                    input_hash=pair_hash,
+                                )
+                            )
+                            qualifies = application_match_allowed(job, profile, result)
+                        else:
+                            if decision == "retract" and stored.status == "new" and stored.auto_created:
+                                retract_app_pairs.append([profile.id, job.id])
+                            if decision != "qualifies" or stored.application_id is not None:
+                                continue
+                            qualifies = True
+                        if qualifies:
                             states.append({
                                 "profile_id": profile.id,
                                 "job_id": job.id,
@@ -605,20 +696,24 @@ def _refresh_application_matches_for_jobs(
                                 "created_at": now,
                                 "updated_at": now,
                             })
-                _write_pending(pending_spool, {
-                    "job_ids": job_batch,
-                    "profile_ids": [profile.id for profile in profile_batch],
-                    "matches": matches,
-                    "states": states,
-                    "qualifying_job_ids": qualifying_job_ids,
-                })
+                        else:
+                            retract_app_pairs.append([profile.id, job.id])
+                if matches or states or delete_match_pairs or retract_app_pairs:
+                    _write_pending(pending_spool, {
+                        "profile_ids": profile_batch_ids,
+                        "matches": matches,
+                        "states": states,
+                        "delete_match_pairs": delete_match_pairs,
+                        "retract_app_pairs": retract_app_pairs,
+                    })
 
         # One invocation can span many batches. Keep the profile rows unlocked
         # through computation and identity indexing. A busy union writer defers
         # this transaction before it can block source editors or saved stages.
         if not reserve_vacancy_identity_writer(session, wait=False):
             raise ProfileIndexChanged('Vacancy identities are being indexed')
-        affected_vacancy_groups = index_vacancy_identities(session, ids)
+        changed_memberships: set[int] = set()
+        affected_vacancy_groups = index_vacancy_identities(session, ids, changed_memberships=changed_memberships)
         if verify_sources:
             reserve_job_source_rows(session, ids)
         # Workers verify versions and defer behind an in-flight profile edit;
@@ -646,40 +741,47 @@ def _refresh_application_matches_for_jobs(
         if not stable_ids:
             return
 
+        wrote_states = False
         for pending in _iter_pending(pending_spool):
-            job_batch = pending["job_ids"]
-            profile_batch_ids = [profile_id for profile_id in pending["profile_ids"]
-                                 if profile_id in stable_ids]
-            if not profile_batch_ids:
-                continue
+            delete_match_pairs = [
+                (int(pid), int(jid))
+                for pid, jid in pending["delete_match_pairs"]
+                if int(pid) in stable_ids
+            ]
+            retract_app_pairs = [
+                (int(pid), int(jid))
+                for pid, jid in pending["retract_app_pairs"]
+                if int(pid) in stable_ids
+            ]
             matches = [match for match in pending["matches"] if match["profile_id"] in stable_ids]
             states = [state for state in pending["states"] if state["profile_id"] in stable_ids]
-            qualifying_job_ids = {
-                int(profile_id): job_ids
-                for profile_id, job_ids in pending["qualifying_job_ids"].items()
-            }
-            session.execute(delete(ProfileJobMatch).where(
-                ProfileJobMatch.job_id.in_(job_batch),
-                ProfileJobMatch.profile_id.in_(profile_batch_ids),
-            ))
+            if delete_match_pairs:
+                for start in range(0, len(delete_match_pairs), 500):
+                    session.execute(delete(ProfileJobMatch).where(
+                        tuple_(ProfileJobMatch.profile_id, ProfileJobMatch.job_id).in_(
+                            delete_match_pairs[start:start + 500]
+                        )
+                    ))
             # Retract only untouched automatic New entries that are no longer a
             # qualifying match. User-created New rows and every acted stage remain.
-            for profile_id in profile_batch_ids:
-                qualifying = qualifying_job_ids[profile_id]
-                stale = delete(JobApplication).where(
-                    JobApplication.profile_id == profile_id,
-                    JobApplication.job_id.in_(job_batch),
-                    JobApplication.status == "new",
-                    JobApplication.auto_created.is_(True),
-                )
-                if qualifying:
-                    stale = stale.where(JobApplication.job_id.not_in(qualifying))
-                session.execute(stale)
-            _upsert_profile_matches(session, matches)
-            upsert_new_match_states(session, states)
-        consolidate_application_duplicates(
-            session, stable_ids, vacancy_group_ids=affected_vacancy_groups,
-        )
+            if retract_app_pairs:
+                for start in range(0, len(retract_app_pairs), 500):
+                    session.execute(delete(JobApplication).where(
+                        tuple_(JobApplication.profile_id, JobApplication.job_id).in_(
+                            retract_app_pairs[start:start + 500]
+                        ),
+                        JobApplication.status == "new",
+                        JobApplication.auto_created.is_(True),
+                    ))
+            if matches:
+                _upsert_profile_matches(session, matches)
+            if states:
+                upsert_new_match_states(session, states)
+                wrote_states = True
+        if wrote_states or changed_memberships or before_publish is not None:
+            consolidate_application_duplicates(
+                session, stable_ids, vacancy_group_ids=affected_vacancy_groups,
+            )
 
 
 def clear_profile_match_scores(session: Session, profile_id: int) -> None:

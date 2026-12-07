@@ -354,7 +354,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(installed, [False])
         previous = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT)}
         try:
-            self.assertTrue(install_stop_handlers(stop, name='test'))
+            self.assertTrue(install_stop_handlers(stop, name='test', grace_seconds=0))
             os.kill(os.getpid(), signal.SIGTERM)
             deadline = time.monotonic() + 2
             while not stop.is_set() and time.monotonic() < deadline:
@@ -363,6 +363,60 @@ class LifecycleTests(unittest.TestCase):
         finally:
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
+
+    def test_stop_signal_exits_within_the_grace_period_even_when_work_hangs(self):
+        import subprocess
+        import sys
+        import textwrap
+        script = textwrap.dedent('''
+            import os, signal, threading, time
+            from hiring_scraper.app.worker_lifecycle import install_stop_handlers
+            stop = threading.Event()
+            install_stop_handlers(stop, name="hung worker", grace_seconds=0.5)
+            os.kill(os.getpid(), signal.SIGTERM)
+            # A database call stuck behind a slow disk never returns.
+            threading.Event().wait(30)
+        ''')
+        started = time.monotonic()
+        result = subprocess.run([sys.executable, '-c', script], capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertIn(b'did not stop within', result.stderr)
+
+    def test_stop_deadline_fires_when_the_signal_lands_inside_the_events_lock(self):
+        import subprocess
+        import sys
+        import textwrap
+        # The main thread holds the stop event's condition lock when SIGTERM
+        # arrives; a handler that called stop.set() itself would deadlock.
+        script = textwrap.dedent('''
+            import os, signal, threading
+            from hiring_scraper.app.worker_lifecycle import install_stop_handlers
+            stop = threading.Event()
+            install_stop_handlers(stop, name="locked worker", grace_seconds=0.5)
+            with stop._cond:
+                os.kill(os.getpid(), signal.SIGTERM)
+                threading.Event().wait(30)
+        ''')
+        result = subprocess.run([sys.executable, '-c', script], capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b'did not stop within', result.stderr)
+
+    def test_backoff_stretches_idle_polls_and_database_failures(self):
+        from hiring_scraper.app.worker_lifecycle import Backoff
+        backoff = Backoff(3, idle_max=30, failure_max=120)
+        idle = [backoff.idle() for _ in range(10)]
+        self.assertEqual(idle[0], 3)
+        self.assertEqual(idle[-1], 30)
+        self.assertEqual(idle, sorted(idle))
+        failures = [backoff.failure() for _ in range(10)]
+        self.assertLessEqual(failures[0], 3 * 1.25)
+        self.assertGreaterEqual(failures[-1], 120 * 0.75)
+        backoff.reset()
+        self.assertEqual(backoff.idle(), 3)
+        # Days of idling or an outage never overflow the exponent.
+        self.assertEqual([backoff.idle() for _ in range(5000)][-1], 30)
+        self.assertLessEqual([backoff.failure() for _ in range(5000)][-1], 120 * 1.25)
 
     def test_feed_worker_drains_after_the_current_scan(self):
         stop = threading.Event()

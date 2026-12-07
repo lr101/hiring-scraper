@@ -220,6 +220,27 @@ def trusted_html_source(seed, source_page, pages):
     return _source_relationship(seed, source_page, pages) in {'first_party', 'branded_external'}
 
 
+_DOCUMENT_TYPE = re.compile(r'^(?:image|audio|video|font)/|^application/(?:pdf|zip|gzip|x-(?:7z|rar|tar|gzip)'
+                            r'-?\w*|msword|vnd\.(?:ms-|openxmlformats|oasis))', re.I)
+_DOCUMENT_MAGIC = (b'%PDF-', b'PK\x03\x04', b'\x1f\x8b', b'\x89PNG', b'\xff\xd8\xff', b'GIF8', b'Rar!', b'7z\xbc\xaf')
+
+
+def _is_markup(content_type, body):
+    """A page the HTML reader may parse: not a PDF, image or archive a link happened to point at.
+
+    Parsing a binary download as HTML opens hundreds of tags that never close
+    (any ``<x`` byte run), and the reader's per-element text then grows with
+    depth x size: one 1.5 MB PDF linked from a "Jobs" tag page took 4 GB.
+    """
+    if _DOCUMENT_TYPE.search((content_type or '').split(';', 1)[0].strip()):
+        return False
+    head = (body or b'')[:1024]
+    if head.startswith((b'\xff\xfe', b'\xfe\xff')):
+        return True  # UTF-16 text: its NUL bytes are not binary
+    head = head.lstrip()
+    return not head.startswith(_DOCUMENT_MAGIC) and b'\x00' not in head
+
+
 def discover(seed, client, max_pages=24, max_depth=5):
     home = clean_url(seed['website'], seed['website'])
     if not home:
@@ -332,6 +353,11 @@ def discover(seed, client, max_pages=24, max_depth=5):
                                      'job_count':len(parsed['jobs']),'feed_state':'parsed','complete':parsed['complete'],
                                      'jobs':parsed['jobs'],'feed_http_status':meta.get('status'),'capture':meta.get('capture')})
             result['status']='jobs_feed_found'
+            continue
+        # JSON feeds (above) and sitemaps have their own encoding-aware readers.
+        if (method != 'sitemap' and not urlsplit(final).path.lower().endswith('.xml') and
+                not _is_markup(meta.get('content_type', ''), body)):
+            page['classification'] = 'document'
             continue
         if depth == 0 and _same_first_party_site(final, _first_party_hosts(seed, result['pages'])):
             root_text = body.decode('utf-8', errors='replace')

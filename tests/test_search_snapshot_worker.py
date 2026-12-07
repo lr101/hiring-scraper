@@ -66,3 +66,56 @@ class SearchSnapshotWorkerTests(unittest.TestCase):
             )), 0)
             self.assertEqual(session.scalar(select(func.count()).select_from(JobSearchRefresh)), 0)
             self.assertEqual(session.scalar(select(func.count()).select_from(JobSearchSnapshot)), 1)
+
+    def test_prewarm_pass_skips_existing_requests_and_current_snapshots(self):
+        from unittest.mock import patch
+
+        from sqlalchemy import delete, event
+        from sqlalchemy.orm import Session
+
+        from hiring_scraper.app import search_snapshots as snapshots
+        from hiring_scraper.app.models import JobSearchRefresh, JobSearchSnapshot, UserProfile, utcnow
+        from tests import pg
+
+        engine = pg.engine(self)
+        now = utcnow()
+        bucket = int(now.timestamp() // snapshots.SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)
+        with Session(engine) as session:
+            profile = UserProfile(name='Developer', preferences={
+                'search_area': {'latitude': 49.0, 'longitude': 8.4, 'city': 'Karlsruhe'},
+            })
+            session.add(profile)
+            session.commit()
+            criteria = snapshots._profile_area_criteria(profile, bucket)
+            generation = snapshots.search_generation(session)
+
+        writes = []
+
+        def capture(_conn, _cursor, statement, *_args):
+            if statement.lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE')):
+                writes.append(statement)
+
+        with pg.patched_session_local(engine), patch.object(snapshots, 'utcnow', return_value=now):
+            self.assertGreater(snapshots.prewarm_profile_location_snapshots_once(), 0)
+            event.listen(engine, 'before_cursor_execute', capture)
+            try:
+                self.assertEqual(snapshots.prewarm_profile_location_snapshots_once(), 0)
+                self.assertEqual(writes, [])
+            finally:
+                event.remove(engine, 'before_cursor_execute', capture)
+
+            with Session(engine) as session:
+                session.execute(delete(JobSearchRefresh))
+                for area in criteria:
+                    session.add(JobSearchSnapshot(
+                        key=snapshots.search_key(generation, area),
+                        generation=generation, criteria_hash=snapshots._search_criteria_hash(area),
+                        payload={"criteria": area}, created_at=now, is_prewarmed=True,
+                    ))
+                session.commit()
+            event.listen(engine, 'before_cursor_execute', capture)
+            try:
+                self.assertEqual(snapshots.prewarm_profile_location_snapshots_once(), 0)
+                self.assertEqual(writes, [])
+            finally:
+                event.remove(engine, 'before_cursor_execute', capture)

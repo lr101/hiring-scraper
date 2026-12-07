@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from hiring_scraper.browser import render_public_page
+from tests.perf_baseline import assert_within_baselines
 
 
 class BrowserTransportTests(unittest.TestCase):
@@ -326,6 +327,125 @@ class BrowserTransportTests(unittest.TestCase):
                 self.assertEqual(state["launches"], 2)
         finally:
             browser_mod.close_browser_pool()
+
+
+def _descendant_commands(root_pid: int) -> list[str]:
+    """Command names of every live descendant process (Linux /proc)."""
+    return [name for _, name in _descendants(root_pid)]
+
+
+def _chromium_pss_kib(root_pid: int) -> int:
+    """Proportional set size of every Chromium descendant (shared pages split between them)."""
+    total = 0
+    for pid, name in _descendants(root_pid):
+        if "chrom" not in name:
+            continue
+        try:
+            with open(f"/proc/{pid}/smaps_rollup", encoding="utf-8") as handle:
+                total += next(int(line.split()[1]) for line in handle if line.startswith("Pss:"))
+        except (OSError, StopIteration):
+            continue
+    return total
+
+
+def _descendants(root_pid: int) -> list[tuple[int, str]]:
+    import os
+    children: dict[int, list[int]] = {}
+    names: dict[int, str] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8", errors="replace") as handle:
+                stat = handle.read()
+        except OSError:
+            continue
+        name = stat[stat.index("(") + 1:stat.rindex(")")]
+        fields = stat[stat.rindex(")") + 2:].split()
+        if fields[0] == "Z":
+            continue
+        children.setdefault(int(fields[1]), []).append(int(entry))
+        names[int(entry)] = name
+    found, pending = [], list(children.get(root_pid, []))
+    while pending:
+        pid = pending.pop()
+        found.append((pid, names[pid]))
+        pending.extend(children.get(pid, []))
+    return found
+
+
+class RealChromiumLifecycleTests(unittest.TestCase):
+    """Discovery batches use a fresh thread pool each time; Chromium must not pile up."""
+
+    def setUp(self):
+        import os
+        # CI's browser job sets this, so a missing browser fails there instead of skipping.
+        required = os.getenv("RADIUS_BROWSER_LIFECYCLE_REQUIRED") == "1"
+        unavailable = self.fail if required else self.skipTest
+        if not sys.platform.startswith("linux") or os.geteuid() == 0:
+            unavailable("needs Linux /proc and an unprivileged user for Chromium's sandbox")
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as playwright:
+                playwright.chromium.launch(headless=True).close()
+        except Exception as error:  # noqa: BLE001 - browser not installed on this host
+            unavailable(f"headless Chromium unavailable: {error}")
+
+    def test_no_chromium_processes_remain_after_many_batches(self):
+        import os
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from hiring_scraper import browser as browser_mod
+
+        html = (b"<html><body><ul id=jobs></ul><script>document.getElementById('jobs')"
+                b".innerHTML='<li>Engineer (m/w/d)</li>'</script></body></html>")
+
+        class Client:
+            user_agent = "HiringScraper test"
+
+            def get(self, url):
+                return {"state": "ok", "status": 200, "final_url": url}, html
+
+            def _raw(self, url, headers):
+                return {"state": "ok", "status": 200, "headers": {"content-type": "text/html"}}, html
+
+        def chromium_count():
+            return sum("chrom" in name for name in _descendant_commands(os.getpid()))
+
+        browser_mod.close_browser_pool()
+        self.assertEqual(chromium_count(), 0)
+        peak = peak_pss = 0
+        try:
+            for batch in range(6):
+                # Mirrors process_batch: a new executor whose threads exit after the batch.
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    states = list(pool.map(
+                        lambda index: browser_mod.render_public_page(
+                            Client(), f"https://jobs.example/{batch}/{index}")[0]["state"],
+                        range(4)))
+                self.assertEqual(set(states), {"ok"})
+                peak = max(peak, chromium_count())
+                peak_pss = max(peak_pss, _chromium_pss_kib(os.getpid()))
+            launches = browser_mod._pool().launches
+            self.assertEqual(launches, 1, "one browser serves every batch")
+            # Short-lived helpers make the peak count vary by one; the idle
+            # browser's process tree is the stable shape to compare.
+            time.sleep(1.0)
+            steady = chromium_count()
+        finally:
+            browser_mod.close_browser_pool()
+        # One headless shell is a handful of processes; the old per-thread cache
+        # added that many per thread and per batch (about 24 per batch here).
+        self.assertLessEqual(peak, 8 * browser_mod.BROWSER_SLOTS)
+        deadline = time.monotonic() + 10
+        while chromium_count() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(chromium_count(), 0, _descendant_commands(os.getpid()))
+        assert_within_baselines(self, {
+            "browser.render_pool.launches_after_6_batches": (launches, "launches"),
+            "browser.render_pool.idle_chromium_processes": (steady, "processes"),
+            "browser.render_pool.peak_chromium_pss_kib": (peak_pss, "KiB"),
+        })
 
 
 if __name__ == "__main__":

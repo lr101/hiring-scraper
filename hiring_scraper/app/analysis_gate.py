@@ -62,6 +62,23 @@ DEFAULT_ANALYSIS_COUNTRY = 'DE'
 # would be "Not enough text to score" anyway.
 MIN_DESCRIPTION_CHARS = 40
 
+# Title and workplace fields read by analysis_rule_out and the pre-rank title boost.
+PRERANK_JOB_FIELDS = ('title', 'location_text', 'is_remote', 'work_arrangement')
+PRERANK_LOCATION_FIELDS = ('job_id', 'label', 'country_code', 'latitude', 'longitude')
+
+
+def rule_out_posting_text_inputs(description: str | None, metadata: dict | None) -> tuple:
+    """Inputs beyond title/workplace columns that can change analysis_rule_out."""
+    from hiring_scraper.app.board_scope import REMOTE_SCOPE_METADATA_FIELDS
+    from hiring_scraper.gates import job_requirement_texts
+
+    raw = metadata or {}
+    return (
+        job_requirement_texts({'description': description, 'raw_metadata': raw}),
+        raw.get('visa_sponsorship') is True,
+        tuple(raw.get(key) for key in REMOTE_SCOPE_METADATA_FIELDS),
+    )
+
 
 # Pre-rank boost for a job title that names a target role. E5 similarities of whole postings
 # are compressed (unrelated engineering postings reach 0.84-0.87, like many real fits), while
@@ -551,10 +568,36 @@ def profile_embedding_hash(text: str) -> str:
     return hashlib.sha256(f'query: {text}'.encode('utf-8')).hexdigest()
 
 
+_PRERANK_APP_PREF_KEYS = (
+    'authorization_country',
+    'authorized_to_work',
+    'sponsorship_required',
+    'willing_to_work_onsite',
+)
+
+
+def profile_prerank_inputs(profile: UserProfile) -> dict:
+    """Only the profile fields that can change pre-rank scores or eligibility rule-outs."""
+    prefs = profile.matching_preferences
+    app_prefs = prefs.get('application_preferences') or {}
+    return {
+        'title_roles': title_roles(prefs),
+        'excluded_terms': list(prefs.get('excluded_terms') or []),
+        'languages': list(prefs.get('languages') or []),
+        'language_levels': dict(prefs.get('language_levels') or {}),
+        'certifications': list(prefs.get('certifications') or []),
+        'application_preferences': {
+            key: app_prefs[key]
+            for key in _PRERANK_APP_PREF_KEYS
+            if app_prefs.get(key) not in ('', None)
+        },
+    }
+
+
 def current_profile_set_hash(session) -> str | None:
     """Digest of everything a queued posting's pre-rank depends on: all current profile
-    embeddings, the profiles' matching preferences (eligibility gates) and the rule-out
-    rules. None when no profile is embedded."""
+    embeddings, the profiles' title-role and gate/rule-out inputs, and the rule-out
+    constants. None when no profile is embedded."""
     rows = session.execute(
         select(SemanticSearchDocument.entity_id, SemanticSearchDocument.content_hash)
         .where(
@@ -565,12 +608,10 @@ def current_profile_set_hash(session) -> str | None:
     ).all()
     if not rows:
         return None
-    # Editors bump ``source_version`` on every profile input change (see ``source_changes``).
-    profile_versions = session.execute(
-        select(UserProfile.id, UserProfile.source_version).order_by(UserProfile.id)).all()
+    profiles = session.scalars(select(UserProfile).order_by(UserProfile.id)).all()
     payload = json.dumps({
         'embeddings': [[entity_id, content_hash] for entity_id, content_hash in rows],
-        'profiles': [[profile_id, version] for profile_id, version in profile_versions],
+        'profiles': [[profile.id, profile_prerank_inputs(profile)] for profile in profiles],
         'rule_out': [RULE_OUT_VERSION, analysis_country(), MIN_DESCRIPTION_CHARS, TITLE_BOOST],
     }, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()

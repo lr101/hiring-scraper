@@ -295,6 +295,9 @@ def job_employer_name(job: Job) -> str:
 
 def job_json(job: Job, *, include_description: bool = False) -> dict[str, Any]:
     feed, source_company = job.feed, job.feed.company
+    last_seen_at = job.last_seen_at
+    if job.is_active and feed.last_checked_at is not None:
+        last_seen_at = max(last_seen_at, feed.last_checked_at)
     company = job.employer_company or source_company
     raw_metadata = job.raw_metadata if isinstance(job.raw_metadata, dict) else {}
     organization = raw_metadata.get("hiring_organization")
@@ -328,7 +331,7 @@ def job_json(job: Job, *, include_description: bool = False) -> dict[str, Any]:
             "schedule": job.schedule, "department": job.department,
             "seniority": job.seniority, "date_posted": job.date_posted,
             "salary": job.salary, "first_seen_at": job.first_seen_at.isoformat(),
-            "last_seen_at": job.last_seen_at.isoformat(), "is_active": job.is_active,
+            "last_seen_at": last_seen_at.isoformat(), "is_active": job.is_active,
             "posting_status": "open" if job.is_active else "closed",
             "closed_at": job.closed_at.isoformat() if job.closed_at else None,
             "raw_metadata": job.raw_metadata}
@@ -1068,11 +1071,20 @@ def materialize_search_snapshot(session: Session, profiles: list[UserProfile], k
                         is_prewarmed=is_prewarmed)
 
 
-def enqueue_search_snapshot_refresh(session: Session, criteria: dict[str, Any], *, prewarm: bool = False) -> None:
-    """Coalesce refresh requests with the same search criteria in a durable queue."""
+def enqueue_search_snapshot_refresh(
+    session: Session,
+    criteria: dict[str, Any],
+    *,
+    prewarm: bool = False,
+    commit: bool = True,
+) -> bool:
+    """Coalesce refresh requests for identical criteria and report whether the queue changed."""
     signature = hashlib.sha256(json.dumps(
         criteria, sort_keys=True, ensure_ascii=False, separators=(',', ':')
     ).encode('utf-8')).hexdigest()
+    if prewarm and session.scalar(select(JobSearchRefresh.prewarm).where(JobSearchRefresh.key == signature)):
+        return False
+
     insert = dialect_insert(session)
     requested_at = utcnow()
     refresh_table = JobSearchRefresh.__table__
@@ -1095,9 +1107,52 @@ def enqueue_search_snapshot_refresh(session: Session, criteria: dict[str, Any], 
         # traffic cannot postpone it forever. During a live lease, move this
         # timestamp to mark that a follow-up pass is needed after the lease.
         'requested_at': coalesced_request_time,
-    })
-    session.execute(statement)
-    session.commit()
+    }, where=refresh_table.c.prewarm.is_(False) if prewarm else None)
+    written = bool(session.execute(statement).rowcount)
+    if commit:
+        session.commit()
+    return written
+
+
+def _area_criteria_variants(base: dict[str, Any], *, broad_scope: bool) -> list[dict[str, Any]]:
+    variants = [("area_remote", "all"), ("remote", "remote")]
+    if broad_scope:
+        variants.insert(1, ("area", "all"))
+    return [{**base, "location_scope": location_scope, "work_style": work_style}
+            for location_scope, work_style in variants]
+
+
+def _profile_area_criteria(profile: UserProfile, current_bucket: int) -> list[dict[str, Any]]:
+    area = (profile.preferences or {}).get("search_area") or {}
+    if area.get("latitude") is None or area.get("longitude") is None:
+        return []
+    base = {
+        "matching_version": MATCHING_VERSION,
+        "geography_version": WORK_LOCATION_GEOGRAPHY_VERSION,
+        "freshness_bucket": current_bucket,
+        "company_id": None, "query": None,
+        "latitude": float(area["latitude"]), "longitude": float(area["longitude"]),
+        "radius_km": float(area.get("radius_km") or 15),
+        "place": area.get("city") or "",
+        "country": str(area.get("country_code") or "DE").upper(),
+        "state": None, "employer_country": None, "profiles": [],
+    }
+    return _area_criteria_variants(base, broad_scope=True)
+
+
+def enqueue_profile_area_prewarm(session: Session, profile: UserProfile) -> int:
+    """Queue missing prewarm snapshots for one profile's default search area without committing."""
+    current_bucket = int(utcnow().timestamp() // SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)
+    variants = _profile_area_criteria(profile, current_bucket)
+    if not variants:
+        return 0
+    generation = search_generation(session)
+    queued = 0
+    for criteria in variants:
+        key = search_key(generation, criteria)
+        if session.get(JobSearchSnapshot, key) is None:
+            queued += enqueue_search_snapshot_refresh(session, criteria, prewarm=True, commit=False)
+    return queued
 
 
 def prewarm_profile_location_snapshots_once() -> int:
@@ -1107,35 +1162,19 @@ def prewarm_profile_location_snapshots_once() -> int:
     locations: dict[str, dict[str, Any]] = {}
 
     def add_area_variants(base: dict[str, Any], *, broad_scope: bool) -> None:
-        variants = [("area_remote", "all"), ("remote", "remote")]
-        if broad_scope:
-            variants.insert(1, ("area", "all"))
-        for location_scope, work_style in variants:
-            criteria = {**base, "location_scope": location_scope, "work_style": work_style}
+        for criteria in _area_criteria_variants(base, broad_scope=broad_scope):
             locations[json.dumps(criteria, sort_keys=True, separators=(",", ":"))] = criteria
 
     with SessionLocal() as session:
         for profile in session.scalars(select(UserProfile).order_by(UserProfile.id)):
-            area = (profile.preferences or {}).get("search_area") or {}
-            if area.get("latitude") is None or area.get("longitude") is None:
-                continue
-            base = {
-                "matching_version": MATCHING_VERSION,
-                "geography_version": WORK_LOCATION_GEOGRAPHY_VERSION,
-                "freshness_bucket": current_bucket,
-                "company_id": None, "query": None,
-                "latitude": float(area["latitude"]), "longitude": float(area["longitude"]),
-                "radius_km": float(area.get("radius_km") or 15),
-                "place": area.get("city") or "",
-                "country": str(area.get("country_code") or "DE").upper(), "sort": "match",
-                "state": None, "employer_country": None, "profiles": [],
-            }
-            base = {name: value for name, value in base.items() if name != "sort"}
-            add_area_variants(base, broad_scope=True)
+            for criteria in _profile_area_criteria(profile, current_bucket):
+                locations[json.dumps(criteria, sort_keys=True, separators=(",", ":"))] = criteria
         for location in session.scalars(select(ConfiguredLocation).where(
             ConfiguredLocation.enabled.is_(True)).order_by(ConfiguredLocation.id)):
             state = canonical_state(location.state) if location.search_scope == "state" else None
             employer_country = "DE" if location.search_scope == "country" else None
+            # Both country=None (no profile selected) and country="DE" (DE profile selected)
+            # are requested by the board UI for configured locations.
             for scope_country in (None, "DE"):
                 base = {
                     "matching_version": MATCHING_VERSION,
@@ -1154,28 +1193,30 @@ def prewarm_profile_location_snapshots_once() -> int:
                     base.update(latitude=49.0068705, longitude=8.4034195, radius_km=15, place=None)
                 add_area_variants(base, broad_scope=not (state or employer_country))
         queued = 0
+        generation = search_generation(session)
         for criteria in locations.values():
-            generation = search_generation(session)
             current_criteria = {**criteria, "freshness_bucket": current_bucket}
             current_key = search_key(generation, current_criteria)
             snapshot = session.get(JobSearchSnapshot, current_key)
             if snapshot is None:
-                enqueue_search_snapshot_refresh(session, current_criteria, prewarm=True)
-                queued += 1
+                queued += enqueue_search_snapshot_refresh(session, current_criteria, prewarm=True, commit=False)
                 continue
-            snapshot.is_prewarmed = True
-            snapshot.criteria_hash = _search_criteria_hash(current_criteria)
+            current_hash = _search_criteria_hash(current_criteria)
+            if not snapshot.is_prewarmed or snapshot.criteria_hash != current_hash:
+                snapshot.is_prewarmed = True
+                snapshot.criteria_hash = current_hash
             if snapshot.created_at >= now - timedelta(minutes=5):
                 continue
             next_criteria = {**criteria, "freshness_bucket": current_bucket + 1}
             next_key = search_key(generation, next_criteria)
             next_snapshot = session.get(JobSearchSnapshot, next_key)
             if next_snapshot is None:
-                enqueue_search_snapshot_refresh(session, next_criteria, prewarm=True)
-                queued += 1
+                queued += enqueue_search_snapshot_refresh(session, next_criteria, prewarm=True, commit=False)
             else:
-                next_snapshot.is_prewarmed = True
-                next_snapshot.criteria_hash = _search_criteria_hash(next_criteria)
+                next_hash = _search_criteria_hash(next_criteria)
+                if not next_snapshot.is_prewarmed or next_snapshot.criteria_hash != next_hash:
+                    next_snapshot.is_prewarmed = True
+                    next_snapshot.criteria_hash = next_hash
         session.commit()
         return queued
 

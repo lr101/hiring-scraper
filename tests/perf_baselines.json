@@ -1,0 +1,57 @@
+{
+  "tolerance": 0.15,
+  "metrics": {
+    "browser.render_pool.idle_chromium_processes": {
+      "value": 6.0,
+      "unit": "processes"
+    },
+    "browser.render_pool.launches_after_6_batches": {
+      "value": 1.0,
+      "unit": "launches"
+    },
+    "browser.render_pool.peak_chromium_pss_kib": {
+      "value": 139227.0,
+      "unit": "KiB"
+    },
+    "memory.discover.one_company.peak_kib": {
+      "value": 6718.3,
+      "unit": "KiB"
+    },
+    "memory.extract_html_jobs.broken_markup_1_5mb.peak_kib": {
+      "value": 16441.4,
+      "unit": "KiB"
+    },
+    "memory.extract_html_jobs.listing_300_cards.peak_kib": {
+      "value": 2387.6,
+      "unit": "KiB"
+    },
+    "memory.extract_html_jobs.wide_page_300k_elements.peak_kib": {
+      "value": 28917.3,
+      "unit": "KiB"
+    },
+    "postgres.discovery_claim.claim_batch.3000_companies.buffers": {
+      "value": 546.0,
+      "unit": "buffers"
+    },
+    "postgres.discovery_claim.claim_batch.40000_companies.buffers": {
+      "value": 2543.0,
+      "unit": "buffers"
+    },
+    "postgres.discovery_claim.country_window.3000_companies.buffers": {
+      "value": 589.0,
+      "unit": "buffers"
+    },
+    "postgres.discovery_claim.country_window.40000_companies.buffers": {
+      "value": 783.0,
+      "unit": "buffers"
+    },
+    "postgres.discovery_claim.due_window.3000_companies.buffers": {
+      "value": 71.0,
+      "unit": "buffers"
+    },
+    "postgres.discovery_claim.due_window.40000_companies.buffers": {
+      "value": 779.0,
+      "unit": "buffers"
+    }
+  }
+}

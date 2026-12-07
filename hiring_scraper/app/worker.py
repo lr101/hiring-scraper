@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import and_, case, select, or_, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as DatabasePoolTimeout
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, undefer
 
 from hiring_scraper.app.enrichment import refresh_enrichment, preserve_verified_detail
 from hiring_scraper.app.database import (
@@ -46,11 +46,14 @@ from hiring_scraper.app.html_feed_rules import feed_company_address, with_compan
 from hiring_scraper.browser import BROWSER_CLIENT_REQUEST_BUDGET
 from hiring_scraper.http import Client
 from hiring_scraper.crawl_policy import ORIGIN_PACER
-from hiring_scraper.app.worker_lifecycle import LeaseHeartbeat, install_stop_handlers
+from hiring_scraper.app.worker_lifecycle import Backoff, LeaseHeartbeat, install_stop_handlers
 
 
 LOG = logging.getLogger("hiring_scraper.worker")
 POLL_SECONDS = max(3, int(os.getenv("SCAN_POLL_SECONDS", "3")))
+# An empty queue stretches the poll towards this, so an idle worker issues a
+# claim query every half minute instead of every few seconds.
+IDLE_POLL_MAX_SECONDS = max(POLL_SECONDS, int(os.getenv("SCAN_IDLE_POLL_MAX_SECONDS", "30")))
 SCAN_INTERVAL_HOURS = max(1, int(os.getenv("FEED_SCAN_INTERVAL_HOURS", "6")))
 NEW_HTML_FEED_PRIORITY_SECONDS = 300
 OVERDUE_FEED_PRIORITY_SECONDS = 900
@@ -789,19 +792,23 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
         if not successful and not expected_partial:
             _requeue_search_scope(feed, run, _backoff(1, incomplete=True))
         current = {job.external_id: job for job in session.scalars(
-            select(Job).where(Job.feed_id == feed.id).options(selectinload(Job.locations))).all()}
+            select(Job).where(Job.feed_id == feed.id).options(
+                selectinload(Job.locations), undefer(Job.source_content_hash),
+            )).all()}
         # A posting whose id moved to its dedicated URL keeps its stored row.
         from hiring_scraper.html_jobs import adopt_legacy_external_ids
-        adopt_legacy_external_ids(current, incoming)
-        # Employer/new-row upserts can flush before the entire feed is staged.
-        # Reserve the full existing source/owner union in ascending order first.
+        moved = adopt_legacy_external_ids(current, incoming)
+        adopted_ids = {new_id for _, new_id in moved}
+        from hiring_scraper.app.job_ingestion import apply_feed_job, prepare_feed_job
+        from hiring_scraper.app import scrape_filter
         from hiring_scraper.app.models import reserve_job_source_rows
-        reserve_job_source_rows(session, [job.id for job in current.values()])
+
         seen = set()
         touched_jobs: set[Job] = set()
         closed_jobs: set[Job] = set()
         reopened_closed_at: dict[Job, datetime | None] = {}
         company_address = feed_company_address(session, feed, incoming)
+        plans = []
         for data in incoming:
             if (feed.provider == "rss" and not data.get("locations")
                     and feed.company.location_label):
@@ -820,59 +827,60 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
                 }
             external_id = str(data["id"])
             seen.add(external_id)
-            job = current.get(external_id)
-            created = job is None
-            was_closed = False
-            if created:
-                job = Job(feed_id=feed.id, external_id=external_id, title=data["title"], url=data["url"],
-                          first_seen_at=now, last_seen_at=now)
-                session.add(job)
-                current[external_id] = job
-                old_locations = []
-            else:
-                old_locations = list(job.locations)
-                if not job.is_active:
-                    was_closed = True
-                    reopened_closed_at[job] = job.closed_at
-                    job.first_seen_at = now
-            before_signature = None if created else job_search_signature(job)
-            data = preserve_verified_detail(job, data)
-            job.title = data["title"]
-            job.url = data["url"]
-            job.description = data.get("description")
-            job.location_text = data.get("location") or None
-            job.is_remote = bool(data.get("is_remote")) or (job.location_text or "").casefold().strip() == "remote"
-            job.work_arrangement = data.get("work_arrangement") or ("remote" if job.is_remote else None)
-            job.employment_type = data.get("employment_type")
-            job.schedule = data.get("schedule")
-            job.department = data.get("department")
-            job.seniority = data.get("seniority")
-            job.date_posted = data.get("date_posted")
-            job.salary = data.get("salary")
-            job.raw_metadata = data.get("raw_metadata") or {}
-            employer = upsert_job_employer(session, feed, data, now)
-            if employer is not None:
-                job.employer_company_id = employer.id
-            data = with_company_address(data, job, company_address, employer, feed)
-            refresh_enrichment(job)
-            job.last_seen_at = now
-            job.is_active = True
-            job.missing_complete_scans = 0
-            job.closed_at = None
-            replace_job_locations(job, _location_rows(data, old_locations))
-            if created or was_closed or job_search_signature(job) != before_signature:
+            existing_job = current.get(external_id)
+            plan = prepare_feed_job(
+                feed,
+                data,
+                existing_job,
+                company_address,
+                _location_rows,
+                now,
+                adopted=external_id in adopted_ids,
+            )
+            # A new posting that works only abroad is never stored (scrape_filter tier 1).
+            # It still counts as seen; stored postings are never dropped.
+            if plan.action == 'create' and scrape_filter.drop_new_posting(plan.fields, plan.locations):
+                continue
+            plans.append(plan)
+
+        # Reserve only existing rows that will actually be updated or closed,
+        # in ascending id order. Unchanged active rows take no locks or writes.
+        lock_job_ids = {
+            plan.existing_job.id
+            for plan in plans
+            if plan.existing_job is not None and plan.action != "skip"
+        }
+        if complete:
+            lock_job_ids.update(
+                job.id
+                for external_id, job in current.items()
+                if external_id not in seen and job.is_active
+            )
+        if lock_job_ids:
+            reserve_job_source_rows(session, lock_job_ids)
+
+        for plan in plans:
+            if plan.action == "skip":
+                continue
+            job, touched, was_closed, old_closed_at = apply_feed_job(
+                session, feed, plan, company_address, _location_rows, now,
+            )
+            current[plan.external_id] = job
+            if was_closed:
+                reopened_closed_at[job] = old_closed_at
+            if touched:
                 touched_jobs.add(job)
 
         if complete:
             for external_id, job in current.items():
-                if external_id in seen:
+                if external_id in seen or not job.is_active:
                     continue
                 job.missing_complete_scans += 1
                 # Require consecutive complete-scan misses before closing so a
                 # single transient upstream hiccup does not silently close active
                 # postings or discard user applications. Preserve the original
                 # closure time on subsequent scans of the same source.
-                if job.is_active and job.missing_complete_scans >= MISSING_COMPLETE_SCANS_TO_CLOSE:
+                if job.missing_complete_scans >= MISSING_COMPLETE_SCANS_TO_CLOSE:
                     job.is_active = False
                     job.closed_at = now
                     closed_jobs.add(job)
@@ -1057,6 +1065,7 @@ def run_forever(stop: threading.Event | None = None) -> None:
     """Scan due feeds until ``stop`` is set, finishing the scan in progress."""
     stop = stop or STOP
     initialized = False
+    backoff = Backoff(POLL_SECONDS, idle_max=IDLE_POLL_MAX_SECONDS)
     while not stop.is_set():
         try:
             if not initialized:
@@ -1070,10 +1079,16 @@ def run_forever(stop: threading.Event | None = None) -> None:
                 raise
             # Session contexts rolled back and released row locks; work remains
             # recoverable through its expiring lease if failure recording failed.
-            log_worker_failure(LOG, 'Feed database cycle failed; backing off before retry', error)
-            worked = False
-        if not worked:
-            stop.wait(POLL_SECONDS)
+            # A restarting or recovering database gets exponentially longer
+            # pauses rather than a reconnect every few seconds.
+            delay = backoff.failure()
+            log_worker_failure(LOG, f'Feed database cycle failed; retrying in {delay:.0f}s', error)
+            stop.wait(delay)
+            continue
+        if worked:
+            backoff.reset()
+        else:
+            stop.wait(backoff.idle())
     LOG.info("feed worker stopped")
 
 

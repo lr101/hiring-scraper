@@ -35,6 +35,11 @@ def _unit_vec(angle_cos: float, dim: int = 1) -> list[float]:
 
 class AnalysisPrerankTests(unittest.TestCase):
     def setUp(self):
+        # Pre-rank rule-outs are the backstop when the scrape-time filter is off (or a
+        # posting slipped past it); tests/test_scrape_filter.py covers the filter itself.
+        env = patch.dict('os.environ', {'SCRAPE_FILTER': '0'})
+        env.start()
+        self.addCleanup(env.stop)
         self.engine = pg.engine(self)
         self.factory = sessionmaker(self.engine, autoflush=False, expire_on_commit=False)
         with self.factory.begin() as session:
@@ -402,11 +407,13 @@ class AnalysisPrerankTests(unittest.TestCase):
         self.assertIsNone(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT))
 
         # Updating the job's embedding via semantic_search_worker resets cached similarity.
+        with self.factory() as session:
+            payloads = semantic_search_worker._source_payloads(session, [('job', job_id)])
         semantic_search_worker._save_vectors(
             [('job', job_id)],
             None,
             [_unit_vec(0.95)],
-            {('job', job_id): ('text', 'new-hash')},
+            payloads,
         )
         with self.factory() as session:
             row = session.get(models.JobAnalysisQueue, job_id)
@@ -465,6 +472,87 @@ class AnalysisPrerankTests(unittest.TestCase):
             session.delete(session.get(models.UserProfile, self.profile_id))
         with self.factory() as session:
             self.assertIsNone(session.get(models.SemanticSearchDocument, ('profile', self.profile_id)))
+
+    def test_non_prerank_profile_edit_keeps_profile_set_hash_stable(self):
+        from hiring_scraper.app.analysis_gate import current_profile_set_hash
+        with self.factory() as session:
+            before = current_profile_set_hash(session)
+        self.assertIsNotNone(before)
+
+        # Editing search_area, min_match_score, and contact details bumps source_version
+        # but must not change the pre-rank profile_set_hash.
+        with self.factory.begin() as session:
+            profile = session.get(models.UserProfile, self.profile_id)
+            profile.preferences = {
+                **(profile.preferences or {}),
+                'search_area': {'city': 'Munich', 'latitude': 48.137, 'longitude': 11.576, 'radius_km': 30},
+                'matching_defaults': {'min_match_score': 55, 'include_unknown': False},
+                'application_details': {'email': 'user@example.test', 'first_name': 'Ada'},
+            }
+            source_changes.profile_changed(session, self.profile_id)
+        with self.factory() as session:
+            self.assertEqual(current_profile_set_hash(session), before)
+
+        # Editing excluded_terms (a gate input) must change the pre-rank hash.
+        with self.factory.begin() as session:
+            profile = session.get(models.UserProfile, self.profile_id)
+            profile.preferences = {**(profile.preferences or {}), 'excluded_terms': ['Intern']}
+            source_changes.profile_changed(session, self.profile_id)
+        with self.factory() as session:
+            self.assertNotEqual(current_profile_set_hash(session), before)
+
+    def test_save_vectors_with_unchanged_hash_keeps_queue_similarity(self):
+        job_id = self._add_job('same-hash', vector=_unit_vec(0.90))
+        with self.factory.begin() as session:
+            payloads = semantic_search_worker._source_payloads(session, [('job', job_id)])
+            session.get(models.SemanticSearchDocument, ('job', job_id)).content_hash = payloads[('job', job_id)][1]
+        self.assertEqual(worker.refresh_prerank_scores_once(), 1)
+        with self.factory() as session:
+            before_sim = session.get(models.JobAnalysisQueue, job_id).similarity
+        self.assertIsNotNone(before_sim)
+
+        semantic_search_worker._save_vectors(
+            [('job', job_id)],
+            None,
+            [_unit_vec(0.10)],
+            payloads,
+        )
+        with self.factory() as session:
+            row = session.get(models.JobAnalysisQueue, job_id)
+            self.assertEqual(row.similarity, before_sim)
+            self.assertIsNotNone(row.profile_set_hash)
+
+
+    def test_remote_eligibility_edit_rechecks_ruled_out_posting(self):
+        job_id = self._add_job('remote-scope', vector=_unit_vec(0.95), is_remote=True,
+                               raw_metadata={'remote_country_codes': ['US']})
+        with patch.dict(os.environ, {'RADIUS_ANALYSIS_COUNTRY': 'DE'}):
+            self.assertEqual(worker.refresh_prerank_scores_once(), 1)
+            with self.factory.begin() as session:
+                self.assertLess(session.get(models.JobAnalysisQueue, job_id).similarity, 0)
+                job = session.get(models.Job, job_id)
+                job.raw_metadata = {'remote_country_codes': ['DE']}
+                source_changes.jobs_changed(session, [job.id])
+            self.assertEqual(worker.refresh_prerank_scores_once(), 1)
+            with self.factory() as session:
+                self.assertGreater(session.get(models.JobAnalysisQueue, job_id).similarity, 0.9)
+
+    def test_prerank_from_superseded_job_vector_cannot_publish(self):
+        job_id = self._add_job('vector-race', vector=_unit_vec(0.1))
+        score = worker._prerank_scores
+
+        def replace_vector(session, similarities):
+            payloads = semantic_search_worker._source_payloads(session, [('job', job_id)])
+            semantic_search_worker._save_vectors([('job', job_id)], None, [_unit_vec(0.95)], payloads)
+            return score(session, similarities)
+
+        with patch.object(worker, '_prerank_scores', side_effect=replace_vector):
+            worker.refresh_prerank_scores_once()
+        with self.factory() as session:
+            self.assertIsNone(session.get(models.JobAnalysisQueue, job_id).similarity)
+        self.assertEqual(worker.refresh_prerank_scores_once(), 1)
+        with self.factory() as session:
+            self.assertGreater(session.get(models.JobAnalysisQueue, job_id).similarity, 0.9)
 
 
 if __name__ == '__main__':

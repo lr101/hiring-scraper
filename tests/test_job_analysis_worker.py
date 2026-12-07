@@ -37,6 +37,11 @@ def fake_rerank(query, documents):
 
 class JobAnalysisWorkerTests(unittest.TestCase):
     def setUp(self):
+        # These tests cover the analysis pipeline itself, including how out-of-area postings
+        # are ordered when the scrape-time filter is off; tests/test_scrape_filter.py covers it on.
+        env = patch.dict('os.environ', {'SCRAPE_FILTER': '0'})
+        env.start()
+        self.addCleanup(env.stop)
         self.engine = pg.engine(self)
         self.factory = sessionmaker(self.engine, autoflush=False, expire_on_commit=False)
         with self.factory.begin() as session:

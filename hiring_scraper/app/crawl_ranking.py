@@ -67,41 +67,52 @@ def refresh_company_rank(session, company, now, discovery_result=None, *, fresh_
     evidence = dict(company.size_evidence or {})
     size = result.get('company_size') or {}
     count = parse_employee_count(size.get('employee_count'))
+    employee_count = company.employee_count
     if count and size.get('source') == 'employer_website' and size.get('source_url'):
-        company.employee_count = count
+        employee_count = count
         evidence.update(size)
-    jobs = session.scalars(select(Job).join(JobFeed).where(
-        JobFeed.company_id == company.id, Job.is_active.is_(True))).all()
-    active_jobs = []
+    rows = session.execute(
+        select(
+            Job.date_posted,
+            Job.first_seen_at,
+            Job.raw_metadata['validThrough'].as_string(),
+            Job.raw_metadata['valid_through'].as_string(),
+        )
+        .join(JobFeed, JobFeed.id == Job.feed_id)
+        .where(JobFeed.company_id == company.id, Job.is_active.is_(True))
+    ).all()
+    has_active = False
     recent = False
-    for job in jobs:
-        expiry = _date((job.raw_metadata or {}).get('validThrough') or
-                       (job.raw_metadata or {}).get('valid_through'), end_of_day=True)
+    for date_posted, first_seen_at, valid_through_camel, valid_through_snake in rows:
+        expiry = _date(valid_through_camel or valid_through_snake, end_of_day=True)
         if expiry and expiry < now:
             continue
-        active_jobs.append(job)
+        has_active = True
         # A malformed explicit posting date is unknown, not newly posted.
-        posted = _date(job.date_posted) if job.date_posted else _aware(job.first_seen_at)
+        posted = _date(date_posted) if date_posted else _aware(first_seen_at)
         if posted and now - timedelta(days=30) <= posted <= now:
             recent = True
-    positive = bool(active_jobs or count or fresh_employer_evidence or
+            break
+    positive = bool(has_active or count or fresh_employer_evidence or
                     result.get('status') in {'jobs_feed_found','jobs_extracted','career_content_found','ats_identified'})
     complete = _successful_complete(result)
+    crawl_paused = bool(company.crawl_paused)
+    irrelevant_checks = company.irrelevant_checks or 0
     if positive:
-        company.crawl_paused = False
-        company.irrelevant_checks = 0
+        crawl_paused = False
+        irrelevant_checks = 0
         evidence['successful_empty_checks'] = 0
     elif complete:
         evidence['successful_empty_checks'] = int(evidence.get('successful_empty_checks', 0)) + 1
         if result.get('irrelevant') is True:
-            company.irrelevant_checks = (company.irrelevant_checks or 0) + 1
-            if company.irrelevant_checks >= 2:
-                company.crawl_paused = True
+            irrelevant_checks += 1
+            if irrelevant_checks >= 2:
+                crawl_paused = True
         else:
-            company.irrelevant_checks = 0
-    if company.crawl_paused:
+            irrelevant_checks = 0
+    if crawl_paused:
         priority, interval, reason = 0, None, 'Repeated successful checks proved this source is not an employer'
-    elif (company.employee_count or 0) >= 250:
+    elif (employee_count or 0) >= 250:
         priority, interval, reason = 100, 1, 'Large employer: at least 250 employees'
     elif recent:
         priority, interval, reason = 90, 1, 'Active vacancy posted or first discovered within 30 days'
@@ -111,6 +122,21 @@ def refresh_company_rank(session, company, now, discovery_result=None, *, fresh_
         priority, interval, reason = 10, 30, 'Repeated complete successful checks found no hiring evidence'
     else:
         priority, interval, reason = 30, 7, 'Employer relevance is still unknown'
+    changed = (
+        employee_count != company.employee_count
+        or crawl_paused != bool(company.crawl_paused)
+        or irrelevant_checks != (company.irrelevant_checks or 0)
+        or evidence != (company.size_evidence or {})
+        or priority != company.crawl_priority
+        or interval != company.crawl_interval_days
+        or reason != company.crawl_reason
+        or company.ranking_updated_at is None
+    )
+    if not changed:
+        return
+    company.employee_count = employee_count
+    company.crawl_paused = crawl_paused
+    company.irrelevant_checks = irrelevant_checks
     company.size_evidence = evidence
     company.crawl_priority = priority
     company.crawl_interval_days = interval

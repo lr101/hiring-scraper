@@ -60,9 +60,9 @@ function ProfileOverviewPage() {
   }, [])
 
   return <div className="app-shell"><SiteHeader active="settings" /><main className="content profile-overview-page">
-    <section className="profile-overview-heading"><div><h1>Your job profiles</h1>
+    <section className="profile-overview-heading"><div><h1>Your job profile</h1>
       <p className="intro-copy">Your skills, your search and the details you reuse in every application. Set up once, refine as you go.</p></div>
-      {profiles.length > 0 && <a className="profile-create-button" href="/profile/new">Create a profile</a>}</section>
+      </section>
     {error && <div className="error-banner" role="alert">{error}</div>}
     {loading ? <div className="loading-state"><span className="spinner" /> Loading profiles…</div> : error ? null : profiles.length === 0 ? <section className="profile-welcome">
       <div className="profile-welcome-copy"><h2>Start with where you want to go.</h2><p>A profile brings your job goals and application details together. Add what you know now; you can fill in the rest later.</p><a className="profile-create-button" href="/profile/new">Set up my profile</a><small>No CV needed to get started.</small></div>
@@ -94,8 +94,6 @@ function ProfileOverviewPage() {
           </footer>
         </article>
       })}
-      <a className="profile-create-card" href="/profile/new"><span aria-hidden="true">+</span><strong>Create new profile</strong>
-        <small>Add a set of skills and preferences for another kind of role.</small></a>
     </div>}
   </main></div>
 }

@@ -202,6 +202,128 @@ class JobClosureTests(unittest.TestCase):
                     self.assertIsNone(job.closed_at)
                     self.assertEqual(job.missing_complete_scans, 0)
 
+    def test_unchanged_feed_scan_issues_no_job_update_and_changed_field_still_queues(self):
+        from sqlalchemy import delete, event
+        from hiring_scraper.app.models import MatchDirtyJob, SemanticSearchRefresh
+
+        item = {
+            'id': 'old',
+            'title': 'Engineer',
+            'url': 'https://example.test/jobs/old',
+            'description': 'Build reliable services.',
+            'location': 'Heidelberg',
+        }
+        # First scan populates source_content_hash lazily.
+        self.scan('feed', [item])
+        with self.factory.begin() as session:
+            job = session.get(Job, self.job_id)
+            self.assertIsNotNone(job.source_content_hash)
+            session.execute(delete(MatchDirtyJob))
+            session.execute(delete(SemanticSearchRefresh))
+
+        # Second identical scan within 24 hours must issue zero UPDATE jobs and leave queues empty.
+        self.now += timedelta(hours=6)
+        job_updates = []
+        job_locks = []
+
+        def record(_conn, _cursor, statement, *_args):
+            sql = statement.lstrip().upper()
+            if sql.startswith('UPDATE JOBS'):
+                job_updates.append(statement)
+            if 'FROM JOBS' in sql and 'FOR UPDATE' in sql:
+                job_locks.append(statement)
+
+        event.listen(self.engine, 'before_cursor_execute', record)
+        try:
+            self.scan('feed', [item])
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', record)
+        self.assertEqual(job_updates, [])
+        self.assertEqual(job_locks, [])
+        with self.factory() as session:
+            self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [])
+            self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id)).all(), [])
+
+        # After 24+ hours, last_seen_at refreshes once without queueing rematch or semantic refresh.
+        self.now += timedelta(hours=25)
+        refreshed_at = self.now
+        self.scan('feed', [item])
+        with self.factory() as session:
+            self.assertEqual(session.get(Job, self.job_id).last_seen_at.replace(tzinfo=timezone.utc), refreshed_at)
+            self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [])
+            self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id)).all(), [])
+
+        # A real content edit updates the row and queues rematch + semantic refresh.
+        self.now += timedelta(hours=1)
+        self.scan('feed', [{**item, 'title': 'Senior Engineer'}])
+        with self.factory() as session:
+            self.assertEqual(session.get(Job, self.job_id).title, 'Senior Engineer')
+            self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [self.job_id])
+            self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id).where(
+                SemanticSearchRefresh.entity_type == 'job')).all(), [self.job_id])
+
+
+    def test_employer_change_removes_the_feed_company_address(self):
+        with self.factory.begin() as session:
+            company = session.get(JobFeed, self.feed_id).company
+            company.domain = 'example.test'
+            company.latitude = 49.0
+            company.longitude = 8.4
+            company.country_code = 'DE'
+            company.location_precision = 'point'
+        item = {'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}
+        self.scan('feed', [item])
+        with self.factory() as session:
+            self.assertEqual(session.get(Job, self.job_id).location_text, 'Company address')
+        revised = {**item, 'raw_metadata': {'hiring_organization': {'name': 'Different Employer'}}}
+        self.scan('feed', [revised])
+        with self.factory() as session:
+            job = session.get(Job, self.job_id)
+            self.assertNotEqual(job.employer_company_id, job.feed.company_id)
+            self.assertIsNotNone(job.employer_company_id)
+            self.assertIsNone(job.location_text)
+            self.assertEqual(job.locations, [])
+            content_hash = job.source_content_hash
+        self.scan('feed', [revised])
+        with self.factory() as session:
+            self.assertEqual(session.get(Job, self.job_id).source_content_hash, content_hash)
+
+    def test_feed_reapplies_source_values_after_another_writer_edits_the_row(self):
+        item = {'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}
+        self.scan('feed', [item])
+        with self.factory.begin() as session:
+            session.get(Job, self.job_id).title = 'Edited elsewhere'
+        self.scan('feed', [item])
+        with self.factory() as session:
+            self.assertEqual(session.get(Job, self.job_id).title, 'Engineer')
+
+    def test_location_only_edit_invalidates_ingestion_hash(self):
+        item = {'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old',
+                'location': 'Heidelberg'}
+        self.scan('feed', [item])
+        with self.factory.begin() as session:
+            job = session.get(Job, self.job_id)
+            self.assertIsNotNone(job.source_content_hash)
+            job.locations[0].precision = 'changed'
+        with self.factory() as session:
+            self.assertIsNone(session.get(Job, self.job_id).source_content_hash)
+
+    def test_job_json_uses_scan_time_for_active_jobs_only(self):
+        from hiring_scraper.app.search_snapshots import job_json
+
+        item = {'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}
+        self.scan('feed', [item])
+        with self.factory() as session:
+            first_seen = session.get(Job, self.job_id).last_seen_at
+        self.now += timedelta(hours=2)
+        self.scan('feed', [item])
+        with self.factory.begin() as session:
+            job = session.get(Job, self.job_id)
+            self.assertEqual(job.last_seen_at, first_seen)
+            self.assertEqual(job_json(job)['last_seen_at'], self.now.isoformat())
+            job.is_active = False
+            self.assertEqual(job_json(job)['last_seen_at'], first_seen.isoformat())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -288,9 +288,7 @@ class PostgresConcurrencyTests(unittest.TestCase):
                          'description': 'Maintain data software.'},
                     ],
                 }]}
-                with patch.object(discovery_worker, 'refresh_application_matches_for_jobs',
-                                  lambda *args, **kwargs: None):
-                    discovery_worker._persist_discovery(company_id, discovery_run_id, result)
+                discovery_worker._persist_discovery(company_id, discovery_run_id, result)
             except Exception as error:
                 errors.append(error)
             finally:
@@ -487,10 +485,13 @@ class PostgresConcurrencyTests(unittest.TestCase):
                         description='Maintain software.', url='https://example.test/complete/b', is_active=False)
             job_c = Job(feed_id=feed_id, external_id='complete-c', title='Analyst',
                         description='Analyze systems.', url='https://example.test/complete/c', is_active=False)
+            job_d = Job(feed_id=feed_id, external_id='complete-d', title='Architect',
+                        description='Design systems.', url='https://example.test/complete/d', is_active=True)
             discovery_run = DiscoveryRun(company_id=company_id, status='running')
-            session.add_all([profile, job_a, job_b, job_c, discovery_run])
+            session.add_all([profile, job_a, job_b, job_c, job_d, discovery_run])
             session.flush()
-            job_ids = {job_a.id, job_b.id, job_c.id}
+            expected_locked_ids = {job_a.id, job_b.id, job_d.id}
+            closed_absent_id = job_c.id
             discovery_run_id = discovery_run.id
 
         locks_before_profile = []
@@ -517,21 +518,23 @@ class PostgresConcurrencyTests(unittest.TestCase):
         }]}
         event.listen(self.engine, 'before_cursor_execute', record)
         try:
-            with patch.object(discovery_worker, 'refresh_application_matches_for_jobs',
-                              lambda *args, **kwargs: None):
-                discovery_worker._persist_discovery(company_id, discovery_run_id, result)
+            discovery_worker._persist_discovery(company_id, discovery_run_id, result)
         finally:
             event.remove(self.engine, 'before_cursor_execute', record)
 
         self.assertNotIn('profiles', [kind for kind, _values in locks_before_profile],
                          'Discovery ingestion must not lock profile rows')
         first_job_lock = next(values for kind, values in locks_before_profile if kind == 'job')
-        self.assertTrue(job_ids.issubset(first_job_lock),
-                        'Complete boards update/reactivate inactive jobs, so they must all be reserved first')
+        self.assertTrue(expected_locked_ids.issubset(first_job_lock),
+                        'Complete boards must reserve changed, reactivated, and omitted active jobs first')
+        self.assertNotIn(closed_absent_id, first_job_lock,
+                         'Already-closed absent jobs need no lock or rewrite')
         with self.factory() as session:
             self.assertTrue(session.scalar(select(Job).where(Job.external_id == 'complete-b')).is_active)
             job_c = session.scalar(select(Job).where(Job.external_id == 'complete-c'))
-            self.assertEqual(job_c.missing_complete_scans, 1)
+            self.assertEqual(job_c.missing_complete_scans, 0)
+            job_d = session.scalar(select(Job).where(Job.external_id == 'complete-d'))
+            self.assertEqual(job_d.missing_complete_scans, 1)
 
     def assert_salary_edit_lock_order(self, competitor_kind):
         _, feed_id, _ = self.seed_feed()

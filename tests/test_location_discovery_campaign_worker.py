@@ -200,7 +200,7 @@ class LocationDiscoveryCampaignWorkerTests(unittest.TestCase):
             return True
 
         with patch.object(worker, "_prepare_cycle", return_value=None), \
-             patch.object(worker, "_claim_campaign_company", side_effect=claims), \
+             patch.object(worker, "_claim_campaign_companies", side_effect=lambda limit: claims[:limit]), \
              patch.object(worker, "_process_claimed_company", side_effect=process_together):
             self.assertTrue(worker.process_batch(location_jobs_only=True, max_workers=32))
 
