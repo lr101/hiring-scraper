@@ -223,18 +223,64 @@ class ScrapeFilterTests(unittest.TestCase):
         self.assertGreater(self.reconcile(), 0)
         self.assertEqual(self.verdicts(), {'far': 'outside_area'})
 
-    def test_company_edit_drops_verdicts_that_may_depend_on_it(self):
-        self.scan([NEAR, FAR])
-        self.assertEqual(self.verdicts(), {'far': 'outside_area'})
+    def spec_hashes(self):
+        with self.factory() as session:
+            return {external_id: spec for external_id, spec in session.execute(
+                select(models.Job.external_id, models.JobFilter.spec_hash).join(
+                    models.JobFilter, models.JobFilter.job_id == models.Job.id))}
+
+    def test_company_edit_rechecks_location_verdicts_in_the_background(self):
+        self.scan([NEAR, FAR, SALES])
+        self.reconcile()
+        current = self.spec_hashes()['far']
         with self.factory.begin() as session:
-            # The earlier scan's queue row was never written for the filtered posting.
             company_id = session.get(models.JobFeed, self.feed_id).company_id
             source_changes.companies_changed(session, [company_id])
+        # Only location verdicts are marked; the verdict still applies until re-checked.
+        self.assertEqual(self.spec_hashes(), {'far': scrape_filter.RECHECK_MARK, 'sales': current})
+        self.assertEqual(self.verdicts(), {'far': 'outside_area', 'sales': 'gated_out'})
+        self.assertGreater(self.reconcile(), 0)
+        self.assertEqual(self.spec_hashes(), {'far': current, 'sales': current})
+        self.assertEqual(self.verdicts(), {'far': 'outside_area', 'sales': 'gated_out'})
+        self.assertFalse(scrape_filter.reconcile_once(self.factory))
+
+    def test_verdict_committed_under_an_older_spec_is_rechecked_after_the_sweep(self):
+        self.scan([NEAR, FAR])
+        self.reconcile()
+        far_id = self.ids()['far']
+        self.set_area(radius_km=1000)
+        self.reconcile()
         self.assertEqual(self.verdicts(), {})
-        # The posting is fresh, so it is queued and rematched like an unfiltered one.
-        self.assertEqual(self.queued(), {'near', 'far'})
+        # An ingestion that loaded the old area commits its verdict after the sweep.
+        with self.factory.begin() as session:
+            session.add(models.JobFilter(job_id=far_id, reason='outside_area', spec_hash='old-spec'))
+        self.assertGreater(self.reconcile(), 0)
+        self.assertEqual(self.verdicts(), {})
         with self.factory() as session:
-            self.assertIsNotNone(session.get(models.MatchDirtyJob, self.ids()['far']))
+            self.assertIsNotNone(session.get(models.MatchDirtyJob, far_id))
+
+    def test_row_deleted_by_cleanup_between_planning_and_locking_is_stored_anew(self):
+        for path in ('feed', 'discovery'):
+            with self.subTest(path=path):
+                with self.factory.begin() as session:
+                    session.execute(models.Job.__table__.delete())
+                    session.add(models.Job(feed_id=self.feed_id, external_id='near', title='Backend Developer',
+                                           url='https://example.test/jobs/near', description=DESCRIPTION,
+                                           is_active=False, closed_at=self.now))
+                real_reserve = models.reserve_job_source_rows
+
+                def cleanup_first(session, job_ids):
+                    with self.factory.begin() as other:
+                        other.execute(models.Job.__table__.delete().where(models.Job.id.in_(list(job_ids))))
+                    return real_reserve(session, job_ids)
+
+                with patch.object(models, 'reserve_job_source_rows', cleanup_first), \
+                        patch.object(discovery_worker, 'reserve_job_source_rows', cleanup_first):
+                    self.scan([NEAR], path=path)
+                with self.factory() as session:
+                    job = session.scalar(select(models.Job).where(models.Job.external_id == 'near'))
+                    self.assertIsNotNone(job)
+                    self.assertTrue(job.is_active)
 
 
 class DropNewPostingTests(unittest.TestCase):
@@ -249,6 +295,13 @@ class DropNewPostingTests(unittest.TestCase):
         self.assertFalse(scrape_filter.drop_new_posting(*self.fields('Somewhere', None), country='DE'))
         self.assertFalse(scrape_filter.drop_new_posting(*self.fields('Remote', None, remote=True), country='DE'))
         self.assertFalse(scrape_filter.drop_new_posting(*self.fields('Paris, France', 'FR'), country=''))
+        # Remote work restricted to a region the parser cannot resolve is kept.
+        europe = ({'title': 'Developer', 'location_text': 'Remote', 'is_remote': True, 'work_arrangement': 'remote',
+                   'raw_metadata': {'applicantLocationRequirements': {'@type': 'Country', 'name': 'Europe'}}}, [])
+        self.assertFalse(scrape_filter.drop_new_posting(*europe, country='DE'))
+        france_only = ({'title': 'Developer', 'location_text': 'Remote', 'is_remote': True,
+                        'work_arrangement': 'remote', 'raw_metadata': {'remote_country_codes': ['FR']}}, [])
+        self.assertTrue(scrape_filter.drop_new_posting(*france_only, country='DE'))
         with patch.dict('os.environ', {'INGEST_SKIP_FOREIGN_ONLY': '0'}):
             self.assertFalse(scrape_filter.drop_new_posting(*self.fields('Paris, France', 'FR'), country='DE'))
 

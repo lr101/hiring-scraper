@@ -28,15 +28,14 @@ class ApplicationDeduplicationMigrationTests(unittest.TestCase):
                                                           if table.name not in {ARCHIVE, 'semantic_search_documents'}])
         with Session(self.engine) as session:
             profile = models.UserProfile(name='Migration demo', preferences={'matching_defaults': {'min_match_score': 0}})
-            other = models.UserProfile(name='Independent profile', preferences={'matching_defaults': {'min_match_score': 0}})
             feed = models.JobFeed(company=models.Company(source='test', source_id='dedup', name='Employer'),
                                   provider='html_jobs', feed_url='https://example.test/jobs', status='parsed')
             jobs = [models.Job(feed=feed, external_id=str(index), title='Software engineer', is_remote=True,
                 url=f'https://example.test/role?utm_source={index}' if index < 3 else 'https://example.test/distinct')
                 for index in range(4)]
-            session.add_all([profile, other, feed])
+            session.add_all([profile, feed])
             session.flush()
-            self.profile_id, self.other_id = profile.id, other.id
+            self.profile_id = profile.id
             self.job_ids = [job.id for job in jobs]
             decision_time = datetime(2026, 1, 1, tzinfo=timezone.utc)
             rows = [models.JobApplication(profile_id=profile.id, job_id=jobs[0].id,
@@ -46,8 +45,7 @@ class ApplicationDeduplicationMigrationTests(unittest.TestCase):
                         updated_at=decision_time + timedelta(seconds=1)),
                     models.JobApplication(profile_id=profile.id, job_id=jobs[2].id,
                         status='new', auto_created=True),
-                    models.JobApplication(profile_id=profile.id, job_id=jobs[3].id, status='new'),
-                    models.JobApplication(profile_id=other.id, job_id=jobs[0].id, status='not_interested')]
+                    models.JobApplication(profile_id=profile.id, job_id=jobs[3].id, status='new')]
             session.add_all(rows)
             session.add(models.ApplicationMomentumEvent(profile_id=profile.id, job_id=jobs[0].id,
                 event_type='applied'))
@@ -71,7 +69,6 @@ class ApplicationDeduplicationMigrationTests(unittest.TestCase):
             self.assertEqual(states, {
                 (self.profile_id, self.job_ids[1]): ('interview', 'waiting_for_reply'),
                 (self.profile_id, self.job_ids[3]): ('new', None),
-                (self.other_id, self.job_ids[0]): ('not_interested', None),
             })
             self.assertEqual(session.scalar(select(func.count()).select_from(models.Job)), 4)
             self.assertEqual(session.scalar(select(func.count()).select_from(models.ApplicationMomentumEvent)), momentum_events)

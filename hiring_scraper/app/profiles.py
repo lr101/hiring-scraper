@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import delete, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 from hiring_scraper.app import source_changes
@@ -384,7 +385,21 @@ def _save(profile, request, session):
 
 @router.post('', status_code=201)
 def create_profile(request: ProfileRequest, session: Session = Depends(get_session)):
-    return _save(UserProfile(), request, session)
+    # Radius serves one person (migration 0053 allows one profile row).
+    def conflict(existing):
+        return HTTPException(409, detail={'message': 'Radius keeps one profile. Edit your existing profile instead.',
+                                          'profile_id': existing})
+    existing = session.scalar(select(UserProfile.id).limit(1))
+    if existing is not None:
+        raise conflict(existing)
+    try:
+        return _save(UserProfile(), request, session)
+    except IntegrityError as error:
+        # A concurrent create won the single-row index (uq_user_profiles_single).
+        if 'uq_user_profiles_single' not in str(error.orig):
+            raise
+        session.rollback()
+        raise conflict(session.scalar(select(UserProfile.id).limit(1))) from None
 
 
 @router.put('/{profile_id}')

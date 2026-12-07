@@ -32,9 +32,10 @@ import hashlib
 import json
 import logging
 import os
+from datetime import timedelta
 from types import SimpleNamespace
 
-from sqlalchemy import delete, exists, func, or_, select, true
+from sqlalchemy import delete, exists, func, or_, select, true, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -44,6 +45,13 @@ LOG = logging.getLogger(__name__)
 
 FILTER_VERSION = 'scrape-filter-1'
 RECONCILE_PAGE_SIZE = 500
+# Ingestion transactions that loaded the old spec commit well within this.
+RECHECK_WINDOW = timedelta(minutes=15)
+# ``job_filters.spec_hash`` value asking for a re-check (feed or company edits);
+# a partial index keeps finding them cheap.
+RECHECK_MARK = ''
+# Verdicts that can depend on the company's country and state.
+LOCATION_REASONS = ('foreign_only', 'outside_area')
 _PROGRESS_KEY = 'jobs'
 _SESSION_SPEC = 'scrape_filter_spec'
 
@@ -78,14 +86,14 @@ class FilterSpec:
 
     def reason(self, job) -> str | None:
         """Why this posting is hidden for every profile, or None."""
-        from hiring_scraper.app.board_scope import expiry, workplace_outside_country
+        from hiring_scraper.app.board_scope import expiry
         from hiring_scraper.app.enrichment import current_enrichment, job_input
         from hiring_scraper.app.job_search import profile_area_scope
         from hiring_scraper.gates import evaluate_gates
 
         if not self.profiles or not enabled():
             return None
-        if workplace_outside_country(job, self.country):
+        if works_only_abroad(job, self.country):
             return 'foreign_only'
         if expiry(job)['expired']:
             return 'expired'
@@ -96,6 +104,21 @@ class FilterSpec:
                for area, prefs in zip(self.areas, self.preferences)):
             return 'outside_area'
         return None
+
+
+def works_only_abroad(job, country) -> bool:
+    """Stricter than ``board_scope.workplace_outside_country``: filtering is not shown
+    to the user (and tier 1 discards the posting), so a remote posting counts as
+    abroad only when every stated restriction resolves to countries without ``country``.
+    An unrecognised region ("Europe", "EMEA") keeps the posting."""
+    from hiring_scraper.app.board_scope import _remote_scope, country_code, fully_remote, workplace_outside_country
+    country = country_code(country)
+    if not country:
+        return False
+    if fully_remote(job):
+        countries, unresolved = _remote_scope(job)
+        return bool(countries) and not unresolved and country not in countries
+    return workplace_outside_country(job, country)
 
 
 def _gate_inputs(profile) -> dict:
@@ -139,8 +162,6 @@ def forget_spec(session: Session) -> None:
 def drop_new_posting(fields: dict, locations: list[dict], country: str | None = None) -> bool:
     """Whether a posting that is not stored yet works only abroad (tier 1)."""
     from hiring_scraper.app.analysis_gate import analysis_country
-    from hiring_scraper.app.board_scope import workplace_outside_country
-
     if not drop_foreign_enabled():
         return False
     country = analysis_country() if country is None else country
@@ -158,7 +179,7 @@ def drop_new_posting(fields: dict, locations: list[dict], country: str | None = 
             precision=row.get('precision'), country_code=row.get('country_code'),
         ) for row in locations],
     )
-    return workplace_outside_country(candidate, country)
+    return works_only_abroad(candidate, country)
 
 
 def stamp(session: Session, jobs: list[Job]) -> dict[int, tuple[str | None, str | None]]:
@@ -172,12 +193,14 @@ def stamp(session: Session, jobs: list[Job]) -> dict[int, tuple[str | None, str 
     cleared = sorted(job_id for job_id, (_, new) in changed.items() if new is None)
     if cleared:
         session.execute(delete(JobFilter).where(JobFilter.job_id.in_(cleared)))
-    rows = [{'job_id': job_id, 'reason': new, 'checked_at': utcnow()}
+    spec_hash = load_spec(session).hash
+    rows = [{'job_id': job_id, 'reason': new, 'spec_hash': spec_hash, 'checked_at': utcnow()}
             for job_id, (_, new) in sorted(changed.items()) if new is not None]
     if rows:
         statement = pg_insert(JobFilter).values(rows)
         session.execute(statement.on_conflict_do_update(index_elements=['job_id'], set_={
-            'reason': statement.excluded.reason, 'checked_at': statement.excluded.checked_at}))
+            'reason': statement.excluded.reason, 'spec_hash': statement.excluded.spec_hash,
+            'checked_at': statement.excluded.checked_at}))
     return changed
 
 
@@ -235,25 +258,38 @@ def reconcile_once(session_factory=None) -> bool:
 
     Idle cost is two tiny queries: the profiles' source versions are compared with
     the last completed sweep before any filter is evaluated. A profile edit that
-    leaves the filter inputs alone completes at once.
+    leaves the filter inputs alone completes at once. For ``RECHECK_WINDOW`` after a
+    sweep completes, verdicts stamped under an older spec (an ingestion that loaded
+    the profile before the edit and committed after the sweep passed it) are re-checked.
     """
-    from hiring_scraper.app import source_changes
     from hiring_scraper.app.database import SessionLocal
-    from hiring_scraper.app.models import reserve_job_source_rows
 
     with (session_factory or SessionLocal)() as session:
         if not session.scalar(select(func.pg_try_advisory_xact_lock(85793011, 11))):
             return False
         key = _profiles_key(session)
         progress = session.get(ScrapeFilterProgress, _PROGRESS_KEY)
+        now = utcnow()
         if progress is not None and progress.profiles_key == key and progress.cursor is None:
-            return False
+            if progress.recheck_until is not None and progress.recheck_until > now:
+                stale = JobFilter.spec_hash != progress.spec_hash
+            else:
+                stale = JobFilter.spec_hash == RECHECK_MARK
+            ids = session.scalars(select(JobFilter.job_id).where(stale)
+                                  .order_by(JobFilter.job_id).limit(RECONCILE_PAGE_SIZE)).all()
+            if not ids:
+                return False
+            spec = load_spec(session)
+            _recheck(session, ids, spec)
+            session.commit()
+            return True
         spec = load_spec(session)
+        recheck_until = progress.recheck_until if progress is not None else None
         if progress is None or progress.spec_hash != spec.hash:
             cursor = 0
         elif progress.cursor is None:
             # Profiles changed, but not their filter inputs: nothing to re-check.
-            _save_progress(session, key, spec.hash, None)
+            _save_progress(session, key, spec.hash, None, recheck_until)
             session.commit()
             return False
         else:
@@ -261,26 +297,40 @@ def reconcile_once(session_factory=None) -> bool:
         ids = session.scalars(select(Job.id).where(Job.is_active.is_(True), Job.id > cursor)
                               .order_by(Job.id).limit(RECONCILE_PAGE_SIZE)).all()
         if ids:
-            # Evaluate without locks; lock and re-evaluate only postings whose verdict moves.
-            moving = sorted(_changes(session, _load(session, ids)))
-            if moving:
-                reserve_job_source_rows(session, moving)
-                jobs = _load(session, moving)
-                changed = stamp(session, jobs)
-                if changed:
-                    source_changes.filters_changed(session, [job for job in jobs if job.id in changed])
+            _recheck(session, ids, spec)
         next_cursor = ids[-1] if len(ids) == RECONCILE_PAGE_SIZE else None
-        _save_progress(session, key, spec.hash, next_cursor)
+        if next_cursor is None:
+            recheck_until = now + RECHECK_WINDOW
+        _save_progress(session, key, spec.hash, next_cursor, recheck_until)
         session.commit()
         return True
 
 
-def _save_progress(session: Session, key: str, spec_hash: str, cursor: int | None) -> None:
+def _recheck(session: Session, ids, spec: FilterSpec) -> None:
+    """Evaluate without locks; lock and re-evaluate only postings whose verdict moves."""
+    from hiring_scraper.app import source_changes
+    from hiring_scraper.app.models import reserve_job_source_rows
+
+    moving = sorted(_changes(session, _load(session, ids)))
+    if moving:
+        reserve_job_source_rows(session, moving)
+        jobs = _load(session, moving)
+        changed = stamp(session, jobs)
+        if changed:
+            source_changes.filters_changed(session, [job for job in jobs if job.id in changed])
+    # Unchanged verdicts on this page now hold under the current spec.
+    session.execute(update(JobFilter).where(JobFilter.job_id.in_(list(ids)), JobFilter.spec_hash != spec.hash)
+                    .values(spec_hash=spec.hash))
+
+
+def _save_progress(session: Session, key: str, spec_hash: str, cursor: int | None, recheck_until=None) -> None:
     statement = pg_insert(ScrapeFilterProgress).values(
-        key=_PROGRESS_KEY, profiles_key=key, spec_hash=spec_hash, cursor=cursor, updated_at=utcnow())
+        key=_PROGRESS_KEY, profiles_key=key, spec_hash=spec_hash, cursor=cursor, recheck_until=recheck_until,
+        updated_at=utcnow())
     session.execute(statement.on_conflict_do_update(index_elements=['key'], set_={
         'profiles_key': statement.excluded.profiles_key,
         'spec_hash': statement.excluded.spec_hash,
         'cursor': statement.excluded.cursor,
+        'recheck_until': statement.excluded.recheck_until,
         'updated_at': statement.excluded.updated_at,
     }))

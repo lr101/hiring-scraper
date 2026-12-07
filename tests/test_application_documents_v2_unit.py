@@ -384,7 +384,8 @@ class MigrationAndEvalGuardTests(unittest.TestCase):
         cfg = Config()
         cfg.set_main_option('script_location', 'hiring_scraper/app/migrations')
         script = ScriptDirectory.from_config(cfg)
-        self.assertEqual(script.get_heads(), ['0052_scrape_filter'])
+        self.assertEqual(script.get_heads(), ['0053_single_profile'])
+        self.assertEqual(script.get_revision('0053_single_profile').down_revision, '0052_scrape_filter')
         self.assertEqual(script.get_revision('0049_discovery_claim_indexes').down_revision,
                          '0048_analysis_raw_similarity')
         self.assertEqual(script.get_revision('0048_analysis_raw_similarity').down_revision,

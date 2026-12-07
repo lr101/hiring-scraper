@@ -858,6 +858,25 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             )
         if lock_job_ids:
             reserve_job_source_rows(session, lock_job_ids)
+            # Cleanup may have deleted a long-closed row between planning and locking
+            # (it skips locked rows, so the survivors stay). Plan those postings anew.
+            present = set(session.scalars(select(Job.id).where(Job.id.in_(sorted(lock_job_ids)))))
+            gone = {job_id for job_id in lock_job_ids if job_id not in present}
+            if gone:
+                replanned = []
+                for plan in plans:
+                    if plan.existing_job is not None and plan.existing_job.id in gone:
+                        session.expunge(plan.existing_job)
+                        plan = prepare_feed_job(feed, plan.data, None, company_address, _location_rows, now)
+                        if scrape_filter.drop_new_posting(plan.fields, plan.locations):
+                            continue
+                    replanned.append(plan)
+                plans = replanned
+                for external_id, job in list(current.items()):
+                    if job.id in gone:
+                        if job in session:
+                            session.expunge(job)
+                        del current[external_id]
 
         for plan in plans:
             if plan.action == "skip":

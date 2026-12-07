@@ -1,4 +1,4 @@
-"""Saved portraits survive edits and are isolated from profile prose and other profiles."""
+"""Saved portraits survive edits and are kept out of profile prose."""
 import asyncio
 import base64
 import importlib
@@ -74,12 +74,8 @@ class ProfilePhotoTests(unittest.TestCase):
             self.assertIn(error.exception.status_code, [413, 422])
         self.assertEqual(profiles.download_photo(self.profile_id, self.session).body, self.png)
 
-    def test_replace_remove_and_profile_deletion_are_profile_scoped(self):
+    def test_replace_remove_and_profile_deletion_clear_the_photo(self):
         self.upload()
-        other = profiles.create_profile(profiles.ProfileRequest(name='Other'), self.session)
-        with self.assertRaises(HTTPException) as error:
-            profiles.download_photo(other['id'], self.session)
-        self.assertEqual(error.exception.status_code, 404)
         from io import BytesIO
         from PIL import Image
         output = BytesIO()

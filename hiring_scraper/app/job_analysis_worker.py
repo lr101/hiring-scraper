@@ -424,15 +424,9 @@ def reconcile_queues() -> None:
                 Job.is_active.is_(True), ~current, eligible_source, scrape_filter.visible_clause(Job.id),
             ),
         ).on_conflict_do_nothing())
-        matching = exists(select(1).where(
-            MatchEvidence.profile_id == UserProfile.id, MatchEvidence.job_id == JobAnalysis.job_id,
-            MatchEvidence.version == EVIDENCE_VERSION, MatchEvidence.analysis_hash == JobAnalysis.result_hash))
-        missing = (select(UserProfile.id, JobAnalysis.job_id, func.clock_timestamp())
-                   .select_from(JobAnalysis).join(Job, Job.id == JobAnalysis.job_id).join(UserProfile, true())
-                   .where(JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES), Job.is_active.is_(True), ~matching,
-                          scrape_filter.visible_clause(JobAnalysis.job_id)))
-        session.execute(pg_insert(MatchEvidenceQueue).from_select(
-            ['profile_id', 'job_id', 'queued_at'], missing).on_conflict_do_nothing())
+        source_changes.queue_missing_evidence(session, extra_where=(
+            exists(select(1).where(Job.id == JobAnalysis.job_id, Job.is_active.is_(True))),
+            scrape_filter.visible_clause(JobAnalysis.job_id)))
         session.commit()
 
 
@@ -883,7 +877,9 @@ def _queued_pairs(session, limit: int, job_ids: list[int] | None = None) -> list
         query = (select(Job, MatchEvidenceQueue.queued_at)
                  .join(MatchEvidenceQueue, MatchEvidenceQueue.job_id == Job.id)
                  .where(MatchEvidenceQueue.profile_id == profile.id,
-                        or_(MatchEvidenceQueue.retry_at.is_(None), MatchEvidenceQueue.retry_at <= now))
+                        or_(MatchEvidenceQueue.retry_at.is_(None), MatchEvidenceQueue.retry_at <= now),
+                        # Postings the profile filter hides wait (and are pruned) unless saved.
+                        scrape_filter.visible_clause(Job.id))
                  .options(selectinload(Job.locations)).order_by(Job.id.desc()))
         if job_ids is not None:
             query = query.where(Job.id.in_(job_ids))

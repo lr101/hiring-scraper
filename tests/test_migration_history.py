@@ -13,7 +13,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from tests import pg
@@ -224,8 +224,10 @@ class HistoricalUpgradeTests(unittest.TestCase):
                     # The previous image shipped none of 0044 (application documents v2),
                     # 0045 (local job analysis), 0046 (precomputed job location scopes),
                     # 0047 (analysis pre-ranking gate), 0048 (plain pre-rank similarity),
-                    # 0049 (discovery claim indexes), 0050 (skip repeated writes), or 0051 (cleanup indexes).
-                    if not file.name.startswith(('0044_', '0045_', '0046_', '0047_', '0048_', '0049_', '0050_', '0051_', '0052_')):
+                    # 0049 (discovery claim indexes), 0050 (skip repeated writes), 0051 (cleanup indexes),
+                    # 0052 (scrape filter), or 0053 (single profile).
+                    if not file.name.startswith(('0044_', '0045_', '0046_', '0047_', '0048_', '0049_', '0050_', '0051_',
+                                                 '0052_', '0053_')):
                         (Path(folder) / file.name).symlink_to(file)
                 old_config.set_main_option('version_locations', folder)
                 command.upgrade(old_config, 'head')
@@ -701,6 +703,59 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertTrue({'job_filters', 'scrape_filter_progress'}.isdisjoint(tables()))
             command.upgrade(self.config, 'head')
             self.assertTrue({'job_filters', 'scrape_filter_progress'}.issubset(tables()))
+
+    def test_0053_single_profile_up_down_up(self):
+        insert = text("INSERT INTO user_profiles (name, preferences, created_at, updated_at) "
+                      "VALUES (:name, '{}', now(), now())")
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0052_scrape_filter')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+
+            def has_index():
+                with engine.connect() as connection:
+                    return connection.scalar(text(
+                        "SELECT count(*) FROM pg_indexes WHERE indexname = 'uq_user_profiles_single'")) == 1
+
+            def profile_names():
+                with engine.connect() as connection:
+                    return connection.execute(text('SELECT name FROM user_profiles ORDER BY id')).scalars().all()
+
+            self.assertFalse(has_index())
+            with engine.begin() as connection:
+                connection.execute(insert, {'name': 'Only profile'})
+            command.upgrade(self.config, '0053_single_profile')
+            self.assertTrue(has_index())
+            with self.assertRaises(IntegrityError), engine.begin() as connection:
+                connection.execute(insert, {'name': 'Second profile'})
+            self.assertEqual(profile_names(), ['Only profile'])
+
+            command.downgrade(self.config, '0052_scrape_filter')
+            self.assertFalse(has_index())
+            command.upgrade(self.config, 'head')
+            self.assertTrue(has_index())
+            self.assertEqual(profile_names(), ['Only profile'])
+
+    def test_0053_refuses_to_upgrade_with_several_profiles_and_keeps_them(self):
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0052_scrape_filter')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+            with engine.begin() as connection:
+                for name in ('First profile', 'Second profile'):
+                    connection.execute(text(
+                        "INSERT INTO user_profiles (name, preferences, created_at, updated_at) "
+                        "VALUES (:name, '{}', now(), now())"), {'name': name})
+            with self.assertRaisesRegex(DBAPIError, 'Radius now supports one profile'):
+                command.upgrade(self.config, '0053_single_profile')
+            with engine.connect() as connection:
+                self.assertEqual(connection.execute(text(
+                    'SELECT name FROM user_profiles ORDER BY id')).scalars().all(),
+                    ['First profile', 'Second profile'])
+                self.assertEqual(connection.scalar(text('SELECT version_num FROM alembic_version')),
+                                 '0052_scrape_filter')
+                self.assertEqual(connection.scalar(text(
+                    "SELECT count(*) FROM pg_indexes WHERE indexname = 'uq_user_profiles_single'")), 0)
 
 
 if __name__ == '__main__':

@@ -114,31 +114,43 @@ class JobClosureTests(unittest.TestCase):
         stages = {'waiting_for_reply': 'rejected', 'automated_application': 'rejected',
                   'new': 'closed', 'open': 'closed', 'in_gots_hand': 'closed', 'interview': 'closed',
                   'accepted': 'accepted', 'rejected': 'rejected', 'not_interested': 'closed', 'closed': 'closed'}
+        # Radius keeps one profile; each stage is tracked on its own posting from the same source.
+        listing = [{'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}]
+        stage_by_job = {}
         with self.factory.begin() as session:
+            profile = UserProfile(name='Applicant', preferences={})
+            session.add(profile)
+            session.flush()
             for stage in stages:
-                profile = UserProfile(name=stage, preferences={})
-                session.add(profile)
+                job = Job(feed_id=self.feed_id, external_id=stage, title=f'Engineer {stage}',
+                          url=f'https://example.test/jobs/{stage}', last_seen_at=self.now)
+                session.add(job)
                 session.flush()
-                session.add(JobApplication(profile_id=profile.id, job_id=self.job_id,
+                stage_by_job[job.id] = stage
+                listing.append({'id': stage, 'title': job.title, 'url': job.url})
+                session.add(JobApplication(profile_id=profile.id, job_id=job.id,
                                            status=stage, auto_created=stage == 'new'))
         self.scan(path, [], complete=False)
         with self.factory() as session:
-            for application in session.scalars(select(JobApplication)):
-                self.assertEqual(application.status, application.profile.name)
+            applications = session.scalars(select(JobApplication)).all()
+            self.assertEqual(len(applications), len(stages))
+            for application in applications:
+                self.assertEqual(application.status, stage_by_job[application.job_id])
                 self.assertIsNone(application.previous_status)
         # First complete miss does not close applications yet.
         self.scan(path, [])
         with self.factory() as session:
             for application in session.scalars(select(JobApplication)):
-                self.assertEqual(application.status, application.profile.name)
+                self.assertEqual(application.status, stage_by_job[application.job_id])
                 self.assertIsNone(application.previous_status)
         # Second consecutive complete miss closes applications.
         self.now += timedelta(hours=6)
         self.scan(path, [])
         with self.factory() as session:
             applications = session.scalars(select(JobApplication)).all()
+            self.assertEqual(len(applications), len(stages))
             for application in applications:
-                old_stage = application.profile.name
+                old_stage = stage_by_job[application.job_id]
                 self.assertEqual(application.status, stages[old_stage])
                 self.assertEqual(application.previous_status, old_stage if stages[old_stage] != old_stage else None)
             timestamps = {row.id: row.updated_at for row in applications}
@@ -149,15 +161,17 @@ class JobClosureTests(unittest.TestCase):
                 self.assertEqual(application.updated_at, timestamps[application.id])
         # Reopening restores auto-closed/auto-rejected applications to their pre-closure stage.
         self.now += timedelta(hours=6)
-        self.scan(path, [{'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}])
+        self.scan(path, listing)
         with self.factory() as session:
-            for application in session.scalars(select(JobApplication)):
-                self.assertEqual(application.status, application.profile.name)
+            applications = session.scalars(select(JobApplication)).all()
+            self.assertEqual(len(applications), len(stages))
+            for application in applications:
+                self.assertEqual(application.status, stage_by_job[application.job_id])
 
-    def test_feed_closure_updates_each_profiles_journey(self):
+    def test_feed_closure_updates_journey_stages(self):
         self.assert_journey_closure('feed')
 
-    def test_discovery_closure_updates_each_profiles_journey(self):
+    def test_discovery_closure_updates_journey_stages(self):
         self.assert_journey_closure('discovery')
 
     def test_unrecognized_empty_html_pages_do_not_close_jobs(self):

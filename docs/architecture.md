@@ -155,6 +155,10 @@ the session never touches the database.
   evidence checks, embeddings) and application drafting run in workers, outside database
   transactions, and publish only if inputs are unchanged. The job detail API reads the
   posting analysis and its queue state independently of the profile match.
+- **One profile.** Radius serves one person. A unique index on a constant
+  (`uq_user_profiles_single`, migration `0053`) allows one `user_profiles` row, and
+  `POST /api/v1/profiles` returns 409 once it exists. Per-profile tables keep their
+  `profile_id` columns, so existing data and queries stay valid.
 - **Profile data stays private.** Application prompts use saved career facts, not inferred
   abilities; profile photos are never sent to the model.
 
@@ -294,10 +298,16 @@ Widened postings are rematched within minutes and queued for analysis like any
 other posting: only while fresh (14 days) or once the user saves one. A posting
 un-hidden after its freshness window therefore shows without an analysis until saved.
 Idle, it costs two single-row queries; edits that leave the filter inputs alone
-finish without a sweep. A feed or company edit that affects matching drops the
-verdicts of its active postings (the area check falls back to the company's
-country and state), so they are matched again and re-checked on their next change
-or sweep. `SCRAPE_FILTER=0` ignores stored verdicts at once, and the next sweep
+finish without a sweep. A feed or company edit that affects matching marks the
+location verdicts (`foreign_only`, `outside_area`) of its postings for a re-check
+(`job_filters.spec_hash = ''`, found through a partial index), because the area
+check falls back to the company's country and state; the sweep re-evaluates them
+in pages. Each verdict records the spec hash it was computed under. For 15 minutes
+after a sweep completes, verdicts with an older hash are re-checked, which catches
+an ingestion that loaded the profile before an edit and committed after the sweep.
+The `foreign_only` reason (and tier 1) is stricter than the board's country search:
+a remote posting counts as abroad only when every stated restriction resolves to
+other countries, so "Europe" or "EMEA" keeps it. `SCRAPE_FILTER=0` ignores stored verdicts at once, and the next sweep
 removes them; switching it back on sweeps again.
 
 ## Cleanup

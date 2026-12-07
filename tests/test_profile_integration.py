@@ -67,8 +67,6 @@ class ProfileIntegrationTests(unittest.TestCase):
             self.assertEqual(saved['application_personalization'], expected)
             updated = profiles.update_profile(saved['id'], profiles.ProfileRequest(name='Renamed'), session)
             self.assertEqual(updated['application_personalization'], expected)
-            other = profiles.create_profile(profiles.ProfileRequest(name='Other'), session)
-            self.assertEqual(other['application_personalization'], empty)
             cleared = profiles.update_profile(saved['id'], profiles.ProfileRequest(name='Alex', application_personalization={}), session)
             self.assertEqual(cleared['application_personalization'], empty)
 
@@ -175,6 +173,9 @@ class ProfileIntegrationTests(unittest.TestCase):
             {'application_personalization': {'career_evidence': career_evidence}},
         ]:
             with self.subTest(content=list(content)), Session(self.engine) as session:
+                # Radius keeps one profile: start each case from a fresh one.
+                for existing in session.scalars(select(models.UserProfile.id)).all():
+                    profiles.delete_profile(existing, session)
                 saved = profiles.create_profile(profiles.ProfileRequest(name='Developer',
                     desired_roles=['Software developer'], matching_defaults={'min_match_score': 30}), session)
                 profile = session.get(models.UserProfile, saved['id'])
@@ -288,8 +289,6 @@ class ProfileIntegrationTests(unittest.TestCase):
         with Session(self.engine) as session:
             created = profiles.create_profile(profiles.ProfileRequest(name='Writer', custom_instructions=instructions), session)
             self.assertEqual(created['custom_instructions'], instructions)
-            other = profiles.create_profile(profiles.ProfileRequest(name='Another profile'), session)
-            self.assertEqual(other['custom_instructions'], '')
             session.expire_all()
             saved = next(p for p in profiles.list_profiles(session)['items'] if p['id'] == created['id'])
             self.assertEqual(saved['custom_instructions'], instructions)
@@ -297,9 +296,46 @@ class ProfileIntegrationTests(unittest.TestCase):
             self.assertEqual(updated['custom_instructions'], instructions)
             cleared = profiles.update_profile(created['id'], profiles.ProfileRequest(name='Renamed', custom_instructions=''), session)
             self.assertEqual(cleared['custom_instructions'], '')
+            profiles.delete_profile(created['id'], session)
             legacy = models.UserProfile(name='Legacy', preferences={})
             session.add(legacy); session.commit()
             self.assertEqual(profiles.profile_json(legacy)['custom_instructions'], '')
+
+    def test_creating_a_second_profile_is_rejected_without_changing_the_first(self):
+        profiles = self.profile_api()
+        with Session(self.engine) as session:
+            created = profiles.create_profile(profiles.ProfileRequest(name='Only profile', skills=['Python']), session)
+            with self.assertRaises(HTTPException) as raised:
+                profiles.create_profile(profiles.ProfileRequest(name='Second profile'), session)
+            self.assertEqual(raised.exception.status_code, 409)
+            self.assertEqual(raised.exception.detail['profile_id'], created['id'])
+            session.rollback()
+            session.expire_all()
+            items = profiles.list_profiles(session)['items']
+            self.assertEqual([(item['id'], item['name'], item['skills']) for item in items],
+                             [(created['id'], 'Only profile', ['Python'])])
+            # Once the profile is deleted, a new one can be created again.
+            profiles.delete_profile(created['id'], session)
+            replacement = profiles.create_profile(profiles.ProfileRequest(name='Replacement'), session)
+            self.assertEqual([item['id'] for item in profiles.list_profiles(session)['items']], [replacement['id']])
+
+    def test_create_profile_endpoint_returns_409_when_a_profile_exists(self):
+        from fastapi.testclient import TestClient
+        profiles = self.profile_api()
+        with Session(self.engine) as session:
+            created = profiles.create_profile(profiles.ProfileRequest(name='Only profile'), session)
+
+        def session_override():
+            with Session(self.engine) as session:
+                yield session
+
+        api.app.dependency_overrides[profiles.get_session] = session_override
+        self.addCleanup(api.app.dependency_overrides.pop, profiles.get_session, None)
+        response = TestClient(api.app).post('/api/v1/profiles', json={'name': 'Second profile'})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()['detail']['profile_id'], created['id'])
+        with Session(self.engine) as session:
+            self.assertEqual(session.scalars(select(models.UserProfile.name)).all(), ['Only profile'])
 
     def test_application_instructions_reject_oversized_input(self):
         from pydantic import ValidationError
@@ -315,6 +351,7 @@ class ProfileIntegrationTests(unittest.TestCase):
                 profile = profiles.create_profile(profiles.ProfileRequest(name='Applicant',
                     application_details={'preferences': {'willing_to_work_onsite': answer}}), session)
                 self.assertIs(profile['application_details']['preferences']['willing_to_work_onsite'], answer)
+                profiles.delete_profile(profile['id'], session)
 
     def test_application_work_history_is_saved_once_and_returned_with_the_profile(self):
         profiles = self.profile_api()

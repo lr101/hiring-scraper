@@ -565,13 +565,30 @@ def _apply_board_jobs(session, feed: JobFeed, plans, omitted, company_address, c
     return seen_job_ids, touched_job_ids, closed_job_ids
 
 
+def _reserve_existing(session, job_ids) -> set[int]:
+    """Lock job rows in id order; return (and forget) ids deleted since planning.
+
+    Cleanup may delete a long-closed row between planning and locking. It skips
+    locked rows, so every row still present after this call stays.
+    """
+    ids = sorted(set(job_ids))
+    reserve_job_source_rows(session, ids)
+    present = set(session.scalars(select(Job.id).where(Job.id.in_(ids))))
+    gone = set(ids) - present
+    if gone:
+        for job in [obj for obj in list(session.identity_map.values())
+                    if isinstance(obj, Job) and obj.id in gone]:
+            session.expunge(job)
+    return gone
+
+
 def _upsert_jobs(session, feed: JobFeed, rows: list[dict], complete: bool,
                  now: datetime, *, reopened_closed_at: dict[int, datetime | None] | None = None,
                  ) -> tuple[set[int], set[int], set[int]]:
     plans, omitted, address = _prepare_board_jobs(session, feed, rows, complete, now)
     lock_ids = _board_job_lock_ids(plans, omitted)
-    if lock_ids:
-        reserve_job_source_rows(session, sorted(lock_ids))
+    if lock_ids and _reserve_existing(session, lock_ids):
+        plans, omitted, address = _prepare_board_jobs(session, feed, rows, complete, now)
     observed, touched, closed = _apply_board_jobs(
         session, feed, plans, omitted, address, complete, now, reopened_closed_at=reopened_closed_at,
     )
@@ -712,7 +729,15 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
             prepared_boards.append((board, feed, jobs, complete, prepared))
 
         if source_job_ids:
-            reserve_job_source_rows(session, sorted(source_job_ids))
+            gone = _reserve_existing(session, source_job_ids)
+            if gone:
+                # Plan boards that referenced a deleted row again (it is stored as new).
+                prepared_boards = [
+                    (board, feed, jobs, complete,
+                     None if prepared is not None and gone & _board_job_lock_ids(prepared[0], prepared[1])
+                     else prepared)
+                    for board, feed, jobs, complete, prepared in prepared_boards
+                ]
         for board, feed, jobs, complete, prepared in prepared_boards:
             if feed.id is None:
                 if board["provider"] in NATIVE_ATS_PROVIDERS and _defer_native_feed(session, company_id, jobs):

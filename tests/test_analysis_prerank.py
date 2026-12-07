@@ -385,21 +385,21 @@ class AnalysisPrerankTests(unittest.TestCase):
                 picks = worker.next_jobs_to_analyse(session, profiles, limit=5)
                 self.assertEqual([job.id for job in picks], [low_id])
 
-        # Gate change 2: adding a new profile whose vector matches dim=2 re-scores and unlocks low_id.
-        with self.factory.begin() as session:
-            second = models.UserProfile(name='Second', preferences={'desired_roles': ['ML Engineer']})
-            session.add(second)
-            session.flush()
-            self._set_profile_vector(session, second, _unit_vec(0.0, dim=2))
-        worker._PROFILE_CACHE.clear()
-        self.assertEqual(worker.refresh_prerank_scores_once(), 1)
-        self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), low_id)
-
-        # Gate change 3: raising RADIUS_ANALYSIS_MAX_AGE_DAYS re-enqueues expired_id on reconcile.
+        # Gate change 2: raising RADIUS_ANALYSIS_MAX_AGE_DAYS re-enqueues expired_id on reconcile.
         with patch.dict(os.environ, {'RADIUS_ANALYSIS_MAX_AGE_DAYS': '60'}):
             worker.reconcile_queues()
             self.assertEqual(worker.refresh_prerank_scores_once(), 1)
             self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), expired_id)
+
+        # Gate change 3: editing the profile so its vector matches dim=2 re-scores and unlocks low_id.
+        with self.factory.begin() as session:
+            profile = session.get(models.UserProfile, self.profile_id)
+            profile.preferences = {**profile.preferences, 'desired_roles': ['ML Engineer']}
+            session.flush()
+            self._set_profile_vector(session, profile, _unit_vec(0.0, dim=2))
+        worker._PROFILE_CACHE.clear()
+        self.assertEqual(worker.refresh_prerank_scores_once(), 1)
+        self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), low_id)
 
     def test_job_reembedding_clears_stale_prerank_score(self):
         job_id = self._add_job('reembed', vector=_unit_vec(0.10))

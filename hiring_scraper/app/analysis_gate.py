@@ -510,6 +510,9 @@ def enqueue_priority_if_needed(session, job_id: int, *, is_active: bool) -> bool
         JobAnalysis.status == 'ok',
     )) is not None
     if has_current:
+        # A posting the profile filter hid has no pair evidence yet: queue it now.
+        from hiring_scraper.app.source_changes import queue_missing_evidence
+        queue_missing_evidence(session, [job_id])
         return False
     enqueue_priority_analysis(session, job_id)
     return True

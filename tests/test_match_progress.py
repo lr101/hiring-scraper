@@ -77,15 +77,6 @@ class MatchProgressTests(unittest.TestCase):
             self.assertEqual(session.scalars(select(models.MatchDirtyJob)).all(), [])
             self.assertEqual(len(session.scalars(select(models.ProfileJobMatch)).all()), 5)
 
-    def test_backfill_rotates_profiles_before_returning_to_large_inventory(self):
-        with self.factory.begin() as session:
-            second = models.UserProfile(name='Second', preferences={'desired_roles': ['Developer']})
-            session.add(second); session.flush(); second_id = second.id
-        self.step(); self.step()
-        with self.factory() as session:
-            self.assertEqual(len(session.scalars(select(models.ProfileJobMatch).where(
-                models.ProfileJobMatch.profile_id == second_id)).all()), 2)
-
     def test_worker_advances_local_pages_before_secondary_stages(self):
         from hiring_scraper.app import profile_match_worker
         class EndIteration(BaseException):

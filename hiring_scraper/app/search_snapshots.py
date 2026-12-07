@@ -295,8 +295,14 @@ def job_employer_name(job: Job) -> str:
 
 def job_json(job: Job, *, include_description: bool = False) -> dict[str, Any]:
     feed, source_company = job.feed, job.feed.company
+    from hiring_scraper.app.job_ingestion import needs_last_seen_refresh
     last_seen_at = job.last_seen_at
-    if job.is_active and feed.last_checked_at is not None:
+    # Ingestion refreshes ``last_seen_at`` only every JOB_LAST_SEEN_REFRESH_HOURS. A
+    # posting seen within that window before the feed's last check, and not missed
+    # by a complete scan, was in that scan too; an omitted one keeps its real date.
+    if (job.is_active and feed.last_checked_at is not None and not job.missing_complete_scans
+            and last_seen_at is not None
+            and not needs_last_seen_refresh(last_seen_at, feed.last_checked_at)):
         last_seen_at = max(last_seen_at, feed.last_checked_at)
     company = job.employer_company or source_company
     raw_metadata = job.raw_metadata if isinstance(job.raw_metadata, dict) else {}

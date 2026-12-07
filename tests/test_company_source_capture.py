@@ -107,12 +107,12 @@ class CompanySourceCaptureTests(unittest.TestCase):
         self.assertEqual(company.domain, 'acme.example')
         self.assertIsNotNone(company.next_discovery_at)
 
-    def test_single_job_reuses_company_and_only_links_chosen_profile(self):
+    def test_single_job_reuses_company_and_links_the_profile(self):
         company = self.company(domain='acme.example')
-        profiles = [UserProfile(name='Developer'), UserProfile(name='Designer')]
-        self.session.add_all(profiles)
+        profile = UserProfile(name='Developer')
+        self.session.add(profile)
         self.session.commit()
-        request = SaveJobRequest(profile_id=profiles[1].id,
+        request = SaveJobRequest(profile_id=profile.id,
                                  url='https://careers.acme.example/jobs/42', title='Engineer')
         result = save_companion_job(request, self.session)
         self.assertEqual(self.count(Company), 1)
@@ -121,7 +121,7 @@ class CompanySourceCaptureTests(unittest.TestCase):
         self.assertFalse(feed.enabled)
         self.assertEqual(api.list_feeds(self.session)['total'], 0)
         application = self.session.scalar(select(JobApplication))
-        self.assertEqual(application.profile_id, profiles[1].id)
+        self.assertEqual(application.profile_id, profile.id)
         self.assertEqual(application.status, 'new')
         application.status = 'interview'
         self.session.commit()

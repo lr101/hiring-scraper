@@ -354,6 +354,8 @@ class LocationCache(Base):
 
 class UserProfile(Base):
     __tablename__ = "user_profiles"
+    # Radius serves one person: the unique index on a constant allows one row (0053).
+    __table_args__ = (Index("uq_user_profiles_single", text("(true)"), unique=True),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
@@ -644,8 +646,14 @@ class JobFilter(Base):
     user acted on it.
     """
     __tablename__ = "job_filters"
+    __table_args__ = (
+        Index("ix_job_filters_recheck", "job_id", postgresql_where=text("spec_hash = ''")),
+    )
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
     reason: Mapped[str] = mapped_column(String(24), nullable=False)
+    # FilterSpec.hash the verdict was computed under; lets the sweep catch verdicts
+    # an ingestion committed with profile inputs that changed meanwhile.
+    spec_hash: Mapped[str] = mapped_column(String(16), nullable=False)
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
@@ -657,6 +665,8 @@ class ScrapeFilterProgress(Base):
     spec_hash: Mapped[str] = mapped_column(String(16), nullable=False)
     # Next page starts after this id; NULL when the sweep is complete.
     cursor: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # After a sweep completes, re-check verdicts stamped under an older spec until then.
+    recheck_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

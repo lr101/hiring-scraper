@@ -137,6 +137,11 @@ def _mark_stale_analyses(session: Session, jobs: list[Job], filtered: set[int] |
             JobAnalysisQueue.priority.is_(False),
             ~_intent(JobAnalysisQueue.job_id),
         ))
+        # Pending reranker work for newly hidden postings would still use model time.
+        session.execute(delete(MatchEvidenceQueue).where(
+            MatchEvidenceQueue.job_id.in_(sorted(filtered)),
+            ~_intent(MatchEvidenceQueue.job_id),
+        ))
     needed = [job.id for job in jobs if job.is_active and (job.id not in stored or job.id in stale
                                                            or stored[job.id][1] != 'ok')]
     prerank_changed = set(stale) | session.info.get(_PRERANK_INPUT_CHANGED, set())
@@ -192,15 +197,32 @@ def _mark_stale_analyses(session: Session, jobs: list[Job], filtered: set[int] |
             Job.id.in_(sorted(filtered & set(analysed))), _intent(Job.id))))
         analysed = [job_id for job_id in analysed if job_id not in filtered or job_id in wanted]
     if analysed:
-        from hiring_scraper.matching_v3.evidence import VERSION as EVIDENCE_VERSION
-        matching = exists(select(1).where(
-            MatchEvidence.profile_id == UserProfile.id, MatchEvidence.job_id == JobAnalysis.job_id,
-            MatchEvidence.version == EVIDENCE_VERSION, MatchEvidence.analysis_hash == JobAnalysis.result_hash))
-        missing = (select(UserProfile.id, JobAnalysis.job_id, func.clock_timestamp())
-                   .select_from(JobAnalysis).join(UserProfile, true())
-                   .where(JobAnalysis.job_id.in_(analysed), ~matching))
-        session.execute(pg_insert(MatchEvidenceQueue).from_select(
-            ['profile_id', 'job_id', 'queued_at'], missing).on_conflict_do_nothing())
+        queue_missing_evidence(session, analysed)
+
+
+def current_evidence_clause():
+    """SQL: the profile/job pair has evidence for the posting's current analysis and,
+    when the profile's CV lines are indexed, for its current CV lines."""
+    from hiring_scraper.app.models import ProfileEvidenceUnits
+    from hiring_scraper.matching_v3.evidence import VERSION as EVIDENCE_VERSION
+    units = select(ProfileEvidenceUnits.source_hash).where(
+        ProfileEvidenceUnits.profile_id == UserProfile.id).scalar_subquery()
+    return exists(select(1).where(
+        MatchEvidence.profile_id == UserProfile.id, MatchEvidence.job_id == JobAnalysis.job_id,
+        MatchEvidence.version == EVIDENCE_VERSION, MatchEvidence.analysis_hash == JobAnalysis.result_hash,
+        func.coalesce(units, MatchEvidence.units_hash) == MatchEvidence.units_hash))
+
+
+def queue_missing_evidence(session: Session, job_ids=None, *, extra_where=()) -> None:
+    """Queue pair evidence for analysed postings that lack it for their current inputs."""
+    from hiring_scraper.app.match_documents import USABLE_ANALYSIS_STATUSES
+    missing = (select(UserProfile.id, JobAnalysis.job_id, func.clock_timestamp())
+               .select_from(JobAnalysis).join(UserProfile, true())
+               .where(JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES), ~current_evidence_clause(), *extra_where))
+    if job_ids is not None:
+        missing = missing.where(JobAnalysis.job_id.in_(sorted(set(job_ids))))
+    session.execute(pg_insert(MatchEvidenceQueue).from_select(
+        ['profile_id', 'job_id', 'queued_at'], missing).on_conflict_do_nothing())
 
 
 def _bump_profiles(session: Session, profile_ids) -> None:
@@ -249,24 +271,18 @@ def filters_changed(session: Session, jobs: list[Job]) -> None:
     _queue_rematch(session, ids)
 
 
-def _forget_filters(session: Session, job_ids_query) -> None:
-    """Drop filter verdicts that may depend on an edited feed or company.
+def _recheck_filters(session: Session, job_ids_query) -> None:
+    """Mark location verdicts of postings whose feed or company changed for a re-check.
 
     The area and country checks fall back to the company's country and state when
-    a posting names no workplace, so its verdict can be out of date. Without the
-    verdict the posting is matched again and queued like an unfiltered one; its
-    next content change or filter sweep decides again. Only ``job_filters`` rows
-    are written, never the job rows.
+    a posting names no workplace. ``scrape_filter.reconcile_once`` re-evaluates
+    marked verdicts in bounded pages; only ``job_filters`` rows are written here.
     """
     from hiring_scraper.app.models import JobFilter
-    ids = sorted(session.scalars(delete(JobFilter).where(JobFilter.job_id.in_(job_ids_query))
-                                 .returning(JobFilter.job_id)))
-    if not ids:
-        return
-    jobs = session.scalars(select(Job).where(Job.id.in_(ids)).options(
-        selectinload(Job.locations), joinedload(Job.feed).joinedload(JobFeed.company),
-        joinedload(Job.employer_company)).execution_options(populate_existing=True)).unique().all()
-    _mark_stale_analyses(session, list(jobs), set())
+    from hiring_scraper.app.scrape_filter import LOCATION_REASONS, RECHECK_MARK
+    session.execute(update(JobFilter).where(
+        JobFilter.job_id.in_(job_ids_query), JobFilter.reason.in_(LOCATION_REASONS),
+        JobFilter.spec_hash != RECHECK_MARK).values(spec_hash=RECHECK_MARK))
 
 
 def feeds_changed(session: Session, feed_ids: Iterable[int]) -> None:
@@ -285,7 +301,7 @@ def feeds_changed(session: Session, feed_ids: Iterable[int]) -> None:
     rematch_ids = [feed_id for feed_id in ids if feed_id in match_feeds or feed_id not in flushed]
     if rematch_ids:
         affected = select(Job.id).where(Job.feed_id.in_(rematch_ids), Job.is_active.is_(True))
-        _forget_filters(session, affected)
+        _recheck_filters(session, affected)
         _queue_rematch(session, affected)
     session.info[_DIRTY] = True
 
@@ -311,7 +327,7 @@ def companies_changed(session: Session, company_ids: Iterable[int]) -> None:
             Job.is_active.is_(True),
             Job.feed_id.in_(feeds) | Job.employer_company_id.in_(rematch_ids),
         )
-        _forget_filters(session, affected)
+        _recheck_filters(session, affected)
         _queue_rematch(session, affected)
     session.info[_DIRTY] = True
 
