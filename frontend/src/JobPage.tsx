@@ -105,11 +105,18 @@ function openSection(event: React.MouseEvent<HTMLAnchorElement>) {
 const COUNT_LABELS: Record<string, string> = { duties: 'Duties', must: 'Must-haves', nice: 'Nice-to-haves' }
 
 function FitSummary({ match, profileId }: { match?: ProfileMatch; profileId: number | null }) {
-  if (profileId === null || !match) {
+  if (profileId === null) {
     return <aside className="job-fit job-fit-empty" aria-label="Fit with your profile">
       <p className="job-fit-verdict">See how this fits you</p>
       <p className="job-fit-note">Add a profile with your CV and Radius checks every duty and requirement against it.</p>
       <a className="job-fit-link" href="/profile">Create a profile</a>
+    </aside>
+  }
+  if (!match) {
+    return <aside className="job-fit job-fit-pending" aria-label="Fit with your profile">
+      <p className="job-fit-verdict">Match score not ready yet</p>
+      <p className="job-fit-note">This role hasn’t been scored against your selected profile yet. Check matching progress in Settings or refresh shortly.</p>
+      <a className="job-fit-link" href="/settings#matching">Matching status</a>
     </aside>
   }
   if (match.pending) {
@@ -181,7 +188,10 @@ function KeyFacts({ job }: { job: Job }) {
   const years = job.enrichment.experience_years?.value
   const experience = [years != null ? `${years}+ ${years === 1 ? 'year' : 'years'}` : '', sentenceCase(job.seniority)]
     .filter(Boolean).join(' · ')
-  const employment = [sentenceCase(job.employment_type), sentenceCase(job.schedule)].filter(Boolean).join(' · ')
+  const employmentParts = [sentenceCase(job.employment_type), sentenceCase(job.schedule)]
+    .filter(Boolean)
+    .filter((value, index, list) => list.findIndex(item => item.toLowerCase() === value.toLowerCase()) === index)
+  const employment = employmentParts.join(' · ')
   const employerType = job.raw_metadata.employer_type === 'agency' ? 'Recruitment agency' : ''
   const votes = [...new Map(job.locations.map(location => location.city_election_result)
     .filter((result): result is CityElectionResult => result != null && result.postal_ballots_included)
@@ -242,7 +252,9 @@ export default function JobPage({ job, profileId, onApplicationSaved }: {
           {style && <span>{style}</span>}
         </p>
         <div className="job-page-actions">
-          <a className="job-page-primary" href={applicationStartLink(job.id, profileId)}>Start application</a>
+          {job.is_active && !job.expired
+            ? <a className="job-page-primary" href={applicationStartLink(job.id, profileId)}>Start application</a>
+            : <a className="job-page-secondary" href={applicationStartLink(job.id, profileId)}>Review saved drafts</a>}
           <a className="job-page-secondary" href={job.url} target="_blank" rel="noreferrer" onClick={() => { void markOriginalPostOpened() }}>
             Original post
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M6 3.5H3.5v9h9V10M9 3.5h3.5V7M12.5 3.5 7 9" /></svg>

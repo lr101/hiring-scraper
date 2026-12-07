@@ -4,6 +4,7 @@ import SiteHeader from './SiteHeader'
 import './profile-onboarding.css'
 import { readCVPhoto } from './cvPhoto'
 import { cvFormattingPrompt, cvFormattingPromptDe } from '../../extensions/application-companion/tex-cv-prompt.js'
+import { ProfileCardsSkeleton, ProfileEditorSkeleton } from './Skeleton'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 import type { DutyEvidence, SearchArea, Profile, ProfileSetupStep, StyleExemplar } from './profile'
@@ -59,12 +60,13 @@ function ProfileOverviewPage() {
       .finally(() => setLoading(false))
   }, [])
 
-  return <div className="app-shell"><SiteHeader active="settings" /><main className="content profile-overview-page">
+  return <div className="app-shell"><SiteHeader active="settings" /><main id="main-content" className="content profile-overview-page">
+    <a className="back-link" href="/settings#matching">← Back to Settings</a>
     <section className="profile-overview-heading"><div><h1>Your job profiles</h1>
       <p className="intro-copy">Your skills, your search and the details you reuse in every application. Set up once, refine as you go.</p></div>
-      {profiles.length > 0 && <a className="profile-create-button" href="/profile/new">Create a profile</a>}</section>
+      {(loading || profiles.length > 0) && <a className="profile-create-button" href="/profile/new">Create a profile</a>}</section>
     {error && <div className="error-banner" role="alert">{error}</div>}
-    {loading ? <div className="loading-state"><span className="spinner" /> Loading profiles…</div> : error ? null : profiles.length === 0 ? <section className="profile-welcome">
+    {loading ? <ProfileCardsSkeleton count={2} /> : error ? null : profiles.length === 0 ? <section className="profile-welcome">
       <div className="profile-welcome-copy"><h2>Start with where you want to go.</h2><p>A profile brings your job goals and application details together. Add what you know now; you can fill in the rest later.</p><a className="profile-create-button" href="/profile/new">Set up my profile</a><small>No CV needed to get started.</small></div>
       <ol><li><strong>Shape your search</strong><span>Roles, skills and a place to work.</span></li><li><strong>Save the details once</strong><span>Contact details and practical preferences.</span></li><li><strong>Make applications your own</strong><span>Your CV, real examples and your voice.</span></li></ol>
     </section> : <div className="profile-overview-grid">
@@ -74,28 +76,31 @@ function ProfileOverviewPage() {
         const skills = profile.skills.length ? profile.skills : germanContent.skills ?? []
         const roles = profile.desired_roles.length ? profile.desired_roles : germanContent.desired_roles ?? []
         const next = setup.find(section => !section.ready)
-        const tags = [`${skills.length} skills`, ...roles.slice(0, 2),
+        const formatStyle = (style: string) => style === 'onsite' || style === 'on_site' ? 'On-site' : style ? style[0].toUpperCase() + style.slice(1).replaceAll('_', ' ') : ''
+        const tags = [...roles.slice(0, 2),
           ...(profile.search_area ? [`${profile.search_area.city || profile.search_area.label} · ${profile.search_area.radius_km} km`] : []),
-          ...(profile.search_area?.city_election_result ? [`AfD ${profile.search_area.city_election_result.vote_share_percent}% · 2025`] : []),
-          ...(profile.matching_defaults?.low_afd_vote_share_weight ? [`City preference · up to ${profile.matching_defaults.low_afd_vote_share_weight} pts`] : []),
-          ...profile.work_styles.slice(0, 2).map(style => style.replaceAll('_', ' '))].slice(0, 5)
+          `${skills.length} skills`,
+          ...profile.work_styles.slice(0, 2).map(formatStyle)].slice(0, 5)
         return <article className="saved-profile" key={profile.id}>
           <header className="saved-profile-header"><span className="saved-profile-avatar" aria-hidden="true">{profile.photo ? <img src={`${API}/api/v1/profiles/${profile.id}/photo?v=${encodeURIComponent(profile.photo.updated_at)}`} alt="" /> : profile.name.slice(0, 1).toUpperCase()}</span>
-            <div><h2>{profile.name}</h2><small>{profile.summary || germanContent.summary || skills.slice(0, 3).join(' · ') || 'Add skills and roles to tune this profile.'}</small></div>
+            <div><h2><a className="saved-profile-title-link" href={`/profile/${profile.id}/edit`}>{profile.name}</a></h2><small>{profile.summary || germanContent.summary || skills.slice(0, 3).join(' · ') || 'Add skills and roles to tune this profile.'}</small></div>
           </header>
           <div className="profile-overview-tags">{tags.map((tag, index) => <span key={`${tag}-${index}`}>{tag}</span>)}</div>
-          <p className="saved-profile-cv">{profile.cv ? `CV attached · ${profile.cv.filename}` : 'No CV attached yet'}</p>
-          <div className="profile-setup-links" aria-label={`${profile.name} setup`}>{setup.map(section => <a key={section.id} href={`/profile/${profile.id}/edit#profile-${section.id}`}><span aria-hidden="true">{section.ready ? '✓' : '+'}</span>{section.title}<small>{section.ready ? 'Added' : 'Add details'}</small></a>)}</div>
-          {next && <p className="profile-next-hint">Next, if you like: <a href={`/profile/${profile.id}/edit#profile-${next.id}`}>{next.hint}</a></p>}
+          {(profile.cv || !next) && <p className="saved-profile-cv">{profile.cv ? `CV attached · ${profile.cv.filename}` : 'No CV attached yet'}</p>}
+          {next ? <>
+            <div className="profile-setup-links" aria-label={`${profile.name} setup`}>{setup.map(section => <a key={section.id} href={`/profile/${profile.id}/edit#profile-${section.id}`}><span aria-hidden="true">{section.ready ? '✓' : '+'}</span>{section.title}<small>{section.ready ? 'Added' : 'Add details'}</small></a>)}</div>
+            <p className="profile-next-hint">Next: <a href={`/profile/${profile.id}/edit#profile-${next.id}`}>{next.hint}</a></p>
+          </> : <details className="profile-complete-summary">
+            <summary><span aria-hidden="true">✓</span> All setup steps complete</summary>
+            <div className="profile-setup-links" aria-label={`${profile.name} setup`}>{setup.map(section => <a key={section.id} href={`/profile/${profile.id}/edit#profile-${section.id}`}><span aria-hidden="true">✓</span>{section.title}<small>Edit</small></a>)}</div>
+          </details>}
           <footer className="saved-profile-actions">
-            <a className="page-link" href={profileBoardLink(profile)}>View jobs in this area <span aria-hidden="true">→</span></a>
-            <a className="page-link" href={`/applications?profile_id=${profile.id}`}>Applications <span aria-hidden="true">→</span></a>
             <a className="profile-edit-link" href={`/profile/${profile.id}/edit`}>Edit profile</a>
+            <a className="page-link" href={`/?profile_ids=${profile.id}`}>Journey <span aria-hidden="true">→</span></a>
+            <a className="page-link" href={profileBoardLink(profile)}>Jobs <span aria-hidden="true">→</span></a>
           </footer>
         </article>
       })}
-      <a className="profile-create-card" href="/profile/new"><span aria-hidden="true">+</span><strong>Create new profile</strong>
-        <small>Add a set of skills and preferences for another kind of role.</small></a>
     </div>}
   </main></div>
 }
@@ -254,7 +259,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
     finally { setBusy(false) }
   }
   async function removeCV() {
-    if (!form.id) return
+    if (!form.id || !window.confirm('Remove all base CVs from this profile? This cannot be undone.')) return
     setBusy(true); setError('')
     try {
       const response = await fetch(`${API}/api/v1/profiles/${form.id}/cv`, { method: 'DELETE' })
@@ -332,30 +337,33 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
               onChange={event => setForm({ ...form, application_details: { ...form.application_details, [key]: event.target.value } })} /></label>)
   }
 
-  return <div className="app-shell"><SiteHeader active="settings" /><main className="content profile-editor-page">
-    <a className="page-link profile-back-link" href="/profile">← All profiles</a>
-    <section className="profile-setup-hero"><div><h1>{form.id ? 'Edit your job profile.' : 'Set up your job profile.'}</h1>
-      <p>{form.id ? 'Update your search and the details you reuse in every application.' : 'Start with your goals. Add your skills and application details at your own pace.'}</p></div>
-      {form.id && <span className="profile-setup-caption">{form.name}</span>}
+  const isEditing = Boolean(profileId || form.id)
+  return <div className="app-shell"><SiteHeader active="settings" /><main id="main-content" className="content profile-editor-page">
+    <a className="back-link profile-back-link" href="/profile">← All profiles</a>
+    <section className="profile-setup-hero"><div><h1>{isEditing ? 'Edit your job profile.' : 'Set up your job profile.'}</h1>
+      <p>{isEditing ? 'Update your search and the details you reuse in every application.' : 'Start with your goals. Add your skills and application details at your own pace.'}</p></div>
     </section>
     <div ref={feedback}>{error && <div className="error-banner" role="alert">{error}</div>}
     {notice && <div className="profile-save-notice" role="status"><strong>{notice}</strong>{form.id && !returnTo && <a className="page-link" href={profileBoardLink(form)}>Explore jobs with this profile</a>}</div>}</div>
-    {loading ? <div className="loading-state"><span className="spinner" /> Loading profile…</div> : loadFailed ? <div className="detail-panel"><p>This profile could not be loaded. Your saved details have not been changed.</p><a href="/profile" className="page-link">Back to profiles</a></div> : <div className="profile-workspace">
+    {loading ? <ProfileEditorSkeleton /> : loadFailed ? <div className="detail-panel"><p>This profile could not be loaded. Your saved details have not been changed.</p><a href="/profile" className="page-link">Back to profiles</a></div> : <div className="profile-workspace">
       <aside className="profile-setup-sidebar"><nav aria-label="Profile setup"><ol>{[...setup, { id: 'review' as const, title: 'Review', ready: false, hint: '' }].map((section, index) => <li key={section.id}>
         <button type="button" disabled={busy} aria-current={step === section.id ? 'step' : undefined} onClick={() => navigateStep(section.id)}>
           <span className="profile-step-number" aria-hidden="true">{index + 1}</span><span>{section.title}<small>{section.id === 'review' ? 'Check & save' : section.ready ? 'Details added' : 'Add when ready'}</small></span>
         </button></li>)}</ol></nav>
         <p>Only a profile name is required. You can save now and keep building later.</p>
-        {form.id && <a className="page-link" href={profileBoardLink(form)}>View jobs</a>}
       </aside>
+      <div className="profile-editor-column">
       <form id="profile-editor-form" className="detail-panel profile-form profile-guided-form" noValidate onChangeCapture={() => setNotice('')} onSubmit={save}>
         <fieldset disabled={busy} className="profile-editor-fields">
         <div className="profile-content-toolbar"><div><strong>Application content</strong><small>English and German wording are saved separately. Contact details and search settings are shared.</small></div>
-          <div role="tablist" aria-label="Profile content language" className="profile-language-tabs">{(['en', 'de'] as const).map(language => <button type="button" disabled={busy} key={language} role="tab" id={`profile-tab-${language}`} aria-controls="profile-language-panel" aria-selected={contentLanguage === language} tabIndex={contentLanguage === language ? 0 : -1} onKeyDown={event => {
-            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-            event.preventDefault(); const next = event.key === 'Home' ? 'en' : event.key === 'End' ? 'de' : contentLanguage === 'en' ? 'de' : 'en'
-            switchContentLanguage(next); document.getElementById(`profile-tab-${next}`)?.focus()
-          }} onClick={() => switchContentLanguage(language)}>{language === 'de' ? 'Deutsch' : 'English'}</button>)}</div>
+          <div className="profile-toolbar-controls">
+            <div role="tablist" aria-label="Profile content language" className="profile-language-tabs">{(['en', 'de'] as const).map(language => <button type="button" disabled={busy} key={language} role="tab" id={`profile-tab-${language}`} aria-controls="profile-language-panel" aria-selected={contentLanguage === language} tabIndex={contentLanguage === language ? 0 : -1} onKeyDown={event => {
+              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+              event.preventDefault(); const next = event.key === 'Home' ? 'en' : event.key === 'End' ? 'de' : contentLanguage === 'en' ? 'de' : 'en'
+              switchContentLanguage(next); document.getElementById(`profile-tab-${next}`)?.focus()
+            }} onClick={() => switchContentLanguage(language)}>{language === 'de' ? 'Deutsch' : 'English'}</button>)}</div>
+            <button type="submit" className="secondary-small-button profile-toolbar-save" disabled={busy || !dirty}>{busy ? 'Saving…' : dirty ? 'Save' : 'Saved'}</button>
+          </div>
         </div>
           <div role="tabpanel" id="profile-language-panel" aria-labelledby={`profile-tab-${contentLanguage}`}>
 
@@ -368,21 +376,23 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
         </details>
         {choices('work_styles','Preferred work styles',[['remote','Remote'],['hybrid','Hybrid'],['onsite','On-site']])}
         <fieldset className="profile-section"><legend>Search area</legend>
-          <p className="muted">Local roles within your radius appear by default. Choose Remote in the jobs board location filter to see remote roles with country eligibility checked.</p>
-          <label>Change city or postcode<input value={areaQuery} onChange={event => setAreaQuery(event.target.value)} placeholder="e.g. Mannheim" /></label>
-          <button type="button" disabled={busy || areaQuery.trim().length < 2} onClick={() => void findArea()}>Find area</button>
-          {areaChoices.map((area,index) => <button type="button" key={index} onClick={() => { setForm({ ...form, search_area: area }); setAreaChoices([]) }}>{area.label}</button>)}
+          <p className="muted">Local roles within your radius appear by default. Choose Remote in the Discover location filter to see remote roles with country eligibility checked.</p>
+          <div className="profile-inline-row">
+            <label>City or postcode<input value={areaQuery} onChange={event => setAreaQuery(event.target.value)} placeholder="e.g. Mannheim or 76133" /></label>
+            <button type="button" className="secondary-button profile-inline-action" disabled={busy || areaQuery.trim().length < 2} onClick={() => void findArea()}>Find area</button>
+          </div>
+          {areaChoices.length > 0 && <div className="profile-area-choices">{areaChoices.map((area,index) => <button type="button" className="secondary-button" key={index} onClick={() => { setForm({ ...form, search_area: area }); setAreaChoices([]) }}>{area.label}</button>)}</div>}
           {form.search_area?.city_election_result && <p className="evidence-note city-election-note"><strong>{form.search_area.city_election_result.election}:</strong> AfD received {form.search_area.city_election_result.vote_share_percent}% of valid second votes in {form.search_area.city_election_result.municipality}. This is an aggregate election result, not a current poll. {form.search_area.city_election_result.postal_ballots_included ? 'Assigned postal ballots are included.' : 'This figure includes polling-place votes only; postal ballots were counted for a shared local authority.'} <a href={form.search_area.city_election_result.source_url} target="_blank" rel="noreferrer">Source</a></p>}
           {form.search_area ? <><div className="profile-area-grid">
             <label>Selected city<input readOnly value={form.search_area.city || form.search_area.label} /></label>
             <label>Radius (km)<input type="number" min={1} max={200} value={form.search_area.radius_km} onChange={event => setForm({ ...form, search_area: { ...form.search_area!, radius_km: Number(event.target.value) } })} /></label>
             <label>Country code<input maxLength={2} value={form.search_area.country_code ?? ''} placeholder="DE" onChange={event => setForm({ ...form, search_area: { ...form.search_area!, country_code: event.target.value.toUpperCase() || null } })} /></label>
-          </div><details><summary>Map coordinates</summary><div className="profile-area-grid">{(['latitude','longitude'] as const).map(key => <label key={key}>{key}<input type="number" step="any" min={key === 'latitude' ? -90 : -180} max={key === 'latitude' ? 90 : 180} value={form.search_area![key] ?? ''} onChange={event => setForm({ ...form, search_area: { ...form.search_area!, [key]: event.target.value === '' ? null : Number(event.target.value) } })} /></label>)}</div></details><button type="button" onClick={() => setForm({ ...form, search_area: null })}>Use board area instead</button></> : <button type="button" onClick={() => setForm({ ...form, search_area: { label: 'Heidelberg, Germany', city: 'Heidelberg', latitude: 49.40936, longitude: 8.69472, radius_km: 35, country_code: 'DE' } })}>Set Heidelberg area</button>}
+          </div><div className="profile-section-toolbar"><details><summary>Map coordinates</summary><div className="profile-area-grid">{(['latitude','longitude'] as const).map(key => <label key={key}>{key}<input type="number" step="any" min={key === 'latitude' ? -90 : -180} max={key === 'latitude' ? 90 : 180} value={form.search_area![key] ?? ''} onChange={event => setForm({ ...form, search_area: { ...form.search_area!, [key]: event.target.value === '' ? null : Number(event.target.value) } })} /></label>)}</div></details><button type="button" className="text-button" onClick={() => setForm({ ...form, search_area: null })}>Use board area instead</button></div></> : <p className="muted">No profile search area set — search for a German city or postcode above, or leave blank to use your active area on Discover.</p>}
         </fieldset>
 <details className="profile-advanced"><summary>More search preferences</summary>
         <label>{text('Adjacent roles', 'Weitere Positionen')} <small>{text('Other roles you would consider; separate with commas', 'Weitere mögliche Positionen; mit Kommas trennen')}</small><input value={secondaryText} onChange={event => setSecondaryText(event.target.value)} /></label>
         {choices('employment_types','Employment types',[['full_time','Full time'],['part_time','Part time'],['contract','Contract'],['internship','Internship'],['working_student','Student job'],['apprenticeship','Apprenticeship'],['dual_study','Dual study']])}
-        <fieldset className="profile-section"><legend>Board defaults</legend>
+        <fieldset className="profile-section"><legend>Match preferences</legend>
           <label>Minimum overlap score<input type="number" min={0} max={100} value={form.matching_defaults.min_match_score} onChange={event => setForm({ ...form, matching_defaults: { ...form.matching_defaults, min_match_score: Number(event.target.value) } })} /></label>
           <label className="unknown-filter"><input type="checkbox" checked={form.matching_defaults.include_unknown} onChange={event => setForm({ ...form, matching_defaults: { ...form.matching_defaults, include_unknown: event.target.checked } })} />Include possible leads with missing information</label>
           <label>Prefer cities with lower AfD vote shares <small>Adjust scores by up to this many points; set to 0 to turn it off. Shares below 25% raise a score and shares above 25% lower it. Only unambiguous municipality results with assigned postal ballots affect scores; fully remote jobs stay unchanged.</small><input type="number" min={0} max={20} value={form.matching_defaults.low_afd_vote_share_weight ?? 0} onChange={event => setForm({ ...form, matching_defaults: { ...form.matching_defaults, low_afd_vote_share_weight: Number(event.target.value) } })} /></label>
@@ -392,7 +402,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
         </section>
         <section className="profile-step" data-profile-step="experience" hidden={step !== 'experience'} aria-labelledby="heading-experience">
           <header className="profile-step-heading"><p>Step 2 of 5</p><h2 id="heading-experience" tabIndex={-1}>Start with what you know.</h2><p>Paid work, study and personal projects all count. Add only the experience you can stand behind.</p></header>
-        <details className="cv-import profile-advanced"><summary>Suggest skills from my CV text</summary><p className="muted">Paste CV text to suggest skills, then review the list above. The text is processed on this app’s server and is not saved or sent to an external AI service.</p>
+          <details className="cv-import profile-advanced"><summary>Suggest skills from my CV text</summary><p className="muted">Paste CV text to suggest skills, then review the list below. The text is processed on this app’s server and is not saved or sent to an external AI service.</p>
           <label>CV text<textarea aria-label="CV text" maxLength={100000} value={cv} onChange={event => setCV(event.target.value)} placeholder="Paste the relevant experience and skills sections…" /></label>
           <p className="muted">Pasted text is temporary and isn’t included in Save profile. Suggest skills before leaving, or discard it when you’re finished.</p>
           <div className="profile-editor-actions"><button type="button" disabled={busy || !cv.trim()} onClick={() => void suggestSkills()}>Suggest skills from this text</button>{cv && <button type="button" disabled={busy} onClick={() => setCV('')}>Discard pasted text</button>}</div>
@@ -433,21 +443,21 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
             <label>{text('Source reference', 'Quellenangabe')}
               <input value={row.reference} maxLength={200} onChange={event => updateDutyEvidence(index, { reference: event.target.value })} />
             </label>
-            <button type="button" onClick={() => setForm(previous => ({ ...previous, duty_evidence: previous.duty_evidence?.filter((_, position) => position !== index) }))}>{text('Remove work evidence', 'Tätigkeitsbeleg entfernen')}</button>
+            <div className="profile-row-actions"><button type="button" className="text-button text-danger" onClick={() => setForm(previous => ({ ...previous, duty_evidence: previous.duty_evidence?.filter((_, position) => position !== index) }))}>{text('Remove work evidence', 'Tätigkeitsbeleg entfernen')}</button></div>
           </div>)}
-          {(form.duty_evidence?.length ?? 0) < 20 && <button type="button" onClick={() => setForm(previous => ({
+          {(form.duty_evidence?.length ?? 0) < 20 && <button type="button" className="secondary-button profile-add-button" onClick={() => setForm(previous => ({
             ...previous,
             duty_evidence: [...(previous.duty_evidence ?? []), { quote: '', context: 'unspecified', responsibility: 'unspecified', reference: '' }],
-          }))}>{text('Add work evidence', 'Tätigkeitsbeleg hinzufügen')}</button>}
+          }))}>{text('+ Add work evidence', '+ Tätigkeitsbeleg hinzufügen')}</button>}
         </fieldset>
         <fieldset className="profile-section"><legend>{text('Education and certifications', 'Ausbildung und Zertifikate')}</legend>
           {form.education.map((row,index) => <div className="profile-education-row" key={index}>
             <label>{text('Qualification', 'Abschluss')}<select value={row.level} onChange={event => setForm({ ...form, education: form.education.map((item,i) => i === index ? { ...item, level: event.target.value as typeof row.level } : item) })}>{[['vocational','Vocational'],['bachelor','Bachelor’s degree'],['master','Master’s degree'],['doctorate','Doctorate']].map(([value,label]) => <option value={value} key={value}>{label}</option>)}</select></label>
             <label>{text('Field of study', 'Studienfach')}<input value={row.field} maxLength={200} onChange={event => setForm({ ...form, education: form.education.map((item,i) => i === index ? { ...item, field: event.target.value } : item) })} /></label>
             <label>{text('Details and recognition notes', 'Einzelheiten und Anerkennung')}<textarea value={row.note} maxLength={2000} onChange={event => setForm({ ...form, education: form.education.map((item,i) => i === index ? { ...item, note: event.target.value } : item) })} /></label>
-            <button type="button" onClick={() => setForm({ ...form, education: form.education.filter((_,i) => i !== index) })}>{text('Remove qualification', 'Abschluss entfernen')}</button>
+            <div className="profile-row-actions"><button type="button" className="text-button text-danger" onClick={() => setForm({ ...form, education: form.education.filter((_,i) => i !== index) })}>{text('Remove qualification', 'Abschluss entfernen')}</button></div>
           </div>)}
-          <button type="button" onClick={() => setForm({ ...form, education: [...form.education, { level: 'bachelor', field: '', note: '' }] })}>{text('Add qualification', 'Abschluss hinzufügen')}</button>
+          <button type="button" className="secondary-button profile-add-button" onClick={() => setForm({ ...form, education: [...form.education, { level: 'bachelor', field: '', note: '' }] })}>{text('+ Add qualification', '+ Abschluss hinzufügen')}</button>
           <label>{text('Certifications', 'Zertifikate')} <small>{text('Separate with commas', 'Mit Kommas trennen')}</small><input value={certificationsText} onChange={event => setCertificationsText(event.target.value)} /></label>
         </fieldset>
         <fieldset className="profile-section"><legend>Languages and proficiency</legend>
@@ -459,7 +469,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
         </section>
         <section className="profile-step" data-profile-step="details" hidden={step !== 'details'} aria-labelledby="heading-details">
           <header className="profile-step-heading"><p>Step 3 of 5</p><h2 id="heading-details" tabIndex={-1}>Fewer forms to fill in later.</h2><p>Save your contact details and practical preferences once. Leave any answer you’re unsure about blank.</p></header>
-        <fieldset className="profile-section"><legend>Application details</legend>
+        <fieldset className="profile-section"><legend>Contact details</legend>
           <p className="muted">Saved with this profile and synced to the browser extension. Enter confirmed facts only; leave unknown answers blank. Your profile name above is a label, not your applicant name.</p>
           <div className="profile-contact-grid">{(['first_name', 'last_name', 'email', 'phone', 'city', 'country'] as const).map(key => applicationField(key))}</div>
           <details className="profile-advanced"><summary>Address, links and additional personal details</summary><p className="muted">Only add details you want to reuse in application forms.</p>
@@ -471,9 +481,18 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
         <fieldset className="profile-section"><legend>Availability, salary and work eligibility</legend>
           <p className="muted">These answers help fill application forms. Leave work authorization and sponsorship unknown unless you have confirmed your situation.</p>
           <div className="profile-contact-grid">
-          {([['salary_amount', 'Expected salary'], ['salary_currency', 'Salary currency (e.g. EUR)'], ['salary_period', 'Salary period (e.g. year)'], ['available_from', 'Available from'], ['weekly_hours', 'Weekly hours'], ['authorization_country', 'Work authorization country']] as const).map(([key, label]) =>
-            <label key={key}>{label}<input aria-label={label} maxLength={300} value={form.application_details?.preferences?.[key] ?? ''}
-              onChange={event => setForm({ ...form, application_details: { ...form.application_details, preferences: { ...form.application_details?.preferences, [key]: event.target.value } } })} /></label>)}
+          <label>Available from<input aria-label="Available from" type="date" value={form.application_details?.preferences?.available_from ?? ''}
+            onChange={event => setForm({ ...form, application_details: { ...form.application_details, preferences: { ...form.application_details?.preferences, available_from: event.target.value } } })} /></label>
+          <label>Weekly hours<input aria-label="Weekly hours" maxLength={300} placeholder="e.g. 40" value={form.application_details?.preferences?.weekly_hours ?? ''}
+            onChange={event => setForm({ ...form, application_details: { ...form.application_details, preferences: { ...form.application_details?.preferences, weekly_hours: event.target.value } } })} /></label>
+          <label>Expected salary<input aria-label="Expected salary" maxLength={300} placeholder="e.g. 72000" value={form.application_details?.preferences?.salary_amount ?? ''}
+            onChange={event => setForm({ ...form, application_details: { ...form.application_details, preferences: { ...form.application_details?.preferences, salary_amount: event.target.value } } })} /></label>
+          <label>Salary currency (e.g. EUR)<input aria-label="Salary currency (e.g. EUR)" maxLength={300} placeholder="EUR" value={form.application_details?.preferences?.salary_currency ?? ''}
+            onChange={event => setForm({ ...form, application_details: { ...form.application_details, preferences: { ...form.application_details?.preferences, salary_currency: event.target.value } } })} /></label>
+          <label>Salary period (e.g. year)<input aria-label="Salary period (e.g. year)" maxLength={300} placeholder="year" value={form.application_details?.preferences?.salary_period ?? ''}
+            onChange={event => setForm({ ...form, application_details: { ...form.application_details, preferences: { ...form.application_details?.preferences, salary_period: event.target.value } } })} /></label>
+          <label>Work authorization country<input aria-label="Work authorization country" maxLength={300} placeholder="e.g. Germany" value={form.application_details?.preferences?.authorization_country ?? ''}
+            onChange={event => setForm({ ...form, application_details: { ...form.application_details, preferences: { ...form.application_details?.preferences, authorization_country: event.target.value } } })} /></label>
           {([['authorized_to_work', 'Authorized to work'], ['sponsorship_required', 'Requires sponsorship'], ['willing_to_relocate', 'Willing to relocate'], ['willing_to_work_onsite', 'Willing to work on site']] as const).map(([key, label]) =>
             <label key={key}>{label}<select aria-label={label} value={form.application_details?.preferences?.[key] == null ? '' : String(form.application_details.preferences[key])}
               onChange={event => setForm({ ...form, application_details: { ...form.application_details, preferences: { ...form.application_details?.preferences, [key]: event.target.value === '' ? null : event.target.value === 'true' } } })}>
@@ -492,11 +511,14 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
           {([contentLanguage] as const).map(language => <div key={language}>
             <label>{language === 'en' ? 'English' : 'German'} base CV<input type="file" accept=".tex" disabled={busy}
               onChange={event => { const file = event.target.files?.[0]; if (!file) return; if (!/\.tex$/i.test(file.name) || file.size > 5 * 1024 * 1024) { setError('Choose a LaTeX .tex CV up to 5 MB.'); event.target.value = ''; return } setPendingCVs(current => ({ ...current, [language]: file })); event.target.value = ''; setError('') }} /></label>
-            {form.cv?.languages?.[language] && <a href={`${API}/api/v1/profiles/${form.id}/cv?language=${language}`}>Download {form.cv.languages[language].filename}</a>}
-            {pendingCVs[language] && <div className="profile-pending-cv"><p>{pendingCVs[language]!.name} · ready to save</p><button type="button" onClick={() => setPendingCVs(current => { const remaining = { ...current }; delete remaining[language]; return remaining })}>Cancel upload</button></div>}
+            {form.cv?.languages?.[language] && <div className="profile-file-chip">
+              <span>{form.cv.languages[language].filename}</span>
+              <a className="page-link" href={`${API}/api/v1/profiles/${form.id}/cv?language=${language}`}>Download</a>
+            </div>}
+            {pendingCVs[language] && <div className="profile-pending-cv"><p>{pendingCVs[language]!.name} · ready to save</p><button type="button" className="text-button" onClick={() => setPendingCVs(current => { const remaining = { ...current }; delete remaining[language]; return remaining })}>Cancel upload</button></div>}
           </div>)}
           {form.cv && !Object.keys(form.cv.languages ?? {}).length && <p>Replace the previous CV ({form.cv.filename}) with marked LaTeX sources.</p>}
-          {form.cv && <button type="button" disabled={busy} onClick={() => void removeCV()}>{text('Remove all base CVs', 'Alle Lebensläufe entfernen')}</button>}
+          {form.cv && <div className="profile-row-actions"><button type="button" className="text-button text-danger" disabled={busy} onClick={() => void removeCV()}>{text('Remove all base CVs', 'Alle Lebensläufe entfernen')}</button></div>}
           <details><summary>{text('Prompt for formatting my existing LaTeX CV', 'Prompt zum Formatieren meines LaTeX-Lebenslaufs')}</summary><p>{text('Paste this into ChatGPT with your original CV. Review the facts before uploading both files.', 'Füge diesen Prompt mit deinem ursprünglichen Lebenslauf in ChatGPT ein. Prüfe die Fakten, bevor du beide Dateien hochlädst.')}</p><textarea aria-label="CV formatting prompt" readOnly rows={12} value={contentLanguage === 'de' ? cvFormattingPromptDe : cvFormattingPrompt} /></details>
         </fieldset>
         <fieldset className="profile-section" id="profile-photo"><legend>{text('CV photo (optional)', 'Bewerbungsfoto (optional)')}</legend>
@@ -513,10 +535,10 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
           {(pendingPhoto || (form.photo && !removePhoto)) && <div className="profile-pending-cv">
             <img src={pendingPhoto?.preview ?? `${API}/api/v1/profiles/${form.id}/photo?v=${encodeURIComponent(form.photo!.updated_at)}`} alt={text('Profile photo preview', 'Profilfoto-Vorschau')} width={96} style={{ maxHeight: 128, objectFit: 'contain' }} />
             <p>{pendingPhoto ? `${pendingPhoto.file.name} · ${text('ready to save', 'bereit zum Speichern')}` : form.photo!.filename}</p>
-            <button type="button" disabled={busy} onClick={() => { setPendingPhoto(null); setRemovePhoto(Boolean(form.photo)) }}>{text('Remove photo', 'Foto entfernen')}</button>
-            {pendingPhoto && <button type="button" disabled={busy} onClick={() => setPendingPhoto(null)}>{text('Cancel upload', 'Upload abbrechen')}</button>}
+            <button type="button" className="text-button text-danger" disabled={busy} onClick={() => { setPendingPhoto(null); setRemovePhoto(Boolean(form.photo)) }}>{text('Remove photo', 'Foto entfernen')}</button>
+            {pendingPhoto && <button type="button" className="text-button" disabled={busy} onClick={() => setPendingPhoto(null)}>{text('Cancel upload', 'Upload abbrechen')}</button>}
           </div>}
-          {removePhoto && form.photo && <p>{text('Photo will be removed when you save.', 'Das Foto wird beim Speichern entfernt.')} <button type="button" disabled={busy} onClick={() => setRemovePhoto(false)}>{text('Undo', 'Rückgängig')}</button></p>}
+          {removePhoto && form.photo && <p>{text('Photo will be removed when you save.', 'Das Foto wird beim Speichern entfernt.')} <button type="button" className="text-button" disabled={busy} onClick={() => setRemovePhoto(false)}>{text('Undo', 'Rückgängig')}</button></p>}
         </fieldset>
         <fieldset className="profile-section" id="profile-personalization"><legend>{text('About me for applications', 'Über mich für Bewerbungen')}</legend>
           <p className="muted">{text('Save verified examples and preferences for application preparation.', 'Speichere geprüfte Beispiele und Wünsche für die Bewerbungsvorbereitung.')}</p>
@@ -550,12 +572,12 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
               <label>{text('Example text', 'Beispieltext')}
                 <textarea rows={5} maxLength={16000} value={sample.text} onChange={event => updateExemplar(index, { text: event.target.value })} />
               </label>
-              <button type="button" onClick={() => updateVoice({ style_exemplars: exemplars.filter((_, position) => position !== index) })}>
+              <button type="button" className="text-button text-danger" onClick={() => updateVoice({ style_exemplars: exemplars.filter((_, position) => position !== index) })}>
                 {text('Remove example', 'Beispiel entfernen')}
               </button>
             </fieldset>)}
             <div className="preparation-actions">
-              {(['en', 'de'] as const).map(language => <button key={language} type="button"
+              {(['en', 'de'] as const).map(language => <button key={language} type="button" className="secondary-button"
                 disabled={exemplars.filter(sample => sample.language === language).length >= 3}
                 onClick={() => updateVoice({ style_exemplars: [...exemplars, { language, kind: 'cover_letter', text: '' }] })}>
                 {language === 'en' ? text('Add English example', 'Englisches Beispiel hinzufügen')
@@ -574,17 +596,18 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
         <section className="profile-step" data-profile-step="review" hidden={step !== 'review'} aria-labelledby="heading-review">
           <header className="profile-step-heading"><p>Step 5 of 5</p><h2 id="heading-review" tabIndex={-1}>Review your profile</h2><p>Everything here can be edited later. Missing optional details won’t stop you from saving.</p></header>
           <div className="profile-review-intro"><span className="saved-profile-avatar" aria-hidden="true">{form.name.slice(0, 1).toUpperCase() || '?'}</span><div><h3>{form.name || 'Your new profile'}</h3><p>{form.summary || 'Your job search and application details, together.'}</p></div></div>
-          <dl className="profile-review-list">{setup.map(section => <div key={section.id}><dt>{section.title}<small>{section.ready ? 'Details added' : 'Optional · add later'}</small></dt><dd>{section.id === 'goals' ? [rolesText || 'No roles added in this language', form.search_area ? `${form.search_area.city || form.search_area.label}, ${form.search_area.radius_km} km` : 'Use the area on the jobs board'].join(' · ') : section.id === 'experience' ? [skillsText || 'No skills added in this language', languageText].filter(Boolean).join(' · ') : section.id === 'details' ? [form.application_details?.first_name, form.application_details?.last_name, form.application_details?.email].filter(Boolean).join(' ') || section.hint : (['en', 'de'] as const).map(language => pendingCVs[language]?.name || form.cv?.languages?.[language]?.filename).filter(Boolean).join(' · ') || section.hint}</dd><button type="button" aria-label={`Edit ${section.title}`} onClick={() => navigateStep(section.id)}>Edit</button></div>)}</dl>
-          <p className="muted">Your search area is used on the jobs board. Your CV, examples and preferences help prepare applications; review each application before using it.</p>
+          <dl className="profile-review-list">{setup.map(section => <div key={section.id}><dt>{section.title}<small>{section.ready ? 'Details added' : 'Optional · add later'}</small></dt><dd>{section.id === 'goals' ? [rolesText || 'No roles added in this language', form.search_area ? `${form.search_area.city || form.search_area.label}, ${form.search_area.radius_km} km` : 'Use your active area on Discover'].join(' · ') : section.id === 'experience' ? [skillsText || 'No skills added in this language', languageText].filter(Boolean).join(' · ') : section.id === 'details' ? [[form.application_details?.first_name, form.application_details?.last_name].filter(Boolean).join(' '), form.application_details?.email].filter(Boolean).join(' · ') || section.hint : (['en', 'de'] as const).map(language => pendingCVs[language]?.name || form.cv?.languages?.[language]?.filename).filter(Boolean).join(' · ') || section.hint}</dd><button type="button" className="secondary-button" aria-label={`Edit ${section.title}`} onClick={() => navigateStep(section.id)}>Edit</button></div>)}</dl>
+          <p className="muted">Your search area is used on Discover. Your CV, examples and preferences help prepare applications; review each application before using it.</p>
         </section>
           </div>
         </fieldset>
         <footer className="profile-flow-footer"><span className="profile-save-state">{busy ? 'Working…' : dirty ? 'Unsaved changes' : form.id ? 'All changes saved' : 'Not saved yet'}</span><div>
-          {step !== 'goals' && <button type="button" disabled={busy} onClick={() => navigateStep(stepOrder[stepOrder.indexOf(step) - 1])}>Back</button>}
-          <button className={step === 'review' ? 'primary-button' : ''} disabled={busy} type="submit">{busy ? 'Saving…' : returnTo ? 'Save & continue' : !form.id && step !== 'review' ? 'Save progress' : 'Save profile'}</button>
+          {step !== 'goals' && <button type="button" className="secondary-button" disabled={busy} onClick={() => navigateStep(stepOrder[stepOrder.indexOf(step) - 1])}>Back</button>}
+          <button className={step === 'review' ? 'primary-button' : 'secondary-button'} disabled={busy} type="submit">{busy ? 'Saving…' : returnTo ? 'Save & continue' : !form.id && step !== 'review' ? 'Save progress' : 'Save profile'}</button>
           {step !== 'review' && <button className="primary-button" disabled={busy} type="button" onClick={() => { if (validate(step)) navigateStep(stepOrder[stepOrder.indexOf(step) + 1]) }}>Continue</button>}
         </div></footer>
-        {form.id && <details className="profile-delete-section"><summary>Manage profile</summary><p>Delete this profile and its saved application context.</p><button type="button" className="profile-delete-button" disabled={busy} onClick={() => void removeProfile()}>Delete profile</button></details>}
-      </form></div>}
+      </form>
+      {form.id && <details className="detail-panel profile-delete-section"><summary>Manage profile</summary><p>Delete this profile and its saved application context.</p><button type="button" className="profile-delete-button" disabled={busy} onClick={() => void removeProfile()}>Delete profile</button></details>}
+      </div></div>}
   </main></div>
 }

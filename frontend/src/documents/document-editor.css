@@ -319,12 +319,11 @@
   text-underline-offset: 2px;
 }
 
-/* Tools float above the unit so they never change line wrapping, and stay
-   readable when the sheet is scaled down to fit a phone. */
+/* Tools sit in the left margin for bullets or right-aligned above blocks so finding badges never overlap text on the previous line. */
 .doc-editor-unit-tools {
   position: absolute;
-  left: 0;
-  bottom: 100%;
+  left: -26px;
+  top: 0;
   z-index: 6;
   display: inline-flex;
   align-items: center;
@@ -332,13 +331,21 @@
   white-space: nowrap;
   pointer-events: none;
   transform: scale(calc(1 / var(--doc-editor-scale, 1)));
-  transform-origin: left bottom;
+  transform-origin: left top;
   font-family: 'Avenir Next', 'Segoe UI', system-ui, sans-serif;
   font-size: 10px;
   font-style: normal;
   font-weight: 600;
   line-height: 1;
   user-select: none;
+}
+
+.doc-editor-unit--block > .doc-editor-unit-tools {
+  left: auto;
+  right: 0;
+  top: auto;
+  bottom: calc(100% + 2px);
+  transform-origin: right bottom;
 }
 
 .doc-editor-unit-action {

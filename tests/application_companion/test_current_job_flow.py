@@ -31,7 +31,7 @@ class CurrentJobFlowTests(ProductionHarness):
         preparation.wait_for_url(f'{self.origin}/jobs/1574/apply?profile_id=1')
         expect(preparation.get_by_role('heading', name='Prepare your application')).to_be_visible()
         expect(preparation.get_by_role('group', name='ChatGPT subscription connection')).to_be_visible()
-        expect(preparation.get_by_role('button', name='Continue with ChatGPT')).to_be_enabled()
+        expect(preparation.get_by_role('link', name='Connect in Settings →')).to_have_attribute('href', '/settings#applications')
 
     def test_base_cv_and_contact_details_can_be_saved_from_extension_settings(self):
         options = self.context.new_page()

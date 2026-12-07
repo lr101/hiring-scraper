@@ -47,7 +47,7 @@ const stageActionCopy: Partial<Record<ApplicationStatus, string>> = {
 }
 
 function JobFeedCard({
-  job, href, profileId, profileName, updatedAt, disabled = false, saving = false, pendingStatus, onAction, onOpenOriginal, showStartApplication = true,
+  job, href, profileId, profileName, updatedAt, disabled = false, saving = false, pendingStatus, onAction, onOpenOriginal, showStartApplication = true, showProfileName = true,
 }: {
   job: JobCardData
   href: string
@@ -60,6 +60,7 @@ function JobFeedCard({
   onAction: (jobId: number, profileId: number | undefined, action: ApplicationSwipeAction) => void
   onOpenOriginal?: (jobId: number, profileId: number | undefined) => void
   showStartApplication?: boolean
+  showProfileName?: boolean
 }) {
   const application = pendingStatus && job.application
     ? { ...job.application, previous_status: job.application.status, status: pendingStatus }
@@ -78,6 +79,7 @@ function JobFeedCard({
   const matchTier = (matchRefreshing ? undefined : job.profile_match?.fit_tier) ?? (job.profile_match && job.profile_match.score < 30
     ? 'unlikely' : job.profile_match && job.profile_match.score >= 65 ? 'recommended' : 'possible')
   const lastUpdated = updatedAt ?? job.application?.updated_at ?? job.last_seen_at ?? job.first_seen_at
+  const hasFooter = showStartApplication || Boolean(previousStatus) || Boolean(job.url && onOpenOriginal)
 
   return <ApplicationSwipeCard application={application} disabled={disabled}
     className={`application-job-card status-${status ?? 'untracked'} ${saving ? 'swipe-saving' : ''}`}
@@ -90,15 +92,17 @@ function JobFeedCard({
           ? `Posting closed${job.closed_at ? ` · ${formatDate(job.closed_at)}` : ''}` : 'Posting expired'}</small>}
       </div>
       <div className="application-card-state">
-        <ApplicationStateBadge application={application} fallbackStatus={profileId ? 'new' : undefined} />
-        {job.profile_match && matchPending && <span className="application-match-refresh-tag">Analysing job…</span>}
-        {job.profile_match && matchUnscorable && <span className="application-match-refresh-tag">Not scored · too little text</span>}
-        {job.profile_match && !matchPending && !matchUnscorable && <span className={`application-card-match-score match-${matchTier}`}
-          aria-label={`${job.profile_match.score} out of 100 fit index${matchTier === 'recommended' ? ', strong' : matchTier === 'unlikely' ? ', low' : ', possible'}`}>
-          {job.profile_match.score}/100 fit
-        </span>}
-        {job.profile_match && matchRefreshing && <span className="application-match-refresh-tag">Updating match…</span>}
-        {profileName && <span className="application-card-profile-name">{profileName}</span>}
+        <div className="application-card-badges">
+          <ApplicationStateBadge application={application} fallbackStatus={profileId ? 'new' : undefined} />
+          {job.profile_match && matchPending && <span className="application-match-refresh-tag">Analysing job…</span>}
+          {job.profile_match && matchUnscorable && <span className="application-match-refresh-tag">Not scored · too little text</span>}
+          {job.profile_match && !matchPending && !matchUnscorable && <span className={`application-card-match-score match-${matchTier}`}
+            aria-label={`${job.profile_match.score} out of 100 fit index${matchTier === 'recommended' ? ', strong' : matchTier === 'unlikely' ? ', low' : ', possible'}`}>
+            {job.profile_match.score}/100 fit
+          </span>}
+          {job.profile_match && matchRefreshing && <span className="application-match-refresh-tag">Updating match…</span>}
+        </div>
+        {showProfileName && profileName && <span className="application-card-profile-name">{profileName}</span>}
       </div>
     </header>
     <div className="application-job-facts">
@@ -106,8 +110,7 @@ function JobFeedCard({
       <span><small>Last updated</small>{formatDate(lastUpdated)}</span>
     </div>
     <JobOverviewTags job={job} />
-    {showStartApplication && <a className="job-prepare-link" href={applicationStartLink(job.id, profileId)}>Start application <span aria-hidden="true">↗</span></a>}
-    {profileId !== undefined && <p className="application-matching-skills"><strong>Matching requirements:</strong> {matchingSkills.length ? matchingSkills.join(' · ') : matchPending ? 'Analysing…' : matchRefreshing ? 'Updating…' : 'None shown in your CV yet'}</p>}
+    {profileId !== undefined && job.profile_match && <p className="application-matching-skills"><strong>Matching requirements:</strong> {matchingSkills.length ? matchingSkills.join(' · ') : matchPending ? 'Analysing…' : matchRefreshing ? 'Updating…' : 'None shown in your CV yet'}</p>}
     {languageRequirements && <p className="application-language-requirements"><strong>Language requirements:</strong> {languageRequirements}</p>}
     {nextMoves.length > 0 && profileId !== undefined && <div className="application-quick-moves" aria-label="Move this application to its next state">
       <span className="application-quick-moves-label">Next move</span>
@@ -119,18 +122,21 @@ function JobFeedCard({
       </button>)}
     </div>}
     {status === 'accepted' && <div className="application-outcome-banner"><span aria-hidden="true">★</span> Offer logged · checkpoint complete</div>}
-    {(previousStatus || (job.url && onOpenOriginal)) && <footer className="application-card-footer application-job-card-footer">
-      {previousStatus && <>
+    {hasFooter && <footer className="application-card-footer application-job-card-footer">
+      <div className="application-card-footer-links">
+        {showStartApplication && <a className="job-prepare-button" href={applicationStartLink(job.id, profileId)}>Start application <span aria-hidden="true">→</span></a>}
+        {job.url && onOpenOriginal && <a className="job-original-link" href={job.url} target="_blank" rel="noreferrer"
+          onClick={() => onOpenOriginal(job.id, profileId)}>
+          Original post <span aria-hidden="true">↗</span>
+        </a>}
+      </div>
+      {previousStatus && <div className="application-card-footer-undo">
         <button type="button" data-swipe-undo className="application-undo-button application-card-undo"
           disabled={disabled} onClick={() => onAction(job.id, profileId, { kind: 'undo', status: previousStatus })}>
           {saving ? 'Undoing…' : `↶ Undo to ${applicationStatuses.find(item => item.value === previousStatus)?.label}`}
         </button>
-        <span className="application-undo-hint">Swipe this control to undo</span>
-      </>}
-      {job.url && onOpenOriginal && <a className="job-original-link" href={job.url} target="_blank" rel="noreferrer"
-        onClick={() => onOpenOriginal(job.id, profileId)}>
-        Open original post <span aria-hidden="true">↗</span>
-      </a>}
+        <span className="application-undo-hint">Swipe to undo</span>
+      </div>}
     </footer>}
   </ApplicationSwipeCard>
 }

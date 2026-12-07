@@ -6,10 +6,27 @@ import ApplicationsPage from './ApplicationsPage'
 import SettingsPage from './SettingsPage'
 import ApplicationPreparationPage from './ApplicationPreparationPage'
 import DirectoryPage from './DirectoryPage'
+import SiteHeader from './SiteHeader'
+
+function NotFoundPage() {
+  return <div className="app-shell">
+    <SiteHeader active="none" />
+    <main id="main-content" className="content">
+      <section className="empty-state not-found-panel">
+        <h1>Page not found</h1>
+        <p>The page you requested doesn’t exist or may have moved.</p>
+        <div className="not-found-actions">
+          <a className="primary-button" href="/">Open Journey</a>
+          <a className="page-link" href="/discover">Browse Discover</a>
+        </div>
+      </section>
+    </main>
+  </div>
+}
 
 function App() {
   const path = window.location.pathname
-  if (path === '/profile' || path.startsWith('/profile/')) return <ProfilesPage />
+  if (/^\/profile(?:\/(?:new|\d+\/edit))?\/?$/.test(path)) return <ProfilesPage />
   if (path === '/applications' || path === '/applications/') return <ApplicationsPage />
   if (path === '/discover' || path === '/discover/') return <DirectoryPage />
   if (path === '/settings' || path === '/settings/') return <SettingsPage />
@@ -22,7 +39,7 @@ function App() {
   const jobMatch = path.match(/^\/jobs\/(\d+)\/?$/)
   if (jobMatch) return <DetailPage kind="job" id={Number(jobMatch[1])} />
   if (path === '/' || path === '') return <ApplicationsPage />
-  return <DirectoryPage />
+  return <NotFoundPage />
 }
 
 export default App

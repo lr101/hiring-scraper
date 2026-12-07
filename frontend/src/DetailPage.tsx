@@ -6,6 +6,7 @@ import { applicationStatusLabel, saveApplication, trackJobInteraction } from './
 import type { Application, ApplicationSwipeAction } from './applications'
 import JobOverviewTags from './JobOverviewTags'
 import type { Profile } from './profile'
+import { DetailPageSkeleton, SkeletonPill } from './Skeleton'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const apiUrl = (path: string) => `${API_BASE_URL}${path}`
@@ -64,9 +65,10 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
   }, [])
 
   useEffect(() => {
-    if (!profilesReady || profileSelectionRequired) return
+    if (profileSelectionRequired) return
+    const controller = new AbortController()
     let cancelled = false
-    setLoading(true)
+    setLoading(current => record ? current : true)
     setError('')
     setTrackingError('')
     const boardParams = new URLSearchParams(window.location.search)
@@ -78,28 +80,35 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
       }
     }
     if (profileId) detailParams.set('profile_id', profileId)
-    fetch(apiUrl(`/api/v1/${kind === 'company' ? 'companies' : 'jobs'}/${id}${detailParams.size ? `?${detailParams}` : ''}`))
+    fetch(apiUrl(`/api/v1/${kind === 'company' ? 'companies' : 'jobs'}/${id}${detailParams.size ? `?${detailParams}` : ''}`), { signal: controller.signal })
       .then(async response => {
         const payload = await response.json()
         if (!response.ok) throw new Error(payload.detail ?? `Could not load ${kind} details.`)
         return payload
       })
-      .then(async payload => {
+      .then(payload => {
         if (cancelled) return
+        setRecord(payload)
+        setLoading(false)
+        // Fire optional view tracking after rendering so public details never wait on a write.
         if (kind === 'job' && profileId && !payload.application) {
-          try {
-            const application = await trackJobInteraction(API_BASE_URL, Number(profileId), id, payload.application, 'view')
-            payload = { ...payload, application }
-          } catch {
-            if (!cancelled) setTrackingError('This role could not be added to your applications yet. You can still set its stage below.')
-          }
+          void trackJobInteraction(API_BASE_URL, Number(profileId), id, payload.application, 'view')
+            .then(application => {
+              if (!cancelled && application) setRecord(current => current ? { ...current, application } : current)
+            })
+            .catch(() => {
+              if (!cancelled) setTrackingError('This role could not be added to your applications yet. You can still set its stage below.')
+            })
         }
-        if (!cancelled) setRecord(payload)
       })
-      .catch(reason => { if (!cancelled) setError(reason instanceof Error ? reason.message : 'Could not load this record.') })
-      .finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true }
-  }, [id, kind, profileId, profileSelectionRequired, profilesReady])
+      .catch(reason => {
+        if (!cancelled && !controller.signal.aborted) {
+          setError(reason instanceof Error ? reason.message : 'Could not load this record.')
+          setLoading(false)
+        }
+      })
+    return () => { cancelled = true; controller.abort() }
+  }, [id, kind, profileId, profileSelectionRequired])
 
   useEffect(() => {
     if (!profilesReady || profileSelectionRequired) return
@@ -119,26 +128,37 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
   else if (returnStatus) applicationReturnQuery.set('status', returnStatus)
   const applicationsBackHref = `/applications${applicationReturnQuery.size ? `?${applicationReturnQuery}` : ''}`
 
+  const discoverBackHref = (() => {
+    const p = new URLSearchParams(window.location.search)
+    if (kind === 'job' && !p.has('view')) p.set('view', 'jobs')
+    return `/discover${p.size ? `?${p}` : ''}`
+  })()
+
   return <div className="app-shell">
-    <SiteHeader active={fromApplications ? 'applications' : 'directory'} />
-    <main className="content detail-page">
-      <a className="back-link" href={fromApplications ? applicationsBackHref : kind === 'company' ? '/discover' : `/discover?view=jobs${window.location.search ? '&' + window.location.search.slice(1) : ''}`}>← {fromApplications ? 'Back to my applications' : 'Back to role discovery'}</a>
-      {profiles.length > 0 && <div className="detail-profile-context">
-        <span>Tracking with</span>
-        {profiles.length > 1 || profileSelectionRequired ? <select aria-label="Application profile" value={profileId}
-          onChange={event => {
-            setProfileId(event.target.value)
-            setProfileSelectionRequired(false)
-            setProfileError('')
-          }}>
-          {profileSelectionRequired && <option value="">Choose a profile</option>}
-          {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
-        </select> : <strong>{profiles[0].name}</strong>}
-      </div>}
+    <SiteHeader active={fromApplications ? 'applications' : 'settings'} />
+    <main id="main-content" className="content detail-page">
+      <div className="detail-top-bar">
+        <a className="back-link" href={fromApplications ? applicationsBackHref : discoverBackHref}>← {fromApplications ? 'Back to Journey' : 'Back to Discover'}</a>
+        {!profilesReady ? <div className="detail-profile-context" aria-hidden="true">
+          <span>Profile</span>
+          <SkeletonPill width={116} height={24} />
+        </div> : profiles.length > 0 && <div className="detail-profile-context">
+          <span>Profile</span>
+          {profiles.length > 1 || profileSelectionRequired ? <select aria-label="Application profile" value={profileId}
+            onChange={event => {
+              setProfileId(event.target.value)
+              setProfileSelectionRequired(false)
+              setProfileError('')
+            }}>
+            {profileSelectionRequired && <option value="">Choose a profile</option>}
+            {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+          </select> : <strong>{profiles[0].name}</strong>}
+        </div>}
+      </div>
       {profileError && <div className="error-banner" role="alert">{profileError}</div>}
       {trackingError && <p className="tracking-error-note" role="status">{trackingError}</p>}
-      {loading ? <div className="loading-state"><span className="spinner" /> Loading details…</div>
-          : error ? <div className="error-banner" role="alert">{error}<a href="/discover">Return to role discovery</a></div>
+      {loading ? <DetailPageSkeleton kind={kind} />
+          : error ? <div className="error-banner" role="alert">{error}<a href="/discover">Return to Discover</a></div>
           : kind === 'company' && record ? <CompanyPage company={record as Company} profileId={profileId ? Number(profileId) : null}
               onApplicationSaved={(jobId, application) => setRecord(current => current && 'jobs' in current
                 ? { ...current, jobs: current.jobs.map(job => job.id === jobId ? { ...job, application } : job) } : current)} />
@@ -154,12 +174,20 @@ function CompanyPage({ company, profileId, onApplicationSaved }: {
   onApplicationSaved: (jobId: number, application: Application) => void
 }) {
   const [companyDomain, setCompanyDomain] = useState(company.domain ?? '')
+  const [editingDomain, setEditingDomain] = useState(false)
   const [domainSaving, setDomainSaving] = useState(false)
   const [domainError, setDomainError] = useState('')
   const [domainNotice, setDomainNotice] = useState('')
   const [savingJobId, setSavingJobId] = useState<number | null>(null)
   const [applicationError, setApplicationError] = useState('')
   const [applicationNotice, setApplicationNotice] = useState('')
+  const openJobs = company.jobs.filter(job => job.is_active !== false)
+  const closedJobsCount = company.jobs.length - openJobs.length
+  const nextCheckFormatted = company.crawl_paused
+    ? 'Paused until fresh evidence or a manual search'
+    : company.next_check_at
+      ? new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(company.next_check_at))
+      : 'Pending'
   const statusLabels: Record<string, string> = {
     jobs_feed_found: 'Job listings found', career_page_found: 'Hiring page found',
     jobs_extracted: 'Jobs found on company website', unresolved: 'Hiring page not found yet',
@@ -213,6 +241,7 @@ function CompanyPage({ company, profileId, onApplicationSaved }: {
       const payload = await response.json().catch(() => ({}))
       if (!response.ok) throw new Error(payload.detail ?? 'Could not save the company domain.')
       setCompanyDomain(payload.domain ?? '')
+      setEditingDomain(false)
       setDomainNotice('Company domain saved.')
     } catch (reason) {
       setDomainError(reason instanceof Error ? reason.message : 'Could not save the company domain.')
@@ -225,71 +254,79 @@ function CompanyPage({ company, profileId, onApplicationSaved }: {
     <section className="detail-hero">
       <p className="eyebrow">Company · {company.category?.replaceAll('_', ' ') || 'business'}</p>
       <h1>{company.name}</h1>
-      <p className="intro-copy">Company website, hiring page, and the open jobs listed there.</p>
+      <p className="intro-copy">{[company.location_label, statusLabels[company.career_status]].filter(Boolean).join(' · ') || 'Open roles, hiring page and discovery status.'}</p>
       <div className="detail-links">
+        {company.career_url && <a className="primary-button" href={company.career_url} target="_blank" rel="noreferrer">Hiring page <span aria-hidden="true">↗</span></a>}
         {company.website_url && <ExternalLink href={company.website_url}>Company website</ExternalLink>}
-        {company.career_url && <ExternalLink href={company.career_url}>Hiring page</ExternalLink>}
-        {company.domain_evidence_url && <ExternalLink href={company.domain_evidence_url}>Website listing</ExternalLink>}
-        {company.source_url && <ExternalLink href={company.source_url}>OpenStreetMap record</ExternalLink>}
+        {company.domain_evidence_url && <a className="detail-subtle-link" href={company.domain_evidence_url} target="_blank" rel="noreferrer">Website listing ↗</a>}
+        {company.source_url && <a className="detail-subtle-link" href={company.source_url} target="_blank" rel="noreferrer">OpenStreetMap ↗</a>}
       </div>
     </section>
     <section className="detail-layout">
+      <article className="detail-panel company-jobs-panel">
+        <p className="eyebrow">Open jobs</p>
+        <h2>{openJobs.length} {openJobs.length === 1 ? 'role' : 'roles'}{closedJobsCount > 0 ? <small className="panel-count-note"> · {closedJobsCount} closed</small> : null}</h2>
+        {applicationError && <p className="error-banner" role="alert">{applicationError}</p>}
+        {applicationNotice && <p className="evidence-note" role="status">{applicationNotice}</p>}
+        {openJobs.length ? openJobs.map(job => {
+          const previousStatus = job.application?.previous_status && job.application.previous_status !== job.application.status
+            ? job.application.previous_status : null
+          const jobParams = new URLSearchParams(window.location.search)
+          if (profileId) jobParams.set('profile_id', String(profileId))
+          const href = `/jobs/${job.id}${jobParams.size ? `?${jobParams}` : ''}`
+          return <ApplicationSwipeCard key={job.id} application={job.application} disabled={profileId === null || savingJobId !== null}
+            className={`job-result-card company-job-card status-${job.application?.status ?? 'untracked'}`}
+            onAction={action => { void updateJobApplication(job, action) }}>
+            <div className="company-job-top">
+              <a className="company-job-link" href={href}>
+                <span><strong>{job.title}</strong><small>{job.location_text || 'Work location not listed'} · {providerLabels[job.provider] || 'Company job page'}</small></span>
+              </a>
+              <ApplicationStateBadge application={job.application} />
+            </div>
+            <JobOverviewTags job={job} />
+            {previousStatus && <footer className="application-card-footer company-job-footer">
+              <button type="button" data-swipe-undo className="application-undo-button application-card-undo"
+                disabled={savingJobId !== null} onClick={() => void updateJobApplication(job, { kind: 'undo', status: previousStatus })}>
+                {savingJobId === job.id ? 'Undoing…' : `↶ Undo to ${applicationStatusLabel(previousStatus)}`}
+              </button>
+            </footer>}
+          </ApplicationSwipeCard>
+        }) : <p className="muted">No open jobs were found on this company’s website yet.</p>}
+      </article>
       <article className="detail-panel">
-        <p className="eyebrow">Hiring status</p>
+        <p className="eyebrow">Hiring status & sources</p>
         <h2>{statusLabels[company.career_status] || 'Not checked yet'}</h2>
         <div className="metadata-grid">
-          <form className="company-domain-editor meta-item" onSubmit={saveCompanyDomain}>
-            <label htmlFor="company-domain"><span>Company domain</span></label>
-            <div className="company-domain-input">
-              <input id="company-domain" type="text" maxLength={255} autoCapitalize="none" autoCorrect="off"
-                spellCheck={false} value={companyDomain} onChange={event => setCompanyDomain(event.target.value)}
-                placeholder="e.g. company.de" />
-              <button className="secondary-button" type="submit" disabled={domainSaving}>{domainSaving ? 'Saving…' : 'Save'}</button>
+          <div className="meta-item company-domain-meta">
+            <div className="company-domain-head">
+              <span>Company domain</span>
+              {!editingDomain && <button type="button" className="text-button" onClick={() => { setEditingDomain(true); setDomainNotice(''); setDomainError('') }}>Edit</button>}
             </div>
+            {editingDomain ? <form className="company-domain-editor" onSubmit={saveCompanyDomain}>
+              <div className="company-domain-input">
+                <input id="company-domain" aria-label="Company domain" type="text" maxLength={255} autoCapitalize="none" autoCorrect="off"
+                  spellCheck={false} value={companyDomain} onChange={event => setCompanyDomain(event.target.value)}
+                  placeholder="e.g. company.de" />
+                <button className="primary-small-button" type="submit" disabled={domainSaving}>{domainSaving ? 'Saving…' : 'Save'}</button>
+                <button className="text-button" type="button" onClick={() => { setCompanyDomain(company.domain ?? ''); setEditingDomain(false); setDomainError('') }}>Cancel</button>
+              </div>
+            </form> : <strong>{companyDomain || 'Not set'}</strong>}
             {domainError && <small className="company-domain-error" role="alert">{domainError}</small>}
             {domainNotice && <small className="company-domain-notice" role="status">{domainNotice}</small>}
-          </form>
-          <Meta label="Hiring page" value={company.career_url || 'Not found yet'} />
+          </div>
           <Meta label="Business type" value={(company.category || company.location_label)?.replaceAll('_', ' ') || 'Not listed'} />
           <Meta label="Location detail" value={precisionLabels[company.location_precision || ''] || company.location_precision || 'Not provided'} />
           <Meta label="Check schedule" value={company.crawl_paused ? 'Paused' : company.crawl_interval_days === 1 ? 'Daily' : `Every ${company.crawl_interval_days ?? 7} days`} />
           <Meta label="Why this schedule" value={company.crawl_reason || 'Waiting for employer evidence'} />
-          <Meta label="Next check" value={company.crawl_paused ? 'Paused until fresh evidence or a manual search' : company.next_check_at ? new Date(company.next_check_at).toLocaleString() : 'Pending'} />
-          <Meta label="Active jobs" value={String(company.active_job_count ?? company.jobs.filter(job => job.is_active !== false).length)} />
+          <Meta label="Next check" value={nextCheckFormatted} />
+          <Meta label="Indexed active listings" value={String(company.active_job_count ?? openJobs.length)} />
         </div>
-        <div className="feed-section-heading"><h3 className="panel-subheading">Where job listings were found</h3>
-          <a className="page-link" href={`/feeds?company_id=${company.id}`}>Manage feeds</a></div>
+        <div className="feed-section-heading"><h3 className="panel-subheading">Job listing sources</h3>
+          <a className="settings-inline-link" href={`/feeds?company_id=${company.id}`}>Manage feeds →</a></div>
         {company.feeds.length ? company.feeds.map(feed => <div className="feed-record" key={feed.id}>
-          <div><strong>{providerLabels[feed.provider] || 'Company job page'}</strong><span>{feed.job_count ?? 0} jobs · {feedStatusLabels[feed.status] || 'needs checking'}</span></div>
+          <div><strong>{providerLabels[feed.provider] || 'Company job page'}</strong><span>{feed.job_count ?? 0} listings · {feedStatusLabels[feed.status] || 'needs checking'}</span></div>
           <ExternalLink href={feed.board_url || feed.feed_url}>View listings</ExternalLink>
         </div>) : <p className="muted">No job listings found on this company’s website yet.</p>}
-      </article>
-      <article className="detail-panel company-jobs-panel">
-        <p className="eyebrow">Open jobs</p>
-        <h2>{company.jobs.length} {company.jobs.length === 1 ? 'job' : 'jobs'}</h2>
-        {applicationError && <p className="error-banner" role="alert">{applicationError}</p>}
-        {applicationNotice && <p className="evidence-note" role="status">{applicationNotice}</p>}
-        {company.jobs.length ? company.jobs.map(job => {
-          const previousStatus = job.application?.previous_status && job.application.previous_status !== job.application.status
-            ? job.application.previous_status : null
-          const href = `/jobs/${job.id}${profileId ? `?profile_id=${profileId}` : ''}`
-          return <ApplicationSwipeCard key={job.id} application={job.application} disabled={profileId === null || savingJobId !== null}
-            className={`job-result-card company-job-card status-${job.application?.status ?? 'untracked'}`}
-            onAction={action => { void updateJobApplication(job, action) }}>
-            <a className="company-job-link" href={href}>
-              <span><strong>{job.title}</strong><small>{job.location_text || 'Work location not listed'} · {providerLabels[job.provider] || 'Company job page'}</small></span>
-              <span aria-hidden="true">→</span>
-            </a>
-            <JobOverviewTags job={job} />
-            <footer className="application-card-footer company-job-footer">
-              <ApplicationStateBadge application={job.application} />
-              {previousStatus && <button type="button" data-swipe-undo className="application-undo-button application-card-undo"
-                disabled={savingJobId !== null} onClick={() => void updateJobApplication(job, { kind: 'undo', status: previousStatus })}>
-                {savingJobId === job.id ? 'Undoing…' : `↶ Undo to ${applicationStatusLabel(previousStatus)}`}
-              </button>}
-            </footer>
-          </ApplicationSwipeCard>
-        }) : <p className="muted">No open jobs were found on this company’s website yet.</p>}
       </article>
     </section>
   </>

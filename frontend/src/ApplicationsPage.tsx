@@ -10,6 +10,7 @@ import { focusHeadline, focusHref, getTodaysFocus } from './todaysFocus'
 import type { TodaysFocus } from './todaysFocus'
 import type { Enrichment, ProfileMatch } from './JobEvidence'
 import type { Profile } from './profile'
+import { JobCardSkeletonList, JourneyPageSkeleton, SkeletonBlock, SkeletonLine, SkeletonPill } from './Skeleton'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const PAGE_SIZE = 40
@@ -159,9 +160,11 @@ export default function ApplicationsPage() {
   const [notice, setNotice] = useState('')
   const [noticeKind, setNoticeKind] = useState<'standard' | 'applied' | 'milestone'>('standard')
   const [momentum, setMomentum] = useState<ApplicationMomentum | null>(null)
+  const [momentumLoaded, setMomentumLoaded] = useState(false)
   const momentumRef = useRef<ApplicationMomentum | null>(null)
   const [momentumRefreshKey, setMomentumRefreshKey] = useState(0)
   const [focus, setFocus] = useState<TodaysFocus | null>(null)
+  const [focusLoaded, setFocusLoaded] = useState(false)
   const [focusRefreshKey, setFocusRefreshKey] = useState(0)
   const [savingKeys, setSavingKeys] = useState<Set<string>>(() => new Set())
   const savingKeysRef = useRef(new Set<string>())
@@ -406,14 +409,17 @@ export default function ApplicationsPage() {
         }
       }
     }).catch(() => { /* Momentum is optional; application tracking remains available. */ })
+      .finally(() => { if (active) setMomentumLoaded(true) })
     return () => { active = false }
   }, [momentumRefreshKey])
 
   useEffect(() => {
     if (focusProfileId === undefined) return
     let active = true
+    setFocusLoaded(false)
     getTodaysFocus(API, focusProfileId).then(value => { if (active) setFocus(value) })
       .catch(() => { if (active) setFocus(null) /* Focus is optional; the full Journey remains. */ })
+      .finally(() => { if (active) setFocusLoaded(true) })
     return () => { active = false }
   }, [focusProfileId, focusRefreshKey, momentumRefreshKey])
 
@@ -644,34 +650,28 @@ export default function ApplicationsPage() {
     return `/jobs/${job.id}?${query}`
   }
 
+  const totalPages = currentPage
+    ? pageIndex + 1 + Math.ceil(Math.max(0, visibleTotal - offset - visibleJobs.length) / PAGE_SIZE)
+    : 1
+
   return <div className="app-shell"><SiteHeader active="applications" />
-    <main className="content applications-page journey-page">
+    <main id="main-content" className="content applications-page journey-page">
+      {!profilesReady && !error && <JourneyPageSkeleton />}
+
       {profilesReady && !profiles.length && <section className="journey-first-profile">
         <h2>Start with a profile</h2>
         <a href="/profile/new">Create a profile <span aria-hidden="true">→</span></a>
       </section>}
 
-      {profilesReady && profiles.length > 0 && momentum && <section className="journey-momentum" aria-label="Application momentum">
-        <div className="journey-momentum-week">
-          <div className="journey-momentum-title"><span aria-hidden="true">◷</span><span>This week</span></div>
-          <strong className="journey-momentum-value">{momentum.applied_this_week}<span> / {momentum.weekly_goal}</span></strong>
-          <div className="journey-momentum-track" role="progressbar" aria-label="Weekly application pace"
-            aria-valuemin={0} aria-valuemax={momentum.weekly_goal}
-            aria-valuenow={Math.min(momentum.applied_this_week, momentum.weekly_goal)}
-            aria-valuetext={`${momentum.applied_this_week} of ${momentum.weekly_goal} applications sent this week`}>
-            <span style={{ width: `${weeklyProgress}%` }} />
-          </div>
-          <small>{momentum.applied_this_week >= momentum.weekly_goal ? 'Pace met' : 'applications sent'}</small>
+      {profilesReady && profiles.length > 0 && focusProfileId !== undefined && (!focusLoaded ? <section className="journey-focus skeleton-card skeleton-focus-accent" aria-busy="true" aria-label="Loading today’s focus">
+        <div className="skeleton-row skeleton-row-between">
+          <SkeletonLine width={112} height={17} />
+          <SkeletonPill width={44} height={12} />
         </div>
-        <span className="journey-momentum-divider" aria-hidden="true" />
-        <div className="journey-momentum-streak">
-          <div className="journey-momentum-title"><span aria-hidden="true">✦</span><span>Successful weeks</span></div>
-          <strong className="journey-momentum-value">{momentum.successful_weeks}<span> {momentum.successful_weeks === 1 ? 'week' : 'weeks'}</span></strong>
-          <small>{momentum.successful_weeks ? 'in a row' : 'Your first one starts here'}</small>
-        </div>
-      </section>}
-
-      {profilesReady && focus && focusProfileId !== undefined && <section className="journey-focus" aria-labelledby="journey-focus-heading">
+        <SkeletonLine width={200} height={13} />
+        <SkeletonBlock height={50} radius={10} />
+        <SkeletonBlock height={50} radius={10} />
+      </section> : focus && <section className="journey-focus" aria-labelledby="journey-focus-heading">
         <div className="journey-focus-heading">
           <h2 id="journey-focus-heading">Today’s focus</h2>
           <div className="journey-focus-dots" role="img"
@@ -684,45 +684,80 @@ export default function ApplicationsPage() {
         {!focus.completed && focus.items.length > 0 && <ol className="journey-focus-list">
           {focus.items.map(item => <li key={item.job_id}>
             <a href={focusHref(item, focusProfileId)}>
-              <span className="journey-focus-title">{item.title}</span>
-              <small>{[item.company, item.reason].filter(Boolean).join(' · ')}</small>
+              <span className="journey-focus-item-copy">
+                <span className="journey-focus-title">{item.title}</span>
+                <small>{[item.company, item.reason].filter(Boolean).join(' · ')}</small>
+              </span>
+              {item.documents_ready && <span className="journey-focus-ready">Ready</span>}
             </a>
-            {item.documents_ready && <span className="journey-focus-ready">Ready</span>}
           </li>)}
         </ol>}
-      </section>}
+      </section>)}
 
-      {profilesReady && profiles.length > 0 && momentum && <section className="journey-rewards" aria-label="Application rewards">
-        <div className="journey-rewards-heading">
-          <h2>Reward timeline</h2>
-          <small>{nextReward ? `Up next · ${nextReward.step} · ${nextReward.reward}` : 'All rewards earned'}</small>
+      {profilesReady && profiles.length > 0 && (!momentumLoaded ? <section className="journey-momentum-panel skeleton-card" aria-busy="true" aria-label="Loading application momentum">
+        <div className="skeleton-grid-2" style={{ width: '100%' }}>
+          <div className="skeleton-stack">
+            <SkeletonLine width={96} height={14} />
+            <SkeletonBlock height={6} radius={999} />
+            <SkeletonLine width={120} height={12} />
+          </div>
+          <div className="skeleton-stack">
+            <SkeletonLine width={118} height={14} />
+            <SkeletonLine width={104} height={12} />
+          </div>
         </div>
-        <ol ref={rewardTimelineRef} className="journey-reward-timeline" aria-label="Completed rewards and next milestone">
-          {visibleRewardTimeline.map(reward => <li key={reward.id}
-            aria-label={`${reward.step}: ${reward.reward}, ${reward.unlocked ? 'earned' : 'next reward'}`}
-            className={`journey-reward-step ${reward.unlocked ? 'is-complete' : 'is-current'}`}>
-            <span className="journey-reward-node" aria-hidden="true">{reward.unlocked ? '✓' : reward.icon}</span>
-            <span className="journey-reward-copy"><small>{reward.step}</small><strong>{reward.reward}</strong></span>
-            {!reward.unlocked && reward.target !== null && <>
-              <div className="journey-reward-progress" role="progressbar" aria-label={`Progress to ${reward.reward}`}
-                aria-valuemin={0} aria-valuemax={reward.target}
-                aria-valuenow={Math.min(momentum.lifetime_applied, reward.target)}
-                aria-valuetext={reward.progressLabel}>
-                <span style={{ width: `${reward.progress}%` }} />
-              </div>
-              <small className="journey-reward-progress-label">{reward.progressLabel}</small>
-            </>}
-            {!reward.unlocked && reward.target === null && <small className="journey-reward-progress-label">{reward.progressLabel}</small>}
-          </li>)}
-        </ol>
-      </section>}
+      </section> : momentum && <section className="journey-momentum-panel" aria-label="Application momentum">
+        <div className="journey-momentum">
+          <div className="journey-momentum-week">
+            <div className="journey-momentum-title"><span aria-hidden="true">◷</span><span>This week</span></div>
+            <strong className="journey-momentum-value">{momentum.applied_this_week}<span> / {momentum.weekly_goal}</span></strong>
+            <div className="journey-momentum-track" role="progressbar" aria-label="Weekly application pace"
+              aria-valuemin={0} aria-valuemax={momentum.weekly_goal}
+              aria-valuenow={Math.min(momentum.applied_this_week, momentum.weekly_goal)}
+              aria-valuetext={`${momentum.applied_this_week} of ${momentum.weekly_goal} applications sent this week`}>
+              <span style={{ width: `${weeklyProgress}%` }} />
+            </div>
+            <small>{momentum.applied_this_week >= momentum.weekly_goal ? 'Pace met' : 'applications sent'}</small>
+          </div>
+          <span className="journey-momentum-divider" aria-hidden="true" />
+          <div className="journey-momentum-streak">
+            <div className="journey-momentum-title"><span aria-hidden="true">✦</span><span>Successful weeks</span></div>
+            <strong className="journey-momentum-value">{momentum.successful_weeks}<span> {momentum.successful_weeks === 1 ? 'week' : 'weeks'}</span></strong>
+            <small>{momentum.successful_weeks ? 'in a row' : 'Your first one starts here'}</small>
+          </div>
+        </div>
+        <details className="journey-rewards-disclosure">
+          <summary>
+            <span className="journey-rewards-summary-title">Reward timeline</span>
+            <small>{nextReward ? `Up next · ${nextReward.icon} ${nextReward.reward} (${nextReward.progressLabel})` : 'All rewards earned'}</small>
+          </summary>
+          <ol ref={rewardTimelineRef} className="journey-reward-timeline" aria-label="Completed rewards and next milestone">
+            {visibleRewardTimeline.map(reward => <li key={reward.id}
+              aria-label={`${reward.step}: ${reward.reward}, ${reward.unlocked ? 'earned' : 'next reward'}`}
+              className={`journey-reward-step ${reward.unlocked ? 'is-complete' : 'is-current'}`}>
+              <span className="journey-reward-node" aria-hidden="true">{reward.unlocked ? '✓' : reward.icon}</span>
+              <span className="journey-reward-copy"><small>{reward.step}</small><strong>{reward.reward}</strong></span>
+              {!reward.unlocked && reward.target !== null && <>
+                <div className="journey-reward-progress" role="progressbar" aria-label={`Progress to ${reward.reward}`}
+                  aria-valuemin={0} aria-valuemax={reward.target}
+                  aria-valuenow={Math.min(momentum.lifetime_applied, reward.target)}
+                  aria-valuetext={reward.progressLabel}>
+                  <span style={{ width: `${reward.progress}%` }} />
+                </div>
+                <small className="journey-reward-progress-label">{reward.progressLabel}</small>
+              </>}
+              {!reward.unlocked && reward.target === null && <small className="journey-reward-progress-label">{reward.progressLabel}</small>}
+            </li>)}
+          </ol>
+        </details>
+      </section>)}
 
       {profilesReady && profiles.length > 0 && <section id="quest-map" className="quest-map" aria-labelledby="quest-map-heading">
         <div className="quest-map-heading">
           <div><h2 id="quest-map-heading">Choose a checkpoint</h2></div>
           {profiles.length > 1 ? <details className="journey-profile-picker">
-            <summary><span>Profile scope</span><strong>{allProfilesActive ? 'All profiles' : activeProfileIds.length
-              ? `${activeProfileIds.length} selected` : 'None selected'}</strong><span className="journey-profile-adjust">Adjust</span></summary>
+            <summary><span>Profile scope:</span><strong>{allProfilesActive ? 'All profiles' : activeProfileIds.length
+              ? `${activeProfileIds.length} selected` : 'None selected'}</strong></summary>
             <div className="journey-profile-options" role="group" aria-label="Choose profiles">
               <button type="button" disabled={hasSavingJob} className={`application-filter-chip ${allProfilesActive ? 'selected' : ''}`} aria-pressed={allProfilesActive}
                 onClick={selectAllProfiles}>All profiles</button>
@@ -746,7 +781,7 @@ export default function ApplicationsPage() {
               className={`quest-stage quest-${stagePalette[stage]} ${visibleCounts[stage] ? 'has-roles' : 'quiet'} ${statuses.includes(stage) ? 'selected' : ''}`}
               onClick={() => filter(stage)}>
               <span className="quest-stage-top"><span className="quest-stage-number">{String(index + 1).padStart(2, '0')}</span>
-                <span className="quest-stage-count">{countsReady ? visibleCounts[stage] : '—'}</span></span>
+                <span className="quest-stage-count">{countsReady ? visibleCounts[stage] : <SkeletonPill width={22} height={18} />}</span></span>
               <strong>{item.label}</strong>
               <span className="quest-stage-dot" aria-hidden="true" />
             </button>
@@ -767,7 +802,7 @@ export default function ApplicationsPage() {
           </details>
           <button type="button" disabled={hasSavingJob} aria-pressed={statuses.length === 0}
             className={`quest-show-all ${statuses.length === 0 ? 'selected' : ''}`} onClick={() => filter('')}>
-            All roles <span>{countsReady ? trackedCount : '—'}</span>
+            All roles <span>{countsReady ? trackedCount : <SkeletonPill width={24} height={16} />}</span>
           </button>
         </div>
       </section>}
@@ -790,7 +825,7 @@ export default function ApplicationsPage() {
               title={`Tap to sort by ${nextSort.label}`}>Sort: {sortModes[sortIndex].label} <span aria-hidden="true">↻</span></button>
           </div>
         </div>
-        {loadingCurrentPage ? <div className="loading-state"><span className="spinner" /> Loading your roles…</div>
+        {loadingCurrentPage ? <JobCardSkeletonList count={3} label="Loading your roles…" />
           : error ? <div className="empty-state"><p>Matching jobs could not be loaded.</p><button type="button" className="broaden-button" onClick={() => {
             pageCacheRef.current.delete(queryKey)
             setLoading(true)
@@ -801,20 +836,19 @@ export default function ApplicationsPage() {
                 {visibleJobs.map(job => {
                   const key = profileJobKey(job)
                   return <JobFeedCard key={key} job={job} href={cardHref(job)} profileId={job.profileId} profileName={job.profileName}
-                    updatedAt={jobUpdatedAt(job)} disabled={savingKeys.has(key)} saving={savingKeys.has(key)} showStartApplication={false}
+                    showProfileName={activeProfileIds.length > 1}
+                    updatedAt={jobUpdatedAt(job)} disabled={savingKeys.has(key)} saving={savingKeys.has(key)} showStartApplication
                     pendingStatus={pendingStatuses[key]} onAction={onCardAction} onOpenOriginal={onOriginalPost} />
                 })}
               </div> : <div className="journey-empty"><span className="journey-empty-icon" aria-hidden="true">✦</span>
                 <h3>{refreshingMatches ? 'Checking for matching roles' : statuses.length ? 'Nothing here yet' : 'Your next role is out there'}</h3>
-                <a className="journey-empty-link" href="/discover?view=jobs">Find a role <span aria-hidden="true">↗</span></a>
+                <a className="journey-empty-link" href="/discover?view=jobs">Find a role <span aria-hidden="true">→</span></a>
               </div>}
-        <div className="journey-results-footer">
-          <div className="pagination"><button type="button" disabled={!currentPage || pageIndex === 0 || hasSavingJob} onClick={goToPreviousPage}>Previous</button>
-            <span>{currentPage
-              ? `${pageIndex + 1} / ${pageIndex + 1 + Math.ceil(Math.max(0, visibleTotal - offset - visibleJobs.length) / PAGE_SIZE)}`
-              : '— / —'}</span>
-            <button type="button" disabled={!currentPage || hasSavingJob || offset + visibleJobs.length >= visibleTotal} onClick={goToNextPage}>Next</button></div>
-        </div>
+        {currentPage && totalPages > 1 && <div className="journey-results-footer">
+          <div className="pagination"><button type="button" disabled={pageIndex === 0 || hasSavingJob} onClick={goToPreviousPage}>Previous</button>
+            <span>{`${pageIndex + 1} / ${totalPages}`}</span>
+            <button type="button" disabled={hasSavingJob || offset + visibleJobs.length >= visibleTotal} onClick={goToNextPage}>Next</button></div>
+        </div>}
       </section>}
     </main>
   </div>
