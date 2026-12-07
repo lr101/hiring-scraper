@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
+import SiteHeader from './SiteHeader'
 import ChatGPTConnection from './ChatGPTConnection'
+import { ApplyPrepSkeleton, SkeletonBlock, SkeletonLine } from './Skeleton'
 import { selectCVLanguage } from '../../extensions/application-companion/tex-cv.js'
 import { DocumentEditor } from './documents/DocumentEditor'
 import type { CvDocument, Finding } from './documents/types'
@@ -49,23 +51,36 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
   const returnTo = applicationStartLink(jobId, profile?.id)
   const editHref = profile ? `/profile/${profile.id}/edit?return_to=${encodeURIComponent(returnTo)}#profile-cv` : '/profile/new'
 
-  return <div className="app-shell application-workspace"><main className="content application-finish-page">
-    <a className="back-link" href={`/jobs/${jobId}${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ''}`}>← Back to job</a>
-    {error ? <p className="error-banner" role="alert">{error}</p> : !data ? <p role="status">Loading application…</p> : <>
-      <header className="application-finish-heading"><h1>{data.job.company_name}</h1><p>{data.job.title}</p></header>
-      {!profile ? <section className="application-finish-card"><h2>{data.profiles.length ? 'Choose your profile' : 'Add a profile to get started'}</h2>
-        {data.profiles.length ? <label>Application profile<select value={profileId} onChange={event => {
-          const next = event.target.value
-          setProfileId(next)
-          history.replaceState(history.state, '', applicationStartLink(jobId, Number(next)))
-        }}><option value="">Choose a profile</option>{data.profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
-          : <a className="primary-button" href={`/profile/new?return_to=${encodeURIComponent(returnTo)}`}>Create profile</a>}
-      </section> : !profile.cv ? <section className="application-finish-card"><h2>Attach a base CV</h2>
-        <p>Add your CV to {profile.name} to prepare an application.</p>
-        <a className="primary-button" href={editHref}>Attach CV to profile</a>
-      </section> : <Preparation key={`${data.job.id}:${profile.id}`} job={data.job} profile={profile} editHref={editHref} />}
-    </>}
-  </main></div>
+  const postingUrl = data?.job ? applicationPostingURL(data.job.url) : ''
+  const backToJobHref = (() => {
+    const p = new URLSearchParams(window.location.search)
+    if (profileId) p.set('profile_id', profileId)
+    return `/jobs/${jobId}${p.size ? `?${p}` : ''}`
+  })()
+
+  return <div className="app-shell application-workspace">
+    <SiteHeader active="applications" />
+    <main id="main-content" className="content application-finish-page">
+      <div className="detail-top-bar">
+        <a className="back-link" href={backToJobHref}>← Back to job</a>
+        {postingUrl && <a className="settings-inline-link" href={postingUrl} target="_blank" rel="noopener noreferrer">Original post ↗</a>}
+      </div>
+      {error ? <p className="error-banner" role="alert">{error}</p> : !data ? <ApplyPrepSkeleton /> : <>
+        <header className="application-finish-heading"><h1>{data.job.title}</h1><p>{data.job.company_name}</p></header>
+        {!profile ? <section className="application-finish-card"><h2>{data.profiles.length ? 'Choose your profile' : 'Add a profile to get started'}</h2>
+          {data.profiles.length ? <label>Application profile<select value={profileId} onChange={event => {
+            const next = event.target.value
+            setProfileId(next)
+            history.replaceState(history.state, '', applicationStartLink(jobId, Number(next)))
+          }}><option value="">Choose a profile</option>{data.profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+            : <a className="primary-button" href={`/profile/new?return_to=${encodeURIComponent(returnTo)}`}>Create profile</a>}
+        </section> : !profile.cv ? <section className="application-finish-card"><h2>Attach a base CV</h2>
+          <p>Add your CV to {profile.name} to prepare an application.</p>
+          <a className="primary-button" href={editHref}>Attach CV to profile</a>
+        </section> : <Preparation key={`${data.job.id}:${profile.id}`} job={data.job} profile={profile} editHref={editHref} />}
+      </>}
+    </main>
+  </div>
 }
 
 function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; editHref: string }) {
@@ -94,6 +109,7 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
   const taskSettingsLoaded = useRef(false)
   const [refresh, setRefresh] = useState(0)
   const [selectedKind, setSelectedKind] = useState<DocumentKind>()
+  const [versionsOpen, setVersionsOpen] = useState(false)
   const [dismissedOutput, setDismissedOutput] = useState<string[]>([])
   const [form, setForm] = useState(() => readApplicationForm(job.id, profile.id!))
   const [connected, setConnected] = useState(false)
@@ -236,74 +252,131 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
   const retryPrepare = task?.kind === 'prepare' && (task.state === 'failed' || task.state === 'partial' || task.state === 'cancelled')
   const retryMatchesControls = !task?.preparation || (task.preparation.language === language && task.preparation.mode === mode)
 
+  const hasDocuments = Boolean(cv.body || letter.body)
+  const baseNeedsAttention = Boolean(baseError) || (base !== undefined && (!baseBody || base.source !== 'stored'))
+  const showPreparationOpen = !hasDocuments || active || Boolean(actionError) || baseNeedsAttention || task?.state === 'failed' || task?.state === 'partial'
+
+  const preparationBody = <>
+    <div className="preparation-settings">
+      <label>Document language<select value={language} disabled={baseSaving || active || busy || !taskLoaded} onChange={event => {
+        if (baseDirty && !window.confirm('Discard unsaved edits to this base CV?')) return
+        setBaseConflict(false)
+        setBase(undefined)
+        setBaseBody(null)
+        setLanguage(event.target.value as Language)
+      }}><option value="en">English</option><option value="de">Deutsch</option></select></label>
+      <label>Preparation mode<select value={mode} disabled={active || busy || !taskLoaded} onChange={event => setMode(event.target.value as Mode)}>
+        <option value="full">Full (with review)</option><option value="fast">Fast (CV and cover letter)</option>
+      </select></label>
+    </div>
+    {baseError && <p className="preparation-error" role="alert">{baseError}</p>}
+    {!base ? <div className="skeleton-stack" aria-busy="true">
+      {baseError ? <button type="button" onClick={() => setBaseReload(current => current + 1)}>Retry loading base CV</button> : <>
+        <span className="visually-hidden">Loading base CV…</span>
+        <SkeletonBlock height={40} radius={8} />
+      </>}
+    </div>
+      : !baseBody ? <div><ul>{base.errors.map(error => <li key={error}>{error}</li>)}</ul><a href={editHref}>Manage base CVs in your profile</a></div>
+      : <details className="base-cv-review" open={baseOpen} onToggle={event => setBaseOpen(event.currentTarget.open)}>
+        <summary>{base.source === 'imported' ? 'Review imported base CV' : 'Review or edit base CV'}</summary>
+        <p>Radius uses this CV as the source for future applications in this language. Review each editable section before saving.</p>
+        <DocumentEditor value={baseBody} onChange={setBaseBody} photoUrl={photoUrl} readOnly={baseSaving} saving={baseSaving} />
+        <button type="button" disabled={baseSaving || baseConflict || (!baseDirty && base.source === 'stored')} onClick={() => void saveBase()}>
+          {baseSaving ? 'Saving base CV…' : base.source === 'imported' ? 'Confirm and save base CV' : 'Save base CV changes'}
+        </button>
+        {baseConflict && <button type="button" onClick={() => setBaseReload(current => current + 1)}>
+          Discard local edits and reload base CV
+        </button>}
+      </details>}
+    {!!form?.fields.length && <p className="finish-help">{form.fields.length} questions captured by the application companion. Open the employer form to review them.</p>}
+    <div className="preparation-actions">
+      <button type="button" className="primary-button" disabled={!canPrepare} onClick={prepare}>
+        {busy && !active ? 'Starting…' : retryPrepare && retryMatchesControls ? (task?.failed_stage === 'review' ? 'Retry review' : 'Retry preparation') : hasDocuments ? 'Regenerate documents' : 'Prepare documents'}
+      </button>
+      {retryPrepare && !retryMatchesControls && <button type="button" disabled={!task?.preparation || baseDirty || baseSaving}
+        onClick={() => { if (task?.preparation) { setLanguage(task.preparation.language); setMode(task.preparation.mode) } }}>
+        Restore previous preparation settings
+      </button>}
+    </div>
+    {task && (active || task.state === 'failed' || task.state === 'partial' || task.state === 'cancelled') && <PreparationStatus task={task}>
+      {task.state === 'running' && <button type="button" disabled={busy} onClick={() => void taskAction(
+        `${documentsUrl}/task/cancel${query}&task_id=${encodeURIComponent(task.id)}`, {},
+      )}>Cancel {task.kind === 'revise' ? 'revision' : 'preparation'}</button>}
+      {retryRevision && (task.state === 'failed' || task.state === 'cancelled') && <button type="button" disabled={!canRetryRevision}
+        onClick={() => { if (retryVersion !== undefined) revise(retryRevision.document, retryRevision.unit_id, retryRevision.instruction, retryVersion) }}>
+        Retry revision
+      </button>}
+    </PreparationStatus>}
+    {actionError && <p className="preparation-error" role="alert">{actionError}</p>}
+  </>
+
   return <div className="application-preparation-v2">
     {closed && <p className="preparation-warning">This posting is closed or expired. Check the original posting before applying.</p>}
-    <section className="application-finish-card" aria-labelledby="prepare-documents-heading">
-      <h2 id="prepare-documents-heading">Prepare your application</h2>
-      <ChatGPTConnection onChange={setConnected} preparing={active || busy} compact />
-      <div className="preparation-settings">
-        <label>Document language<select value={language} disabled={baseSaving || active || busy || !taskLoaded} onChange={event => {
-          if (baseDirty && !window.confirm('Discard unsaved edits to this base CV?')) return
-          setBaseConflict(false)
-    setBase(undefined)
-          setBaseBody(null)
-          setLanguage(event.target.value as Language)
-        }}><option value="en">English</option><option value="de">Deutsch</option></select></label>
-        <label>Preparation mode<select value={mode} disabled={active || busy || !taskLoaded} onChange={event => setMode(event.target.value as Mode)}>
-          <option value="full">Full (with review)</option><option value="fast">Fast (CV and cover letter)</option>
-        </select></label>
+    {pollError && <p className="preparation-warning" role="status">{pollError}</p>}
+    {!documentsLoaded && !hasDocuments && !active && !actionError ? <section className="application-finish-card preparation-summary-card skeleton-card" aria-busy="true">
+      <span className="visually-hidden">Checking prepared documents…</span>
+      <div className="skeleton-row skeleton-row-between">
+        <div className="skeleton-row">
+          <SkeletonBlock width={160} height={18} radius={6} />
+          <SkeletonBlock width={110} height={22} radius={999} />
+        </div>
+        <SkeletonBlock width={130} height={16} radius={6} />
       </div>
-      {baseError && <p className="preparation-error" role="alert">{baseError}</p>}
-      {cv.body ? null : !base ? <p role="status">{baseError ? <button onClick={() => setBaseReload(current => current + 1)}>Retry loading base CV</button> : 'Loading base CV…'}</p>
-        : !baseBody ? <div><ul>{base.errors.map(error => <li key={error}>{error}</li>)}</ul><a href={editHref}>Manage base CVs in your profile</a></div>
-        : <details className="base-cv-review" open={baseOpen} onToggle={event => setBaseOpen(event.currentTarget.open)}>
-          <summary>{base.source === 'imported' ? 'Review imported base CV' : 'Review or edit base CV'}</summary>
-          <p>Radius uses this CV as the source for future applications in this language. Review each editable section before saving.</p>
-          <DocumentEditor value={baseBody} onChange={setBaseBody} photoUrl={photoUrl} readOnly={baseSaving} saving={baseSaving} />
-          <button type="button" disabled={baseSaving || baseConflict || (!baseDirty && base.source === 'stored')} onClick={() => void saveBase()}>
-            {baseSaving ? 'Saving base CV…' : base.source === 'imported' ? 'Confirm and save base CV' : 'Save base CV changes'}
-          </button>
-          {baseConflict && <button type="button" onClick={() => setBaseReload(current => current + 1)}>
-            Discard local edits and reload base CV
-          </button>}
-        </details>}
-      {!!form?.fields.length && <p className="finish-help">{form.fields.length} questions captured by the application companion. Open the employer form to review them.</p>}
-      <div className="preparation-actions">
-        <button type="button" className="primary-button" disabled={!canPrepare} onClick={prepare}>
-          {busy && !active ? 'Starting…' : retryPrepare && retryMatchesControls ? (task?.failed_stage === 'review' ? 'Retry review' : 'Retry preparation') : 'Prepare documents'}
-        </button>
-        {retryPrepare && !retryMatchesControls && <button type="button" disabled={!task?.preparation || baseDirty || baseSaving}
-          onClick={() => { if (task?.preparation) { setLanguage(task.preparation.language); setMode(task.preparation.mode) } }}>
-          Restore previous preparation settings
-        </button>}
+    </section> : hasDocuments && !showPreparationOpen ? <section className="application-finish-card preparation-summary-card" aria-labelledby="prepare-documents-heading">
+      <details className="preparation-options-disclosure">
+        <summary>
+          <div className="preparation-summary-meta">
+            <h2 id="prepare-documents-heading">Documents prepared</h2>
+            <span className="preparation-summary-pill">{language === 'de' ? 'Deutsch' : 'English'} · {mode === 'fast' ? 'Fast' : 'Full review'}</span>
+            <ChatGPTConnection onChange={setConnected} preparing={active || busy} compact />
+          </div>
+          <span className="preparation-summary-toggle">Options & regenerate</span>
+        </summary>
+        <div className="preparation-options-body">{preparationBody}</div>
+      </details>
+    </section> : <section className="application-finish-card" aria-labelledby="prepare-documents-heading">
+      <div className="preparation-card-head">
+        <h2 id="prepare-documents-heading">Prepare your application</h2>
+        <ChatGPTConnection onChange={setConnected} preparing={active || busy} compact />
       </div>
-      {task && (active || task.state === 'failed' || task.state === 'partial' || task.state === 'cancelled') && <PreparationStatus task={task}>
-        {task.state === 'running' && <button type="button" disabled={busy} onClick={() => void taskAction(
-          `${documentsUrl}/task/cancel${query}&task_id=${encodeURIComponent(task.id)}`, {},
-        )}>Cancel {task.kind === 'revise' ? 'revision' : 'preparation'}</button>}
-        {retryRevision && (task.state === 'failed' || task.state === 'cancelled') && <button type="button" disabled={!canRetryRevision}
-          onClick={() => { if (retryVersion !== undefined) revise(retryRevision.document, retryRevision.unit_id, retryRevision.instruction, retryVersion) }}>
-          Retry revision
-        </button>}
-      </PreparationStatus>}
-      {actionError && <p className="preparation-error" role="alert">{actionError}</p>}
-      {pollError && <p role="status">{pollError}</p>}
-    </section>
+      {preparationBody}
+    </section>}
 
-    {!documentsLoaded && <p role="status">Loading saved documents…</p>}
-    {(cv.body || letter.body) && <section className="application-finish-card" aria-label="Application documents">
-      <div className="preparation-actions" role="tablist" aria-label="Document tabs">
-        {KINDS.map(kind => <button type="button" key={kind} role="tab" id={`application-tab-${kind}`}
-          aria-selected={selected === kind} aria-controls="application-document-panel"
-          tabIndex={selected === kind ? 0 : -1}
-          onClick={() => setSelectedKind(kind)} onKeyDown={event => {
-            const next = event.key === 'Home' ? KINDS[0] : event.key === 'End' ? KINDS[1]
-              : ['ArrowLeft', 'ArrowRight'].includes(event.key) ? KINDS.find(item => item !== kind) : undefined
-            if (!next) return
-            event.preventDefault()
-            setSelectedKind(next)
-            document.getElementById(`application-tab-${next}`)?.focus()
-          }}>{LABELS[kind]}</button>)}
+    {!documentsLoaded && <section className="application-finish-card skeleton-card" aria-busy="true">
+      <span className="visually-hidden">Loading saved documents…</span>
+      <div className="skeleton-row skeleton-row-between">
+        <div className="skeleton-row">
+          <SkeletonBlock width={64} height={36} radius={8} />
+          <SkeletonBlock width={108} height={36} radius={8} />
+        </div>
+        <SkeletonBlock width={120} height={36} radius={8} />
+      </div>
+      <SkeletonLine width="60%" height={14} />
+      <SkeletonBlock height={320} radius={10} />
+    </section>}
+    {hasDocuments && <section className="application-finish-card" aria-label="Application documents">
+      <div className="preparation-doc-header">
+        <div className="preparation-doc-tabs" role="tablist" aria-label="Document tabs">
+          {KINDS.map(kind => <button type="button" key={kind} role="tab" id={`application-tab-${kind}`}
+            aria-selected={selected === kind} aria-controls="application-document-panel"
+            tabIndex={selected === kind ? 0 : -1}
+            onClick={() => { setSelectedKind(kind); setVersionsOpen(false) }} onKeyDown={event => {
+              const next = event.key === 'Home' ? KINDS[0] : event.key === 'End' ? KINDS[1]
+                : ['ArrowLeft', 'ArrowRight'].includes(event.key) ? KINDS.find(item => item !== kind) : undefined
+              if (!next) return
+              event.preventDefault()
+              setSelectedKind(next)
+              setVersionsOpen(false)
+              document.getElementById(`application-tab-${next}`)?.focus()
+            }}>{LABELS[kind]}</button>)}
+        </div>
+        <div className="preparation-doc-header-actions">
+          {currentDraft.body && <button type="button" className="text-button" aria-expanded={versionsOpen}
+            onClick={() => setVersionsOpen(current => !current)}>
+            {versionsOpen ? 'Hide versions' : 'Version history'}
+          </button>}
+          {postingUrl && <a className="settings-inline-link" href="#apply-session-card">Jump to form ↓</a>}
+        </div>
       </div>
       {(cv.draft?.saved.stale_inputs || letter.draft?.saved.stale_inputs) && <div className="preparation-warning" role="status">
         <p>The saved inputs changed after these documents were prepared.</p>
@@ -313,12 +386,10 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
         {currentDraft.body ? <TailoredDocument key={selected} kind={selected} draft={currentDraft} documentsUrl={documentsUrl} query={query}
         photoUrl={photoUrl} canRevise={canRevise} onRevise={revise} task={task} dismissedOutput={dismissedOutput}
         dismissOutput={key => setDismissedOutput(current => [...current, key])}
+        versionsOpen={versionsOpen} onCloseVersions={() => setVersionsOpen(false)}
         refresh={() => setRefresh(current => current + 1)} />
           : <p role="status">{LABELS[selected]} will appear here when it is ready.</p>}
       </div>
-      {postingUrl && <div className="preparation-actions">
-        <a href={postingUrl} target="_blank" rel="noopener noreferrer">Open job posting ↗</a>
-      </div>}
     </section>}
 
     {postingUrl && <ApplySessionPanel profileId={profile.id!} jobId={job.id} connected={connected} closed={closed}
@@ -374,11 +445,13 @@ type TailoredDocumentProps = {
   task: Task | null
   dismissedOutput: string[]
   dismissOutput: (key: string) => void
+  versionsOpen: boolean
+  onCloseVersions: () => void
   refresh: () => void
 }
 
 function TailoredDocument({
-  kind, draft, documentsUrl, query, photoUrl, canRevise, onRevise, task, dismissedOutput, dismissOutput, refresh,
+  kind, draft, documentsUrl, query, photoUrl, canRevise, onRevise, task, dismissedOutput, dismissOutput, versionsOpen, onCloseVersions, refresh,
 }: TailoredDocumentProps) {
   const [versions, setVersions] = useState<Version[]>()
   const [selectedVersion, setSelectedVersion] = useState('')
@@ -393,10 +466,31 @@ function TailoredDocument({
   const downloadController = useRef<AbortController | null>(null)
   useEffect(() => () => downloadController.current?.abort(), [])
 
+  const url = `${documentsUrl}/${kind}`
+  useEffect(() => {
+    if (!versionsOpen) {
+      setVersions(undefined)
+      setSelectedVersion('')
+      return
+    }
+    const controller = new AbortController()
+    setError('')
+    setVersionBusy(true)
+    void applicationRequest<{ versions: Version[] }>(`${url}/versions${query}`, { signal: controller.signal })
+      .then(result => {
+        if (!controller.signal.aborted) {
+          setVersions(result.versions)
+          setSelectedVersion('')
+        }
+      })
+      .catch(reason => { if (!controller.signal.aborted) setError(message(reason)) })
+      .finally(() => { if (!controller.signal.aborted) setVersionBusy(false) })
+    return () => controller.abort()
+  }, [versionsOpen, url, query])
+
   if (!draft.body || !draft.draft) return null
   const { body } = draft
   const { saved } = draft.draft
-  const url = `${documentsUrl}/${kind}`
   const unsettled = draft.dirty || draft.saving || draft.conflict || reverting
   const readOnly = reverting || reloading || Boolean(draft.draft.held)
   const outputKey = `${task?.id}:${kind}`
@@ -423,22 +517,6 @@ function TailoredDocument({
     finally { setReloading(false) }
   }
 
-  async function loadVersions() {
-    if (versions) {
-      setVersions(undefined)
-      return
-    }
-    setError('')
-    setVersionBusy(true)
-    try {
-      const result = await applicationRequest<{ versions: Version[] }>(`${url}/versions${query}`,
-        { signal: AbortSignal.timeout(15000) })
-      setVersions(result.versions)
-      setSelectedVersion('')
-    } catch (reason) { setError(message(reason)) }
-    finally { setVersionBusy(false) }
-  }
-
   async function revertVersion() {
     if (unsettled || !selectedVersion) return
     setError('')
@@ -450,6 +528,7 @@ function TailoredDocument({
       draft.receive(await getLatest())
       setVersions(undefined)
       setSelectedVersion('')
+      onCloseVersions()
     } catch (reason) { setError(message(reason)) }
     finally { setReverting(false); refresh() }
   }
@@ -483,22 +562,21 @@ function TailoredDocument({
   }
 
   return <>
-    <div className="preparation-actions">
-      <button type="button" disabled={versionBusy || reverting} onClick={() => void loadVersions()}>
-        {versions ? 'Close version history' : 'Version history'}
-      </button>
-      {draft.error && <button type="button" disabled={draft.saving} onClick={() => void draft.save()}>Retry save</button>}
-    </div>
-    {versions && <div className="preparation-actions">
-      <label>Restore a previous version<select value={selectedVersion} onChange={event => setSelectedVersion(event.target.value)}>
-        <option value="">Choose a version</option>
-        {versions.filter(item => item.version < saved.version).map(item => <option key={item.version} value={item.version}>
-          Version {item.version} · {new Date(item.created_at).toLocaleString()}
-        </option>)}
-      </select></label>
-      <button type="button" disabled={unsettled || !selectedVersion} onClick={() => void revertVersion()}>
-        {reverting ? 'Restoring…' : 'Restore version'}
-      </button>
+    {draft.error && <div className="preparation-actions">
+      <button type="button" disabled={draft.saving} onClick={() => void draft.save()}>Retry save</button>
+    </div>}
+    {versionsOpen && <div className="preparation-actions preparation-versions-bar">
+      {versionBusy ? <span className="finish-help" role="status">Loading versions…</span> : <>
+        <label>Restore a previous version<select value={selectedVersion} onChange={event => setSelectedVersion(event.target.value)}>
+          <option value="">Choose a version</option>
+          {(versions ?? []).filter(item => item.version < saved.version).map(item => <option key={item.version} value={item.version}>
+            Version {item.version} · {new Date(item.created_at).toLocaleString()}
+          </option>)}
+        </select></label>
+        <button type="button" disabled={unsettled || !selectedVersion} onClick={() => void revertVersion()}>
+          {reverting ? 'Restoring…' : 'Restore version'}
+        </button>
+      </>}
     </div>}
     {draft.conflict && <div className="preparation-warning" role="alert">
       <p>A newer version is saved in Radius. Your local edits are still here.</p>

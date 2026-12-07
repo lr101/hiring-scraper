@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import SiteHeader from './SiteHeader'
 import { elapsedLabel, hasWaitedTooLong } from './progress'
+import { LocationCardsSkeleton, SkeletonBlock, SkeletonLine, SkeletonPill } from './Skeleton'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const apiUrl = (path: string) => `${API_BASE_URL}${path}`
@@ -114,12 +115,15 @@ export default function LocationsPage() {
   const [choices, setChoices] = useState<ResolvedLocation[]>([])
   const [selectedIndex, setSelectedIndex] = useState(0)
   const [loading, setLoading] = useState(true)
+  const [locationsLoaded, setLocationsLoaded] = useState(false)
   const [working, setWorking] = useState(false)
   const [resumingGermanyJobId, setResumingGermanyJobId] = useState<number | null>(null)
   const [cancellingJobId, setCancellingJobId] = useState<number | null>(null)
   const [workerActivityUnavailable, setWorkerActivityUnavailable] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [showAddForm, setShowAddForm] = useState(false)
+  const hasAutoOpenedAddRef = useRef(false)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -139,6 +143,11 @@ export default function LocationsPage() {
     if (!locationResponse.ok || !jobResponse.ok) throw new Error('Could not load saved locations and search progress.')
     const [locationData, jobData] = await Promise.all([locationResponse.json(), jobResponse.json()])
     setLocations(locationData.items)
+    setLocationsLoaded(true)
+    if (!hasAutoOpenedAddRef.current) {
+      hasAutoOpenedAddRef.current = true
+      if (locationData.items.length === 0) setShowAddForm(true)
+    }
     setJobs(jobData.items)
     try {
       if (!workerResponse?.ok) throw new Error('Could not load active worker status.')
@@ -324,6 +333,7 @@ export default function LocationsPage() {
   }
 
   async function deleteLocation(location: ConfiguredLocation) {
+    if (!window.confirm(`Remove ${location.label} from your saved search areas?`)) return
     setError('')
     try {
       const response = await fetch(apiUrl(`/api/v1/locations/${location.id}`), { method: 'DELETE' })
@@ -346,34 +356,37 @@ export default function LocationsPage() {
 
   return <div className="app-shell">
     <SiteHeader active="settings" />
-    <main className="content locations-page">
+    <main id="main-content" className="content locations-page">
+      <a className="back-link" href="/settings#sources">← Back to Settings</a>
       <section className="intro-row">
         <div>
-          <h1>Choose where to search.</h1>
-          <p className="intro-copy">Search all of Germany, a German state, or a local area. We’ll find companies first, then check their websites for open jobs.</p>
+          <h1>Search areas</h1>
+          <p className="intro-copy">Places and schedules Radius uses to find employers and check their hiring pages.</p>
         </div>
-        <div className="snapshot-pill"><span>{locations.length}</span> saved search {locations.length === 1 ? 'area' : 'areas'}</div>
+        <button type="button" className="primary-small-button" onClick={() => setShowAddForm(current => !current)}>
+          {showAddForm ? 'Hide form' : '+ Add area'}
+        </button>
       </section>
 
       {error && <div className="error-banner" role="alert">{error}<button type="button" onClick={() => setError('')}>Dismiss</button></div>}
       {notice && <div className="notice-banner" role="status">{notice}<button type="button" onClick={() => setNotice('')}>Dismiss</button></div>}
 
-      <section className="location-setup-card">
+      {showAddForm && <section className="location-setup-card">
         <div className="section-heading">
-          <div><h2>Add a location</h2></div>
-          <p>Discover employers across Germany and continuously check their hiring pages.</p>
+          <div><h2>Add a search area</h2></div>
+          <p>Search all of Germany, a German state, or a local radius.</p>
         </div>
-        <label className="interval-control">
-          <span className="control-label">Search coverage</span>
-          <select aria-label="Search coverage" value={searchScope}
-            onChange={event => { setSearchScope(event.target.value as 'radius' | 'state' | 'country'); setChoices([]) }}>
-            <option value="country">All of Germany</option>
-            <option value="radius">City or postcode with radius</option>
-            <option value="state">Whole German state</option>
-          </select>
-        </label>
         <form className="location-setup-form" onSubmit={resolveLocation}>
-          {searchScope === 'country' ? <p className="location-setup-note">All 16 states, checked section by section.</p> : searchScope === 'state' ? <label className="location-query-field">
+          <label className="interval-control">
+            <span className="control-label">Search coverage</span>
+            <select aria-label="Search coverage" value={searchScope}
+              onChange={event => { setSearchScope(event.target.value as 'radius' | 'state' | 'country'); setChoices([]) }}>
+              <option value="country">All of Germany</option>
+              <option value="radius">City or postcode with radius</option>
+              <option value="state">Whole German state</option>
+            </select>
+          </label>
+          {searchScope === 'country' ? <p className="location-setup-inline-note">All 16 states, checked section by section.</p> : searchScope === 'state' ? <label className="location-query-field">
             <span className="control-label">German state</span>
             <select aria-label="German state" value={selectedState} onChange={event => setSelectedState(event.target.value)}>
               {states.map(state => <option key={state} value={state}>{state}</option>)}
@@ -396,7 +409,7 @@ export default function LocationsPage() {
           </label>}
           <button className="search-button" type="submit" disabled={working || (searchScope === 'radius' ? query.trim().length < 2 : searchScope === 'state' && !states.length)}>
             {working ? <span className="spinner small" /> : <span aria-hidden="true">⌕</span>}
-            <span>{working ? 'Working…' : searchScope === 'country' ? 'Add Germany and find companies' : searchScope === 'state' ? 'Add state and find companies' : 'Find location'}</span>
+            <span>{working ? 'Working…' : searchScope === 'country' ? 'Add Germany' : searchScope === 'state' ? 'Add state' : 'Find location'}</span>
           </button>
         </form>
         {choices.length > 0 && <div className="location-choice-panel">
@@ -408,15 +421,18 @@ export default function LocationsPage() {
             Add location and find companies
           </button>
         </div>}
-        <p className="location-setup-note">Germany discovery saves progress after each map section. Employers with at least 250 employees or recent job posts are checked daily; others are checked every 3, 7, or 30 days based on relevance. Checks are spread over time, and repeatedly irrelevant pages are parked. Employers without a mapped website enter a separate, paced verification queue when public contact details or configured search are available. Public listings may be incomplete, and a company without a verified website cannot yet receive job checks.</p>
-      </section>
+        <details className="info-disclosure">
+          <summary>How discovery cadence works</summary>
+          <p className="location-setup-note">Germany discovery saves progress after each map section. Employers with at least 250 employees or recent job posts are checked daily; others are checked every 3, 7, or 30 days based on relevance. Local searches filter by work location; Germany and state searches include postings from employers discovered in that area.</p>
+        </details>
+      </section>}
 
       <section className="locations-list-section">
         <div className="section-heading">
-          <div><h2>Saved locations</h2></div>
-          <span className="section-count">{locations.length} {locations.length === 1 ? 'place' : 'places'}</span>
+          <div><h2>Saved search areas</h2></div>
+          <span className="section-count">{loading ? <SkeletonPill width={56} height={16} /> : `${locations.length} ${locations.length === 1 ? 'place' : 'places'}`}</span>
         </div>
-        {loading ? <div className="loading-state"><span className="spinner" /> Loading saved locations…</div>
+        {loading ? <LocationCardsSkeleton count={2} />
           : locations.length ? <div className="configured-locations-grid">
             {locations.map(location => <article className="configured-location-card" key={location.id}>
               <div className="configured-location-top">
@@ -424,46 +440,51 @@ export default function LocationsPage() {
                 <span className={`schedule-state ${location.search_scope === 'country' || location.enabled ? 'is-enabled' : ''}`}>{location.search_scope === 'country' ? germanyInventoryJob ? germanySearchBadge(germanyInventoryJob) : 'Ranked' : location.enabled ? 'Repeats' : 'Paused'}</span>
               </div>
               <h3>{location.city || location.label.split(',')[0]}</h3>
-              <p className="configured-location-label">{location.state || location.postcode || location.label}</p>
+              <p className="configured-location-label">{location.search_scope === 'country' ? 'All 16 states' : (location.state || location.postcode || location.label)}</p>
               <div className="location-card-meta"><span>{location.search_scope === 'country' ? 'All Germany' : location.search_scope === 'state' ? 'Whole state' : `Within ${location.radius_km} km`}</span><span>{location.search_scope === 'country' ? 'Continuous ranked checks' : `Every ${location.interval_days} days`}</span></div>
               <p className="next-run-label">{location.search_scope === 'country' ? 'Company page checks' : 'Next search'} <strong>{location.search_scope === 'country' ? 'Rank based' : location.enabled ? dateTime(location.next_run_at) : 'Paused'}</strong></p>
               {location.search_scope === 'country' && germanyInventoryJob && <p className="country-search-status" role="status"><span className="status-dot" />{germanySearchStatus(germanyInventoryJob)}</p>}
-              <a className="configure-locations-link" href={location.search_scope === 'country' ? `/discover?country=DE&location_key=saved:${location.id}` : location.search_scope === 'state'
-                ? `/discover?state=${encodeURIComponent(location.state || location.label)}&location_key=saved:${location.id}`
-                : `/discover?lat=${location.latitude}&lon=${location.longitude}&radius_km=${location.radius_km}&place=${encodeURIComponent(location.city || location.label)}&location_key=saved:${location.id}`}>
-                View companies and jobs
-              </a>
               <div className="location-card-actions">
-                <button type="button" className="primary-small-button" disabled={working} onClick={() => void runNow(location)}>Search this place now</button>
+                <a className="primary-small-button location-browse-button" href={location.search_scope === 'country' ? `/discover?view=jobs&country=DE&location_key=saved:${location.id}` : location.search_scope === 'state'
+                  ? `/discover?view=jobs&state=${encodeURIComponent(location.state || location.label)}&location_key=saved:${location.id}`
+                  : `/discover?view=jobs&lat=${location.latitude}&lon=${location.longitude}&radius_km=${location.radius_km}&place=${encodeURIComponent(location.city || location.label)}&location_key=saved:${location.id}`}>
+                  View jobs →
+                </a>
+                <button type="button" className="secondary-small-button" disabled={working} onClick={() => void runNow(location)}>Search now</button>
                 {location.search_scope !== 'country' && <button type="button" className="text-button" onClick={() => void updateLocation(location, !location.enabled)}>{location.enabled ? 'Pause' : 'Resume'}</button>}
                 <button type="button" className="text-button text-danger" onClick={() => void deleteLocation(location)}>Remove</button>
               </div>
             </article>)}
-          </div> : <div className="empty-panel"><strong>No saved locations yet</strong><span>Add a city or postcode above to find nearby companies.</span></div>}
+          </div> : !locationsLoaded ? <div className="empty-panel"><strong>Could not load search areas</strong><span>Check your connection and retry.</span><button type="button" className="secondary-small-button" onClick={() => { setError(''); void refresh().catch(reason => setError(reason instanceof Error ? reason.message : 'Could not load locations.')) }}>Retry</button></div> : <div className="empty-panel"><strong>No saved locations yet</strong><span>Add a city, state or Germany above to find nearby companies.</span></div>}
       </section>
-
-      <p className="location-setup-note">Source postings checked includes existing postings and roles at other locations. Local searches filter by work location; Germany and state searches show postings from employers discovered in that area, across all work locations. Expired postings are excluded from results.</p>
 
       <section className="worker-activity-section">
         <div className="section-heading">
           <div><h2>Active workers</h2></div>
-          <span className="refresh-indicator"><span className="status-dot" /> {workerActivityUnavailable ? 'Worker status unavailable' : `${activeWorkers.length} active · updates every few seconds`}</span>
+          <span className="refresh-indicator">{!loading && !workerActivityUnavailable && <span className="status-dot" />} {loading ? 'Checking worker activity…' : workerActivityUnavailable ? 'Worker status unavailable' : `${activeWorkers.length} active · updates every few seconds`}</span>
         </div>
-        {germanyMapProgress && <GermanyMapCoverage progress={germanyMapProgress} states={states}
-          resuming={resumingGermanyJobId === germanyMapProgress.job_id}
-          onResume={jobId => void resumeGermanySearch(jobId)} />}
-        {workerActivityUnavailable ? <div className="empty-activity">Live worker status is temporarily unavailable.</div>
-          : activeWorkers.length ? <div className="active-worker-grid">
-          {activeWorkers.map(worker => <ActiveWorkerCard key={worker.id} worker={worker} />)}
-        </div> : <div className="empty-activity">No discovery worker is running a task right now.</div>}
+        {loading ? <div className="skeleton-stack" style={{ gap: 12 }} aria-busy="true">
+          <SkeletonBlock height={110} radius={12} />
+        </div> : <>
+          {germanyMapProgress && <GermanyMapCoverage progress={germanyMapProgress} states={states}
+            resuming={resumingGermanyJobId === germanyMapProgress.job_id}
+            onResume={jobId => void resumeGermanySearch(jobId)} />}
+          {workerActivityUnavailable ? <div className="empty-activity">Live worker status is temporarily unavailable.</div>
+            : activeWorkers.length ? <div className="active-worker-grid">
+            {activeWorkers.map(worker => <ActiveWorkerCard key={worker.id} worker={worker} />)}
+          </div> : <div className="empty-activity">No discovery worker is running a task right now.</div>}
+        </>}
       </section>
 
       <section className="crawl-activity-section">
         <div className="section-heading">
           <div><h2>Current and upcoming searches</h2></div>
-          <span className="refresh-indicator"><span className="status-dot" /> Updates every few seconds</span>
+          <span className="refresh-indicator">{!loading && <span className="status-dot" />} {loading ? 'Loading schedules…' : 'Updates every few seconds'}</span>
         </div>
-        <div className="activity-grid">
+        {loading ? <div className="activity-grid" aria-busy="true">
+          <article className="activity-column skeleton-card"><SkeletonLine width={140} height={16} /><SkeletonBlock height={92} radius={10} /></article>
+          <article className="activity-column skeleton-card"><SkeletonLine width={110} height={16} /><SkeletonBlock height={92} radius={10} /></article>
+        </div> : <div className="activity-grid">
           <article className="activity-column">
             <div className="activity-column-heading"><h3>Current searches</h3><span>{currentJobs.length + runningSpecialFeeds.length}</span></div>
             {currentJobs.length ? currentJobs.map(job => <JobProgressCard key={job.id} job={job}
@@ -485,20 +506,23 @@ export default function LocationsPage() {
             {unscheduledSpecialFeeds.map(feed => <SpecialFeedRow key={feed.id} feed={feed} />)}
             {!scheduledJobs.length && !comingUpLocations.length && !upcomingSpecialFeeds.length && !unscheduledSpecialFeeds.length && <div className="empty-activity">Nothing is scheduled.</div>}
           </article>
-        </div>
-        {rankedHealth && <section className={`ranked-health ${rankedHealth.overdue || rankedHealth.unscheduled ? 'has-overdue' : ''}`} aria-label="German ranked company check health">
-          <div className="ranked-health-heading"><div><h3>Germany ranked checks</h3><p>{rankedHealthSummary(rankedHealth)}</p></div><strong className={rankedHealth.overdue || rankedHealth.unscheduled ? 'health-late' : 'health-ok'}>{rankedHealth.overdue || rankedHealth.unscheduled ? 'Needs attention' : 'On pace'}</strong></div>
-          <div className="ranked-health-metrics"><div><strong>{rankedHealth.total}</strong><span>companies tracked</span></div><div><strong>{rankedHealth.daily}</strong><span>daily</span></div><div><strong>{rankedHealth.weekly}</strong><span>weekly</span></div><div><strong>{rankedHealth.monthly}</strong><span>monthly</span></div><div><strong>{rankedHealth.other}</strong><span>other cadence</span></div><div><strong>{rankedHealth.due}</strong><span>due now</span></div><div className={rankedHealth.overdue ? 'health-late' : undefined}><strong>{rankedHealth.overdue}</strong><span>overdue &gt;24h</span></div><div><strong>{rankedHealth.unscheduled}</strong><span>no next check</span></div></div>
-        </section>}
+        </div>}
+        {rankedHealth && <details className={`ranked-health ranked-health-disclosure ${rankedHealth.overdue || rankedHealth.unscheduled ? 'has-overdue' : ''}`} open={Boolean(rankedHealth.overdue || rankedHealth.unscheduled)}>
+          <summary className="ranked-health-heading">
+            <div><h3>Germany ranked checks</h3><p>{rankedHealthSummary(rankedHealth)}</p></div>
+            <strong className={rankedHealth.overdue || rankedHealth.unscheduled ? 'health-late' : 'health-ok'}>{rankedHealth.overdue || rankedHealth.unscheduled ? 'Needs attention' : `On pace · ${rankedHealth.total.toLocaleString('en')} tracked`}</strong>
+          </summary>
+          <div className="ranked-health-metrics"><div><strong>{rankedHealth.total.toLocaleString('en')}</strong><span>companies tracked</span></div><div><strong>{rankedHealth.daily.toLocaleString('en')}</strong><span>daily</span></div><div><strong>{rankedHealth.weekly.toLocaleString('en')}</strong><span>weekly</span></div><div><strong>{rankedHealth.monthly.toLocaleString('en')}</strong><span>monthly</span></div><div><strong>{rankedHealth.other.toLocaleString('en')}</strong><span>other cadence</span></div><div><strong>{rankedHealth.due.toLocaleString('en')}</strong><span>due now</span></div><div className={rankedHealth.overdue ? 'health-late' : undefined}><strong>{rankedHealth.overdue.toLocaleString('en')}</strong><span>overdue &gt;24h</span></div><div><strong>{rankedHealth.unscheduled.toLocaleString('en')}</strong><span>no next check</span></div></div>
+        </details>}
       </section>
 
       <section className="recent-crawls-section">
         <div className="section-heading"><div><h2>Recent results</h2></div></div>
-        {recentJobs.length ? <div className="recent-crawl-list">{recentJobs.map(job => <div className="recent-crawl-row" key={job.id}>
+        {loading ? <SkeletonBlock height={62} radius={10} /> : recentJobs.length ? <div className="recent-crawl-list">{recentJobs.map(job => <div className="recent-crawl-row" key={job.id}>
           <span><strong>{job.label}</strong><small>{runStep(job.stage)} · {dateTime(job.created_at)}</small></span>
           <span className={`history-status history-${job.status}`}>{runStatus(job.status)}</span>
-          <span>{job.companies_found} companies · {job.homepages_found} websites</span>
-          <span>{job.jobs_found} jobs found</span>
+          <span>{job.companies_found.toLocaleString('en')} companies · {job.homepages_found.toLocaleString('en')} websites</span>
+          <span>{job.jobs_found.toLocaleString('en')} jobs found</span>
         </div>)}</div> : <div className="empty-activity">Finished searches will appear here.</div>}
       </section>
     </main>
@@ -550,9 +574,9 @@ function GermanyMapCoverage({ progress, states, resuming, onResume }: {
     </div>
     <div className="coverage-metrics">
       <div><strong>{progress.states_completed}<span> / {progress.states_total}</span></strong><small>states completed</small></div>
-      <div><strong>{progress.sections_saved}</strong><small>map sections saved</small></div>
-      <div><strong>{progress.companies_found}</strong><small>companies mapped</small></div>
-      <div><strong>{progress.websites_found}</strong><small>websites found</small></div>
+      <div><strong>{progress.sections_saved.toLocaleString('en')}</strong><small>map sections saved</small></div>
+      <div><strong>{progress.companies_found.toLocaleString('en')}</strong><small>companies mapped</small></div>
+      <div><strong>{progress.websites_found.toLocaleString('en')}</strong><small>websites found</small></div>
     </div>
     <p>{detail}</p>
     {progress.resumable && <button type="button" className="primary-small-button coverage-resume-button"

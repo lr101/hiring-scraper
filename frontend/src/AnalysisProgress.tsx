@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
+import { SettingsTileSkeleton } from './Skeleton'
 
 export type ProgressCounts = {
   done: number; queued: number; retrying: number; failed?: number; skipped?: number; last_hour: number
@@ -120,7 +121,7 @@ export default function AnalysisProgress({ base, profileIds, onProgress }: {
   }, [base, key])
   if (!data) return failed
     ? <MatchingStatusTile status="Unavailable">Matching progress is not available right now. Trying again shortly.</MatchingStatusTile>
-    : <MatchingStatusTile status="Checking…">Loading matching progress…</MatchingStatusTile>
+    : <SettingsTileSkeleton title="Matching" titleId="matching-status-heading" statusText="Checking…" subtitleText="Loading matching progress…" rows={2} />
   const total = (row: ProgressCounts) => row.done + row.queued + row.retrying + (row.failed ?? 0)
   if (!total(data.postings) && !(data.postings.skipped ?? 0) && !total(data.matches)) {
     return <MatchingStatusTile status="Up to date">No open postings to match yet. New jobs are scored as they are found.</MatchingStatusTile>

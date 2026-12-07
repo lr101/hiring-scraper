@@ -5,6 +5,7 @@ import SiteHeader from './SiteHeader'
 import { getThemePreference, setThemePreference } from './theme'
 import type { ThemePreference } from './theme'
 import ChatGPTConnection from './ChatGPTConnection'
+import { SettingsTileSkeleton, SkeletonBlock, SkeletonLine } from './Skeleton'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
@@ -23,8 +24,8 @@ const sections = [
 
 const sourceLinks = [
   { href: '/discover', label: 'Companies & jobs', detail: 'Search the full directory of employers and open roles.' },
-  { href: '/locations', label: 'Search areas', detail: 'Places used to find local jobs.' },
-  { href: '/feeds', label: 'Job feeds', detail: 'Employer websites and other job sources.' },
+  { href: '/locations', label: 'Search areas', detail: 'Places and schedules used to discover employers and local roles.' },
+  { href: '/feeds', label: 'Job feeds', detail: 'Employer career pages, RSS feeds and job-search adapters.' },
 ]
 
 const modelChoices = ['gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
@@ -87,18 +88,21 @@ function UsageTile() {
       .catch(() => { if (!controller.signal.aborted) setFailed(true) })
     return () => controller.abort()
   }, [])
+  if (!usage && !failed) {
+    return <SettingsTileSkeleton title="ChatGPT subscription" titleId="usage-heading" statusText="Checking…" subtitleText="Reading subscription limits…" rows={2} />
+  }
   const weekly = usage?.long_window_minutes ? usage.long_window_minutes >= 10080 ? 'This week' : 'Longer window' : null
   return <section className="usage-tile" aria-labelledby="usage-heading">
     <div className="usage-tile-head">
       <h2 id="usage-heading">ChatGPT subscription</h2>
-      <span>{usage?.connected ? 'Connected' : usage ? 'Not connected' : failed ? 'Unavailable' : 'Checking…'}</span>
+      <span>{usage?.connected ? 'Connected' : usage ? 'Not connected' : 'Unavailable'}</span>
     </div>
     {usage?.connected && usage.available && usage.used_percent != null ? <>
       <UsageMeter label="Next 5 hours" percent={usage.used_percent} resets={usage.resets_at} />
       {weekly && usage.long_used_percent != null && <UsageMeter label={weekly} percent={usage.long_used_percent} resets={usage.long_resets_at} />}
     </> : <p className="usage-tile-empty">
       {usage && !usage.connected ? <>Connect ChatGPT under <a href="#applications">Applications</a> to prepare documents.</>
-        : usage || failed ? 'Usage limits are not available right now.' : 'Reading subscription limits…'}
+        : 'Usage limits are not available right now.'}
     </p>}
   </section>
 }
@@ -132,6 +136,13 @@ function MatchingModel() {
   const options: { value: MatchingStatus['mode']; label: string }[] = [
     { value: 'luna', label: 'GPT-6 Luna' }, { value: 'local', label: 'Local models' },
   ]
+  if (!state && !error) {
+    return <div className="settings-model" aria-busy="true">
+      <span className="visually-hidden">Loading matching model…</span>
+      <SkeletonBlock width={226} height={38} radius={9} />
+      <SkeletonLine width={280} height={12} />
+    </div>
+  }
   return <div className="settings-model">
     <div className="settings-segmented" role="radiogroup" aria-labelledby="matching-model-heading">
       {options.map(option => <button type="button" role="radio" key={option.value} disabled={!state || saving}
@@ -139,8 +150,8 @@ function MatchingModel() {
     </div>
     {state && <p className="settings-note" role="status">
       {state.mode === 'luna'
-        ? state.ready ? 'Luna scores new postings. The llm and llm-reranker containers can stay stopped.' : state.reason
-        : 'The llm and llm-reranker containers score new postings, or your laptop GPU while it is online.'}
+        ? state.ready ? 'Luna scores new postings. Local model containers can stay stopped.' : state.reason
+        : 'Local containers score new postings, or your laptop GPU while it is online.'}
     </p>}
     {error && <p className="settings-error" role="alert">{error}</p>}
     {state?.mode === 'local' && <LaptopGpu />}
@@ -151,15 +162,14 @@ type LaptopServer = { online: boolean; slots: number } | null
 type LaptopGpuStatus = { enabled: boolean; address: string; llm: LaptopServer; reranker: LaptopServer }
 
 function laptopSummary(status: LaptopGpuStatus): string {
-  if (!status.address) return 'Enter the laptop\'s VPN address, download the setup script and run it on the laptop.'
+  if (!status.address) return 'Not configured'
   const llm = status.llm?.online, reranker = status.reranker?.online
   if (!llm && !reranker) {
-    return status.enabled ? 'Laptop offline. The homelab containers score postings until it is back.'
-      : 'Laptop offline. Run "bash radius-laptop-gpu.sh start" on it.'
+    return status.enabled ? 'Offline · homelab containers active' : 'Offline · switched off'
   }
-  const parts = [llm ? `job analysis ${status.llm?.slots} at once` : 'job analysis offline',
-    reranker ? `CV checks ${status.reranker?.slots} at once` : 'CV checks offline']
-  return `${status.enabled ? 'Laptop in use' : 'Laptop ready (switched off here)'}: ${parts.join(', ')}.`
+  const parts = [llm ? `analysis ${status.llm?.slots}x` : 'analysis offline',
+    reranker ? `CV checks ${status.reranker?.slots}x` : 'CV checks offline']
+  return `${status.enabled ? 'Online & active' : 'Online (switched off)'} · ${parts.join(', ')}`
 }
 
 /** Optional laptop GPU in the same VPN; the worker falls back to the homelab when it is offline. */
@@ -196,70 +206,102 @@ function LaptopGpu() {
     finally { setSaving(false) }
   }
   const dirty = status !== null && address.trim() !== status.address
-  return <section className="settings-laptop" aria-labelledby="laptop-gpu-heading">
-    <h3 id="laptop-gpu-heading">Laptop GPU</h3>
-    <label className="settings-check">
-      <input type="checkbox" checked={!!status?.enabled} disabled={!status || saving || !status.address || dirty}
-        onChange={event => void save(event.target.checked, status?.address ?? '')} />
-      Use my laptop's GPU while it is online
-    </label>
-    <form className="settings-inline-form" onSubmit={event => { event.preventDefault(); void save(!!status?.enabled, address) }}>
-      <input aria-label="Laptop VPN address" value={address} disabled={!status || saving} maxLength={253}
-        placeholder="VPN IP, e.g. 100.64.0.7" spellCheck={false} autoCapitalize="off"
-        onChange={event => { setAddress(event.target.value); setError('') }} />
-      <button type="submit" disabled={!status || saving || !dirty}>{saving ? 'Saving…' : 'Save'}</button>
-    </form>
-    {status && <p className="settings-note" role="status">{laptopSummary(status)}</p>}
-    {error && <p className="settings-error" role="alert">{error}</p>}
-    <a className="settings-action" href={`${API}/api/v1/matching-model/laptop-setup.sh`} download="radius-laptop-gpu.sh">
-      Download setup script <Chevron /></a>
-    <p className="settings-note">On the Fedora laptop with the NVIDIA driver: <code>bash radius-laptop-gpu.sh install</code>, then <code>start</code> whenever
-      you want to lend the GPU and <code>stop</code> to free it. Save the address first so the script listens on it.</p>
-  </section>
+  if (!status && !error) {
+    return <div className="settings-laptop-skeleton" aria-busy="true">
+      <span className="visually-hidden">Checking laptop GPU…</span>
+      <SkeletonBlock width={280} height={38} radius={8} />
+    </div>
+  }
+  return <details className="settings-laptop-disclosure">
+    <summary>
+      <span>Laptop GPU (optional)</span>
+      <small>{status ? laptopSummary(status) : 'Unavailable'}</small>
+    </summary>
+    <div className="settings-laptop">
+      <label className="settings-check">
+        <input type="checkbox" checked={!!status?.enabled} disabled={!status || saving || !status.address || dirty}
+          onChange={event => void save(event.target.checked, status?.address ?? '')} />
+        Use my laptop’s GPU while it is online
+      </label>
+      <form className="settings-inline-form" onSubmit={event => { event.preventDefault(); void save(!!status?.enabled, address) }}>
+        <input aria-label="Laptop VPN address" value={address} disabled={!status || saving} maxLength={253}
+          placeholder="VPN IP, e.g. 100.64.0.7" spellCheck={false} autoCapitalize="off"
+          onChange={event => { setAddress(event.target.value); setError('') }} />
+        <button type="submit" disabled={!status || saving || !dirty}>{saving ? 'Saving…' : 'Save'}</button>
+      </form>
+      {error && <p className="settings-error" role="alert">{error}</p>}
+      <a className="settings-action" href={`${API}/api/v1/matching-model/laptop-setup.sh`} download="radius-laptop-gpu.sh">
+        Download setup script <Chevron /></a>
+      <p className="settings-note">On Fedora with NVIDIA: <code>bash radius-laptop-gpu.sh install</code>, then <code>start</code> or <code>stop</code>. Save the VPN address first.</p>
+    </div>
+  </details>
 }
 
 function ApplicationModel({ onSaved }: { onSaved: () => void }) {
   const [choice, setChoice] = useState('')
   const [custom, setCustom] = useState('')
+  const [savedChoice, setSavedChoice] = useState('')
+  const [savedCustom, setSavedCustom] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
-  const [error, setError] = useState('')
+  const [loadError, setLoadError] = useState('')
+  const [saveError, setSaveError] = useState('')
+  const [retryKey, setRetryKey] = useState(0)
 
   useEffect(() => {
     const controller = new AbortController()
+    setLoading(true)
+    setLoadError('')
     fetch(`${API}/api/v1/application-preparation`, { cache: 'no-store', signal: controller.signal })
       .then(response => { if (!response.ok) throw new Error(); return response.json() })
       .then(data => {
         const model = typeof data.model === 'string' ? data.model : null
-        setChoice(model ? (modelChoices.includes(model) ? model : 'custom') : '')
-        setCustom(model && !modelChoices.includes(model) ? model : '')
+        const nextChoice = model ? (modelChoices.includes(model) ? model : 'custom') : ''
+        const nextCustom = model && !modelChoices.includes(model) ? model : ''
+        setChoice(nextChoice)
+        setCustom(nextCustom)
+        setSavedChoice(nextChoice)
+        setSavedCustom(nextCustom)
         setLoading(false)
-      }).catch(() => { if (!controller.signal.aborted) { setError('Could not load the model setting. Reload to try again.'); setLoading(false) } })
+      }).catch(() => { if (!controller.signal.aborted) { setLoadError('Could not load the model setting.'); setLoading(false) } })
     return () => controller.abort()
-  }, [])
+  }, [retryKey])
 
   async function save(next: string, nextCustom = custom) {
     const model = next === 'custom' ? nextCustom.trim() : next
     if (next === 'custom' && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(model)) {
-      setError('Enter a valid model ID.'); setMessage(''); return
+      setSaveError('Enter a valid model ID.'); setMessage(''); return
     }
-    setSaving(true); setError(''); setMessage('')
+    setSaving(true); setSaveError(''); setMessage('')
     try {
       const response = await fetch(`${API}/api/v1/application-preparation/model`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: model || null }),
       })
       const data = await response.json().catch(() => null)
       if (!response.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not save the model.')
+      setSavedChoice(next)
+      setSavedCustom(next === 'custom' ? model : '')
       setMessage('Saved')
       onSaved()
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not save the model.') }
+    } catch (reason) {
+      setChoice(savedChoice)
+      setCustom(savedCustom)
+      setSaveError(reason instanceof Error ? reason.message : 'Could not save the model.')
+    }
     finally { setSaving(false) }
   }
 
+  if (loading) {
+    return <div className="settings-model" aria-busy="true">
+      <span className="visually-hidden">Loading application model…</span>
+      <SkeletonBlock width={220} height={36} radius={8} />
+    </div>
+  }
+
   return <div className="settings-model">
-    <select aria-labelledby="application-model-heading" value={choice} disabled={loading || saving} onChange={event => {
-      setChoice(event.target.value); setMessage(''); setError('')
+    <select aria-labelledby="application-model-heading" value={choice} disabled={saving || Boolean(loadError)} onChange={event => {
+      setChoice(event.target.value); setMessage(''); setSaveError('')
       if (event.target.value !== 'custom') void save(event.target.value)
     }}>
       <option value="">Codex default</option>
@@ -268,11 +310,12 @@ function ApplicationModel({ onSaved }: { onSaved: () => void }) {
     </select>
     {choice === 'custom' && <form className="settings-inline-form" onSubmit={event => { event.preventDefault(); void save('custom') }}>
       <input aria-label="Model ID" value={custom} disabled={saving} maxLength={100} placeholder="model-id"
-        onChange={event => { setCustom(event.target.value); setMessage(''); setError('') }} />
+        onChange={event => { setCustom(event.target.value); setMessage(''); setSaveError('') }} />
       <button type="submit" disabled={saving || !custom.trim()}>{saving ? 'Saving…' : 'Save'}</button>
     </form>}
     {message && <span className="settings-saved" role="status">{message}</span>}
-    {error && <p className="settings-error" role="alert">{error}</p>}
+    {loadError && <p className="settings-error" role="alert">{loadError} <button type="button" className="text-button" onClick={() => setRetryKey(value => value + 1)}>Retry</button></p>}
+    {saveError && <p className="settings-error" role="alert">{saveError}</p>}
   </div>
 }
 
@@ -280,6 +323,7 @@ export default function SettingsPage() {
   const [theme, setTheme] = useState<ThemePreference>(getThemePreference)
   const [modelRevision, setModelRevision] = useState(0)
   const [profileIds, setProfileIds] = useState<number[] | null>(null)
+  const [profilesFailed, setProfilesFailed] = useState(false)
 
   useEffect(() => {
     const controller = new AbortController()
@@ -287,7 +331,7 @@ export default function SettingsPage() {
       .then(response => { if (!response.ok) throw new Error(); return response.json() })
       .then((data: { items?: Array<{ id?: number }> }) => {
         setProfileIds((data.items ?? []).map(item => item.id).filter((id): id is number => typeof id === 'number' && id >= 1))
-      }).catch(() => { if (!controller.signal.aborted) setProfileIds([]) })
+      }).catch(() => { if (!controller.signal.aborted) setProfilesFailed(true) })
     return () => controller.abort()
   }, [])
 
@@ -298,7 +342,7 @@ export default function SettingsPage() {
 
   return <div className="app-shell">
     <SiteHeader active="settings" />
-    <main className="content settings-page">
+    <main id="main-content" className="content settings-page">
       <header className="settings-head">
         <h1>Settings</h1>
         <p>How Radius finds jobs, scores them against your profile and prepares applications.</p>
@@ -311,9 +355,11 @@ export default function SettingsPage() {
       <section className="settings-overview" aria-label="Status">
         {profileIds && profileIds.length > 0
           ? <AnalysisProgress base={API} profileIds={profileIds} />
-          : <MatchingStatusTile status={profileIds ? 'No profile yet' : 'Checking…'}>
-            {profileIds ? <>Create a <a href="/profile">job profile</a> to start matching.</> : 'Loading matching progress…'}
-          </MatchingStatusTile>}
+          : profilesFailed
+            ? <MatchingStatusTile status="Unavailable">Could not load profiles to check matching progress.</MatchingStatusTile>
+            : profileIds
+              ? <MatchingStatusTile status="No profile yet">Create a <a href="/profile">job profile</a> to start matching.</MatchingStatusTile>
+              : <SettingsTileSkeleton title="Matching" titleId="matching-status-heading" statusText="Checking…" subtitleText="Loading matching progress…" rows={2} showLegend />}
         <UsageTile key={modelRevision} />
       </section>
 
@@ -323,7 +369,7 @@ export default function SettingsPage() {
           <a className="settings-action" href="/profile">Manage profiles <Chevron /></a>
         </Row>
         <Row id="matching-model-heading" title="Matching model"
-          help="GPT-6 Luna reads postings and checks your CV through your ChatGPT subscription. The local models need about 6 GB of RAM and can run on a laptop GPU in your VPN. Switching between Luna and local applies to new work; nothing falls back to the other.">
+          help="GPT-6 Luna uses your ChatGPT subscription. Local models run on your server or laptop GPU. Switching applies to new work with no automatic fallback.">
           <MatchingModel />
         </Row>
       </section>
@@ -338,7 +384,7 @@ export default function SettingsPage() {
         </Row>
         <Row title="Chrome companion" help="Fills known details on employer application pages after your click. You always review and submit yourself.">
           <a className="settings-action" href="/downloads/radius-application-companion.zip" download>Download extension <Chevron /></a>
-          <p className="settings-note">Extract the ZIP and load its folder in chrome://extensions with Developer mode on. The ZIP includes full instructions.</p>
+          <p className="settings-note">Extract the ZIP and load its folder in chrome://extensions with Developer mode on.</p>
         </Row>
       </section>
 

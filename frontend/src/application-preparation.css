@@ -1,4 +1,21 @@
 .application-preparation-v2 { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+.preparation-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: 10px; }
+.preparation-card-head h2 { margin: 0; }
+.preparation-summary-card { padding-block: 14px; }
+.preparation-options-disclosure > summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; cursor: pointer; list-style: none; }
+.preparation-options-disclosure > summary::-webkit-details-marker { display: none; }
+.preparation-summary-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.preparation-summary-meta h2 { margin: 0; font-size: 16px; }
+.preparation-summary-pill { display: inline-flex; align-items: center; padding: 3px 10px; border: 1px solid var(--finish-line); border-radius: 999px; background: var(--finish-soft); font-size: 12px; font-weight: 600; color: var(--finish-muted); }
+.preparation-summary-toggle { display: inline-flex; align-items: center; gap: 6px; color: var(--finish-accent, #3c7051); font-size: 13px; font-weight: 600; }
+.preparation-summary-toggle::after { content: '▾'; font-size: 12px; transition: transform 150ms ease; }
+.preparation-options-disclosure[open] .preparation-summary-toggle::after { transform: rotate(180deg); }
+.preparation-options-body { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--finish-line); }
+.preparation-doc-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; margin-bottom: 12px; }
+.preparation-doc-tabs { display: inline-flex; gap: 6px; }
+.preparation-doc-tabs [aria-selected=true] { box-shadow: inset 0 -3px #6d896a; font-weight: 650; }
+.preparation-doc-header-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.preparation-versions-bar { padding: 10px 12px; border: 1px solid var(--finish-line); border-radius: 8px; background: var(--finish-soft); }
 .preparation-settings { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 0 20px; }
 .preparation-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-block: 12px; }
 .preparation-actions [aria-selected=true] { box-shadow: inset 0 -3px #6d896a; }

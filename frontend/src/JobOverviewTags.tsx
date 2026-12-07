@@ -30,7 +30,7 @@ export default function JobOverviewTags({ job }: { job: JobOverview }) {
   const minimumExperience = job.enrichment?.experience_years?.value
   const experienceLabel = minimumExperience == null ? '' :
     `Experience · ${minimumExperience}+ ${minimumExperience === 1 ? 'year' : 'years'}`
-  const tags = [
+  const rawTags = [
     salary ? { key: 'salary', label: `Salary · ${salary}`, kind: 'salary' } : null,
     cleanValue(job.employment_type) ? { key: 'employment-type', label: titleCase(cleanValue(job.employment_type)), kind: '' } : null,
     cleanValue(job.schedule) ? { key: 'schedule', label: titleCase(cleanValue(job.schedule)), kind: '' } : null,
@@ -38,6 +38,14 @@ export default function JobOverviewTags({ job }: { job: JobOverview }) {
     experienceLabel ? { key: 'experience', label: experienceLabel, kind: '' } : null,
     arrangement ? { key: 'work-arrangement', label: arrangement, kind: '' } : null,
   ].filter((tag): tag is { key: string; label: string; kind: string } => tag !== null)
+
+  const seenLabels = new Set<string>()
+  const tags = rawTags.filter(tag => {
+    const normalized = tag.label.trim().toLowerCase()
+    if (seenLabels.has(normalized)) return false
+    seenLabels.add(normalized)
+    return true
+  })
 
   if (!tags.length) return null
 

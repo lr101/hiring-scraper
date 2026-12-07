@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { applicationRequest, jsonRequest, pollDocumentPdf } from './applicationDocuments'
+import { ApplicationHttpError, applicationRequest, jsonRequest, pollDocumentPdf } from './applicationDocuments'
+import { SkeletonBlock } from './Skeleton'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
@@ -39,12 +40,18 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
   profileId: number; jobId: number; connected: boolean; closed: boolean; pdfUrls: string[]
 }) {
   const [session, setSession] = useState<Session | null>(null)
+  const [sessionChecked, setSessionChecked] = useState(false)
   const [log, setLog] = useState<LogEntry[]>([])
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
+  const [pollError, setPollError] = useState('')
+  const [wsState, setWsState] = useState<'connecting' | 'open' | 'reconnecting'>('connecting')
+  const [wsAttempt, setWsAttempt] = useState(0)
   const [instruction, setInstruction] = useState('')
   const [actualSize, setActualSize] = useState(false)
   const canvas = useRef<HTMLCanvasElement>(null)
+  const instructionInput = useRef<HTMLInputElement>(null)
+  const endSessionButton = useRef<HTMLButtonElement>(null)
   const socket = useRef<WebSocket | null>(null)
   const lastSeq = useRef(0)
   const sessionUrl = session ? `${API}/api/v1/apply-sessions/${encodeURIComponent(session.id)}` : ''
@@ -70,7 +77,9 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
         setLog([])
         receive(result.session)
       }
-    }).catch(() => {})
+    }).catch(() => {}).finally(() => {
+      if (!controller.signal.aborted) setSessionChecked(true)
+    })
     return () => controller.abort()
   }, [profileId, jobId, receive])
 
@@ -81,10 +90,19 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
     let stopped = false
     const timer = setInterval(() => {
       void applicationRequest<Session>(`${API}/api/v1/apply-sessions/${encodeURIComponent(id)}?after=${lastSeq.current}`)
-        .then(next => { if (!stopped) receive(next) })
+        .then(next => {
+          if (stopped) return
+          setPollError('')
+          receive(next)
+        })
         .catch(reason => {
           if (stopped) return
-          setSession(current => current && { ...current, state: 'closed', message: message(reason), agent_running: false })
+          if (reason instanceof ApplicationHttpError && (reason.status === 404 || reason.status === 410)) {
+            setPollError('')
+            setSession(current => current && { ...current, state: 'closed', message: message(reason), agent_running: false })
+            return
+          }
+          setPollError('Connection interrupted — trying to reconnect…')
         })
     }, 1000)
     return () => { stopped = true; clearInterval(timer) }
@@ -92,10 +110,17 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
 
   useEffect(() => {
     if (!id || ended) return
+    let active = true
+    let retryTimer: ReturnType<typeof setTimeout> | undefined
+    setWsState(wsAttempt > 0 ? 'reconnecting' : 'connecting')
     const ws = new WebSocket(liveUrl(id))
     ws.binaryType = 'blob'
     socket.current = ws
     let drawing = false
+    ws.onopen = () => {
+      if (!active) return
+      setWsState('open')
+    }
     ws.onmessage = event => {
       if (drawing || !(event.data instanceof Blob)) return
       drawing = true
@@ -109,8 +134,15 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
         image.close()
       }).finally(() => { drawing = false })
     }
-    return () => { ws.close(); socket.current = null }
-  }, [id, ended])
+    ws.onclose = () => {
+      if (!active) return
+      setWsState('reconnecting')
+      const delay = Math.min(1500 * (wsAttempt + 1), 5000)
+      retryTimer = setTimeout(() => { if (active) setWsAttempt(current => current + 1) }, delay)
+    }
+    ws.onerror = () => { ws.close() }
+    return () => { active = false; clearTimeout(retryTimer); ws.close(); socket.current = null }
+  }, [id, ended, wsAttempt])
 
   async function start() {
     setError('')
@@ -177,7 +209,7 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
   const uploaded = Math.min(session?.documents.length ?? 0,
     new Set(log.filter(entry => entry.kind === 'upload').map(entry => entry.text.split(': ').slice(1).join(': '))).size)
 
-  return <section className="application-finish-card apply-session" aria-labelledby="apply-session-heading">
+  return <section id="apply-session-card" className="application-finish-card apply-session" aria-labelledby="apply-session-heading">
     <div className="apply-session-head">
       <div>
         <h2 id="apply-session-heading">Fill the application form</h2>
@@ -187,14 +219,18 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
       {session && !ended && <span className={`apply-session-state state-${session.state}`} role="status">{STATE_LABEL[session.state]}</span>}
     </div>
 
-    {(!session || ended) && <div className="preparation-actions">
+    {!sessionChecked ? <div className="preparation-actions" aria-busy="true">
+      <span className="visually-hidden">Checking for an active form session…</span>
+      <SkeletonBlock width={210} height={42} radius={8} />
+    </div> : (!session || ended) && <div className="preparation-actions">
       <button type="button" className="primary-button" disabled={!connected || closed || Boolean(busy)} onClick={() => void start()}>
         {busy || (ended ? 'Start a new session' : 'Fill application with Codex')}
       </button>
-      {!connected && <span className="finish-help">Connect ChatGPT above first.</span>}
+      {!connected && <a className="settings-inline-link" href="/settings#applications">Connect ChatGPT in Settings →</a>}
       {ended && session?.message && <span className="finish-help">{session.message}</span>}
     </div>}
     {error && <p className="preparation-error" role="alert">{error}</p>}
+    {pollError && <p className="preparation-warning" role="status">{pollError}</p>}
 
     {session && !ended && <>
       <div className="apply-session-progress" aria-live="polite">
@@ -206,6 +242,7 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
       <div className="apply-session-browser">
         <div className="apply-session-address">
           <span title={session.page_url}>{session.page_title || session.page_url}</span>
+          {wsState === 'reconnecting' && <span className="finish-help" role="status">Reconnecting live view…</span>}
           <button type="button" aria-pressed={actualSize} onClick={() => setActualSize(current => !current)}>
             {actualSize ? 'Fit to width' : 'Actual size'}
           </button>
@@ -213,10 +250,16 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
         <div className={`apply-session-screen${interactive ? ' is-interactive' : ''}${actualSize ? ' is-actual-size' : ''}`}>
           <canvas ref={canvas} width={session.viewport.width} height={session.viewport.height} tabIndex={interactive ? 0 : -1}
             aria-label="Live view of the employer's application form"
+            aria-describedby={interactive ? 'apply-session-canvas-help' : undefined}
             onClick={event => { if (interactive) { canvas.current?.focus(); send({ type: 'click', ...point(event) }) } }}
             onDoubleClick={event => { if (interactive) send({ type: 'click', double: true, ...point(event) }) }}
             onKeyDown={event => {
               if (!interactive) return
+              if (event.shiftKey && event.key === 'Escape') {
+                event.preventDefault()
+                ;(instructionInput.current ?? endSessionButton.current)?.focus()
+                return
+              }
               const modifier = event.ctrlKey || event.metaKey || event.altKey
               if (modifier && event.key.length === 1) {
                 if (event.key.toLowerCase() === 'v') return // paste arrives as text below
@@ -236,7 +279,7 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
             <button type="button" onClick={() => void action('/takeover')}>Take over</button>
           </div>}
         </div>
-        {interactive && <p className="finish-help">Click into the form to edit it. Type, scroll and paste work as usual.</p>}
+        {interactive && <p id="apply-session-canvas-help" className="finish-help">Click into the form to edit it. Type, scroll and paste work as usual. Press Shift+Esc to move focus past the form view.</p>}
       </div>
 
       {session.state === 'review' && <div className="apply-session-review">
@@ -248,12 +291,12 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
 
       <div className="preparation-actions">
         {!session.agent_running && session.state !== 'starting' && <>
-          <input className="apply-session-instruction" value={instruction} maxLength={1000}
+          <input ref={instructionInput} className="apply-session-instruction" value={instruction} maxLength={1000}
             placeholder="Optional note for Codex, e.g. “I logged in, continue”"
             onChange={event => setInstruction(event.target.value)} />
           <button type="button" onClick={() => { void action('/resume', { instruction }); setInstruction('') }}>Let Codex continue</button>
         </>}
-        <button type="button" onClick={() => { if (window.confirm('Close the browser session? Unsent form data is lost.')) void action('') }}>
+        <button ref={endSessionButton} type="button" onClick={() => { if (window.confirm('Close the browser session? Unsent form data is lost.')) void action('') }}>
           End session
         </button>
       </div>
