@@ -6,6 +6,7 @@ import type { Application, ApplicationStatus, ApplicationSwipeAction } from './a
 import type { Enrichment, ProfileMatch } from './JobEvidence'
 import { profileBoardDefaults, boardLocationParams } from './profile'
 import type { Profile } from './profile'
+import { CompanyRowsSkeleton, JobCardSkeletonList, MetricCardsSkeleton, SkeletonBlock, SkeletonLine, SkeletonPill } from './Skeleton'
 
 type Location = {
   search_scope?: 'radius' | 'state' | 'country'
@@ -221,7 +222,11 @@ export default function DirectoryPage() {
   const [snapshotStale, setSnapshotStale] = useState(false)
   const [snapshotRefreshTick, setSnapshotRefreshTick] = useState(0)
   const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const [setupError, setSetupError] = useState('')
+  const [resultsError, setResultsError] = useState('')
+  const [loadedSummaryKey, setLoadedSummaryKey] = useState('')
+  const [loadedCompanyKey, setLoadedCompanyKey] = useState('')
+  const [loadedJobKey, setLoadedJobKey] = useState('')
   const [trackingError, setTrackingError] = useState('')
   const [trackingNotice, setTrackingNotice] = useState('')
   const [semanticFallback, setSemanticFallback] = useState(false)
@@ -274,7 +279,7 @@ export default function DirectoryPage() {
         setActiveProfileIds([])
       }
       setProfilesReady(true)
-    }).catch(reason => { if (!controller.signal.aborted) { setError(reason.message); setProfilesReady(true) } })
+    }).catch(reason => { if (!controller.signal.aborted) { setSetupError(reason.message); setProfilesReady(true) } })
     return () => controller.abort()
   }, [])
 
@@ -355,7 +360,7 @@ export default function DirectoryPage() {
           }
         }
       } catch (exception) {
-        if (!cancelled) setError(exception instanceof Error ? exception.message : 'Could not load available locations.')
+        if (!cancelled) setSetupError(exception instanceof Error ? exception.message : 'Could not load available locations.')
       } finally {
         if (!cancelled) setLocationsReady(true)
       }
@@ -369,18 +374,20 @@ export default function DirectoryPage() {
       snapshotRefreshPollRef.current = false
       return
     }
-    setError('')
     if (!selectedLocationKey) {
       setCompanies([]); setCompanyTotal(0); setJobs([]); setJobTotal(0)
       setJobTotalIsUpperBound(false)
       setSummary({ companies_in_radius: 0, companies_with_domain: 0, jobs_for_location: 0, remote_jobs_in_result: 0 })
       setJobApplicationCounts(Object.fromEntries(applicationStatuses.map(item => [item.value, 0])) as Record<ApplicationStatus, number>)
+      setLoadedSummaryKey(''); setLoadedCompanyKey(''); setLoadedJobKey('')
       setSnapshotStale(false)
       setSnapshotRefreshTick(0)
       snapshotRefreshPollRef.current = false
       setLoading(false)
       return
     }
+    setResultsError('')
+    const summaryCriteriaKey = locationParams.toString()
     if (!snapshotStaleRef.current) setLoading(true)
     const isSnapshotRefreshPoll = snapshotRefreshPollRef.current
     snapshotRefreshPollRef.current = false
@@ -406,56 +413,93 @@ export default function DirectoryPage() {
     const cachedSnapshot = jobSnapshotRef.current
     if (cachedSnapshot?.criteria === jobSnapshotCriteria) jobParams.set('snapshot_id', cachedSnapshot.id)
     try {
-      const [companyResponse, jobsResponse, summaryResponse] = await Promise.all([
+      const [companySettled, jobsSettled, summarySettled] = await Promise.allSettled([
         refreshOnly ? Promise.resolve(null) : fetch(apiUrl(`/api/v1/companies?${companyParams}`), { signal }),
         fetch(apiUrl(`/api/v1/jobs?${jobParams}`), { signal }),
         refreshOnly ? Promise.resolve(null) : fetch(apiUrl(`/api/v1/summary?${locationParams}`), { signal }),
       ])
-      if (jobsResponse.status === 409 && jobParams.has('snapshot_id')) {
-        jobSnapshotRef.current = null
-        setSnapshotStale(false)
-        setSnapshotRefreshTick(0)
-        setOffset(0)
-        setJobReloadKey(value => value + 1)
-        return
-      }
-      const failedResponse = (companyResponse && !companyResponse.ok) ? companyResponse
-        : !jobsResponse.ok ? jobsResponse
-          : (summaryResponse && !summaryResponse.ok) ? summaryResponse : null
-      if (failedResponse) {
-        const errorBody = await failedResponse.json().catch(() => ({})) as { detail?: unknown }
-        throw new Error(typeof errorBody.detail === 'string' ? errorBody.detail : `Could not load company and job results (error ${failedResponse.status}).`)
-      }
-      const jobPage = await jobsResponse.json() as JobsPage
-      if (!refreshOnly) {
-        const [companyPage, summaryData] = await Promise.all([
-          companyResponse!.json(), summaryResponse!.json(),
-        ])
-        setCompanies(companyPage.items)
-        setCompanyTotal(companyPage.total)
-        setSummary(summaryData)
-        loadedCompanyCriteriaRef.current = companyRefreshCriteria
-        setSemanticFallback(Boolean(requestQuery &&
-          (companyPage.search_mode === 'keyword' || jobPage.search_mode === 'keyword')))
-      }
-      setJobs(jobPage.items)
-      setSnapshotStale(Boolean(jobPage.snapshot_stale))
-      if (jobPage.snapshot_stale) {
-        jobSnapshotRef.current = null
-        setSnapshotRefreshTick(value => value + 1)
+      if (signal.aborted) return
+      const failures: string[] = []
+      let jobSearchMode: string | undefined
+      let companySearchMode: string | undefined
+
+      if (jobsSettled.status === 'fulfilled') {
+        const jobsResponse = jobsSettled.value
+        if (jobsResponse.status === 409 && jobParams.has('snapshot_id')) {
+          jobSnapshotRef.current = null
+          setSnapshotStale(false)
+          setSnapshotRefreshTick(0)
+          setOffset(0)
+          setJobReloadKey(value => value + 1)
+          return
+        }
+        if (jobsResponse.ok) {
+          const jobPage = await jobsResponse.json() as JobsPage
+          jobSearchMode = jobPage.search_mode
+          setJobs(jobPage.items)
+          setSnapshotStale(Boolean(jobPage.snapshot_stale))
+          if (jobPage.snapshot_stale) {
+            jobSnapshotRef.current = null
+            setSnapshotRefreshTick(value => value + 1)
+          } else {
+            setSnapshotRefreshTick(0)
+            jobSnapshotRef.current = jobPage.snapshot_id
+              ? { criteria: jobSnapshotCriteria, id: jobPage.snapshot_id }
+              : null
+          }
+          setJobTotal(jobPage.total)
+          setJobTotalIsUpperBound(Boolean(jobPage.total_is_upper_bound))
+          setJobApplicationCounts(jobPage.application_counts ?? Object.fromEntries(
+            applicationStatuses.map(item => [item.value, 0])) as Record<ApplicationStatus, number>)
+          setLoadedJobKey(summaryCriteriaKey)
+        } else {
+          const errorBody = await jobsResponse.json().catch(() => ({})) as { detail?: unknown }
+          failures.push(typeof errorBody.detail === 'string' ? errorBody.detail : `Could not load job results (error ${jobsResponse.status}).`)
+        }
       } else {
-        setSnapshotRefreshTick(0)
-        jobSnapshotRef.current = jobPage.snapshot_id
-          ? { criteria: jobSnapshotCriteria, id: jobPage.snapshot_id }
-          : null
+        failures.push('Could not load job results.')
       }
-      setJobTotal(jobPage.total)
-      setJobTotalIsUpperBound(Boolean(jobPage.total_is_upper_bound))
-      setJobApplicationCounts(jobPage.application_counts ?? Object.fromEntries(
-        applicationStatuses.map(item => [item.value, 0])) as Record<ApplicationStatus, number>)
+
+      if (!refreshOnly) {
+        if (companySettled.status === 'fulfilled' && companySettled.value) {
+          const companyResponse = companySettled.value
+          if (companyResponse.ok) {
+            const companyPage = await companyResponse.json()
+            companySearchMode = companyPage.search_mode
+            setCompanies(companyPage.items)
+            setCompanyTotal(companyPage.total)
+            loadedCompanyCriteriaRef.current = companyRefreshCriteria
+            setLoadedCompanyKey(summaryCriteriaKey)
+          } else {
+            const errorBody = await companyResponse.json().catch(() => ({})) as { detail?: unknown }
+            failures.push(typeof errorBody.detail === 'string' ? errorBody.detail : `Could not load company results (error ${companyResponse.status}).`)
+          }
+        } else if (companySettled.status === 'rejected') {
+          failures.push('Could not load company results.')
+        }
+
+        if (summarySettled.status === 'fulfilled' && summarySettled.value) {
+          const summaryResponse = summarySettled.value
+          if (summaryResponse.ok) {
+            setSummary(await summaryResponse.json())
+            setLoadedSummaryKey(summaryCriteriaKey)
+          } else {
+            failures.push('Could not load area overview metrics.')
+          }
+        } else if (summarySettled.status === 'rejected') {
+          failures.push('Could not load area overview metrics.')
+        }
+
+        setSemanticFallback(Boolean(requestQuery && (companySearchMode === 'keyword' || jobSearchMode === 'keyword')))
+      }
+
+      if (failures.length > 0) {
+        setResultsError(failures[0])
+        if (snapshotStaleRef.current) setSnapshotRefreshTick(value => value + 1)
+      }
     } catch (exception) {
       if (!signal.aborted) {
-        setError(exception instanceof Error ? exception.message : 'Could not load company and job results.')
+        setResultsError(exception instanceof Error ? exception.message : 'Could not load company and job results.')
         if (snapshotStaleRef.current) setSnapshotRefreshTick(value => value + 1)
       }
     } finally {
@@ -519,8 +563,7 @@ export default function DirectoryPage() {
     else url.searchParams.delete('job_work_style')
     if (jobLocationScope !== 'area') url.searchParams.set('location_scope', jobLocationScope)
     else url.searchParams.delete('location_scope')
-    if (tab !== 'companies') url.searchParams.set('view', tab)
-    else url.searchParams.delete('view')
+    url.searchParams.set('view', tab)
     if (profileId) url.searchParams.set('profile_id', profileId)
     else url.searchParams.delete('profile_id')
     url.searchParams.delete('profile_ids')
@@ -544,7 +587,7 @@ export default function DirectoryPage() {
     profileSelectionToken.current += 1
     setSwipeSavingJobId(null)
     setActiveProfileIds([profile.id])
-    setJobStatusFilter('')
+    if (!overrides.has('job_status')) setJobStatusFilter('')
     setJobs([])
     if (defaults.location) { setLocation(defaults.location); setSelectedLocationKey(`profile:${profile.id}`) }
     else if (selectedLocationKey.startsWith('profile:')) {
@@ -655,31 +698,53 @@ export default function DirectoryPage() {
   const locality = selectedLocationKey ? location.city ?? location.label.split(',')[0] : 'a configured location'
   const selectedScopeLabel = location.search_scope === 'country' ? 'Germany' : locality
 
+  const initialReady = profilesReady && locationsReady
+  const showResultsLoading = !initialReady || loading
+  const currentLocationKeyStr = locationParams.toString()
+  const summaryMatches = Boolean(selectedLocationKey) && loadedSummaryKey === currentLocationKeyStr
+  const companiesMatch = Boolean(selectedLocationKey) && loadedCompanyKey === currentLocationKeyStr
+  const jobsMatch = Boolean(selectedLocationKey) && loadedJobKey === currentLocationKeyStr
+
   return (
     <div className="app-shell">
-      <SiteHeader active="directory" />
+      <SiteHeader active="settings" />
 
-      <main className="content">
+      <main id="main-content" className="content">
+        <a className="back-link" href="/settings#sources">← Back to Settings</a>
         <section className="intro-row">
           <div>
             <h1>Find employers and open roles.</h1>
             <p className="intro-copy">Search career pages and public listings by area, state, or across Germany.</p>
           </div>
-          <div className="snapshot-pill">{selectedLocationKey
-            ? wholeState ? `Across ${selectedScopeLabel}` : `${radius} km around ${locality}`
-            : 'Choose a search area'}</div>
+          <a href="/locations" className="configure-locations-link">Manage search areas <Icon name="arrow" size={15} /></a>
         </section>
 
         <section className="search-card" aria-label="Choose a location">
-          <div className="search-form">
+          {!locationsReady ? <div className="search-form search-form-skeleton" aria-busy="true">
+            <span className="visually-hidden">Loading saved search areas…</span>
+            <div className="skeleton-stack" style={{ flex: 1 }}>
+              <SkeletonLine width={120} height={11} />
+              <SkeletonBlock height={44} radius={10} />
+            </div>
+            <div className="skeleton-stack" style={{ width: 120 }}>
+              <SkeletonLine width={82} height={11} />
+              <SkeletonBlock width={120} height={44} radius={10} />
+            </div>
+          </div> : <div className="search-form">
             <label className="search-location">
               <span className="control-label">Saved search area</span>
               <span className="input-wrap location-select-wrap"><Icon name="pin" size={19} />
-                <select aria-label="Configured locations" value={selectedLocationKey} disabled={!locationsReady || selectableLocationOptions.length === 0}
+                <select aria-label="Configured locations" value={selectedLocationKey} disabled={selectableLocationOptions.length === 0}
                   onChange={event => selectLocation(event.target.value)}>
-                  <option value="" disabled>{locationsReady ? selectableLocationOptions.length ? 'Choose a location' : 'No configured locations' : 'Loading locations…'}</option>
+                  <option value="" disabled>{selectableLocationOptions.length ? 'Choose a location' : 'No configured locations'}</option>
                   {selectableLocationOptions.map(option => <option key={option.key} value={option.key}>
-                    {option.label} · {option.location.search_scope === 'country' ? 'All Germany' : option.location.search_scope === 'state' ? 'Whole state' : `${option.key === selectedLocationKey ? radius : option.radius_km} km`}
+                    {option.location.search_scope === 'country'
+                      ? `${option.label} · All Germany`
+                      : option.location.search_scope === 'state'
+                        ? `${option.label} · Whole state`
+                        : option.key === selectedLocationKey
+                          ? option.label
+                          : `${option.label} · ${option.radius_km} km`}
                   </option>)}
                 </select>
               </span>
@@ -690,51 +755,53 @@ export default function DirectoryPage() {
                 {[...new Set([5, 10, 15, 25, 35, 50, 100, 200, radius])].sort((a,b) => a-b).map(value => <option key={value} value={value}>{value} km</option>)}
               </select>
             </label>}
-            <a href="/locations" className="configure-locations-link">Configure locations <Icon name="arrow" size={15} /></a>
-          </div>
-          <div className="search-footnote"><span><Icon name="globe" size={14} />{selectedLocationKey ? selectedScopeLabel : 'No location selected'}</span><span>{selectedLocationKey ? 'Jobs use their listed work location when available; public sources may be incomplete.' : 'Configure a location to see nearby employers and jobs.'}</span></div>
+          </div>}
         </section>
 
-        {error && <div className="error-banner" role="alert">{error}<button type="button" onClick={() => setError('')}>Dismiss</button></div>}
+        {setupError && <div className="error-banner" role="alert">{setupError}<button type="button" onClick={() => setSetupError('')}>Dismiss</button></div>}
+        {resultsError && <div className="error-banner" role="alert"><span>{resultsError}</span><div className="intro-row-actions"><button type="button" onClick={() => setJobReloadKey(v => v + 1)}>Retry</button><button type="button" onClick={() => setResultsError('')}>Dismiss</button></div></div>}
 
-        {tab === 'companies' && selectedLocationKey && <section className="metrics-grid" aria-label="Search overview">
+        {tab === 'companies' && (!initialReady || (selectedLocationKey && loading)) ? <MetricCardsSkeleton count={4} />
+          : tab === 'companies' && summaryMatches && <section className="metrics-grid" aria-label="Search overview">
           <article className="metric-card metric-primary">
             <span className="metric-icon"><Icon name="building" size={19} /></span>
             <span className="metric-label">Companies in this area</span>
-            <strong>{loading ? '—' : summary.companies_in_radius.toLocaleString('en')}</strong>
+            <strong>{summary.companies_in_radius.toLocaleString('en')}</strong>
             <span className="metric-note">{wholeState ? `Across ${locality}` : `within ${radius} km of ${locality}`}</span>
           </article>
           <article className="metric-card">
             <span className="metric-icon metric-icon-green"><Icon name="globe" size={19} /></span>
             <span className="metric-label">With a website</span>
-            <strong>{loading ? '—' : summary.companies_with_domain.toLocaleString('en')}</strong>
+            <strong>{summary.companies_with_domain.toLocaleString('en')}</strong>
             <span className="metric-note">{wholeState ? 'company websites found in this search area' : 'company websites found nearby'}</span>
           </article>
           <article className="metric-card">
             <span className="metric-icon metric-icon-lilac"><Icon name="briefcase" size={19} /></span>
             <span className="metric-label">{wholeState ? 'Jobs in selected area' : 'Jobs in this area'}</span>
-            <strong>{loading ? '—' : summary.jobs_for_location.toLocaleString('en')}</strong>
+            <strong>{summary.jobs_for_location.toLocaleString('en')}</strong>
             <span className="metric-note">{wholeState ? 'matched by listed work location when available' : `roles within ${radius} km`}</span>
           </article>
-          <article className="metric-card metric-remote">
+          <button type="button" className="metric-card metric-remote metric-card-interactive" onClick={() => { setTab('jobs'); setJobLocationScope('remote'); setOffset(0) }}>
             <span className="metric-icon metric-icon-sand"><Icon name="globe" size={19} /></span>
             <span className="metric-label">Remote roles</span>
-            <strong>{loading ? '—' : summary.remote_jobs_in_result.toLocaleString('en')}</strong>
-            <span className="metric-note">select Remote in the job location filter</span>
-          </article>
+            <strong>{summary.remote_jobs_in_result.toLocaleString('en')}</strong>
+            <span className="metric-note">Browse remote jobs →</span>
+          </button>
         </section>}
 
         <section className="directory-card">
           <div className="directory-header">
             <div>
-              <h2>{!selectedLocationKey
+              <h2>{!locationsReady
                 ? tab === 'jobs' ? 'Jobs' : 'Companies'
-                : tab === 'jobs'
-                  ? jobLocationScope === 'remote' ? 'Remote jobs'
-                    : jobLocationScope === 'area_remote'
-                      ? wholeState ? `Jobs in ${selectedScopeLabel} + remote` : `Jobs near ${locality} + remote`
-                      : wholeState ? `Jobs in ${selectedScopeLabel}` : `Jobs near ${locality}`
-                  : wholeState ? `Companies in ${selectedScopeLabel}` : `Companies near ${locality}`}</h2>
+                : !selectedLocationKey
+                  ? tab === 'jobs' ? 'Jobs' : 'Companies'
+                  : tab === 'jobs'
+                    ? jobLocationScope === 'remote' ? 'Remote jobs'
+                      : jobLocationScope === 'area_remote'
+                        ? wholeState ? `Jobs in ${selectedScopeLabel} + remote` : `Jobs near ${locality} + remote`
+                        : wholeState ? `Jobs in ${selectedScopeLabel}` : `Jobs near ${locality}`
+                    : wholeState ? `Companies in ${selectedScopeLabel}` : `Companies near ${locality}`}</h2>
             </div>
             <label className="table-search"><Icon name="search" size={17} />
               <input aria-label="Search results" value={query} onChange={event => { setQuery(event.target.value); setOffset(0) }} placeholder="Search companies or job text" />
@@ -745,10 +812,10 @@ export default function DirectoryPage() {
           <div className="directory-toolbar">
             <div className="tabs" role="tablist" aria-label="Results type">
               <button role="tab" aria-selected={tab === 'companies'} className={tab === 'companies' ? 'active' : ''} onClick={() => { setTab('companies'); setOffset(0) }}>
-                Companies <span>{companyTotal.toLocaleString('en')}</span>
+                Companies <span>{showResultsLoading ? <SkeletonPill width={24} height={16} /> : companiesMatch ? companyTotal.toLocaleString('en') : '—'}</span>
               </button>
               <button role="tab" aria-selected={tab === 'jobs'} className={tab === 'jobs' ? 'active' : ''} onClick={() => { setTab('jobs'); setOffset(0) }}>
-                Jobs <span>{jobTotal.toLocaleString('en')}</span>
+                Jobs <span>{showResultsLoading ? <SkeletonPill width={24} height={16} /> : jobsMatch ? jobTotal.toLocaleString('en') : '—'}</span>
               </button>
             </div>
             <div className="directory-tools">
@@ -770,15 +837,19 @@ export default function DirectoryPage() {
                     <option value="name">Name A–Z</option>
                   </select>
                 </label>}
-              </> : null}
-              <div className="result-context"><span className="context-dot" /> {wholeState ? `${selectedScopeLabel} · ${tab === 'jobs' ? 'work location' : 'company location'}` : tab === 'jobs' ? jobLocationScope === 'remote' ? 'Remote roles only' : jobLocationScope === 'area_remote' ? `${locality} + remote` : `${locality} · ${radius} km` : `Company websites · ${radius} km`}</div>
+              </> : !requestQuery && <button type="button" className="application-sort-cycle job-feed-sort" onClick={cycleJobSort}
+                aria-label={`Sort by ${jobSortModes.find(item => item.value === jobSort)?.label}. Tap to switch to ${jobSortModes[(jobSortModes.findIndex(item => item.value === jobSort) + 1) % jobSortModes.length].label}.`}
+                title="Tap to change sort order">Sort: {jobSortModes.find(item => item.value === jobSort)?.label} <span aria-hidden="true">↻</span></button>}
             </div>
           </div>
 
           {tab === 'jobs' && <section className="job-feed-filters" aria-label="Filter job results">
-            {profiles.length > 0 && <div className="job-feed-filter-row" role="group" aria-label="Choose application profile">
-              <label className="job-feed-filter-label" htmlFor="search-profile">Profile context</label>
-              <div className="job-feed-chip-list">
+            <div className="job-feed-filter-bar">
+              {!profilesReady ? <div className="discover-inline-filter" aria-hidden="true">
+                <span>Profile</span>
+                <SkeletonPill width={136} height={24} />
+              </div> : profiles.length > 0 && <label className="discover-inline-filter" htmlFor="search-profile">
+                <span>Profile</span>
                 <select id="search-profile" aria-label="Profile for saved area and application tracking" value={profileId}
                   className="application-profile-context"
                   onChange={event => selectSearchProfile(event.target.value)}>
@@ -789,67 +860,72 @@ export default function DirectoryPage() {
                     return <option key={profile.id} value={profile.id}>{profile.name} · {areaLabel}</option>
                   })}
                 </select>
-                {profileId && <a className="job-feed-inline-link" href="/profile">Edit profiles</a>}
+              </label>}
+              <div className="job-feed-filter-group" role="group" aria-label="Filter by job location">
+                <span className="job-feed-filter-label">Location</span>
+                <div className="job-feed-chip-list">
+                  {([
+                    ['area', wholeState ? 'In scope' : 'Area'],
+                    ['remote', 'Remote'],
+                    ['area_remote', wholeState ? 'Scope + remote' : 'Area + remote'],
+                  ] as [JobLocationScope, string][]).map(([value, label]) => <button type="button" key={value}
+                    className={`application-filter-chip ${jobLocationScope === value ? 'selected' : ''}`}
+                    aria-pressed={jobLocationScope === value} onClick={() => { setJobLocationScope(value); setOffset(0) }}>{label}</button>)}
+                </div>
               </div>
-            </div>}
-            {activeProfileIds.length > 0 && <div className="job-feed-filter-row" role="group" aria-label="Filter by application stage">
-              <span className="job-feed-filter-label">Stage</span><div className="job-feed-chip-list">
+              <div className="job-feed-filter-group" role="group" aria-label="Posting status">
+                <span className="job-feed-filter-label">Posting</span>
+                <div className="job-feed-chip-list">
+                  {(['open', 'closed', 'all'] as const).map(value => <button type="button" key={value}
+                    className={`application-filter-chip ${postingStatus === value ? 'selected' : ''}`}
+                    aria-pressed={postingStatus === value} onClick={() => { setPostingStatus(value); setOffset(0) }}>
+                    {value === 'open' ? 'Open' : value === 'closed' ? 'Closed' : 'All'}
+                  </button>)}
+                </div>
+              </div>
+              <div className="job-feed-filter-group" role="group" aria-label="Work style">
+                <span className="job-feed-filter-label">Work style</span>
+                <div className="job-feed-chip-list">
+                  {([
+                    ['all', 'Any'],
+                    ['hybrid', 'Hybrid'],
+                    ['onsite', 'On-site'],
+                  ] as [JobWorkStyleFilter, string][]).map(([value, label]) => <button type="button" key={value}
+                    className={`application-filter-chip ${jobWorkStyle === value ? 'selected' : ''}`}
+                    aria-pressed={jobWorkStyle === value} onClick={() => { setJobWorkStyle(value); setOffset(0) }}>{label}</button>)}
+                </div>
+              </div>
+            </div>
+            {activeProfileIds.length > 0 && <details className="discover-stage-filter" open={Boolean(jobStatusFilter)}>
+              <summary>
+                <span>Journey stage filter</span>
+                {jobStatusFilter && <strong>{applicationStatusLabel(jobStatusFilter)}</strong>}
+              </summary>
+              <div className="job-feed-chip-list" role="group" aria-label="Filter by application stage">
                 <button type="button" className={`application-filter-chip ${jobStatusFilter === '' ? 'selected' : ''}`}
-                  aria-pressed={jobStatusFilter === ''} onClick={() => { setJobStatusFilter(''); setOffset(0) }}>All <span>{allMatchingStages}</span></button>
+                  aria-pressed={jobStatusFilter === ''} onClick={() => { setJobStatusFilter(''); setOffset(0) }}>All <span>{showResultsLoading ? '…' : allMatchingStages}</span></button>
                 {applicationStatuses.map(item => <button type="button" key={item.value}
                   className={`application-filter-chip application-status-filter application-${item.value} ${jobStatusFilter === item.value ? 'selected' : ''}`}
                   aria-pressed={jobStatusFilter === item.value} onClick={() => { setJobStatusFilter(current => current === item.value ? '' : item.value); setOffset(0) }}>
-                  {item.label} <span>{jobApplicationCounts[item.value]}</span>
+                  {item.label} <span>{showResultsLoading ? '…' : jobApplicationCounts[item.value]}</span>
                 </button>)}
               </div>
-            </div>}
-            <div className="job-feed-filter-row" role="group" aria-label="Posting status">
-              <span className="job-feed-filter-label">Posting</span><div className="job-feed-chip-list">
-                {(['open', 'closed', 'all'] as const).map(value => <button type="button" key={value}
-                  className={`application-filter-chip ${postingStatus === value ? 'selected' : ''}`}
-                  aria-pressed={postingStatus === value} onClick={() => { setPostingStatus(value); setOffset(0) }}>
-                  {value === 'open' ? 'Open' : value === 'closed' ? 'Closed' : 'All'}
-                </button>)}
-              </div>
-            </div>
-            <div className="job-feed-filter-row" role="group" aria-label="Filter by job location">
-              <span className="job-feed-filter-label">Location</span><div className="job-feed-chip-list">
-                {([
-                  ['area', wholeState ? 'In selected scope' : 'Area'],
-                  ['remote', 'Remote'],
-                  ['area_remote', wholeState ? 'Scope + remote' : 'Area + remote'],
-                ] as [JobLocationScope, string][]).map(([value, label]) => <button type="button" key={value}
-                  className={`application-filter-chip ${jobLocationScope === value ? 'selected' : ''}`}
-                  aria-pressed={jobLocationScope === value} onClick={() => { setJobLocationScope(value); setOffset(0) }}>{label}</button>)}
-              </div>
-            </div>
-            <div className="job-feed-filter-row" role="group" aria-label="More job filters">
-              <span className="job-feed-filter-label">More</span><div className="job-feed-chip-list">
-                {([
-                  ['all', 'Any work style'],
-                  ['hybrid', 'Hybrid'],
-                  ['onsite', 'On-site'],
-                ] as [JobWorkStyleFilter, string][]).map(([value, label]) => <button type="button" key={value}
-                  className={`application-filter-chip ${jobWorkStyle === value ? 'selected' : ''}`}
-                  aria-pressed={jobWorkStyle === value} onClick={() => { setJobWorkStyle(value); setOffset(0) }}>{label}</button>)}
-                {!requestQuery && <button type="button" className="application-sort-cycle job-feed-sort" onClick={cycleJobSort}
-                  aria-label={`Sort by ${jobSortModes.find(item => item.value === jobSort)?.label}. Tap to switch to ${jobSortModes[(jobSortModes.findIndex(item => item.value === jobSort) + 1) % jobSortModes.length].label}.`}
-                  title="Tap to change sort order">Sort: {jobSortModes.find(item => item.value === jobSort)?.label} <span aria-hidden="true">↻</span></button>}
-              </div>
-            </div>
+            </details>}
           </section>}
 
           {trackingError && <div className="tracking-error-note" role="status">{trackingError}<button type="button" onClick={() => setTrackingError('')}>Dismiss</button></div>}
           {trackingNotice && <p className="evidence-note" role="status">{trackingNotice}</p>}
           {semanticFallback && requestQuery && <p className="evidence-note" role="status">Local semantic search is starting. Keyword results are shown until the embedding index is ready.</p>}
-          {tab === 'jobs' && profiles.length > 0 && <p className="evidence-note">Profile context sets the saved area and where application stages are tracked. It does not filter jobs by match score.</p>}
           {snapshotStale && tab === 'jobs' && <p className="evidence-note snapshot-refresh-note" role="status">
             Updating job results in the background.
           </p>}
-          {locationsReady && !selectedLocationKey ? <div className="location-empty-state">
-            <EmptyState title="No configured locations yet" body="Add a search area to see nearby employers and jobs." />
-            <a href="/locations" className="page-link">Configure locations <Icon name="arrow" size={15} /></a>
-          </div> : loading ? <div className="loading-state"><span className="spinner" /> Gathering the latest results…</div> : tab === 'companies' ? (
+          {showResultsLoading ? (tab === 'companies'
+            ? <CompanyRowsSkeleton count={5} label="Loading companies…" />
+            : <JobCardSkeletonList count={3} label="Loading job results…" />)
+            : !selectedLocationKey ? <div className="location-empty-state">
+              <EmptyState title={setupError ? 'Could not load search areas' : 'No configured locations yet'} body={setupError ? 'Check your connection or open search areas to manage locations.' : 'Add a search area to see nearby employers and jobs.'} />
+              <a href="/locations" className="page-link">Manage search areas <Icon name="arrow" size={15} /></a>
+            </div> : tab === 'companies' ? (!companiesMatch ? <div className="empty-state"><strong>Could not load companies for this area</strong><p>{resultsError || 'Try again to refresh company listings.'}</p><button type="button" className="secondary-small-button" onClick={() => setJobReloadKey(v => v + 1)}>Retry</button></div> : (
             <div className="table-scroll mobile-results-scroll">
               <table className="companies-table mobile-results-table">
                 <thead><tr><th>Company</th><th>Website</th><th>Hiring page</th><th>{wholeState ? 'State' : 'Distance'}</th><th /></tr></thead>
@@ -857,21 +933,21 @@ export default function DirectoryPage() {
                   {companies.map(company => <tr key={company.id} onClick={() => { window.location.href = companyHref(company.id) }} className="click-row">
                     <td className="result-primary"><div className="company-cell"><span className="company-monogram">{company.name.slice(0, 1).toUpperCase()}</span><span><strong><a href={companyHref(company.id)} onClick={event => event.stopPropagation()}>{company.name}</a></strong><small>{company.category?.replaceAll('_', ' ') || 'Business type not listed'}</small></span></div></td>
                     <td className="result-secondary"><span className="mobile-field-label">Website</span>{company.domain ? <span className="domain-cell"><a className="domain-link" href={company.website_url ?? '#'} target="_blank" rel="noreferrer" onClick={event => event.stopPropagation()}>{company.domain}<Icon name="external" size={12} /></a><small>{domainMatchLabel(company.domain_match_method)}</small></span> : <span className="muted">Website not found yet</span>}</td>
-                    <td className="result-meta"><span className="mobile-field-label">Hiring status</span><span className={`status-badge ${['jobs_feed_found','jobs_extracted'].includes(company.career_status) ? 'status-success' : company.career_status === 'career_page_found' ? 'status-career' : 'status-muted'}`}><span />{statusLabel(company.career_status)}</span><small title={company.crawl_reason ?? undefined}>{company.crawl_paused ? 'Checks paused' : company.crawl_interval_days === 1 ? 'Checked daily' : `Checked every ${company.crawl_interval_days ?? 7} days`}</small></td>
+                    <td className="result-meta"><span className="mobile-field-label">Hiring status</span><div className="hiring-status-cell"><span className={`status-badge ${['jobs_feed_found','jobs_extracted'].includes(company.career_status) ? 'status-success' : company.career_status === 'career_page_found' ? 'status-career' : 'status-muted'}`}><span />{statusLabel(company.career_status)}</span><small title={company.crawl_reason ?? undefined}>{company.crawl_paused ? 'Checks paused' : company.crawl_interval_days === 1 ? 'Checked daily' : `Checked every ${company.crawl_interval_days ?? 7} days`}</small></div></td>
                     <td className="result-meta"><span className="mobile-field-label">{wholeState ? 'State' : 'Distance'}</span><span className="distance-text"><Icon name="pin" size={14} />{wholeState ? company.state || locality : distanceLabel(company.distance_m)}</span></td>
                     <td className="row-arrow"><Icon name="chevron" size={17} /></td>
                   </tr>)}
                 </tbody>
               </table>
-              {companies.length === 0 && <EmptyState title="No companies listed in this area yet" body="Add this place on the search areas page to find nearby companies and their websites." />}
+              {companies.length === 0 && <EmptyState title={requestQuery || companyFilter !== 'all' ? 'No companies match your filters' : 'No companies listed in this area yet'} body={requestQuery || companyFilter !== 'all' ? 'Try clearing the search query or changing the discovery filter.' : 'Add this place on the search areas page to find nearby companies and their websites.'} />}
             </div>
-          ) : (
+          )) : (!jobsMatch ? <div className="empty-state"><strong>Could not load jobs for this area</strong><p>{resultsError || 'Try again to refresh job listings.'}</p><button type="button" className="secondary-small-button" onClick={() => setJobReloadKey(v => v + 1)}>Retry</button></div> : (
             <div className="job-opportunity-list">
               {visibleJobs.map(job => {
                 const jobHref = new URLSearchParams(window.location.search)
                 if (job.profile_id) jobHref.set('profile_id', String(job.profile_id))
                 return <JobFeedCard key={`${job.profile_id ?? 'all'}:${job.id}`} job={job} href={`/jobs/${job.id}?${jobHref}`}
-                  profileId={job.profile_id} profileName={job.profile_name} updatedAt={job.application?.updated_at ?? job.last_seen_at}
+                  profileId={job.profile_id} profileName={job.profile_name} showProfileName={false} updatedAt={job.application?.updated_at ?? job.last_seen_at}
                   disabled={!job.profile_id || swipeSavingJobId !== null} saving={swipeSavingJobId === job.id}
                   onAction={(_jobId, _profileId, action) => { void changeJobApplication(job, action) }}
                   onOpenOriginal={() => { void trackOpenedPost(job) }} />
@@ -880,12 +956,12 @@ export default function DirectoryPage() {
                 title={snapshotStale ? 'Preparing your job search' : jobStatusFilter ? 'No jobs in this stage' : 'No matching jobs found yet'}
                 body={snapshotStale ? 'The saved area search is being refreshed in the background. Results will appear here automatically.' : jobStatusFilter ? 'Choose another stage or view all jobs in this area.' : jobLocationScope === 'remote' ? 'Try adjusting the location or search text for remote roles.' : jobLocationScope === 'area_remote' ? 'Try adjusting the search text for jobs in this area or remote roles.' : 'Try adjusting the search text for jobs in this area.'} />}
             </div>
-          )}
+          ))}
 
-          <div className="table-footer">
-            <span>Showing <strong>{activeTotal ? offset + 1 : 0}–{Math.min(offset + PAGE_SIZE, activeTotal)}</strong> of {tab === 'jobs' && jobTotalIsUpperBound ? 'up to ' : ''}<strong>{activeTotal.toLocaleString('en')}</strong></span>
-            <div className="pagination"><button type="button" disabled={offset === 0 || loading} onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>Previous</button><span>{pageNumber} / {pageCount}</span><button type="button" disabled={offset + PAGE_SIZE >= activeTotal || loading} onClick={() => setOffset(offset + PAGE_SIZE)}>Next</button></div>
-          </div>
+          {!showResultsLoading && (tab === 'companies' ? companiesMatch : jobsMatch) && activeTotal > 0 && <div className="table-footer">
+            <span>Showing <strong>{offset + 1}–{Math.min(offset + PAGE_SIZE, activeTotal)}</strong> of {tab === 'jobs' && jobTotalIsUpperBound ? 'up to ' : ''}<strong>{activeTotal.toLocaleString('en')}</strong></span>
+            {pageCount > 1 && <div className="pagination"><button type="button" disabled={offset === 0 || loading} onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}>Previous</button><span>{pageNumber} / {pageCount}</span><button type="button" disabled={offset + PAGE_SIZE >= activeTotal || loading} onClick={() => setOffset(offset + PAGE_SIZE)}>Next</button></div>}
+          </div>}
         </section>
 
         <footer className="page-footer"><span>Companies come from public listings; jobs come from public job listings and employer hiring pages.</span><span>Map listings © OpenStreetMap contributors <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">ODbL</a></span></footer>
