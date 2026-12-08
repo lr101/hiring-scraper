@@ -35,7 +35,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from hiring_scraper.auto_apply_sheet import canonicalize_host, is_linkedin_url
 from hiring_scraper.auto_apply_sheet import registrable_domain as sheet_registrable_domain
@@ -661,6 +661,32 @@ def same_origin(url_a: str | None, url_b: str | None) -> bool:
     return bool(a[0] and a[1]) and a == b
 
 
+def canonical_network_url(url: str | None) -> str:
+    """R9-F3: canonical network URL (fragment stripped, scheme/host lowercased, default port omitted)."""
+    raw = str(url or '').strip()
+    if not raw:
+        return ''
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    scheme = (parts.scheme or '').casefold()
+    if scheme not in _DEFAULT_PORTS:
+        return urlunsplit((scheme, parts.netloc, parts.path, parts.query, ''))
+    host = canonicalize_host(parts.hostname)
+    if not host:
+        return ''
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    default_port = _DEFAULT_PORTS.get(scheme)
+    host_part = f'[{host}]' if ':' in host else host
+    netloc = host_part if (port is None or port == default_port) else f'{host_part}:{port}'
+    path = parts.path or '/'
+    return urlunsplit((scheme, netloc, path, parts.query, ''))
+
+
 def post_destination_allowed(url: str | None, reserved_url: str | None) -> bool:
     """Round 5 (2.1): a live non-GET request (or one with a body) may only go to the reserved destination:
     the exact reserved host, or its registrable domain when it is not a multi-tenant ATS."""
@@ -1006,6 +1032,7 @@ class ApplySession:
         self._post_mode = 'no_post'
         self._post_gate_failed = False
         self.first_request_rejected = False
+        self.submission_consumed = False
         self._post_gate_lock: asyncio.Lock | None = None
         self._post_gate_lock_loop: asyncio.AbstractEventLoop | None = None
         self._first_post_check_timeout = FIRST_POST_ELIGIBILITY_TIMEOUT_SECONDS
@@ -1085,9 +1112,10 @@ class ApplySession:
     def _consume_pending_get_form_url(self, url: str) -> bool:
         now = time.monotonic()
         self._pending_get_form_urls = [entry for entry in self._pending_get_form_urls if entry[2] >= now]
+        canon_url = canonical_network_url(url)
         target_origin_path = self._url_origin_path(url)
         for index, (full_url, origin_path, _expires) in enumerate(self._pending_get_form_urls):
-            if url == full_url or target_origin_path == origin_path:
+            if canon_url == canonical_network_url(full_url) or target_origin_path == origin_path:
                 self._pending_get_form_urls.pop(index)
                 return True
         return False
@@ -1107,29 +1135,41 @@ class ApplySession:
             return False
         return still_eligible is True
 
-    async def _ensure_live_post_allowed(self) -> bool:
-        """Round 8 (6): pause the first submitting request in a live session to re-check eligibility."""
+    async def _acquire_live_submission_slot(self, url: str = '', *, is_get_submit: bool = False) -> bool:
+        """Round 8 (6) + Round 10 (R9-F2): enforce one possibly-submitting request per live session.
+
+        The first possibly-submitting request pauses behind the eligibility hold and consumes
+        ``submission_consumed`` before it is forwarded. Any later possibly-submitting request
+        is aborted and ends the session (``uncertain`` if the first may have reached the server,
+        otherwise ``needs_manual``).
+        """
         if not self._can_live_post():
             return False
-        if self._post_mode == 'post_allowed':
-            return True
         loop = asyncio.get_running_loop()
         if self._post_gate_lock is None or self._post_gate_lock_loop is not loop:
             self._post_gate_lock = asyncio.Lock()
             self._post_gate_lock_loop = loop
         async with self._post_gate_lock:
-            if self._post_mode == 'post_allowed':
-                return True
             if self._post_gate_failed:
                 return False
-            passed = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
-            if passed:
+            if self.submission_consumed:
+                self._stop_session('submission_already_consumed', url)
+                return False
+            if self._egress_blocked:
+                return False
+            if self._post_mode != 'post_allowed':
+                passed = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
+                if not passed:
+                    self._post_gate_failed = True
+                    self.first_request_rejected = True
+                    self._stop_session('eligibility_changed')
+                    return False
                 self._post_mode = 'post_allowed'
-                return True
-            self._post_gate_failed = True
-            self.first_request_rejected = True
-            self._stop_session('eligibility_changed')
-            return False
+            self.submission_consumed = True
+            self.non_get_requests += 1
+            if is_get_submit:
+                self._get_form_submissions += 1
+            return True
 
     async def _end_dry_run_get_form(self, reason: str = 'would submit (GET form)') -> dict:
         self._finished = True
@@ -1350,10 +1390,10 @@ class ApplySession:
 
     def _stop_session(self, reason: str, detail: str = '', *, log_code: str | None = None) -> None:
         """End an autonomous session with a fixed reason code: ``needs_manual``, or ``uncertain`` when a
-        non-GET request (or a WebSocket) already left the browser in a live session."""
+        non-GET request (or a WebSocket or consumed submission) already left the browser in a live session."""
         if not self._egress_blocked:
             self._egress_blocked = True
-            left = self.non_get_requests > 0 or self.websockets_left > 0
+            left = self.non_get_requests > 0 or self.websockets_left > 0 or self.submission_consumed
             self.autonomous_outcome = (
                 'uncertain'
                 if (self.autonomous_mode == 'live' and left)
@@ -1479,8 +1519,10 @@ class ApplySession:
         *,
         sensitive: bool = False,
         is_initial_nav: bool = False,
+        is_main_doc: bool = False,
     ) -> None:
-        """C1 + round 5 (2.2/2.3) + round 7 (2): fetch with max_redirects=0 and re-check every hop.
+        """C1 + round 5 (2.2/2.3) + round 7 (2) + round 10 (R9-F1/F2/F3): fetch with max_redirects=0
+        and re-classify and gate every hop before fetching it.
 
         * Subresources (any non-document request) whose redirect hop changes origin are aborted so
           the resource does not load; same-origin hops are followed with the per-hop check.
@@ -1489,6 +1531,9 @@ class ApplySession:
         * ``sensitive`` requests (non-GET, a body, or credentials) are never rewritten into a
           synthetic redirect page: a same-origin 3xx is followed here with the hop check, a
           cross-origin 3xx is aborted and ends the session.
+        * Every hop is classified as possibly submitting (non-GET/body, or post-initial main-frame
+          document navigation with a query string) before checking the reserved destination and the
+          one-submission allowance (``submission_consumed``).
         * Never forward ``Referer``, ``Authorization`` or ``Cookie`` headers from the original
           request to a different origin. Responses over 10 MB are aborted.
         """
@@ -1496,6 +1541,7 @@ class ApplySession:
         original_url = str(getattr(request, 'url', '') or '')
         current_url = original_url
         current_method = (getattr(request, 'method', None) or 'GET').upper()
+        current_has_body = self._request_has_body(request)
         rtype = (getattr(request, 'resource_type', None) or '').casefold()
         is_nav = bool(request.is_navigation_request())
         is_document = is_nav and (not rtype or rtype == 'document')
@@ -1510,7 +1556,7 @@ class ApplySession:
                         'max_redirects': 0,
                         'method': current_method,
                     }
-                    if current_method == 'GET':
+                    if current_method == 'GET' and not current_has_body:
                         fetch_kwargs['post_data'] = b''
                     if not same_origin(current_url, original_url):
                         # Round 7 (2): build cross-origin hop headers fresh — never forward
@@ -1561,15 +1607,37 @@ class ApplySession:
                         await route.abort('blockedbyclient')
                         return
                     next_method = current_method if status in (307, 308) else 'GET'
-                    if next_method != 'GET':
+                    next_has_body = current_has_body if status in (307, 308) else False
+                    # Round 10 (R9-F1, R9-F2): classify each hop as possibly submitting BEFORE
+                    # checking reserved destination and one-submission allowance.
+                    hop_is_non_get = (next_method != 'GET') or next_has_body
+                    hop_is_query_nav = (
+                        not hop_is_non_get
+                        and is_main_doc
+                        and not is_initial_nav
+                        and bool(urlsplit(next_url).query)
+                    )
+                    if hop_is_non_get or hop_is_query_nav:
                         if not self._can_live_post():
+                            if hop_is_query_nav:
+                                self._dry_run_get_form_blocked = True
+                                self._log_guard('dry_run_get_nav_blocked', next_url)
+                                await route.abort('blockedbyclient')
+                                await self._end_dry_run_get_form(reason='would submit (GET navigation)')
+                                return
                             self._dry_run_step_blocked_post = True
                             self._log_guard('dry_run_step_blocked_post', next_url)
                             await route.abort('blockedbyclient')
                             return
-                        if self._post_mode != 'post_allowed' and not await self._ensure_live_post_allowed():
+                        if not post_destination_allowed(next_url, self.start_url):
+                            self._live_blocked_other += 1
+                            await route.abort('blockedbyclient')
+                            self._stop_session('off_destination_submit', next_url)
+                            return
+                        if not await self._acquire_live_submission_slot(next_url, is_get_submit=hop_is_query_nav):
                             await route.abort('blockedbyclient')
                             return
+                        sensitive = True
                     if is_document and next_method == 'GET' and not sensitive:
                         # Fulfill as an HTML redirect preserving Set-Cookie so Chromium issues
                         # the next hop as a fresh navigation that re-enters _route and updates page.url.
@@ -1590,17 +1658,12 @@ class ApplySession:
                             '</body></html>'
                         )
                         if is_initial_nav:
-                            self._pending_initial_redirect_url = next_url
+                            self._pending_initial_redirect_url = canonical_network_url(next_url)
                         await route.fulfill(status=200, headers=fwd_headers, body=body)
                         return
-                    if next_method != 'GET':
-                        if not post_destination_allowed(next_url, self.start_url):
-                            await route.abort('blockedbyclient')
-                            self._stop_session('post_destination_blocked', next_url)
-                            return
-                        self.non_get_requests += 1
                     current_url = next_url
                     current_method = next_method
+                    current_has_body = next_has_body
                     continue
 
                 try:
@@ -1644,12 +1707,19 @@ class ApplySession:
             has_body = self._request_has_body(request)
             method = (getattr(request, 'method', None) or 'GET').upper()
             is_main_doc = self._is_main_frame_document_navigation(request)
+            canon_url = canonical_network_url(url)
             is_initial_nav = False
             if is_main_doc:
                 if not self._initial_navigation_seen:
                     self._initial_navigation_seen = True
-                    is_initial_nav = True
-                elif self._pending_initial_redirect_url is not None and url == self._pending_initial_redirect_url:
+                    if method == 'GET' and not has_body and canon_url == canonical_network_url(self.start_url):
+                        is_initial_nav = True
+                elif (
+                    self._pending_initial_redirect_url is not None
+                    and method == 'GET'
+                    and not has_body
+                    and canon_url == canonical_network_url(self._pending_initial_redirect_url)
+                ):
                     self._pending_initial_redirect_url = None
                     is_initial_nav = True
                 else:
@@ -1660,19 +1730,18 @@ class ApplySession:
                 and request.is_navigation_request()
                 and self._consume_pending_get_form_url(url)
             )
-            # Round 9 (R8-5b): enforce GET restrictions at the network boundary.
-            # Every main-frame document navigation to the reserved destination host after the
-            # initial page load with a non-empty query string is classified as possibly submitting.
+            # Round 9 (R8-5b) + Round 10 (R9-F1): classify "possibly submitting" FIRST, for ANY host,
+            # before applying the reserved-destination check.
             is_query_nav = (
                 method == 'GET'
                 and not has_body
                 and is_main_doc
                 and not is_initial_nav
                 and bool(urlsplit(url).query)
-                and post_destination_allowed(url, self.start_url)
             )
+            possibly_submitting = (method != 'GET') or has_body or is_get_form or is_query_nav
             if not self._can_live_post() and (
-                _is_blocked_dry_run_request(request) or has_body or is_get_form or is_query_nav
+                _is_blocked_dry_run_request(request) or possibly_submitting
             ):
                 if is_query_nav:
                     self._dry_run_get_form_blocked = True
@@ -1697,29 +1766,30 @@ class ApplySession:
             if not url.startswith(('http://', 'https://')):
                 await route.abort('blockedbyclient')
                 return
-            if method != 'GET' or has_body or is_get_form or is_query_nav:
-                # Round 5 (2.1) + Round 9 (R8-5b): live posts and submitting GET navigations go
-                # only to the reserved destination.
+            if possibly_submitting:
+                # Round 10 (R9-F1): apply the reserved-destination check after classification;
+                # an off-destination possibly-submitting request is aborted and ends the session.
                 if not post_destination_allowed(url, self.start_url):
                     self._live_blocked_other += 1
-                    self._log_guard('post_destination_blocked', url)
                     await route.abort('blockedbyclient')
+                    self._stop_session('off_destination_submit', url)
+                    return
+                if self.submission_consumed:
+                    await route.abort('blockedbyclient')
+                    self._stop_session('submission_already_consumed', url)
                     return
                 if (self._agent_active and request.is_navigation_request()
                         and time.monotonic() > self._post_allowed_until):
                     self._log_guard('scripted_submit_blocked', url)
                     await route.abort('blockedbyclient')
                     return
-                # Round 8 (6) + Round 9 (R8-5b): pause the first submitting request in a live session
-                # to re-check eligibility.
-                if self._post_mode != 'post_allowed':
-                    if not await self._ensure_live_post_allowed():
-                        await route.abort('blockedbyclient')
-                        return
-                self.non_get_requests += 1
-                if is_get_form or is_query_nav:
-                    self._get_form_submissions += 1
-                await self._fetch_and_fulfill_autonomous(route, sensitive=True)
+                # Round 8 (6) + Round 10 (R9-F2): eligibility hold and single submission allowance.
+                if not await self._acquire_live_submission_slot(
+                    url, is_get_submit=(is_get_form or is_query_nav),
+                ):
+                    await route.abort('blockedbyclient')
+                    return
+                await self._fetch_and_fulfill_autonomous(route, sensitive=True, is_main_doc=is_main_doc)
                 return
             rtype = (getattr(request, 'resource_type', None) or '').casefold()
             if rtype in _ABORTED_AUTONOMOUS_RESOURCE_TYPES and not request.is_navigation_request():
@@ -1732,6 +1802,7 @@ class ApplySession:
                 route,
                 sensitive=await self._request_has_credentials(request),
                 is_initial_nav=is_initial_nav,
+                is_main_doc=is_main_doc,
             )
             return
 
@@ -2218,12 +2289,11 @@ class ApplySession:
 
         # Re-verify claim ownership right before clicking (A4).
         await self._verify_live_claim()
-        # Round 5 (2.6): re-check eligibility immediately before the click; anything but True means no click.
+        # Round 5 (2.6) + Round 10 (R9-F4): re-check eligibility immediately before the click;
+        # anything but True means no click (and leaves first_request_rejected=False).
         if self._on_before_submit is not None:
             still_eligible = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
             if not still_eligible:
-                if self._post_mode != 'post_allowed':
-                    self.first_request_rejected = True
                 self._submit_called = True
                 self._finished = True
                 self.autonomous_outcome = 'needs_manual'
@@ -2249,23 +2319,24 @@ class ApplySession:
             await locator.click(timeout=6000)
         except Exception:  # noqa: BLE001
             self._finished = True
-            if self.non_get_requests > 0:
-                self.autonomous_outcome = 'uncertain'
-                self.summary = summary or 'Submit click failed or timed out after a request left.'
-                self.autonomous_reason = 'submit_click_error_after_post'
-            else:
-                self.autonomous_outcome = 'transient_error'
-                self.summary = summary or 'Submit click failed before any request left.'
-                self.autonomous_reason = 'submit_click_error'
-            self._log_guard(self.autonomous_reason)
-            await self._capture_screenshot()
+            if not (self._egress_blocked and self.autonomous_outcome is not None):
+                if self.non_get_requests > 0:
+                    self.autonomous_outcome = 'uncertain'
+                    self.summary = summary or 'Submit click failed or timed out after a request left.'
+                    self.autonomous_reason = 'submit_click_error_after_post'
+                else:
+                    self.autonomous_outcome = 'transient_error'
+                    self.summary = summary or 'Submit click failed before any request left.'
+                    self.autonomous_reason = 'submit_click_error'
+                self._log_guard(self.autonomous_reason)
+                await self._capture_screenshot()
             self._agent_active = False
             return {
                 'mode': 'live',
                 'submitted': self.non_get_requests > 0,
                 'confirmed': False,
                 'uncertain': self.autonomous_outcome == 'uncertain',
-                'url': self.page.url,
+                'url': self.page_url,
             }
 
         self.log('click', f'Submitted via "{label}"')
@@ -2284,15 +2355,16 @@ class ApplySession:
             confirmed = detect_submission_confirmation(pre_frame_text, region_pre_url, region_post, region_post_url)
         except Exception:  # noqa: BLE001
             self._finished = True
-            if self.non_get_requests > 0:
-                self.autonomous_outcome = 'uncertain'
-                self.summary = summary or 'Error while checking for a confirmation after submitting.'
-                self.autonomous_reason = 'post_submit_check_error'
-            else:
-                self.autonomous_outcome = 'transient_error'
-                self.summary = summary or 'Error after the submit click with no outgoing request.'
-                self.autonomous_reason = 'post_submit_check_error_no_post'
-            self._log_guard(self.autonomous_reason)
+            if not (self._egress_blocked and self.autonomous_outcome is not None):
+                if self.non_get_requests > 0:
+                    self.autonomous_outcome = 'uncertain'
+                    self.summary = summary or 'Error while checking for a confirmation after submitting.'
+                    self.autonomous_reason = 'post_submit_check_error'
+                else:
+                    self.autonomous_outcome = 'transient_error'
+                    self.summary = summary or 'Error after the submit click with no outgoing request.'
+                    self.autonomous_reason = 'post_submit_check_error_no_post'
+                self._log_guard(self.autonomous_reason)
             self._agent_active = False
             return {
                 'mode': 'live',
@@ -2303,6 +2375,15 @@ class ApplySession:
             }
 
         self._finished = True
+        if self._egress_blocked and self.autonomous_outcome is not None:
+            self._agent_active = False
+            return {
+                'mode': 'live',
+                'submitted': self.non_get_requests > 0,
+                'confirmed': False,
+                'uncertain': self.autonomous_outcome == 'uncertain',
+                'url': self.page_url,
+            }
         if confirmed:
             self.autonomous_outcome = 'sent'
             self.summary = summary or 'Application submitted and confirmation page detected.'

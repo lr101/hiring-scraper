@@ -184,17 +184,23 @@ rows → `job_applications` rows):
 * For live email, the message is built and serialised to bytes (`message.as_bytes(policy=SMTP)`),
   the SMTP connection is opened and authenticated, and `MAIL FROM` and `RCPT TO` run with their
   reply codes checked **before** the authorising transaction starts. A 30 s deadline is computed
-  when `RCPT TO` succeeds: if under 1 s remains, the authorising transaction is not started;
-  otherwise `SET LOCAL lock_timeout` and `SET LOCAL statement_timeout` are set to the remaining
-  time, and `NOOP` right before commit runs with its own socket timeout bounded by the remaining
-  time. On any timeout, the transaction rolls back, Radius sends `RSET` and closes SMTP (best
-  effort), and records a retry with `send_attempted` unchanged (`false`). The authorising
-  transaction's commit/exit sits inside the `data_started = false` pre-DATA region: if an exception
-  occurs there (for example a lost commit acknowledgement), SMTP closes without `DATA` and a new
-  transaction resets the row to `ready` with `send_attempted = false` **only if** it is still
-  `sending` with our `claim_token` (otherwise the commit never happened and the existing retry path
-  applies). After the `sending` commit, the only network call is `server.data(bytes)`; once
-  `data()` has started, any exception or non-250 reply becomes `uncertain`.
+  when `RCPT TO` succeeds. `NOOP` runs **before** opening the authorising transaction (never under
+  the database lock), bounded absolutely by the remaining time: its socket timeout is set to the
+  remaining time, and after it returns Radius checks `monotonic() <= deadline`. `TimeoutError`,
+  `socket.timeout`, and `SMTPServerDisconnected` whose `__cause__`/`__context__` is a timeout all
+  classify as `timeout` (`RSET` best effort, close, retry with `send_attempted = false`). If under
+  1 s remains before the authorising transaction starts, the transaction is not opened; otherwise
+  `SET LOCAL transaction_timeout` is executed as the **first** statement of the authorising
+  transaction (PostgreSQL 17, rounded down in ms, with `lock_timeout` and `statement_timeout` set
+  to the same value as a secondary bound; SQLSTATE `25P04` maps to `timeout` like `55P03`/`57014`).
+  The authorising transaction's commit/exit sits inside the `data_started = false` pre-DATA region,
+  and Radius re-checks the wall clock **after commit, before `DATA`**: if the deadline has passed
+  or a commit exception occurs (for example a lost commit acknowledgement), `DATA` is not called,
+  SMTP closes (`RSET` best effort), and a new transaction resets the row to `ready` with
+  `send_attempted = false` **only if** it is still `sending` with our `claim_token` (otherwise the
+  commit never happened and the existing retry path applies). After the `sending` commit and clock
+  check, the only network call is `server.data(bytes)`; once `data()` has started, any exception or
+  non-250 reply becomes `uncertain`.
 
 * Re-verify `RADIUS_AUTO_APPLY_LIVE=1` (and `RADIUS_AUTO_APPLY_LIVE_FORMS=1` for a form row),
   `settings.enabled`, `settings.mode == 'live'`, and that the row's channel is still allowed.
@@ -225,15 +231,17 @@ terminal `needs_manual`, `failed`, `skipped`, `uncertain`.
   `mode = 'live' AND (state <> 'skipped' OR send_attempted)`. For a live form session, the
   browser counts outgoing non-GET requests:
   * **Confirmation detected** → `sent`.
-  * **The eligibility hold rejected the first submitting request** (carried explicitly as
-    `first_request_rejected` from the session, never inferred from `non_get_requests == 0`) →
-    `needs_manual` (`eligibility_changed`) with `send_attempted` **kept `true`**.
-  * **Zero non-GET requests, zero WebSockets, and not a first-request rejection** → nothing could
-    have been submitted; the row returns to `ready` (retry with backoff) or `needs_manual`,
-    clearing `send_attempted` in the same claim-token-fenced write (the only automatic clearing of
-    `send_attempted`).
-  * **The pre-submit re-check failed** (`eligibility_changed`, no click) → `needs_manual`;
-    `send_attempted` stays set.
+  * **The route eligibility hold rejected the first submitting request** (carried explicitly as
+    `first_request_rejected` from the route hold only, never set by a pre-click refusal and never
+    inferred from `non_get_requests == 0`) → `needs_manual` (`eligibility_changed`) with
+    `send_attempted` **kept `true`**.
+  * **Zero non-GET requests, zero WebSockets, and not a first-request route-hold rejection**
+    (including a pre-click `eligibility_changed` refusal where no click and no request happened) →
+    nothing could have been submitted; the row returns to `ready` (retry with backoff) or
+    `needs_manual`, clearing `send_attempted` in the same claim-token-fenced write (the only
+    automatic clearing of `send_attempted`).
+  * **The pre-submit re-check failed after requests already left** (`eligibility_changed`,
+    `non_get_requests > 0`) → `needs_manual`; `send_attempted` stays set.
   * **The session stopped with nothing submitted, but a WebSocket had left** → `needs_manual`
     with `send_attempted` kept.
   * **Any non-GET request left the browser without clear confirmation** → `uncertain`.
@@ -288,29 +296,40 @@ send boundary.
 Autonomous form sessions reuse `apply_session` inside the worker process (no viewer, no
 WebSocket), while interactive user sessions remain unchanged:
 
-* **Pre-authorisation `no_post`, first-request eligibility gate, and dry-run policy:** every
-  autonomous session — including an authorised live session — starts with posting held (`no_post`).
+* **Pre-authorisation `no_post`, first-request eligibility gate, one-submission allowance, and dry-run policy:** every
+  autonomous session — including an authorised live session — starts with posting held (`no_post`)
+  and `submission_consumed = false`.
   In `dry_run` or unauthorised `no_post`, the browser aborts every non-GET request and every request
   with a body, disables `navigator.sendBeacon` and `navigator.serviceWorker.register`, and blocks
-  service workers (`service_workers='block'`). A blocked request ends dry-run as `stopped at step N
+  service workers (`service_workers='block'`). A blocked non-GET request ends dry-run as `stopped at step N
   (would need to post)` only when it is attributable to advancing the application (a navigation
   request, or a fetch/XHR to the form frame's host or form `action` host within 3 seconds of a click
-  or key press); analytics, beacons, and third-party requests are silently aborted and counted. In
-  an authorised live session, the **first** non-GET request (or possibly-submitting GET navigation)
-  to the reserved destination pauses in the route handler and runs the pre-submit eligibility
-  re-check (a short transaction in E1 lock order on a worker thread with a 10 s timeout): if it
-  passes, posting is unlocked for that session and the request continues; if it fails or times out,
-  the request is aborted, `first_request_rejected` is set, and the session ends as `needs_manual`
-  (`eligibility_changed`) keeping `send_attempted = true`.
-* **Plain-GET submissions (network boundary guarantee + init-script helper):**
-  * **Network-boundary guarantee (`_route`):** every **main-frame navigation** (`document`, main
-    frame) to the reserved destination host after the initial page load whose URL has a non-empty
-    query string is classified as *possibly submitting*. In `dry_run` or unauthorised `no_post`,
-    `_route` aborts it and ends the session as `dry_run_done` (`would submit (GET navigation)`). In
-    live mode, it goes through the same first-request eligibility hold (E1, 10 s), increments
-    `non_get_requests`, and uses sensitive fetch handling. A portal that needs query-string
-    navigations before the real submission therefore ends `needs_manual` in live or `dry_run_done`
-    early; that is accepted.
+  or key press); analytics, beacons, and third-party non-GET subresources are silently aborted and counted. In
+  an authorised live session, **at most one possibly submitting request may be forwarded per
+  session**: the first possibly submitting request to the reserved destination (including an
+  autosave POST) pauses in the route handler to run the pre-submit eligibility re-check (a short
+  transaction in E1 lock order on a worker thread with a 10 s timeout). If it passes,
+  `submission_consumed` is set **before** forwarding and the request continues; if it fails or
+  times out, the request is aborted, `first_request_rejected` is set (only the route hold ever sets
+  this flag), and the session ends as `needs_manual` (`eligibility_changed`) keeping
+  `send_attempted = true`. Any later possibly submitting request — a reload, a replay, a redirect
+  hop to a query URL, or a second POST — is aborted (`submission_already_consumed`), ending
+  `uncertain` if the first request may have reached the server (otherwise `needs_manual`). Portals
+  that require multiple submitting requests (for example autosave + submit, multi-step POSTs, or
+  post-submit query-string redirects) therefore become `needs_manual`/`uncertain`; that is accepted.
+* **Classification before destination check, canonical initial-load exemption, and plain-GET submissions:**
+  * **Network-boundary guarantee (`_route` and every redirect hop):** `_route` decides whether a
+    request is *possibly submitting* **first, for any host** — covering non-GET requests, requests
+    with a body, GET-form submissions, and main-frame document navigations (`document`, main frame)
+    with a non-empty query string after the initial page load. The initial-load / redirect-chain
+    exemption compares **canonical network URLs** (fragment stripped, scheme and host lowercased,
+    default ports `:80`/`:443` normalised). Only **after** classifying does Radius apply the
+    reserved-destination check: a possibly submitting request to any host other than the reserved
+    destination is aborted and never sent — ending `dry_run_done` (`would submit (GET navigation)`
+    for query navigations) in dry-run, and `needs_manual` (`off_destination_submit`, or `uncertain`
+    if a submission already left) in live mode. When `_fetch_and_fulfill_autonomous` follows
+    redirects itself (`max_redirects=0` hop loop), it runs the exact same classification,
+    reserved-destination check, and `submission_consumed` gate on **each hop** before fetching it.
   * **Init-script helper (early dry-run stop only):** a `window` **capture-phase** `submit`
     listener plus `form.submit()` / `form.requestSubmit()` wrappers use native IDL semantics
     (`form.method`, and `submitter.formMethod` only when the submitter has the `formmethod`
@@ -321,10 +340,11 @@ WebSocket), while interactive user sessions remain unchanged:
   registered before any page exists and closes each socket without connecting. A portal that
   opens a WebSocket ends the session as `needs_manual` (`websocket_required`), or `uncertain`
   when a live non-GET request already left.
-* **Live egress:** in a live session any non-GET request, and any request with a body, may go
-  only to the reserved destination: the exact reserved host, or its registrable domain when the
-  host is not a multi-tenant ATS. Everything else (analytics, beacons, third-party uploads) is
-  aborted before it connects and logged as `post_destination_blocked`.
+* **Live egress:** in a live session every possibly submitting request (any non-GET request, any
+  request with a body, any GET-form submission, and any post-initial main-frame query navigation)
+  may go only to the reserved destination: the exact reserved host, or its registrable domain when
+  the host is not a multi-tenant ATS. Any off-destination possibly submitting request is aborted
+  before connecting and ends the session (`off_destination_submit`).
 * **Redirects:** every routed http(s) request (documents, XHR/fetch and every GET subresource:
   images, fonts, stylesheets, scripts) is fetched with `route.fetch(max_redirects=0)` and each
   hop is re-checked before connecting. `route.continue_()` is never used for them: the pinned
@@ -397,17 +417,18 @@ WebSocket), while interactive user sessions remain unchanged:
 ## Accepted residual risks
 
 - **Email:** the message is built and serialised (`policy=SMTP`), the SMTP connection is opened and
-  authenticated, `MAIL FROM`/`RCPT TO` are validated, and `NOOP` runs right before the authorising
-  transaction commits `sending`, so the only network call after commit is `server.data(bytes)`. A
+  authenticated, `MAIL FROM`/`RCPT TO` are validated, and `NOOP` runs outside the database lock
+  bounded absolutely by the RCPT deadline; the authorising transaction sets `transaction_timeout`
+  first, and the wall clock is re-checked after commit before `server.data(bytes)`. A
   match score crossing `manual_score` or an applicant saving an application at the same company
   during that `DATA` exchange is still possible; failures before `data()` starts retry cleanly with
   `send_attempted` cleared.
-- **Forms:** eligibility is checked both before the first request that can submit (pausing the first
-  non-GET or GET-form request in the route handler) and again right before the single submit click,
-  so the window is the click itself and the portal's processing. Requests that legitimately left
-  after the first check (uploads, step saves to the reserved site) cannot be recalled; an
-  `eligibility_changed` row after requests left keeps `send_attempted` and blocks the role and
-  company until the applicant resolves it.
+- **Forms:** each live session has a single submission allowance (`submission_consumed`).
+  Eligibility is checked before the first possibly submitting request (including autosave) and
+  again right before the single submit click (a pre-click refusal with zero requests returns
+  `first_request_rejected = false` and clears `send_attempted`). Portals that need multiple
+  possibly submitting requests (autosave + submit, multi-step POSTs, or post-submit query-string
+  redirects) end `needs_manual`/`uncertain` and are resolved by the applicant.
 - **Forms:** confirmation wording is heuristic. A portal that confirms with unusual wording ends
   `uncertain` (safe default: the role and the company stay blocked until resolved), and a
   portal that shows a success phrase for something else could be read as `sent`.

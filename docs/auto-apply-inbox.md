@@ -113,24 +113,31 @@ updated_at`.
      the field. Returned original headers (`text/rfc822-headers`, `message/rfc822`,
      `message/global-headers`, `message/global`) are sliced directly from the original raw MIME
      body bytes between the part's header block and its boundary (never re-serialising an
-     already-parsed part). Exactly zero or one `Content-Transfer-Encoding` header with a non-empty,
+     already-parsed part). The raw multipart splitter **requires the closing `--boundary--`
+     delimiter**, and any `CloseBoundaryNotFoundDefect` (or other multipart defect) on the parsed
+     message or its nested multiparts makes the report malformed with no automatic effect.
+     Exactly zero or one `Content-Transfer-Encoding` header with a non-empty,
      known value (`7bit`, `8bit`, `binary`, `base64`, `quoted-printable`, case-insensitive and
      whitespace-trimmed) is accepted; any duplicate, empty, or unknown CTE makes the report
      malformed. The raw body bytes are decoded by that CTE and their inner headers parsed with
      `policy=compat32` (`headersonly=True`): any `compat32` header defect (such as
      `MissingHeaderBodySeparatorDefect` or `InvalidHeaderDefect`), decoding failure, or unparseable
-     header block makes the report malformed so it has no effect. Anything other than one `<…>`
-     token is malformed:
-     the whole report then has no effect, and the value is fingerprinted as-is (sanitised). Two or
-     more `Message-ID` headers in the returned original headers are malformed too. The
+     header block makes the report malformed so it has no effect. **Whenever a returned part
+     exists, it must yield exactly one `Message-ID`** (zero, empty, malformed, or two or more
+     `Message-ID` headers make the report malformed — Radius never falls back to the
+     `message/delivery-status` `Original-Message-ID` when a returned part is present). Anything
+     other than one `<…>` token is malformed:
+     the whole report then has no effect, and the value is fingerprinted as-is (sanitised). The
      report must name exactly one original `Message-ID`, and the tuple
      `(original Message-ID, Final-Recipient)` must match one live email ledger row's
      `(message_id, target)`: the Message-ID exactly (only angle brackets stripped, case kept),
      the address case-insensitively. The tuple is checked again under the ledger lock when the
      bounce is applied, including a manual assignment (`409` if it does not match).
-  2. **Reply chain:** `In-Reply-To` and `References` are tokenised by stripping RFC 5322 comments
-     (nested parentheses and backslash quoted pairs) and quoted strings before extracting `<…>`
-     Message-ID tokens; IDs inside comments or quoted strings are ignored. Every parent ID outside
+  2. **Reply chain:** `In-Reply-To` and `References` are read from the **raw undecoded**
+     `compat32` header values (no RFC 2047 decoding; decoded values are used for display headers
+     only) before stripping RFC 5322 comments (nested parentheses and backslash quoted pairs) and
+     quoted strings and extracting `<…>` Message-ID tokens; IDs inside comments or quoted strings
+     (or encoded with RFC 2047) are ignored. Every parent ID outside
      comments across *all* `In-Reply-To` and `References` headers is checked against live ledger
      rows' `Message-ID` values, compared exactly (Message-IDs are case-sensitive; only surrounding
      whitespace and angle brackets are normalised). If all parent IDs across both headers map to

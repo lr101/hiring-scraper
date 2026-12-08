@@ -20,6 +20,7 @@ from email import policy as email_policy
 from email.message import EmailMessage
 from email.utils import make_msgid
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -1947,6 +1948,22 @@ def build_application_email(
     return msg
 
 
+def _has_timeout_cause_or_context(error: BaseException) -> bool:
+    """R9-E2: True when ``error`` or its ``__cause__``/``__context__`` chain is a timeout."""
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [error]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, socket.timeout)):
+            return True
+        stack.append(getattr(current, '__cause__', None))
+        stack.append(getattr(current, '__context__', None))
+    return False
+
+
 def classify_smtp_error(error: BaseException) -> tuple[str, int | None]:
     """Map an SMTP/network exception to ``(category, numeric_smtp_code)``; never return server text."""
     if isinstance(error, _PreSendSmtpError):
@@ -1968,6 +1985,8 @@ def classify_smtp_error(error: BaseException) -> tuple[str, int | None]:
     if isinstance(error, smtplib.SMTPDataError):
         return 'data_error', _int_or_none(getattr(error, 'smtp_code', None))
     if isinstance(error, (TimeoutError, socket.timeout)):
+        return 'timeout', None
+    if isinstance(error, smtplib.SMTPServerDisconnected) and _has_timeout_cause_or_context(error):
         return 'timeout', None
     if isinstance(error, (smtplib.SMTPConnectError, smtplib.SMTPHeloError, ssl.SSLError, OSError)):
         return 'connect_failed', _int_or_none(getattr(error, 'smtp_code', None))
@@ -2005,12 +2024,12 @@ SMTP_RCPT_MIN_REMAINING_SECONDS = 1.0
 
 
 def _is_db_timeout_error(error: BaseException) -> bool:
-    """True when PostgreSQL aborted a wait via lock_timeout (55P03) or statement_timeout (57014)."""
+    """True when PostgreSQL aborted via transaction_timeout (25P04), lock_timeout (55P03) or statement_timeout (57014)."""
     orig = getattr(error, 'orig', error)
     code = getattr(orig, 'sqlstate', None) or getattr(orig, 'pgcode', None)
-    if code in ('55P03', '57014'):
+    if code in ('25P04', '55P03', '57014'):
         return True
-    return type(orig).__name__ in ('LockNotAvailable', 'QueryCanceled')
+    return type(orig).__name__ in ('TransactionTimeout', 'LockNotAvailable', 'QueryCanceled')
 
 
 def _smtp_rset(server) -> None:
@@ -2080,30 +2099,46 @@ def _smtp_prepare_envelope(server, from_address: str, to_address: str) -> None:
         raise _PreSendSmtpError('recipient_refused', rcpt_code)
 
 
-def _smtp_noop_check(server, *, timeout: float | None = None) -> None:
-    """Round 8 (4) + Round 9 (R8-4a): send NOOP bounded by ``timeout`` right before commit."""
+def _smtp_noop_check(
+    server,
+    *,
+    timeout: float | None = None,
+    deadline: float | None = None,
+    monotonic_fn=None,
+) -> None:
+    """Round 8 (4) + Round 9 (R8-4a) + Round 10 (R9-E2): run NOOP before the authorising transaction,
+    bounded by a socket timeout and an absolute monotonic deadline."""
+    mono = monotonic_fn or time.monotonic
+    effective_timeout = timeout
+    if deadline is not None:
+        rem = deadline - mono()
+        if rem <= 0:
+            raise _PreSendSmtpError('timeout', None)
+        effective_timeout = rem if effective_timeout is None else min(effective_timeout, rem)
     sock = getattr(server, 'sock', None)
     prev_timeout = None
     timeout_applied = False
-    if timeout is not None and sock is not None and hasattr(sock, 'settimeout'):
+    if effective_timeout is not None and sock is not None and hasattr(sock, 'settimeout'):
         try:
             if hasattr(sock, 'gettimeout'):
                 prev_timeout = sock.gettimeout()
-            sock.settimeout(max(0.001, float(timeout)))
+            sock.settimeout(max(0.001, float(effective_timeout)))
             timeout_applied = True
         except Exception:  # noqa: BLE001
             pass
     try:
         code, _resp = server.noop()
     except Exception as error:  # noqa: BLE001
-        cat, code = classify_smtp_error(error)
-        raise _PreSendSmtpError(cat, code) from error
+        cat, err_code = classify_smtp_error(error)
+        raise _PreSendSmtpError(cat, err_code) from error
     finally:
         if timeout_applied and sock is not None:
             try:
                 sock.settimeout(prev_timeout)
             except Exception:  # noqa: BLE001
                 pass
+    if deadline is not None and mono() > deadline:
+        raise _PreSendSmtpError('timeout', None)
     if code != 250:
         raise _PreSendSmtpError('connect_failed', code)
 
@@ -2276,13 +2311,18 @@ def execute_email_application(
 ) -> str:
     """Execute one ready email ledger row; dry_run never calls SMTP, live commits ``sending`` + lease first.
 
-    Round 8 (4): before the authorising transaction commits ``sending`` + ``send_attempted``, the
-    message is serialised to bytes (``policy=SMTP``), the SMTP connection is opened/authenticated,
-    ``MAIL FROM`` and ``RCPT TO`` run with their reply codes checked, and ``NOOP`` runs right
-    before the commit (aborting with ``RSET`` if the wait after ``RCPT`` exceeded 30 s). After the
-    commit, the only network call is ``server.data(bytes)``. An exception after commit before
-    ``data()`` starts returns the row to ``ready`` with ``send_attempted`` cleared (fenced by claim
-    token); any error once ``data()`` has started marks ``uncertain``.
+    Round 8 (4) + Round 10 (R9-E1/R9-E2): before the authorising transaction opens, the message is
+    serialised to bytes (``policy=SMTP``), the SMTP connection is opened/authenticated, ``MAIL FROM``
+    and ``RCPT TO`` run with their reply codes checked, and ``NOOP`` runs outside the DB lock
+    bounded absolutely by the 30 s RCPT deadline (setting the socket timeout and checking
+    ``monotonic() <= deadline`` afterwards; ``SMTPServerDisconnected`` caused by a timeout classifies
+    as ``timeout``). The authorising transaction sets ``SET LOCAL transaction_timeout`` as its first
+    statement (rounded down in ms, with ``lock_timeout`` and ``statement_timeout`` at the same value;
+    SQLSTATE ``25P04`` maps like ``55P03``/``57014``). After commit, the wall clock is re-checked
+    before ``DATA``; if the deadline has passed, ``DATA`` is not called, SMTP is closed, and a
+    claim-fenced write reverts the row to ``ready`` with ``send_attempted=False``. After commit, the
+    only network call is ``server.data(bytes)``; any error once ``data()`` has started marks
+    ``uncertain``.
     """
     factory = session_factory or SessionLocal
     mono = monotonic_fn or time.monotonic
@@ -2376,28 +2416,40 @@ def execute_email_application(
             server = None
             return _record_pre_auth_email_failure(factory, ledger_id, error)
 
-    # Round 9 (R8-4a): check the RCPT deadline before starting the authorising transaction.
-    # If less than 1 s remains, do not start the transaction at all; RSET, close and retry.
+    # Round 9 (R8-4a) + Round 10 (R9-E1, R9-E2):
+    # Run NOOP BEFORE opening the authorising transaction, bounded absolutely by rcpt_deadline.
+    # Then compute one rounded-down ms deadline for the entire authorising transaction.
     db_timeout_ms: int | None = None
     if smtp_send_fn is None and rcpt_deadline is not None:
-        remaining = rcpt_deadline - mono()
-        if remaining < SMTP_RCPT_MIN_REMAINING_SECONDS:
+        try:
+            noop_remaining = rcpt_deadline - mono()
+            if noop_remaining < SMTP_RCPT_MIN_REMAINING_SECONDS:
+                raise _PreSendSmtpError('timeout', None)
+            _smtp_noop_check(server, timeout=noop_remaining)
+            after_noop = mono()
+            if after_noop > rcpt_deadline:
+                raise _PreSendSmtpError('timeout', None)
+            tx_remaining = rcpt_deadline - after_noop
+            if tx_remaining < SMTP_RCPT_MIN_REMAINING_SECONDS:
+                raise _PreSendSmtpError('timeout', None)
+            db_timeout_ms = max(1, math.floor(tx_remaining * 1000))
+        except Exception as error:  # noqa: BLE001
             _smtp_rset(server)
             _smtp_close(server)
             server = None
-            return _record_pre_auth_email_failure(factory, ledger_id, _PreSendSmtpError('timeout', None))
-        db_timeout_ms = max(1000, int(remaining * 1000))
+            return _record_pre_auth_email_failure(factory, ledger_id, error)
 
     rset_before_close = False
     data_started = False
     try:
-        # Phase 3: authorising transaction (synchronous_commit = on) right before DATA exchange.
-        # Round 9 (R8-4b): the transaction commit/exit is covered by the pre-DATA handler (data_started=False).
+        # Phase 3: authorising transaction (transaction_timeout first, synchronous_commit = on) right before DATA.
+        # Round 9 (R8-4b) + Round 10 (R9-E1): the transaction commit/exit is covered by the pre-DATA handler.
         with factory.begin() as session:
-            session.execute(text('SET LOCAL synchronous_commit = on'))
             if db_timeout_ms is not None:
+                session.execute(text(f"SET LOCAL transaction_timeout = '{db_timeout_ms}ms'"))
                 session.execute(text(f"SET LOCAL lock_timeout = '{db_timeout_ms}ms'"))
                 session.execute(text(f"SET LOCAL statement_timeout = '{db_timeout_ms}ms'"))
+            session.execute(text('SET LOCAL synchronous_commit = on'))
             acquire_authorise_lock(session)
             settings = get_or_create_settings(session, for_update=True)
             row = session.scalar(
@@ -2436,20 +2488,6 @@ def execute_email_application(
                 rset_before_close = True
                 return 'deferred'
 
-            if smtp_send_fn is None:
-                # Round 8 (4) + Round 9 (R8-4a): NOOP right before commit with its socket timeout bounded
-                # by the remaining RCPT deadline; any timeout rolls back, RSETs/closes, and retries.
-                noop_remaining = (
-                    (rcpt_deadline - mono()) if rcpt_deadline is not None else SMTP_RCPT_TO_COMMIT_MAX_SECONDS
-                )
-                if noop_remaining <= 0:
-                    rset_before_close = True
-                    raise _PreSendSmtpError('timeout', None)
-                _smtp_noop_check(server, timeout=noop_remaining)
-                if rcpt_deadline is not None and (rcpt_deadline - mono()) <= 0:
-                    rset_before_close = True
-                    raise _PreSendSmtpError('timeout', None)
-
             # HARD INVARIANTS (Items 5 & 6): commit sending + send_attempted + claim_token + sending_started_at BEFORE DATA.
             claim_token = str(uuid.uuid4())
             row.message_id = message_id
@@ -2462,12 +2500,12 @@ def execute_email_application(
             profile_id = row.profile_id
             job_id = row.job_id
 
-        # Phase 4: after commit, the ONLY network call is server.data(raw_message).
+        # Phase 4: after commit, re-check wall clock before DATA; the ONLY network call is server.data(raw_message).
         if smtp_send_fn is not None:
             data_started = True
             smtp_send_fn(cfg, message)
         else:
-            if rcpt_deadline is not None and (rcpt_deadline - mono()) <= 0:
+            if rcpt_deadline is not None and mono() > rcpt_deadline:
                 rset_before_close = True
                 raise _PreSendSmtpError('timeout', None)
             data_call = server.data
@@ -2476,12 +2514,13 @@ def execute_email_application(
             if code != 250:
                 raise smtplib.SMTPDataError(code, resp)
     except Exception as error:  # noqa: BLE001
-        # Proven failure BEFORE data() started (including DB lock/statement timeout, NOOP failure,
-        # lost commit acknowledgement, or _PreSendSmtpError from injected smtp_send_fn).
+        # Proven failure BEFORE data() started (including DB transaction/lock/statement timeout,
+        # post-commit deadline expiry, lost commit acknowledgement, or _PreSendSmtpError).
         if not data_started or (smtp_send_fn is not None and isinstance(error, _PreSendSmtpError)):
             is_timeout = (
                 _is_db_timeout_error(error)
                 or isinstance(error, (TimeoutError, socket.timeout))
+                or (isinstance(error, smtplib.SMTPServerDisconnected) and _has_timeout_cause_or_context(error))
                 or (isinstance(error, _PreSendSmtpError) and error.category == 'timeout')
             )
             if server is not None:

@@ -840,10 +840,12 @@ def _dsn_with_fields(extra_fields: str, *, final_recipient: str = 'jobs@lumen-we
     raw = _build_dsn_bounce_eml(
         failed_recipient=final_recipient, original_message_id='<sent-1@fictional-mailbox.invalid>',
     ).decode()
-    # Drop the rfc822-headers copy so only the DSN field carries the original id (before inserting
-    # the fields, so an inserted ``Original-Message-ID`` line is never the one removed).
-    subject_line = 'Subject: Bewerbung als Backend Developer\r\n'
-    raw = raw.replace(f'{subject_line}Message-ID: <sent-1@fictional-mailbox.invalid>\r\n', subject_line, 1)
+    # Drop the entire text/rfc822-headers returned part so only the DSN field carries the original id.
+    marker = '--==DSN-BOUNDARY-12345==\r\nContent-Type: text/rfc822-headers\r\n'
+    closing = '--==DSN-BOUNDARY-12345==--\r\n'
+    start = raw.index(marker)
+    end = raw.index(closing, start)
+    raw = raw[:start] + raw[end:]
     raw = raw.replace('Reporting-MTA: dns; mail.fictional.invalid\r\n',
                       f'Reporting-MTA: dns; mail.fictional.invalid\r\n{extra_fields}', 1)
     return raw.encode()
@@ -4359,6 +4361,188 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             match_only = auto_apply_inbox.match_email_to_application(session, self.profile_id, parsed_only, kind='interview')
             self.assertEqual(match_only.match_strength, 'none')
             self.assertIsNone(match_only.auto_application_id)
+
+    def test_r10_i1_returned_part_requires_exact_single_message_id_and_never_falls_back(self):
+        with self.factory.begin() as session:
+            _job_id, ledger_id = self._r4_sent_job(session, 'dsnr10i1')
+
+        orig_id = '<sent-dsnr10i1@fictional-mailbox.invalid>'
+        rcpt = 'jobs@dsnr10i1.invalid'
+        boundary = '==DSN-R10-I1=='
+
+        def make_dsn(part_ctype: str, part_body: bytes, suffix: str) -> bytes:
+            return (
+                b'From: Mail Delivery System <MAILER-DAEMON@mail.fictional.invalid>\r\n'
+                b'To: applicant@fictional-mailbox.invalid\r\n'
+                + f'Subject: Delivery Status Notification ({suffix})\r\n'.encode()
+                + f'Message-ID: <dsn-r10-i1-{suffix}@mail.fictional.invalid>\r\n'.encode()
+                + b'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+                b'Auto-Submitted: auto-replied\r\n'
+                b'MIME-Version: 1.0\r\n'
+                + f'Content-Type: multipart/report; report-type=delivery-status; boundary="{boundary}"\r\n\r\n'.encode()
+                + f'--{boundary}\r\nContent-Type: text/plain\r\n\r\nBounce notice.\r\n'.encode()
+                + f'--{boundary}\r\nContent-Type: message/delivery-status\r\n\r\n'.encode()
+                + f'Reporting-MTA: dns; mail.fictional.invalid\r\nOriginal-Message-ID: {orig_id}\r\n\r\n'.encode()
+                + f'Final-Recipient: rfc822; {rcpt}\r\nAction: failed\r\nStatus: 5.1.1\r\n'.encode()
+                + f'--{boundary}\r\nContent-Type: {part_ctype}\r\n\r\n'.encode()
+                + part_body
+                + f'\r\n--{boundary}--\r\n'.encode()
+            )
+
+        uid = 1
+        for ptype in ('message/rfc822', 'text/rfc822-headers', 'message/global', 'message/global-headers'):
+            # 1. Returned part present WITHOUT Message-ID: MUST be malformed; NEVER fall back to delivery-status Original-Message-ID!
+            no_mid_body = b'From: applicant@fictional-mailbox.invalid\r\nSubject: Bewerbung\r\n'
+            if ptype in ('message/rfc822', 'message/global'):
+                no_mid_body += b'\r\nBody text\r\n'
+            raw_missing = make_dsn(ptype, no_mid_body, f'missing-{uid}')
+            parsed_missing = parse_email_bytes(raw_missing, uid=uid, uidvalidity=4101, folder='INBOX')
+            uid += 1
+            self.assertTrue(parsed_missing.is_dsn_report)
+            self.assertEqual(parsed_missing.dsn_original_message_ids, (), ptype)
+            with self.factory.begin() as session:
+                row = self._ingest(session, [parsed_missing])[0]
+                self.assertFalse(row.applied)
+                self.assertEqual(session.get(AutoApplication, ledger_id).state, 'sent')
+
+            # 2. Returned part present with empty Message-ID -> malformed, no fallback.
+            empty_mid_body = b'From: applicant@fictional-mailbox.invalid\r\nMessage-ID:\r\n'
+            if ptype in ('message/rfc822', 'message/global'):
+                empty_mid_body += b'\r\nBody text\r\n'
+            raw_empty = make_dsn(ptype, empty_mid_body, f'empty-{uid}')
+            parsed_empty = parse_email_bytes(raw_empty, uid=uid, uidvalidity=4101, folder='INBOX')
+            uid += 1
+            self.assertEqual(parsed_empty.dsn_original_message_ids, (), ptype)
+
+            # 3. Control: returned part with the exact single Message-ID parses cleanly!
+            ok_body = f'From: applicant@fictional-mailbox.invalid\r\nMessage-ID: {orig_id}\r\n'.encode()
+            if ptype in ('message/rfc822', 'message/global'):
+                ok_body += b'\r\nBody text\r\n'
+            raw_ok = make_dsn(ptype, ok_body, f'ok-{uid}')
+            parsed_ok = parse_email_bytes(raw_ok, uid=uid, uidvalidity=4101, folder='INBOX')
+            uid += 1
+            self.assertEqual(parsed_ok.dsn_original_message_ids, (orig_id,), ptype)
+
+    def test_r10_i2_dsn_requires_closing_boundary_and_rejects_multipart_defects(self):
+        from hiring_scraper import auto_apply_inbox as inbox_mod
+
+        with self.factory.begin() as session:
+            _job_id, ledger_id = self._r4_sent_job(session, 'dsnr10i2')
+
+        orig_id = '<sent-dsnr10i2@fictional-mailbox.invalid>'
+        rcpt = 'jobs@dsnr10i2.invalid'
+
+        # 1. Report multipart missing closing `--outer--` delimiter -> raw splitter returns None AND
+        #    CloseBoundaryNotFoundDefect is caught; report is malformed with no automatic effect.
+        missing_outer_close = (
+            b'From: Mail Delivery System <MAILER-DAEMON@mail.fictional.invalid>\r\n'
+            b'To: applicant@fictional-mailbox.invalid\r\n'
+            b'Subject: Delivery Status Notification\r\n'
+            b'Message-ID: <dsn-r10-i2-no-close@mail.fictional.invalid>\r\n'
+            b'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+            b'Auto-Submitted: auto-replied\r\n'
+            b'MIME-Version: 1.0\r\n'
+            b'Content-Type: multipart/report; report-type=delivery-status; boundary="OUTER-B"\r\n\r\n'
+            b'--OUTER-B\r\nContent-Type: text/plain\r\n\r\nBounce notice.\r\n'
+            b'--OUTER-B\r\nContent-Type: message/delivery-status\r\n\r\n'
+            + f'Reporting-MTA: dns; mail.fictional.invalid\r\nOriginal-Message-ID: {orig_id}\r\n\r\n'.encode()
+            + f'Final-Recipient: rfc822; {rcpt}\r\nAction: failed\r\nStatus: 5.1.1\r\n'.encode()
+            + b'--OUTER-B\r\nContent-Type: text/rfc822-headers\r\n\r\n'
+            + f'From: applicant@fictional-mailbox.invalid\r\nMessage-ID: {orig_id}\r\n'.encode()
+        )
+        self.assertIsNone(inbox_mod._split_raw_multipart_parts(missing_outer_close, 'OUTER-B'))
+        parsed_no_close = parse_email_bytes(missing_outer_close, uid=1, uidvalidity=4102, folder='INBOX')
+        self.assertTrue(parsed_no_close.is_dsn_report)
+        self.assertEqual(parsed_no_close.dsn_original_message_ids, ())
+        self.assertEqual(parsed_no_close.dsn_recipients, ())
+        self.assertNotEqual(classify_email(parsed_no_close, own_addresses=OWN)[0], 'bounce')
+        with self.factory.begin() as session:
+            row = self._ingest(session, [parsed_no_close])[0]
+            self.assertFalse(row.applied)
+            self.assertEqual(session.get(AutoApplication, ledger_id).state, 'sent')
+
+        # 2. Outer report has `--OUTER-B--`, but nested `multipart/alternative` is missing `--INNER-B--`
+        #    (CloseBoundaryNotFoundDefect on nested multipart) -> malformed, no automatic effect.
+        missing_inner_close = (
+            b'From: Mail Delivery System <MAILER-DAEMON@mail.fictional.invalid>\r\n'
+            b'To: applicant@fictional-mailbox.invalid\r\n'
+            b'Subject: Delivery Status Notification\r\n'
+            b'Message-ID: <dsn-r10-i2-nested@mail.fictional.invalid>\r\n'
+            b'Date: Tue, 08 Dec 2026 10:01:00 +0000\r\n'
+            b'Auto-Submitted: auto-replied\r\n'
+            b'MIME-Version: 1.0\r\n'
+            b'Content-Type: multipart/report; report-type=delivery-status; boundary="OUTER-B"\r\n\r\n'
+            b'--OUTER-B\r\nContent-Type: multipart/alternative; boundary="INNER-B"\r\n\r\n'
+            b'--INNER-B\r\nContent-Type: text/plain\r\n\r\nBounce notice.\r\n'
+            b'--OUTER-B\r\nContent-Type: message/delivery-status\r\n\r\n'
+            + f'Reporting-MTA: dns; mail.fictional.invalid\r\nOriginal-Message-ID: {orig_id}\r\n\r\n'.encode()
+            + f'Final-Recipient: rfc822; {rcpt}\r\nAction: failed\r\nStatus: 5.1.1\r\n'.encode()
+            + b'--OUTER-B\r\nContent-Type: text/rfc822-headers\r\n\r\n'
+            + f'From: applicant@fictional-mailbox.invalid\r\nMessage-ID: {orig_id}\r\n'.encode()
+            + b'--OUTER-B--\r\n'
+        )
+        parsed_nested = parse_email_bytes(missing_inner_close, uid=2, uidvalidity=4102, folder='INBOX')
+        self.assertTrue(parsed_nested.is_dsn_report)
+        self.assertEqual(parsed_nested.dsn_original_message_ids, ())
+        self.assertEqual(parsed_nested.dsn_recipients, ())
+        with self.factory.begin() as session:
+            row2 = self._ingest(session, [parsed_nested])[0]
+            self.assertFalse(row2.applied)
+            self.assertEqual(session.get(AutoApplication, ledger_id).state, 'sent')
+
+    def test_r10_i3_in_reply_to_and_references_tokenise_raw_undecoded_headers(self):
+        with self.factory.begin() as session:
+            job_a, ledger_a = self._r4_sent_job(session, 'rawirtco')
+            job_b, ledger_b = self._r4_sent_job(session, 'rawrefco')
+
+        body = 'Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.'
+
+        # 1. RFC 2047 encoded <msg-id> in In-Reply-To / References MUST NOT be decoded into a token.
+        #    =<sent-rawirtco@fictional-mailbox.invalid> encoded with Q-encoding:
+        #    `=?utf-8?q?=3Csent-rawirtco=40fictional-mailbox.invalid=3E?=`
+        raw_encoded = (
+            'From: recruiting@shared-agency.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: =?utf-8?q?Einladung_f=C3=BCr_Gespr=C3=A4ch?=\r\n'
+            'Date: Tue, 08 Dec 2026 11:00:00 +0000\r\n'
+            'Message-ID: <r10-i3-encoded@shared-agency.invalid>\r\n'
+            'In-Reply-To: =?utf-8?q?=3Csent-rawirtco=40fictional-mailbox.invalid=3E?=\r\n'
+            'References: =?utf-8?q?=3Csent-rawirtco=40fictional-mailbox.invalid=3E?= <sent-rawrefco@fictional-mailbox.invalid>\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            f'{body}\r\n'
+        ).encode('utf-8')
+        parsed_enc = parse_email_bytes(raw_encoded, uid=1, uidvalidity=4103, folder='INBOX')
+        # Display Subject STILL decodes RFC 2047 cleanly.
+        self.assertEqual(parsed_enc.subject, 'Einladung für Gespräch')
+        # Undecoded In-Reply-To yields NO token; References yields ONLY the literal <sent-rawrefco@...>.
+        self.assertEqual(parsed_enc.in_reply_to_ids, ())
+        self.assertIsNone(parsed_enc.in_reply_to)
+        self.assertEqual(parsed_enc.references, ('<sent-rawrefco@fictional-mailbox.invalid>',))
+        with self.factory.begin() as session:
+            match = auto_apply_inbox.match_email_to_application(session, self.profile_id, parsed_enc, kind='interview')
+            self.assertEqual(match.match_strength, 'strong')
+            self.assertEqual(match.auto_application_id, ledger_b)
+            self.assertEqual(match.job_id, job_b)
+            self.assertNotEqual(match.auto_application_id, ledger_a)
+
+        # 2. RFC 2047 encoded parentheses around a real Message-ID MUST NOT hide it as a comment,
+        #    and encoded `)` / `(` inside a comment MUST NOT break out of the comment!
+        raw_parens = (
+            'From: recruiting@shared-agency.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Einladung\r\n'
+            'Date: Tue, 08 Dec 2026 11:02:00 +0000\r\n'
+            'Message-ID: <r10-i3-parens@shared-agency.invalid>\r\n'
+            'In-Reply-To: (=?utf-8?q?=29_=3Csent-rawirtco=40fictional-mailbox.invalid=3E_=28?=) '
+            '=?utf-8?q?=28?= <sent-rawrefco@fictional-mailbox.invalid> =?utf-8?q?=29?=\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            f'{body}\r\n'
+        ).encode('utf-8')
+        parsed_parens = parse_email_bytes(raw_parens, uid=2, uidvalidity=4103, folder='INBOX')
+        self.assertEqual(parsed_parens.in_reply_to_ids, ('<sent-rawrefco@fictional-mailbox.invalid>',))
+        self.assertEqual(parsed_parens.in_reply_to, '<sent-rawrefco@fictional-mailbox.invalid>')
 
 
 if __name__ == '__main__':

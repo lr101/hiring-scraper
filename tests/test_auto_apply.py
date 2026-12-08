@@ -3130,8 +3130,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         # Branch E2: Post-commit >30s timeout before data() starts -> RSET + claim-token-fenced clear of send_attempted.
         id_postcommit_slow = make_ready_email('postcommitslow')
         postcommit_events = []
-        # 1: rcpt_deadline=100+30, 2: pre-tx=102, 3: pre-noop=105, 4: post-noop=106, 5: post-commit=135 (>30s!)
-        post_ticks = iter([100.0, 102.0, 105.0, 106.0, 135.0])
+        # 1: rcpt_deadline=100+30, 2: pre-noop=102, 3: post-noop=106, 4: post-commit=135 (>30s!)
+        post_ticks = iter([100.0, 102.0, 106.0, 135.0])
 
         class PostCommitSlowSmtp:
             def __init__(self, *a, **kw): pass
@@ -3353,12 +3353,13 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             r = session.get(AutoApplication, id_under1s)
             self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
 
-        # 2. Normal run: lock_timeout & statement_timeout set to remaining time, and NOOP socket timeout bounded + restored.
+        # 2. Normal run: NOOP runs BEFORE the tx bounded by remaining time, then transaction_timeout
+        #    (first!), lock_timeout & statement_timeout are set to the post-NOOP remaining ms (rounded down).
         id_bounded = make_ready_email('bounded')
         tx_sqls.clear()
         sock_timeouts: list[float | None] = []
-        # 1: rcpt_deadline=100+30=130, 2: pre-tx=117.5 (12500ms), 3: pre-noop=118.0 (12.0s), 4: post-noop=118.5, 5: post-commit=119.0
-        ticks_bounded = iter([100.0, 117.5, 118.0, 118.5, 119.0])
+        # 1: rcpt_deadline=100+30=130, 2: pre-noop=118.0 (12.0s), 3: post-noop=117.4321? No, 118.5 (11500ms), 4: post-commit=119.0
+        ticks_bounded = iter([100.0, 118.0, 118.5, 119.0])
 
         class FakeSock:
             def __init__(self):
@@ -3399,22 +3400,23 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 id_bounded, session_factory=RecordingFactory(), monotonic_fn=lambda: next(ticks_bounded),
             )
         self.assertEqual(outcome_b, 'sent')
-        self.assertTrue(any("SET LOCAL lock_timeout = '12500ms'" in s for s in tx_sqls), tx_sqls)
-        self.assertTrue(any("SET LOCAL statement_timeout = '12500ms'" in s for s in tx_sqls), tx_sqls)
+        self.assertTrue(any("SET LOCAL transaction_timeout = '11500ms'" in s for s in tx_sqls), tx_sqls)
+        self.assertTrue(any("SET LOCAL lock_timeout = '11500ms'" in s for s in tx_sqls), tx_sqls)
+        self.assertTrue(any("SET LOCAL statement_timeout = '11500ms'" in s for s in tx_sqls), tx_sqls)
         self.assertEqual(sock_timeouts, [12.0, 30.0])
         self.assertEqual(created_smtp[0].noop_seen_timeout, 12.0)
         self.assertEqual(created_smtp[0].data_seen_timeout, 30.0)
 
-        # 3. Real PostgreSQL lock_timeout fires when another session holds the authorise advisory lock:
-        #    rolls back, sends RSET + close, then records retry with send_attempted=False.
+        # 3. Real PostgreSQL lock_timeout/transaction_timeout fires when another session holds the authorise advisory lock:
+        #    NOOP runs outside the lock, then Phase 3 times out, rolls back, sends RSET + close, retries with send_attempted=False.
         id_lockto = make_ready_email('lockto')
         lock_events: list[str] = []
         holder_sess = self.factory()
         holder_tx = holder_sess.begin()
         self.addCleanup(lambda: (holder_tx.rollback() if holder_tx.is_active else None, holder_sess.close()))
         # Hold the advisory lock only AFTER Phase 1 succeeds (right inside rcpt()).
-        # Remaining time is 1.0s -> SET LOCAL lock_timeout = '1000ms'.
-        ticks_lockto = iter([100.0, 129.0])
+        # 1: rcpt_deadline=100+30=130, 2: pre-noop=128.5 (1.5s), 3: post-noop=129.0 (1.0s -> 1000ms).
+        ticks_lockto = iter([100.0, 128.5, 129.0])
 
         class LockTimeoutSmtp:
             def __init__(self, *a, **kw): pass
@@ -3445,7 +3447,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 id_lockto, session_factory=self.factory, monotonic_fn=lambda: next(ticks_lockto),
             )
         self.assertEqual(outcome_l, 'ready')
-        self.assertEqual(lock_events, ['rcpt', 'rset', 'quit'])
+        self.assertEqual(lock_events, ['rcpt', 'noop', 'rset', 'quit'])
         with self.factory() as session:
             r = session.get(AutoApplication, id_lockto)
             self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
@@ -3655,6 +3657,411 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             r2 = session.get(AutoApplication, ledger2)
             self.assertEqual((r2.state, r2.reason), ('needs_manual', 'login_page'))
             self.assertFalse(r2.send_attempted)
+
+    def test_r10_e1_transaction_timeout_first_statement_real_pg17_and_post_commit_deadline(self):
+        from contextlib import contextmanager
+        from sqlalchemy import text as sa_text
+
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.fictional-mail.invalid',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'applicant',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'test-password',
+            'RADIUS_APPLY_FROM': 'apply@fictional-mail.invalid',
+        }
+        self._enable_settings(enabled=True, mode='live', channels=['email'], daily_limit=20)
+
+        def make_ready_email(slug: str) -> int:
+            job_id = self._add_job(
+                company_name=f'{slug.title()} Works',
+                title='Systems Engineer',
+                url=f'https://{slug}.example.org/jobs/1',
+                score=75,
+                application_email=f'jobs@{slug}.invalid',
+            )
+            docs = self._add_ready_docs(job_id, language='de')
+            with self.factory.begin() as session:
+                row = AutoApplication(
+                    profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                    company_keys=[f'{slug} works'], channel='email', target=f'jobs@{slug}.invalid',
+                    mode='live', state='ready', documents=docs,
+                )
+                session.add(row)
+                session.flush()
+                return row.id
+
+        # 1. SET LOCAL transaction_timeout is the FIRST statement in Phase 3, rounded down in ms,
+        #    with lock_timeout and statement_timeout at the exact same value.
+        id_order = make_ready_email('txorder')
+        tx_batches: list[list[str]] = []
+        base_factory = self.factory
+
+        class BatchRecordingFactory:
+            def __call__(self):
+                return base_factory()
+
+            @contextmanager
+            def begin(self):
+                batch: list[str] = []
+                tx_batches.append(batch)
+                with base_factory.begin() as sess:
+                    orig_exec = sess.execute
+
+                    def spy_exec(stmt, *a, **kw):
+                        batch.append(str(stmt))
+                        return orig_exec(stmt, *a, **kw)
+
+                    sess.execute = spy_exec
+                    yield sess
+
+        # remaining after noop = 130.0 - 117.4321 = 12.5679s -> rounded down to 12567ms.
+        ticks_order = iter([100.0, 117.0, 117.4321, 118.0])
+
+        class OkSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): return (250, b'OK')
+            def noop(self): return (250, b'OK')
+            def rset(self): return (250, b'OK')
+            def data(self, raw): return (250, b'OK')
+            def quit(self): pass
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', OkSmtp):
+            outcome = auto_apply.execute_email_application(
+                id_order, session_factory=BatchRecordingFactory(), monotonic_fn=lambda: next(ticks_order),
+            )
+        self.assertEqual(outcome, 'sent')
+        # Phase 3 is the second transaction (index 1).
+        auth_sqls = tx_batches[1]
+        self.assertEqual(auth_sqls[0], "SET LOCAL transaction_timeout = '12567ms'")
+        self.assertEqual(auth_sqls[1], "SET LOCAL lock_timeout = '12567ms'")
+        self.assertEqual(auth_sqls[2], "SET LOCAL statement_timeout = '12567ms'")
+        self.assertEqual(auth_sqls[3], 'SET LOCAL synchronous_commit = on')
+
+        # 2. Real PostgreSQL 17 transaction_timeout (SQLSTATE 25P04):
+        #    Two statements each shorter than statement_timeout (220ms < 350ms) cumulatively
+        #    exceed transaction_timeout (440ms > 350ms). PG17 aborts with 25P04, which maps to
+        #    smtp:timeout, closes SMTP without DATA, and retries with send_attempted=False.
+        id_pg17 = make_ready_email('pg17txto')
+        pg17_events: list[str] = []
+        tx_call = [0]
+        caught_sqlstates: list[str | None] = []
+
+        class SlowMultiStmtFactory:
+            def __call__(self):
+                return base_factory()
+
+            @contextmanager
+            def begin(self):
+                tx_call[0] += 1
+                n = tx_call[0]
+                try:
+                    with base_factory.begin() as sess:
+                        if n == 2:  # Phase 3 authorising transaction
+                            orig_exec = sess.execute
+                            injected = [False]
+
+                            def spy_exec(stmt, *a, **kw):
+                                res = orig_exec(stmt, *a, **kw)
+                                if not injected[0] and 'synchronous_commit' in str(stmt):
+                                    injected[0] = True
+                                    # Each pg_sleep(0.22) is below 350ms statement_timeout,
+                                    # but together (~440ms) they trip PG17 transaction_timeout (25P04).
+                                    orig_exec(sa_text('SELECT pg_sleep(0.22)'))
+                                    orig_exec(sa_text('SELECT pg_sleep(0.22)'))
+                                return res
+
+                            sess.execute = spy_exec
+                        yield sess
+                except Exception as exc:
+                    orig = getattr(exc, 'orig', exc)
+                    caught_sqlstates.append(getattr(orig, 'sqlstate', None) or getattr(orig, 'pgcode', None))
+                    raise
+
+        class Pg17Smtp(OkSmtp):
+            def rcpt(self, recip): pg17_events.append('rcpt'); return (250, b'OK')
+            def noop(self): pg17_events.append('noop'); return (250, b'OK')
+            def rset(self): pg17_events.append('rset'); return (250, b'OK')
+            def data(self, raw): pg17_events.append('data'); return (250, b'OK')
+            def quit(self): pg17_events.append('quit')
+
+        # rcpt_deadline = 100.0 + 0.45 = 100.45; pre-noop=100.05 (0.40s); post-noop=100.10 (0.35s -> 350ms).
+        ticks_pg17 = iter([100.0, 100.05, 100.10, 100.20])
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(smtplib, 'SMTP', Pg17Smtp), \
+                patch.object(auto_apply, 'SMTP_RCPT_TO_COMMIT_MAX_SECONDS', 0.45), \
+                patch.object(auto_apply, 'SMTP_RCPT_MIN_REMAINING_SECONDS', 0.05):
+            outcome_pg17 = auto_apply.execute_email_application(
+                id_pg17, session_factory=SlowMultiStmtFactory(), monotonic_fn=lambda: next(ticks_pg17),
+            )
+        self.assertEqual(caught_sqlstates, ['25P04'])
+        self.assertEqual(outcome_pg17, 'ready')
+        self.assertEqual(pg17_events, ['rcpt', 'noop', 'rset', 'quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_pg17)
+            self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
+
+        # 3. Post-commit deadline expiry with tampered claim_token -> DATA not called, claim fence protects row.
+        id_post_fence = make_ready_email('postfence')
+        other_token = '22222222-2222-4222-8222-222222222222'
+        fence_events: list[str] = []
+        fence_tx_n = [0]
+
+        class TamperAfterCommitFactory:
+            def __call__(self):
+                return base_factory()
+
+            @contextmanager
+            def begin(self):
+                fence_tx_n[0] += 1
+                n = fence_tx_n[0]
+                with base_factory.begin() as sess:
+                    yield sess
+                if n == 2:
+                    with base_factory.begin() as tamper:
+                        row = tamper.get(AutoApplication, id_post_fence)
+                        row.claim_token = other_token
+
+        class FenceSmtp(OkSmtp):
+            def rset(self): fence_events.append('rset'); return (250, b'OK')
+            def data(self, raw): fence_events.append('data'); return (250, b'OK')
+            def quit(self): fence_events.append('quit')
+
+        ticks_fence = iter([100.0, 102.0, 105.0, 131.0])
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', FenceSmtp):
+            outcome_f = auto_apply.execute_email_application(
+                id_post_fence, session_factory=TamperAfterCommitFactory(), monotonic_fn=lambda: next(ticks_fence),
+            )
+        self.assertEqual(outcome_f, 'noop')
+        self.assertEqual(fence_events, ['rset', 'quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_post_fence)
+            self.assertEqual((r.state, r.send_attempted, r.claim_token), ('sending', True, other_token))
+
+    def test_r10_e2_noop_outside_lock_absolute_deadline_and_disconnected_timeout_classification(self):
+        from contextlib import contextmanager
+        import socket
+        from sqlalchemy import text as sa_text
+
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.fictional-mail.invalid',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'applicant',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'test-password',
+            'RADIUS_APPLY_FROM': 'apply@fictional-mail.invalid',
+        }
+        self._enable_settings(enabled=True, mode='live', channels=['email'], daily_limit=20)
+
+        def make_ready_email(slug: str) -> int:
+            job_id = self._add_job(
+                company_name=f'{slug.title()} Labs',
+                title='Reliability Engineer',
+                url=f'https://{slug}.example.org/jobs/1',
+                score=75,
+                application_email=f'jobs@{slug}.invalid',
+            )
+            docs = self._add_ready_docs(job_id, language='de')
+            with self.factory.begin() as session:
+                row = AutoApplication(
+                    profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                    company_keys=[f'{slug} labs'], channel='email', target=f'jobs@{slug}.invalid',
+                    mode='live', state='ready', documents=docs,
+                )
+                session.add(row)
+                session.flush()
+                return row.id
+
+        # 1. NOOP runs BEFORE opening the authorising transaction and OUTSIDE the advisory lock.
+        id_nolock = make_ready_email('noopnolock')
+        lock_free_during_noop: list[bool] = []
+        auth_tx_started_before_noop: list[bool] = []
+        tx_count = [0]
+        base_factory = self.factory
+
+        class CountingFactory:
+            def __call__(self):
+                return base_factory()
+
+            @contextmanager
+            def begin(self):
+                tx_count[0] += 1
+                with base_factory.begin() as sess:
+                    yield sess
+
+        class ProbeLockSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): return (250, b'OK')
+            def noop(self):
+                # Phase 1 committed (tx_count == 1); Phase 3 has NOT opened yet.
+                auth_tx_started_before_noop.append(tx_count[0] > 1)
+                with base_factory.begin() as probe:
+                    got = bool(probe.scalar(
+                        sa_text('SELECT pg_try_advisory_xact_lock(:ns, :key)'),
+                        {'ns': auto_apply.AUTO_APPLY_LOCK_NAMESPACE, 'key': auto_apply.AUTO_APPLY_AUTHORISE_LOCK_KEY},
+                    ))
+                    lock_free_during_noop.append(got)
+                return (250, b'OK')
+            def rset(self): return (250, b'OK')
+            def data(self, raw): return (250, b'OK')
+            def quit(self): pass
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', ProbeLockSmtp):
+            outcome = auto_apply.execute_email_application(id_nolock, session_factory=CountingFactory())
+        self.assertEqual(outcome, 'sent')
+        self.assertEqual(auth_tx_started_before_noop, [False])
+        self.assertEqual(lock_free_during_noop, [True])
+
+        # 2. Absolute deadline on NOOP: even if server.noop() returns (250, b'OK') without a socket
+        #    timeout (trickle bytes), monotonic() > deadline makes it a timeout (RSET, close, retry,
+        #    authorising tx never started).
+        id_trickle = make_ready_email('nooptrickle')
+        trickle_events: list[str] = []
+        tx_count[0] = 0
+        # 1: rcpt_deadline=100+30=130, 2: pre-noop=125.0 (5.0s left), 3: post-noop=130.5 (>130.0!)
+        ticks_trickle = iter([100.0, 125.0, 130.5])
+
+        class TrickleNoopSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): trickle_events.append('rcpt'); return (250, b'OK')
+            def noop(self): trickle_events.append('noop'); return (250, b'OK')
+            def rset(self): trickle_events.append('rset'); return (250, b'OK')
+            def data(self, raw): trickle_events.append('data'); return (250, b'OK')
+            def quit(self): trickle_events.append('quit')
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', TrickleNoopSmtp):
+            outcome_t = auto_apply.execute_email_application(
+                id_trickle, session_factory=CountingFactory(), monotonic_fn=lambda: next(ticks_trickle),
+            )
+        self.assertEqual(outcome_t, 'ready')
+        self.assertEqual(trickle_events, ['rcpt', 'noop', 'rset', 'quit'])
+        # Only Phase 1 (tx 1) and pre-auth retry write (tx 2) ran; Phase 3 never started.
+        self.assertEqual(tx_count[0], 2)
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_trickle)
+            self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
+
+        # Direct _smtp_noop_check deadline check:
+        direct_ticks = iter([100.0, 105.5])
+        with self.assertRaises(auto_apply._PreSendSmtpError) as ctx:
+            auto_apply._smtp_noop_check(
+                ProbeLockSmtp(), deadline=105.0, monotonic_fn=lambda: next(direct_ticks),
+            )
+        self.assertEqual(ctx.exception.category, 'timeout')
+
+        # 3. SMTPServerDisconnected with TimeoutError __context__ or __cause__ classifies as 'timeout',
+        #    while plain SMTPServerDisconnected does NOT.
+        try:
+            try:
+                raise TimeoutError('timed out')
+            except OSError:
+                raise smtplib.SMTPServerDisconnected('Connection unexpectedly closed: timed out')
+        except smtplib.SMTPServerDisconnected as ctx_err:
+            self.assertEqual(auto_apply.classify_smtp_error(ctx_err), ('timeout', None))
+
+        cause_err = smtplib.SMTPServerDisconnected('closed')
+        cause_err.__cause__ = socket.timeout('timed out')
+        self.assertEqual(auto_apply.classify_smtp_error(cause_err), ('timeout', None))
+
+        plain_disc = smtplib.SMTPServerDisconnected('server closed connection')
+        self.assertNotEqual(auto_apply.classify_smtp_error(plain_disc)[0], 'timeout')
+
+        # End-to-end: NOOP raising SMTPServerDisconnected with TimeoutError __context__ -> smtp:timeout, send_attempted=False.
+        id_disc = make_ready_email('noopdisc')
+        disc_events: list[str] = []
+
+        class DisconnectedTimeoutNoopSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): disc_events.append('rcpt'); return (250, b'OK')
+            def noop(self):
+                disc_events.append('noop')
+                try:
+                    raise TimeoutError('read timed out')
+                except OSError:
+                    raise smtplib.SMTPServerDisconnected('Connection unexpectedly closed: read timed out')
+            def rset(self): disc_events.append('rset'); return (250, b'OK')
+            def data(self, raw): disc_events.append('data'); return (250, b'OK')
+            def quit(self): disc_events.append('quit')
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', DisconnectedTimeoutNoopSmtp):
+            outcome_d = auto_apply.execute_email_application(id_disc, session_factory=self.factory)
+        self.assertEqual(outcome_d, 'ready')
+        self.assertEqual(disc_events, ['rcpt', 'noop', 'rset', 'quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_disc)
+            self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
+
+    def test_r10_f4_pre_click_refusal_returns_first_request_rejected_false_and_clears_send_attempted(self):
+        import asyncio
+        from tests.apply_session.test_apply_session import Round5FormChannelTests
+
+        self._enable_settings(enabled=True, mode='live', channels=['form'], min_score=60, manual_score=85)
+        _job_id, ledger_id = self._r5_live_form_row('Nordwind')
+        observed: dict[str, object] = {}
+
+        def runner(**kwargs):
+            s = apply_session.ApplySession(
+                profile_id=kwargs['profile_id'],
+                job_id=kwargs['job_id'],
+                url=kwargs['url'],
+                title=kwargs['title'],
+                context=kwargs['context'],
+                files=kwargs['files'],
+                autostart=False,
+                autonomous=True,
+                autonomous_mode=kwargs['mode'],
+                authorised=kwargs['authorised'],
+                check_claim=kwargs['check_claim'],
+                on_before_submit=lambda: False,  # Pre-click eligibility fails before any click/request.
+            )
+            try:
+                clicked = []
+                Round5FormChannelTests._submit_fixture(self, s, clicked)
+                with patch.object(apply_session, '_public_host', return_value=True):
+                    asyncio.run(s._submit_application({'summary': 'Done'}))
+                observed['clicked'] = clicked
+                observed['first_request_rejected'] = s.first_request_rejected
+                observed['non_get_requests'] = s.non_get_requests
+                return apply_session.AutonomousFormResult(
+                    outcome=s.autonomous_outcome or 'needs_manual',
+                    reason=s.autonomous_reason,
+                    summary=s.summary,
+                    log=[],
+                    screenshot=None,
+                    submit_committed=s._submit_committed,
+                    non_get_requests=s.non_get_requests,
+                    websockets_left=s.websockets_left,
+                    first_request_rejected=s.first_request_rejected,
+                )
+            finally:
+                s.close()
+
+        outcome = self._r5_execute(ledger_id, runner)
+        self.assertEqual(observed['clicked'], [])
+        self.assertFalse(observed['first_request_rejected'])
+        self.assertEqual(observed['non_get_requests'], 0)
+        self.assertEqual(outcome, 'needs_manual')
+        with self.factory() as session:
+            row = session.get(AutoApplication, ledger_id)
+            self.assertEqual((row.state, row.reason), ('needs_manual', 'eligibility_changed'))
+            # Pre-click refusal (no click, no request) follows the zero-request path and clears send_attempted!
+            self.assertFalse(row.send_attempted)
 
 
 if __name__ == '__main__':
