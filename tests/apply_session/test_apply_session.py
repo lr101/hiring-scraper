@@ -3347,6 +3347,11 @@ class Round14SessionTests(unittest.TestCase):
             'not_modified_without_location': _R5Resp(304, {}),
             'urlsplit_rejects_ipv6': self._redirect('http://[::1/apply'),
             'no_hostname': self._redirect('http:///apply'),
+            # Round 15: same-scheme and network-path targets without a host (urljoin would
+            # otherwise resolve them to /apply on the current host).
+            'no_hostname_same_scheme': self._redirect('https:///apply'),
+            'same_scheme_relative_path': self._redirect('https:apply'),
+            'network_path_without_host': self._redirect('///apply'),
             'no_hostname_mailto': self._redirect('mailto:jobs@kestrel-werke.de'),
             'invalid_port': self._redirect('https://jobs.kestrel-werke.de:99999/apply'),
         }

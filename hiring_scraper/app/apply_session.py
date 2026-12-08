@@ -225,6 +225,11 @@ def _start_chain_redirect_target(base_url: str, headers: dict) -> str | None:
     if not location:
         return None
     try:
+        # Round 15 (F3c): judge the raw Location before joining. ``urljoin`` turns a same-scheme
+        # ``http:///apply`` (or a network-path ``///apply``) into a path on the current host.
+        raw = urlsplit(location)
+        if (raw.scheme or location.startswith('//')) and not raw.hostname:
+            return None
         target = urljoin(base_url, location)
         if not urlsplit(target).hostname:
             return None
