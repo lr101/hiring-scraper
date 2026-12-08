@@ -3150,13 +3150,13 @@ class Round13SessionTests(unittest.TestCase):
 
         # Redirect targets: the scheme is parsed and lowercased before any prefix test, the host
         # must be present and public, and LinkedIn is blocked, all before the hop connects.
+        # (Round 14, F3c: a target without a host is an invalid target, see Round14SessionTests.)
         cases = {
             'upper_case_scheme_private_host': ('HTTP://10.0.0.5/collect', 'private_host'),
             'mixed_case_scheme_private_host': ('hTtPs://192.168.1.10/', 'private_host'),
             'upper_case_scheme_linkedin': ('HTTPS://WWW.LINKEDIN.COM/jobs/view/1', 'linkedin'),
             'non_http_scheme': ('ftp://jobs.kestrel-werke.de/cv.pdf', 'private_host'),
             'websocket_scheme': ('wss://jobs.kestrel-werke.de/live', 'private_host'),
-            'missing_host': ('http:///apply', 'private_host'),
             'user_info': ('https://user:pw@jobs.kestrel-werke.de/apply', 'private_host'),
             'unknown_host': ('https://collector.fictional-tracker.example/', 'private_host'),
         }
@@ -3237,6 +3237,169 @@ class Round13SessionTests(unittest.TestCase):
         self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
         guard_logs = [e['text'] for e in s.snapshot()['log'] if e['kind'] == 'guard']
         self.assertTrue(any(t.startswith('too_many_redirects') for t in guard_logs), guard_logs)
+
+
+class Round14SessionTests(unittest.TestCase):
+    """Review round 14 (F3b, F3c): ambiguous paths, loop before cap, invalid redirect targets and
+    exceptions after the first GET are terminal; invented companies only."""
+
+    START = Round13SessionTests.START
+    PUBLIC = Round13SessionTests.PUBLIC
+    _session = Round13SessionTests._session
+    _resolve = Round13SessionTests._resolve
+    _redirect = staticmethod(Round13SessionTests._redirect)
+    _assert_stopped = Round13SessionTests._assert_stopped
+
+    def _guard_codes(self, session):
+        return [e['text'].split(':', 1)[0] for e in session.snapshot()['log'] if e['kind'] == 'guard']
+
+    # --- F3b: ambiguous paths ---------------------------------------------------------------
+
+    def test_r14_f3b_ambiguous_paths_stop_the_chain_before_the_get(self):
+        base = 'https://careers.kestrel-werke.de'
+        ambiguous = {
+            'dot_dot': '/sub/../apply',
+            'dot': '/./apply',
+            'percent_dot_dot_lower': '/sub/%2e%2e/apply',
+            'percent_dot_dot_mixed': '/sub/%2E%2e/apply',
+            'half_encoded_dot_dot': '/sub/.%2E/apply',
+            'percent_dot': '/sub/%2e/apply',
+            'trailing_dot_dot': '/sub/..',
+            'backslash': '/sub\\..\\apply',
+            'encoded_slash': '/sub%2F..%2fapply',
+            'encoded_backslash': '/sub%5c..%5Capply',
+            'encoded_nul': '/apply%00.html',
+        }
+        # The first GET is checked too: nothing is requested.
+        for label, path in ambiguous.items():
+            for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
+                with self.subTest(start=label, mode=mode):
+                    s, api = self._session(mode=mode, url=base + path)
+                    self.assertIsNone(self._resolve(s))
+                    self.assertEqual(api.calls, [])
+                    self._assert_stopped(s, outcome, 'redirect_chain_failed')
+                    self.assertIn('redirect_path_ambiguous', self._guard_codes(s))
+
+        # Redirect targets, absolute and relative. A literal ".." in an absolute Location is
+        # kept by urljoin; "%2e%2e" is kept in a relative one. Both are requested by the client
+        # as the already-visited start URL, so the chain stops before the GET.
+        targets = {
+            'absolute_dot_dot_back_to_start': base + '/sub/../apply',
+            'relative_percent_dot_dot_back_to_start': '/sub/%2e%2e/apply',
+            'relative_percent_dot_upper': '/x/%2E/apply',
+            'relative_backslash': '/de\\apply',
+            'relative_encoded_slash': '/de%2Fapply',
+        }
+        for label, location in targets.items():
+            with self.subTest(target=label):
+                s, api = self._session(handler=lambda url, loc=location: (
+                    self._redirect(loc) if url == self.START else _R5Resp(200)
+                ))
+                self.assertIsNone(self._resolve(s))
+                self.assertEqual(api.calls, [self.START], 'the ambiguous hop must never be requested')
+                # Ambiguous is checked before "already visited": never redirect_loop here.
+                self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+
+        # Controls: unambiguous paths resolve; a relative "../" is resolved by urljoin to a clean
+        # path before the check, and "..jobs" is not a dot segment.
+        for label, location, final in (
+            ('relative_parent', '../de/apply', base + '/de/apply'),
+            ('dots_inside_segment', '/de/..jobs/apply', base + '/de/..jobs/apply'),
+        ):
+            with self.subTest(control=label):
+                s, api = self._session(handler=lambda url, loc=location: (
+                    self._redirect(loc) if url == self.START else _R5Resp(200, {}, b'<p>Form</p>')
+                ))
+                self.assertEqual(self._resolve(s), final)
+                self.assertEqual(api.calls, [self.START, final])
+                self.assertIsNone(s.autonomous_outcome)
+
+    def test_r14_f3b_repeated_hop_is_a_loop_even_at_the_cap(self):
+        # Five GETs, the fifth redirecting back to the second: a loop, not "too many redirects".
+        def handler(url):
+            index = int(url.rsplit('/h', 1)[1]) if '/h' in url else 0
+            return self._redirect('/h1' if index >= 4 else f'/h{index + 1}')
+
+        for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
+            with self.subTest(mode=mode):
+                s, api = self._session(mode=mode, handler=handler)
+                self.assertIsNone(self._resolve(s))
+                self.assertEqual(len(api.calls), apply_session._MAX_START_URL_HOPS)
+                self._assert_stopped(s, outcome, 'redirect_loop')
+                self.assertNotIn('too_many_redirects', self._guard_codes(s))
+
+        # A new target at the cap still ends as redirect_chain_failed (unchanged).
+        s, api = self._session(handler=lambda url: self._redirect(
+            f"/h{int(url.rsplit('/h', 1)[1]) + 1 if '/h' in url else 1}"
+        ))
+        self.assertIsNone(self._resolve(s))
+        self.assertEqual(len(api.calls), apply_session._MAX_START_URL_HOPS)
+        self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+        self.assertIn('too_many_redirects', self._guard_codes(s))
+
+    # --- F3c: invalid targets and exceptions are terminal ----------------------------------
+
+    def test_r14_f3c_missing_or_invalid_location_is_terminal(self):
+        cases = {
+            'missing': self._redirect(None),
+            'empty': _R5Resp(302, {'location': ''}),
+            'whitespace_only': _R5Resp(301, {'location': ' \t '}),
+            'not_modified_without_location': _R5Resp(304, {}),
+            'urlsplit_rejects_ipv6': self._redirect('http://[::1/apply'),
+            'no_hostname': self._redirect('http:///apply'),
+            'no_hostname_mailto': self._redirect('mailto:jobs@kestrel-werke.de'),
+            'invalid_port': self._redirect('https://jobs.kestrel-werke.de:99999/apply'),
+        }
+        for label, resp in cases.items():
+            for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
+                with self.subTest(case=label, mode=mode):
+                    s, api = self._session(mode=mode, handler=lambda url, r=resp: (
+                        r if url == self.START else _R5Resp(200, {}, b'<p>Form</p>')
+                    ))
+                    self.assertIsNone(self._resolve(s))
+                    self.assertEqual(api.calls, [self.START])
+                    self._assert_stopped(s, outcome, 'redirect_chain_failed')
+
+    def test_r14_f3c_exception_after_the_first_get_is_terminal_before_it_propagates(self):
+        import asyncio
+
+        def public_or_raise(host):
+            if host == 'jobs.kestrel-werke.de':
+                raise OSError('resolver failed')
+            return host in self.PUBLIC
+
+        def chain(url):
+            return self._redirect('https://jobs.kestrel-werke.de/apply') if url == self.START else _R5Resp(200)
+
+        # The second hop's egress check raises after the first GET: terminal, never transient.
+        for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
+            with self.subTest(case='hop_check_raises', mode=mode):
+                s, api = self._session(mode=mode, handler=chain)
+                with mock.patch.object(apply_session, '_public_host', side_effect=public_or_raise):
+                    self.assertIsNone(asyncio.run(s._resolve_start_url()))
+                self.assertEqual(api.calls, [self.START])
+                self._assert_stopped(s, outcome, 'redirect_chain_failed')
+                self.assertIn('redirect_chain_error', self._guard_codes(s))
+
+        # An unreadable response object after the GET: terminal as well.
+        class BadStatus(_R5Resp):
+            status = property(lambda self: 'not-a-status')
+
+            def __init__(self):
+                self.headers = {}
+
+        s, api = self._session(handler=lambda _url: BadStatus())
+        self.assertIsNone(self._resolve(s))
+        self.assertEqual(api.calls, [self.START])
+        self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+
+        # Before the first GET is attempted, an exception still propagates (transient, as before).
+        s, api = self._session()
+        with mock.patch.object(apply_session, '_public_host', side_effect=OSError('resolver failed')):
+            with self.assertRaises(OSError):
+                asyncio.run(s._resolve_start_url())
+        self.assertEqual(api.calls, [])
+        self.assertIsNone(s.autonomous_outcome)
 
 
 def types_namespace(**kwargs):
@@ -3911,6 +4074,55 @@ class AutonomousBrowserRound13Tests(unittest.TestCase):
         self.assertEqual(s.autonomous_reason, 'redirect_chain_failed')
         self.assertEqual(s.non_get_requests, 0)
 
+
+
+@unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
+class AutonomousBrowserRound14Tests(unittest.TestCase):
+    """Real Chromium probe for review round 14 (F3b): a redirect to a dot-segment spelling of the
+    start URL stops the chain; the client never requests the start URL a second time."""
+
+    _run_session = AutonomousBrowserRound13Tests._run_session
+
+    def test_r14_chromium_dot_segment_redirect_to_start_is_never_requested(self):
+        from http.server import BaseHTTPRequestHandler
+
+        hits = []
+        location = {'value': ''}
+
+        class DotSegmentSite(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path == '/start':
+                    self.send_response(302)
+                    self.send_header('Location', location['value'].format(port=self.server.server_port))
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(b'<!doctype html><p>Apply here</p>')
+
+        targets = {
+            # urljoin keeps the literal dot segment of an absolute Location.
+            'absolute_dot_dot': 'http://127.0.0.1:{port}/sub/../start',
+            # urljoin keeps "%2e%2e"; the client decodes it to "..".
+            'relative_percent_dot_dot': '/sub/%2e%2e/start',
+            'relative_percent_dot_dot_upper': '/sub/%2E%2E/start',
+        }
+        for label, value in targets.items():
+            for mode, outcome in (('dry_run', 'dry_run_done'), ('live', 'needs_manual')):
+                with self.subTest(target=label, mode=mode):
+                    hits.clear()
+                    location['value'] = value
+                    s = self._run_session(DotSegmentSite, mode=mode)
+                    self.assertEqual(hits, ['/start'])
+                    self.assertEqual(s.autonomous_outcome, outcome)
+                    self.assertEqual(s.autonomous_reason, 'redirect_chain_failed')
+                    self.assertEqual(s.non_get_requests, 0)
+                    self.assertNotEqual(s.state, 'ready')
 
 if __name__ == '__main__':
     unittest.main()

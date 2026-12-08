@@ -4295,5 +4295,50 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
 
 
+    # --- Review round 14 ------------------------------------------------------------------------
+
+    def test_r14_f3c_start_chain_exception_after_first_get_is_never_retried(self):
+        """Round 14 (F3c): an exception once the first start-URL GET was attempted ends the session
+        (``redirect_chain_failed``); the ledger never schedules a retry of the start GET."""
+        import types
+
+        self._enable_settings(enabled=True, mode='live', channels=['form'])
+        gets: list[str] = []
+
+        class InvalidLocationApi:
+            async def get(self, url, **_kwargs):
+                gets.append(url)
+                # urljoin/urlsplit raise ValueError on this Location (unclosed IPv6 bracket).
+                return types.SimpleNamespace(status=302, headers={'location': 'http://[::1/apply'})
+
+        async def fake_main(session_self):
+            # The real session up to the prefetch, without launching Chromium.
+            session_self._browser_started = True
+            session_self.browser_context = types.SimpleNamespace(request=InvalidLocationApi())
+            await session_self._resolve_start_url()
+
+        for mode, company in (('live', 'ChainLiveCo'), ('dry_run', 'ChainDryCo')):
+            with self.subTest(mode=mode):
+                gets.clear()
+                _job_id, ledger_id = self._r5_live_form_row(company)
+                if mode == 'dry_run':
+                    with self.factory.begin() as session:
+                        session.get(AutoApplication, ledger_id).mode = 'dry_run'
+                with patch.object(apply_session.ApplySession, '_main', fake_main), \
+                        patch.object(apply_session, '_public_host', return_value=True):
+                    # The default runner (apply_session.run_autonomous) maps the outcome.
+                    outcome = self._r5_execute(ledger_id, None)
+                expected = 'needs_manual' if mode == 'live' else 'dry_run_done'
+                self.assertEqual(outcome, expected)
+                self.assertEqual(gets, [f'https://{company.lower()}.example.org/apply/1'])
+                with self.factory() as session:
+                    row = session.get(AutoApplication, ledger_id)
+                    self.assertEqual((row.state, row.reason), (expected, 'redirect_chain_failed'))
+                    self.assertIsNone(row.next_attempt_at, 'no retry may be scheduled')
+                    self.assertEqual(int(row.attempts or 0), 0)
+                    self.assertFalse(row.send_attempted)
+                    self.assertIsNone(row.claim_token)
+
+
 if __name__ == '__main__':
     unittest.main()

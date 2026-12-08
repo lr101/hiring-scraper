@@ -1380,6 +1380,54 @@ class AutoApplyInboxReview13PureTests(unittest.TestCase):
                     )
 
 
+class AutoApplyInboxReview14PureTests(unittest.TestCase):
+    """Review round 14 (I2a): padded quoted-printable soft breaks; invented mailboxes only."""
+
+    ORIG_ID = AutoApplyInboxReview12PureTests.ORIG_ID
+    RCPT = AutoApplyInboxReview12PureTests.RCPT
+    BOUNDARY = AutoApplyInboxReview12PureTests.BOUNDARY
+    _dsn = AutoApplyInboxReview12PureTests._dsn
+    _assert_bounce = AutoApplyInboxReview12PureTests._assert_bounce
+    _assert_malformed = AutoApplyInboxReview12PureTests._assert_malformed
+    _returned = AutoApplyInboxReview13PureTests._returned
+
+    RFC822 = AutoApplyInboxReview13PureTests.RFC822
+    RFC822_QP = b'Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable (returned)\r\n'
+
+    def _qp_returned(self, subject_end: bytes) -> bytes:
+        return (
+            b'From: applicant@fictional-mailbox.invalid\r\n'
+            + f'To: {self.RCPT}\r\n'.encode()
+            + b'Subject: Bewerbung' + subject_end
+            + f'Message-ID: {self.ORIG_ID}\r\n'.encode()
+            + b'MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCover letter.\r\n'
+        )
+
+    def test_r14_i2a_padded_qp_soft_break_is_malformed(self):
+        from hiring_scraper import auto_apply_inbox as inbox_mod
+
+        # Controls: the same reports without a padded soft break still bounce.
+        self._assert_bounce(self._dsn(p3_hdrs=self.RFC822_QP, p3_body=self._qp_returned(b'\r\n')), 'control')
+        self._assert_bounce(self._dsn(p3_hdrs=self.RFC822, p3_body=self._returned(
+            b'Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n'
+            b'Gr=C3=BC=C3=9Fe aus=\r\n Berlin\r\n'
+        )), 'leaf_unpadded_soft_break')
+
+        # Returned part: a padded soft break inside Subject hides the Message-ID from an RFC 2045
+        # decoder (lines joined) while quopri keeps it as a header. Malformed, never a bounce.
+        for label, pad in (('space', b'= \r\n'), ('spaces', b'=   \r\n'), ('tab', b'=\t\r\n'),
+                           ('mixed_lf', b'= \t\n'), ('bare_cr', b'= \r')):
+            with self.subTest(returned=label):
+                self._assert_malformed(self._dsn(p3_hdrs=self.RFC822_QP, p3_body=self._qp_returned(pad)), label)
+                self.assertIsNone(inbox_mod._decode_transfer_encoding('quoted-printable', b'a' + pad + b'b'))
+
+        # Leaf inside the returned message: same rule.
+        self._assert_malformed(self._dsn(p3_hdrs=self.RFC822, p3_body=self._returned(
+            b'Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n'
+            b'Gr=C3=BC=C3=9Fe aus=  \r\n Berlin\r\n'
+        )), 'leaf_padded_soft_break')
+
+
 class AutoApplyInboxPostgresTests(unittest.TestCase):
     def setUp(self):
         # Round 6 (5): domain-only strong matches need the provider's authserv-id configured; the
@@ -5049,6 +5097,74 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             self._ingest(session, [parsed_ok])
             ledger = session.get(AutoApplication, ledger_id)
             self.assertEqual((ledger.state, ledger.reason), ('needs_manual', 'bounced'))
+
+    def test_r14_i2a_padded_qp_soft_break_in_returned_subject_never_bounces(self):
+        """Round 14 (I2a): a commented quoted-printable CTE plus a padded soft break inside the
+        returned ``Subject`` (which hides the ``Message-ID`` from an RFC 2045 decoder) is malformed:
+        the ledger row stays unchanged, with and without the authserv-id."""
+        boundary = '==DSN-R14-I2A=='
+
+        def make_dsn(slug: str, subject_end: bytes, suffix: str) -> bytes:
+            returned = (
+                b'From: applicant@fictional-mailbox.invalid\r\n'
+                + f'To: jobs@{slug}.invalid\r\n'.encode()
+                + b'Subject: Bewerbung' + subject_end
+                + f'Message-ID: <sent-{slug}@fictional-mailbox.invalid>\r\n'.encode()
+                + b'MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nCover letter.\r\n'
+            )
+            return (
+                b'From: Mail Delivery System <MAILER-DAEMON@mail.fictional.invalid>\r\n'
+                b'To: applicant@fictional-mailbox.invalid\r\n'
+                + f'Subject: Delivery Status Notification ({suffix})\r\n'.encode()
+                + f'Message-ID: <dsn-r14-i2a-{suffix}@mail.fictional.invalid>\r\n'.encode()
+                + b'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+                b'Auto-Submitted: auto-replied\r\n'
+                b'MIME-Version: 1.0\r\n'
+                + f'Content-Type: multipart/report; report-type=delivery-status; boundary="{boundary}"\r\n\r\n'.encode()
+                + f'--{boundary}\r\nContent-Type: text/plain\r\n\r\nBounce notice.\r\n'.encode()
+                + f'--{boundary}\r\nContent-Type: message/delivery-status\r\n\r\n'.encode()
+                + b'Reporting-MTA: dns; mail.fictional.invalid\r\n\r\n'
+                + f'Final-Recipient: rfc822; jobs@{slug}.invalid\r\nAction: failed\r\nStatus: 5.1.1\r\n'.encode()
+                + f'--{boundary}\r\n'.encode()
+                + b'Content-Type: message/rfc822\r\nContent-Transfer-Encoding: Quoted-Printable (returned)\r\n\r\n'
+                + returned + f'\r\n--{boundary}--\r\n'.encode()
+            )
+
+        def snapshot(ledger_id: int):
+            with self.factory() as session:
+                row = session.get(AutoApplication, ledger_id)
+                return (row.state, row.reason, row.send_attempted, row.updated_at, len(row.log or []))
+
+        uid = 1
+        for authserv in (True, False):
+            slug = 'padqp' + ('auth' if authserv else 'noauth')
+            with self.subTest(authserv=authserv), patch.dict(os.environ, {}, clear=False):
+                if not authserv:
+                    os.environ.pop('RADIUS_APPLY_IMAP_AUTHSERV_ID', None)
+                with self.factory.begin() as session:
+                    _job_id, ledger_id = self._r4_sent_job(session, slug)
+                before = snapshot(ledger_id)
+                for label, pad in (('spaces', b'=  \r\n'), ('tab', b'=\t\r\n')):
+                    raw = make_dsn(slug, pad, f'{slug}-{label}')
+                    parsed = parse_email_bytes(raw, uid=uid, uidvalidity=4114, folder='INBOX')
+                    uid += 1
+                    self.assertEqual(parsed.dsn_original_message_ids, (), label)
+                    self.assertEqual(parsed.dsn_recipients, (), label)
+                    with self.factory.begin() as session:
+                        row = self._ingest(session, [parsed])[0]
+                        self.assertFalse(row.applied, label)
+                    self.assertEqual(snapshot(ledger_id), before, f'{label}: the ledger row must not change')
+
+                # Control: the same report without the padded soft break is a bounce.
+                control = parse_email_bytes(
+                    make_dsn(slug, b'\r\n', f'{slug}-control'), uid=uid, uidvalidity=4114, folder='INBOX',
+                )
+                uid += 1
+                self.assertEqual(control.dsn_original_message_ids, (f'<sent-{slug}@fictional-mailbox.invalid>',))
+                with self.factory.begin() as session:
+                    self._ingest(session, [control])
+                    ledger = session.get(AutoApplication, ledger_id)
+                    self.assertEqual((ledger.state, ledger.reason), ('needs_manual', 'bounced'))
 
     def test_r11_i3_rfc2047_encoded_words_are_opaque_before_comment_stripping(self):
         with self.factory.begin() as session:

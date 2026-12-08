@@ -190,6 +190,51 @@ def _start_chain_key(url: str) -> str | None:
     query = f'?{parts.query}' if parts.query else ''
     return f'{scheme}://{netloc}{parts.path or "/"}{query}'
 
+# Round 14 (F3b): path tokens a client may decode or normalise differently from ``urlsplit``.
+_AMBIGUOUS_PATH_TOKEN_RE = re.compile(r'\\|%2f|%5c|%00', re.IGNORECASE)
+_PERCENT_DOT_RE = re.compile('%2e', re.IGNORECASE)
+
+
+def _start_chain_path_ambiguous(url: str) -> bool:
+    """Round 14 (F3b): ``True`` when the path of a start-chain URL is ambiguous.
+
+    A path is ambiguous when any segment is ``.`` or ``..`` after case-insensitive decoding of
+    ``%2e``, or when it contains a backslash, ``%2f``, ``%5c`` or ``%00``. The client's own
+    normalisation is not replicated: such a URL simply stops the chain. A URL that does not parse
+    counts as ambiguous.
+    """
+    try:
+        path = urlsplit(str(url or '')).path
+    except ValueError:
+        return True
+    if _AMBIGUOUS_PATH_TOKEN_RE.search(path):
+        return True
+    return any(_PERCENT_DOT_RE.sub('.', segment) in {'.', '..'} for segment in path.split('/'))
+
+
+def _start_chain_redirect_target(base_url: str, headers: dict) -> str | None:
+    """Round 14 (F3c): the resolved ``Location`` of a start-chain 3xx, or ``None`` when invalid.
+
+    Invalid: a missing, empty or whitespace-only ``Location``; one ``urljoin``/``urlsplit``
+    rejects; or one without a hostname (or a parsable canonical form) after resolution.
+    """
+    location = headers.get('location')
+    if location is None:
+        location = headers.get('Location')
+    location = str(location if location is not None else '').strip()
+    if not location:
+        return None
+    try:
+        target = urljoin(base_url, location)
+        if not urlsplit(target).hostname:
+            return None
+    except ValueError:
+        return None
+    if _start_chain_key(target) is None:
+        return None
+    return target
+
+
 _LOGIN_PAGE_RE = re.compile(
     r'\b(create\s+(?:an?\s+)?account|register\s+(?:an?\s+)?account|sign\s+up|sign\s+in|log\s+in|'
     r'konto\s+erstellen|benutzerkonto\s+erstellen|registrieren|anmelden|passwort\s+erstellen|'
@@ -1550,7 +1595,8 @@ class ApplySession:
                 await browser.close()
 
     async def _resolve_start_url(self) -> str | None:
-        """Round 12 (F3) + Round 13 (F3a-c): follow the start URL's redirect chain before ``goto``.
+        """Round 12 (F3) + Round 13 (F3a-c) + Round 14 (F3b, F3c): follow the start URL's redirect
+        chain before ``goto``.
 
         Playwright never routes the next hop of a redirect, so a redirect cannot be tied to the
         initial request by ``redirected_from``. Each hop is fetched here with ``max_redirects=0``
@@ -1559,12 +1605,18 @@ class ApplySession:
         prefetched final response without a second fetch.
 
         * Before every GET, the first included, ``_start_chain_hit`` runs the shared egress check
-          (parsed lowercased scheme http/https, a hostname, and ``_check_autonomous_url``).
-        * At most ``_MAX_START_URL_HOPS`` GETs. A hop whose fragment-free canonical URL was
-          already requested stops the chain without requesting it again (``redirect_loop``).
+          (parsed lowercased scheme http/https, a hostname, and ``_check_autonomous_url``), and a
+          URL with an ambiguous path (``_start_chain_path_ambiguous``) stops the chain
+          (``redirect_chain_failed``).
+        * Each redirect target is checked in this order: an invalid or missing target
+          (``_start_chain_redirect_target``) and then an ambiguous path end the chain
+          (``redirect_chain_failed``); a target whose fragment-free canonical URL was already
+          requested stops it without requesting it again (``redirect_loop``); a target past
+          ``_MAX_START_URL_HOPS`` GETs ends it (``redirect_chain_failed``).
         * There is no fallback: any failure (no request client, a failed GET, too many hops, an
           oversized or unreadable final response) ends the session (``redirect_chain_failed``).
-          A GET is never retried.
+          A GET is never retried. Any exception once the first GET was attempted is the same
+          terminal outcome, never a transient error; an exception before that propagates.
 
         Returns the URL to open, or ``None`` when the session stopped.
         """
@@ -1574,64 +1626,85 @@ class ApplySession:
             return None
         current_url = self.start_url
         requested: set[str] = set()
-        for _hop in range(_MAX_START_URL_HOPS):
-            if self._is_terminal_or_closing():
-                return None
-            hit = await self._start_chain_hit(current_url)
-            if self._is_terminal_or_closing():
-                return None
-            if hit is not None:
-                self._trip_egress_block(hit, current_url)
-                return None
-            key = _start_chain_key(current_url)
-            if key is None:
-                self._stop_start_chain('redirect_chain_failed', current_url)
-                return None
-            if key in requested:
-                self._stop_start_chain('redirect_loop', current_url)
-                return None
-            requested.add(key)
-            try:
-                resp = await request_api.get(
-                    urldefrag(current_url).url,
-                    max_redirects=0,
-                    timeout=15_000,
-                    headers={'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'},
-                )
-            except Exception:  # noqa: BLE001 - never retried, never handed to the route handler
-                self._stop_start_chain('redirect_chain_failed', current_url)
-                return None
-            keep = False
-            try:
+        get_attempted = False
+        try:
+            while True:
                 if self._is_terminal_or_closing():
                     return None
-                status = int(getattr(resp, 'status', 200))
-                headers = getattr(resp, 'headers', None) or {}
-                location = headers.get('location') or headers.get('Location')
-                if 300 <= status < 400 and location:
-                    current_url = urljoin(current_url, str(location).strip())
-                    continue
-                if self._response_too_large(headers):
-                    self._stop_start_chain('redirect_chain_failed', current_url, log_code='response_too_large')
+                hit = await self._start_chain_hit(current_url)
+                if self._is_terminal_or_closing():
                     return None
-                try:
-                    body = await resp.body()
-                except Exception:  # noqa: BLE001
+                if hit is not None:
+                    self._trip_egress_block(hit, current_url)
+                    return None
+                if _start_chain_path_ambiguous(current_url):
+                    self._stop_start_chain('redirect_chain_failed', current_url, log_code='redirect_path_ambiguous')
+                    return None
+                key = _start_chain_key(current_url)
+                if key is None:
                     self._stop_start_chain('redirect_chain_failed', current_url)
                     return None
-                if self._is_terminal_or_closing():
+                requested.add(key)
+                get_attempted = True
+                try:
+                    resp = await request_api.get(
+                        urldefrag(current_url).url,
+                        max_redirects=0,
+                        timeout=15_000,
+                        headers={'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'},
+                    )
+                except Exception:  # noqa: BLE001 - never retried, never handed to the route handler
+                    self._stop_start_chain('redirect_chain_failed', current_url)
                     return None
-                if len(body or b'') > _MAX_AUTONOMOUS_RESPONSE_BYTES:
-                    self._stop_start_chain('redirect_chain_failed', current_url, log_code='response_too_large')
-                    return None
-                self._prefetched_initial_response = resp
-                keep = True
-                return current_url
-            finally:
-                if not keep:
-                    await _dispose_response(resp)
-        self._stop_start_chain('redirect_chain_failed', current_url, log_code='too_many_redirects')
-        return None
+                keep = False
+                try:
+                    if self._is_terminal_or_closing():
+                        return None
+                    status = int(getattr(resp, 'status', 200))
+                    headers = getattr(resp, 'headers', None) or {}
+                    if 300 <= status < 400:
+                        target = _start_chain_redirect_target(current_url, headers)
+                        if target is None:
+                            self._stop_start_chain(
+                                'redirect_chain_failed', current_url, log_code='redirect_target_invalid',
+                            )
+                            return None
+                        if _start_chain_path_ambiguous(target):
+                            self._stop_start_chain('redirect_chain_failed', target, log_code='redirect_path_ambiguous')
+                            return None
+                        if _start_chain_key(target) in requested:
+                            self._stop_start_chain('redirect_loop', target)
+                            return None
+                        if len(requested) >= _MAX_START_URL_HOPS:
+                            self._stop_start_chain('redirect_chain_failed', target, log_code='too_many_redirects')
+                            return None
+                        current_url = target
+                        continue
+                    if self._response_too_large(headers):
+                        self._stop_start_chain('redirect_chain_failed', current_url, log_code='response_too_large')
+                        return None
+                    try:
+                        body = await resp.body()
+                    except Exception:  # noqa: BLE001
+                        self._stop_start_chain('redirect_chain_failed', current_url)
+                        return None
+                    if self._is_terminal_or_closing():
+                        return None
+                    if len(body or b'') > _MAX_AUTONOMOUS_RESPONSE_BYTES:
+                        self._stop_start_chain('redirect_chain_failed', current_url, log_code='response_too_large')
+                        return None
+                    self._prefetched_initial_response = resp
+                    keep = True
+                    return current_url
+                finally:
+                    if not keep:
+                        await _dispose_response(resp)
+        except Exception:  # noqa: BLE001 - Round 14 (F3c): terminal once a GET was attempted
+            if not get_attempted:
+                raise
+            self._prefetched_initial_response = None
+            self._stop_start_chain('redirect_chain_failed', current_url, log_code='redirect_chain_error')
+            return None
 
     async def _start_chain_hit(self, url: str) -> str | None:
         """Round 13 (F3a): the egress check before every start-chain GET, the first included.

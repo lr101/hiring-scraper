@@ -351,17 +351,38 @@ WebSocket), while interactive user sessions remain unchanged:
       function. Every other scheme test in the session also uses the parsed, lowercased scheme
       (never a case-sensitive prefix test), so `HTTP://10.0.0.5/` is blocked like
       `http://10.0.0.5/`.
+    * **Ambiguous paths stop the chain:** before every GET, the first included, a URL whose path
+      is ambiguous ends the chain (`redirect_chain_failed`, guard code
+      `redirect_path_ambiguous`). A path is ambiguous when any segment is `.` or `..` after
+      case-insensitive decoding of `%2e` (`/sub/../apply`, `/sub/%2E%2e/apply`), or when it
+      contains a backslash, `%2f`, `%5c` or `%00`. Radius does not try to replicate the client's
+      normalisation, so a redirect to a dot-segment spelling of an already-requested URL is never
+      requested. The check runs on the resolved URL: `urljoin` already removes literal dot
+      segments from a relative `Location` (`../de/apply` stays allowed), while an absolute
+      `Location` and `%2e%2e` keep them and stop.
     * **No repeats, short chain:** at most 5 GETs. Radius tracks the fragment-free canonical URLs
-      it already requested (lowercased scheme and host, default port dropped); a hop that leads
-      back to one of them, including a `302` to a bare `#anchor`, stops the chain without
-      requesting it again (`redirect_loop`).
+      it already requested (lowercased scheme and host, default port dropped). Each redirect
+      response is checked in this order: an invalid or missing target ends the chain
+      (`redirect_chain_failed`); then an ambiguous path (`redirect_chain_failed`); then a target
+      that leads back to an already-requested URL, including a `302` to a bare `#anchor`, stops
+      the chain without requesting it again (`redirect_loop`, even when the 5-GET cap is reached
+      at the same time); only then does a new target past the cap end it
+      (`redirect_chain_failed`, guard code `too_many_redirects`).
+    * **Invalid or missing redirect targets are terminal:** a 3xx whose `Location` is missing,
+      empty or whitespace-only, that `urljoin`/`urlsplit` rejects, or that has no hostname after
+      resolution ends the chain (`redirect_chain_failed`, guard code `redirect_target_invalid`);
+      it is never read as the final response.
     * **Start URLs with redirect loops or failing chains go to manual handling.** If resolving
-      fails for any reason (a loop, more than 5 GETs, a failed or timed-out GET, an unreadable or
-      over-10 MB final response), the session ends before `goto`: `needs_manual` with
-      `redirect_loop` or `redirect_chain_failed` (`dry_run_done` with the same reason in a dry
-      run). A GET is never retried, and the route handler never follows the initial load's
-      redirects itself: the initial request is fulfilled only from a successful prefetch, and
-      any other request that counts as the initial load is aborted (`redirect_chain_failed`).
+      fails for any reason (a loop, more than 5 GETs, an ambiguous path, an invalid redirect
+      target, a failed or timed-out GET, an unreadable or over-10 MB final response), the session
+      ends before `goto`: `needs_manual` with `redirect_loop` or `redirect_chain_failed`
+      (`dry_run_done` with the same reason in a dry run). Any exception once the first GET was
+      attempted is the same terminal `redirect_chain_failed` outcome (guard code
+      `redirect_chain_error`), never a transient error, so the worker never retries the start GET;
+      an exception before the first GET is attempted stays transient, as before. A GET is never
+      retried, and the route handler never follows the initial load's redirects itself: the
+      initial request is fulfilled only from a successful prefetch, and any other request that
+      counts as the initial load is aborted (`redirect_chain_failed`).
   * **Network-boundary guarantee (`_route` and every redirect hop):** one shared classifier and gate
     handles both direct requests and `max_redirects=0` redirect hops. After the initial load,
     **every** main-frame document request to the reserved destination counts as *possibly
@@ -476,7 +497,10 @@ WebSocket), while interactive user sessions remain unchanged:
   redirects) end `needs_manual`/`uncertain` and are resolved by the applicant.
 - **Forms:** start URLs with redirect loops or failing redirect chains go to manual handling
   (`needs_manual`, `redirect_loop` / `redirect_chain_failed`) before the browser loads any page;
-  a portal whose redirect chain fails only transiently is not retried automatically.
+  a portal whose redirect chain fails only transiently is not retried automatically. A portal
+  that redirects through an ambiguous path (dot segments, `%2e`, a backslash, `%2f`, `%5c` or
+  `%00`) or sends a 3xx without a usable `Location` also goes to manual handling, even if a
+  browser would have reached the form.
 - **Forms:** confirmation wording is heuristic. A portal that confirms with unusual wording ends
   `uncertain` (safe default: the role and the company stay blocked until resolved), and a
   portal that shows a success phrase for something else could be read as `sent`.

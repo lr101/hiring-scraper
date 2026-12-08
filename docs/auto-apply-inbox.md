@@ -128,7 +128,11 @@ updated_at`.
        token:** the header is parsed with `policy.default` and its `.cte` (lowercased, comments
        removed) selects the decoder, never a raw string comparison. A defective header is
        malformed; `base64` decodes strictly (`validate=True`), `quoted-printable` decodes
-       strictly (a stray `=` is malformed), and `7bit`/`8bit`/`binary` (or no header) is
+       strictly (a stray `=` is malformed, and so is a padded soft break: before decoding, the
+       raw encoded bytes are scanned for `=` followed by one or more spaces or tabs and then
+       CR/LF; RFC 2045 decoders drop the padding and join the lines while Python's `quopri` keeps
+       them apart, so a `Message-ID` folded into the returned `Subject` could otherwise surface
+       as a header and cause a false bounce), and `7bit`/`8bit`/`binary` (or no header) is
        identity. Any other token is malformed. The same token-selected decoder is used for part
        3 and for every leaf inside a returned message.
        * For `message/rfc822` / `message/global`, the decoded bytes are parsed as a **full

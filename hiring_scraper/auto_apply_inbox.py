@@ -1443,6 +1443,10 @@ def _parse_dsn_block_lines(
 
 
 _INVALID_QP_RE = re.compile(rb'=(?![0-9A-Fa-f]{2}|[ \t]*\r?\n)')
+# Round 14 (I2a): a soft break padded with spaces/tabs (``=`` + whitespace + CR/LF). RFC 2045
+# decoders drop the padding and join the lines; ``quopri`` keeps them apart, so a header the
+# sender folded into ``Subject`` could surface as its own line. Such a report is malformed.
+_PADDED_QP_SOFT_BREAK_RE = re.compile(rb'=[ \t]+[\r\n]')
 _KNOWN_DSN_CTES = frozenset({'7bit', '8bit', 'binary', 'base64', 'quoted-printable'})
 _DSN_STATUS_PART_TYPES = frozenset({'message/delivery-status', 'message/global-delivery-status'})
 _DSN_FULL_MESSAGE_RETURNED_TYPES = frozenset({'message/rfc822', 'message/global'})
@@ -1561,7 +1565,8 @@ def _parsed_cte(headers: Message) -> tuple[str | None, str | None]:
 def _decode_transfer_encoding(token: str, raw: bytes) -> bytes | None:
     """Round 13 (I2a): decode ``raw`` with the decoder the parsed CTE ``token`` selects.
 
-    Strict base64 (``validate=True``), strict quoted-printable (no stray ``=``), or identity for
+    Strict base64 (``validate=True``), strict quoted-printable (no stray ``=`` and, round 14 (I2a),
+    no padded soft break: the raw encoded bytes are scanned before decoding), or identity for
     ``7bit``/``8bit``/``binary``. Any other token, or any decode error, returns ``None``.
     """
     if token in _IDENTITY_CTES:
@@ -1572,7 +1577,7 @@ def _decode_transfer_encoding(token: str, raw: bytes) -> bytes | None:
         except (binascii.Error, ValueError):
             return None
     if token == 'quoted-printable':
-        if _INVALID_QP_RE.search(raw):
+        if _PADDED_QP_SOFT_BREAK_RE.search(raw) or _INVALID_QP_RE.search(raw):
             return None
         try:
             return quopri.decodestring(raw)
