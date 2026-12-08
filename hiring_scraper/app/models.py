@@ -1229,6 +1229,9 @@ class AutoApplyInboxState(Base):
     # Round 26: highest UID that existed when a generation change was detected; UIDs at or below it are
     # rescans (merge on the raw digest or review-only). Cleared once ``last_uid`` reaches it.
     rescan_boundary_uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Round 27: the SEARCH SINCE date of a pending rescan or initial scan, fixed when the scan starts and
+    # reused by every retry; cleared with the boundary (or, without one, once the initial scan is done).
+    rescan_since: Mapped[date | None] = mapped_column(Date, nullable=True)
     last_poll_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

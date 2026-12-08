@@ -38,13 +38,29 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
   `folder_missing`, `protocol_error`, `timeout`, `parse_error`, or `other`. Raw exception
   text and server responses are never stored or returned; a literal credential scrubber
   remains as a second layer.
+* **One poll at a time (round 27):** before it reads the cursor, a poll takes the session-level
+  `pg_try_advisory_lock(85793011, 15)` on a dedicated autocommit connection. It holds that lock
+  through IMAP I/O, ingestion, the cursor commit and the model checks (model retries included),
+  then releases it; if the unlock fails, the connection is discarded, which ends its session and
+  releases the lock. When another poll holds it, the new poll does nothing at all and returns
+  `skipped = 'poll_busy'`: no cursor read, no IMAP contact, no error recorded.
 * **Cursor (`auto_apply_inbox_state`):** persists `(folder, uidvalidity, last_uid)` together,
-  plus `rescan_boundary_uid` while a rescan after a generation change is pending (see below).
+  plus `rescan_boundary_uid` while a rescan after a generation change is pending (see below) and
+  `rescan_since` while a scan from UID 0 is pending. As soon as a poll has the generation (and,
+  after a change, the boundary), and before it searches or fetches any message, it commits the
+  folder, `UIDVALIDITY`, `rescan_boundary_uid`, `rescan_since` and a resume UID of 0 in a short
+  transaction of its own (round 27), only if the cursor still has the value read at the start;
+  otherwise the poll stops before fetching and keeps the newer cursor. A retry of that scan reuses the stored boundary and date and
+  never recomputes them, so mail delivered after detection stays beyond the boundary.
   A server that reports no `UIDVALIDITY` fails the poll (`protocol_error`) and leaves the
   cursor alone. The poll reads the cursor at the start and writes it back only if it is still
   that value, so an overlapping poll can never move it backwards; a failed poll only records
   `last_attempt_at` and the error category. A different `folder` or `uidvalidity` starts a
-  fresh state (30-day `SINCE` rescan). `last_uid` advances only past committed rows,
+  fresh state (30-day `SINCE` rescan). The `SINCE` date (`rescan_since`) is fixed when a scan
+  from UID 0 starts (a first poll, a generation change, or a cursor still at 0) and reused by
+  every poll until the scan is done: with a boundary, until the boundary is cleared; without one,
+  until `last_uid` leaves 0 or a poll completes. A retry after midnight therefore still searches
+  the oldest day. `last_uid` advances only past committed rows,
   quarantines and verified duplicates: polling stops at the first transient fetch or
   persistence failure so that UID is retried on the next cycle.
 * **Bounds:** at most **50 messages** per cycle, and one **60 s** deadline for the whole poll.
@@ -82,7 +98,8 @@ updated_at`.
     existed at detection time, `UIDNEXT - 1` from the `EXAMINE` response, or the highest UID of a
     read-only `UID SEARCH ALL` when the server sends no `UIDNEXT`. The very first poll (no saved
     generation) sets no boundary. The boundary is kept across polls and pages until `last_uid`
-    reaches it, then cleared. A poll that read every UID its search returned (no 50-message cut,
+    reaches it, then cleared. The boundary is committed before any message is fetched, so a poll
+  whose first fetch fails does not lose it (round 27). A poll that read every UID its search returned (no 50-message cut,
     no error, no deadline stop) has covered the boundary and moves `last_uid` to it; UIDs at or
     below the boundary outside the 30-day `SINCE` window are skipped, as before. A failed poll
     keeps the boundary as it is.
@@ -342,7 +359,12 @@ Automatic effects run **only** when `match_strength == 'strong'`, `confidence >=
 `needs_review_reason IS NULL`, and, for a stage change (rejection, interview), a confirmed
 model check.
 
-* **Lock order:** every inbox transaction that may touch ledger or Journey rows takes the shared
+* **Lock order:** the inbox poll lock `(85793011, 15)` (session-level, try-only) → the
+  `auto_apply_authorise` advisory lock `(85793011, 12)` or the cursor lock `(85793011, 14)`
+  (transaction-level, one short transaction each) → the email row → the ledger rows → the Journey
+  rows. Nothing ever waits on the poll lock (a busy poll is skipped), so holding it across IMAP I/O
+  cannot deadlock with the short transactions taken inside the poll or with any other writer. Every
+  inbox transaction that may touch ledger or Journey rows takes the shared
   `auto_apply_authorise` advisory lock `(85793011, 12)` first, then locks and re-reads the email
   row, the ledger rows and the Journey rows, in that order. This covers poll persistence,
   model results, review and assign actions, undo, and the form-confirmation Message-ID write.

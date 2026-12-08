@@ -209,6 +209,8 @@ def upgrade() -> None:
         sa.Column('last_uid', sa.BigInteger(), nullable=False, server_default=sa.text('0')),
         # Round 26: rescan boundary after a mailbox generation change (NULL when no rescan is pending).
         sa.Column('rescan_boundary_uid', sa.BigInteger(), nullable=True),
+        # Round 27: SEARCH SINCE date of a pending rescan or initial scan (NULL once it is done).
+        sa.Column('rescan_since', sa.Date(), nullable=True),
         sa.Column('last_poll_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('last_attempt_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('last_error', sa.Text(), nullable=True),
