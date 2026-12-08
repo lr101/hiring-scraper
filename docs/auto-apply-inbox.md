@@ -63,7 +63,7 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
 
 ## Stored message (`application_emails`), dedupe, and privacy
 
-Columns include `id, folder, uidvalidity, uid, fingerprint, message_id, in_reply_to,
+Columns include `id, folder, uidvalidity, uid, raw_sha256, message_id, in_reply_to,
 references (text[]), from_address, from_domain, subject, received_at, snippet, kind,
 confidence, match_strength, needs_review_reason, auto_application_id, job_id,
 external_application_id, applied, previous_stage, effect_record (jsonb), focus_suppressed,
@@ -71,26 +71,21 @@ ignored, resolved_by, model_status, model_attempts, model_next_attempt_at, model
 model_confidence, evidence_quote, model_quote_invalid, dsn_original_message_id, dsn_failed_recipients, created_at,
 updated_at`.
 
-* **Delivery key vs dedupe:** unique partial index on `(folder, uidvalidity, uid)`
-  (`NULLS NOT DISTINCT`) for exact mailbox deliveries, and unique partial index on
-  `fingerprint` (SHA-256 of normalised From, UTC Date, Subject, the first 2 KB of body text,
-  for DSNs the canonical DSN fields in full, so two reports with the same boilerplate stay
-  distinct, the valid, exact `Message-ID` hashed **complete** — any syntactically valid ID up to
-  the 998-character header line limit, never cut to the 512-character storage cap — or an explicit
-  empty marker without one, and the normalised `In-Reply-To` and `References` ID lists, so two
-  messages that differ only in `Message-ID` or thread headers are stored as two rows) for rescans
-  after a `UIDVALIDITY` change. A fingerprint match counts as a duplicate only when the stored row's
-  `Message-ID` equals the new one or both lack one (a generated `<generated-…@radius.invalid>` ID
-  counts as missing); a stored row's delivery key is never overwritten by a different message. Rows
-  stored before this change carry the legacy fingerprint (without the ID or thread headers); it is
-  checked as a fallback only when the stored `Message-ID` rule holds **and** the stored
-  `In-Reply-To` and `References` equal the new message's, and it is skipped entirely when a stored
-  ID may be truncated (length at or above the 512-character cap: the message is stored as a new row
-  and the old row is never overwritten). A legacy row matched this way is upgraded to the new
-  fingerprint. Quarantine rows use a fingerprint over
-  `(folder, uidvalidity, uid)`, so a rescan never duplicates them. `message_id` has a plain (non-unique) index; a second message with the same
-  `Message-ID` but a different `fingerprint` is stored and flagged `needs_review`
-  (`needs_review_reason = 'duplicate_message_id'`, never auto-applied).
+* **Identity and dedupe (round 25):**
+  - **Within one mailbox generation** (the same folder and `UIDVALIDITY`) the UID is the
+    identity: a unique partial index on `(folder, uidvalidity, uid)` (`NULLS NOT DISTINCT`). A
+    rescan of a stored UID is a duplicate. There is no content-based merging: two deliveries with
+    different UIDs are always two rows, even with identical bytes.
+  - **Across generations** (after a `UIDVALIDITY` or folder change) a message merges with a stored
+    row only when `raw_sha256` (SHA-256 of the complete raw message bytes as fetched) is equal and
+    non-null. The stored row then takes the new folder, `UIDVALIDITY` and UID; its classification,
+    effects and review state stay untouched. Otherwise the message is a new row. Each stored row
+    is re-keyed at most once per generation, so two identical copies stay two rows.
+  - Truncated, oversized, size-unknown and unparseable messages store `raw_sha256 = NULL`. They are
+    never merged, so the same UID can appear once per generation.
+  - `message_id` has a plain (non-unique) index. A new row whose `Message-ID` is already stored is
+    flagged `needs_review` (`needs_review_reason = 'duplicate_message_id'`, never auto-applied). The
+    flag never merges or drops a row.
 * **No attachment or forwarded-message leakage:** the MIME walk skips the entire subtree of
   any attachment, `message/rfc822`, `message/global`, `text/rfc822-headers`,
   `message/global-headers`, `message/delivery-status`, `message/global-delivery-status`, and
@@ -169,7 +164,7 @@ updated_at`.
        reaches 200 units is malformed.
      Anything else (2-part DSNs, 4-part DSNs, wrong part types/order, defects, scan-limit hits) is
      malformed and has no automatic effect (the existing review/needs-manual path for unknown mail
-     still applies), with its malformed marker fingerprinted so distinct reports stay distinct. The
+     still applies). The
      tuple `(original Message-ID, Final-Recipient)` must match one live email ledger row's
      `(message_id, target)`: the Message-ID exactly (only angle brackets stripped, case kept),
      the address case-insensitively. The tuple is checked again under the ledger lock when the
@@ -212,7 +207,8 @@ updated_at`.
   when the complete header block was parsed (a blank-line separator was found within the fetched
   bytes; truncated messages are **never** suppressed and are processed normally) and carries
   **exactly one** `Message-ID` header whose whole undecoded value, stripped of surrounding
-  whitespace, is exactly `<id>` and equals a row in `auto_apply_notifications`. This check applies
+  whitespace, is exactly `<id>` (at most the 998-character header line limit) and equals a row in
+  `auto_apply_notifications`. This check applies
   on every parse path, including headers-only quarantines.
 * **No effects ever (`other`, confidence 0.3):**
   * mail `From` the application/mailbox address itself;

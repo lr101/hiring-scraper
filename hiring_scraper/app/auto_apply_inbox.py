@@ -4,7 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
-import re
 import time
 from typing import Any, Callable
 
@@ -922,7 +921,6 @@ def _rematch_thread_replies(
             uid=child.uid,
             folder=child.folder,
             uidvalidity=child.uidvalidity,
-            fingerprint=child.fingerprint,
             message_id=child.message_id,
             in_reply_to=child.in_reply_to,
             in_reply_to_ids=(child.in_reply_to,) if child.in_reply_to else (),
@@ -1814,7 +1812,6 @@ def _quarantine_row(parsed: ParsedEmail, now: datetime) -> ApplicationEmail:
         folder=clean_persisted_text(parsed.folder)[:255] or None,
         uidvalidity=parsed.uidvalidity,
         uid=parsed.uid,
-        fingerprint=parsed.fingerprint,
         message_id=clean_persisted_text(parsed.message_id)[:512] or '<unknown@radius.invalid>',
         in_reply_to=None,
         references=[],
@@ -1849,53 +1846,39 @@ def _existing_delivery(session: Session, parsed: ParsedEmail) -> ApplicationEmai
     )
 
 
-_GENERATED_MESSAGE_ID_RE = re.compile(r'^<(?:generated|unparseable)-[^@>]*@radius\.invalid>$')
+def _merge_across_generation(session: Session, parsed: ParsedEmail, now: datetime) -> bool:
+    """Round 25 (item 3): after a mailbox generation change (a new ``UIDVALIDITY`` or folder), a
+    message is the same as a stored one only when its full raw digest is equal and non-null.
 
-
-def _message_id_or_none(value: str | None) -> str | None:
-    """Round 23 (item 5): the stored/parsed Message-ID, or None when it is missing (generated)."""
-    cleaned = clean_persisted_text(value or '')[:512].strip()
-    if not cleaned or _GENERATED_MESSAGE_ID_RE.fullmatch(cleaned):
-        return None
-    return cleaned
-
-
-def _same_message_identity(existing: ApplicationEmail, parsed: ParsedEmail) -> bool:
-    """Round 23 (item 5): True when the stored row's Message-ID equals the parsed one, or both lack one."""
-    return _message_id_or_none(existing.message_id) == _message_id_or_none(parsed.message_id)
-
-
-# Round 24 (item 4): storage cap of ``application_emails.message_id`` / ``in_reply_to`` / ``references``.
-MESSAGE_ID_STORAGE_CAP = 512
-
-
-def _stored_thread_headers(parsed: ParsedEmail) -> tuple[str | None, list[str]]:
-    """The ``(in_reply_to, references)`` exactly as ``_ingest_one`` stores them for ``parsed``."""
-    in_reply_to = clean_persisted_text(parsed.in_reply_to)[:MESSAGE_ID_STORAGE_CAP] or None
-    all_refs = list(dict.fromkeys([*parsed.references, *parsed.dsn_original_message_ids]))
-    references = [
-        clean_persisted_text(ref)[:MESSAGE_ID_STORAGE_CAP] for ref in all_refs if clean_persisted_text(ref)
-    ]
-    return in_reply_to, references
-
-
-def _legacy_duplicate(existing: ApplicationEmail, parsed: ParsedEmail) -> bool:
-    """Round 24 (items 3, 4): the legacy (pre-round-23) fingerprint fallback counts as a duplicate
-    only when the stored row provably holds the same message.
-
-    - The stored Message-ID equals the new one, or both lack one (round 23).
-    - The stored ``In-Reply-To`` and ``References`` equal the new message's.
-    - No stored ID may be truncated (length at or above the storage cap): equality of a cut value
-      proves nothing, so such a row is never matched (the new message is stored as a new row and the
-      old row is never overwritten).
+    The stored row from an earlier generation takes the new ``(folder, uidvalidity, uid)``; its
+    classification and effects stay untouched. Rows of the current generation never merge: two UIDs
+    are always two rows. Returns True when a stored row was re-keyed.
     """
-    stored_ids = [existing.message_id or '', existing.in_reply_to or '', *(existing.references or ())]
-    if any(len(value) >= MESSAGE_ID_STORAGE_CAP for value in stored_ids):
+    if parsed.raw_sha256 is None or parsed.folder is None or parsed.uid is None:
         return False
-    if not _same_message_identity(existing, parsed):
+    folder = clean_persisted_text(parsed.folder)[:255] or None
+    existing = session.scalar(
+        select(ApplicationEmail)
+        .where(
+            ApplicationEmail.raw_sha256 == parsed.raw_sha256,
+            ~and_(
+                ApplicationEmail.folder.is_not_distinct_from(folder),
+                ApplicationEmail.uidvalidity.is_not_distinct_from(parsed.uidvalidity),
+            ),
+        )
+        .order_by(ApplicationEmail.id)
+        .limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if existing is None:
         return False
-    in_reply_to, references = _stored_thread_headers(parsed)
-    return (existing.in_reply_to or None) == in_reply_to and list(existing.references or ()) == references
+    existing.folder = folder
+    existing.uidvalidity = parsed.uidvalidity
+    existing.uid = parsed.uid
+    existing.updated_at = now
+    session.flush()
+    return True
 
 
 def _ingest_one(
@@ -1913,59 +1896,17 @@ def _ingest_one(
     if _is_recorded_digest_notification(session, parsed):
         return None
 
-    # 1. Dedupe by delivery key (folder, uidvalidity, uid); NULL uidvalidity compares equal (G5).
+    # 1. Within one mailbox generation the UID is the identity: dedupe by the delivery key
+    # (folder, uidvalidity, uid); NULL uidvalidity compares equal (G5). No content-based merging.
     if _existing_delivery(session, parsed) is not None:
         return None
 
-    # 2. Dedupe by fingerprint (rescans after UIDVALIDITY changes; quarantines use the delivery fingerprint).
-    # Round 23 (item 5) + Round 24 (items 3, 4): new fingerprints include the complete exact
-    # Message-ID and the normalised In-Reply-To/References IDs. A new-fingerprint match counts as a
-    # duplicate only when the stored row's Message-ID equals the new one or both lack one; the legacy
-    # fallback (without these) additionally needs equal stored In-Reply-To/References and is skipped
-    # when a stored ID may be truncated (``_legacy_duplicate``). So a stored row's delivery key is
-    # never overwritten by a different message. A legacy row matched this way is upgraded to the new
-    # fingerprint. If the new fingerprint is held by a different message (only possible without a
-    # valid exact ID), this message is stored without a fingerprint.
-    store_fingerprint = parsed.fingerprint
-    for fp, is_legacy in ((parsed.fingerprint, False), (parsed.legacy_fingerprint, True)):
-        if fp is None:
-            continue
-        # Round 5 (4.3): lock and re-read the email row before re-associating its delivery key.
-        existing_fp = session.scalar(
-            select(ApplicationEmail)
-            .where(ApplicationEmail.fingerprint == fp)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        if existing_fp is None:
-            continue
-        same = _legacy_duplicate(existing_fp, parsed) if is_legacy else _same_message_identity(existing_fp, parsed)
-        if not same:
-            if not is_legacy:
-                # The fingerprint is taken by a different message: store this one without it.
-                store_fingerprint = None
-            continue
-        try:
-            with session.begin_nested():
-                if parsed.uid is not None and (
-                    existing_fp.folder != parsed.folder
-                    or existing_fp.uidvalidity != parsed.uidvalidity
-                    or existing_fp.uid != parsed.uid
-                ):
-                    existing_fp.folder = clean_persisted_text(parsed.folder)[:255] or None
-                    existing_fp.uidvalidity = parsed.uidvalidity
-                    existing_fp.uid = parsed.uid
-                    existing_fp.updated_at = now
-                if is_legacy and parsed.fingerprint is not None and store_fingerprint is not None:
-                    # Upgrade the legacy row to the new fingerprint so later scans match directly.
-                    existing_fp.fingerprint = parsed.fingerprint
-                    existing_fp.updated_at = now
-                session.flush()
-        except IntegrityError:
-            pass
+    # 2. Across mailbox generations, merge only on the full raw digest (round 25).
+    if _merge_across_generation(session, parsed, now):
         return None
 
-    # 3. Same Message-ID with a DIFFERENT fingerprint -> store and flag needs_review.
+    # 3. Another row with the same Message-ID -> store this one too and flag it for review. The flag
+    # never merges or drops a row.
     duplicate_msgid = False
     if parsed.kind_override not in QUARANTINE_KINDS:
         existing_mid = session.scalar(
@@ -2000,15 +1941,15 @@ def _ingest_one(
         and kind not in ('bounce', 'delivery_delay', *QUARANTINE_KINDS)
     )
 
-    stored_in_reply_to, stored_references = _stored_thread_headers(parsed)
+    all_refs = list(dict.fromkeys([*parsed.references, *parsed.dsn_original_message_ids]))
     row = ApplicationEmail(
         folder=clean_persisted_text(parsed.folder)[:255] or None,
         uidvalidity=parsed.uidvalidity,
         uid=parsed.uid,
-        fingerprint=store_fingerprint,
+        raw_sha256=parsed.raw_sha256,
         message_id=clean_persisted_text(parsed.message_id)[:512],
-        in_reply_to=stored_in_reply_to,
-        references=stored_references,
+        in_reply_to=clean_persisted_text(parsed.in_reply_to)[:512] or None,
+        references=[clean_persisted_text(ref)[:512] for ref in all_refs if clean_persisted_text(ref)],
         from_address=clean_persisted_text(parsed.from_address)[:320] or 'unknown@invalid',
         from_domain=clean_persisted_text(parsed.from_domain)[:255],
         subject=clean_persisted_text(parsed.subject)[:500],
@@ -2073,8 +2014,9 @@ def ingest_parsed_emails(
     """Classify, match, store, and apply effects for parsed emails.
 
     - F: takes the ``auto_apply_authorise`` advisory lock first (before any email, ledger or Journey row).
-    - Deduplication (Item 14, G5): delivery key ``(folder, uidvalidity, uid)``, then ``fingerprint``.
-      Same ``message_id`` with a different ``fingerprint`` is stored and flagged ``needs_review``.
+    - Identity (round 25): within one mailbox generation the delivery key ``(folder, uidvalidity, uid)``;
+      across generations a stored row is re-keyed only on an equal, non-null ``raw_sha256``.
+      Another row with the same ``message_id`` only flags the new row ``needs_review``.
     - G4: each message persists in a savepoint. A duplicate key is a verified duplicate; any other
       database error quarantines the message (kind ``unparseable``, no content) and logs only the
       error type, never SQL parameters. If even the quarantine fails, the error propagates and the
@@ -2097,12 +2039,7 @@ def ingest_parsed_emails(
                     session, parsed, profile=profile, candidates=candidates, own_set=own_set, now=current_time,
                 )
         except IntegrityError:
-            if _existing_delivery(session, parsed) is not None or (
-                parsed.fingerprint is not None
-                and session.scalar(
-                    select(ApplicationEmail.id).where(ApplicationEmail.fingerprint == parsed.fingerprint)
-                ) is not None
-            ):
+            if _existing_delivery(session, parsed) is not None:
                 continue  # verified duplicate (a concurrent poll stored it)
             row = _quarantine_after_error(session, parsed, current_time, 'IntegrityError')
         except SQLAlchemyError as error:

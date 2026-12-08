@@ -1266,10 +1266,9 @@ class ApplicationEmail(Base):
             postgresql_where=text("model_status = 'pending'"),
         ),
         Index(
-            'uq_application_emails_fingerprint',
-            'fingerprint',
-            unique=True,
-            postgresql_where=text('fingerprint IS NOT NULL'),
+            'ix_application_emails_raw_sha256',
+            'raw_sha256',
+            postgresql_where=text('raw_sha256 IS NOT NULL'),
         ),
         Index('ix_application_emails_received_at', text('received_at DESC'), text('id DESC')),
         Index('ix_application_emails_auto_application_id', 'auto_application_id'),
@@ -1291,7 +1290,8 @@ class ApplicationEmail(Base):
     folder: Mapped[str | None] = mapped_column(String(255), nullable=True)
     uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # SHA-256 of the complete raw message; NULL for a truncated, oversized or unread body.
+    raw_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     message_id: Mapped[str] = mapped_column(String(512), nullable=False)
     in_reply_to: Mapped[str | None] = mapped_column(String(512), nullable=True)
     references: Mapped[list[str]] = mapped_column(

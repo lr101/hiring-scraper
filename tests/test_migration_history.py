@@ -863,11 +863,13 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertIn('form_ready', idx_def('ix_auto_applications_form_ready_notify') or '')
             self.assertIn('ck_application_emails_match_strength', con_names('application_emails'))
             self.assertIn('no_effect_reason', cols('application_emails'))
+            self.assertIn('raw_sha256', cols('application_emails'))
+            self.assertNotIn('fingerprint', cols('application_emails'))
             self.assertNotIn('uq_application_emails_message_id', con_names('application_emails'))
             self.assertTrue({
                 'ix_application_emails_message_id',
                 'uq_application_emails_delivery',
-                'uq_application_emails_fingerprint',
+                'ix_application_emails_raw_sha256',
                 'ix_application_emails_active_kind',
                 'ix_application_emails_snippet_cleanup',
             }.issubset(idx_names('application_emails')))

@@ -221,7 +221,7 @@ def upgrade() -> None:
         sa.Column('folder', sa.String(255), nullable=True),
         sa.Column('uidvalidity', sa.BigInteger(), nullable=True),
         sa.Column('uid', sa.BigInteger(), nullable=True),
-        sa.Column('fingerprint', sa.String(64), nullable=True),
+        sa.Column('raw_sha256', sa.String(64), nullable=True),
         sa.Column('message_id', sa.String(512), nullable=False),
         sa.Column('in_reply_to', sa.String(512), nullable=True),
         sa.Column('references', postgresql.ARRAY(sa.Text()), nullable=False,
@@ -294,12 +294,12 @@ def upgrade() -> None:
         ['model_next_attempt_at', 'id'],
         postgresql_where=sa.text("model_status = 'pending'"),
     )
+    # Round 25: looks up a stored message by its full raw digest after a mailbox generation change.
     op.create_index(
-        'uq_application_emails_fingerprint',
+        'ix_application_emails_raw_sha256',
         'application_emails',
-        ['fingerprint'],
-        unique=True,
-        postgresql_where=sa.text('fingerprint IS NOT NULL'),
+        ['raw_sha256'],
+        postgresql_where=sa.text('raw_sha256 IS NOT NULL'),
     )
     op.create_index(
         'ix_application_emails_received_at',

@@ -47,7 +47,6 @@ _EXTRA_EMAIL_LEGAL_SUFFIXES = frozenset({
 SNIPPET_MAX_CHARS = 600
 MATCH_BODY_MAX_CHARS = 2000
 CLASSIFY_BODY_MAX_CHARS = 4000
-FINGERPRINT_TEXT_MAX_CHARS = 2048
 IMAP_TIMEOUT_SECONDS = 30
 IMAP_RESCAN_DAYS = 30
 IMAP_DEFAULT_MAX_MESSAGES = 50
@@ -490,7 +489,9 @@ class ParsedEmail:
     dsn_failed_recipients: tuple[str, ...]
     folder: str | None = None
     uidvalidity: int | None = None
-    fingerprint: str | None = None
+    # Round 25 (item 3): SHA-256 of the complete raw message bytes as fetched; None for a truncated,
+    # oversized or unread body (it never merges). Only used to merge across mailbox generations.
+    raw_sha256: str | None = None
     auto_submitted: str = ''
     # Round 22 (items 3, 4): any ``Auto-Submitted`` occurrence other than ``no`` (the only rule a
     # DSN is exempt from); ``has_no_effect_header`` covers every other bulk/list/auto-reply header.
@@ -513,9 +514,6 @@ class ParsedEmail:
     in_reply_to_ids: tuple[str, ...] = ()
     # Round 19 (item 7): exact single Message-ID header value (<id>), or None if missing/multiple/extra text.
     exact_message_id: str | None = None
-    # Round 23 (item 5): the pre-round-23 fingerprint (without the Message-ID or thread headers); only
-    # a fallback to dedupe rows stored before the change, never stored on new rows.
-    legacy_fingerprint: str | None = None
 
 
 # --- IMAP env configuration & error categories (never logged or returned) ---------
@@ -584,12 +582,6 @@ def clean_persisted_text(value: str | None) -> str:
     if not value:
         return ''
     return _CONTROL_CHARS_RE.sub('', str(value).replace('\r\n', '\n').replace('\r', '\n'))
-
-
-def quarantine_fingerprint(folder: str | None, uidvalidity: int | None, uid: int | None) -> str:
-    """G5: Fingerprint of a quarantined delivery, so rescans of the same UID never duplicate it."""
-    payload = f'quarantine\n{folder or ""}\n{uidvalidity if uidvalidity is not None else ""}\n{uid or 0}'
-    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
 def scrub_imap_error(message: str, cfg: ImapConfig | None = None) -> str:
@@ -1300,11 +1292,8 @@ def _replace_rfc2047_encoded_words(value: str) -> str:
     return _RFC2047_ENCODED_WORD_RE.sub(' ', value)
 
 
-def parse_references(value: str | None, *, max_len: int | None = 512) -> list[str]:
-    """Message-ID tokens of an ``In-Reply-To``/``References`` value, in order, deduped exactly.
-
-    Each token is cut to ``max_len`` (the storage cap); ``max_len=None`` keeps it complete
-    (round 24: the dedupe fingerprint hashes complete IDs)."""
+def parse_references(value: str | None) -> list[str]:
+    """Message-ID tokens of an ``In-Reply-To``/``References`` value, in order, deduped exactly."""
     if not isinstance(value, str) or not value.strip():
         return []
     opaque = _replace_rfc2047_encoded_words(value)
@@ -1313,7 +1302,7 @@ def parse_references(value: str | None, *, max_len: int | None = 512) -> list[st
     seen: set[str] = set()
     ordered: list[str] = []
     for tok in tokens:
-        cleaned = tok.strip() if max_len is None else tok.strip()[:max_len]
+        cleaned = tok.strip()[:512]
         # Round 5 (5.2): Message-IDs are case-sensitive; dedupe exactly.
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
@@ -1321,12 +1310,12 @@ def parse_references(value: str | None, *, max_len: int | None = 512) -> list[st
     return ordered
 
 
-def _parse_msgid_headers(values: Iterable[str], *, max_len: int | None = 512) -> list[str]:
+def _parse_msgid_headers(values: Iterable[str]) -> list[str]:
     """Parse each header value independently so an unclosed comment/quote never eats the next header."""
     seen: set[str] = set()
     ordered: list[str] = []
     for raw in values:
-        for tok in parse_references(clean_persisted_text(raw), max_len=max_len):
+        for tok in parse_references(clean_persisted_text(raw)):
             if tok not in seen:
                 seen.add(tok)
                 ordered.append(tok)
@@ -1391,27 +1380,6 @@ def _parse_received_at(header_value: str | None, fallback: datetime) -> datetime
     if not (1970 <= dt.year <= 2100):
         return fallback
     return dt
-
-
-def compute_email_fingerprint(
-    from_address: str,
-    received_at: datetime,
-    subject: str,
-    text_2kb: str,
-    extra: str = '',
-) -> str:
-    """SHA-256 of normalised From, Date, Subject, the first 2 KB of text and ``extra`` (Item 14).
-
-    D4: ``extra`` carries the canonical DSN fields and is never truncated, so two delivery reports
-    with the same long boilerplate but different recipients or original messages stay distinct.
-    """
-    norm_from = (from_address or '').strip().casefold()
-    utc_dt = received_at.replace(tzinfo=timezone.utc) if received_at.tzinfo is None else received_at.astimezone(timezone.utc)
-    norm_date = utc_dt.replace(microsecond=0).isoformat()
-    norm_subject = ' '.join((subject or '').split()).casefold()
-    norm_text = ' '.join((text_2kb or '').split())[:FINGERPRINT_TEXT_MAX_CHARS].casefold()
-    payload = f'{norm_from}\n{norm_date}\n{norm_subject}\n{norm_text}\n{extra}'.encode('utf-8', errors='replace')
-    return hashlib.sha256(payload).hexdigest()
 
 
 def _unfold_header_text(value: str) -> str:
@@ -2347,9 +2315,6 @@ def parse_email_bytes(
     in_reply_to_ids = tuple(_parse_msgid_headers(raw_irt_values))
     in_reply_to = in_reply_to_ids[0] if in_reply_to_ids else None
     references = _parse_msgid_headers(raw_ref_values)
-    # Round 24 (item 3): the complete (untruncated) normalised thread IDs for the fingerprint.
-    fingerprint_irt_ids = _parse_msgid_headers(raw_irt_values, max_len=None)
-    fingerprint_ref_ids = _parse_msgid_headers(raw_ref_values, max_len=None)
 
     from_pairs = getaddresses(_safe_header_all(msg, 'From'))
     from_name = ''
@@ -2433,26 +2398,6 @@ def parse_email_bytes(
     # Round 5 (5.3): the snippet comes only from the authored, quote-stripped text.
     snippet = ' '.join(authored_text.split())[:SNIPPET_MAX_CHARS]
 
-    dsn_extra = ''
-    if is_dsn_report:
-        dsn_extra = 'dsn\n' + '\n'.join([
-            *sorted(dsn_original_message_ids),
-            *sorted(f'{r.final_recipient or ""}|{r.action}|{r.status}' for r in dsn_recipients),
-            *sorted(dsn_malformed),
-        ])
-    # Round 23 (item 5) + Round 24 (items 3, 4): the fingerprint includes the complete, exact
-    # Message-ID (or an explicit empty marker when there is none) and the normalised In-Reply-To and
-    # References ID lists, so two messages that differ only in Message-ID or thread headers are
-    # stored as two rows. IDs never contain whitespace, so joining them with spaces is unambiguous.
-    # The legacy fingerprint (without these) is kept as a fallback for rows stored before round 23.
-    legacy_fingerprint = compute_email_fingerprint(from_address, received_at, subject, collapsed_body, dsn_extra)
-    fingerprint = compute_email_fingerprint(
-        from_address, received_at, subject, collapsed_body,
-        f'{dsn_extra}\nmessage-id\n{exact_message_id or ""}'
-        f'\nin-reply-to\n{" ".join(fingerprint_irt_ids)}'
-        f'\nreferences\n{" ".join(fingerprint_ref_ids)}',
-    )
-
     failed_rcpts = tuple(dict.fromkeys(
         r.final_recipient for r in dsn_recipients if r.permanent_failure and r.final_recipient
     ))
@@ -2462,7 +2407,7 @@ def parse_email_bytes(
         uid=uid,
         folder=folder,
         uidvalidity=uidvalidity,
-        fingerprint=fingerprint,
+        raw_sha256=hashlib.sha256(raw_bytes).hexdigest(),
         message_id=raw_msgid,
         in_reply_to=in_reply_to,
         in_reply_to_ids=in_reply_to_ids,
@@ -2491,7 +2436,6 @@ def parse_email_bytes(
         calendar_events=calendar.events if calendar is not None else (),
         sender_authenticated=_authentication_results_pass(msg, from_domain),
         exact_message_id=exact_message_id,
-        legacy_fingerprint=legacy_fingerprint,
     )
 
 
@@ -2553,7 +2497,6 @@ def parse_too_large_email(
         uid=fetched.uid,
         folder=folder,
         uidvalidity=uidvalidity,
-        fingerprint=quarantine_fingerprint(folder, uidvalidity, fetched.uid),
         message_id=raw_msgid,
         in_reply_to=None,
         references=(),
@@ -2591,7 +2534,6 @@ def make_unparseable_email(
         uid=fetched.uid,
         folder=folder,
         uidvalidity=uidvalidity,
-        fingerprint=quarantine_fingerprint(folder, uidvalidity, fetched.uid),
         message_id=f'<unparseable-{uidvalidity or 0}-{fetched.uid}@radius.invalid>',
         in_reply_to=None,
         references=(),

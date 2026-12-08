@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+import hashlib
 import imaplib
 import os
 from pathlib import Path
@@ -738,7 +739,7 @@ class AutoApplyInboxReview4PureTests(unittest.TestCase):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(auto_apply_inbox_core.no_effect_reason(parsed))
 
-    def test_d1_d4_dsn_blocks_judged_alone_and_fingerprints_stay_distinct(self):
+    def test_d1_dsn_blocks_judged_alone(self):
         one = parse_email_bytes(_build_dsn_bounce_eml(
             failed_recipient='jobs@lumen-werke.invalid', original_message_id='<sent-1@fictional-mailbox.invalid>',
         ), uid=1)
@@ -746,15 +747,7 @@ class AutoApplyInboxReview4PureTests(unittest.TestCase):
             failed_recipient='hr@orbitline.invalid', original_message_id='<sent-2@fictional-mailbox.invalid>',
         ), uid=2)
         self.assertEqual(classify_email(one, own_addresses=OWN)[0], 'bounce')
-        self.assertNotEqual(one.fingerprint, two.fingerprint)
-        # Same boilerplate, same date and subject: only the canonical DSN fields differ.
-        fp = auto_apply_inbox_core.compute_email_fingerprint
-        when = datetime(2026, 12, 8, tzinfo=timezone.utc)
-        boiler = 'x' * 5000
-        self.assertNotEqual(
-            fp('mailer-daemon@mx.invalid', when, 'Undelivered', boiler, extra='a@x.invalid|<1@x>'),
-            fp('mailer-daemon@mx.invalid', when, 'Undelivered', boiler, extra='b@x.invalid|<1@x>'),
-        )
+        self.assertEqual(classify_email(two, own_addresses=OWN)[0], 'bounce')
         for bad_status, bad_action in (('5.1.1, 4.0.0', 'failed'), ('5.1.1', 'failed, delayed'), ('5.1', 'failed')):
             with self.subTest(status=bad_status, action=bad_action):
                 parsed = parse_email_bytes(_build_dsn_bounce_eml(
@@ -967,7 +960,6 @@ class AutoApplyInboxReview5PureTests(unittest.TestCase):
             original_message_id='<sent-1@fictional-mailbox.invalid> <sent-2@fictional-mailbox.invalid>',
         ), uid=2)
         self.assertEqual(two_tokens.dsn_original_message_ids, ())
-        self.assertNotEqual(good.fingerprint, two_tokens.fingerprint)
         for recipient in ('<jobs@lumen-werke.invalid', 'jobs@lumen-werke.invalid trailing',
                           'jobs@lumen-werke.invalid>', 'a@lumen-werke.invalid b@lumen-werke.invalid'):
             with self.subTest(recipient=recipient):
@@ -1077,7 +1069,6 @@ class AutoApplyInboxReview6PureTests(unittest.TestCase):
         ), uid=2)
         self.assertEqual(folded.dsn_original_message_ids, ())
         self.assertIsNone(auto_apply_inbox.dsn_original_message_id(folded))  # nothing to match: no effect
-        self.assertNotEqual(good.fingerprint, folded.fingerprint)
         trailing = parse_email_bytes(_build_dsn_bounce_eml(
             failed_recipient='jobs@kestrel-werke.invalid',
             original_message_id='<sent-1@fictional-mailbox.invalid>\r\n trailing-text',
@@ -1531,56 +1522,26 @@ class AutoApplyInboxReview23PureTests(unittest.TestCase):
         self.assertFalse(parsed.has_no_effect_header)
         self.assertEqual(classify_email(parsed, own_addresses=OWN)[0], 'interview')
 
-    def test_item5_fingerprint_includes_exact_message_id(self):
-        common = dict(from_addr='talent@lumen-werke.invalid', subject='Interview', body_text=self.BODY)
-        one = parse_email_bytes(_build_eml(
-            message_id='<r23-one@lumen-werke.invalid>', in_reply_to='<sent-a@fictional-mailbox.invalid>', **common,
-        ), uid=1)
-        two = parse_email_bytes(_build_eml(
-            message_id='<r23-two@lumen-werke.invalid>', in_reply_to='<sent-b@fictional-mailbox.invalid>', **common,
-        ), uid=2)
-        self.assertNotEqual(one.fingerprint, two.fingerprint)
-        # The legacy (ID-less) fingerprint is kept for the fallback and is the same for both.
-        self.assertIsNotNone(one.legacy_fingerprint)
-        self.assertEqual(one.legacy_fingerprint, two.legacy_fingerprint)
-        self.assertNotEqual(one.fingerprint, one.legacy_fingerprint)
-        # Without a valid exact Message-ID the new fingerprint carries an empty-ID marker, distinct
-        # from both the legacy fingerprint and the ones with an ID.
-        no_id = parse_email_bytes(
-            _build_eml(message_id='not-a-message-id', **common), uid=3,
+    def test_r25_raw_sha256_is_the_digest_of_the_complete_raw_message(self):
+        common = dict(from_addr='talent@lumen-werke.invalid', subject='Interview')
+        shared = 'Thank you for your application. ' * 80
+        self.assertGreater(len(shared), 2048)
+        raw_a = _build_eml(message_id='<r25-a@lumen-werke.invalid>', body_text=shared + 'Reference A', **common)
+        raw_b = _build_eml(message_id='<r25-a@lumen-werke.invalid>', body_text=shared + 'Reference B', **common)
+        one, two = parse_email_bytes(raw_a, uid=1), parse_email_bytes(raw_b, uid=2)
+        self.assertEqual(one.raw_sha256, hashlib.sha256(raw_a).hexdigest())
+        self.assertEqual(parse_email_bytes(raw_a, uid=3, uidvalidity=9).raw_sha256, one.raw_sha256)
+        # Any byte counts, even past the first 2,048 characters of text.
+        self.assertNotEqual(one.raw_sha256, two.raw_sha256)
+        # A body that was not read completely has no digest.
+        fetched = auto_apply_inbox_core.FetchedRawEmail(
+            uid=4, raw_bytes=None, size_bytes=len(raw_a), too_large=True,
+            header_bytes=raw_a[:200], quarantine='truncated',
         )
-        self.assertIsNone(no_id.exact_message_id)
-        self.assertEqual(no_id.legacy_fingerprint, one.legacy_fingerprint)
-        self.assertNotIn(no_id.fingerprint, (one.legacy_fingerprint, one.fingerprint, two.fingerprint))
-
-    def test_r24_item3_fingerprint_includes_thread_headers(self):
-        common = dict(from_addr='talent@lumen-werke.invalid', subject='Interview', body_text=self.BODY)
-        for message_id in ('<r24-same@lumen-werke.invalid>', 'not-a-message-id'):
-            with self.subTest(message_id=message_id):
-                base = parse_email_bytes(_build_eml(message_id=message_id, **common), uid=1)
-                irt = parse_email_bytes(_build_eml(
-                    message_id=message_id, in_reply_to='<sent-a@fictional-mailbox.invalid>', **common,
-                ), uid=2)
-                irt_other = parse_email_bytes(_build_eml(
-                    message_id=message_id, in_reply_to='<sent-b@fictional-mailbox.invalid>', **common,
-                ), uid=3)
-                refs = parse_email_bytes(_build_eml(
-                    message_id=message_id, references='<sent-a@fictional-mailbox.invalid>', **common,
-                ), uid=4)
-                refs_other = parse_email_bytes(_build_eml(
-                    message_id=message_id,
-                    references='<sent-a@fictional-mailbox.invalid> <sent-b@fictional-mailbox.invalid>', **common,
-                ), uid=5)
-                fps = [m.fingerprint for m in (base, irt, irt_other, refs, refs_other)]
-                self.assertEqual(len(set(fps)), 5)
-                # The legacy fallback fingerprint ignores the thread headers.
-                self.assertEqual(len({m.legacy_fingerprint for m in (base, irt, irt_other, refs, refs_other)}), 1)
-                # Normalised: comments and whitespace around the IDs do not change the fingerprint.
-                refs_commented = parse_email_bytes(_build_eml(
-                    message_id=message_id,
-                    references='  (a comment) <sent-a@fictional-mailbox.invalid>  ', **common,
-                ), uid=6)
-                self.assertEqual(refs_commented.fingerprint, refs.fingerprint)
+        now = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        for build in (auto_apply_inbox_core.parse_too_large_email, auto_apply_inbox_core.make_unparseable_email):
+            with self.subTest(build=build.__name__):
+                self.assertIsNone(build(fetched, folder='INBOX', uidvalidity=9, fallback_received_at=now).raw_sha256)
 
     def test_r24_item4_exact_message_id_kept_complete_up_to_line_limit(self):
         common = dict(from_addr='talent@lumen-werke.invalid', subject='Interview', body_text=self.BODY)
@@ -1597,7 +1558,6 @@ class AutoApplyInboxReview23PureTests(unittest.TestCase):
         one, two = parse(one_id, 1), parse(two_id, 2)
         self.assertEqual(one.exact_message_id, one_id)
         self.assertEqual(two.exact_message_id, two_id)
-        self.assertNotEqual(one.fingerprint, two.fingerprint)
         # Up to the header line limit (998 characters) the ID is accepted; beyond it, it is not.
         at_limit = '<' + 'b' * (998 - len('<@lumen-werke.invalid>')) + '@lumen-werke.invalid>'
         self.assertEqual(len(at_limit), 998)
@@ -3307,7 +3267,7 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             self.assertEqual(rows_by_uid[14].received_at.day, 5)
             self.assertEqual(rows_by_uid[15].subject, 'Good after unparseable')
 
-    def test_item14_same_message_id_with_different_fingerprint_stored_and_flagged(self):
+    def test_item14_same_message_id_stored_and_flagged(self):
         with self.factory.begin() as session:
             _co, job = self._create_company_and_job(
                 session,
@@ -3337,10 +3297,9 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
                 parse_email_bytes(msg_b, uid=2, uidvalidity=900, folder='INBOX'),
             ])
             self.assertEqual(len(stored), 2)
-            self.assertNotEqual(stored[0].fingerprint, stored[1].fingerprint)
             self.assertEqual(stored[0].message_id, stored[1].message_id)
             self.assertIsNone(stored[0].needs_review_reason)
-            # Second message with same Message-ID + different fingerprint is stored and flagged needs_review, NOT auto-applied!
+            # A second message with the same Message-ID is stored and flagged needs_review, NOT auto-applied.
             self.assertEqual(stored[1].needs_review_reason, 'duplicate_message_id')
             self.assertFalse(stored[1].applied)
             self.assertTrue(auto_apply_inbox.application_email_json(stored[1])['needs_review'])
@@ -5746,7 +5705,6 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
                 # Also add an unmatched reply older than 30 days (MUST NOT be rematched).
                 old_row = ApplicationEmail(
                     folder='INBOX', uidvalidity=9020, uid=9200,
-                    fingerprint='r20-old-reply-fp',
                     message_id='<reply-old-r20@external-recruiter.invalid>',
                     in_reply_to=parent_mid,
                     references=[parent_mid],
@@ -5847,7 +5805,6 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
                 for idx in range(55):
                     rep = ApplicationEmail(
                         folder='INBOX', uidvalidity=9020, uid=9400 + idx,
-                        fingerprint=f'r20-bound50-fp-{idx}',
                         message_id=f'<bound50-reply-{idx}@external-recruiter.invalid>',
                         in_reply_to=parent2_mid,
                         references=[parent2_mid],
@@ -6077,7 +6034,6 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
                             folder='INBOX',
                             uidvalidity=uidvalidity,
                             uid=uid_val,
-                            fingerprint=parsed_tmp.fingerprint,
                             message_id=parsed_tmp.message_id,
                             in_reply_to=retry_parent,
                             references=[retry_parent],
@@ -6254,103 +6210,17 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             self.assertNotEqual(ledger.reason, 'bounced')
 
 
-    # --- Round 23 (item 5): Message-ID in the dedupe fingerprint -----------------
+    # --- Round 25: UID identity within a generation, full raw digest across generations -------
 
-    def _r23_raw(self, message_id: str | None, in_reply_to: str | None = None) -> bytes:
+    _R25_BODY = 'Thank you for your application. We will be in touch soon.'
+
+    def _r25_raw(self, message_id: str | None, *, in_reply_to: str | None = None,
+                 references: str | None = None, body_text: str | None = None) -> bytes:
+        placeholder = '<r25-placeholder@r25-inbox.invalid>'
         raw = _build_eml(
-            from_addr='talent@r23-fp.invalid',
+            from_addr='talent@r25-inbox.invalid',
             subject='Your application',
-            body_text='Thank you for your application. We will be in touch soon.',
-            message_id=message_id or '<placeholder@r23-fp.invalid>',
-            in_reply_to=in_reply_to,
-        )
-        if message_id is None:
-            raw = b'\n'.join(
-                line for line in raw.split(b'\n') if not line.lower().startswith(b'message-id:')
-            )
-        return raw
-
-    def test_r23_item5_messages_differing_only_in_message_id_are_two_rows(self):
-        first = parse_email_bytes(
-            self._r23_raw('<r23-first@r23-fp.invalid>', '<sent-1@fictional-mailbox.invalid>'),
-            uid=1, uidvalidity=700, folder='INBOX',
-        )
-        second = parse_email_bytes(
-            self._r23_raw('<r23-second@r23-fp.invalid>', '<sent-2@fictional-mailbox.invalid>'),
-            uid=2, uidvalidity=700, folder='INBOX',
-        )
-        with self.factory.begin() as session:
-            self._ingest(session, [first])
-            self._ingest(session, [second])
-        with self.factory() as session:
-            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
-            self.assertEqual([(r.uid, r.message_id) for r in rows], [
-                (1, '<r23-first@r23-fp.invalid>'),
-                (2, '<r23-second@r23-fp.invalid>'),
-            ])
-            self.assertNotEqual(rows[0].fingerprint, rows[1].fingerprint)
-
-    def test_r23_item5_legacy_fingerprint_fallback_requires_same_message_id(self):
-        original = parse_email_bytes(
-            self._r23_raw('<r23-legacy@r23-fp.invalid>'), uid=1, uidvalidity=700, folder='INBOX',
-        )
-        with self.factory.begin() as session:
-            row = self._ingest(session, [original])[0]
-            # Simulate a row stored before round 23 (fingerprint without the Message-ID).
-            row.fingerprint = original.legacy_fingerprint
-            legacy_id = row.id
-
-        # Same message rescanned after a UIDVALIDITY change: a duplicate; the row is moved and upgraded.
-        rescan = parse_email_bytes(
-            self._r23_raw('<r23-legacy@r23-fp.invalid>'), uid=11, uidvalidity=701, folder='INBOX',
-        )
-        with self.factory.begin() as session:
-            self.assertEqual(self._ingest(session, [rescan]), [])
-        with self.factory() as session:
-            self.assertEqual(session.scalar(select(func.count(ApplicationEmail.id))), 1)
-            row = session.get(ApplicationEmail, legacy_id)
-            self.assertEqual((row.uidvalidity, row.uid), (701, 11))
-            self.assertEqual(row.fingerprint, rescan.fingerprint)
-            # Back to the legacy fingerprint for the next checks.
-        with self.factory.begin() as session:
-            session.get(ApplicationEmail, legacy_id).fingerprint = original.legacy_fingerprint
-
-        # Same content, different Message-ID: a new row; the legacy row keeps its delivery key.
-        other = parse_email_bytes(
-            self._r23_raw('<r23-other@r23-fp.invalid>'), uid=12, uidvalidity=701, folder='INBOX',
-        )
-        self.assertEqual(other.legacy_fingerprint, original.legacy_fingerprint)
-        # Same content, no Message-ID at all: also a different message from the legacy row.
-        no_id = parse_email_bytes(self._r23_raw(None), uid=13, uidvalidity=701, folder='INBOX')
-        self.assertIsNone(no_id.exact_message_id)
-        self.assertEqual(no_id.legacy_fingerprint, original.legacy_fingerprint)
-        with self.factory.begin() as session:
-            self.assertEqual(len(self._ingest(session, [other])), 1)
-            self.assertEqual(len(self._ingest(session, [no_id])), 1)
-        with self.factory() as session:
-            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
-            self.assertEqual([r.uid for r in rows], [11, 12, 13])
-            legacy = session.get(ApplicationEmail, legacy_id)
-            self.assertEqual((legacy.uidvalidity, legacy.uid), (701, 11))
-            self.assertEqual(legacy.message_id, '<r23-legacy@r23-fp.invalid>')
-
-        # Two ID-less copies of the same content (rescan) still dedupe: both IDs are missing.
-        no_id_rescan = parse_email_bytes(self._r23_raw(None), uid=21, uidvalidity=702, folder='INBOX')
-        with self.factory.begin() as session:
-            self.assertEqual(self._ingest(session, [no_id_rescan]), [])
-        with self.factory() as session:
-            self.assertEqual(session.scalar(select(func.count(ApplicationEmail.id))), 3)
-
-
-    # --- Round 24 (items 3, 4): thread headers and complete Message-ID in the fingerprint -----
-
-    def _r24_raw(self, message_id: str | None, *, in_reply_to: str | None = None,
-                 references: str | None = None) -> bytes:
-        placeholder = '<r24-placeholder@r24-fp.invalid>'
-        raw = _build_eml(
-            from_addr='talent@r24-fp.invalid',
-            subject='Your application',
-            body_text='Thank you for your application. We will be in touch soon.',
+            body_text=body_text or self._R25_BODY,
             message_id=placeholder,
             in_reply_to=in_reply_to,
             references=references,
@@ -6361,113 +6231,130 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             )
         return raw.replace(placeholder.encode(), message_id.encode())
 
-    def test_r24_item3_messages_differing_only_in_thread_headers_are_two_rows(self):
-        variants = (
-            ('in-reply-to', dict(in_reply_to='<sent-1@fictional-mailbox.invalid>'),
-             dict(in_reply_to='<sent-2@fictional-mailbox.invalid>')),
-            ('references', dict(references='<sent-1@fictional-mailbox.invalid>'),
-             dict(references='<sent-1@fictional-mailbox.invalid> <sent-2@fictional-mailbox.invalid>')),
-        )
-        uid = 100
-        for name, first_kw, second_kw in variants:
-            # Without a valid Message-ID (the case where the ID cannot tell them apart).
-            with self.subTest(header=name):
-                with self.factory.begin() as session:
-                    session.execute(ApplicationEmail.__table__.delete())
-                first = parse_email_bytes(self._r24_raw(None, **first_kw), uid=uid + 1, uidvalidity=800, folder='INBOX')
-                second = parse_email_bytes(self._r24_raw(None, **second_kw), uid=uid + 2, uidvalidity=800, folder='INBOX')
-                uid += 10
-                self.assertIsNone(first.exact_message_id)
-                with self.factory.begin() as session:
-                    self.assertEqual(len(self._ingest(session, [first])), 1)
-                    self.assertEqual(len(self._ingest(session, [second])), 1)
-                with self.factory() as session:
-                    rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
-                    self.assertEqual([r.uid for r in rows], [first.uid, second.uid])
-                    self.assertNotEqual(rows[0].fingerprint, rows[1].fingerprint)
+    def _r25_keys(self) -> list[tuple[int | None, int | None]]:
+        with self.factory() as session:
+            return [
+                (row.uidvalidity, row.uid)
+                for row in session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.id))
+            ]
 
-    def test_r24_item3_legacy_fallback_requires_same_thread_headers(self):
-        message_id = '<r24-legacy@r24-fp.invalid>'
-        original = parse_email_bytes(
-            self._r24_raw(message_id, references='<sent-1@fictional-mailbox.invalid>'),
-            uid=1, uidvalidity=900, folder='INBOX',
+    def _r25_clear(self) -> None:
+        with self.factory.begin() as session:
+            session.execute(ApplicationEmail.__table__.delete())
+
+    def test_r25_sol_reproductions_are_separate_rows(self):
+        long_prefix = '<' + 'r' * 600
+        shared = 'Thank you for your application. ' * 80
+        cases = (
+            ('added second parent',
+             self._r25_raw('<r25-parent@r25-inbox.invalid>', in_reply_to='<sent-1@fictional-mailbox.invalid>'),
+             self._r25_raw('<r25-parent@r25-inbox.invalid>',
+                           in_reply_to='<sent-1@fictional-mailbox.invalid> <sent-2@fictional-mailbox.invalid>')),
+            ('long IDs with a trailing comment',
+             self._r25_raw(f'{long_prefix}-one@r25-inbox.invalid> (sent by the tracker)'),
+             self._r25_raw(f'{long_prefix}-two@r25-inbox.invalid> (sent by the tracker)')),
+            ('ID-less mails differing after 2,048 characters',
+             self._r25_raw(None, body_text=shared + 'Reference A'),
+             self._r25_raw(None, body_text=shared + 'Reference B')),
         )
+        generations = (('same generation', 2500, 2500), ('after a UIDVALIDITY change', 2500, 2501))
+        for name, first_raw, second_raw in cases:
+            for generation, first_uv, second_uv in generations:
+                with self.subTest(case=name, generation=generation):
+                    self._r25_clear()
+                    first = parse_email_bytes(first_raw, uid=1, uidvalidity=first_uv, folder='INBOX')
+                    second = parse_email_bytes(second_raw, uid=2, uidvalidity=second_uv, folder='INBOX')
+                    with self.factory.begin() as session:
+                        self.assertEqual(len(self._ingest(session, [first])), 1)
+                        self.assertEqual(len(self._ingest(session, [second])), 1)
+                    # The first row keeps its delivery key; the second is a row of its own.
+                    self.assertEqual(self._r25_keys(), [(first_uv, 1), (second_uv, 2)])
+
+    def test_r25_two_uids_in_one_generation_are_two_rows_even_with_identical_bytes(self):
+        raw = self._r25_raw('<r25-twice@r25-inbox.invalid>')
+        with self.factory.begin() as session:
+            rows = self._ingest(session, [
+                parse_email_bytes(raw, uid=1, uidvalidity=2550, folder='INBOX'),
+                parse_email_bytes(raw, uid=2, uidvalidity=2550, folder='INBOX'),
+            ])
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0].raw_sha256, rows[1].raw_sha256)
+            # The duplicate Message-ID is only a review flag.
+            self.assertEqual(rows[1].needs_review_reason, 'duplicate_message_id')
+            # Rescanning the same generation is a delivery-key duplicate.
+            self.assertEqual(self._ingest(session, [parse_email_bytes(raw, uid=2, uidvalidity=2550, folder='INBOX')]), [])
+        # After a UIDVALIDITY change each copy re-keys one stored row; nothing is added.
+        with self.factory.begin() as session:
+            self.assertEqual(self._ingest(session, [
+                parse_email_bytes(raw, uid=11, uidvalidity=2551, folder='INBOX'),
+                parse_email_bytes(raw, uid=12, uidvalidity=2551, folder='INBOX'),
+            ]), [])
+        self.assertEqual(self._r25_keys(), [(2551, 11), (2551, 12)])
+
+    def test_r25_uidvalidity_change_with_identical_raw_bytes_merges(self):
+        raw = self._r25_raw('<r25-same@r25-inbox.invalid>', in_reply_to='<sent-1@fictional-mailbox.invalid>')
+        original = parse_email_bytes(raw, uid=5, uidvalidity=2600, folder='INBOX')
         with self.factory.begin() as session:
             row = self._ingest(session, [original])[0]
-            row.fingerprint = original.legacy_fingerprint  # stored before round 23
-            legacy_id = row.id
-
-        # Same Message-ID and content, different References / In-Reply-To: new rows; the legacy row
-        # keeps its delivery key and fingerprint.
-        other_refs = parse_email_bytes(
-            self._r24_raw(message_id, references='<sent-2@fictional-mailbox.invalid>'),
-            uid=2, uidvalidity=901, folder='INBOX',
-        )
-        other_irt = parse_email_bytes(
-            self._r24_raw(message_id, references='<sent-1@fictional-mailbox.invalid>',
-                          in_reply_to='<sent-1@fictional-mailbox.invalid>'),
-            uid=3, uidvalidity=901, folder='INBOX',
-        )
-        for parsed in (other_refs, other_irt):
-            self.assertEqual(parsed.legacy_fingerprint, original.legacy_fingerprint)
-        with self.factory.begin() as session:
-            self.assertEqual(len(self._ingest(session, [other_refs])), 1)
-            self.assertEqual(len(self._ingest(session, [other_irt])), 1)
-        with self.factory() as session:
-            legacy = session.get(ApplicationEmail, legacy_id)
-            self.assertEqual((legacy.uidvalidity, legacy.uid), (900, 1))
-            self.assertEqual(legacy.fingerprint, original.legacy_fingerprint)
-            self.assertEqual(session.scalar(select(func.count(ApplicationEmail.id))), 3)
-
-        # The same message (equal thread headers) still dedupes against the legacy row and upgrades it.
-        rescan = parse_email_bytes(
-            self._r24_raw(message_id, references='<sent-1@fictional-mailbox.invalid>'),
-            uid=11, uidvalidity=902, folder='INBOX',
-        )
+            row_id = row.id
+            # A decision the applicant made on this row must survive the merge.
+            row.kind, row.resolved_by, row.ignored = 'other', 'user', True
+            row.effect_record = {'note': 'kept'}
+            session.flush()
+            before = {
+                column: getattr(row, column)
+                for column in ('kind', 'confidence', 'match_strength', 'needs_review_reason', 'applied',
+                               'effect_record', 'resolved_by', 'ignored', 'model_status', 'message_id',
+                               'raw_sha256', 'created_at')
+            }
+        rescan = parse_email_bytes(raw, uid=41, uidvalidity=2601, folder='INBOX')
+        self.assertEqual(rescan.raw_sha256, original.raw_sha256)
         with self.factory.begin() as session:
             self.assertEqual(self._ingest(session, [rescan]), [])
         with self.factory() as session:
-            legacy = session.get(ApplicationEmail, legacy_id)
-            self.assertEqual((legacy.uidvalidity, legacy.uid), (902, 11))
-            self.assertEqual(legacy.fingerprint, rescan.fingerprint)
+            self.assertEqual(session.scalar(select(func.count(ApplicationEmail.id))), 1)
+            merged = session.get(ApplicationEmail, row_id)
+            self.assertEqual((merged.folder, merged.uidvalidity, merged.uid), ('INBOX', 2601, 41))
+            self.assertEqual({column: getattr(merged, column) for column in before}, before)
 
-    def test_r24_item4_ids_sharing_first_512_chars_are_two_rows(self):
-        prefix = '<' + 'r' * 600
-        one_id = f'{prefix}-one@r24-fp.invalid>'
-        two_id = f'{prefix}-two@r24-fp.invalid>'
-        self.assertEqual(one_id[:512], two_id[:512])
-        one = parse_email_bytes(self._r24_raw(one_id), uid=1, uidvalidity=950, folder='INBOX')
-        two = parse_email_bytes(self._r24_raw(two_id), uid=2, uidvalidity=950, folder='INBOX')
+    def test_r25_uidvalidity_change_with_different_raw_bytes_inserts(self):
+        raw = self._r25_raw('<r25-diff@r25-inbox.invalid>')
+        # Only the raw bytes differ (extra whitespace in a header); the parsed content is the same.
+        changed = raw.replace(b'Subject: Your application', b'Subject:  Your application')
+        self.assertNotEqual(changed, raw)
+        original = parse_email_bytes(raw, uid=5, uidvalidity=2700, folder='INBOX')
+        rescan = parse_email_bytes(changed, uid=6, uidvalidity=2701, folder='INBOX')
+        self.assertEqual((rescan.subject, rescan.message_id), (original.subject, original.message_id))
         with self.factory.begin() as session:
-            self.assertEqual(len(self._ingest(session, [one])), 1)
-            self.assertEqual(len(self._ingest(session, [two])), 1)
-        with self.factory() as session:
-            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
-            self.assertEqual([r.uid for r in rows], [1, 2])
-            self.assertNotEqual(rows[0].fingerprint, rows[1].fingerprint)
+            self._ingest(session, [original])
+            stored = self._ingest(session, [rescan])
+            self.assertEqual(len(stored), 1)
+            self.assertEqual(stored[0].needs_review_reason, 'duplicate_message_id')
+        self.assertEqual(self._r25_keys(), [(2700, 5), (2701, 6)])
+        self.assertNotEqual(rescan.raw_sha256, original.raw_sha256)
 
-    def test_r24_item4_legacy_dedupe_skipped_when_stored_id_may_be_truncated(self):
-        prefix = '<' + 't' * 600
-        one_id = f'{prefix}-one@r24-fp.invalid>'
-        two_id = f'{prefix}-two@r24-fp.invalid>'
-        original = parse_email_bytes(self._r24_raw(one_id), uid=1, uidvalidity=960, folder='INBOX')
+    def test_r25_truncated_fetch_never_merges(self):
+        raw = self._r25_raw('<r25-cut@r25-inbox.invalid>')
+        now = datetime(2026, 12, 8, 12, tzinfo=timezone.utc)
+
+        def truncated(uid: int, uidvalidity: int):
+            fetched = auto_apply_inbox_core.FetchedRawEmail(
+                uid=uid, raw_bytes=None, size_bytes=len(raw), internal_date=now, too_large=True,
+                header_bytes=raw[:200], quarantine='truncated',
+            )
+            return auto_apply_inbox_core.parse_too_large_email(
+                fetched, folder='INBOX', uidvalidity=uidvalidity, fallback_received_at=now,
+            )
+
         with self.factory.begin() as session:
-            row = self._ingest(session, [original])[0]
-            self.assertEqual(len(row.message_id), 512)  # truncated to the storage cap
-            row.fingerprint = original.legacy_fingerprint  # stored before round 23
-            legacy_id = row.id
-
-        other = parse_email_bytes(self._r24_raw(two_id), uid=2, uidvalidity=961, folder='INBOX')
-        self.assertEqual(other.legacy_fingerprint, original.legacy_fingerprint)
-        with self.factory.begin() as session:
-            self.assertEqual(len(self._ingest(session, [other])), 1)
-        with self.factory() as session:
-            legacy = session.get(ApplicationEmail, legacy_id)
-            # Never overwritten: same delivery key and fingerprint as stored.
-            self.assertEqual((legacy.uidvalidity, legacy.uid), (960, 1))
-            self.assertEqual(legacy.fingerprint, original.legacy_fingerprint)
-            self.assertEqual(session.scalar(select(func.count(ApplicationEmail.id))), 2)
-
+            self._ingest(session, [parse_email_bytes(raw, uid=7, uidvalidity=2800, folder='INBOX')])
+            # A truncated fetch of the same message in a new generation is a new row.
+            cut = self._ingest(session, [truncated(7, 2801)])
+            self.assertEqual(len(cut), 1)
+            self.assertIsNone(cut[0].raw_sha256)
+            # Two truncated fetches never merge with each other either.
+            self.assertEqual(len(self._ingest(session, [truncated(7, 2802)])), 1)
+        self.assertEqual(self._r25_keys(), [(2800, 7), (2801, 7), (2802, 7)])
 
 if __name__ == '__main__':
     unittest.main()
