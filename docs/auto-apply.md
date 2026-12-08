@@ -109,7 +109,9 @@ auto-apply is off, no notification is sent.
   `server.auth()` attempt (`PLAIN` preferred, else `LOGIN`, else definite failure — never
   `SMTP.login()`); right before `DATA`, a short lock-free read re-checks the master switch
   (`settings.enabled`) and that the recipient is still owned (`RADIUS_AUTO_APPLY_NOTIFY_TO`
-  unchanged and equal to `RADIUS_APPLY_FROM`, an alias, or the current profile email) — on a
+  unchanged and equal to `RADIUS_APPLY_FROM`, an alias, or the current profile email), reading the
+  switch and the profile email from one `REPEATABLE READ READ ONLY` snapshot bounded by a 5 s
+  `statement_timeout` (a timeout or read error counts as a mismatch) — on a
   mismatch no `DATA` is sent, SMTP is closed, and the reservations and digest ID are released by
   `claim_token` as a definite failure **without** backoff penalty (`notify_attempts` unchanged; the
   rows are re-claimed once the configuration is valid again; fixed log code
@@ -413,7 +415,10 @@ and use the separate interactive **Apply Prep** panel.
   bounded absolutely by the RCPT deadline; the authorising transaction sets `transaction_timeout`
   first, and the wall clock is re-checked after commit before `server.data(bytes)`.
   Immediately before `DATA`, one shared, short separate read (no locks, no row writes) re-checks
-  the full send eligibility: the gates (`RADIUS_AUTO_APPLY_LIVE`, `settings.enabled`,
+  the full send eligibility from **one consistent snapshot** (a single `REPEATABLE READ READ ONLY`
+  transaction, so a commit landing between two lookups is either fully seen or fully unseen; each
+  statement is bounded by `SET LOCAL statement_timeout = '5s'`, and a timeout aborts before `DATA`
+  with the reason code `recheck_timeout`): the gates (`RADIUS_AUTO_APPLY_LIVE`, `settings.enabled`,
   `settings.mode = 'live'`), that `'email'` is still in `settings.channels`, the row's
   `claim_token`, and the manual job/company blockers — Journey applications for the vacancy group,
   sheet rows (role and active company), other live ledger rows and send receipts, and active
@@ -422,7 +427,7 @@ and use the separate interactive **Apply Prep** panel.
   `ready` with `send_attempted = false` (deferred 5 minutes, not counted as a failed attempt; the
   log names a fixed reason code such as `already_tracked`, and the next authorisation skips the row
   through the normal eligibility rules). No database lock is held across network I/O (E1), so a
-  change in the **milliseconds between that read and `DATA`** (switching auto-apply off, or the
+  change in the **milliseconds between that read's snapshot and `DATA`** (switching auto-apply off, or the
   applicant saving a Journey application) can still send that one email; this window is accepted.
   A match score crossing `manual_score` during that window is not re-checked; failures before
   `data()` starts retry cleanly with `send_attempted` cleared.

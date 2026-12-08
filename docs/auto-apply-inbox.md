@@ -75,14 +75,19 @@ updated_at`.
   (`NULLS NOT DISTINCT`) for exact mailbox deliveries, and unique partial index on
   `fingerprint` (SHA-256 of normalised From, UTC Date, Subject, the first 2 KB of body text,
   for DSNs the canonical DSN fields in full, so two reports with the same boilerplate stay
-  distinct, and the valid, exact `Message-ID` — or an explicit empty marker without one — so two
-  messages that differ only in `Message-ID`/`In-Reply-To` are stored as two rows) for rescans after
-  a `UIDVALIDITY` change. A fingerprint match counts as a duplicate only when the stored row's
+  distinct, the valid, exact `Message-ID` hashed **complete** — any syntactically valid ID up to
+  the 998-character header line limit, never cut to the 512-character storage cap — or an explicit
+  empty marker without one, and the normalised `In-Reply-To` and `References` ID lists, so two
+  messages that differ only in `Message-ID` or thread headers are stored as two rows) for rescans
+  after a `UIDVALIDITY` change. A fingerprint match counts as a duplicate only when the stored row's
   `Message-ID` equals the new one or both lack one (a generated `<generated-…@radius.invalid>` ID
-  counts as missing); a stored row's delivery key is never overwritten by a message with a
-  different `Message-ID`. Rows stored before this change carry the legacy fingerprint (without the
-  ID); it is checked as a fallback under the same `Message-ID` rule, and a legacy row matched this
-  way is upgraded to the new fingerprint. Quarantine rows use a fingerprint over
+  counts as missing); a stored row's delivery key is never overwritten by a different message. Rows
+  stored before this change carry the legacy fingerprint (without the ID or thread headers); it is
+  checked as a fallback only when the stored `Message-ID` rule holds **and** the stored
+  `In-Reply-To` and `References` equal the new message's, and it is skipped entirely when a stored
+  ID may be truncated (length at or above the 512-character cap: the message is stored as a new row
+  and the old row is never overwritten). A legacy row matched this way is upgraded to the new
+  fingerprint. Quarantine rows use a fingerprint over
   `(folder, uidvalidity, uid)`, so a rescan never duplicates them. `message_id` has a plain (non-unique) index; a second message with the same
   `Message-ID` but a different `fingerprint` is stored and flagged `needs_review`
   (`needs_review_reason = 'duplicate_message_id'`, never auto-applied).

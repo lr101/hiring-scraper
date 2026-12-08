@@ -7475,5 +7475,161 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         self.assertTrue({'quit', 'close'} & set(events))
 
 
+    # --- Round 24 regression tests ------------------------------------------------
+
+    def _r24_commit_after_query(self, pattern: str, commit_fn):
+        """Context manager: right after the first statement matching ``pattern`` runs on this engine,
+        commit ``commit_fn`` from a separate connection (once)."""
+        import re as _re
+        from contextlib import contextmanager
+        from sqlalchemy import event
+
+        regex = _re.compile(pattern, _re.I)
+        fired: list[str] = []
+
+        def listener(_conn, _cursor, statement, _params, _context, _executemany):
+            if fired or not regex.search(statement):
+                return
+            fired.append(statement)
+            commit_fn()
+
+        @contextmanager
+        def ctx():
+            event.listen(self.engine, 'after_cursor_execute', listener)
+            try:
+                yield fired
+            finally:
+                event.remove(self.engine, 'after_cursor_execute', listener)
+        return ctx()
+
+    def _r24_claimed_live_row(self, slug: str) -> tuple[int, int, str]:
+        job_id, ledger_id = self._r22_live_ready_row(slug)
+        token = str(uuid.uuid4())
+        with self.factory.begin() as session:
+            session.get(AutoApplication, ledger_id).claim_token = token
+        return job_id, ledger_id, token
+
+    def test_r24_item1_pre_data_recheck_reads_one_snapshot(self):
+        base_factory = self.factory
+        env = {'RADIUS_AUTO_APPLY_LIVE': '1'}
+
+        def journey_and_channel_off(job_id):
+            def commit():
+                with base_factory.begin() as s:
+                    s.get(AutoApplySettings, 1).channels = ['form']
+                    s.add(JobApplication(
+                        profile_id=self.profile_id, job_id=job_id,
+                        status='waiting_for_reply', auto_created=False,
+                    ))
+            return commit
+
+        def company_block_and_channel_off(slug):
+            other_job = self._add_job(
+                company_name=f'{slug.title()} GmbH', title='Data Engineer',
+                url=f'https://{slug}.example.org/jobs/2', score=None,
+            )
+
+            def commit():
+                with base_factory.begin() as s:
+                    s.get(AutoApplySettings, 1).channels = ['form']
+                    s.add(JobApplication(
+                        profile_id=self.profile_id, job_id=other_job,
+                        status='interview', auto_created=False,
+                    ))
+            return commit
+
+        # sol's reproduction: commits injected during the job lookup and during the sheet lookup.
+        cases = (
+            ('job-lookup', r'\bFROM jobs\b', 'r24snapjob', journey_and_channel_off),
+            ('sheet-lookup', r'\bFROM external_applications\b', 'r24snapsheet',
+             lambda _job_id: company_block_and_channel_off('r24snapsheet')),
+        )
+        for name, pattern, slug, make_commit in cases:
+            with self.subTest(case=name):
+                self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+                job_id, ledger_id, token = self._r24_claimed_live_row(slug)
+                with patch.dict(os.environ, env, clear=False):
+                    with self._r24_commit_after_query(pattern, make_commit(job_id)) as fired:
+                        first = auto_apply._email_send_block_reason_before_data(self.factory, ledger_id, token)
+                    self.assertEqual(len(fired), 1)
+                    # The commit landed after the snapshot: it is fully unseen (no partial blocker).
+                    self.assertIsNone(first)
+                    # A fresh snapshot sees all of it (the channel change is read first).
+                    self.assertEqual(
+                        auto_apply._email_send_block_reason_before_data(self.factory, ledger_id, token),
+                        'channel_disabled',
+                    )
+                with self.factory.begin() as cleanup:
+                    cleanup.get(AutoApplication, ledger_id).state = 'skipped'
+
+    def test_r24_item1_pre_data_recheck_statement_timeout_aborts(self):
+        import threading
+
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        _job_id, ledger_id, token = self._r24_claimed_live_row('r24timeout')
+        locker = self.engine.connect()
+        trans = locker.begin()
+        locker.execute(text('LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE'))
+        # Release the lock eventually so a missing timeout fails the test instead of hanging it.
+        release = threading.Timer(3.0, trans.rollback)
+        release.start()
+        try:
+            with patch.object(auto_apply, 'PRE_DATA_RECHECK_STATEMENT_TIMEOUT_MS', 200), \
+                    patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '1'}, clear=False):
+                with self.assertLogs(auto_apply.LOG, level='WARNING') as logs:
+                    reason = auto_apply._email_send_block_reason_before_data(self.factory, ledger_id, token)
+        finally:
+            release.join()
+            locker.close()
+        self.assertEqual(reason, 'recheck_timeout')
+        self.assertIn('timed out', '\n'.join(logs.output))
+
+    def test_r24_item1_pre_data_recheck_is_repeatable_read_read_only(self):
+        seen: list = []
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        _job_id, ledger_id, token = self._r24_claimed_live_row('r24isolation')
+        real_role = auto_apply._role_blocker_reason
+
+        def spy(session, *args, **kwargs):
+            seen.append((
+                session.scalar(text('SHOW transaction_isolation')),
+                session.scalar(text('SHOW transaction_read_only')),
+                session.scalar(text('SHOW statement_timeout')),
+            ))
+            return real_role(session, *args, **kwargs)
+
+        with patch.object(auto_apply, '_role_blocker_reason', spy), \
+                patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '1'}, clear=False):
+            self.assertIsNone(auto_apply._email_send_block_reason_before_data(self.factory, ledger_id, token))
+        self.assertEqual(seen, [('repeatable read', 'on', '5s')])
+
+    def test_r24_item2_reminder_recheck_reads_one_snapshot(self):
+        self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
+        base_factory = self.factory
+
+        def master_off_and_profile_email_changed():
+            with base_factory.begin() as s:
+                s.get(AutoApplySettings, 1).enabled = False
+                profile = s.get(UserProfile, self.profile_id)
+                prefs = dict(profile.preferences or {})
+                prefs['application_details'] = {**prefs.get('application_details', {}), 'email': 'changed@example.org'}
+                profile.preferences = prefs
+
+        env = {
+            'RADIUS_APPLY_FROM': 'radius@mail.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': '',
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'personal@example.org',
+        }
+        with patch.dict(os.environ, env, clear=False):
+            with self._r24_commit_after_query(
+                r'\bFROM auto_apply_settings\b', master_off_and_profile_email_changed,
+            ) as fired:
+                first = auto_apply._notification_allowed_before_data(self.factory, 'personal@example.org')
+            self.assertEqual(len(fired), 1)
+            # Master switch and profile email come from one snapshot: the commit is fully unseen.
+            self.assertTrue(first)
+            self.assertFalse(auto_apply._notification_allowed_before_data(self.factory, 'personal@example.org'))
+
+
 if __name__ == '__main__':
     unittest.main()

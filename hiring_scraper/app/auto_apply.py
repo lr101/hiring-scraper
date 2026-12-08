@@ -16,6 +16,7 @@ Hard invariants:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email import policy as email_policy
@@ -38,7 +39,7 @@ import uuid
 
 from fastapi import HTTPException
 from sqlalchemy import and_, case, delete, func, or_, select, text, tuple_, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, joinedload, object_session, selectinload
 
 from hiring_scraper.app import (
@@ -2269,6 +2270,39 @@ class _LiveGateClosedBeforeData(Exception):
         super().__init__(reason)
 
 
+# Round 24 (items 1, 2): bound on every statement of a pre-DATA re-check (milliseconds).
+PRE_DATA_RECHECK_STATEMENT_TIMEOUT_MS = 5000
+
+
+@contextmanager
+def _pre_data_snapshot_session(factory):
+    """Round 24 (items 1, 2): one ``REPEATABLE READ READ ONLY`` transaction for a pre-DATA re-check.
+
+    Every lookup inside sees the same snapshot (taken at the first query), so a commit that lands
+    between two lookups is either fully seen or fully unseen. ``SET LOCAL statement_timeout`` bounds
+    each statement; a timeout raises (the caller fails closed and aborts before DATA). The
+    transaction is always rolled back and never writes.
+    """
+    with factory() as session:
+        try:
+            session.connection(execution_options={
+                'isolation_level': 'REPEATABLE READ',
+                'postgresql_readonly': True,
+            })
+            session.execute(text(
+                f'SET LOCAL statement_timeout = {int(PRE_DATA_RECHECK_STATEMENT_TIMEOUT_MS)}'
+            ))
+            yield session
+        finally:
+            session.rollback()
+
+
+def _is_statement_timeout(exc: BaseException) -> bool:
+    """True when ``exc`` is PostgreSQL's ``query_canceled`` (SQLSTATE 57014, e.g. statement_timeout)."""
+    orig = getattr(exc, 'orig', None)
+    return isinstance(exc, OperationalError) and getattr(orig, 'sqlstate', None) == '57014'
+
+
 def _email_send_block_reason_before_data(factory, ledger_id: int, claim_token: str | None) -> str | None:
     """Round 23 (item 1): the single read-only re-check right before ``DATA`` -- no locks, no row writes.
 
@@ -2280,58 +2314,62 @@ def _email_send_block_reason_before_data(factory, ledger_id: int, claim_token: s
     - the manual job/company blockers: Journey applications, sheet rows and active company blocks
       (other live ledger rows, receipts), excluding this row's own reservation and receipts.
 
+    Round 24 (item 1): every lookup runs in one ``REPEATABLE READ READ ONLY`` snapshot bounded by
+    ``statement_timeout`` (``_pre_data_snapshot_session``), so a commit landing between two lookups
+    is either fully seen or fully unseen; a timeout (``recheck_timeout``) aborts before DATA.
+
     Any failure to read counts as blocked (the caller then takes the proven pre-DATA abort path).
-    The milliseconds between this read and ``DATA`` are an accepted residual risk.
+    The milliseconds between this snapshot and ``DATA`` are an accepted residual risk.
     """
     if not live_mode_allowed():
         return 'live_env_off'
     if claim_token is None:
         return 'claim_lost'
     try:
-        with factory() as session:
-            try:
-                settings = session.get(AutoApplySettings, 1)
-                if settings is None or not settings.enabled or settings.mode != 'live':
-                    return 'gate_closed'
-                if 'email' not in (settings.channels or []):
-                    return 'channel_disabled'
-                row = session.get(AutoApplication, ledger_id)
-                if row is None or row.claim_token is None or str(row.claim_token) != str(claim_token):
-                    return 'claim_lost'
-                if row.job_id is None:
-                    return 'job_or_profile_missing'
-                job = session.scalars(
-                    select(Job).where(Job.id == row.job_id).options(
-                        joinedload(Job.employer_company),
-                        joinedload(Job.feed).joinedload(JobFeed.company),
-                        selectinload(Job.locations),
-                    )
-                ).first()
-                if job is None:
-                    return 'job_or_profile_missing'
-                _, group_job_ids, all_vacancy_keys = _vacancy_group_scope(session, job)
-                all_vacancy_keys = set(all_vacancy_keys)
-                if row.vacancy_key:
-                    all_vacancy_keys.add(row.vacancy_key)
-                role_reason = _role_blocker_reason(
-                    session, row.profile_id, group_job_ids, all_vacancy_keys,
-                    ignore_ledger_id=row.id, ignore_claim_token=str(claim_token),
+        with _pre_data_snapshot_session(factory) as session:
+            settings = session.get(AutoApplySettings, 1)
+            if settings is None or not settings.enabled or settings.mode != 'live':
+                return 'gate_closed'
+            if 'email' not in (settings.channels or []):
+                return 'channel_disabled'
+            row = session.get(AutoApplication, ledger_id)
+            if row is None or row.claim_token is None or str(row.claim_token) != str(claim_token):
+                return 'claim_lost'
+            if row.job_id is None:
+                return 'job_or_profile_missing'
+            job = session.scalars(
+                select(Job).where(Job.id == row.job_id).options(
+                    joinedload(Job.employer_company),
+                    joinedload(Job.feed).joinedload(JobFeed.company),
+                    selectinload(Job.locations),
                 )
-                if role_reason is not None:
-                    return role_reason
-                c_keys = tuple(dict.fromkeys([*job_company_keys(job), *(row.company_keys or [])]))
-                apply_url = (job.raw_metadata or {}).get('apply_url') or job.url
-                if _sheet_role_blocks(session, job, apply_url, group_job_ids, c_keys):
-                    return 'in_sheet'
-                company_reason = _company_blocker_reason(
-                    session, row.profile_id, c_keys, ignore_ledger_id=row.id,
-                )
-                if company_reason is not None:
-                    return company_reason
-                return None
-            finally:
-                session.rollback()
-    except Exception:  # noqa: BLE001 - fail closed: abort before DATA
+            ).first()
+            if job is None:
+                return 'job_or_profile_missing'
+            _, group_job_ids, all_vacancy_keys = _vacancy_group_scope(session, job)
+            all_vacancy_keys = set(all_vacancy_keys)
+            if row.vacancy_key:
+                all_vacancy_keys.add(row.vacancy_key)
+            role_reason = _role_blocker_reason(
+                session, row.profile_id, group_job_ids, all_vacancy_keys,
+                ignore_ledger_id=row.id, ignore_claim_token=str(claim_token),
+            )
+            if role_reason is not None:
+                return role_reason
+            c_keys = tuple(dict.fromkeys([*job_company_keys(job), *(row.company_keys or [])]))
+            apply_url = (job.raw_metadata or {}).get('apply_url') or job.url
+            if _sheet_role_blocks(session, job, apply_url, group_job_ids, c_keys):
+                return 'in_sheet'
+            company_reason = _company_blocker_reason(
+                session, row.profile_id, c_keys, ignore_ledger_id=row.id,
+            )
+            if company_reason is not None:
+                return company_reason
+            return None
+    except Exception as exc:  # noqa: BLE001 - fail closed: abort before DATA
+        if _is_statement_timeout(exc):
+            LOG.warning('Pre-DATA re-check timed out for auto_application=%s; aborting send.', ledger_id)
+            return 'recheck_timeout'
         LOG.warning('Pre-DATA re-check failed for auto_application=%s; aborting send.', ledger_id)
         return 'recheck_failed'
 
@@ -3359,21 +3397,24 @@ def _notification_allowed_before_data(factory, to_address: str) -> bool:
     Re-runs the master switch and the recipient-ownership check (``RADIUS_APPLY_FROM``, the aliases,
     the current profile email) and requires ``RADIUS_AUTO_APPLY_NOTIFY_TO`` to still name the claimed
     recipient. Any failure to read counts as not allowed (fail closed).
+
+    Round 24 (item 2): the master switch and the ownership inputs (the profile email) are read in one
+    ``REPEATABLE READ READ ONLY`` snapshot bounded by ``statement_timeout``; a timeout counts as not
+    allowed.
     """
     current = notify_to_address()
     if current is None or current.strip().casefold() != to_address.strip().casefold():
         return False
     try:
-        with factory() as session:
-            try:
-                enabled = session.scalar(
-                    select(AutoApplySettings.enabled).where(AutoApplySettings.id == 1)
-                )
-                return bool(enabled) and notify_recipient_owned(to_address, session)
-            finally:
-                session.rollback()
-    except Exception:  # noqa: BLE001 - fail closed: no DATA
-        LOG.warning('form_ready_notify_recheck_failed')
+        with _pre_data_snapshot_session(factory) as session:
+            enabled = session.scalar(
+                select(AutoApplySettings.enabled).where(AutoApplySettings.id == 1)
+            )
+            return bool(enabled) and notify_recipient_owned(to_address, session)
+    except Exception as exc:  # noqa: BLE001 - fail closed: no DATA
+        LOG.warning(
+            'form_ready_notify_recheck_timeout' if _is_statement_timeout(exc) else 'form_ready_notify_recheck_failed'
+        )
         return False
 
 

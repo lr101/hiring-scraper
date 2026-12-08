@@ -1865,6 +1865,39 @@ def _same_message_identity(existing: ApplicationEmail, parsed: ParsedEmail) -> b
     return _message_id_or_none(existing.message_id) == _message_id_or_none(parsed.message_id)
 
 
+# Round 24 (item 4): storage cap of ``application_emails.message_id`` / ``in_reply_to`` / ``references``.
+MESSAGE_ID_STORAGE_CAP = 512
+
+
+def _stored_thread_headers(parsed: ParsedEmail) -> tuple[str | None, list[str]]:
+    """The ``(in_reply_to, references)`` exactly as ``_ingest_one`` stores them for ``parsed``."""
+    in_reply_to = clean_persisted_text(parsed.in_reply_to)[:MESSAGE_ID_STORAGE_CAP] or None
+    all_refs = list(dict.fromkeys([*parsed.references, *parsed.dsn_original_message_ids]))
+    references = [
+        clean_persisted_text(ref)[:MESSAGE_ID_STORAGE_CAP] for ref in all_refs if clean_persisted_text(ref)
+    ]
+    return in_reply_to, references
+
+
+def _legacy_duplicate(existing: ApplicationEmail, parsed: ParsedEmail) -> bool:
+    """Round 24 (items 3, 4): the legacy (pre-round-23) fingerprint fallback counts as a duplicate
+    only when the stored row provably holds the same message.
+
+    - The stored Message-ID equals the new one, or both lack one (round 23).
+    - The stored ``In-Reply-To`` and ``References`` equal the new message's.
+    - No stored ID may be truncated (length at or above the storage cap): equality of a cut value
+      proves nothing, so such a row is never matched (the new message is stored as a new row and the
+      old row is never overwritten).
+    """
+    stored_ids = [existing.message_id or '', existing.in_reply_to or '', *(existing.references or ())]
+    if any(len(value) >= MESSAGE_ID_STORAGE_CAP for value in stored_ids):
+        return False
+    if not _same_message_identity(existing, parsed):
+        return False
+    in_reply_to, references = _stored_thread_headers(parsed)
+    return (existing.in_reply_to or None) == in_reply_to and list(existing.references or ()) == references
+
+
 def _ingest_one(
     session: Session,
     parsed: ParsedEmail,
@@ -1885,10 +1918,12 @@ def _ingest_one(
         return None
 
     # 2. Dedupe by fingerprint (rescans after UIDVALIDITY changes; quarantines use the delivery fingerprint).
-    # Round 23 (item 5): new fingerprints include the exact Message-ID. A fingerprint match (new or
-    # the legacy fallback without the ID) counts as a duplicate only when the stored row's Message-ID
-    # equals the new one or both lack one, so a stored row's delivery key is never overwritten by a
-    # message with a different Message-ID. A legacy row matched this way is upgraded to the new
+    # Round 23 (item 5) + Round 24 (items 3, 4): new fingerprints include the complete exact
+    # Message-ID and the normalised In-Reply-To/References IDs. A new-fingerprint match counts as a
+    # duplicate only when the stored row's Message-ID equals the new one or both lack one; the legacy
+    # fallback (without these) additionally needs equal stored In-Reply-To/References and is skipped
+    # when a stored ID may be truncated (``_legacy_duplicate``). So a stored row's delivery key is
+    # never overwritten by a different message. A legacy row matched this way is upgraded to the new
     # fingerprint. If the new fingerprint is held by a different message (only possible without a
     # valid exact ID), this message is stored without a fingerprint.
     store_fingerprint = parsed.fingerprint
@@ -1904,7 +1939,8 @@ def _ingest_one(
         )
         if existing_fp is None:
             continue
-        if not _same_message_identity(existing_fp, parsed):
+        same = _legacy_duplicate(existing_fp, parsed) if is_legacy else _same_message_identity(existing_fp, parsed)
+        if not same:
             if not is_legacy:
                 # The fingerprint is taken by a different message: store this one without it.
                 store_fingerprint = None
@@ -1964,15 +2000,15 @@ def _ingest_one(
         and kind not in ('bounce', 'delivery_delay', *QUARANTINE_KINDS)
     )
 
-    all_refs = list(dict.fromkeys([*parsed.references, *parsed.dsn_original_message_ids]))
+    stored_in_reply_to, stored_references = _stored_thread_headers(parsed)
     row = ApplicationEmail(
         folder=clean_persisted_text(parsed.folder)[:255] or None,
         uidvalidity=parsed.uidvalidity,
         uid=parsed.uid,
         fingerprint=store_fingerprint,
         message_id=clean_persisted_text(parsed.message_id)[:512],
-        in_reply_to=clean_persisted_text(parsed.in_reply_to)[:512] or None,
-        references=[clean_persisted_text(ref)[:512] for ref in all_refs if clean_persisted_text(ref)],
+        in_reply_to=stored_in_reply_to,
+        references=stored_references,
         from_address=clean_persisted_text(parsed.from_address)[:320] or 'unknown@invalid',
         from_domain=clean_persisted_text(parsed.from_domain)[:255],
         subject=clean_persisted_text(parsed.subject)[:500],

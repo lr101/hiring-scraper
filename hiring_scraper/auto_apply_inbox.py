@@ -160,6 +160,8 @@ _PUBLIC_OR_BOARD_DOMAINS = _GENERIC_EMAIL_DOMAINS | _JOB_BOARD_DOMAINS
 _MSGID_TOKEN_RE = re.compile(r'<[^<>\s]+>')
 # Round 19 (item 7): exact single Message-ID value (stripped of surrounding whitespace) for digest suppression.
 _EXACT_MSGID_RE = re.compile(r'^<[^<>\s\x00-\x1f\x7f]+>$')
+# Round 24 (item 4): an exact Message-ID may be as long as a header line (RFC 5322: 998 characters).
+EXACT_MESSAGE_ID_MAX_CHARS = 998
 _EMAIL_ADDR_RE = re.compile(r'[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}', re.I)
 _DSN_STATUS_RE = re.compile(r'^([245])\.\d{1,3}\.\d{1,3}$')
 # Round 5 (5.4): ``rfc822;`` plus exactly one addr-spec, angle brackets balanced if present.
@@ -511,8 +513,8 @@ class ParsedEmail:
     in_reply_to_ids: tuple[str, ...] = ()
     # Round 19 (item 7): exact single Message-ID header value (<id>), or None if missing/multiple/extra text.
     exact_message_id: str | None = None
-    # Round 23 (item 5): the pre-round-23 fingerprint (without the Message-ID); only a fallback to
-    # dedupe rows stored before the change, never stored on new rows.
+    # Round 23 (item 5): the pre-round-23 fingerprint (without the Message-ID or thread headers); only
+    # a fallback to dedupe rows stored before the change, never stored on new rows.
     legacy_fingerprint: str | None = None
 
 
@@ -1210,13 +1212,16 @@ def _has_complete_header_block(raw_bytes: bytes | None) -> bool:
 
 def _extract_exact_single_message_id(raw_hdr_msg: Message) -> str | None:
     """Round 19 (item 7): return ``<id>`` only if the message has exactly one ``Message-ID`` header
-    whose whole undecoded value, stripped of surrounding whitespace, is exactly ``<id>``."""
+    whose whole undecoded value, stripped of surrounding whitespace, is exactly ``<id>``.
+
+    Round 24 (item 4): a long ID is not discarded; any syntactically valid ID up to the header line
+    limit (``EXACT_MESSAGE_ID_MAX_CHARS``) is returned complete, never truncated."""
     values = raw_hdr_msg.get_all('Message-ID')
     if values is None or len(values) != 1:
         return None
     raw_val = _raw_compat32_header_value(values[0])
     stripped = raw_val.strip(' \t\r\n')
-    if not stripped or len(stripped) > 512:
+    if not stripped or len(stripped) > EXACT_MESSAGE_ID_MAX_CHARS:
         return None
     if not _EXACT_MSGID_RE.fullmatch(stripped):
         return None
@@ -1295,7 +1300,11 @@ def _replace_rfc2047_encoded_words(value: str) -> str:
     return _RFC2047_ENCODED_WORD_RE.sub(' ', value)
 
 
-def parse_references(value: str | None) -> list[str]:
+def parse_references(value: str | None, *, max_len: int | None = 512) -> list[str]:
+    """Message-ID tokens of an ``In-Reply-To``/``References`` value, in order, deduped exactly.
+
+    Each token is cut to ``max_len`` (the storage cap); ``max_len=None`` keeps it complete
+    (round 24: the dedupe fingerprint hashes complete IDs)."""
     if not isinstance(value, str) or not value.strip():
         return []
     opaque = _replace_rfc2047_encoded_words(value)
@@ -1304,7 +1313,7 @@ def parse_references(value: str | None) -> list[str]:
     seen: set[str] = set()
     ordered: list[str] = []
     for tok in tokens:
-        cleaned = tok.strip()[:512]
+        cleaned = tok.strip() if max_len is None else tok.strip()[:max_len]
         # Round 5 (5.2): Message-IDs are case-sensitive; dedupe exactly.
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
@@ -1312,12 +1321,12 @@ def parse_references(value: str | None) -> list[str]:
     return ordered
 
 
-def _parse_msgid_headers(values: Iterable[str]) -> list[str]:
+def _parse_msgid_headers(values: Iterable[str], *, max_len: int | None = 512) -> list[str]:
     """Parse each header value independently so an unclosed comment/quote never eats the next header."""
     seen: set[str] = set()
     ordered: list[str] = []
     for raw in values:
-        for tok in parse_references(clean_persisted_text(raw)):
+        for tok in parse_references(clean_persisted_text(raw), max_len=max_len):
             if tok not in seen:
                 seen.add(tok)
                 ordered.append(tok)
@@ -2338,6 +2347,9 @@ def parse_email_bytes(
     in_reply_to_ids = tuple(_parse_msgid_headers(raw_irt_values))
     in_reply_to = in_reply_to_ids[0] if in_reply_to_ids else None
     references = _parse_msgid_headers(raw_ref_values)
+    # Round 24 (item 3): the complete (untruncated) normalised thread IDs for the fingerprint.
+    fingerprint_irt_ids = _parse_msgid_headers(raw_irt_values, max_len=None)
+    fingerprint_ref_ids = _parse_msgid_headers(raw_ref_values, max_len=None)
 
     from_pairs = getaddresses(_safe_header_all(msg, 'From'))
     from_name = ''
@@ -2428,14 +2440,17 @@ def parse_email_bytes(
             *sorted(f'{r.final_recipient or ""}|{r.action}|{r.status}' for r in dsn_recipients),
             *sorted(dsn_malformed),
         ])
-    # Round 23 (item 5): the fingerprint includes the valid, exact Message-ID (or an explicit empty
-    # marker when there is none), so two messages that differ only in Message-ID (or In-Reply-To) are
-    # stored as two rows. The legacy fingerprint (without the ID) is kept as a fallback for rows
-    # stored before this change.
+    # Round 23 (item 5) + Round 24 (items 3, 4): the fingerprint includes the complete, exact
+    # Message-ID (or an explicit empty marker when there is none) and the normalised In-Reply-To and
+    # References ID lists, so two messages that differ only in Message-ID or thread headers are
+    # stored as two rows. IDs never contain whitespace, so joining them with spaces is unambiguous.
+    # The legacy fingerprint (without these) is kept as a fallback for rows stored before round 23.
     legacy_fingerprint = compute_email_fingerprint(from_address, received_at, subject, collapsed_body, dsn_extra)
     fingerprint = compute_email_fingerprint(
         from_address, received_at, subject, collapsed_body,
-        f'{dsn_extra}\nmessage-id\n{exact_message_id or ""}',
+        f'{dsn_extra}\nmessage-id\n{exact_message_id or ""}'
+        f'\nin-reply-to\n{" ".join(fingerprint_irt_ids)}'
+        f'\nreferences\n{" ".join(fingerprint_ref_ids)}',
     )
 
     failed_rcpts = tuple(dict.fromkeys(
