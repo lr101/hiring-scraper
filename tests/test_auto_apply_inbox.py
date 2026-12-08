@@ -3587,5 +3587,151 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             ledger = session.get(AutoApplication, ledger_id)
             self.assertEqual((ledger.state, ledger.reason), ('needs_manual', 'bounced'))
 
+    def test_r7_3_switch_off_mid_call_breaks_batch_and_discards_verdict(self):
+        with self.factory.begin() as session:
+            job_a, _ = self._r4_sent_job(session, 'sparrow')
+            job_b, _ = self._r4_sent_job(session, 'heron')
+        mail_a = _build_eml(from_addr='talent@sparrow.invalid', subject='Re: Bewerbung',
+                            body_text='We would like to invite you to an interview next week.',
+                            message_id='<r7-3a@sparrow.invalid>', in_reply_to='<sent-sparrow@fictional-mailbox.invalid>')
+        mail_b = _build_eml(from_addr='talent@heron.invalid', subject='Re: Bewerbung',
+                            body_text='We would like to invite you to an interview on Friday.',
+                            message_id='<r7-3b@heron.invalid>', in_reply_to='<sent-heron@fictional-mailbox.invalid>')
+        imap = FakeReadOnlyImap(uidvalidity=4070, messages_by_uid={1: mail_a, 2: mail_b})
+
+        def switch_off_during_first_call(prompt, schema):
+            with self.factory.begin() as session:
+                auto_apply.get_or_create_settings(session).inbox_enabled = False
+            return rule_echo_model(prompt, schema)
+
+        still_enabled_calls = 0
+        orig_still_enabled = auto_apply_inbox.inbox_still_enabled
+
+        def spy_still_enabled(factory):
+            nonlocal still_enabled_calls
+            still_enabled_calls += 1
+            return orig_still_enabled(factory)
+
+        self.model_impl = switch_off_during_first_call
+        with patch.dict(os.environ, self._R4_ENV, clear=True), \
+                patch.object(auto_apply_inbox, 'inbox_still_enabled', side_effect=spy_still_enabled):
+            result = auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap)
+        self.assertEqual(result['ingested'], 2)
+        self.assertEqual(result['model_checked'], 0)
+        self.assertEqual(len(self.model_calls), 1)
+        # Round 7 (3): the loop broke immediately after stop=True rather than continuing to item 2.
+        self.assertEqual(still_enabled_calls, 1)
+        with self.factory() as session:
+            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
+            self.assertEqual([r.model_status for r in rows], ['pending', 'pending'])
+            self.assertEqual([r.needs_review_reason for r in rows], ['pending_model', 'pending_model'])
+            self.assertFalse(any(r.applied for r in rows))
+            self.assertEqual(self._stage(session, job_a), 'automated_application')
+            self.assertEqual(self._stage(session, job_b), 'automated_application')
+
+    def test_r7_4_removing_authserv_id_before_retry_turns_mail_into_review_only(self):
+        with self.factory.begin() as session:
+            job_id, _ = self._r4_sent_job(session, 'alderco')
+        body = 'Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.'
+        domain_only = _build_eml(
+            from_addr='talent@alderco.invalid', subject='Einladung', body_text=body,
+            message_id='<r7-4-domain@alderco.invalid>',
+        )
+        imap = FakeReadOnlyImap(uidvalidity=4071, messages_by_uid={1: domain_only})
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+
+        # Poll 1: authserv-id is configured -> strong match, model unavailable -> scheduled for retry.
+        env_with_authserv = {**self._R4_ENV, 'RADIUS_APPLY_IMAP_AUTHSERV_ID': 'mx.fictional-mailbox.invalid'}
+        self.model_impl = lambda _p, _s: (_ for _ in ()).throw(RuntimeError('model temporarily offline'))
+        with patch.dict(os.environ, env_with_authserv, clear=True):
+            auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap, now=t0)
+        with self.factory() as session:
+            row = session.scalars(select(ApplicationEmail)).one()
+            self.assertEqual(row.match_strength, 'strong')
+            self.assertEqual(row.model_status, 'pending')
+            self.assertEqual(row.needs_review_reason, 'pending_model')
+            self.assertFalse(row.applied)
+            self.assertEqual(self._stage(session, job_id), 'automated_application')
+
+        # Poll 2 (+2h): operator removed RADIUS_APPLY_IMAP_AUTHSERV_ID before the retry.
+        env_without_authserv = {k: v for k, v in self._R4_ENV.items() if k != 'RADIUS_APPLY_IMAP_AUTHSERV_ID'}
+        self.model_calls.clear()
+        self.model_impl = rule_echo_model
+        with patch.dict(os.environ, env_without_authserv, clear=True):
+            auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory,
+                imap_factory=lambda _c: imap,
+                now=t0 + timedelta(hours=2),
+            )
+        self.assertEqual(self.model_calls, [])
+        with self.factory() as session:
+            row = session.scalars(select(ApplicationEmail)).one()
+            self.assertEqual(row.match_strength, 'weak')
+            self.assertEqual(row.needs_review_reason, 'weak_match')
+            self.assertIsNone(row.model_status)
+            self.assertFalse(row.applied)
+            self.assertEqual(self._stage(session, job_id), 'automated_application')
+            listed = auto_apply_inbox.list_inbox_emails(session, filter_name='needs_review')
+            self.assertEqual([item['id'] for item in listed['items']], [row.id])
+
+    def test_r7_5_dsn_returned_headers_folded_second_id_and_trailing_text_rejected(self):
+        def _dsn_with_returned_part(part_ctype: str, msgid_header: str, *, suffix: str) -> bytes:
+            return (
+                f'From: MAILER-DAEMON@mx.fictional-relay.invalid\r\n'
+                f'To: applicant@fictional-mailbox.invalid\r\n'
+                f'Subject: Undelivered Mail Returned to Sender ({suffix})\r\n'
+                f'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+                f'Message-ID: <r7-dsn-{suffix}@mx.fictional-relay.invalid>\r\n'
+                f'MIME-Version: 1.0\r\n'
+                f'Content-Type: multipart/report; report-type=delivery-status; boundary="R7B"\r\n'
+                f'\r\n--R7B\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n'
+                f'Delivery failed permanently.\r\n'
+                f'--R7B\r\nContent-Type: message/delivery-status\r\n\r\n'
+                f'Reporting-MTA: dns; mx.fictional-relay.invalid\r\n\r\n'
+                f'Final-Recipient: rfc822; jobs@dsnraw.invalid\r\n'
+                f'Action: failed\r\n'
+                f'Status: 5.1.1\r\n'
+                f'--R7B\r\nContent-Type: {part_ctype}\r\n\r\n'
+                f'From: applicant@fictional-mailbox.invalid\r\n'
+                f'To: jobs@dsnraw.invalid\r\n'
+                f'Message-ID: {msgid_header}\r\n'
+                f'Subject: Application\r\n'
+                + ('\r\nOriginal body\r\n' if part_ctype == 'message/rfc822' else '')
+                + '--R7B--\r\n'
+            ).encode('utf-8')
+
+        with self.factory.begin() as session:
+            _job_id, ledger_id = self._r4_sent_job(session, 'dsnraw')
+
+        uid = 1
+        for part_ctype in ('text/rfc822-headers', 'message/rfc822'):
+            for label, bad_header in (
+                ('folded_second_id', '<sent-dsnraw@fictional-mailbox.invalid>\r\n <other@fictional-mailbox.invalid>'),
+                ('trailing_text', '<sent-dsnraw@fictional-mailbox.invalid> trailing-text'),
+                ('two_on_one_line', '<sent-dsnraw@fictional-mailbox.invalid> <other@fictional-mailbox.invalid>'),
+            ):
+                with self.subTest(part_ctype=part_ctype, label=label):
+                    raw = _dsn_with_returned_part(part_ctype, bad_header, suffix=f'{part_ctype}-{label}')
+                    parsed = parse_email_bytes(raw, uid=uid, uidvalidity=4072, folder='INBOX')
+                    uid += 1
+                    self.assertTrue(parsed.is_dsn_report)
+                    self.assertEqual(parsed.dsn_original_message_ids, ())
+                    with self.factory.begin() as session:
+                        row = self._ingest(session, [parsed])[0]
+                        self.assertFalse(row.applied)
+                        self.assertEqual(row.kind, 'other')
+                        self.assertEqual(session.get(AutoApplication, ledger_id).state, 'sent')
+
+        # Valid single Message-ID in returned headers still triggers the exact bounce.
+        good_raw = _dsn_with_returned_part(
+            'text/rfc822-headers', '<sent-dsnraw@fictional-mailbox.invalid>', suffix='valid',
+        )
+        good_parsed = parse_email_bytes(good_raw, uid=uid, uidvalidity=4072, folder='INBOX')
+        self.assertEqual(good_parsed.dsn_original_message_ids, ('<sent-dsnraw@fictional-mailbox.invalid>',))
+        with self.factory.begin() as session:
+            self._ingest(session, [good_parsed])
+            ledger = session.get(AutoApplication, ledger_id)
+            self.assertEqual((ledger.state, ledger.reason), ('needs_manual', 'bounced'))
+
 if __name__ == '__main__':
     unittest.main()

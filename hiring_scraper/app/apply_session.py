@@ -148,6 +148,7 @@ _MAX_AUTONOMOUS_REDIRECT_HOPS = 10
 _ABORTED_AUTONOMOUS_RESOURCE_TYPES = frozenset({'media', 'eventsource'})
 _MAX_AUTONOMOUS_RESPONSE_BYTES = 10 * 1024 * 1024
 _CREDENTIAL_HEADERS = frozenset({'authorization', 'proxy-authorization'})
+_SAFE_CROSS_ORIGIN_HOP_HEADERS = frozenset({'accept', 'accept-language', 'user-agent'})
 _DEFAULT_PORTS = {'http': 80, 'https': 443, 'ws': 80, 'wss': 443}
 
 _LOGIN_PAGE_RE = re.compile(
@@ -200,6 +201,58 @@ TOOL_ERROR_MESSAGES = {
     'timeout': 'timeout: the page or element did not respond in time. Call observe and try another way.',
     'tool_error': 'tool_error: the browser action failed. Call observe and try another way.',
 }
+
+# Round 7 (6): every ToolRefused returned to the agent uses a fixed code plus fixed English text
+# and never includes page-derived labels (such as consent checkbox text).
+TOOL_REFUSAL_MESSAGES = {
+    'unknown_ref': 'unknown_ref: Unknown element ref. Call observe again to get current refs.',
+    'claim_token_lost': 'claim_token_lost: Claim token is no longer current; session stopped.',
+    'applicant_takeover': 'applicant_takeover: The applicant has taken over. Stop and call finish.',
+    'invalid_key': 'invalid_key: Use a key name such as Enter, Tab, Escape, ArrowDown.',
+    'submit_enter_refused': 'submit_enter_refused: Enter here could submit the application. Radius never submits; call finish.',
+    'disallowed_url': 'disallowed_url: Only public http(s) URLs can be opened.',
+    'navigation_blocked': 'navigation_blocked: Blocked autonomous navigation to a disallowed host.',
+    'invalid_tab': 'invalid_tab: Requested tab index is out of range. Call observe to list open tabs.',
+    'missing_text': 'missing_text: Give the visible text to click.',
+    'document_unavailable': 'document_unavailable: Requested PDF document is not available.',
+    'unknown_tool': 'unknown_tool: Unknown tool name.',
+    'consent_requires_applicant': (
+        'consent_requires_applicant: This is a consent, talent-pool or marketing choice. '
+        'Only the applicant decides it; leave it as it is and list it in needs_user.'
+    ),
+    'forbidden_consent': 'forbidden_consent: Talent-pool, newsletter, marketing and job-alert checkboxes must stay unticked.',
+    'optional_consent': (
+        'optional_consent: Only required employer data-processing consent may be ticked automatically; '
+        'leave optional or non-privacy consents unticked.'
+    ),
+    'forbidden_consent_checked': (
+        'forbidden_consent_checked: Refused to submit because a non-required or forbidden consent checkbox is ticked. '
+        'Untick it or call finish.'
+    ),
+    'submit_not_autonomous': 'submit_not_autonomous: submit_application is only available in autonomous sessions. Radius never submits here.',
+    'submit_already_called': 'submit_already_called: submit_application was already called in this session.',
+    'submit_host_disallowed': 'submit_host_disallowed: Blocked submit on a disallowed host.',
+    'submit_host_mismatch': 'submit_host_mismatch: Submission destination does not match the reserved application host.',
+    'login_page': 'login_page: Page or form frame is a login or account-creation page; call finish instead of submitting.',
+    'submit_control_ambiguous': (
+        'submit_control_ambiguous: Could not unambiguously locate a visible final-submit control in the currently filled form.'
+    ),
+    'submit_use_tool': (
+        'submit_use_tool: Do not use click on the final submit button. '
+        'Verify every field is complete, then call submit_application.'
+    ),
+    'submit_refused': (
+        'submit_refused: This control would submit the application. Radius never submits. '
+        'Make sure everything is filled, then call finish.'
+    ),
+    'text_not_found': 'text_not_found: No visible element matched that text. Scroll, observe or try a shorter text.',
+    'refused': 'refused: Action refused by Radius.',
+}
+
+
+def tool_refusal_message(code: str) -> str:
+    """Return the fixed refusal message for ``code``, never carrying page-derived text."""
+    return TOOL_REFUSAL_MESSAGES.get(code, TOOL_REFUSAL_MESSAGES['refused'])
 
 
 def tool_error_code(error: BaseException) -> str:
@@ -1119,16 +1172,25 @@ class ApplySession:
             return False
 
     async def _fetch_and_fulfill_autonomous(self, route, *, sensitive: bool = False) -> None:
-        """C1 + round 5 (2.2/2.3): fetch with max_redirects=0 and re-check every redirect hop before connecting.
+        """C1 + round 5 (2.2/2.3) + round 7 (2): fetch with max_redirects=0 and re-check every hop.
 
-        ``sensitive`` requests (non-GET, a body, or credentials) are never rewritten into a synthetic
-        redirect page: a same-origin 3xx is followed here with the hop check, a cross-origin 3xx is
-        aborted and ends the session. Responses over 10 MB are aborted.
+        * Subresources (any non-document request) whose redirect hop changes origin are aborted so
+          the resource does not load; same-origin hops are followed with the per-hop check.
+        * Plain GET document navigations keep the synthetic HTML redirect so Chromium issues a fresh
+          navigation with its own cookies; cross-origin hops suppress ``Referer``.
+        * ``sensitive`` requests (non-GET, a body, or credentials) are never rewritten into a
+          synthetic redirect page: a same-origin 3xx is followed here with the hop check, a
+          cross-origin 3xx is aborted and ends the session.
+        * Never forward ``Referer``, ``Authorization`` or ``Cookie`` headers from the original
+          request to a different origin. Responses over 10 MB are aborted.
         """
         request = route.request
-        current_url = str(getattr(request, 'url', '') or '')
+        original_url = str(getattr(request, 'url', '') or '')
+        current_url = original_url
         current_method = (getattr(request, 'method', None) or 'GET').upper()
+        rtype = (getattr(request, 'resource_type', None) or '').casefold()
         is_nav = bool(request.is_navigation_request())
+        is_document = is_nav and (not rtype or rtype == 'document')
 
         for hop in range(_MAX_AUTONOMOUS_REDIRECT_HOPS):
             try:
@@ -1142,11 +1204,14 @@ class ApplySession:
                     }
                     if current_method == 'GET':
                         fetch_kwargs['post_data'] = b''
-                    if not same_origin(current_url, str(getattr(request, 'url', '') or '')):
-                        # Never forward the original origin's cookies or credentials to another origin.
+                    if not same_origin(current_url, original_url):
+                        # Round 7 (2): build cross-origin hop headers fresh — never forward
+                        # Referer, Authorization, Proxy-Authorization or Cookie.
+                        orig_headers = dict(getattr(request, 'headers', None) or {})
                         fetch_kwargs['headers'] = {
-                            key: value for key, value in dict(getattr(request, 'headers', None) or {}).items()
-                            if str(key).casefold() not in {'cookie', *_CREDENTIAL_HEADERS}
+                            str(key).lower(): value
+                            for key, value in orig_headers.items()
+                            if str(key).casefold() in _SAFE_CROSS_ORIGIN_HOP_HEADERS
                         }
                     resp = await route.fetch(**fetch_kwargs)
             except Exception:  # noqa: BLE001
@@ -1176,10 +1241,16 @@ class ApplySession:
                         await route.abort('blockedbyclient')
                         self._trip_egress_block(next_hit, next_url)
                         return
-                    if sensitive and not same_origin(next_url, current_url):
+                    cross_origin = not same_origin(next_url, current_url)
+                    if sensitive and cross_origin:
                         # Round 5 (2.2): never carry a body or credentials across origins.
                         await route.abort('blockedbyclient')
                         self._stop_session('cross_origin_redirect', next_url)
+                        return
+                    if not is_document and cross_origin:
+                        # Round 7 (2): abort any subresource redirect that changes origin.
+                        self._log_guard('cross_origin_subresource_redirect', next_url)
+                        await route.abort('blockedbyclient')
                         return
                     next_method = current_method if status in (307, 308) else 'GET'
                     if self._in_no_post_mode() and next_method != 'GET':
@@ -1187,7 +1258,7 @@ class ApplySession:
                         self._log_guard('dry_run_step_blocked_post', next_url)
                         await route.abort('blockedbyclient')
                         return
-                    if is_nav and next_method == 'GET' and not sensitive:
+                    if is_document and next_method == 'GET' and not sensitive:
                         # Fulfill as an HTML redirect preserving Set-Cookie so Chromium issues
                         # the next hop as a fresh navigation that re-enters _route and updates page.url.
                         fwd_headers = _extract_set_cookie_headers(resp)
@@ -1196,9 +1267,11 @@ class ApplySession:
                         safe_meta_url = (
                             next_url.replace('&', '&amp;').replace('"', '&quot;').replace('<', '&lt;')
                         )
+                        referrer_meta = '<meta name="referrer" content="no-referrer">' if cross_origin else ''
                         body = (
                             '<!doctype html><html><head>'
                             '<meta name="radius-redirect" content="1">'
+                            f'{referrer_meta}'
                             f'<noscript><meta http-equiv="refresh" content="0;url={safe_meta_url}"></noscript>'
                             '</head><body>'
                             f'<script>window.location.replace({safe_js_url});</script>'
@@ -1417,7 +1490,7 @@ class ApplySession:
                             self._tool(str(request.get('tool')), request.get('args') or {}), 60)
                     response = {'ok': True, 'result': result}
                 except ToolRefused as error:
-                    response = {'ok': False, 'error': str(error)}
+                    response = {'ok': False, 'error': tool_refusal_message(error.code)}
                 except Exception as error:  # noqa: BLE001 - report to the model, keep serving
                     # Round 6 (9): a fixed error code only, never the exception text (Playwright
                     # messages can quote page content, selectors and URLs).
@@ -1430,7 +1503,7 @@ class ApplySession:
     def _locator(self, ref: str):
         frame = self._refs.get(ref)
         if frame is None or not re.fullmatch(r'f\d+e\d+', ref or ''):
-            raise ToolRefused(f'Unknown ref {ref!r}. Call observe again to get current refs.')
+            raise ToolRefused('unknown_ref')
         return frame.locator(f'[data-radius-ref="{ref}"]').first
 
     async def _verify_live_claim(self) -> None:
@@ -1447,14 +1520,14 @@ class ApplySession:
             self.autonomous_reason = 'Claim token is no longer current; session stopped.'
             self._log_guard('claim_token_lost')
             self.close()
-            raise ToolRefused(self.autonomous_reason)
+            raise ToolRefused('claim_token_lost')
 
     async def _tool(self, name: str, args: dict):
         self.touched = time.monotonic()
         # A post is only allowed as the direct result of the previous approved click or key.
         self._post_allowed_until = 0.0
         if not self._agent_active:
-            raise ToolRefused('The applicant has taken over. Stop and call finish.')
+            raise ToolRefused('applicant_takeover')
         await self._verify_live_claim()
         if name == 'observe':
             return await self._observe(int(args.get('text_offset') or 0))
@@ -1480,9 +1553,9 @@ class ApplySession:
         if name == 'press_key':
             key = str(args.get('key') or '')
             if not re.fullmatch(r'[A-Za-z0-9+]{1,30}', key):
-                raise ToolRefused('Use a key name such as Enter, Tab, Escape, ArrowDown.')
+                raise ToolRefused('invalid_key')
             if key == 'Enter' and await self._focused_is_final():
-                raise ToolRefused('Enter here could submit the application. Radius never submits; call finish.')
+                raise ToolRefused('submit_enter_refused')
             if not self._in_no_post_mode():
                 self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
             self._last_action_hosts = await self._focused_action_hosts()
@@ -1496,18 +1569,18 @@ class ApplySession:
         if name == 'navigate':
             url = str(args.get('url') or '').strip()
             if not public_url(url):
-                raise ToolRefused('Only public http(s) URLs can be opened.')
+                raise ToolRefused('disallowed_url')
             if self.autonomous:
                 hit = check_autonomous_egress_url(url)
                 if hit is not None:
                     self._trip_egress_block(hit, url)
-                    raise ToolRefused(f'Blocked autonomous navigation ({hit}).')
+                    raise ToolRefused('navigation_blocked')
             try:
                 await self.page.goto(url, wait_until='domcontentloaded', timeout=30_000)
             except Exception as error:  # noqa: BLE001 - report, the page may still be usable
                 self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
             if self._egress_blocked:
-                raise ToolRefused(f'Blocked autonomous navigation ({self.autonomous_reason}).')
+                raise ToolRefused('navigation_blocked')
             await self._settle(4000)
             if self.autonomous:
                 self.log('click', f'Opened {_diagnostic_host(url)}')
@@ -1523,7 +1596,7 @@ class ApplySession:
             pages = [p for p in self.browser_context.pages if not p.is_closed()]
             index = int(args.get('index') or 0)
             if not 0 <= index < len(pages):
-                raise ToolRefused(f'There are {len(pages)} tabs (index 0–{len(pages) - 1}).')
+                raise ToolRefused('invalid_tab')
             if pages[index] is not self.page:
                 await pages[index].bring_to_front()
                 await self._attach(pages[index])
@@ -1540,7 +1613,7 @@ class ApplySession:
         if name == 'click_text':
             text = ' '.join(str(args.get('text') or '').split())[:200]
             if not text:
-                raise ToolRefused('Give the visible text to click.')
+                raise ToolRefused('missing_text')
             locator = await self._by_text(text, bool(args.get('exact')))
             await self._guarded_click(locator, text)
             return {'url': self.page.url, 'title': self.page_title}
@@ -1582,30 +1655,28 @@ class ApplySession:
         elif name == 'upload_file':
             document = str(args.get('document') or '')
             if document not in self.files:
-                raise ToolRefused(f'No {document!r} PDF is available. Available: {sorted(self.files) or "none"}.')
+                raise ToolRefused('document_unavailable')
             filename, data = self.files[document]
             await locator.set_input_files({'name': filename, 'mimeType': 'application/pdf', 'buffer': data},
                                           timeout=8000)
             self.log('upload', f'{label}: {filename}')
             await self._settle(4000)
         else:
-            raise ToolRefused(f'Unknown tool {name!r}.')
+            raise ToolRefused('unknown_tool')
         return await self._field_state(locator)
 
     async def _guard_consent_choice(self, locator, *, checked: bool) -> None:
         full_label = await self._full_label(locator)
         if not self.autonomous:
             if is_consent(full_label):
-                raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it; '
-                                  'leave it as it is and list it in needs_user.')
+                raise ToolRefused('consent_requires_applicant')
             return
         if _FORBIDDEN_AUTONOMOUS_CONSENT.search(' '.join(str(full_label or '').split())):
-            raise ToolRefused('Talent-pool, newsletter, marketing and job-alert checkboxes must stay unticked.')
+            raise ToolRefused('forbidden_consent')
         if is_consent(full_label):
             required = await self._is_required_choice(locator, full_label)
             if not autonomous_consent_allowed(full_label, required=required, checked=checked):
-                raise ToolRefused('Only required employer data-processing consent may be ticked automatically; '
-                                  'leave optional or non-privacy consents unticked.')
+                raise ToolRefused('optional_consent')
 
     async def _is_required_choice(self, locator, full_label: str) -> bool:
         try:
@@ -1716,34 +1787,29 @@ class ApplySession:
 
     async def _submit_application(self, args: dict):
         if not self.autonomous:
-            raise ToolRefused('submit_application is only available in autonomous sessions. Radius never submits here.')
+            raise ToolRefused('submit_not_autonomous')
         if self._submit_called:
-            raise ToolRefused('submit_application was already called in this session.')
+            raise ToolRefused('submit_already_called')
         summary = str(args.get('summary') or '')[:2000]
 
         current_url = self.page.url
         egress_hit = check_autonomous_egress_url(current_url)
         if egress_hit is not None:
             self._trip_egress_block(egress_hit, current_url)
-            raise ToolRefused(f'Blocked submit on disallowed host ({egress_hit}).')
+            raise ToolRefused('submit_host_disallowed')
 
         pre_page_text = await self._page_text()
         has_password, checked_consents, frame_candidates = await self._inspect_autonomous_submit_state()
         if is_login_or_account_page(pre_page_text, has_password_input=has_password, url=current_url):
-            raise ToolRefused('Current page is a login or account-creation page; call finish instead of submitting.')
+            raise ToolRefused('login_page')
 
         bad_consents = find_forbidden_checked_consents(checked_consents)
         if bad_consents:
-            raise ToolRefused(
-                'Refused to submit because a non-required or forbidden consent box is ticked: '
-                + _preview('; '.join(bad_consents), 160)
-            )
+            raise ToolRefused('forbidden_consent_checked')
 
         chosen_meta = pick_final_submit_candidate([cand for _frame, cand in frame_candidates])
         if chosen_meta is None:
-            raise ToolRefused(
-                'Could not unambiguously locate a visible final-submit control in the currently filled form.'
-            )
+            raise ToolRefused('submit_control_ambiguous')
         chosen_frame = next(frame for frame, cand in frame_candidates if cand['ref'] == chosen_meta['ref'])
 
         # C2: Check BOTH the frame holding the filled form AND the form's resolved action URL.
@@ -1753,14 +1819,14 @@ class ApplySession:
             dest_egress = check_autonomous_egress_url(dest_url)
             if dest_egress is not None:
                 self._trip_egress_block(dest_egress, dest_url)
-                raise ToolRefused(f'Blocked submit on disallowed host ({dest_egress}).')
+                raise ToolRefused('submit_host_disallowed')
             if not host_allowed_for_submit(dest_url, self.start_url):
                 self._log_guard('submit_host_mismatch', dest_url)
-                raise ToolRefused('Submission destination does not match the reserved application host.')
+                raise ToolRefused('submit_host_mismatch')
 
         pre_frame_text = await self._frame_text(chosen_frame)
         if is_login_or_account_page(pre_frame_text, has_password_input=has_password, url=frame_url):
-            raise ToolRefused('Form frame is a login or account-creation page; call finish instead of submitting.')
+            raise ToolRefused('login_page')
 
         locator = chosen_frame.locator(f'[data-radius-submit-ref="{chosen_meta["ref"]}"]').first
         label = _preview(chosen_meta.get('text') or 'submit', 60)
@@ -1892,10 +1958,8 @@ class ApplySession:
             else:
                 self.log('guard', f'Stopped before "{_preview(info.get("text") or "submit")}".')
             if self.autonomous:
-                raise ToolRefused('Do not use click on the final submit button. '
-                                  'Verify every field is complete, then call submit_application.')
-            raise ToolRefused('This control would submit the application. Radius never submits. '
-                              'Make sure everything is filled, then call finish.')
+                raise ToolRefused('submit_use_tool')
+            raise ToolRefused('submit_refused')
         # Interactive and authorised live runs allow a brief post window for approved step clicks;
         # dry_run and pre-authorisation no_post NEVER allow non-GET requests.
         if not self._in_no_post_mode():
@@ -1940,7 +2004,7 @@ class ApplySession:
                     element = candidate.nth(index)
                     if await element.is_visible():
                         return element
-        raise ToolRefused(f'No visible element with text {text!r}. Scroll, observe or try a shorter text.')
+        raise ToolRefused('text_not_found')
 
     async def _focused_is_final(self):
         try:
@@ -2081,7 +2145,11 @@ class ApplySession:
 
 
 class ToolRefused(Exception):
-    pass
+    """Round 7 (6): fixed-code refusal returned to the agent; never carries page-derived text."""
+
+    def __init__(self, code: str = 'refused'):
+        self.code = code if code in TOOL_REFUSAL_MESSAGES else 'refused'
+        super().__init__(TOOL_REFUSAL_MESSAGES[self.code])
 
 
 def _preview(value: str, limit: int = 90) -> str:

@@ -137,11 +137,15 @@ A job is a candidate when all of these hold:
      every address replaced by a placeholder token, so wording around an address counts
      (`nicht an jobs@acme.example senden`). `raw_metadata.application_email` goes through the
      same check against the description.
-   * **Addresses are never shortened.** An address is taken exactly as the pattern matched it,
-     and its domain must have a registrable domain under the Public Suffix List. When its end
-     is ambiguous (a letter the pattern did not consume follows it, as in
-     `jobs@acme.de.Über uns`, or a capitalised label follows a complete domain, as in
-     `jobs@acme.de.Send your CV`), Radius does not guess: the job gets **no email channel**
+   * **Addresses are never shortened.** The local-part pattern accepts the full RFC 5322 `atext`
+     set (``! # $ % & ' * + - / = ? ^ _ ` { | } ~`` plus ASCII letters and digits), so addresses
+     such as `o'connor@acme.de` and `jobs+berlin@acme.de` stay whole. An address is taken exactly
+     as matched, and its domain must have a registrable domain under the Public Suffix List. When
+     either boundary is ambiguous — the character directly before the match is an `atext`
+     character, a dot, `@` or a letter (as in `.jobs@acme.de`, `a..b@acme.de`, `+jobs@acme.de`,
+     `'jobs@acme.de'`), a letter the pattern did not consume follows it (as in
+     `jobs@acme.de.Über uns`), or a capitalised label follows a complete domain (as in
+     `jobs@acme.de.Send your CV`) — Radius does not guess: the job gets **no email channel**
      (a form may still be used). `jobs@acme.de. Send your CV` (with a space) is an ordinary
      sentence end and yields `jobs@acme.de`.
    * **Form:** a public non-LinkedIn http(s) `apply_url` / job URL.
@@ -172,10 +176,16 @@ A job is a candidate when all of these hold:
 
 ### Re-authorisation at the send boundary
 
-Before any live send begins — **before SMTP contact for email, and before the browser opens any
-page for a live form session** — inside a `synchronous_commit = on` transaction following the
-strict lock order (`auto_apply_authorise` advisory lock → settings row → ledger rows →
-`job_applications` rows):
+Before any live send begins — **before SMTP transmission (`DATA`) for email, and before the
+browser opens any page for a live form session** — inside a `synchronous_commit = on` transaction
+following the strict lock order (`auto_apply_authorise` advisory lock → settings row → ledger
+rows → `job_applications` rows):
+
+* For live email, the message is built and the SMTP connection is opened and authenticated
+  **before** the authorising transaction starts. If the SMTP connection drops or authentication
+  fails before authorisation, the row retries normally with `send_attempted` unset. Once the
+  authorising commit succeeds, `send_message` runs immediately over that open connection so the
+  gap between final eligibility verification and transmission is a single SMTP `DATA` exchange.
 
 * Re-verify `RADIUS_AUTO_APPLY_LIVE=1` (and `RADIUS_AUTO_APPLY_LIVE_FORMS=1` for a form row),
   `settings.enabled`, `settings.mode == 'live'`, and that the row's channel is still allowed.
@@ -287,10 +297,15 @@ WebSocket), while interactive user sessions remain unchanged:
   hop is re-checked before connecting. `route.continue_()` is never used for them: the pinned
   Playwright does not call the route handler again for the redirect hops of a continued request
   (nor for a fulfilled 3xx), so those hops would go unchecked.
-  * A GET subresource or XHR/fetch follows its redirects inside the route handler, one checked
-    hop at a time, and the final response is fulfilled.
-  * A plain GET navigation keeps the synthetic redirect page, so the browser issues the next hop
-    as a fresh navigation with its own cookie policy.
+  * A subresource (any non-document request) whose redirect hop changes origin is aborted so the
+    resource does not load; same-origin subresource hops are still followed with the per-hop
+    check.
+  * A plain GET document navigation keeps the synthetic redirect page, so the browser issues the
+    next hop as a fresh navigation with its own cookie policy (`<meta name="referrer"
+    content="no-referrer">` suppresses `Referer` on cross-origin hops).
+  * `Referer`, `Authorization`, `Proxy-Authorization` and `Cookie` headers from the original
+    request are never forwarded to a different origin: cross-origin hop headers are built fresh,
+    and Chromium attaches target-origin cookies on document navigations.
   * A request that carries a body, is non-GET, or carries `Authorization` /
     `Proxy-Authorization` is never rewritten. A cross-origin 3xx on such a request is aborted
     and ends the session (`cross_origin_redirect`: `needs_manual`, or `uncertain` if a non-GET
@@ -342,13 +357,17 @@ WebSocket), while interactive user sessions remain unchanged:
   canonical hostname (`post_destination_blocked: host`, `tool_error`, `submit_click_error`,
   `page_load_incomplete`, the exception type name): never page text, exception text, a URL path
   or a query. The tool bridge returns fixed error codes to the agent (`timeout: …`,
-  `tool_error: …`), never the exception text (Playwright messages can quote page content);
-  Radius's own refusal messages are unchanged.
+  `tool_error: …`), never the exception text (Playwright messages can quote page content), and
+  every `ToolRefused` refusal returned to the agent uses a fixed refusal code plus fixed English
+  text, never page-derived labels such as consent checkbox text.
 
 ## Accepted residual risks
 
-- **Email:** a match score can cross `manual_score`, or the applicant can save an application at
-  the same company, between the authorising commit and the SMTP send. The window is seconds.
+- **Email:** the message is built and the SMTP connection is opened and authenticated before the
+  authorising transaction commits `sending`, so the window between the final eligibility check
+  and transmission is a single SMTP `DATA` exchange. A match score crossing `manual_score` or an
+  applicant saving an application at the same company during that exchange is still possible; if
+  the connection drops before authorisation, `send_attempted` is never set and the row retries.
 - **Forms:** eligibility is re-checked right before the single submit click, so the window is
   the click itself and the portal's processing. Requests that legitimately left before the
   click (uploads, step saves to the reserved site) cannot be recalled; an `eligibility_changed`

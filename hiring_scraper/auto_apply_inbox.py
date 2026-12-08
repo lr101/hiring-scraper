@@ -1367,21 +1367,39 @@ def _parse_dsn_block_lines(
     ))
 
 
+def _raw_compat32_header_value(value: Any) -> str:
+    """Decode a raw ``policy.compat32`` header value without losing folded or trailing text."""
+    if isinstance(value, str):
+        return value.encode('utf-8', errors='surrogateescape').decode('utf-8', errors='replace')
+    return str(value)
+
+
 def _extract_dsn_info(
     msg: Message,
     malformed: list[str] | None = None,
+    *,
+    raw_bytes: bytes | None = None,
 ) -> tuple[bool, tuple[str, ...], tuple[DsnRecipientStatus, ...]]:
     """Item 2 & Item 4: For multipart/report; report-type=delivery-status, extract ONLY allowlisted fields.
 
     Round 5 (5.4): malformed ``Original-Message-ID`` / ``Final-Recipient`` values have no effect; they are
     appended to ``malformed`` as-is so the fingerprint still keeps distinct reports apart.
+    Round 7 (5): parse the DSN and returned original headers with ``policy.compat32`` so Python's
+    structured ``Message-ID`` parser cannot silently drop a folded second ID or trailing text.
     """
     root_ctype = (msg.get_content_type() or '').casefold()
     report_type = str(msg.get_param('report-type') or '').strip().strip('"').casefold()
     if root_ctype != 'multipart/report' or report_type != 'delivery-status':
         return False, (), ()
 
-    payload = msg.get_payload()
+    dsn_root = msg
+    if raw_bytes is not None:
+        try:
+            dsn_root = BytesParser(policy=policy.compat32).parsebytes(raw_bytes)
+        except Exception:  # noqa: BLE001
+            dsn_root = msg
+
+    payload = dsn_root.get_payload()
     if not isinstance(payload, list):
         return True, (), ()
 
@@ -1413,19 +1431,23 @@ def _extract_dsn_info(
                 if isinstance(sub_payload, list) and sub_payload and isinstance(sub_payload[0], Message):
                     sub_msg = sub_payload[0]
             if sub_msg is None:
-                raw_text = _decode_part_text(part)
-                if raw_text:
+                raw_part = part.get_payload(decode=True)
+                if not isinstance(raw_part, (bytes, bytearray)):
+                    raw_text = _decode_part_text(part)
+                    raw_part = raw_text.encode('utf-8', errors='replace') if raw_text else b''
+                if raw_part:
                     try:
-                        sub_msg = BytesParser(policy=policy.default).parsebytes(
-                            raw_text.encode('utf-8', errors='replace')
-                        )
+                        sub_msg = BytesParser(policy=policy.compat32).parsebytes(bytes(raw_part))
                     except Exception:  # noqa: BLE001
                         sub_msg = None
             if sub_msg is not None and _header_present(sub_msg, 'Message-ID'):
-                ids = _safe_header_all(sub_msg, 'Message-ID')
+                ids = [_raw_compat32_header_value(v) for v in (sub_msg.get_all('Message-ID') or ())]
                 if len(ids) != 1 and malformed is not None:
                     # Round 6 (6): two Message-ID headers in the returned headers are ambiguous.
-                    malformed.append('original-message-id:' + ' '.join(clean_persisted_text(v)[:256] for v in ids))
+                    malformed.append(
+                        'original-message-id:'
+                        + ' '.join(clean_persisted_text(_unfold_header_text(v))[:256] for v in ids)
+                    )
                 for value in ids[:2]:
                     _dsn_original_message_id(value, orig_msgids, malformed)
 
@@ -1719,7 +1741,9 @@ def parse_email_bytes(
     auto_submitted, has_no_effect_header = _has_no_effect_headers(msg)
 
     dsn_malformed: list[str] = []
-    is_dsn_report, dsn_original_message_ids, dsn_recipients = _extract_dsn_info(msg, dsn_malformed)
+    is_dsn_report, dsn_original_message_ids, dsn_recipients = _extract_dsn_info(
+        msg, dsn_malformed, raw_bytes=raw_bytes,
+    )
     if dsn_malformed:
         # Round 5 (5.4) / round 6 (6): a malformed ``Original-Message-ID`` or ``Final-Recipient``
         # anywhere in the report means the report has no effect.

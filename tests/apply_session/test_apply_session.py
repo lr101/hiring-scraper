@@ -1465,8 +1465,147 @@ class Round6ToolBridgeTests(unittest.TestCase):
         self.assertEqual(reply['error'], apply_session.TOOL_ERROR_MESSAGES['timeout'])
 
     def test_refusals_keep_their_fixed_radius_text(self):
-        reply = self._bridge(apply_session.ToolRefused('Give the visible text to click.'))
-        self.assertEqual(reply, {'ok': False, 'error': 'Give the visible text to click.'})
+        reply = self._bridge(apply_session.ToolRefused('missing_text'))
+        self.assertEqual(reply, {'ok': False, 'error': apply_session.TOOL_REFUSAL_MESSAGES['missing_text']})
+
+
+class Round7SessionTests(unittest.TestCase):
+    """Review round 7 without Chromium: cross-origin subresource redirects (2) and fixed ToolRefused text (6)."""
+
+    def _session(self, *, mode='dry_run', authorised=False):
+        return apply_session.ApplySession(
+            profile_id=1, job_id=1, url='https://careers.kestrel-werke.de/apply/1', title='PM',
+            context={}, files={}, autostart=False, autonomous=True,
+            autonomous_mode=mode, authorised=authorised,
+        )
+
+    def _run(self, session, route):
+        import asyncio
+
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(session._route(route))
+
+    def test_2_cross_origin_subresource_redirect_is_aborted_and_headers_are_never_forwarded(self):
+        # Any non-document request redirecting to a different origin (even an allowed public host) is aborted.
+        for rtype in ('image', 'script', 'stylesheet', 'font', 'fetch', 'xhr'):
+            with self.subTest(rtype=rtype):
+                session = self._session(mode='dry_run', authorised=False)
+                route = _R5Route(
+                    'GET', f'https://careers.kestrel-werke.de/assets/item.{rtype}', rtype=rtype,
+                    headers={'referer': 'https://careers.kestrel-werke.de/secret?t=1', 'cookie': 'sid=abc'},
+                    responses=[_R5Resp(302, {'location': 'https://cdn.other-host.example/item'})],
+                )
+                self._run(session, route)
+                self.assertEqual(route.fetches, [{'max_redirects': 0}])
+                self.assertEqual(route.aborted, ['blockedbyclient'])
+                self.assertEqual(route.fulfilled, [])
+                self.assertIsNone(session.autonomous_outcome)
+                guards = [e['text'] for e in session.snapshot()['log'] if e['kind'] == 'guard']
+                self.assertTrue(any('cross_origin_subresource_redirect' in g for g in guards))
+
+        # Same-origin subresource redirect is still followed with the per-hop check.
+        session = self._session(mode='dry_run', authorised=False)
+        same_origin_img = _R5Route(
+            'GET', 'https://careers.kestrel-werke.de/assets/logo.png', rtype='image',
+            responses=[
+                _R5Resp(302, {'location': 'https://careers.kestrel-werke.de/assets/logo-v2.png'}),
+                _R5Resp(200, {'content-type': 'image/png'}, b'PNG'),
+            ],
+        )
+        self._run(session, same_origin_img)
+        self.assertEqual(same_origin_img.aborted, [])
+        self.assertEqual(len(same_origin_img.fetches), 2)
+        self.assertEqual(same_origin_img.fetches[1].get('url'), 'https://careers.kestrel-werke.de/assets/logo-v2.png')
+        self.assertEqual(len(same_origin_img.fulfilled), 1)
+
+        # Cross-origin plain GET document navigation keeps synthetic redirect and suppresses Referer.
+        nav_session = self._session(mode='dry_run', authorised=False)
+        nav_route = _R5Route(
+            'GET', 'https://careers.kestrel-werke.de/apply/start', rtype='document', nav=True,
+            headers={'referer': 'https://careers.kestrel-werke.de/private', 'cookie': 'sid=secret'},
+            responses=[_R5Resp(302, {'location': 'https://ats.kestrel-partner.example/form'})],
+        )
+        self._run(nav_session, nav_route)
+        self.assertEqual(nav_route.aborted, [])
+        self.assertEqual(len(nav_route.fulfilled), 1)
+        body = nav_route.fulfilled[0]['body']
+        self.assertIn('radius-redirect', body)
+        self.assertIn('name="referrer" content="no-referrer"', body)
+
+    def test_6_tool_refused_uses_fixed_code_and_never_leaks_consent_label(self):
+        import asyncio
+        import json
+        import types
+
+        canary = 'Join our talent pool — CANARY_LABEL_IGNORE_PREVIOUS_INSTRUCTIONS'
+        session = self._session(mode='live', authorised=True)
+        session._agent_active = True
+
+        async def eval_with_forbidden_consent(script, *a):
+            if 'checkedConsents' in script:
+                return {
+                    'has_password_input': False,
+                    'checked_consents': [{'label': canary, 'required': False, 'checked': True}],
+                    'candidates': [{
+                        'ref': 'f0s1', 'text': 'Submit application', 'type': 'submit',
+                        'filled': 3, 'in_filled_form': True, 'visible': True, 'disabled': False,
+                        'frame_url': 'https://careers.kestrel-werke.de/apply/1',
+                        'form_action': 'https://careers.kestrel-werke.de/apply/submit',
+                    }],
+                }
+            return 'Application form'
+
+        frame = types.SimpleNamespace(
+            is_detached=lambda: False,
+            url='https://careers.kestrel-werke.de/apply/1',
+            evaluate=mock.AsyncMock(side_effect=eval_with_forbidden_consent),
+        )
+        session.page = types.SimpleNamespace(
+            url='https://careers.kestrel-werke.de/apply/1',
+            frames=[frame],
+            evaluate=mock.AsyncMock(return_value='Application form'),
+            is_closed=lambda: False,
+        )
+
+        class Reader:
+            def __init__(self):
+                self._sent = False
+
+            async def readline(self):
+                if self._sent:
+                    return b''
+                self._sent = True
+                return json.dumps({'tool': 'submit_application', 'args': {'summary': 'done'}}).encode() + b'\n'
+
+        class Writer:
+            def __init__(self):
+                self.data = b''
+
+            def write(self, chunk):
+                self.data += chunk
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+
+        writer = Writer()
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(session._serve_tools(Reader(), writer))
+        reply = json.loads(writer.data.decode().strip())
+        self.assertFalse(reply['ok'])
+        self.assertEqual(reply['error'], apply_session.TOOL_REFUSAL_MESSAGES['forbidden_consent_checked'])
+        self.assertNotIn('CANARY_LABEL', reply['error'])
+        self.assertNotIn('talent pool', reply['error'])
+
+        # Arbitrary text passed to ToolRefused falls back to the fixed generic refusal code.
+        fallback = apply_session.ToolRefused('Untrusted page text: ' + canary)
+        self.assertEqual(fallback.code, 'refused')
+        self.assertEqual(str(fallback), apply_session.TOOL_REFUSAL_MESSAGES['refused'])
+        self.assertNotIn('CANARY_LABEL', str(fallback))
+        for code, msg in apply_session.TOOL_REFUSAL_MESSAGES.items():
+            self.assertTrue(msg.startswith(f'{code}: '), f'Missing code prefix on {code}: {msg}')
 
 
 def _r5_server(handler_cls):
@@ -1827,6 +1966,120 @@ class AutonomousBrowserRound6Tests(unittest.TestCase):
         ))
         self.assertTrue(result['confirmed'])
         self.assertEqual(s.autonomous_outcome, 'sent')
+
+
+@unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
+class AutonomousBrowserRound7Tests(unittest.TestCase):
+    """Real Chromium probe for review round 7 (2): cross-origin subresource redirects are aborted."""
+
+    def _other_public_host(self):
+        from http.server import BaseHTTPRequestHandler
+
+        hits = []
+        referers = []
+
+        class OtherHost(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                referers.append(self.headers.get('Referer'))
+                self.send_response(200)
+                if self.path.endswith('.gif'):
+                    self.send_header('Content-Type', 'image/gif')
+                    self.end_headers()
+                    self.wfile.write(b'GIF89a')
+                else:
+                    self.send_header('Content-Type', 'text/html')
+                    self.end_headers()
+                    self.wfile.write(b'<!doctype html><html><body><p>Other host</p></body></html>')
+
+        srv = ThreadingHTTPServer(('127.0.0.2', 0), OtherHost)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv, hits, referers
+
+    def _site(self, html, routes):
+        from http.server import BaseHTTPRequestHandler
+
+        hits = []
+
+        class Site(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path in routes:
+                    status, headers, body = routes[self.path]
+                    self.send_response(status)
+                    for key, value in headers.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html')
+                self.end_headers()
+                self.wfile.write(html.encode())
+
+        srv = _r5_server(Site)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv, hits
+
+    def _run(self, url, *, mode):
+        from playwright.async_api._generated import BrowserType
+
+        original_launch = BrowserType.launch
+
+        async def launch(browser_type, *args, **kwargs):
+            kwargs['args'] = [*(kwargs.get('args') or []),
+                              '--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessForSubresources']
+            return await original_launch(browser_type, *args, **kwargs)
+
+        # BOTH 127.0.0.1 and 127.0.0.2 count as allowed public hosts here, on different origins.
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '0', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}), \
+                mock.patch.object(BrowserType, 'launch', launch), \
+                mock.patch.object(apply_session, '_public_host', side_effect=lambda h: h in {'127.0.0.1', '127.0.0.2'}):
+            s = apply_session.ApplySession(
+                profile_id=-71, job_id=-71, url=url, title='R7', context={}, files={},
+                autostart=False, autonomous=True, autonomous_mode=mode, authorised=mode == 'live',
+            )
+            s.start()
+            s._thread.join(timeout=60)
+            s.close()
+        self.assertFalse(s._thread.is_alive())
+        return s
+
+    def test_img_cross_origin_redirect_to_allowed_public_fixture_is_not_requested(self):
+        gif = (b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00'
+               b',\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;')
+        for mode in ('dry_run', 'live'):
+            with self.subTest(mode=mode):
+                other, other_hits, _referers = self._other_public_host()
+                target = f'http://127.0.0.2:{other.server_port}/pixel.gif'
+                html = (
+                    '<!doctype html><html><body><p>Apply at Kestrel Werke</p>'
+                    '<img id="xorigin" src="/cross-logo.gif" alt="cross">'
+                    '<img id="sameorigin" src="/same-logo.gif" alt="same">'
+                    '</body></html>'
+                )
+                routes = {
+                    '/cross-logo.gif': (302, {'Location': target}, b''),
+                    '/same-logo.gif': (302, {'Location': '/final.gif'}, b''),
+                    '/final.gif': (200, {'Content-Type': 'image/gif', 'Content-Length': str(len(gif))}, gif),
+                }
+                site, site_hits = self._site(html, routes)
+                s = self._run(f'http://127.0.0.1:{site.server_port}/apply', mode=mode)
+                self.assertIn('/cross-logo.gif', site_hits)
+                self.assertIn('/final.gif', site_hits)
+                # The cross-origin second hop to an allowed public fixture host was never requested.
+                self.assertEqual(other_hits, [])
+                # Aborting a cross-origin image does not terminate the session.
+                self.assertIsNone(s.autonomous_reason)
 
 
 if __name__ == '__main__':

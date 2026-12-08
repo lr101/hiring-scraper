@@ -163,7 +163,15 @@ def sheet_allowed_source_stages(target_stage: str) -> tuple[str, ...]:
         return ()
     return tuple(s for s, rank in STAGE_RANK.items() if rank < target_rank)
 
-_EMAIL_RE = re.compile(r'\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b', re.I)
+# RFC 5322 section 3.2.3 atext set in local parts:
+# ! # $ % & ' * + - / = ? ^ _ ` { | } ~ (plus ASCII letters and digits).
+_EMAIL_ATEXT = r"A-Z0-9!#$%&'*+/=?^_`{|}~-"
+_EMAIL_ATEXT_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-/=?^_`{|}~"
+)
+_EMAIL_ADDR_PATTERN = rf"[{_EMAIL_ATEXT}]+(?:\.[{_EMAIL_ATEXT}]+)*@[A-Z0-9.-]+\.[A-Z]{{2,}}"
+_EMAIL_RE = re.compile(rf"\b{_EMAIL_ADDR_PATTERN}\b", re.I)
+_EMAIL_FULL_RE = re.compile(_EMAIL_ADDR_PATTERN, re.I)
 _APPLICATION_EMAIL_INTENT_RE = re.compile(
     r'(?:'
     r'\bbewerbung(?:en|sunterlagen)?\b[^.\n!?]{0,100}\b(?:an|per\s+e-?mail(?:\s+an)?|senden\s+sie|schicken\s+sie|richten\s+sie)\b'
@@ -281,7 +289,7 @@ def _valid_email(value: str | None) -> str | None:
     cleaned = value.strip()
     if not cleaned or len(cleaned) > 254 or any(ch.isspace() or ch in '\r\n<>' for ch in cleaned):
         return None
-    if not _EMAIL_RE.fullmatch(cleaned):
+    if not _EMAIL_FULL_RE.fullmatch(cleaned):
         return None
     local, domain = cleaned.rsplit('@', 1)
     if domain.casefold() in _IGNORED_EMAIL_DOMAINS:
@@ -460,26 +468,32 @@ class ChannelResolution(NamedTuple):
 
 
 _CLAUSE_MASK_RE = re.compile(
-    r'[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}'
-    r'|\bhttps?://\S+'
-    r'|\bwww\.[^\s]+'
-    r'|\b(?:[a-z0-9-]+\.)+(?:de|com|org|net|io|eu|ch|fr|nl|uk|example|invalid)\b'
-    r'|\d[.,]\d',
+    _EMAIL_ADDR_PATTERN
+    + r'|\bhttps?://\S+'
+    + r'|\bwww\.[^\s]+'
+    + r'|\b(?:[a-z0-9-]+\.)+(?:de|com|org|net|io|eu|ch|fr|nl|uk|example|invalid)\b'
+    + r'|\d[.,]\d',
     re.I,
 )
 
 
 def _email_boundary_ambiguous(text_value: str, start: int, end: int) -> bool:
-    """Round 6 (1): whether the end of the address ``text_value[start:end]`` is ambiguous.
+    """Round 6 (1) / round 7 (1): whether the start or end of ``text_value[start:end]`` is ambiguous.
 
-    An address is never shortened. When a sentence may be glued to it, the address is ambiguous
-    and the caller drops the email channel instead of guessing where it ends:
+    An address is never shortened. When its boundary may be glued to surrounding text, the address
+    is ambiguous and the caller drops the email channel instead of guessing:
 
+    * the character directly before the match is an RFC 5322 atext character, a dot, ``@`` or a
+      letter (for example ``.jobs@acme.de``, ``a..b@acme.de``, ``+jobs@acme.de``, ``'jobs@acme.de'``);
     * a letter the pattern did not consume follows it directly or after one dot
       (``jobs@acme.de.Über uns``);
     * a proper prefix of the domain is a complete domain under a known public suffix and the next
       label is capitalised (``jobs@acme.de.Send your…`` could be ``jobs@acme.de`` + "Send").
     """
+    if start > 0:
+        prev = text_value[start - 1]
+        if prev == '.' or prev == '@' or prev in _EMAIL_ATEXT_CHARS or prev.isalpha():
+            return True
     tail = text_value[end:end + 2]
     if tail[:1].isalpha() or (tail[:1] == '.' and tail[1:2].isalpha()):
         return True
@@ -1984,37 +1998,52 @@ class _PreSendSmtpError(Exception):
         super().__init__(format_smtp_error(self.category, self.code))
 
 
-def _smtp_send(cfg: SmtpConfig, message: EmailMessage) -> None:
-    """Connect, authenticate, and transmit ``message``; distinguish pre-send connect failures."""
+def _smtp_close(server) -> None:
+    if server is None:
+        return
+    try:
+        server.quit()
+    except Exception:  # noqa: BLE001
+        try:
+            server.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _smtp_connect(cfg: SmtpConfig):
+    """Round 7 (7): open and authenticate an SMTP connection before the authorising transaction."""
     server = None
     try:
-        try:
-            if cfg.port == 465:
-                server = smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=30, context=ssl.create_default_context())
-                server.ehlo()
-            else:
-                server = smtplib.SMTP(cfg.host, cfg.port, timeout=30)
-                server.ehlo()
-                server.starttls(context=ssl.create_default_context())
-                server.ehlo()
-            if cfg.user and cfg.password:
-                server.login(cfg.user, cfg.password)
-        except (
-            TimeoutError, socket.timeout, OSError, smtplib.SMTPConnectError,
-            smtplib.SMTPHeloError, smtplib.SMTPAuthenticationError, ssl.SSLError,
-        ) as error:
-            cat, code = classify_smtp_error(error)
-            raise _PreSendSmtpError(cat, code) from error
+        if cfg.port == 465:
+            server = smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=30, context=ssl.create_default_context())
+            server.ehlo()
+        else:
+            server = smtplib.SMTP(cfg.host, cfg.port, timeout=30)
+            server.ehlo()
+            server.starttls(context=ssl.create_default_context())
+            server.ehlo()
+        if cfg.user and cfg.password:
+            server.login(cfg.user, cfg.password)
+        return server
+    except (
+        TimeoutError, socket.timeout, OSError, smtplib.SMTPConnectError,
+        smtplib.SMTPHeloError, smtplib.SMTPAuthenticationError, ssl.SSLError,
+    ) as error:
+        _smtp_close(server)
+        cat, code = classify_smtp_error(error)
+        raise _PreSendSmtpError(cat, code) from error
+    except Exception:
+        _smtp_close(server)
+        raise
+
+
+def _smtp_send(cfg: SmtpConfig, message: EmailMessage) -> None:
+    """Connect, authenticate, and transmit ``message``; distinguish pre-send connect failures."""
+    server = _smtp_connect(cfg)
+    try:
         server.send_message(message)
     finally:
-        if server is not None:
-            try:
-                server.quit()
-            except Exception:  # noqa: BLE001
-                try:
-                    server.close()
-                except Exception:  # noqa: BLE001
-                    pass
+        _smtp_close(server)
 
 
 def _applicant_contact(profile: UserProfile) -> tuple[str, str]:
@@ -2042,19 +2071,124 @@ def _reservation_matches(row: AutoApplication, check: EligibilityResult) -> bool
     return True
 
 
+def _check_ready_email_row(
+    session: Session,
+    row: AutoApplication,
+    settings: AutoApplySettings,
+    now: datetime,
+) -> tuple[UserProfile | None, Job | None, str | None]:
+    """Validate gates, settings, eligibility, reservation and documents for a ready email row."""
+    run_mode = row.mode
+    # D3: Live and dry-run rows are separate; a worker gated off live leaves live rows alone.
+    if run_mode == 'live' and not live_mode_allowed():
+        return None, None, 'noop'
+
+    if run_mode == 'live':
+        if not settings.enabled or settings.mode != 'live':
+            row.next_attempt_at = now + timedelta(minutes=5)
+            row.claim_token = None
+            row.updated_at = now
+            append_log(row, 'system', 'Live email deferred: auto-apply disabled or switched to dry_run.')
+            return None, None, 'deferred'
+        if row.channel not in (settings.channels or []):
+            row.state = 'skipped'
+            row.reason = 'channel_disabled'
+            row.claim_token = None
+            row.updated_at = now
+            append_log(row, 'system', 'Skipped before send: email channel is disabled.')
+            return None, None, row.state
+
+    profile = session.get(UserProfile, row.profile_id)
+    job = session.scalars(
+        select(Job).where(Job.id == row.job_id).options(
+            joinedload(Job.employer_company),
+            joinedload(Job.feed).joinedload(JobFeed.company),
+            selectinload(Job.locations),
+        )
+    ).first() if row.job_id is not None else None
+    if profile is None or job is None:
+        row.state = 'skipped'
+        row.reason = 'job_or_profile_missing'
+        row.claim_token = None
+        row.updated_at = now
+        return None, None, row.state
+
+    # Re-run ALL eligibility checks (with FOR UPDATE on job_applications).
+    check = check_eligibility(
+        session, profile, job, settings,
+        mode=run_mode,
+        ignore_ledger_id=row.id,
+        require_smtp_for_live_email=True,
+        lock_job_applications=True,
+    )
+    if not check.eligible:
+        if check.reason == 'daily_limit_reached':
+            row.next_attempt_at = _next_utc_midnight(now)
+            row.claim_token = None
+            row.updated_at = now
+            append_log(row, 'system', 'Daily live limit reached; deferred until next UTC day.')
+            return None, None, 'deferred'
+        if check.reason == 'smtp_not_configured':
+            row.next_attempt_at = now + timedelta(minutes=15)
+            row.claim_token = None
+            row.updated_at = now
+            append_log(row, 'system', 'SMTP mailbox not configured; deferred.')
+            return None, None, 'deferred'
+        if check.reason == 'sheet_not_imported':
+            row.next_attempt_at = now + timedelta(minutes=5)
+            row.claim_token = None
+            row.updated_at = now
+            append_log(row, 'system', 'Configured sheet has not been imported yet; deferred.')
+            return None, None, 'deferred'
+        row.state = 'skipped'
+        row.reason = check.reason
+        row.claim_token = None
+        row.updated_at = now
+        append_log(row, 'system', f'Skipped before send: {check.reason}')
+        return None, None, row.state
+
+    # Item 3: Require recomputed channel/target/company_keys to equal reservation.
+    if not _reservation_matches(row, check):
+        row.state = 'skipped'
+        row.reason = 'target_changed'
+        row.claim_token = None
+        row.updated_at = now
+        append_log(row, 'system', 'Target, channel, or company changed before send; returned to planning.')
+        return None, None, row.state
+
+    # Item 16: Re-verify document digest, revisions, language, and render id.
+    docs_ok, stale_reason = verify_documents_fresh(session, profile, job, row)
+    if not docs_ok:
+        row.state = 'preparing'
+        row.reason = stale_reason
+        row.claim_token = None
+        row.next_attempt_at = None
+        row.updated_at = now
+        append_log(row, 'system', f'Documents stale before send ({stale_reason}); returning to preparing.')
+        return None, None, row.state
+
+    return profile, job, None
+
+
 def execute_email_application(
     ledger_id: int,
     *,
     session_factory=None,
     smtp_send_fn=None,
+    smtp_connect_fn=None,
 ) -> str:
-    """Execute one ready email ledger row; dry_run never calls SMTP, live commits ``sending`` + lease first."""
+    """Execute one ready email ledger row; dry_run never calls SMTP, live commits ``sending`` + lease first.
+
+    Round 7 (7): for live emails, the message is built and the SMTP connection is opened and
+    authenticated BEFORE the authorising transaction commits ``sending`` + ``send_attempted``.
+    Immediately after authorisation commits, ``send_message`` runs over that open connection, so
+    the window between the final eligibility check and transmission is a single SMTP DATA exchange.
+    """
     factory = session_factory or SessionLocal
-    sender = smtp_send_fn or _smtp_send
     claim_token: str | None = None
 
+    # Phase 1: check readiness and build the message BEFORE opening SMTP or authorising.
     with factory.begin() as session:
-        session.execute(text('SET LOCAL synchronous_commit = on'))
         acquire_authorise_lock(session)
         settings = get_or_create_settings(session, for_update=True)
         row = session.scalar(
@@ -2065,95 +2199,10 @@ def execute_email_application(
         if row is None or row.state != 'ready' or row.channel != 'email':
             return 'noop'
         now = utcnow()
-        # D3: Live and dry-run rows are separate; a worker gated off live leaves live rows alone.
-        run_mode = row.mode
-        if run_mode == 'live' and not live_mode_allowed():
-            return 'noop'
-
-        # Re-authorise live settings inside the send boundary transaction.
-        if run_mode == 'live':
-            if not settings.enabled or settings.mode != 'live':
-                row.next_attempt_at = now + timedelta(minutes=5)
-                row.claim_token = None
-                row.updated_at = now
-                append_log(row, 'system', 'Live email deferred: auto-apply disabled or switched to dry_run.')
-                return 'deferred'
-            if row.channel not in (settings.channels or []):
-                row.state = 'skipped'
-                row.reason = 'channel_disabled'
-                row.claim_token = None
-                row.updated_at = now
-                append_log(row, 'system', 'Skipped before send: email channel is disabled.')
-                return row.state
-
-        profile = session.get(UserProfile, row.profile_id)
-        job = session.scalars(
-            select(Job).where(Job.id == row.job_id).options(
-                joinedload(Job.employer_company),
-                joinedload(Job.feed).joinedload(JobFeed.company),
-                selectinload(Job.locations),
-            )
-        ).first() if row.job_id is not None else None
-        if profile is None or job is None:
-            row.state = 'skipped'
-            row.reason = 'job_or_profile_missing'
-            row.claim_token = None
-            row.updated_at = now
-            return row.state
-
-        # Re-run ALL eligibility checks (with FOR UPDATE on job_applications) inside authorisation tx.
-        check = check_eligibility(
-            session, profile, job, settings,
-            mode=run_mode,
-            ignore_ledger_id=row.id,
-            require_smtp_for_live_email=True,
-            lock_job_applications=True,
-        )
-        if not check.eligible:
-            if check.reason == 'daily_limit_reached':
-                row.next_attempt_at = _next_utc_midnight(now)
-                row.claim_token = None
-                row.updated_at = now
-                append_log(row, 'system', 'Daily live limit reached; deferred until next UTC day.')
-                return 'deferred'
-            if check.reason == 'smtp_not_configured':
-                row.next_attempt_at = now + timedelta(minutes=15)
-                row.claim_token = None
-                row.updated_at = now
-                append_log(row, 'system', 'SMTP mailbox not configured; deferred.')
-                return 'deferred'
-            if check.reason == 'sheet_not_imported':
-                row.next_attempt_at = now + timedelta(minutes=5)
-                row.claim_token = None
-                row.updated_at = now
-                append_log(row, 'system', 'Configured sheet has not been imported yet; deferred.')
-                return 'deferred'
-            row.state = 'skipped'
-            row.reason = check.reason
-            row.claim_token = None
-            row.updated_at = now
-            append_log(row, 'system', f'Skipped before send: {check.reason}')
-            return row.state
-
-        # Item 3: Require recomputed channel/target/company_keys to equal reservation.
-        if not _reservation_matches(row, check):
-            row.state = 'skipped'
-            row.reason = 'target_changed'
-            row.claim_token = None
-            row.updated_at = now
-            append_log(row, 'system', 'Target, channel, or company changed before send; returned to planning.')
-            return row.state
-
-        # Item 16: Re-verify document digest, revisions, language, and render id.
-        docs_ok, stale_reason = verify_documents_fresh(session, profile, job, row)
-        if not docs_ok:
-            row.state = 'preparing'
-            row.reason = stale_reason
-            row.claim_token = None
-            row.next_attempt_at = None
-            row.updated_at = now
-            append_log(row, 'system', f'Documents stale before send ({stale_reason}); returning to preparing.')
-            return row.state
+        profile, job, early = _check_ready_email_row(session, row, settings, now)
+        if early is not None:
+            return early
+        assert profile is not None and job is not None
 
         name, phone = _applicant_contact(profile)
         try:
@@ -2189,7 +2238,7 @@ def execute_email_application(
             append_log(row, 'error', row.reason)
             return row.state
 
-        if run_mode != 'live':
+        if row.mode != 'live':
             row.message_id = message_id
             row.state = 'dry_run_done'
             row.claim_token = None
@@ -2204,62 +2253,141 @@ def execute_email_application(
             row.updated_at = now
             return 'deferred'
 
-        # HARD INVARIANTS (Items 5 & 6): commit sending + send_attempted + claim_token + sending_started_at BEFORE SMTP.
-        claim_token = str(uuid.uuid4())
-        row.message_id = message_id
-        row.state = 'sending'
-        row.send_attempted = True
-        row.claim_token = claim_token
-        row.sending_started_at = now
-        row.updated_at = now
-        append_log(row, 'system', f'Sending email to {row.target} (Message-ID {message_id}).')
-        profile_id = row.profile_id
-        job_id = row.job_id
+        prepared_target = row.target
+        prepared_docs = dict(row.documents or {})
+        prepared_job_title = job.title
+        prepared_from = cfg.from_address
 
-    # Outside DB transaction: transmit email.
+    # Phase 2: open and authenticate SMTP BEFORE the authorising transaction.
+    # If the connection drops or authentication fails here, send_attempted is NOT set.
+    server = None
+    if smtp_send_fn is None:
+        connector = smtp_connect_fn or _smtp_connect
+        try:
+            server = connector(cfg)
+        except Exception as error:  # noqa: BLE001 - pre-authorisation failure: retry normally
+            if isinstance(error, _PreSendSmtpError):
+                category, code = error.category, error.code
+            else:
+                category, code = classify_smtp_error(error)
+            reason = format_smtp_error(category, code)
+            with factory.begin() as session:
+                acquire_authorise_lock(session)
+                row = session.scalar(
+                    select(AutoApplication)
+                    .where(
+                        AutoApplication.id == ledger_id,
+                        AutoApplication.state == 'ready',
+                        AutoApplication.send_attempted.is_(False),
+                    )
+                    .with_for_update()
+                )
+                if row is not None:
+                    row.claim_token = None
+                    row.sending_started_at = None
+                    record_transient_failure(row, reason, fallback_state='ready')
+                    return row.state
+            return 'noop'
+
     try:
-        sender(cfg, message)
-    except _PreSendSmtpError as error:
-        reason = format_smtp_error(error.category, error.code)
+        # Phase 3: authorising transaction (synchronous_commit = on) right before DATA exchange.
         with factory.begin() as session:
+            session.execute(text('SET LOCAL synchronous_commit = on'))
             acquire_authorise_lock(session)
+            settings = get_or_create_settings(session, for_update=True)
             row = session.scalar(
                 select(AutoApplication)
-                .where(
-                    AutoApplication.id == ledger_id,
-                    AutoApplication.state == 'sending',
-                    AutoApplication.claim_token == claim_token,
-                )
-                .with_for_update()
+                .where(AutoApplication.id == ledger_id)
+                .with_for_update(skip_locked=True)
             )
-            if row is not None:
+            if row is None or row.state != 'ready' or row.channel != 'email' or row.mode != 'live':
+                return 'noop'
+            now = utcnow()
+            profile, job, early = _check_ready_email_row(session, row, settings, now)
+            if early is not None:
+                return early
+            assert profile is not None and job is not None
+
+            current_cfg = smtp_config()
+            if current_cfg is None:
+                row.next_attempt_at = now + timedelta(minutes=15)
                 row.claim_token = None
-                row.sending_started_at = None
-                record_transient_failure(row, reason, fallback_state='ready')
-                return row.state
-        return 'noop'
-    except Exception as error:  # noqa: BLE001 - mid-send failure => uncertain, never auto-retry!
-        category, code = classify_smtp_error(error)
-        reason = format_smtp_error(category, code)
-        LOG.warning('Email send failed mid-transmission for auto_application=%s: %s', ledger_id, reason)
-        with factory.begin() as session:
-            acquire_authorise_lock(session)
-            row = session.scalar(
-                select(AutoApplication)
-                .where(
-                    AutoApplication.id == ledger_id,
-                    AutoApplication.state == 'sending',
-                    AutoApplication.claim_token == claim_token,
+                row.updated_at = now
+                return 'deferred'
+            if (
+                row.target != prepared_target
+                or job.title != prepared_job_title
+                or dict(row.documents or {}) != prepared_docs
+                or current_cfg.from_address != prepared_from
+                or (row.message_id and row.message_id != message_id)
+            ):
+                row.next_attempt_at = now + timedelta(minutes=1)
+                row.claim_token = None
+                row.updated_at = now
+                append_log(row, 'system', 'Email inputs changed during SMTP connect; retrying without sending.')
+                return 'deferred'
+
+            # HARD INVARIANTS (Items 5 & 6): commit sending + send_attempted + claim_token + sending_started_at BEFORE DATA.
+            claim_token = str(uuid.uuid4())
+            row.message_id = message_id
+            row.state = 'sending'
+            row.send_attempted = True
+            row.claim_token = claim_token
+            row.sending_started_at = now
+            row.updated_at = now
+            append_log(row, 'system', f'Sending email to {row.target} (Message-ID {message_id}).')
+            profile_id = row.profile_id
+            job_id = row.job_id
+
+        # Phase 4: immediately transmit the already-built message over the open SMTP connection.
+        try:
+            if smtp_send_fn is not None:
+                smtp_send_fn(cfg, message)
+            else:
+                server.send_message(message)
+        except _PreSendSmtpError as error:
+            reason = format_smtp_error(error.category, error.code)
+            with factory.begin() as session:
+                acquire_authorise_lock(session)
+                row = session.scalar(
+                    select(AutoApplication)
+                    .where(
+                        AutoApplication.id == ledger_id,
+                        AutoApplication.state == 'sending',
+                        AutoApplication.claim_token == claim_token,
+                    )
+                    .with_for_update()
                 )
-                .with_for_update()
-            )
-            if row is not None:
-                row.state = 'uncertain'
-                row.reason = reason
-                row.claim_token = None
-                row.updated_at = utcnow()
-                append_log(row, 'error', reason)
-        return 'uncertain'
+                if row is not None:
+                    row.claim_token = None
+                    row.sending_started_at = None
+                    record_transient_failure(row, reason, fallback_state='ready')
+                    return row.state
+            return 'noop'
+        except Exception as error:  # noqa: BLE001 - mid-send failure => uncertain, never auto-retry!
+            category, code = classify_smtp_error(error)
+            reason = format_smtp_error(category, code)
+            LOG.warning('Email send failed mid-transmission for auto_application=%s: %s', ledger_id, reason)
+            with factory.begin() as session:
+                acquire_authorise_lock(session)
+                row = session.scalar(
+                    select(AutoApplication)
+                    .where(
+                        AutoApplication.id == ledger_id,
+                        AutoApplication.state == 'sending',
+                        AutoApplication.claim_token == claim_token,
+                    )
+                    .with_for_update()
+                )
+                if row is not None:
+                    row.state = 'uncertain'
+                    row.reason = reason
+                    row.claim_token = None
+                    row.updated_at = utcnow()
+                    append_log(row, 'error', reason)
+            return 'uncertain'
+    finally:
+        _smtp_close(server)
 
     now = utcnow()
     with factory.begin() as session:

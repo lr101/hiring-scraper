@@ -13,7 +13,10 @@ and no pending model check runs.
 database right before every model call and inside every transaction that may apply an effect
 (storing a mail, applying a model result). Once it is off, the batch stops: no further model
 call and no further effect. Mails already stored stay `pending_model`, and messages not yet stored
-are read again by a later poll (the cursor advances only past stored ones).
+are read again by a later poll (the cursor advances only past stored ones). **Accepted residual:**
+a switch-off committed while one model call is already in flight takes effect as soon as that call
+returns; the verdict from that in-flight call is discarded unapplied so no effect is written, and
+no further calls in the batch run.
 
 ## Mailbox access, cursor, bounds, and error safety
 
@@ -107,9 +110,12 @@ updated_at`.
      `Final-Recipient` must be `rfc822;` followed by one addr-spec (angle brackets, if any,
      balanced) and `Original-Message-ID` exactly one `<…>` token. The fields are unfolded
      first, so a folded second ID, a second `<…>`, any extra token or trailing text is part of
-     the field. Anything else is malformed: the whole report then has no effect, and the value
-     is fingerprinted as-is (sanitised). Two `Message-ID` headers in the returned original
-     headers are malformed too. The
+     the field. Returned original headers (`text/rfc822-headers`, `message/rfc822`,
+     `message/global-headers`, `message/global`) are parsed from raw header bytes with
+     `policy=compat32` rather than Python's structured `Message-ID` parser, so a folded second ID
+     or trailing text is never silently dropped. Anything other than one `<…>` token is malformed:
+     the whole report then has no effect, and the value is fingerprinted as-is (sanitised). Two
+     `Message-ID` headers in the returned original headers are malformed too. The
      report must name exactly one original `Message-ID`, and the tuple
      `(original Message-ID, Final-Recipient)` must match one live email ledger row's
      `(message_id, target)`: the Message-ID exactly (only angle brackets stripped, case kept),
@@ -176,11 +182,15 @@ any calendar summary; it is never stored. The model answers
 * **Disagreement:** `model_status = 'disagreed'` with `needs_review_reason` `model_contradicted`,
   `model_unconfirmed` or `model_guarded`. The mail goes to review; when the rules and the model
   name different kinds, the UI offers both as separate choices.
-* **Model unavailable** (not connected, quota, error, timeout, malformed answer): nothing is
-  applied. The mail stays `pending_model` and is retried at +1 h, +6 h and +23 h after it
-  arrived, by re-reading it from IMAP by UID (same folder and `UIDVALIDITY` only). After the
-  third retry or 24 h it becomes `model_unavailable` and stays in review. Polling never waits
-  on the model, and a model failure never fails the poll.
+* **Model unavailable and retry re-verification:** when the model is unavailable (not connected,
+  quota, error, timeout, malformed answer), nothing is applied. The mail stays `pending_model` and
+  is retried at +1 h, +6 h and +23 h after it arrived, by re-reading it from IMAP by UID (same
+  folder and `UIDVALIDITY` only). On every retry, `match_strength` is recomputed from the
+  re-parsed mail under the current configuration (for example, if `RADIUS_APPLY_IMAP_AUTHSERV_ID`
+  was removed or changed) and persisted; the effect gate uses the recomputed strength, so a mail
+  that is no longer a strong match becomes review-only without applying any effect. After the
+  third retry or 24 h it becomes `model_unavailable` and stays in review. Polling never waits on
+  the model, and a model failure never fails the poll.
 * Only `model_kind`, `model_confidence` and `evidence_quote` (at most 300 characters) are
   stored, and the quote only when it passed validation (found verbatim in the authored slice).
   A quote that failed is never stored: `evidence_quote` stays empty and `model_quote_invalid`

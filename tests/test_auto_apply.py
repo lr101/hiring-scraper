@@ -364,6 +364,55 @@ class Round6PureTests(unittest.TestCase):
         self.assertTrue(auto_apply._row_inputs_changed(row, 70, 'h1', 3))
 
 
+class Round7PureTests(unittest.TestCase):
+    """Review round 7 without a database: RFC 5322 local parts and preceding-character ambiguity."""
+
+    def _email(self, description: str, meta: dict | None = None) -> str | None:
+        job = Job(description=description, raw_metadata=meta or {}, title='PM', url='https://kestrel-werke.de/jobs/1')
+        return auto_apply.extract_application_email(job)
+
+    def _channel(self, description: str) -> str | None:
+        job = Job(description=description, raw_metadata={}, title='PM', url='https://kestrel-werke.de/jobs/1')
+        settings = AutoApplySettings(channels=['email', 'form'])
+        return auto_apply.resolve_channel(job, settings, smtp_configured=True).channel
+
+    def test_1_rfc5322_local_part_apostrophe_plus_and_preceding_ambiguity(self):
+        # Apostrophe in local part stays whole and never becomes connor@....
+        apostrophe = "Send your application to o'connor@kestrel-werke.de."
+        self.assertEqual(self._email(apostrophe), "o'connor@kestrel-werke.de")
+        self.assertEqual(self._channel(apostrophe), 'email')
+        # Plus tag and other RFC 5322 atext characters stay whole.
+        plus_tag = 'Send your application to jobs+berlin@kestrel-werke.de.'
+        self.assertEqual(self._email(plus_tag), 'jobs+berlin@kestrel-werke.de')
+        self.assertEqual(self._channel(plus_tag), 'email')
+        full_atext = "Send your application to a!#$%&'*+-/=?^_`{|}~b@kestrel-werke.de."
+        self.assertEqual(self._email(full_atext), "a!#$%&'*+-/=?^_`{|}~b@kestrel-werke.de")
+        self.assertEqual(auto_apply._valid_email("o'connor@kestrel-werke.de"), "o'connor@kestrel-werke.de")
+        self.assertEqual(auto_apply._valid_email('jobs+berlin@kestrel-werke.de'), 'jobs+berlin@kestrel-werke.de')
+        # Preceding atext character or dot makes the match ambiguous -> no email channel.
+        for ambiguous_desc in (
+            'Send your application to .jobs@kestrel-werke.de.',
+            'Send your application to a..b@kestrel-werke.de.',
+            "Send your application to 'jobs@kestrel-werke.de'.",
+            'Send your application to +jobs@kestrel-werke.de.',
+            'Send your application to /jobs@kestrel-werke.de.',
+            'Send your application to müller@kestrel-werke.de.',
+            'Send your application to müller.jobs@kestrel-werke.de.',
+        ):
+            with self.subTest(desc=ambiguous_desc):
+                self.assertIsNone(self._email(ambiguous_desc))
+                self.assertEqual(self._channel(ambiguous_desc), 'form')
+        # Non-atext delimiters around clean addresses remain valid.
+        for clean_desc in (
+            'Send your application to (jobs@kestrel-werke.de).',
+            'Send your application to <jobs@kestrel-werke.de>.',
+            'Send your application to "jobs@kestrel-werke.de".',
+            'Send your application to mailto:jobs@kestrel-werke.de.',
+        ):
+            with self.subTest(desc=clean_desc):
+                self.assertEqual(self._email(clean_desc), 'jobs@kestrel-werke.de')
+
+
 class AutoApplyPostgresTests(unittest.TestCase):
     def setUp(self):
         self.engine = pg.engine(self)
@@ -2696,6 +2745,189 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                                             fetch_fn=lambda _u: SAMPLE_CSV.encode('utf-8'))
         self.assertFalse(fresh.get('discarded', False))
         self.assertEqual(fresh['imported'], 9)
+
+    def test_r7_7_smtp_builds_and_connects_before_authorisation_and_retries_on_drop(self):
+        import smtplib
+
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.fictional-mail.invalid',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'applicant',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'test-password',
+            'RADIUS_APPLY_FROM': 'apply@fictional-mail.invalid',
+        }
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+
+        # 1. Ordering: message is built and SMTP connects+authenticates BEFORE committing 'sending'.
+        job1 = self._add_job(
+            company_name='Kestrel Solar', title='Product Manager',
+            url='https://kestrel-solar.example.org/jobs/1',
+            score=75, application_email='jobs@kestrel-solar.de',
+        )
+        docs1 = self._add_ready_docs(job1, language='de')
+        with self.factory.begin() as session:
+            row1 = AutoApplication(
+                profile_id=self.profile_id, job_id=job1, vacancy_key=f'job:{job1}',
+                company_keys=['kestrel solar'], channel='email', target='jobs@kestrel-solar.de',
+                mode='live', state='ready', documents=docs1,
+            )
+            session.add(row1)
+            session.flush()
+            id1 = row1.id
+
+        events = []
+        orig_build = auto_apply.build_application_email
+        factory = self.factory
+
+        def spy_build(*args, **kwargs):
+            with factory() as probe:
+                r = probe.get(AutoApplication, id1)
+                events.append(('build', r.state, bool(r.send_attempted)))
+            return orig_build(*args, **kwargs)
+
+        class FakeSmtp:
+            def __init__(self, host, port, timeout=None):
+                with factory() as probe:
+                    r = probe.get(AutoApplication, id1)
+                    events.append(('connect', r.state, bool(r.send_attempted)))
+
+            def ehlo(self):
+                pass
+
+            def starttls(self, context=None):
+                pass
+
+            def login(self, user, password):
+                with factory() as probe:
+                    r = probe.get(AutoApplication, id1)
+                    events.append(('login', r.state, bool(r.send_attempted)))
+
+            def send_message(self, msg):
+                with factory() as probe:
+                    r = probe.get(AutoApplication, id1)
+                    events.append(('send_message', r.state, bool(r.send_attempted), bool(r.message_id)))
+
+            def quit(self):
+                events.append(('quit',))
+
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(auto_apply, 'build_application_email', side_effect=spy_build), \
+                patch.object(smtplib, 'SMTP', FakeSmtp):
+            outcome = auto_apply.execute_email_application(id1, session_factory=self.factory)
+        self.assertEqual(outcome, 'sent')
+        self.assertEqual(events, [
+            ('build', 'ready', False),
+            ('connect', 'ready', False),
+            ('login', 'ready', False),
+            ('send_message', 'sending', True, True),
+            ('quit',),
+        ])
+
+        # 2. If the applicant applies while SMTP login is in flight, authorisation skips and never calls send_message.
+        job2 = self._add_job(
+            company_name='Bramble Wind', title='Product Lead',
+            url='https://bramble-wind.example.org/jobs/2',
+            score=75, application_email='jobs@bramble-wind.de',
+        )
+        docs2 = self._add_ready_docs(job2, language='de')
+        with self.factory.begin() as session:
+            row2 = AutoApplication(
+                profile_id=self.profile_id, job_id=job2, vacancy_key=f'job:{job2}',
+                company_keys=['bramble wind'], channel='email', target='jobs@bramble-wind.de',
+                mode='live', state='ready', documents=docs2,
+            )
+            session.add(row2)
+            session.flush()
+            id2 = row2.id
+
+        race_sent = []
+        race_closed = []
+        profile_id = self.profile_id
+
+        class RaceSmtp:
+            def __init__(self, *a, **kw):
+                pass
+
+            def ehlo(self):
+                pass
+
+            def starttls(self, context=None):
+                pass
+
+            def login(self, user, password):
+                with factory.begin() as session:
+                    session.add(JobApplication(
+                        profile_id=profile_id, job_id=job2, status='waiting_for_reply', auto_created=False,
+                    ))
+
+            def send_message(self, msg):
+                race_sent.append(msg)
+
+            def quit(self):
+                race_closed.append(True)
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', RaceSmtp):
+            outcome2 = auto_apply.execute_email_application(id2, session_factory=self.factory)
+        self.assertEqual(outcome2, 'skipped')
+        self.assertEqual(race_sent, [])
+        self.assertEqual(race_closed, [True])
+        with self.factory() as session:
+            r2 = session.get(AutoApplication, id2)
+            self.assertFalse(r2.send_attempted)
+
+        # 3. If the SMTP connection drops before authorisation, retry normally with send_attempted NOT set.
+        job3 = self._add_job(
+            company_name='Alder Grid', title='Energy PM',
+            url='https://alder-grid.example.org/jobs/3',
+            score=75, application_email='jobs@alder-grid.de',
+        )
+        docs3 = self._add_ready_docs(job3, language='de')
+        with self.factory.begin() as session:
+            row3 = AutoApplication(
+                profile_id=self.profile_id, job_id=job3, vacancy_key=f'job:{job3}',
+                company_keys=['alder grid'], channel='email', target='jobs@alder-grid.de',
+                mode='live', state='ready', documents=docs3,
+            )
+            session.add(row3)
+            session.flush()
+            id3 = row3.id
+
+        drop_sent = []
+
+        class DroppingSmtp:
+            def __init__(self, *a, **kw):
+                pass
+
+            def ehlo(self):
+                pass
+
+            def starttls(self, context=None):
+                pass
+
+            def login(self, user, password):
+                raise ConnectionResetError('dropped before auth')
+
+            def send_message(self, msg):
+                drop_sent.append(msg)
+
+            def quit(self):
+                pass
+
+            def close(self):
+                pass
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', DroppingSmtp):
+            outcome3 = auto_apply.execute_email_application(id3, session_factory=self.factory)
+        self.assertEqual(outcome3, 'ready')
+        self.assertEqual(drop_sent, [])
+        with self.factory() as session:
+            r3 = session.get(AutoApplication, id3)
+            self.assertEqual(r3.state, 'ready')
+            self.assertEqual(r3.attempts, 1)
+            self.assertFalse(r3.send_attempted)
+            self.assertIsNone(r3.sending_started_at)
+            self.assertEqual(r3.reason, 'smtp:connect_failed')
 
 
 if __name__ == '__main__':

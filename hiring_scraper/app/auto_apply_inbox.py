@@ -1195,6 +1195,7 @@ class ModelInput:
     parsed: ParsedEmail
     job_title: str
     company: str
+    is_retry: bool = False
 
 
 ModelFn = Callable[[str, dict], dict]
@@ -1336,6 +1337,21 @@ def _record_model_failure(row: ApplicationEmail, now: datetime) -> None:
     row.updated_at = now
 
 
+def _recompute_retry_match_strength(
+    session: Session,
+    profile: UserProfile | None,
+    row: ApplicationEmail,
+    parsed: ParsedEmail,
+) -> tuple[str, str | None]:
+    """Round 7 (4): recompute match_strength on a model retry from the re-parsed mail under current config."""
+    profile_id = profile.id if profile is not None else None
+    match = match_email_to_application(session, profile_id, parsed, kind=row.kind)
+    row.match_strength = match.match_strength
+    if match.match_strength != 'strong' or match.review_reason is not None:
+        return match.match_strength, (match.review_reason or 'weak_match')
+    return match.match_strength, None
+
+
 def apply_model_verdict(
     session: Session,
     profile: UserProfile | None,
@@ -1347,6 +1363,14 @@ def apply_model_verdict(
     own_addresses: frozenset[str] | None = None,
 ) -> bool:
     """Store the verdict and, when model and rules agree, apply the effect. Caller holds the email row lock."""
+    if inp.is_retry:
+        strength, downgrade_reason = _recompute_retry_match_strength(session, profile, row, inp.parsed)
+        if strength != 'strong' or downgrade_reason is not None:
+            row.model_status = None
+            row.model_next_attempt_at = None
+            row.needs_review_reason = downgrade_reason or 'weak_match'
+            row.updated_at = now
+            return False
     if verdict is None:
         _record_model_failure(row, now)
         return False
@@ -1439,23 +1463,22 @@ def run_model_checks(
                 auto_apply.acquire_authorise_lock(session)
                 if not inbox_enabled(session):
                     stop = True
-                    continue
-                row = session.scalar(
-                    select(ApplicationEmail)
-                    .where(ApplicationEmail.id == inp.email_id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-                if (
-                    row is None
-                    or row.model_status != 'pending'
-                    or row.resolved_by != 'auto'
-                    or row.ignored
-                ):
-                    continue
-                profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
-                apply_model_verdict(session, profile, row, inp, verdict, now, own_addresses=own)
-                checked += 1
+                else:
+                    row = session.scalar(
+                        select(ApplicationEmail)
+                        .where(ApplicationEmail.id == inp.email_id)
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                    if (
+                        row is not None
+                        and row.model_status == 'pending'
+                        and row.resolved_by == 'auto'
+                        and not row.ignored
+                    ):
+                        profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
+                        apply_model_verdict(session, profile, row, inp, verdict, now, own_addresses=own)
+                        checked += 1
         except Exception as error:  # noqa: BLE001 - one bad check never stops the others
             LOG.warning('Inbox model result could not be stored (%s)', type(error).__name__)
         if stop:
@@ -1947,6 +1970,7 @@ def poll_inbox_once(
         }
 
     # A3: model checks after the cursor is saved; failures only schedule a retry.
+    # Round 7 (4): on a retry, recompute match_strength from the re-parsed mail under current config.
     refetched_inputs: list[ModelInput] = []
     reread_ids: set[int] = set()
     for msg in batch.refetched:
@@ -1956,13 +1980,48 @@ def poll_inbox_once(
         again = parse_fetched(msg)
         if again.kind_override is not None:
             continue
-        with factory() as session:
-            row = session.get(ApplicationEmail, email_id)
-            if row is None:
+        with factory.begin() as session:
+            auto_apply.acquire_authorise_lock(session)
+            if not inbox_enabled(session):
+                switched_off = True
+                break
+            row = session.scalar(
+                select(ApplicationEmail)
+                .where(ApplicationEmail.id == email_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if (
+                row is None
+                or row.model_status != 'pending'
+                or row.resolved_by != 'auto'
+                or row.ignored
+            ):
+                continue
+            profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
+            strength, downgrade_reason = _recompute_retry_match_strength(session, profile, row, again)
+            reread_ids.add(email_id)
+            if strength != 'strong' or downgrade_reason is not None:
+                row.model_status = None
+                row.model_next_attempt_at = None
+                row.needs_review_reason = downgrade_reason or 'weak_match'
+                row.updated_at = current_time
                 continue
             title, company = _application_context(session, row)
-        refetched_inputs.append(ModelInput(email_id, again, title, company))
-        reread_ids.add(email_id)
+        refetched_inputs.append(ModelInput(email_id, again, title, company, is_retry=True))
+    if switched_off:
+        LOG.info('Application inbox switched off before model retries; stopping')
+        return {
+            'configured': True,
+            'enabled': False,
+            'fetched': len(batch.messages),
+            'ingested': ingested_count,
+            'rescanned': batch.rescanned,
+            'uidvalidity': batch.uidvalidity,
+            'last_uid': batch.last_uid,
+            'partial_error': safe_partial_err or stop_error,
+            'model_checked': 0,
+        }
     if safe_partial_err is None:
         # The re-read was attempted: a mail that is gone, too large or unreadable uses up one retry.
         _record_model_failures(
