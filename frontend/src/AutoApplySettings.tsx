@@ -67,7 +67,7 @@ type TimelineEmail = {
   resolved_by: 'auto' | 'user'
 }
 
-type NotificationStatus = 'sent' | 'pending' | 'not_configured' | 'failed'
+type NotificationStatus = 'sent' | 'skipped' | 'pending' | 'not_configured' | 'failed'
 
 type AutoApplicationItem = {
   id: number
@@ -85,11 +85,11 @@ type AutoApplicationItem = {
   send_attempted?: boolean
   reason: string | null
   attempts: number
-  has_screenshot: boolean
   created_at: string
   updated_at: string
   sent_at: string | null
   notified_at?: string | null
+  notify_skipped?: boolean
   notify_attempts?: number
   notification_status?: NotificationStatus | null
   emails?: TimelineEmail[]
@@ -125,6 +125,7 @@ function formatNotificationStatus(item: AutoApplicationItem, notifyConfigured: b
   if (status === 'sent') {
     return item.notified_at ? `Notification: sent (${formatDate(item.notified_at)})` : 'Notification: sent'
   }
+  if (status === 'skipped') return 'Notification: skipped'
   if (status === 'pending') return 'Notification: pending'
   if (status === 'failed') return 'Notification: failed'
   return 'Notification: not configured'
@@ -141,6 +142,9 @@ function formatReason(item: AutoApplicationItem): string | null {
   }
   if (item.reason === 'form_ready') {
     return 'Web-form application — open the apply link to complete manually.'
+  }
+  if (item.reason === 'sheet_stale') {
+    return 'Waiting for a fresh import of your manual-applications sheet.'
   }
   return item.reason
 }

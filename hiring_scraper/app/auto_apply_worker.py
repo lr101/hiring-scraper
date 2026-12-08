@@ -7,8 +7,9 @@ Loop order:
 3. Plan highest-scoring eligible candidates in a bounded batch.
 4. Advance ``queued`` / ``preparing`` rows once their AI documents and verified PDFs exist.
 5. Send at most one ``ready`` application per cycle, with a pause between sends.
-6. Send one digest notification email for un-notified ``form_ready`` rows (runs even when
-   auto-apply is disabled and does not depend on ``RADIUS_AUTO_APPLY_LIVE``).
+6. Send one digest notification email for un-notified ``form_ready`` rows (requires
+   ``settings.enabled``, ``NOTIFY_TO`` and SMTP; does not depend on live mode or
+   ``RADIUS_AUTO_APPLY_LIVE``).
 """
 from __future__ import annotations
 
@@ -192,20 +193,20 @@ def run_cycle(
                 failed = True
                 log_worker_failure(LOG, 'Auto-apply send step failed; retrying next cycle', error)
 
-    # 6. Send one digest notification email per cycle for un-notified form_ready rows
-    # (does not depend on enabled or RADIUS_AUTO_APPLY_LIVE; requires only NOTIFY_TO + SMTP).
-    if not STOP.is_set():
-        try:
-            notified = auto_apply.send_form_ready_notifications_once(
-                session_factory=factory,
-                smtp_send_fn=smtp_send_fn,
-            )
-            if notified:
-                LOG.info('Sent form-ready digest notification for %s application(s)', notified)
-                worked = True
-        except Exception as error:  # noqa: BLE001
-            failed = True
-            log_worker_failure(LOG, 'Form-ready digest notification failed; retrying next cycle', error)
+        # 6. Send one digest notification email per cycle for un-notified form_ready rows
+        # (requires settings.enabled + NOTIFY_TO + SMTP; does not need live mode or RADIUS_AUTO_APPLY_LIVE).
+        if not STOP.is_set():
+            try:
+                notified = auto_apply.send_form_ready_notifications_once(
+                    session_factory=factory,
+                    smtp_send_fn=smtp_send_fn,
+                )
+                if notified:
+                    LOG.info('Sent form-ready digest notification for %s application(s)', notified)
+                    worked = True
+            except Exception as error:  # noqa: BLE001
+                failed = True
+                log_worker_failure(LOG, 'Form-ready digest notification failed; retrying next cycle', error)
 
     return bool(failed or not worked)
 

@@ -10,14 +10,14 @@ It is opt-in, starts in **dry-run**, and is built around one invariant:
 > **Never apply twice, never apply where the applicant is already active, never auto-apply to
 > the very best matches (those stay manual).**
 
-LinkedIn is out of scope for v1 (automating LinkedIn breaks its terms). LinkedIn URLs and
-redirects to LinkedIn are always treated as manual (`needs_manual`).
+LinkedIn is out of scope for v1 (automating LinkedIn breaks its terms). LinkedIn URLs are
+always excluded (`linkedin_excluded`).
 
 ## Settings and server-side live gate (`auto_apply_settings`)
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | false | Master switch. Off = the worker only imports the sheet, polls the inbox, and sends due form-ready notifications. |
+| `enabled` | false | Master switch. Off = the worker only imports the sheet and polls the inbox (no planning, sending, or form-ready reminder digests). |
 | `mode` | `dry_run` | `dry_run` plans and prepares without ever sending emails; `live` sends email applications automatically. In both modes, form-only jobs go straight to `needs_manual` (`form_ready`) with no browser run. |
 | `min_score` | 60 | Lowest match score (0–100) that is auto-applied. |
 | `manual_score` | 85 | Jobs at or above this score are "very fitting" and left to the applicant. |
@@ -76,27 +76,40 @@ environment setting, it is trusted. It enables digest reminder emails when web-f
 `needs_manual` with reason `form_ready`. It is validated fully — the local part by the existing
 RFC 5322 `atext` rules, and every domain label 1–63 characters of `[A-Za-z0-9-]`, not starting or
 ending with `-`, with at least two labels. An invalid value disables notifications and logs only
-the fixed code `notify_to_invalid`. Notifications use `RADIUS_APPLY_SMTP_*` and do **not** depend
-on `RADIUS_AUTO_APPLY_LIVE`. If unset, no notification is sent.
+the fixed code `notify_to_invalid`. Digest reminders require auto-apply to be enabled
+(`settings.enabled`), `RADIUS_AUTO_APPLY_NOTIFY_TO`, and `RADIUS_APPLY_SMTP_*`; they do **not**
+require live mode or `RADIUS_AUTO_APPLY_LIVE` (reminders work in `dry_run` too, because a
+reminder to the user's own mailbox is not an employer-facing application). If unset or when
+auto-apply is off, no notification is sent.
 
-* **Fenced claims, batching & retries:** each worker cycle claims up to 20 un-notified
-  `form_ready` rows with `FOR UPDATE SKIP LOCKED`, writing a UUID `notify_claim_token` and
-  `notify_claimed_at` with a **15-minute lease**. It generates a `<radius-notify.{uuid4}@{domain}>`
+* **Fenced claims, recheck, dedupe, batching & retries:** each worker cycle (when
+  `settings.enabled` is true) claims up to 20 un-notified `form_ready` rows with
+  `FOR UPDATE SKIP LOCKED`, writing a UUID `notify_claim_token` and `notify_claimed_at` with a
+  **15-minute lease**. At claim time:
+  * any row whose job now has a Journey application, a sheet row, or an active company block is
+    skipped (`notified_at` set with `notify_skipped = true`);
+  * reminders are deduplicated by `vacancy_key` across modes (tracked in
+    `auto_apply_notified_vacancies`): at most one reminder per vacancy ever.
+  For the remaining claimed rows, Radius generates a `<radius-notify.{uuid4}@{domain}>`
   `Message-ID`, records `(message_id, sent_at, row_count)` in `auto_apply_notifications`, and
   sends one digest email (plain text + simple HTML) with subject
   `Radius: N application(s) to complete` strictly to `RADIUS_AUTO_APPLY_NOTIFY_TO` (never an
-  employer address) under a **hard 60 s total SMTP timeout** (socket timeout plus a monotonic
-  deadline check on every step). Finalisation updates only rows whose `notify_claim_token` still
-  matches and clears `notify_claim_token` / `notify_claimed_at`. On failure, `notified_at` stays
-  null, `notify_attempts` increments with backoff measured from the time of failure (5 m, 15 m,
-  1 h, 4 h; max 5 attempts before logging `form_ready_notify_gave_up`), and row `state`/`reason`
-  are never modified. An expired lease can be reclaimed by another worker, and the first worker's
-  late finalisation changes nothing. A duplicate reminder after a crash is acceptable; a missed
-  one is not.
+  employer address) under a **60 s SMTP budget**: before each SMTP command the socket timeout is
+  set to the remaining budget and the send stops if none remains; a `250` reply to `DATA` is
+  delivered even when it arrives late; any error *after* `DATA` started is **ambiguous** (the
+  digest `Message-ID` stays recorded and the row is retried later, since a duplicate reminder is
+  acceptable); any error *before* `DATA` is a definite failure with backoff (5 m, 15 m, 1 h, 4 h;
+  max 5 attempts before logging `form_ready_notify_gave_up`, measured from failure time).
+  Finalisation updates only rows whose `notify_claim_token` still matches and clears
+  `notify_claim_token` / `notify_claimed_at`; row `state`/`reason` are never modified. An expired
+  lease can be reclaimed by another worker, and the first worker's late finalisation changes
+  nothing.
 * **Content & inbox isolation:** each entry lists only job title, company, match score, and apply
-  URL (never CV text or sheet notes). The inbox ignores a message **only** when its `Message-ID`
-  exactly matches a recorded row in `auto_apply_notifications`; there is no header-marker or
-  From-address skip filter, so copying marker headers has no effect.
+  URL (never CV text or sheet notes). The inbox suppresses a message **only** when it has
+  **exactly one** `Message-ID` header whose whole undecoded value, stripped of surrounding
+  whitespace, is exactly `<id>` and equals a recorded row in `auto_apply_notifications` (enforced
+  on every parse path, including headers-only); there is no header-marker or From-address skip
+  filter.
 
 ## Manual-application sheet import
 
@@ -129,8 +142,12 @@ on `RADIUS_AUTO_APPLY_LIVE`. If unset, no notification is sent.
   * **Stale fetches never publish:** the import reads `sheet_generation` before fetching and
     publishes only if the generation under the publish lock is still the same. Otherwise a newer
     import has published meanwhile and this result is discarded (`discarded: true`).
-  * **Live sends require at least one successful import of the currently configured `sheet_url`**,
-    whenever a sheet URL is configured.
+  * **Fresh sheet required for live email:** a failed import never deletes or replaces the last
+    good imported rows. Whenever `sheet_url` is configured, live email authorisation is deferred
+    (`reason = 'sheet_stale'`, retried next cycle) inside the authorising transaction if no import
+    of the configured URL has ever succeeded, if the latest import attempt failed, or if the last
+    successful import is older than `max(2 × sheet_interval_minutes, 6 h)`. With no `sheet_url`
+    configured, there is no deferral.
 * Rows are stored in `external_applications` with normalised `url_key` (btree-indexed),
   `title_key`, and `company_keys` (GIN-indexed). Role matching and role dedupe compare the
   normalised job URL and `raw_metadata.apply_url` against `url_key`, or overlapping
@@ -152,7 +169,7 @@ A job is a candidate when all of these hold:
 1. Job is active, not expired, not a LinkedIn URL (canonicalised host: lowercase, trailing dot
    stripped, IDNA-encoded), and has an unambiguous allowed channel resolved via the single
    `resolve_channel(job, settings, smtp_configured)` helper (used identically at planning,
-   preparing, form claim, and final authorisation):
+   preparing, and final authorisation):
    * **Email evidence:** text is split into clauses on `.`, `;`, `!`, `?` (whether or not
      whitespace follows; dots inside email addresses, URLs, host names and numbers never split),
      line breaks, and immediately before `Fragen`, `questions`, `Rückfragen`, `Ansprechpartner`,
@@ -179,8 +196,9 @@ A job is a candidate when all of these hold:
    * If neither email nor form is unambiguous, the row is marked `needs_manual` (`ambiguous_channel`).
 2. `min_score <= match_score < manual_score` on a current, non-stale `ProfileJobMatch` with a
    **non-null**, current `score_version` (`current_score_version()`).
-3. **Role dedupe (permanent):** no `JobApplication` for any job in the vacancy group with
-   `status <> 'new'`; no live `auto_applications` row for the vacancy matching
+3. **Role dedupe (permanent, surviving profile replacement):** no `auto_apply_send_receipts` row
+   for any vacancy key of the job (whatever the profile); no `JobApplication` for any job in the
+   vacancy group with `status <> 'new'`; no live `auto_applications` row for the vacancy matching
    `mode = 'live' AND (state <> 'skipped' OR send_attempted)`; no sheet row matching by
    `matched_job_id`, `url_key`, or overlapping `company_keys` + equal `title_key`.
 4. **Company dedupe (active only):** no active application at an overlapping company key:
@@ -192,15 +210,17 @@ A job is a candidate when all of these hold:
      `not_interested`)**. An explicit `new` stage does *not* release the company block while
      role dedupe stays permanent.
    * an **uncertain send**: a live row in `uncertain`, or in `needs_manual` with
-     `send_attempted` (something may have left the browser), blocks every role at its company
-     until the applicant resolves it. An exact bounce (`needs_manual`, reason `bounced`) proves
-     the mail never arrived and releases the company.
+     `send_attempted`, blocks every role at its company until the applicant resolves it. An exact
+     bounce (`needs_manual`, reason `bounced`) proves the mail never arrived and releases the
+     company.
    * Company keys: casefold, strip accents, drop legal suffixes (`gmbh, ag, se, kg, co, mbh,
      inc, ltd, llc, plc, ug, e.v., group, holding`), drop punctuation; names containing `/`, `|`,
      ` & ` or parentheses yield multiple keys (`nordsol / AuWerk r.e.` → `{auwerk re, nordsol}`).
-5. Daily live email limit not reached (live mode only; counts only rows with `channel = 'email'`
-   and `send_attempted = true` — a `form_ready` row marked as sent by the user never counts), and
-   if `sheet_url` is configured, at least one successful import of that URL has completed.
+5. **Email-only daily quota and fresh sheet:** the daily live limit applies **only** when the
+   resolved channel is `email` (counting only rows with `channel = 'email'` and
+   `send_attempted = true`; `form_ready` rows are never deferred by quota and manually marked
+   forms never count). For live email, if `sheet_url` is configured, the sheet must not be stale
+   or failed (checked inside the authorising transaction).
 
 ### Re-authorisation at the send boundary
 
@@ -240,36 +260,49 @@ advisory lock → settings row → ledger rows → `job_applications` rows):
 * Recompute the prepared documents' input digest, revisions, language, and render ID. Stale
   checks fail closed: a missing fresh digest or missing render ID sends the row back to
   `preparing` (no send attempted).
-* For live email, commit `state = 'sending'`, `send_attempted = true`, `claim_token`, and
-  `sending_started_at` synchronously before `DATA`. Form rows never enter `sending` and never set
-  `send_attempted = true` because v1 never submits forms.
+* For live email, commit `state = 'sending'`, `send_attempted = true`, `claim_token`,
+  `sending_started_at`, and a profile-independent row in `auto_apply_send_receipts` synchronously
+  before `DATA`. Form rows never enter `sending` and never set `send_attempted = true` because v1
+  never submits forms.
 
-## Ledger, ownership lease, and `send_attempted` (`auto_applications`)
+## Ledger, receipts, ownership lease, and `send_attempted`
 
-Key columns: `id, profile_id, job_id, vacancy_key, company_keys, channel, target, mode, state,
-reason, attempts, next_attempt_at, claim_token (uuid), sending_started_at, send_attempted (bool),
-rearmed_at, planned_score, planned_content_hash, message_id, documents, log, screenshot,
-created_at, updated_at, sent_at, notified_at, notify_attempts, notify_next_attempt_at,
-notify_claim_token (uuid), notify_claimed_at`. Digest IDs are recorded in `auto_apply_notifications`
-(`id, message_id unique, sent_at, row_count`).
+Key `auto_applications` columns: `id, profile_id, job_id, vacancy_key, company_keys, channel,
+target, mode, state, reason, attempts, next_attempt_at, claim_token (uuid), sending_started_at,
+send_attempted (bool), rearmed_at, planned_score, planned_content_hash, message_id, documents,
+log, created_at, updated_at, sent_at, notified_at, notify_skipped, notify_attempts,
+notify_next_attempt_at, notify_claim_token (uuid), notify_claimed_at`.
+
+Supporting tables:
+* `auto_apply_send_receipts` (`id, vacancy_key unique, company_key, channel, first_attempt_at,
+  auto_application_id nullable ON DELETE SET NULL`): has no foreign key to `user_profiles`, so
+  send receipts survive profile replacement and permanently refuse re-applying to the same
+  vacancy.
+* `auto_apply_notifications` (`id, message_id unique, sent_at, row_count`): records digest
+  `Message-ID`s for exact inbox suppression.
+* `auto_apply_notified_vacancies` (`vacancy_key PK, notified_at, notification_id`): ensures at
+  most one form-ready reminder per vacancy across modes.
 
 States: `queued → preparing → ready → sending → sent` (live email), `→ needs_manual` (form
 `form_ready` in both modes, or manual blocker), or `→ dry_run_done` (dry-run email); terminal
 `needs_manual`, `failed`, `skipped`, `uncertain`.
 
-* **`send_attempted`:** set to `true` in the exact same synchronous commit that sets
-  `state = 'sending'` before live email SMTP `DATA`. The unique partial index enforces uniqueness
-  on `(profile_id, vacancy_key)` where `mode = 'live' AND (state <> 'skipped' OR send_attempted)`.
+* **`send_attempted` & receipts:** set to `true` (and a receipt inserted in
+  `auto_apply_send_receipts`) in the exact same synchronous commit that sets `state = 'sending'`
+  before live email SMTP `DATA`. The unique partial index enforces uniqueness on
+  `(profile_id, vacancy_key)` where `mode = 'live' AND (state <> 'skipped' OR send_attempted)`,
+  while `auto_apply_send_receipts.vacancy_key` enforces uniqueness across profile replacements.
   Form rows never submit and never set `send_attempted = true`.
 * **Uncertain resolution and explicit rearm:** the default action on an `uncertain` row is
   **Mark as sent**. Skipping an `uncertain` row without explicit confirmation keeps
-  `send_attempted = true` so the role stays permanently deduped. In the UI, the secondary button
-  is labelled **"Didn't go out — allow again?"** and requires explicit confirmation
-  (`confirm_not_sent: true`), which clears `send_attempted` and sets `rearmed_at`.
+  `send_attempted = true` and its send receipt so the role stays permanently deduped. In the UI,
+  the secondary button is labelled **"Didn't go out — allow again?"** and requires explicit
+  confirmation (`confirm_not_sent: true`), which clears `send_attempted`, removes its receipt,
+  and sets `rearmed_at`.
 * **Owner token and 45-minute lease:** every live email runner sets `claim_token` and
-  `sending_started_at` when entering `sending` (above `AGENT_SECONDS` = 25 min plus startup). All
-  final writes condition on `claim_token`. Startup and periodic recovery mark **only** `sending`
-  rows older than **45 minutes** as `uncertain` (never auto-retried).
+  `sending_started_at` when entering `sending`. All final writes condition on `claim_token`.
+  Startup and periodic recovery mark **only** `sending` rows older than **45 minutes** as
+  `uncertain` (never auto-retried).
 * **Planner fairness and transient blocks:** the planner walks the score band with a rotating
   keyset cursor stored on `auto_apply_settings`. Transient rejections (company blocked, daily
   limit, sheet not yet imported) are never persisted; a row in `preparing` that hits a transient
@@ -336,11 +369,11 @@ and use the separate interactive **Apply Prep** panel.
 
 `hiring_scraper.app.auto_apply_worker` (compose service `auto-apply-worker`) loops:
 import sheet when due → poll read-only IMAP inbox when due (then run due inbox model checks,
-see `docs/auto-apply-inbox.md`) → reconcile stale `sending` rows
-(>45 min, at startup and periodically) → plan candidates (rotating cursor) → advance `preparing`
-rows → execute at most one ready application per cycle with a pause between runs → send one
-digest email per cycle for up to 20 un-notified `form_ready` rows (runs even when auto-apply is
-off and does not depend on `RADIUS_AUTO_APPLY_LIVE`).
+see `docs/auto-apply-inbox.md`) → reconcile stale `sending` rows (>45 min, at startup and
+periodically) → when `settings.enabled` is true: plan candidates (rotating cursor) → advance
+`preparing` rows → execute at most one ready application per cycle with a pause between runs →
+send one digest email per cycle for up to 20 un-notified `form_ready` rows (does not require live
+mode or `RADIUS_AUTO_APPLY_LIVE`).
 
 `/api/v1/auto-apply`: `GET` settings (including `inbox_enabled`, `settings_version`) +
 `live_allowed` + SMTP/notify/inbox/sheet status + counts (never returns SMTP credentials or any
@@ -354,5 +387,5 @@ Frontend **Settings → Auto-apply**: fetches settings once on mount, keys activ
 on `(filter, page)` with an `AbortController` so unsaved settings inputs are never reset by
 list reloads, defaults uncertain resolution to **Mark as sent**, requires confirmation for
 **"Didn't go out — allow again?"**, shows `form_ready` rows as **"Open to complete"**
-with the apply link and notification status (`sent` / `pending` / `not configured` / `failed`),
-and clearly states that auto-apply does not open or submit web forms in v1.
+with the apply link and notification status (`sent` / `skipped` / `pending` / `not configured` /
+`failed`), and clearly states that auto-apply does not open or submit web forms in v1.

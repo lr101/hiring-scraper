@@ -330,12 +330,22 @@ def _load_candidates(session: Session, profile_id: int | None) -> list[Applicati
         return entry
 
     if profile_id is not None:
+        # Round 19 (item 8): live rows AND manually completed form rows (state='sent' in any mode)
+        # participate in candidate matching; dry-run email previews stay excluded.
         ledger_rows = session.scalars(
             select(AutoApplication)
             .where(
                 AutoApplication.profile_id == profile_id,
-                AutoApplication.mode == 'live',
-                AutoApplication.state.in_(('queued', 'preparing', 'ready', 'sending', 'sent', 'uncertain')),
+                or_(
+                    and_(
+                        AutoApplication.mode == 'live',
+                        AutoApplication.state.in_(('queued', 'preparing', 'ready', 'sending', 'sent', 'uncertain')),
+                    ),
+                    and_(
+                        AutoApplication.channel == 'form',
+                        AutoApplication.state == 'sent',
+                    ),
+                ),
             )
             .options(
                 joinedload(AutoApplication.job).joinedload(Job.employer_company),
@@ -345,7 +355,7 @@ def _load_candidates(session: Session, profile_id: int | None) -> list[Applicati
         ).unique().all()
 
         for row in ledger_rows:
-            if row.state == 'sent' and not auto_apply.ledger_row_company_is_active(session, profile_id, row):
+            if row.state == 'sent' and not auto_apply.sent_ledger_row_is_active(session, profile_id, row):
                 continue
             ts = row.sent_at or row.updated_at or row.created_at or epoch
             if row.job_id is not None:
@@ -547,13 +557,15 @@ def _match_exact_dsn_bounce(
 
 
 def _is_recorded_digest_notification(session: Session, parsed: ParsedEmail) -> bool:
-    """Round 18 (item 2): True ONLY when Message-ID exactly matches a recorded digest ID."""
-    raw_mid = (parsed.message_id or '').strip()
-    if not raw_mid:
+    """Round 18 (item 2) + Round 19 (item 7): True ONLY when the message had exactly one
+    Message-ID header whose whole value (stripped of surrounding whitespace) is ``<id>``
+    and equals a recorded digest ID."""
+    exact_mid = parsed.exact_message_id
+    if not exact_mid:
         return False
     return session.scalar(
         select(AutoApplyNotification.id)
-        .where(AutoApplyNotification.message_id == raw_mid)
+        .where(AutoApplyNotification.message_id == exact_mid)
         .limit(1)
     ) is not None
 
@@ -612,8 +624,13 @@ def match_email_to_application(
     all_reply_ids = sorted(set(irt_ids) | set(ref_ids))
 
     if all_reply_ids:
+        # Round 19 (item 8): live rows AND manually completed form rows (state='sent' in any mode)
+        # participate in reply-chain matching; dry-run email previews stay excluded.
         ledger_stmt = select(AutoApplication).where(
-            AutoApplication.mode == 'live',
+            or_(
+                AutoApplication.mode == 'live',
+                and_(AutoApplication.channel == 'form', AutoApplication.state == 'sent'),
+            ),
             AutoApplication.message_id.is_not(None),
             func.trim(AutoApplication.message_id).in_(all_reply_ids),
         )
@@ -1381,14 +1398,17 @@ def _retry_target_is_open(
     profile_id = profile.id if profile is not None else None
     if row.auto_application_id is not None:
         ledger = session.get(AutoApplication, row.auto_application_id)
-        if ledger is None or ledger.mode != 'live':
+        if ledger is None:
+            return False
+        is_manual_form_sent = ledger.channel == 'form' and ledger.state == 'sent'
+        if ledger.mode != 'live' and not is_manual_form_sent:
             return False
         if ledger.state not in ('queued', 'preparing', 'ready', 'sending', 'sent', 'uncertain'):
             return False
         if (
             ledger.state == 'sent'
             and profile_id is not None
-            and not auto_apply.ledger_row_company_is_active(session, profile_id, ledger)
+            and not auto_apply.sent_ledger_row_is_active(session, profile_id, ledger)
         ):
             return False
     if row.job_id is not None:

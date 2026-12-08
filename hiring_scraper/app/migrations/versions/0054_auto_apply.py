@@ -99,11 +99,11 @@ def upgrade() -> None:
         sa.Column('message_id', sa.String(512), nullable=True),
         sa.Column('documents', postgresql.JSONB(), nullable=False, server_default=sa.text("'{}'::jsonb")),
         sa.Column('log', postgresql.JSONB(), nullable=False, server_default=sa.text("'[]'::jsonb")),
-        sa.Column('screenshot', sa.LargeBinary(), nullable=True),
         sa.Column('created_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
         sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
         sa.Column('sent_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('notified_at', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('notify_skipped', sa.Boolean(), nullable=False, server_default=sa.text('false')),
         sa.Column('notify_attempts', sa.Integer(), nullable=False, server_default=sa.text('0')),
         sa.Column('notify_next_attempt_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('notify_claim_token', postgresql.UUID(as_uuid=False), nullable=True),
@@ -155,12 +155,42 @@ def upgrade() -> None:
     )
 
     op.create_table(
+        'auto_apply_send_receipts',
+        sa.Column('id', sa.Integer(), primary_key=True),
+        sa.Column('vacancy_key', sa.String(128), nullable=False, unique=True),
+        sa.Column('company_key', sa.Text(), nullable=True),
+        sa.Column('channel', sa.String(16), nullable=False),
+        sa.Column('first_attempt_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
+        sa.Column('auto_application_id', sa.Integer(),
+                  sa.ForeignKey('auto_applications.id', ondelete='SET NULL'), nullable=True),
+        sa.CheckConstraint("channel IN ('email', 'form')", name='ck_auto_apply_send_receipts_channel'),
+    )
+    op.create_index(
+        'ix_auto_apply_send_receipts_auto_application_id',
+        'auto_apply_send_receipts',
+        ['auto_application_id'],
+    )
+
+    op.create_table(
         'auto_apply_notifications',
         sa.Column('id', sa.Integer(), primary_key=True),
         sa.Column('message_id', sa.String(512), nullable=False, unique=True),
         sa.Column('sent_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
         sa.Column('row_count', sa.Integer(), nullable=False),
         sa.CheckConstraint('row_count >= 1', name='ck_auto_apply_notifications_row_count'),
+    )
+
+    op.create_table(
+        'auto_apply_notified_vacancies',
+        sa.Column('vacancy_key', sa.String(128), primary_key=True),
+        sa.Column('notified_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
+        sa.Column('notification_id', sa.Integer(),
+                  sa.ForeignKey('auto_apply_notifications.id', ondelete='SET NULL'), nullable=True),
+    )
+    op.create_index(
+        'ix_auto_apply_notified_vacancies_notification_id',
+        'auto_apply_notified_vacancies',
+        ['notification_id'],
     )
 
     op.create_table(
@@ -317,13 +347,14 @@ def upgrade() -> None:
 
     op.execute(
         'GRANT SELECT, INSERT, UPDATE, DELETE ON '
-        'auto_apply_settings, external_applications, auto_applications, auto_apply_notifications, '
-        'auto_apply_inbox_state, application_emails TO hiring_app'
+        'auto_apply_settings, external_applications, auto_applications, auto_apply_send_receipts, '
+        'auto_apply_notifications, auto_apply_notified_vacancies, auto_apply_inbox_state, '
+        'application_emails TO hiring_app'
     )
     op.execute(
         'GRANT USAGE, SELECT ON SEQUENCE '
-        'external_applications_id_seq, auto_applications_id_seq, auto_apply_notifications_id_seq, '
-        'application_emails_id_seq TO hiring_app'
+        'external_applications_id_seq, auto_applications_id_seq, auto_apply_send_receipts_id_seq, '
+        'auto_apply_notifications_id_seq, application_emails_id_seq TO hiring_app'
     )
 
 
@@ -343,7 +374,9 @@ def downgrade() -> None:
 
     op.drop_table('application_emails')
     op.drop_table('auto_apply_inbox_state')
+    op.drop_table('auto_apply_notified_vacancies')
     op.drop_table('auto_apply_notifications')
+    op.drop_table('auto_apply_send_receipts')
     op.drop_table('auto_applications')
     op.drop_table('external_applications')
     op.drop_table('auto_apply_settings')

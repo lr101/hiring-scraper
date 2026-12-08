@@ -804,7 +804,9 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 'auto_apply_settings',
                 'external_applications',
                 'auto_applications',
+                'auto_apply_send_receipts',
                 'auto_apply_notifications',
+                'auto_apply_notified_vacancies',
                 'auto_apply_inbox_state',
                 'application_emails',
             }
@@ -823,16 +825,27 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 self.assertTrue(orm_indexes.issubset(idx_names(table_name)), table_name)
 
             self.assertIn('rearmed_at', cols('auto_applications'))
+            self.assertNotIn('screenshot', cols('auto_applications'))
             self.assertIn('notified_at', cols('auto_applications'))
+            self.assertIn('notify_skipped', cols('auto_applications'))
             self.assertIn('notify_attempts', cols('auto_applications'))
             self.assertIn('notify_next_attempt_at', cols('auto_applications'))
             self.assertIn('notify_claim_token', cols('auto_applications'))
             self.assertIn('notify_claimed_at', cols('auto_applications'))
             self.assertEqual(
+                cols('auto_apply_send_receipts'),
+                {'id', 'vacancy_key', 'company_key', 'channel', 'first_attempt_at', 'auto_application_id'},
+            )
+            self.assertIn('auto_apply_send_receipts_vacancy_key_key', con_names('auto_apply_send_receipts'))
+            self.assertEqual(
                 cols('auto_apply_notifications'),
                 {'id', 'message_id', 'sent_at', 'row_count'},
             )
             self.assertIn('auto_apply_notifications_message_id_key', con_names('auto_apply_notifications'))
+            self.assertEqual(
+                cols('auto_apply_notified_vacancies'),
+                {'vacancy_key', 'notified_at', 'notification_id'},
+            )
             self.assertIn('send_attempted', idx_def('uq_auto_applications_live_vacancy') or '')
             live_sent_idx = idx_def('ix_auto_applications_live_sent') or ''
             self.assertIn('send_attempted', live_sent_idx)

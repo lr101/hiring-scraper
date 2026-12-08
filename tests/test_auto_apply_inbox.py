@@ -5210,6 +5210,207 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             self.assertEqual(match.job_id, job_b)
             self.assertNotEqual(match.auto_application_id, ledger_a)
 
+    # --- Round 19 regression tests (items 7 & 8) ----------------------------------
+
+    def test_r19_item7_digest_suppression_requires_exact_single_message_id_all_parse_paths(self):
+        from hiring_scraper.app.models import AutoApplyNotification
+        from hiring_scraper.auto_apply_inbox import FetchedRawEmail, parse_too_large_email
+
+        digest_id = '<radius-notify.r19-exact-1@fictional-mailbox.invalid>'
+        with self.factory.begin() as session:
+            session.add(AutoApplyNotification(
+                message_id=digest_id,
+                sent_at=utcnow(),
+                row_count=1,
+            ))
+
+        now = utcnow()
+        # 1. Exact single Message-ID (with surrounding whitespace) IS suppressed on both full and headers-only paths.
+        exact_raw = (
+            'From: radius@fictional-mailbox.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Radius: 1 application to complete\r\n'
+            'Date: Tue, 08 Dec 2026 12:00:00 +0000\r\n'
+            f'Message-ID:   {digest_id}  \r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            'Digest body.\r\n'
+        ).encode('utf-8')
+        parsed_full = parse_email_bytes(exact_raw, uid=7001, uidvalidity=9001, folder='INBOX')
+        self.assertEqual(parsed_full.exact_message_id, digest_id)
+        parsed_hdr = parse_too_large_email(
+            FetchedRawEmail(uid=7002, raw_bytes=None, size_bytes=9_000_000, too_large=True, header_bytes=exact_raw),
+            folder='INBOX', uidvalidity=9001, fallback_received_at=now,
+        )
+        self.assertEqual(parsed_hdr.exact_message_id, digest_id)
+        with self.factory.begin() as session:
+            self.assertEqual(self._ingest(session, [parsed_full, parsed_hdr]), [])
+
+        # 2. Malformed / duplicated / commented / extra-token / encoded / bare Message-ID headers
+        #    MUST NOT be suppressed on EITHER full parse OR headers-only parse!
+        bypass_headers = [
+            ('duplicate_first', f'Message-ID: {digest_id}\r\nMessage-ID: <extra@employer.invalid>\r\n'),
+            ('duplicate_second', f'Message-ID: <extra@employer.invalid>\r\nMessage-ID: {digest_id}\r\n'),
+            ('two_tokens', f'Message-ID: {digest_id} <extra@employer.invalid>\r\n'),
+            ('leading_comment', f'Message-ID: (comment) {digest_id}\r\n'),
+            ('trailing_comment', f'Message-ID: {digest_id} (comment)\r\n'),
+            ('trailing_text', f'Message-ID: {digest_id} trailing\r\n'),
+            ('encoded_word', 'Message-ID: =?utf-8?q?=3Cradius-notify.r19-exact-1@fictional-mailbox.invalid=3E?=\r\n'),
+            ('bare_no_brackets', 'Message-ID: radius-notify.r19-exact-1@fictional-mailbox.invalid\r\n'),
+        ]
+        uid_seq = 7100
+        for label, msgid_hdr in bypass_headers:
+            uid_seq += 1
+            raw = (
+                f'From: hr@{label}.invalid\r\n'
+                'To: applicant@fictional-mailbox.invalid\r\n'
+                f'Subject: Interview invitation ({label})\r\n'
+                'Date: Tue, 08 Dec 2026 12:05:00 +0000\r\n'
+                f'{msgid_hdr}'
+                'MIME-Version: 1.0\r\n'
+                'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+                f'We would like to invite you to an interview ({label}).\r\n'
+            ).encode('utf-8')
+            p_full = parse_email_bytes(raw, uid=uid_seq, uidvalidity=9001, folder='INBOX')
+            self.assertIsNone(p_full.exact_message_id, f'full parse must not accept {label}')
+            uid_seq += 1
+            p_hdr = parse_too_large_email(
+                FetchedRawEmail(uid=uid_seq, raw_bytes=None, size_bytes=9_000_000, too_large=True, header_bytes=raw),
+                folder='INBOX', uidvalidity=9001, fallback_received_at=now,
+            )
+            self.assertIsNone(p_hdr.exact_message_id, f'headers-only parse must not accept {label}')
+            with self.factory.begin() as session:
+                stored = self._ingest(session, [p_full, p_hdr])
+                self.assertEqual(len(stored), 2, f'{label} must NOT be suppressed on either parse path')
+
+    def test_r19_item8_manually_completed_form_threads_in_any_mode_while_dry_run_email_excluded(self):
+        # 1. Dry-run form_ready row that the user completes manually and marks as sent.
+        with self.factory.begin() as session:
+            _co_form, job_form = self._create_company_and_job(
+                session,
+                company_name='FormThread GmbH',
+                title='Backend Engineer',
+                url='https://formthread.de/apply/42',
+                domain='formthread.de',
+            )
+            form_ledger = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job_form.id,
+                vacancy_key=f'job:{job_form.id}',
+                company_keys=['formthread'],
+                channel='form',
+                target='https://formthread.de/apply/42',
+                mode='dry_run',
+                state='needs_manual',
+                reason='form_ready',
+                send_attempted=False,
+            )
+            # 2. Dry-run email preview (must stay excluded from candidates and reply-chain matching!).
+            _co_dry, job_dry_email = self._create_company_and_job(
+                session,
+                company_name='DryEmailPreview AG',
+                title='Data Engineer',
+                url='https://drypreview.de/jobs/99',
+                domain='drypreview.de',
+                app_email='jobs@drypreview.de',
+            )
+            dry_email_ledger = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job_dry_email.id,
+                vacancy_key=f'job:{job_dry_email.id}',
+                company_keys=['dryemailpreview'],
+                channel='email',
+                target='jobs@drypreview.de',
+                mode='dry_run',
+                state='dry_run_done',
+                send_attempted=False,
+                message_id='<dry-preview-99@fictional-mailbox.invalid>',
+            )
+            session.add_all([form_ledger, dry_email_ledger])
+            session.flush()
+            form_job_id, form_ledger_id = job_form.id, form_ledger.id
+            dry_email_ledger_id = dry_email_ledger.id
+
+        # User marks the dry_run form_ready row as sent.
+        with self.factory.begin() as session:
+            auto_apply.resolve_auto_application(session, form_ledger_id, resolution='sent')
+
+        # Employer acknowledgement from authenticated sender domain strongly matches the dry_run sent form row
+        # and records its confirmation Message-ID for reply-chain threading.
+        ack_msg_id = '<formthread-ack-42@formthread.de>'
+        ack_raw = (
+            'Authentication-Results: mx.fictional.invalid; dmarc=pass header.from=formthread.de\r\n'
+            'From: recruiting@formthread.de\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Eingangsbestätigung Backend Engineer\r\n'
+            'Date: Tue, 08 Dec 2026 12:00:00 +0000\r\n'
+            f'Message-ID: {ack_msg_id}\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            'Vielen Dank für Ihre Bewerbung. Wir haben Ihre Bewerbung erhalten.\r\n'
+        ).encode('utf-8')
+        with patch.dict(os.environ, {'RADIUS_APPLY_IMAP_AUTHSERV_ID': 'mx.fictional.invalid'}, clear=False):
+            parsed_ack = parse_email_bytes(ack_raw, uid=8001, uidvalidity=9002, folder='INBOX')
+            with self.factory.begin() as session:
+                stored_ack = self._ingest(session, [parsed_ack])
+                self.assertEqual(len(stored_ack), 1)
+                self.assertEqual(stored_ack[0].match_strength, 'strong')
+                self.assertEqual(stored_ack[0].auto_application_id, form_ledger_id)
+                self.assertEqual(stored_ack[0].job_id, form_job_id)
+                # Confirm the form row stays open for model retries as well.
+                profile = session.get(UserProfile, self.profile_id)
+                self.assertTrue(auto_apply_inbox._retry_target_is_open(session, profile, stored_ack[0]))
+                # Apply the acknowledgement effect (storing confirmation Message-ID on the form ledger row).
+                auto_apply_inbox.apply_email_effect(session, profile, stored_ack[0], utcnow(), force=True)
+
+        with self.factory() as session:
+            self.assertEqual(session.get(AutoApplication, form_ledger_id).message_id, ack_msg_id)
+
+        # Follow-up interview reply via In-Reply-To (from an agency/different domain) strongly matches
+        # the manually completed dry_run form row via reply_chain!
+        reply_raw = (
+            'From: coordinator@external-recruiter.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Re: Eingangsbestätigung Backend Engineer\r\n'
+            'Date: Tue, 08 Dec 2026 13:00:00 +0000\r\n'
+            'Message-ID: <formthread-interview-42@external-recruiter.invalid>\r\n'
+            f'In-Reply-To: {ack_msg_id}\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            'We would like to invite you to an interview next Tuesday.\r\n'
+        ).encode('utf-8')
+        parsed_reply = parse_email_bytes(reply_raw, uid=8002, uidvalidity=9002, folder='INBOX')
+        with self.factory.begin() as session:
+            match_reply = auto_apply_inbox.match_email_to_application(
+                session, self.profile_id, parsed_reply, kind='interview',
+            )
+            self.assertEqual(match_reply.match_strength, 'strong')
+            self.assertEqual(match_reply.matched_via, 'reply_chain')
+            self.assertEqual(match_reply.auto_application_id, form_ledger_id)
+            self.assertEqual(match_reply.job_id, form_job_id)
+
+        # Dry-run email preview MUST remain excluded from both reply-chain and candidate matching!
+        dry_reply_raw = (
+            'Authentication-Results: mx.fictional.invalid; dmarc=pass header.from=drypreview.de\r\n'
+            'From: hr@drypreview.de\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Re: Application: Data Engineer\r\n'
+            'Date: Tue, 08 Dec 2026 14:00:00 +0000\r\n'
+            'Message-ID: <drypreview-reply-99@drypreview.de>\r\n'
+            'In-Reply-To: <dry-preview-99@fictional-mailbox.invalid>\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            'Thank you for applying to DryEmailPreview AG.\r\n'
+        ).encode('utf-8')
+        with patch.dict(os.environ, {'RADIUS_APPLY_IMAP_AUTHSERV_ID': 'mx.fictional.invalid'}, clear=False):
+            parsed_dry = parse_email_bytes(dry_reply_raw, uid=8003, uidvalidity=9002, folder='INBOX')
+            with self.factory.begin() as session:
+                match_dry = auto_apply_inbox.match_email_to_application(
+                    session, self.profile_id, parsed_dry, kind='acknowledgement',
+                )
+                self.assertFalse(match_dry.matched)
+                self.assertNotEqual(match_dry.auto_application_id, dry_email_ledger_id)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -60,6 +60,8 @@ from hiring_scraper.app.models import (
     ApplicationMomentumEvent,
     AutoApplication,
     AutoApplyNotification,
+    AutoApplyNotifiedVacancy,
+    AutoApplySendReceipt,
     AutoApplySettings,
     Company,
     ExternalApplication,
@@ -104,6 +106,7 @@ _URL_IN_LOG_RE = re.compile(r'\b(?:https?|wss?)://[^\s<>"\')\]}]+', re.I)
 TRANSIENT_BLOCK_REASONS = frozenset({
     'daily_limit_reached',
     'sheet_not_imported',
+    'sheet_stale',
     'smtp_not_configured',
     'company_active_radius',
     'company_active_sheet',
@@ -112,6 +115,8 @@ TRANSIENT_BLOCK_REASONS = frozenset({
     'profile_match_stale',
     'job_match_dirty',
 })
+
+SHEET_STALE_MIN_AGE = timedelta(hours=6)
 
 ACTIVE_RADIUS_STATUSES = (
     'open', 'in_gots_hand', 'waiting_for_reply', 'automated_application', 'interview', 'accepted',
@@ -405,16 +410,32 @@ def notify_status() -> dict[str, Any]:
 
 
 def form_ready_notification_status(row: AutoApplication) -> str | None:
-    """Return notification status for a ``form_ready`` row: sent, pending, not_configured, or failed."""
+    """Return notification status for a ``form_ready`` row: sent, skipped, pending, not_configured, or failed."""
     if row.state != 'needs_manual' or row.reason != FORM_READY_REASON:
         return None
     if row.notified_at is not None:
-        return 'sent'
+        return 'skipped' if bool(getattr(row, 'notify_skipped', False)) else 'sent'
     if not notify_configured():
         return 'not_configured'
     if int(row.notify_attempts or 0) >= MAX_NOTIFY_ATTEMPTS:
         return 'failed'
     return 'pending'
+
+
+def sheet_is_stale(settings: AutoApplySettings, *, now: datetime | None = None) -> bool:
+    """True when a sheet URL is configured and never imported, latest attempt failed, or older than max(2*interval, 6h)."""
+    if not settings.sheet_url:
+        return False
+    if settings.sheet_last_import_at is None or settings.sheet_imported_url != settings.sheet_url:
+        return True
+    if settings.sheet_last_error:
+        return True
+    if settings.sheet_last_attempt_at is not None and settings.sheet_last_attempt_at > settings.sheet_last_import_at:
+        return True
+    current = now or utcnow()
+    interval = timedelta(minutes=max(5, int(settings.sheet_interval_minutes or 30)))
+    max_age = max(interval * 2, SHEET_STALE_MIN_AGE)
+    return (current - settings.sheet_last_import_at) > max_age
 
 
 # --- Settings helpers -------------------------------------------------------------
@@ -739,7 +760,7 @@ def resolve_channel(
     settings: AutoApplySettings,
     smtp_configured: bool,
 ) -> ChannelResolution:
-    """D2: Single unified channel resolver used at planning, preparing, form claim, and final authorisation."""
+    """D2: Single unified channel resolver used at planning, preparing, and final authorisation."""
     allowed = set(settings.channels or ())
     apply_url = (job.raw_metadata or {}).get('apply_url') or job.url
     if is_linkedin_url(job.url) or is_linkedin_url(apply_url):
@@ -875,21 +896,8 @@ def _vacancy_group_job_ids(session: Session, job_id: int) -> set[int]:
     return ids
 
 
-def ledger_row_company_is_active(session: Session, profile_id: int, row: AutoApplication) -> bool:
-    """D1: In-flight live rows block the company; ``sent`` rows block unless Journey stage is terminal.
-
-    Round 5 (2.5): an ``uncertain`` row, or a ``needs_manual`` row with ``send_attempted`` (other than an
-    exact bounce, which proves the mail never arrived), blocks its company until the applicant resolves it.
-    """
-    if row.mode != 'live':
-        return False
-    if row.state in IN_FLIGHT_LEDGER_STATUSES:
-        return True
-    if row.state == 'uncertain':
-        return True
-    if row.state == 'needs_manual':
-        # A bounce is a definite non-delivery, not an uncertain send: it releases the company.
-        return bool(row.send_attempted) and row.reason != 'bounced'
+def sent_ledger_row_is_active(session: Session, profile_id: int, row: AutoApplication) -> bool:
+    """True when a ``sent`` ledger row's Journey stage is not terminal (works across modes)."""
     if row.state != 'sent':
         return False
     if row.job_id is None:
@@ -910,6 +918,24 @@ def ledger_row_company_is_active(session: Session, profile_id: int, row: AutoApp
     if statuses and statuses.issubset(TERMINAL_STAGES):
         return False
     return True
+
+
+def ledger_row_company_is_active(session: Session, profile_id: int, row: AutoApplication) -> bool:
+    """D1: In-flight live rows block the company; ``sent`` rows block unless Journey stage is terminal.
+
+    Round 5 (2.5): an ``uncertain`` row, or a ``needs_manual`` row with ``send_attempted`` (other than an
+    exact bounce, which proves the mail never arrived), blocks its company until the applicant resolves it.
+    """
+    if row.mode != 'live':
+        return False
+    if row.state in IN_FLIGHT_LEDGER_STATUSES:
+        return True
+    if row.state == 'uncertain':
+        return True
+    if row.state == 'needs_manual':
+        # A bounce is a definite non-delivery, not an uncertain send: it releases the company.
+        return bool(row.send_attempted) and row.reason != 'bounced'
+    return sent_ledger_row_is_active(session, profile_id, row)
 
 
 def _row_inputs_changed(
@@ -938,6 +964,7 @@ def check_eligibility(
     ignore_ledger_id: int | None = None,
     require_smtp_for_live_email: bool = False,
     lock_job_applications: bool = False,
+    now: datetime | None = None,
 ) -> EligibilityResult:
     """Evaluate all eligibility rules. Re-run inside the ``sending`` authorisation transaction."""
     if not job.is_active:
@@ -1000,6 +1027,14 @@ def check_eligibility(
     ).limit(1))
     if tracked_exists is not None:
         return EligibilityResult(False, 'already_tracked')
+
+    # Round 19 (item 1): send receipts survive profile replacement and permanently refuse the vacancy.
+    if session.scalar(
+        select(AutoApplySendReceipt.id)
+        .where(AutoApplySendReceipt.vacancy_key.in_(sorted(all_vacancy_keys)))
+        .limit(1)
+    ) is not None:
+        return EligibilityResult(False, 'already_sent_receipt')
 
     # Live ledger rows in any non-skipped state OR with send_attempted=True block forever.
     live_ledger_stmt = select(AutoApplication.id).where(
@@ -1121,8 +1156,16 @@ def check_eligibility(
         )
     channel, target = channel_res.channel, channel_res.target
 
-    # Rule 5: Daily limit (live mode only).
-    if mode == 'live':
+    # Round 19 (item 2): a stale or failed sheet defers live email.
+    if mode == 'live' and channel == 'email' and sheet_is_stale(settings, now=now):
+        return EligibilityResult(
+            False, 'sheet_stale',
+            channel=channel, target=target, vacancy_key=vacancy_key,
+            company_keys=c_keys, score=match.match_score,
+        )
+
+    # Rule 5 / Round 19 (item 5): Daily limit applies only to the live email channel.
+    if mode == 'live' and channel == 'email':
         if live_sends_today(session, profile.id, ignore_ledger_id=ignore_ledger_id) >= settings.daily_limit:
             return EligibilityResult(False, 'daily_limit_reached')
 
@@ -2041,6 +2084,8 @@ def classify_smtp_error(error: BaseException) -> tuple[str, int | None]:
     """Map an SMTP/network exception to ``(category, numeric_smtp_code)``; never return server text."""
     if isinstance(error, _PreSendSmtpError):
         return error.category, error.code
+    if isinstance(error, _NotificationSmtpError):
+        return error.category, error.code
     if isinstance(error, smtplib.SMTPAuthenticationError):
         return 'auth_failed', _int_or_none(getattr(error, 'smtp_code', None))
     if isinstance(error, smtplib.SMTPRecipientsRefused):
@@ -2090,6 +2135,26 @@ class _PreSendSmtpError(Exception):
         self.category = category if category in SMTP_ERROR_CATEGORIES else 'connect_failed'
         self.code = _int_or_none(code)
         super().__init__(format_smtp_error(self.category, self.code))
+
+
+class _NotificationSmtpError(Exception):
+    """SMTP error during digest notification; ``ambiguous`` is True once DATA has started."""
+
+    def __init__(self, category: str = 'other', code: int | None = None, *, ambiguous: bool = False):
+        self.category = category if category in SMTP_ERROR_CATEGORIES else 'other'
+        self.code = _int_or_none(code)
+        self.ambiguous = bool(ambiguous)
+        super().__init__(format_smtp_error(self.category, self.code))
+
+
+class _NotificationTimeoutError(TimeoutError, _NotificationSmtpError):
+    """Timeout during digest notification, distinguishing pre-DATA vs post-DATA ambiguity."""
+
+    def __init__(self, *, ambiguous: bool = False):
+        TimeoutError.__init__(self, 'Notification SMTP total timeout exceeded.')
+        self.category = 'timeout'
+        self.code = None
+        self.ambiguous = bool(ambiguous)
 
 
 SMTP_RCPT_TO_COMMIT_MAX_SECONDS = 30.0
@@ -2306,6 +2371,7 @@ def _check_ready_email_row(
         ignore_ledger_id=row.id,
         require_smtp_for_live_email=True,
         lock_job_applications=True,
+        now=now,
     )
     if not check.eligible:
         if check.reason == 'daily_limit_reached':
@@ -2320,11 +2386,12 @@ def _check_ready_email_row(
             row.updated_at = now
             append_log(row, 'system', 'SMTP mailbox not configured; deferred.')
             return None, None, 'deferred'
-        if check.reason == 'sheet_not_imported':
-            row.next_attempt_at = now + timedelta(minutes=5)
+        if check.reason in ('sheet_not_imported', 'sheet_stale'):
+            row.reason = 'sheet_stale'
+            row.next_attempt_at = None
             row.claim_token = None
             row.updated_at = now
-            append_log(row, 'system', 'Configured sheet has not been imported yet; deferred.')
+            append_log(row, 'system', 'Configured sheet is missing, stale, or last import failed; deferred.')
             return None, None, 'deferred'
         row.state = 'skipped'
         row.reason = check.reason
@@ -2566,7 +2633,8 @@ def execute_email_application(
                 rset_before_close = True
                 return 'deferred'
 
-            # HARD INVARIANTS (Items 5 & 6): commit sending + send_attempted + claim_token + sending_started_at BEFORE DATA.
+            # HARD INVARIANTS (Items 5 & 6 + Round 19 item 1): commit sending + send_attempted +
+            # claim_token + sending_started_at + profile-independent send receipt BEFORE DATA.
             claim_token = str(uuid.uuid4())
             row.message_id = message_id
             row.state = 'sending'
@@ -2574,6 +2642,14 @@ def execute_email_application(
             row.claim_token = claim_token
             row.sending_started_at = now
             row.updated_at = now
+            company_key = row.company_keys[0] if row.company_keys else None
+            session.add(AutoApplySendReceipt(
+                vacancy_key=row.vacancy_key,
+                company_key=company_key,
+                channel=row.channel,
+                first_attempt_at=now,
+                auto_application_id=row.id,
+            ))
             append_log(row, 'system', f'Sending email to {row.target} (Message-ID {message_id}).')
             profile_id = row.profile_id
             job_id = row.job_id
@@ -2629,6 +2705,11 @@ def execute_email_application(
                         row.send_attempted = False
                         row.claim_token = None
                         row.sending_started_at = None
+                        session.execute(
+                            delete(AutoApplySendReceipt).where(
+                                AutoApplySendReceipt.auto_application_id == row.id
+                            )
+                        )
                         record_transient_failure(row, reason, fallback_state='ready')
                         return row.state
             # Either we failed before committing, or the commit never took effect on PostgreSQL:
@@ -2819,7 +2900,7 @@ def build_form_ready_notification_email(
     """Build a digest notification email (plain text + simple HTML) for ``form_ready`` rows.
 
     Includes only job title, company, match score, apply URL, and (when ``base_url`` is given)
-    a Radius link. Never includes filled form contents, CV text, or sheet notes.
+    a Radius link. Never includes CV text or sheet notes.
     """
     clean_from = _normalize_header_value(from_address)
     clean_to = _normalize_header_value(to_address)
@@ -2907,15 +2988,23 @@ def _smtp_send_notification(
     total_timeout: float = NOTIFY_SMTP_TOTAL_TIMEOUT_SECONDS,
     monotonic_fn=None,
 ) -> None:
-    """Connect, authenticate, and send a notification strictly to ``to_address`` within a hard total timeout."""
+    """Connect, authenticate, and send a notification strictly to ``to_address`` within a 60 s budget.
+
+    Round 19 (item 6):
+    - Before each SMTP command, set the socket timeout to the remaining budget; if none remains, stop.
+    - A 250 reply to DATA is delivered, even when it arrives after the budget elapsed.
+    - Any error after DATA started raises with ``ambiguous=True`` (retry later; duplicate is acceptable).
+    - Any error before DATA started raises with ``ambiguous=False`` (definite failure with backoff).
+    """
     mono = monotonic_fn or time.monotonic
     deadline = mono() + float(total_timeout)
     raw_message = message.as_bytes(policy=email_policy.SMTP)
+    data_started = False
 
     def _remaining() -> float:
         rem = deadline - mono()
         if rem <= 0:
-            raise TimeoutError('Notification SMTP total timeout exceeded.')
+            raise _NotificationTimeoutError(ambiguous=data_started)
         return rem
 
     def _bound_socket(server) -> None:
@@ -2953,13 +3042,22 @@ def _smtp_send_notification(
         if rcpt_code not in (250, 251):
             raise smtplib.SMTPRecipientsRefused({to_address: (rcpt_code, rcpt_resp)})
         _bound_socket(server)
+        data_started = True
         data_code, data_resp = server.data(raw_message)
         if data_code != 250:
             raise smtplib.SMTPDataError(data_code, data_resp)
-    except Exception as error:  # noqa: BLE001
-        if mono() >= deadline and not isinstance(error, (TimeoutError, socket.timeout)):
-            raise TimeoutError('Notification SMTP total timeout exceeded.') from error
+        # 250 reply to DATA is delivered, even when it arrives late.
+    except _NotificationSmtpError:
         raise
+    except Exception as error:  # noqa: BLE001
+        if (
+            isinstance(error, (TimeoutError, socket.timeout))
+            or _has_timeout_cause_or_context(error)
+            or mono() >= deadline
+        ):
+            raise _NotificationTimeoutError(ambiguous=data_started) from error
+        cat, code = classify_smtp_error(error)
+        raise _NotificationSmtpError(cat, code, ambiguous=data_started) from error
     finally:
         if server is not None:
             rem = deadline - mono()
@@ -2978,6 +3076,144 @@ def _smtp_send_notification(
                     pass
 
 
+def _should_skip_form_ready_reminder(
+    session: Session,
+    row: AutoApplication,
+    job: Job | None,
+    *,
+    all_vacancy_keys: set[str],
+    group_job_ids: set[int],
+    c_keys: tuple[str, ...],
+    seen_vacancy_keys: set[str],
+    lease_cutoff: datetime,
+    active_radius_company_keys_cache: dict[int, set[str]],
+) -> str | None:
+    """Round 19 (item 4): return skip reason if this ``form_ready`` row should not be reminded."""
+    # 1. Deduplicate by vacancy_key across modes: at most one reminder per vacancy ever.
+    if seen_vacancy_keys.intersection(all_vacancy_keys):
+        return 'duplicate_vacancy'
+    sorted_vkeys = sorted(all_vacancy_keys)
+    if session.scalar(
+        select(AutoApplyNotifiedVacancy.vacancy_key)
+        .where(AutoApplyNotifiedVacancy.vacancy_key.in_(sorted_vkeys))
+        .limit(1)
+    ) is not None:
+        return 'already_notified_vacancy'
+    other_notified = session.scalar(
+        select(AutoApplication.id)
+        .where(
+            AutoApplication.id != row.id,
+            AutoApplication.vacancy_key.in_(sorted_vkeys),
+            or_(
+                and_(
+                    AutoApplication.notified_at.is_not(None),
+                    AutoApplication.notify_skipped.is_(False),
+                ),
+                and_(
+                    AutoApplication.notified_at.is_(None),
+                    AutoApplication.notify_claim_token.is_not(None),
+                    AutoApplication.notify_claimed_at.is_not(None),
+                    AutoApplication.notify_claimed_at > lease_cutoff,
+                ),
+            ),
+        )
+        .limit(1)
+    )
+    if other_notified is not None:
+        return 'already_notified_vacancy'
+
+    # 2. Job now has a Journey application (status != 'new').
+    if group_job_ids:
+        has_journey = session.scalar(
+            select(JobApplication.id)
+            .where(
+                JobApplication.profile_id == row.profile_id,
+                JobApplication.job_id.in_(sorted(group_job_ids)),
+                JobApplication.status != 'new',
+            )
+            .limit(1)
+        ) is not None
+        if has_journey:
+            return 'already_tracked'
+
+    # 3. Job now has a sheet row.
+    sheet_role_conds = []
+    if group_job_ids:
+        sheet_role_conds.append(ExternalApplication.matched_job_id.in_(sorted(group_job_ids)))
+    if job is not None:
+        apply_url = (job.raw_metadata or {}).get('apply_url') or job.url
+        job_norm_urls = {
+            u for u in (normalize_url(job.url), normalize_url(apply_url), normalize_url(row.target)) if u
+        }
+        if job_norm_urls:
+            sheet_role_conds.append(ExternalApplication.url_key.in_(sorted(job_norm_urls)))
+        job_title_key = normalize_title(job.title)
+        if c_keys and job_title_key:
+            sheet_role_conds.append(and_(
+                ExternalApplication.company_keys.overlap(list(c_keys)),
+                ExternalApplication.title_key == job_title_key,
+            ))
+    elif row.target:
+        norm_target = normalize_url(row.target)
+        if norm_target:
+            sheet_role_conds.append(ExternalApplication.url_key == norm_target)
+    if sheet_role_conds and session.scalar(
+        select(ExternalApplication.id).where(or_(*sheet_role_conds)).limit(1)
+    ) is not None:
+        return 'in_sheet'
+
+    # 4. Active company block (Radius, sheet, or live ledger).
+    if c_keys:
+        c_key_set = set(c_keys)
+        radius_keys = active_radius_company_keys_cache.get(row.profile_id)
+        if radius_keys is None:
+            radius_keys = set()
+            active_apps = session.scalars(
+                select(JobApplication)
+                .where(
+                    JobApplication.profile_id == row.profile_id,
+                    JobApplication.status.in_(ACTIVE_RADIUS_STATUSES),
+                )
+                .options(
+                    joinedload(JobApplication.job).joinedload(Job.employer_company),
+                    joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
+                )
+            ).unique().all()
+            for app in active_apps:
+                if app.job is not None:
+                    radius_keys.update(job_company_keys(app.job))
+            active_radius_company_keys_cache[row.profile_id] = radius_keys
+        if c_key_set.intersection(radius_keys):
+            return 'company_active_radius'
+
+        active_sheet_company = session.scalar(
+            select(ExternalApplication.id)
+            .where(
+                ExternalApplication.status.in_(ACTIVE_SHEET_STATUSES),
+                ExternalApplication.company_keys.overlap(list(c_keys)),
+            )
+            .limit(1)
+        )
+        if active_sheet_company is not None:
+            return 'company_active_sheet'
+
+        active_ledger_rows = session.scalars(
+            select(AutoApplication)
+            .where(
+                AutoApplication.profile_id == row.profile_id,
+                AutoApplication.id != row.id,
+                AutoApplication.mode == 'live',
+                AutoApplication.state.in_(COMPANY_BLOCKING_LEDGER_STATUSES),
+                AutoApplication.company_keys.overlap(list(c_keys)),
+            )
+        ).all()
+        for ledger_row in active_ledger_rows:
+            if ledger_row_company_is_active(session, row.profile_id, ledger_row):
+                return 'company_active_ledger'
+
+    return None
+
+
 def send_form_ready_notifications_once(
     *,
     session_factory=None,
@@ -2989,10 +3225,15 @@ def send_form_ready_notifications_once(
 ) -> int:
     """Claim up to 20 un-notified ``form_ready`` rows with a fenced 15-minute lease and send one digest email.
 
-    Does not depend on ``RADIUS_AUTO_APPLY_LIVE``; requires only ``RADIUS_AUTO_APPLY_NOTIFY_TO`` and SMTP.
-    Records the generated digest ``Message-ID`` in ``auto_apply_notifications`` so the inbox ignores
-    only our own digests. Finalisation updates only rows whose ``notify_claim_token`` still matches,
-    clears the claim token, and measures failure backoff from the time of failure.
+    Round 19:
+    - Requires the master switch (``settings.enabled``), plus ``RADIUS_AUTO_APPLY_NOTIFY_TO`` and SMTP.
+      Does NOT require live mode or ``RADIUS_AUTO_APPLY_LIVE``.
+    - At claim time, skips rows whose job now has a Journey application, a sheet row, or an active
+      company block, and deduplicates by ``vacancy_key`` across modes (one reminder per vacancy ever).
+    - Records the generated digest ``Message-ID`` in ``auto_apply_notifications`` so the inbox ignores
+      only our own digests. Pre-DATA errors are definite failures with backoff; post-DATA errors are
+      ambiguous and retried later (keeping the digest ID recorded); a 250 reply to DATA is delivered
+      even if it arrives late.
     """
     to_address = notify_to_address(log_invalid=True)
     if to_address is None:
@@ -3013,8 +3254,14 @@ def send_form_ready_notifications_once(
     limit = max(1, min(int(batch_limit), NOTIFY_BATCH_LIMIT))
     domain = cfg.from_address.rsplit('@', 1)[-1]
     digest_message_id = f'<radius-notify.{uuid.uuid4()}@{domain}>'
+    claimed_vacancy_keys: dict[int, set[str]] = {}
 
     with factory.begin() as session:
+        acquire_authorise_lock(session)
+        settings = session.get(AutoApplySettings, 1)
+        if settings is None or not settings.enabled:
+            return 0
+
         rows = session.scalars(
             select(AutoApplication)
             .where(
@@ -3054,9 +3301,44 @@ def send_form_ready_notifications_once(
 
         claimed_ids: list[int] = []
         items: list[dict[str, Any]] = []
+        seen_vacancy_keys: set[str] = set()
+        active_radius_company_keys_cache: dict[int, set[str]] = {}
+
         for row in rows:
-            claimed_ids.append(int(row.id))
             job = jobs_by_id.get(int(row.job_id)) if row.job_id is not None else None
+            if job is not None:
+                canonical_vk, group_job_ids, all_vkeys = _vacancy_group_scope(session, job)
+                all_vkeys = set(all_vkeys) | {row.vacancy_key}
+                c_keys = tuple(sorted(set(row.company_keys or ()) | set(job_company_keys(job))))
+            else:
+                canonical_vk = row.vacancy_key
+                group_job_ids = set()
+                all_vkeys = {row.vacancy_key}
+                c_keys = tuple(sorted(set(row.company_keys or ())))
+
+            skip_reason = _should_skip_form_ready_reminder(
+                session,
+                row,
+                job,
+                all_vacancy_keys=all_vkeys,
+                group_job_ids=group_job_ids,
+                c_keys=c_keys,
+                seen_vacancy_keys=seen_vacancy_keys,
+                lease_cutoff=lease_cutoff,
+                active_radius_company_keys_cache=active_radius_company_keys_cache,
+            )
+            if skip_reason is not None:
+                row.notified_at = claimed_at
+                row.notify_skipped = True
+                row.notify_next_attempt_at = None
+                row.notify_claim_token = None
+                row.notify_claimed_at = None
+                append_log(row, 'system', f'Skipped form-ready reminder at claim time ({skip_reason}).')
+                continue
+
+            seen_vacancy_keys.update(all_vkeys)
+            claimed_ids.append(int(row.id))
+            claimed_vacancy_keys[int(row.id)] = {row.vacancy_key, canonical_vk}
             title = (job.title if job is not None and job.title else None) or (
                 f'Job #{row.job_id}' if row.job_id is not None else row.vacancy_key
             )
@@ -3083,6 +3365,9 @@ def send_form_ready_notifications_once(
             row.notify_claim_token = claim_token
             row.notify_claimed_at = claimed_at
 
+        if not claimed_ids:
+            return 0
+
         message = build_form_ready_notification_email(
             from_address=cfg.from_address,
             to_address=to_address,
@@ -3102,6 +3387,7 @@ def send_form_ready_notifications_once(
             _smtp_send_notification(cfg, message, to_address, monotonic_fn=monotonic_fn)
     except Exception as error:  # noqa: BLE001
         failed_at = _current_time()
+        ambiguous = bool(isinstance(error, _NotificationSmtpError) and error.ambiguous)
         category, code = classify_smtp_error(error)
         safe_err = format_smtp_error(category, code)
         gave_up = False
@@ -3126,8 +3412,15 @@ def send_form_ready_notifications_once(
                 else:
                     delay = NOTIFY_RETRY_BACKOFF[min(row.notify_attempts - 1, len(NOTIFY_RETRY_BACKOFF) - 1)]
                     row.notify_next_attempt_at = failed_at + delay
+            if not ambiguous:
+                # Proven pre-DATA failure: this digest Message-ID was never transmitted.
+                session.execute(
+                    delete(AutoApplyNotification).where(AutoApplyNotification.message_id == digest_message_id)
+                )
         if gave_up:
             LOG.warning('form_ready_notify_gave_up (%s)', safe_err)
+        elif ambiguous:
+            LOG.warning('form_ready_notify_ambiguous (%s)', safe_err)
         else:
             LOG.warning('form_ready_notify_failed (%s)', safe_err)
         return 0
@@ -3146,6 +3439,7 @@ def send_form_ready_notifications_once(
         ).all()
         for row in sent_rows:
             row.notified_at = sent_at
+            row.notify_skipped = False
             row.notify_next_attempt_at = None
             row.notify_claim_token = None
             row.notify_claimed_at = None
@@ -3155,6 +3449,17 @@ def send_form_ready_notifications_once(
             )
             if notif is not None:
                 notif.sent_at = sent_at
+            notif_id = notif.id if notif is not None else None
+            insert = dialect_insert(session)
+            vkeys_to_mark: set[str] = set()
+            for row in sent_rows:
+                vkeys_to_mark.update(claimed_vacancy_keys.get(int(row.id), {row.vacancy_key}))
+            for vkey in sorted(vkeys_to_mark):
+                session.execute(
+                    insert(AutoApplyNotifiedVacancy)
+                    .values(vacancy_key=vkey, notified_at=sent_at, notification_id=notif_id)
+                    .on_conflict_do_nothing(index_elements=['vacancy_key'])
+                )
     return len(sent_rows)
 
 
@@ -3179,7 +3484,7 @@ def reconcile_sending_once(*, session_factory=None, now: datetime | None = None)
         for row in rows:
             row.state = 'uncertain'
             row.claim_token = None
-            row.reason = 'Sending lease expired (>45 min); verify in mailbox or employer portal before taking action.'
+            row.reason = 'Sending lease expired (>45 min); verify in your mailbox before taking action.'
             row.updated_at = current
             append_log(row, 'system', 'Recovered stale sending row (>45 min); marked uncertain (never auto-retried).')
         return len(rows)
@@ -3287,12 +3592,19 @@ def plan_candidates_once(*, session_factory=None) -> int:
 
         run_mode = effective_mode(settings.mode)
         settings_version = int(settings.settings_version or 1)
-        in_flight = int(session.scalar(select(func.count()).select_from(AutoApplication).where(
+        in_flight_total = int(session.scalar(select(func.count()).select_from(AutoApplication).where(
             AutoApplication.profile_id == profile.id,
             AutoApplication.mode == run_mode,
             AutoApplication.state.in_(IN_FLIGHT_LEDGER_STATUSES),
         )) or 0)
-        budget = max(0, min(settings.daily_limit, MAX_QUEUED_BATCH) - in_flight)
+        in_flight_email = int(session.scalar(select(func.count()).select_from(AutoApplication).where(
+            AutoApplication.profile_id == profile.id,
+            AutoApplication.mode == run_mode,
+            AutoApplication.channel == 'email',
+            AutoApplication.state.in_(IN_FLIGHT_LEDGER_STATUSES),
+        )) or 0)
+        total_budget = max(0, MAX_QUEUED_BATCH - in_flight_total)
+        email_budget = max(0, min(settings.daily_limit, MAX_QUEUED_BATCH) - in_flight_email)
 
         cursor: tuple[int, int] | None = None
         if settings.planner_cursor_score is not None and settings.planner_cursor_job_id is not None:
@@ -3394,9 +3706,11 @@ def plan_candidates_once(*, session_factory=None) -> int:
                 # are NOT persisted.
                 continue
 
-            if budget <= 0:
+            if total_budget <= 0:
                 # Stop advancing cursor before eligible jobs we did not have budget to queue.
                 break
+            if result.channel == 'email' and email_budget <= 0:
+                continue
             last_evaluated = (match_score, job.id)
             try:
                 with session.begin_nested():
@@ -3420,7 +3734,9 @@ def plan_candidates_once(*, session_factory=None) -> int:
                     session.add(row)
                     session.flush()
                 planned += 1
-                budget -= 1
+                total_budget -= 1
+                if result.channel == 'email':
+                    email_budget -= 1
             except IntegrityError:
                 # Unique partial index prevented a duplicate live row.
                 continue
@@ -3488,7 +3804,7 @@ def advance_preparing_once(*, session_factory=None) -> int:
                     row.reason = check.reason
                     if check.reason == 'daily_limit_reached':
                         row.next_attempt_at = _next_utc_midnight(now)
-                    elif check.reason == 'sheet_not_imported':
+                    elif check.reason in ('sheet_not_imported', 'sheet_stale'):
                         row.next_attempt_at = now + timedelta(minutes=5)
                     else:
                         row.next_attempt_at = now + timedelta(minutes=15)
@@ -3589,8 +3905,11 @@ def resolve_auto_application(
         row.claim_token = None
         row.updated_at = now
         if confirm_not_sent:
-            # D4: Explicit "allow again" clears send_attempted and sets rearmed_at > last attempt.
+            # D4: Explicit "allow again" clears send_attempted, removes its receipt, and sets rearmed_at > last attempt.
             row.send_attempted = False
+            session.execute(
+                delete(AutoApplySendReceipt).where(AutoApplySendReceipt.auto_application_id == row.id)
+            )
             attempt_times = [dt for dt in (row.sending_started_at, row.sent_at, row.created_at) if dt is not None]
             last_attempt = max(attempt_times) if attempt_times else now
             row.rearmed_at = max(now, last_attempt + timedelta(microseconds=1))
@@ -3606,7 +3925,7 @@ def resolve_auto_application(
     return row
 
 
-def auto_application_json(row: AutoApplication, *, has_screenshot: bool = False) -> dict[str, Any]:
+def auto_application_json(row: AutoApplication) -> dict[str, Any]:
     job = row.job
     return {
         'id': row.id,
@@ -3629,11 +3948,11 @@ def auto_application_json(row: AutoApplication, *, has_screenshot: bool = False)
         'message_id': row.message_id,
         'documents': row.documents or {},
         'log': list(row.log or []),
-        'has_screenshot': bool(has_screenshot),
         'created_at': row.created_at.isoformat(),
         'updated_at': row.updated_at.isoformat(),
         'sent_at': row.sent_at.isoformat() if row.sent_at else None,
         'notified_at': row.notified_at.isoformat() if row.notified_at else None,
+        'notify_skipped': bool(getattr(row, 'notify_skipped', False)),
         'notify_attempts': int(row.notify_attempts or 0),
         'notification_status': form_ready_notification_status(row),
     }

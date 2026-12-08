@@ -201,8 +201,8 @@ def list_auto_applications(
         filters.append(AutoApplication.mode == mode)
 
     total = int(session.scalar(select(func.count()).select_from(AutoApplication).where(*filters)) or 0)
-    rows = session.execute(
-        select(AutoApplication, AutoApplication.screenshot.is_not(None))
+    rows = session.scalars(
+        select(AutoApplication)
         .where(*filters)
         .options(
             joinedload(AutoApplication.job).joinedload(Job.employer_company),
@@ -214,12 +214,12 @@ def list_auto_applications(
     ).unique().all()
     by_auto, by_job = auto_apply_inbox.timeline_emails_for_applications(
         session,
-        auto_application_ids=[row.id for row, _ in rows],
-        job_ids=[row.job_id for row, _ in rows if row.job_id is not None],
+        auto_application_ids=[row.id for row in rows],
+        job_ids=[row.job_id for row in rows if row.job_id is not None],
     )
     items = []
-    for row, has_shot in rows:
-        item = auto_apply.auto_application_json(row, has_screenshot=bool(has_shot))
+    for row in rows:
+        item = auto_apply.auto_application_json(row)
         seen_ids: set[int] = set()
         timeline = []
         for entry in [*(by_auto.get(row.id) or ()), *(by_job.get(row.job_id) or () if row.job_id is not None else ())]:
@@ -230,14 +230,6 @@ def list_auto_applications(
         item['emails'] = timeline
         items.append(item)
     return {'items': items, 'total': total, 'offset': offset, 'limit': limit}
-
-
-@router.get('/applications/{ledger_id}/screenshot')
-def get_auto_application_screenshot(ledger_id: int, session: Session = Depends(get_session)) -> Response:
-    data = session.scalar(select(AutoApplication.screenshot).where(AutoApplication.id == ledger_id))
-    if not data:
-        raise HTTPException(404, 'No screenshot is available for this application.')
-    return Response(content=bytes(data), media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
 
 
 @router.post('/applications/{ledger_id}/resolve')
@@ -254,15 +246,15 @@ def resolve_auto_application(
         confirm_not_sent=payload.confirm_not_sent,
     )
     session.commit()
-    loaded = session.execute(
-        select(AutoApplication, AutoApplication.screenshot.is_not(None))
+    loaded = session.scalars(
+        select(AutoApplication)
         .where(AutoApplication.id == row.id)
         .options(
             joinedload(AutoApplication.job).joinedload(Job.employer_company),
             joinedload(AutoApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
         )
     ).unique().one()
-    return auto_apply.auto_application_json(loaded[0], has_screenshot=bool(loaded[1]))
+    return auto_apply.auto_application_json(loaded)
 
 
 @router.get('/external')

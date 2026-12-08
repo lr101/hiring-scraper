@@ -1156,17 +1156,34 @@ class AutoApplication(Base):
     message_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
     documents: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     log: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
-    screenshot: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notify_skipped: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     notify_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text('0'))
     notify_next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notify_claim_token: Mapped[str | None] = mapped_column(UUID(as_uuid=False), nullable=True)
     notify_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     job: Mapped[Job | None] = relationship()
+
+
+class AutoApplySendReceipt(Base):
+    """Profile-independent send receipt written in the authorising commit so never-apply-twice survives profile replacement."""
+    __tablename__ = 'auto_apply_send_receipts'
+    __table_args__ = (
+        CheckConstraint("channel IN ('email', 'form')", name='ck_auto_apply_send_receipts_channel'),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    vacancy_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    company_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    channel: Mapped[str] = mapped_column(String(16), nullable=False)
+    first_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    auto_application_id: Mapped[int | None] = mapped_column(
+        ForeignKey('auto_applications.id', ondelete='SET NULL'), nullable=True, index=True,
+    )
 
 
 class AutoApplyNotification(Base):
@@ -1180,6 +1197,17 @@ class AutoApplyNotification(Base):
     message_id: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     row_count: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class AutoApplyNotifiedVacancy(Base):
+    """Per-vacancy marker ensuring at most one form-ready reminder per vacancy across modes."""
+    __tablename__ = 'auto_apply_notified_vacancies'
+
+    vacancy_key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    notified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    notification_id: Mapped[int | None] = mapped_column(
+        ForeignKey('auto_apply_notifications.id', ondelete='SET NULL'), nullable=True, index=True,
+    )
 
 
 class AutoApplyInboxState(Base):

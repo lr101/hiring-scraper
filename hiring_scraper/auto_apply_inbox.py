@@ -158,6 +158,8 @@ _JOB_BOARD_DOMAINS = frozenset({
 _PUBLIC_OR_BOARD_DOMAINS = _GENERIC_EMAIL_DOMAINS | _JOB_BOARD_DOMAINS
 
 _MSGID_TOKEN_RE = re.compile(r'<[^<>\s]+>')
+# Round 19 (item 7): exact single Message-ID value (stripped of surrounding whitespace) for digest suppression.
+_EXACT_MSGID_RE = re.compile(r'^<[^<>\s\x00-\x1f\x7f]+>$')
 _EMAIL_ADDR_RE = re.compile(r'[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}', re.I)
 _DSN_STATUS_RE = re.compile(r'^([245])\.\d{1,3}\.\d{1,3}$')
 # Round 5 (5.4): ``rfc822;`` plus exactly one addr-spec, angle brackets balanced if present.
@@ -504,6 +506,8 @@ class ParsedEmail:
     sender_authenticated: bool = False
     # Round 8 (3): all parent Message-IDs parsed from every In-Reply-To header (not just the first).
     in_reply_to_ids: tuple[str, ...] = ()
+    # Round 19 (item 7): exact single Message-ID header value (<id>), or None if missing/multiple/extra text.
+    exact_message_id: str | None = None
 
 
 # --- IMAP env configuration & error categories (never logged or returned) ---------
@@ -1186,6 +1190,21 @@ def html_to_text(html: str) -> tuple[str, list[str]]:
         # markup, which could still hold quoted history.
         return parser.text_lines(), parser.links
     return parser.text_lines(), parser.links
+
+
+def _extract_exact_single_message_id(raw_hdr_msg: Message) -> str | None:
+    """Round 19 (item 7): return ``<id>`` only if the message has exactly one ``Message-ID`` header
+    whose whole undecoded value, stripped of surrounding whitespace, is exactly ``<id>``."""
+    values = raw_hdr_msg.get_all('Message-ID')
+    if values is None or len(values) != 1:
+        return None
+    raw_val = _raw_compat32_header_value(values[0])
+    stripped = raw_val.strip(' \t\r\n')
+    if not stripped or len(stripped) > 512:
+        return None
+    if not _EXACT_MSGID_RE.fullmatch(stripped):
+        return None
+    return stripped
 
 
 def normalize_message_id(value: str | None) -> str | None:
@@ -2226,15 +2245,18 @@ def parse_email_bytes(
         digest = hashlib.sha256(raw_bytes[:4096]).hexdigest()[:24]
         raw_msgid = f'<generated-{uidvalidity or 0}-{uid or 0}-{digest}@radius.invalid>'
 
-    # Round 10 (R9-I3): read In-Reply-To and References from raw undecoded compat32 headers
-    # (no RFC 2047 decoding) before stripping comments and extracting <msg-id> tokens.
+    # Round 10 (R9-I3) + Round 19 (item 7): read In-Reply-To, References, and exact single Message-ID
+    # from raw undecoded compat32 headers (no RFC 2047 decoding).
+    exact_message_id: str | None = None
     try:
         raw_hdr_msg = BytesParser(policy=policy.compat32).parsebytes(raw_bytes, headersonly=True)
         raw_irt_values = [_raw_compat32_header_value(v) for v in (raw_hdr_msg.get_all('In-Reply-To') or ())]
         raw_ref_values = [_raw_compat32_header_value(v) for v in (raw_hdr_msg.get_all('References') or ())]
+        exact_message_id = _extract_exact_single_message_id(raw_hdr_msg)
     except Exception:  # noqa: BLE001
         raw_irt_values = []
         raw_ref_values = []
+        exact_message_id = None
     in_reply_to_ids = tuple(_parse_msgid_headers(raw_irt_values))
     in_reply_to = in_reply_to_ids[0] if in_reply_to_ids else None
     references = _parse_msgid_headers(raw_ref_values)
@@ -2366,6 +2388,7 @@ def parse_email_bytes(
         calendar_text=calendar.text if calendar is not None else '',
         calendar_events=calendar.events if calendar is not None else (),
         sender_authenticated=_authentication_results_pass(msg, from_domain),
+        exact_message_id=exact_message_id,
     )
 
 
@@ -2387,8 +2410,14 @@ def parse_too_large_email(
     from_domain = ''
     subject = ''
     raw_msgid = None
+    exact_message_id: str | None = None
 
     if fetched.header_bytes:
+        try:
+            raw_hdr_msg = BytesParser(policy=policy.compat32).parsebytes(fetched.header_bytes, headersonly=True)
+            exact_message_id = _extract_exact_single_message_id(raw_hdr_msg)
+        except Exception:  # noqa: BLE001
+            exact_message_id = None
         try:
             hdr = BytesParser(policy=policy.default).parsebytes(fetched.header_bytes)
             raw_msgid = normalize_message_id(clean_persisted_text(_safe_header_str(hdr, 'Message-ID')))
@@ -2432,6 +2461,7 @@ def parse_too_large_email(
         dsn_failed_recipients=(),
         kind_override=kind,
         needs_review_reason=reason,
+        exact_message_id=exact_message_id,
     )
 
 

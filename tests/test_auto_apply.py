@@ -33,6 +33,8 @@ from hiring_scraper.app.models import (
     ApplicationMomentumEvent,
     AutoApplication,
     AutoApplyNotification,
+    AutoApplyNotifiedVacancy,
+    AutoApplySendReceipt,
     AutoApplySettings,
     Company,
     ExternalApplication,
@@ -789,7 +791,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             session.rollback()
             self.assertEqual(check(j_live_blocked, mode='live').reason, 'already_in_live_ledger')
 
-        # 11. Daily limit (live mode only; counts only email rows with send_attempted=True)
+        # 11. Daily limit (live email channel only; form jobs are never deferred by quota)
         with self.factory.begin() as session:
             for idx in range(2):
                 session.add(AutoApplication(
@@ -797,13 +799,23 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                     company_keys=[f'other{idx}'], channel='email', target=f'hr{idx}@other.de',
                     mode='live', state='sent', send_attempted=True, sent_at=utcnow(),
                 ))
-        with self.factory() as session:
+        smtp_env = {
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_FROM': 'applicant@my-domain.de',
+        }
+        with patch.dict(os.environ, smtp_env, clear=False), self.factory() as session:
             profile = session.get(UserProfile, self.profile_id)
             settings = session.get(AutoApplySettings, 1)
-            job = session.get(Job, j_ok)
-            _ = job.employer_company, job.feed.company, job.locations
-            self.assertEqual(auto_apply.check_eligibility(session, profile, job, settings, mode='live').reason, 'daily_limit_reached')
-            self.assertTrue(auto_apply.check_eligibility(session, profile, job, settings, mode='dry_run').eligible)
+            job_email = session.get(Job, j_ok)
+            _ = job_email.employer_company, job_email.feed.company, job_email.locations
+            self.assertEqual(auto_apply.check_eligibility(session, profile, job_email, settings, mode='live').reason, 'daily_limit_reached')
+            self.assertTrue(auto_apply.check_eligibility(session, profile, job_email, settings, mode='dry_run').eligible)
+            # Form channel is never deferred by the email daily limit.
+            job_form = session.get(Job, j_nordlicht)
+            _ = job_form.employer_company, job_form.feed.company, job_form.locations
+            res_form = auto_apply.check_eligibility(session, profile, job_form, settings, mode='live')
+            self.assertTrue(res_form.eligible, res_form.reason)
+            self.assertEqual(res_form.channel, 'form')
 
     # --- Never-twice, crash -> uncertain, dry-run never sends, recheck in sending ---
 
@@ -3902,8 +3914,17 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertNotIn(notify_addr, apps_before.text)
             self.assertEqual(apps_before.json()['items'][0]['notification_status'], 'pending')
 
-            # Cycle 1 via auto_apply_worker.run_cycle (even with enabled=False and LIVE=0!): batches 20.
+            # Round 19 (item 3): with enabled=False, run_cycle MUST NOT send any digest!
             state = {'reconciled': True, 'next_send_at': 0.0}
+            auto_apply_worker.run_cycle(
+                state,
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, msg: sent_messages.append(msg),
+            )
+            self.assertEqual(sent_messages, [])
+
+            # Turn on master switch in dry_run mode (LIVE=0): reminders now send and batch at 20.
+            self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
             auto_apply_worker.run_cycle(
                 state,
                 session_factory=self.factory,
@@ -3966,6 +3987,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertIsNotNone(apps_after.json()['items'][0]['notified_at'])
 
     def test_r17_digest_retry_backoff_and_failure_never_affects_row_state(self):
+        self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
         job_id = self._add_job(
             company_name='Walder Energy',
             title='Grid Engineer',
@@ -4070,6 +4092,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         self.assertNotIn('applicant@alerts.example.org', joined_logs)
 
     def test_r17_notify_to_unset_or_malformed_sends_nothing_and_never_logs_value(self):
+        self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
         job_id = self._add_job(
             company_name='SilentCo',
             title='Platform Lead',
@@ -4142,6 +4165,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         self.assertEqual(sent_calls, [])
 
     def test_r17_digest_recipient_is_never_an_employer(self):
+        self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
         employer_email = 'jobs@employer-alpha.example.org'
         notify_addr = 'applicant@alerts.example.org'
         job_id = self._add_job(
@@ -4371,6 +4395,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertEqual(rows[1].kind, 'interview')
 
     def test_r18_item3_expired_lease_reclaimed_and_late_finalisation_changes_nothing(self):
+        self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
         job_id = self._add_job(
             company_name='LeaseCo',
             title='Backend Engineer',
@@ -4722,6 +4747,857 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertEqual(put_resp.json()['smtp'], {'configured': True})
             self.assertNotIn('sender-secret@my-domain.de', put_resp.text)
             self.assertNotIn('notify-secret@my-domain.de', put_resp.text)
+
+    # --- Round 19 regression tests ------------------------------------------------
+
+    def test_r19_item1_send_receipts_survive_profile_replacement(self):
+        self._enable_settings(enabled=True, mode='live', channels=['email'], daily_limit=5)
+        job_id = self._add_job(
+            company_name='ReceiptSolar GmbH',
+            title='Platform Engineer',
+            url='https://receiptsolar.example.org/jobs/1',
+            score=76,
+            description='Please send your application to jobs@receiptsolar.de.',
+            application_email='jobs@receiptsolar.de',
+        )
+        self._add_ready_docs(job_id, language='en')
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job_id,
+                vacancy_key=f'job:{job_id}',
+                company_keys=['receiptsolar'],
+                channel='email',
+                target='jobs@receiptsolar.de',
+                mode='live',
+                state='ready',
+                planned_score=76,
+                settings_version=1,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+        with self.factory.begin() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            job = session.get(Job, job_id)
+            row = session.get(AutoApplication, ledger_id)
+            auto_apply.advance_documents(session, profile, job, row)
+
+        sent = []
+        smtp_env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_FROM': 'applicant@my-domain.de',
+        }
+        with patch.dict(os.environ, smtp_env, clear=False):
+            outcome = auto_apply.execute_email_application(
+                ledger_id,
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, msg: sent.append(msg),
+            )
+        self.assertEqual(outcome, 'sent')
+        self.assertEqual(len(sent), 1)
+
+        # Receipt exists in auto_apply_send_receipts linked to ledger_id.
+        with self.factory() as session:
+            receipt = session.scalar(
+                select(AutoApplySendReceipt).where(AutoApplySendReceipt.vacancy_key == f'job:{job_id}')
+            )
+            self.assertIsNotNone(receipt)
+            self.assertEqual(receipt.company_key, 'receiptsolar')
+            self.assertEqual(receipt.channel, 'email')
+            self.assertEqual(receipt.auto_application_id, ledger_id)
+            self.assertIsNotNone(receipt.first_attempt_at)
+
+        # Replace the profile completely (CASCADE deletes auto_applications, SET NULL preserves receipt!).
+        with self.factory.begin() as session:
+            old_profile = session.get(UserProfile, self.profile_id)
+            session.delete(old_profile)
+            session.flush()
+            new_profile = UserProfile(
+                name='Replacement Fictional Profile',
+                preferences={'application_details': {'first_name': 'Grace', 'last_name': 'Hopper'}},
+            )
+            session.add(new_profile)
+            session.flush()
+            new_profile_id = new_profile.id
+            session.add(ProfileCV(
+                profile_id=new_profile_id,
+                filename='cv.tex',
+                content_type='text/plain',
+                size_bytes=10,
+                data=b'cv',
+                variants={'en': {'document': _cv_doc('en')}, 'de': {'document': _cv_doc('de')}},
+                extracted_text='Platform Engineer',
+            ))
+            session.flush()
+            new_profile.match_index_version = job_search._profile_index_version(new_profile)
+            session.add(ProfileJobMatch(
+                profile_id=new_profile_id,
+                job_id=job_id,
+                match_score=76,
+                match_tier='good',
+                match_uncertain=False,
+                explanation={},
+                score_version=current_score_version(),
+            ))
+        self.profile_id = new_profile_id
+        self._add_ready_docs(job_id, language='en')
+
+        with self.factory() as session:
+            # Old auto_application was cascaded away, but receipt survived with auto_application_id=NULL.
+            self.assertIsNone(session.get(AutoApplication, ledger_id))
+            receipt = session.scalar(
+                select(AutoApplySendReceipt).where(AutoApplySendReceipt.vacancy_key == f'job:{job_id}')
+            )
+            self.assertIsNotNone(receipt)
+            self.assertIsNone(receipt.auto_application_id)
+
+            # Eligibility refuses the vacancy for the replacement profile.
+            profile = session.get(UserProfile, new_profile_id)
+            settings = session.get(AutoApplySettings, 1)
+            job = session.get(Job, job_id)
+            _ = job.employer_company, job.feed.company, job.locations
+            with patch.dict(os.environ, smtp_env, clear=False):
+                res = auto_apply.check_eligibility(session, profile, job, settings, mode='live')
+            self.assertFalse(res.eligible)
+            self.assertEqual(res.reason, 'already_sent_receipt')
+
+        # Even if a ready live row is manually created for the new profile, final authorisation refuses it.
+        with self.factory.begin() as session:
+            row2 = AutoApplication(
+                profile_id=new_profile_id,
+                job_id=job_id,
+                vacancy_key=f'job:{job_id}',
+                company_keys=['receiptsolar'],
+                channel='email',
+                target='jobs@receiptsolar.de',
+                mode='live',
+                state='ready',
+                planned_score=76,
+                settings_version=1,
+            )
+            session.add(row2)
+            session.flush()
+            ledger_id2 = row2.id
+        with self.factory.begin() as session:
+            profile = session.get(UserProfile, new_profile_id)
+            job = session.get(Job, job_id)
+            row2 = session.get(AutoApplication, ledger_id2)
+            auto_apply.advance_documents(session, profile, job, row2)
+
+        with patch.dict(os.environ, smtp_env, clear=False):
+            outcome2 = auto_apply.execute_email_application(
+                ledger_id2,
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, _msg: self.fail('SMTP must not be called when a send receipt exists'),
+            )
+        self.assertEqual(outcome2, 'skipped')
+        with self.factory() as session:
+            r2 = session.get(AutoApplication, ledger_id2)
+            self.assertEqual((r2.state, r2.reason), ('skipped', 'already_sent_receipt'))
+            self.assertFalse(r2.send_attempted)
+
+    def test_r19_item2_stale_or_failed_sheet_defers_live_email_inside_auth_tx(self):
+        sheet_url = 'https://docs.google.com/spreadsheets/d/1StaleSheetTest/edit#gid=0'
+        self._enable_settings(
+            enabled=True, mode='live', channels=['email'], daily_limit=5,
+            sheet_url=sheet_url, sheet_interval_minutes=30,
+        )
+        job_id = self._add_job(
+            company_name='FreshSheetCo',
+            title='Systems Engineer',
+            url='https://freshsheet.example.org/jobs/1',
+            score=76,
+            description='Please send your application to jobs@freshsheet.de.',
+            application_email='jobs@freshsheet.de',
+        )
+        self._add_ready_docs(job_id, language='en')
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job_id,
+                vacancy_key=f'job:{job_id}',
+                company_keys=['freshsheetco'],
+                channel='email',
+                target='jobs@freshsheet.de',
+                mode='live',
+                state='ready',
+                planned_score=76,
+                settings_version=1,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+        with self.factory.begin() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            job = session.get(Job, job_id)
+            row = session.get(AutoApplication, ledger_id)
+            auto_apply.advance_documents(session, profile, job, row)
+
+        smtp_env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_FROM': 'applicant@my-domain.de',
+        }
+
+        # Case 1: sheet configured, no import has ever succeeded -> deferred with sheet_stale.
+        with patch.dict(os.environ, smtp_env, clear=False):
+            out = auto_apply.execute_email_application(
+                ledger_id,
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, _msg: self.fail('must defer when sheet never imported'),
+            )
+        self.assertEqual(out, 'deferred')
+        with self.factory() as session:
+            r = session.get(AutoApplication, ledger_id)
+            self.assertEqual((r.state, r.reason), ('ready', 'sheet_stale'))
+            self.assertIsNone(r.next_attempt_at)
+            self.assertFalse(r.send_attempted)
+
+        # Import 9 good rows successfully.
+        auto_apply.import_sheet_now(
+            session_factory=self.factory,
+            fetch_fn=lambda _u: SAMPLE_CSV.encode('utf-8'),
+        )
+        with self.factory() as session:
+            self.assertEqual(len(session.scalars(select(ExternalApplication)).all()), 9)
+
+        # Case 2: latest import attempt fails -> last good 9 rows stay, live email deferred with sheet_stale.
+        with self.assertRaises(RuntimeError):
+            auto_apply.import_sheet_now(
+                session_factory=self.factory,
+                fetch_fn=lambda _u: (_ for _ in ()).throw(RuntimeError('temporary upstream 503')),
+            )
+        with self.factory() as session:
+            self.assertEqual(len(session.scalars(select(ExternalApplication)).all()), 9)
+        with patch.dict(os.environ, smtp_env, clear=False):
+            out = auto_apply.execute_email_application(
+                ledger_id,
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, _msg: self.fail('must defer after failed sheet import'),
+            )
+        self.assertEqual(out, 'deferred')
+        with self.factory() as session:
+            r = session.get(AutoApplication, ledger_id)
+            self.assertEqual((r.state, r.reason), ('ready', 'sheet_stale'))
+            self.assertIsNone(r.next_attempt_at)
+
+        # Case 3: last successful import older than max(2 * interval, 6 h) -> deferred with sheet_stale.
+        # With interval=30m, threshold is 6h; 6h 1m old is stale.
+        with self.factory.begin() as session:
+            st = session.get(AutoApplySettings, 1)
+            st.sheet_last_error = None
+            st.sheet_interval_minutes = 30
+            st.sheet_last_import_at = utcnow() - timedelta(hours=6, minutes=1)
+            st.sheet_last_attempt_at = st.sheet_last_import_at
+        with patch.dict(os.environ, smtp_env, clear=False):
+            out = auto_apply.execute_email_application(
+                ledger_id,
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, _msg: self.fail('must defer when sheet > 6h old'),
+            )
+        self.assertEqual(out, 'deferred')
+        with self.factory() as session:
+            self.assertEqual(session.get(AutoApplication, ledger_id).reason, 'sheet_stale')
+
+        # With interval=240m (4h), max(2*4h, 6h) = 8h -> 7h old is NOT stale; 8h 1m old IS stale.
+        with self.factory.begin() as session:
+            st = session.get(AutoApplySettings, 1)
+            st.sheet_interval_minutes = 240
+            st.sheet_last_import_at = utcnow() - timedelta(hours=7)
+            st.sheet_last_attempt_at = st.sheet_last_import_at
+        with patch.dict(os.environ, smtp_env, clear=False), self.factory() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            st = session.get(AutoApplySettings, 1)
+            job = session.get(Job, job_id)
+            _ = job.employer_company, job.feed.company, job.locations
+            self.assertTrue(auto_apply.check_eligibility(session, profile, job, st, mode='live', ignore_ledger_id=ledger_id).eligible)
+        with self.factory.begin() as session:
+            st = session.get(AutoApplySettings, 1)
+            st.sheet_last_import_at = utcnow() - timedelta(hours=8, minutes=1)
+            st.sheet_last_attempt_at = st.sheet_last_import_at
+        with patch.dict(os.environ, smtp_env, clear=False), self.factory() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            st = session.get(AutoApplySettings, 1)
+            job = session.get(Job, job_id)
+            _ = job.employer_company, job.feed.company, job.locations
+            res = auto_apply.check_eligibility(session, profile, job, st, mode='live', ignore_ledger_id=ledger_id)
+            self.assertEqual(res.reason, 'sheet_stale')
+
+        # Case 4: check runs INSIDE the authorising transaction (sheet fails during SMTP connect -> deferred, no DATA!).
+        with self.factory.begin() as session:
+            st = session.get(AutoApplySettings, 1)
+            st.sheet_interval_minutes = 30
+            st.sheet_last_import_at = utcnow()
+            st.sheet_last_attempt_at = st.sheet_last_import_at
+            st.sheet_last_error = None
+
+        rset_called = []
+        data_called = []
+
+        class FakeSmtpFailSheetDuringConnect:
+            def __init__(self):
+                self.sock = None
+            def mail(self, _sender):
+                return (250, b'ok')
+            def rcpt(self, _recip):
+                return (250, b'ok')
+            def noop(self):
+                return (250, b'ok')
+            def data(self, _raw):
+                data_called.append(True)
+                return (250, b'ok')
+            def rset(self):
+                rset_called.append(True)
+                return (250, b'ok')
+            def quit(self):
+                return (221, b'bye')
+            def close(self):
+                pass
+
+        def connect_and_fail_sheet(_cfg):
+            # Simulate a sheet import failing while SMTP was connecting, BEFORE Phase 3 authorises!
+            with self.factory.begin() as s:
+                st2 = s.get(AutoApplySettings, 1)
+                st2.sheet_last_attempt_at = utcnow() + timedelta(seconds=1)
+                st2.sheet_last_error = 'RuntimeError: failed mid-connect'
+            return FakeSmtpFailSheetDuringConnect()
+
+        with patch.dict(os.environ, smtp_env, clear=False):
+            out_mid = auto_apply.execute_email_application(
+                ledger_id,
+                session_factory=self.factory,
+                smtp_connect_fn=connect_and_fail_sheet,
+            )
+        self.assertEqual(out_mid, 'deferred')
+        self.assertEqual(data_called, [])
+        self.assertEqual(rset_called, [True])
+        with self.factory() as session:
+            r = session.get(AutoApplication, ledger_id)
+            self.assertEqual((r.state, r.reason), ('ready', 'sheet_stale'))
+            self.assertFalse(r.send_attempted)
+
+        # Case 5: with no sheet URL configured, there is no deferral and the email sends!
+        with self.factory.begin() as session:
+            st = session.get(AutoApplySettings, 1)
+            st.sheet_url = None
+            st.sheet_last_error = None
+        sent = []
+        with patch.dict(os.environ, smtp_env, clear=False):
+            out_ok = auto_apply.execute_email_application(
+                ledger_id,
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, msg: sent.append(msg),
+            )
+        self.assertEqual(out_ok, 'sent')
+        self.assertEqual(len(sent), 1)
+
+    def test_r19_item3_reminders_require_master_switch_not_live_mode(self):
+        self._enable_settings(enabled=False, mode='dry_run', channels=['form'])
+        job_id = self._add_job(
+            company_name='SwitchCheckCo',
+            title='Operations Lead',
+            url='https://switchcheck.example.org/apply/1',
+            score=74,
+            description='Apply online.',
+        )
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job_id,
+                vacancy_key=f'job:{job_id}',
+                company_keys=['switchcheckco'],
+                channel='form',
+                target='https://switchcheck.example.org/apply/1',
+                mode='dry_run',
+                state='needs_manual',
+                reason='form_ready',
+                planned_score=74,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '0',
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'mailer',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'secret-password',
+            'RADIUS_APPLY_FROM': 'radius@mail.example.org',
+        }
+        sent = []
+        with patch.dict(os.environ, env, clear=False):
+            # Disabled -> direct call and worker cycle both send nothing.
+            self.assertEqual(
+                auto_apply.send_form_ready_notifications_once(
+                    session_factory=self.factory,
+                    smtp_send_fn=lambda _cfg, msg: sent.append(msg),
+                ),
+                0,
+            )
+            auto_apply_worker.run_cycle(
+                {'reconciled': True, 'next_send_at': 0.0},
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, msg: sent.append(msg),
+            )
+            self.assertEqual(sent, [])
+
+            # Enabled in dry_run with RADIUS_AUTO_APPLY_LIVE=0 -> digest IS sent!
+            self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
+            auto_apply_worker.run_cycle(
+                {'reconciled': True, 'next_send_at': 0.0},
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, msg: sent.append(msg),
+            )
+        self.assertEqual(len(sent), 1)
+        with self.factory() as session:
+            r = session.get(AutoApplication, ledger_id)
+            self.assertIsNotNone(r.notified_at)
+            self.assertFalse(r.notify_skipped)
+
+    def test_r19_item4_claim_rechecks_journey_sheet_company_block_and_dedupes_vacancy_across_modes(self):
+        self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
+        base = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+
+        # 1. Job that now has a Journey application -> skipped at claim time.
+        j_journey = self._add_job(
+            company_name='JourneySkipCo', title='PM Journey', url='https://journeyskip.example.org/apply/1',
+            score=72, description='Apply online.', external_id='r19-i4-journey',
+        )
+        # 2. Job that now has a sheet row -> skipped at claim time.
+        j_sheet = self._add_job(
+            company_name='SheetSkipCo', title='PM Sheet', url='https://sheetskip.example.org/apply/2',
+            score=73, description='Apply online.', external_id='r19-i4-sheet',
+        )
+        # 3. Job at a company with an active company block -> skipped at claim time.
+        j_co_other = self._add_job(
+            company_name='BlockedOrg GmbH', title='Other Role', url='https://blockedorg.example.org/apply/other',
+            score=75, description='Apply online.', external_id='r19-i4-co-other',
+        )
+        j_co_blocked = self._add_job(
+            company_name='BlockedOrg GmbH', title='PM Blocked', url='https://blockedorg.example.org/apply/3',
+            score=74, description='Apply online.', external_id='r19-i4-co-blocked',
+        )
+        # 4. Same vacancy across dry_run and live modes -> reminded once ever.
+        j_dup = self._add_job(
+            company_name='OnceOnlyCo', title='PM OnceOnly', url='https://onceonly.example.org/apply/4',
+            score=75, description='Apply online.', external_id='r19-i4-dup',
+        )
+        # 5. Clean eligible job -> reminded.
+        j_clean = self._add_job(
+            company_name='CleanRemindCo', title='PM Clean', url='https://cleanremind.example.org/apply/5',
+            score=76, description='Apply online.', external_id='r19-i4-clean',
+        )
+
+        with self.factory.begin() as session:
+            session.add(JobApplication(
+                profile_id=self.profile_id, job_id=j_journey, status='open', auto_created=False,
+            ))
+            session.add(JobApplication(
+                profile_id=self.profile_id, job_id=j_co_other, status='waiting_for_reply', auto_created=False,
+            ))
+            session.add(ExternalApplication(
+                row_key='r19-i4-sheet-row',
+                title='PM Sheet',
+                title_key=normalize_title('PM Sheet'),
+                company='SheetSkipCo',
+                company_keys=['sheetskipco'],
+                status='applied',
+                link='https://sheetskip.example.org/apply/2',
+                normalized_url='https://sheetskip.example.org/apply/2',
+                url_key='https://sheetskip.example.org/apply/2',
+                matched_job_id=j_sheet,
+            ))
+            rows = [
+                AutoApplication(
+                    profile_id=self.profile_id, job_id=j_journey, vacancy_key=f'job:{j_journey}',
+                    company_keys=['journeyskipco'], channel='form', target='https://journeyskip.example.org/apply/1',
+                    mode='dry_run', state='needs_manual', reason='form_ready', planned_score=72,
+                    created_at=base + timedelta(seconds=1),
+                ),
+                AutoApplication(
+                    profile_id=self.profile_id, job_id=j_sheet, vacancy_key=f'job:{j_sheet}',
+                    company_keys=['sheetskipco'], channel='form', target='https://sheetskip.example.org/apply/2',
+                    mode='dry_run', state='needs_manual', reason='form_ready', planned_score=73,
+                    created_at=base + timedelta(seconds=2),
+                ),
+                AutoApplication(
+                    profile_id=self.profile_id, job_id=j_co_blocked, vacancy_key=f'job:{j_co_blocked}',
+                    company_keys=['blockedorg'], channel='form', target='https://blockedorg.example.org/apply/3',
+                    mode='dry_run', state='needs_manual', reason='form_ready', planned_score=74,
+                    created_at=base + timedelta(seconds=3),
+                ),
+                AutoApplication(
+                    profile_id=self.profile_id, job_id=j_dup, vacancy_key=f'job:{j_dup}',
+                    company_keys=['onceonlyco'], channel='form', target='https://onceonly.example.org/apply/4',
+                    mode='dry_run', state='needs_manual', reason='form_ready', planned_score=75,
+                    created_at=base + timedelta(seconds=4),
+                ),
+                AutoApplication(
+                    profile_id=self.profile_id, job_id=j_dup, vacancy_key=f'job:{j_dup}',
+                    company_keys=['onceonlyco'], channel='form', target='https://onceonly.example.org/apply/4',
+                    mode='live', state='needs_manual', reason='form_ready', planned_score=75,
+                    created_at=base + timedelta(seconds=5),
+                ),
+                AutoApplication(
+                    profile_id=self.profile_id, job_id=j_clean, vacancy_key=f'job:{j_clean}',
+                    company_keys=['cleanremindco'], channel='form', target='https://cleanremind.example.org/apply/5',
+                    mode='live', state='needs_manual', reason='form_ready', planned_score=76,
+                    created_at=base + timedelta(seconds=6),
+                ),
+            ]
+            session.add_all(rows)
+            session.flush()
+            id_journey, id_sheet, id_co, id_dup_dry, id_dup_live, id_clean = [r.id for r in rows]
+
+        env = {
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_FROM': 'radius@mail.example.org',
+        }
+        sent = []
+        with patch.dict(os.environ, env, clear=False):
+            count = auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, msg: sent.append(msg),
+                now=base + timedelta(minutes=1),
+            )
+        self.assertEqual(count, 2)
+        self.assertEqual(len(sent), 1)
+        plain = sent[0].get_body(preferencelist=('plain',)).get_content()
+        self.assertIn('PM OnceOnly', plain)
+        self.assertIn('PM Clean', plain)
+        self.assertNotIn('PM Journey', plain)
+        self.assertNotIn('PM Sheet', plain)
+        self.assertNotIn('PM Blocked', plain)
+
+        with self.factory() as session:
+            for skipped_id in (id_journey, id_sheet, id_co, id_dup_live):
+                r = session.get(AutoApplication, skipped_id)
+                self.assertIsNotNone(r.notified_at)
+                self.assertTrue(r.notify_skipped)
+                self.assertEqual(auto_apply.form_ready_notification_status(r), 'skipped')
+            for sent_id in (id_dup_dry, id_clean):
+                r = session.get(AutoApplication, sent_id)
+                self.assertIsNotNone(r.notified_at)
+                self.assertFalse(r.notify_skipped)
+                self.assertEqual(auto_apply.form_ready_notification_status(r), 'sent')
+            self.assertIsNotNone(session.get(AutoApplyNotifiedVacancy, f'job:{j_dup}'))
+            self.assertIsNotNone(session.get(AutoApplyNotifiedVacancy, f'job:{j_clean}'))
+
+        # A brand-new form_ready row for the already-notified vacancy (e.g. later cycle) is ALSO skipped!
+        with self.factory.begin() as session:
+            later_dup = AutoApplication(
+                profile_id=self.profile_id, job_id=j_dup, vacancy_key=f'job:{j_dup}',
+                company_keys=['onceonlyco'], channel='form', target='https://onceonly.example.org/apply/4',
+                mode='dry_run', state='needs_manual', reason='form_ready', planned_score=75,
+                created_at=base + timedelta(hours=1),
+            )
+            session.add(later_dup)
+            session.flush()
+            later_dup_id = later_dup.id
+        with patch.dict(os.environ, env, clear=False):
+            count2 = auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, msg: sent.append(msg),
+                now=base + timedelta(hours=2),
+            )
+        self.assertEqual(count2, 0)
+        self.assertEqual(len(sent), 1)
+        with self.factory() as session:
+            r = session.get(AutoApplication, later_dup_id)
+            self.assertIsNotNone(r.notified_at)
+            self.assertTrue(r.notify_skipped)
+
+    def test_r19_item5_quota_applies_only_to_email_channel_not_form_ready(self):
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'], daily_limit=1)
+        j_email = self._add_job(
+            company_name='EmailQuotaCo',
+            title='Email Role',
+            url='https://emailquota.example.org/jobs/1',
+            score=78,
+            description='Please send your application to jobs@emailquota.de.',
+            application_email='jobs@emailquota.de',
+            external_id='r19-i5-email',
+        )
+        j_form = self._add_job(
+            company_name='FormNoQuotaCo',
+            title='Form Role',
+            url='https://formnoquota.example.org/apply/1',
+            score=76,
+            description='Apply online.',
+            external_id='r19-i5-form',
+        )
+        self._add_ready_docs(j_form, language='en')
+
+        j_inflight = self._add_job(
+            company_name='InflightEmailCo',
+            title='Inflight Email Role',
+            url='https://inflightemail.example.org/jobs/1',
+            score=77,
+            description='Please send your application to jobs@inflightemail.de.',
+            application_email='jobs@inflightemail.de',
+            external_id='r19-i5-inflight',
+        )
+
+        # Exhaust today's live email daily limit (1/1) AND keep 1 in-flight deferred email row.
+        with self.factory.begin() as session:
+            session.add(AutoApplication(
+                profile_id=self.profile_id, job_id=None, vacancy_key='quota:used',
+                company_keys=['otherco'], channel='email', target='jobs@otherco.de',
+                mode='live', state='sent', send_attempted=True, sent_at=utcnow(),
+            ))
+            session.add(AutoApplication(
+                profile_id=self.profile_id, job_id=j_inflight, vacancy_key=f'job:{j_inflight}',
+                company_keys=['inflightemailco'], channel='email', target='jobs@inflightemail.de',
+                mode='live', state='preparing', send_attempted=False,
+            ))
+
+        smtp_env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_FROM': 'applicant@my-domain.de',
+        }
+        with patch.dict(os.environ, smtp_env, clear=False):
+            # Email job is blocked by quota; form job is NOT blocked by quota.
+            with self.factory() as session:
+                profile = session.get(UserProfile, self.profile_id)
+                settings = session.get(AutoApplySettings, 1)
+                je = session.get(Job, j_email)
+                jf = session.get(Job, j_form)
+                _ = je.employer_company, je.feed.company, je.locations
+                _ = jf.employer_company, jf.feed.company, jf.locations
+                res_e = auto_apply.check_eligibility(session, profile, je, settings, mode='live')
+                res_f = auto_apply.check_eligibility(session, profile, jf, settings, mode='live')
+                self.assertEqual((res_e.eligible, res_e.reason), (False, 'daily_limit_reached'))
+                self.assertEqual((res_f.eligible, res_f.channel), (True, 'form'))
+
+            # Planner queues the form job despite full email quota and in-flight email, advances and marks form_ready.
+            planned = auto_apply.plan_candidates_once(session_factory=self.factory)
+            self.assertEqual(planned, 1)
+            advanced = auto_apply.advance_preparing_once(session_factory=self.factory)
+            self.assertEqual(advanced, 1)
+            with self.factory() as session:
+                form_row = session.scalar(select(AutoApplication).where(AutoApplication.job_id == j_form))
+                self.assertIsNotNone(form_row)
+                self.assertEqual(form_row.state, 'ready')
+                form_id = form_row.id
+            outcome = auto_apply.execute_form_application(form_id, session_factory=self.factory)
+            self.assertEqual(outcome, 'needs_manual')
+            with self.factory() as session:
+                r = session.get(AutoApplication, form_id)
+                self.assertEqual((r.state, r.reason), ('needs_manual', 'form_ready'))
+
+    def test_r19_item6_reminder_smtp_deadline_late_250_and_ambiguous_post_data_vs_pre_data(self):
+        self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
+        env = {
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'mailer',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'secret-password',
+            'RADIUS_APPLY_FROM': 'radius@mail.example.org',
+        }
+        t0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+
+        def _make_form_ready(name: str, slug: str) -> int:
+            jid = self._add_job(
+                company_name=name, title=f'Role {slug}',
+                url=f'https://{slug}.example.org/apply/1', score=75,
+                description='Apply online.', external_id=f'r19-i6-{slug}',
+            )
+            with self.factory.begin() as session:
+                row = AutoApplication(
+                    profile_id=self.profile_id, job_id=jid, vacancy_key=f'job:{jid}',
+                    company_keys=[slug], channel='form', target=f'https://{slug}.example.org/apply/1',
+                    mode='dry_run', state='needs_manual', reason='form_ready', planned_score=75,
+                )
+                session.add(row)
+                session.flush()
+                return row.id
+
+        # 1. Late 250 reply to DATA -> DELIVERED (even though clock passed 60 s during DATA)!
+        id_late = _make_form_ready('LateOkCo', 'lateok')
+        clock_late = [2000.0]
+
+        class Late250Smtp:
+            def __init__(self, host, port, timeout=None):
+                self.sock = type('S', (), {'settimeout': lambda _s, _v: None})()
+                self.timeout = timeout
+                clock_late[0] += 10.0
+            def ehlo(self):
+                clock_late[0] += 5.0
+                return (250, b'ok')
+            def starttls(self, context=None):
+                clock_late[0] += 5.0
+                return (220, b'ok')
+            def login(self, _u, _p):
+                clock_late[0] += 5.0
+                return (235, b'ok')
+            def mail(self, _sender):
+                clock_late[0] += 5.0
+                return (250, b'ok')
+            def rcpt(self, _recip):
+                clock_late[0] += 5.0
+                return (250, b'ok')
+            def data(self, _raw):
+                # Arrives at 70 s (> 60 s budget), with 250 OK -> MUST count as delivered!
+                clock_late[0] += 35.0
+                return (250, b'2.0.0 OK')
+            def quit(self):
+                raise AssertionError('quit should not run when deadline has already elapsed')
+            def close(self):
+                pass
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', Late250Smtp):
+            delivered = auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory, now=t0, monotonic_fn=lambda: clock_late[0],
+            )
+        self.assertEqual(delivered, 1)
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_late)
+            self.assertEqual(r.notified_at, t0)
+            self.assertEqual(r.notify_attempts, 0)
+            self.assertIsNotNone(session.get(AutoApplyNotifiedVacancy, r.vacancy_key))
+
+        # 2. Error AFTER DATA started -> ambiguous: logs ambiguous, keeps AutoApplyNotification, retries later!
+        id_amb = _make_form_ready('AmbiguousCo', 'ambiguous')
+        clock_amb = [3000.0]
+
+        class PostDataErrorSmtp(Late250Smtp):
+            def __init__(self, host, port, timeout=None):
+                self.sock = type('S', (), {'settimeout': lambda _s, _v: None})()
+                self.timeout = timeout
+            def ehlo(self):
+                return (250, b'ok')
+            def starttls(self, context=None):
+                return (220, b'ok')
+            def login(self, _u, _p):
+                return (235, b'ok')
+            def mail(self, _sender):
+                return (250, b'ok')
+            def rcpt(self, _recip):
+                return (250, b'ok')
+            def data(self, _raw):
+                clock_amb[0] += 65.0
+                raise TimeoutError('socket timed out waiting for DATA 250')
+
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(smtplib, 'SMTP', PostDataErrorSmtp), \
+                self.assertLogs(auto_apply.LOG, level='WARNING') as amb_logs:
+            res_amb = auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory, now=t0, monotonic_fn=lambda: clock_amb[0],
+            )
+        self.assertEqual(res_amb, 0)
+        self.assertIn('form_ready_notify_ambiguous', '\n'.join(amb_logs.output))
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_amb)
+            self.assertIsNone(r.notified_at)
+            self.assertEqual(r.notify_attempts, 1)
+            self.assertEqual(r.notify_next_attempt_at, t0 + timedelta(minutes=5))
+            # Digest Message-ID stays recorded in auto_apply_notifications (in case it arrives late!).
+            self.assertEqual(session.scalar(select(func.count()).select_from(AutoApplyNotification)), 2)
+
+        # Retry after backoff succeeds (duplicate acceptable).
+        with patch.dict(os.environ, env, clear=False):
+            res_retry = auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory,
+                smtp_send_fn=lambda _cfg, _msg: None,
+                now=t0 + timedelta(minutes=5),
+            )
+        self.assertEqual(res_retry, 1)
+        with self.factory() as session:
+            self.assertEqual(session.get(AutoApplication, id_amb).notified_at, t0 + timedelta(minutes=5))
+
+        # 3. Error BEFORE DATA started -> definite failure with backoff, DATA never called, unused digest ID removed!
+        id_pre = _make_form_ready('PreDataFailCo', 'predatafail')
+        data_called_pre = []
+
+        class PreDataFailSmtp(PostDataErrorSmtp):
+            def rcpt(self, _recip):
+                return (450, b'temporary mailbox unavailable')
+            def data(self, _raw):
+                data_called_pre.append(True)
+                return (250, b'ok')
+
+        with self.factory() as session:
+            notif_before = session.scalar(select(func.count()).select_from(AutoApplyNotification))
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(smtplib, 'SMTP', PreDataFailSmtp), \
+                self.assertLogs(auto_apply.LOG, level='WARNING') as pre_logs:
+            res_pre = auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory, now=t0,
+            )
+        self.assertEqual(res_pre, 0)
+        self.assertEqual(data_called_pre, [])
+        self.assertIn('form_ready_notify_failed', '\n'.join(pre_logs.output))
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_pre)
+            self.assertIsNone(r.notified_at)
+            self.assertEqual(r.notify_attempts, 1)
+            self.assertEqual(r.notify_next_attempt_at, t0 + timedelta(minutes=5))
+            # Never-sent digest Message-ID was cleaned up.
+            self.assertEqual(session.scalar(select(func.count()).select_from(AutoApplyNotification)), notif_before)
+
+    def test_r19_item9_compose_passes_address_aliases_and_env_example_lists_it(self):
+        from pathlib import Path
+        import yaml
+
+        root = Path(__file__).resolve().parents[1]
+        compose_data = yaml.safe_load((root / 'compose.yaml').read_text(encoding='utf-8'))
+        services = compose_data['services']
+        for service_name in ('app', 'auto-apply-worker'):
+            env_map = services[service_name]['environment']
+            self.assertIn('RADIUS_APPLY_ADDRESS_ALIASES', env_map, service_name)
+            self.assertEqual(env_map['RADIUS_APPLY_ADDRESS_ALIASES'], '${RADIUS_APPLY_ADDRESS_ALIASES:-}')
+
+        env_example = (root / '.env.example').read_text(encoding='utf-8')
+        self.assertIn('RADIUS_APPLY_ADDRESS_ALIASES', env_example)
+
+    def test_r19_item10_screenshot_surface_removed(self):
+        from pathlib import Path
+
+        self.assertFalse(hasattr(AutoApplication, 'screenshot'))
+        self.assertNotIn('screenshot', AutoApplication.__table__.c)
+
+        job_id = self._add_job(
+            company_name='NoShotCo', title='PM', url='https://noshot.example.org/apply/1',
+            score=75, description='Apply online.',
+        )
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                company_keys=['noshotco'], channel='form', target='https://noshot.example.org/apply/1',
+                mode='dry_run', state='needs_manual', reason='form_ready', planned_score=75,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+
+        def override_session():
+            with self.factory() as session:
+                yield session
+
+        api.app.dependency_overrides[database.get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+        client = TestClient(api.app)
+
+        apps_resp = client.get('/api/v1/auto-apply/applications')
+        self.assertEqual(apps_resp.status_code, 200)
+        items = apps_resp.json()['items']
+        self.assertEqual(len(items), 1)
+        self.assertNotIn('has_screenshot', items[0])
+
+        shot_resp = client.get(f'/api/v1/auto-apply/applications/{ledger_id}/screenshot')
+        self.assertEqual(shot_resp.status_code, 404)
+
+        root = Path(__file__).resolve().parents[1]
+        frontend_src = (root / 'frontend' / 'src' / 'AutoApplySettings.tsx').read_text(encoding='utf-8')
+        self.assertNotIn('has_screenshot', frontend_src)
+        self.assertNotIn('screenshot', frontend_src.lower())
 
 
 if __name__ == '__main__':

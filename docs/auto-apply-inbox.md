@@ -169,11 +169,12 @@ updated_at`.
      5322 comments (nested parentheses and backslash quoted pairs) and quoted strings and
      extracting `<…>` Message-ID tokens. IDs or punctuation inside encoded words, comments, or
      quoted strings are ignored. Every parent ID outside comments across *all* `In-Reply-To` and
-     `References` headers is checked against live ledger rows' `Message-ID` values, compared
-     exactly (Message-IDs are case-sensitive; only surrounding whitespace and angle brackets are
-     normalised). If all parent IDs across both headers map to **exactly one** live ledger row,
-     that row is a strong match; if they map to several different ledger rows, the mail is flagged
-     as a conflict (`reference_conflict`) and routed to review.
+     `References` headers is checked against live ledger rows **and** manually completed
+     `form_ready` rows marked as `sent` (in any mode; dry-run email previews stay excluded),
+     comparing `Message-ID` values exactly (case-sensitive; only surrounding whitespace and angle
+     brackets are normalised). If all parent IDs across both headers map to **exactly one**
+     eligible ledger row, that row is a strong match; if they map to several different ledger
+     rows, the mail is flagged as a conflict (`reference_conflict`) and routed to review.
   3. **Employer domain:** the sender's registrable domain (Public Suffix List with private
      suffixes, from the pinned `publicsuffixlist` package and its bundled list; no network fetch,
      so `acme.github.io` and `other.github.io` are different senders) equals the reservation target
@@ -195,6 +196,11 @@ updated_at`.
   Join, Workable, Ashby) with a company key in the subject/body, company-name-only matches,
   and title tie-break matches across multiple applications. Stored as suggestions
   (`match_strength = 'weak'`) for the user to confirm.
+* **Digest reminder suppression:** Radius's own form-ready digest emails are suppressed **only**
+  when the message carries **exactly one** `Message-ID` header whose whole undecoded value,
+  stripped of surrounding whitespace, is exactly `<id>` and equals a row in
+  `auto_apply_notifications`. This check applies on every parse path, including headers-only
+  quarantines.
 * **No effects ever (`other`, confidence 0.3):**
   * mail `From` the application/mailbox address itself;
   * mail with `Auto-Submitted` present and other than `no` (except DSNs handled above);
@@ -302,9 +308,9 @@ model check.
 * **Eligible stages:** automatic `interview` and automatic `rejection` apply **only** from
   `waiting_for_reply` or `automated_application` (never from `open`, `in_gots_hand`, `new`,
   `interview`, `accepted`, or terminal stages).
-* **Form rows that never loaded a page:** a live form row whose start URL has a redirect loop
-  or a failing redirect chain ends `needs_manual` (`redirect_loop` / `redirect_chain_failed`)
-  before the browser loads any page, so the applicant applies by hand (see `docs/auto-apply.md`).
+* **Manually completed forms:** a `form_ready` row the applicant marks as `sent`, in either
+  `dry_run` or `live` mode, participates in candidate and reply-chain matching like a live email
+  row (dry-run email previews remain excluded).
 * **Exact bounces:** flip the matched live ledger row to `needs_manual` (`reason = 'bounced'`)
   and release only an auto-created `automated_application` back to `new` (explicit user
   decisions stay untouched). **Daily-limit sends stay counted:** `live_sends_today` counts

@@ -153,22 +153,29 @@ Apply Prep on the job page is separate). It is disabled and in `dry_run` mode by
   stages without overwriting explicit decisions, and contribute unmatched dated applications to
   Journey momentum without double counting.
 - **Never apply twice:** `auto_applications` enforces a unique partial index on
-  `(profile_id, vacancy_key)` where `mode = 'live' AND (state <> 'skipped' OR send_attempted)`
-  (squashed migration `0054_auto_apply`). Live mode requires the server env gate
-  `RADIUS_AUTO_APPLY_LIVE=1` (otherwise `PUT mode='live'` returns 409 and the worker leaves live
-  rows untouched). Radius never submits web forms automatically in v1: before every live email
-  SMTP send, the worker follows the lock order (`auto_apply_authorise` advisory lock
-  `(85793011, 12)` → settings → ledger rows → `job_applications` rows), re-verifies settings,
-  eligibility via the unified `resolve_channel`, reservation target/channel/company, and
-  fail-closed document freshness, and commits `state = 'sending'`, `send_attempted = true`,
-  `claim_token`, and `sending_started_at` synchronously. All final writes fence on `claim_token`;
-  startup and periodic recovery mark only `sending` rows older than 45 minutes as `uncertain` and
-  never auto-retry. For web-form jobs in both modes, the worker opens no browser and marks the
-  row `needs_manual` (`form_ready`) once documents are ready, then sends a batched digest reminder
-  email (up to 20 per cycle, fenced 15-minute `notify_claim_token`/`notify_claimed_at` lease, 60 s
-  hard SMTP total timeout, recorded in `auto_apply_notifications`, retry backoff up to 5 attempts
-  from failure time) to `RADIUS_AUTO_APPLY_NOTIFY_TO` when configured. The live daily quota counts
-  only `channel = 'email'` rows with `send_attempted`.
+  `(profile_id, vacancy_key)` where `mode = 'live' AND (state <> 'skipped' OR send_attempted)`,
+  and `auto_apply_send_receipts` records a profile-independent unique `vacancy_key` receipt in the
+  same authorising commit so never-apply-twice survives profile replacement (squashed migration
+  `0054_auto_apply`). Live mode requires the server env gate `RADIUS_AUTO_APPLY_LIVE=1` (otherwise
+  `PUT mode='live'` returns 409 and the worker leaves live rows untouched). Radius never opens
+  employer pages or submits web forms in v1: before every live email SMTP send, the worker follows
+  the lock order (`auto_apply_authorise` advisory lock `(85793011, 12)` → settings → ledger rows →
+  `job_applications` rows), re-verifies settings, eligibility via the unified `resolve_channel`
+  (deferring live email with `sheet_stale` when a configured sheet has never succeeded, failed its
+  latest import, or is older than `max(2 × interval, 6 h)`, while keeping the last good rows in
+  effect), reservation target/channel/company, and fail-closed document freshness, and commits
+  `state = 'sending'`, `send_attempted = true`, `claim_token`, `sending_started_at`, and the send
+  receipt synchronously. All final writes fence on `claim_token`; startup and periodic recovery
+  mark only `sending` rows older than 45 minutes as `uncertain` and never auto-retry. For web-form
+  jobs in both modes, the worker opens no browser and marks the row `needs_manual` (`form_ready`)
+  once documents are ready; when `settings.enabled` is true (in either `dry_run` or `live` mode),
+  it rechecks Journey/sheet/company-block state and deduplicates by `vacancy_key` across modes
+  (`auto_apply_notified_vacancies`), then sends a batched digest reminder email (up to 20 per
+  cycle, fenced 15-minute `notify_claim_token`/`notify_claimed_at` lease, 60 s SMTP budget where
+  a late 250 reply to `DATA` counts as delivered, post-DATA errors are ambiguous and retried, and
+  pre-DATA errors back off up to 5 attempts from failure time) to `RADIUS_AUTO_APPLY_NOTIFY_TO`
+  when configured. The live daily quota is enforced and counted only for `channel = 'email'`;
+  `form_ready` rows are never deferred by quota.
 - **Channels and credentials:** SMTP credentials, `RADIUS_APPLY_FROM`, and
   `RADIUS_AUTO_APPLY_NOTIFY_TO` (the user's own trusted mailbox) come solely from environment
   variables (`RADIUS_APPLY_SMTP_*`, `RADIUS_APPLY_FROM`, `RADIUS_AUTO_APPLY_NOTIFY_TO`) and are
@@ -187,8 +194,11 @@ Apply Prep on the job page is separate). It is disabled and in `dry_run` mode by
   and non-first `multipart/report` subtrees are never read into text; snippets come only from the first
   top-level text part and are cleared after 180 days by `app/cleanup.py`. Automatic effects run only on
   strong identity (exact 5.x.x failed DSN matching original `Message-ID` + `Final-Recipient`, unique
-  live-ledger reply chain, or non-generic/non-ATS registrable domain with one active application at that
-  company); ATS, company-name, and title tie-break matches stay weak/review-only, and auto-submitted,
+  reply chain over live rows and manually completed `form_ready` rows marked as `sent` in any mode
+  while excluding dry-run email previews, or non-generic/non-ATS registrable domain with one active
+  application at that company); digest suppression requires an exact single `Message-ID` header
+  matching `auto_apply_notifications` across all parse paths including headers-only; ATS,
+  company-name, and title tie-break matches stay weak/review-only, and auto-submitted,
   list/bulk, out-of-office, own-`From`, `METHOD:CANCEL`, and delay DSNs have no effect. Quote-stripped
   DE/EN/ES rules require affirmative interview/offer wording (guarded against conditionals and negations).
   Stage writes take Journey's lock sequence and re-read under it (automatic `interview`/`rejected` only
