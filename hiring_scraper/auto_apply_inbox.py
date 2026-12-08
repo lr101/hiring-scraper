@@ -1468,8 +1468,9 @@ _STRUCTURED_MIME_HEADERS = ('Content-Type', 'Content-Transfer-Encoding', 'Conten
 class _ScanBudget:
     """Round 12 (I2b): one budget per report for every unit the DSN scan examines.
 
-    MIME nodes in each walk, raw top-level parts and raw delivery-status blocks all draw from the
-    same budget. A report that needs more than ``limit`` units is malformed.
+    MIME nodes in each walk, raw top-level parts, raw delivery-status blocks and (round 13, I2b)
+    the headers-only returned node all draw from the same budget. Round 13 (I2b): a report must
+    stay strictly under the budget; reaching ``limit`` units makes it malformed.
     """
 
     def __init__(self, limit: int | None = None) -> None:
@@ -1477,9 +1478,13 @@ class _ScanBudget:
         self.used = 0
 
     def take(self) -> bool:
-        """Count one unit. ``False`` once the budget is spent (the report is then malformed)."""
+        """Count one unit. ``False`` once ``used`` reaches ``limit`` (the report is then malformed)."""
         self.used += 1
-        return self.used <= self.limit
+        return self.used < self.limit
+
+    @property
+    def exhausted(self) -> bool:
+        return self.used >= self.limit
 
 
 def _parse_structured_header(name: str, raw_value: Any):
@@ -1529,30 +1534,68 @@ def _structured_header_defect(node: Message) -> str | None:
     return None
 
 
-def _leaf_decode_defect(node: Message) -> str | None:
-    """Round 12 (I2a): decode one leaf payload and fail on any defect decoding records.
+_IDENTITY_CTES = frozenset({'7bit', '8bit', 'binary'})
 
-    Base64 is checked strictly (``validate=True``) before ``get_payload(decode=True)``, which then
-    records ``InvalidBase64*Defect`` (or quoted-printable/uuencode defects) on the node.
+
+def _parsed_cte(headers: Message) -> tuple[str | None, str | None]:
+    """Round 13 (I2a): the transfer-encoding token from the structured ``policy.default`` parse.
+
+    Returns ``(token, None)`` or ``(None, problem)``. The token is the parsed header's ``.cte``
+    (lowercased, comments removed), never a raw string comparison. A missing header is ``7bit``;
+    a duplicate or defective header, or any token outside ``_KNOWN_DSN_CTES``, is malformed.
     """
-    cte = str(node.get('Content-Transfer-Encoding', '') or '').strip().casefold()
-    if cte == 'base64':
-        raw_payload = node.get_payload(decode=False)
-        if not isinstance(raw_payload, str):
-            return 'dsn:leaf-decode-failed'
+    values = headers.get_all('Content-Transfer-Encoding')
+    if values is None:
+        return '7bit', None
+    if len(values) != 1:
+        return None, 'duplicate-cte'
+    parsed = _parse_structured_header('Content-Transfer-Encoding', values[0])
+    if parsed is None or getattr(parsed, 'defects', None):
+        return None, 'cte-defect'
+    token = str(getattr(parsed, 'cte', '') or '').strip().lower()
+    if token not in _KNOWN_DSN_CTES:
+        return None, f'unsupported-cte:{clean_persisted_text(token)[:48]}'
+    return token, None
+
+
+def _decode_transfer_encoding(token: str, raw: bytes) -> bytes | None:
+    """Round 13 (I2a): decode ``raw`` with the decoder the parsed CTE ``token`` selects.
+
+    Strict base64 (``validate=True``), strict quoted-printable (no stray ``=``), or identity for
+    ``7bit``/``8bit``/``binary``. Any other token, or any decode error, returns ``None``.
+    """
+    if token in _IDENTITY_CTES:
+        return raw
+    if token == 'base64':
         try:
-            compact = re.sub(r'[\r\n\t ]+', '', raw_payload).encode('ascii')
-            base64.b64decode(compact, validate=True)
-        except (UnicodeEncodeError, binascii.Error, ValueError):
-            return 'dsn:leaf-decode-failed'
-    before = len(getattr(node, 'defects', ()) or ())
-    try:
-        node.get_payload(decode=True)
-    except Exception:  # noqa: BLE001 - any decode failure is malformed
+            return base64.b64decode(re.sub(rb'[\r\n\t ]+', b'', raw), validate=True)
+        except (binascii.Error, ValueError):
+            return None
+    if token == 'quoted-printable':
+        if _INVALID_QP_RE.search(raw):
+            return None
+        try:
+            return quopri.decodestring(raw)
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def _leaf_decode_defect(node: Message) -> str | None:
+    """Round 12 (I2a) + Round 13 (I2a): decode one leaf payload with the decoder selected by the
+    parsed ``Content-Transfer-Encoding`` token (see ``_parsed_cte``); fail on any problem."""
+    token, problem = _parsed_cte(node)
+    if token is None:
+        return f'dsn:leaf-{problem}'
+    raw_payload = node.get_payload(decode=False)
+    if not isinstance(raw_payload, str):
         return 'dsn:leaf-decode-failed'
-    after = list(getattr(node, 'defects', ()) or ())
-    if len(after) > before:
-        return f'dsn:defect:{type(after[before]).__name__}'
+    try:
+        raw_bytes = raw_payload.encode('utf-8', errors='surrogateescape')
+    except UnicodeEncodeError:
+        return 'dsn:leaf-decode-failed'
+    if _decode_transfer_encoding(token, raw_bytes) is None:
+        return 'dsn:leaf-decode-failed'
     return None
 
 
@@ -1693,40 +1736,20 @@ def _decode_dsn_returned_part(
     if getattr(part_headers, 'defects', None):
         return None, f'returned-part:part-header-defect:{digest}'
 
-    raw_ctes = part_headers.get_all('Content-Transfer-Encoding')
-    if raw_ctes is not None:
-        if len(raw_ctes) != 1:
-            return None, f'returned-part:duplicate-cte:{digest}'
-        cte = _unfold_header_text(_raw_compat32_header_value(raw_ctes[0])).strip().casefold()
-        if not cte or cte not in _KNOWN_DSN_CTES:
-            return None, f'returned-part:unsupported-cte:{clean_persisted_text(cte)[:48]}:{digest}'
-    else:
-        cte = ''
+    # Round 13 (I2a): the decoder is selected by the parsed CTE token, as for every leaf.
+    cte, cte_problem = _parsed_cte(part_headers)
+    if cte is None:
+        return None, f'returned-part:{cte_problem}:{digest}'
 
-    decoded: bytes
     if raw_body is None:
         return None, f'returned-part:unparseable:{digest}'
     if len(raw_body) > DSN_MAX_SCAN_BYTES:
         return None, f'returned-part:scan-limit-bytes:{digest}'
-    if cte in ('', '7bit', '8bit', 'binary'):
-        decoded = raw_body
-    elif cte == 'base64':
-        compact = re.sub(rb'[\r\n\t ]+', b'', raw_body)
-        if not compact:
-            return None, f'returned-part:decode-failed:{digest}'
-        try:
-            decoded = base64.b64decode(compact, validate=True)
-        except (binascii.Error, ValueError):
-            return None, f'returned-part:decode-failed:{digest}'
-    elif cte == 'quoted-printable':
-        if not raw_body.strip() or _INVALID_QP_RE.search(raw_body):
-            return None, f'returned-part:decode-failed:{digest}'
-        try:
-            decoded = quopri.decodestring(raw_body)
-        except Exception:  # noqa: BLE001
-            return None, f'returned-part:decode-failed:{digest}'
-    else:
-        return None, f'returned-part:unsupported-cte:{clean_persisted_text(cte)[:48]}:{digest}'
+    if cte not in _IDENTITY_CTES and not raw_body.strip():
+        return None, f'returned-part:decode-failed:{digest}'
+    decoded = _decode_transfer_encoding(cte, raw_body)
+    if decoded is None:
+        return None, f'returned-part:decode-failed:{digest}'
 
     if len(decoded) > DSN_MAX_SCAN_BYTES:
         return None, f'returned-part:scan-limit-bytes:{digest}'
@@ -1745,6 +1768,10 @@ def _decode_dsn_returned_part(
         if tree_defects:
             return None, f'returned-part:{tree_defects[0]}:{digest}'
     else:
+        # Round 13 (I2b): the headers-only returned node is charged to the same budget.
+        scan_budget = budget if budget is not None else _ScanBudget()
+        if not scan_budget.take():
+            return None, f'returned-part:dsn:scan-limit-parts:{digest}'
         if getattr(sub_msg, 'defects', None):
             return None, f'returned-part:header-defect:{digest}'
         trailing = sub_msg.get_payload()
@@ -1839,7 +1866,7 @@ def _extract_dsn_info(
     boundary = root_headers.get_boundary()
     raw_parts = _split_raw_multipart_parts(raw_bytes, boundary or '', budget=budget)
     if raw_parts is None:
-        if budget.used > budget.limit:
+        if budget.exhausted:
             local_malformed.append('dsn:scan-limit-parts')
         else:
             local_malformed.append('dsn:missing-close-boundary')

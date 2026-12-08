@@ -283,11 +283,15 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
             )
 
         with mock.patch.object(apply_session, '_public_host', return_value=True):
-            # Initial plain GET document passes through route.fetch(max_redirects=0) + fulfill.
+            # Round 13 (F3c): the initial plain GET document is served the start-chain prefetch
+            # (resolved before goto) and is never fetched in the route handler.
+            prefetched = FakeResp()
+            session._prefetched_initial_response = prefetched
             get_route = FakeRoute(req('GET', 'https://careers.acme.de/form', 'document', nav=True))
             asyncio.run(session._route(get_route))
             self.assertEqual(len(fulfilled), 1)
-            self.assertEqual(get_route.fetch_kwargs.get('max_redirects'), 0)
+            self.assertIs(fulfilled[0][3].get('response'), prefetched)
+            self.assertFalse(hasattr(get_route, 'fetch_kwargs'))
 
             # XHR POST, fetch POST, beacon POST, form POST, PUT, WebSocket upgrade -> ALL aborted!
             for r in (
@@ -717,9 +721,12 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
 
         class RedirectRoute:
             def __init__(self, url, location):
+                # Round 13 (F3c): a sub-frame document; the initial main-frame load is never
+                # fetched in the route handler (its chain is resolved before goto).
                 self.request = types.SimpleNamespace(
                     method='GET', url=url, resource_type='document',
                     is_navigation_request=lambda: True, redirected_from=None, headers={},
+                    frame=types.SimpleNamespace(parent_frame=object()),
                 )
                 self._location = location
 
@@ -1115,6 +1122,13 @@ class _R5Route:
         self.continued.append(kwargs)
 
 
+def _prefetch(session, resp=None):
+    """Round 13 (F3c): the initial request is answered only from the start-chain prefetch."""
+    resp = resp if resp is not None else _R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>')
+    session._prefetched_initial_response = resp
+    return resp
+
+
 class Round5FormChannelTests(unittest.TestCase):
     """Review round 5, section 2 (form channel) with fakes; invented companies only."""
 
@@ -1243,6 +1257,8 @@ class Round5FormChannelTests(unittest.TestCase):
         self.assertEqual(prg_session.autonomous_reason, 'submission_already_consumed')
 
     def test_2_2_credentialed_get_is_not_rewritten_and_cross_origin_redirect_stops(self):
+        import types
+
         session = self._session()
         route = _R5Route(
             'GET', 'https://careers.acme.de/account', rtype='document', nav=True,
@@ -1250,6 +1266,8 @@ class Round5FormChannelTests(unittest.TestCase):
             headers={'authorization': 'Bearer t0k'},
             responses=[_R5Resp(302, {'location': 'https://sso.identity-hub.example/login'})],
         )
+        # Round 13 (F3c): a sub-frame document (the initial main-frame load is never fetched here).
+        route.request.frame = types.SimpleNamespace(parent_frame=object())
         self._run(session, route)
         self.assertEqual(route.fulfilled, [])
         self.assertEqual(route.aborted, ['blockedbyclient'])
@@ -1257,9 +1275,8 @@ class Round5FormChannelTests(unittest.TestCase):
         self.assertEqual(session.autonomous_reason, 'cross_origin_redirect')
 
         # A plain GET sub-frame navigation keeps the synthetic redirect page (next hop re-enters the
-        # router). Round 12 (F3): the initial main-frame request follows its redirects in the handler.
-        import types
-
+        # router). Round 13 (F3c): the initial main-frame request is served only from the
+        # start-chain prefetch.
         plain = self._session()
         nav = _R5Route(
             'GET', 'https://careers.acme.de/go', rtype='document', nav=True,
@@ -2322,19 +2339,17 @@ class Round8SessionTests(unittest.TestCase):
         # 1. Initial page load WITH a query string (and an initial 302 redirect with a query string) is ALLOWED.
         dry_init = self._session(url='https://careers.kestrel-werke.de/apply?job=1', mode='dry_run', authorised=False)
         dry_init._capture_screenshot = mock.AsyncMock()
-        # Round 12 (F3): the initial request's redirect is followed inside the handler.
+        # Round 13 (F3c): the start URL's 302 was resolved before goto; the initial request (the
+        # resolved URL, query string included) is served the prefetched response, never fetched.
+        prefetched = _prefetch(dry_init)
         r_init = _R5Route(
-            'GET', 'https://careers.kestrel-werke.de/apply?job=1', rtype='document', nav=True,
-            responses=[
-                _R5Resp(302, {'location': 'https://careers.kestrel-werke.de/apply?job=1&lang=de'}),
-                _R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>'),
-            ],
+            'GET', 'https://careers.kestrel-werke.de/apply?job=1&lang=de', rtype='document', nav=True,
         )
         with mock.patch.object(apply_session, '_public_host', return_value=True):
             asyncio.run(dry_init._route(r_init))
         self.assertEqual(r_init.aborted, [])
-        self.assertEqual(r_init.fetches[1]['url'], 'https://careers.kestrel-werke.de/apply?job=1&lang=de')
-        self.assertEqual(len(r_init.fulfilled), 1)
+        self.assertEqual(r_init.fetches, [])
+        self.assertEqual(r_init.fulfilled, [{'response': prefetched}])
         self.assertIsNone(dry_init.autonomous_outcome)
         dry_init._initial_load_closed = True  # the initial goto returned
 
@@ -2547,18 +2562,17 @@ class Round8SessionTests(unittest.TestCase):
             mode='dry_run', authorised=False,
         )
         dry._capture_screenshot = mock.AsyncMock()
+        # Round 13 (F3c): the redirect was resolved before goto; the initial request is served the
+        # prefetched response and never fetched here.
+        prefetched = _prefetch(dry)
         r_init = _R5Route(
-            'GET', 'https://careers.kestrel-werke.de/apply?job=1', rtype='document', nav=True,
-            responses=[
-                _R5Resp(302, {'location': 'HTTPS://CAREERS.KESTREL-WERKE.DE:443/form?job=1&lang=de#form'}),
-                _R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>'),
-            ],
+            'GET', 'https://careers.kestrel-werke.de/form?job=1&lang=de', rtype='document', nav=True,
         )
         with mock.patch.object(apply_session, '_public_host', return_value=True):
             asyncio.run(dry._route(r_init))
         self.assertEqual(r_init.aborted, [])
-        self.assertEqual(len(r_init.fetches), 2)
-        self.assertEqual(len(r_init.fulfilled), 1)
+        self.assertEqual(r_init.fetches, [])
+        self.assertEqual(r_init.fulfilled, [{'response': prefetched}])
         self.assertIsNone(dry.autonomous_outcome)
         dry._initial_load_closed = True  # the initial goto returned
 
@@ -2575,23 +2589,19 @@ class Round8SessionTests(unittest.TestCase):
     def test_r11_f1_f2a_f3_sequence_initial_load_and_queryless_later_main_navs(self):
         import asyncio
 
-        # 1. Initial load (round 12): the 2-hop redirect chain is followed inside the handler;
-        #    a subsequent reload of the exact start_url (NO query string) is NOT exempted!
+        # 1. Initial load (round 13): the 2-hop chain was resolved before goto and the initial
+        #    request is served the prefetch; a subsequent reload of the exact start_url (NO query
+        #    string) is NOT exempted!
         dry = self._session(url='https://careers.kestrel-werke.de/apply', mode='dry_run', authorised=False)
         dry._capture_screenshot = mock.AsyncMock()
-        r0 = _R5Route(
-            'GET', 'https://careers.kestrel-werke.de/apply', rtype='document', nav=True,
-            responses=[
-                _R5Resp(302, {'location': '/portal/step0'}),
-                _R5Resp(302, {'location': '/portal/form'}),
-                _R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>'),
-            ],
-        )
+        _prefetch(dry)
+        r0 = _R5Route('GET', 'https://careers.kestrel-werke.de/portal/form', rtype='document', nav=True)
         r_reload_start = _R5Route('GET', 'https://careers.kestrel-werke.de/apply', rtype='document', nav=True)
         with mock.patch.object(apply_session, '_public_host', return_value=True):
             asyncio.run(dry._route(r0))
             self.assertIsNone(dry.autonomous_outcome)
-            self.assertEqual(len(r0.fetches), 3)
+            self.assertEqual(r0.fetches, [])
+            self.assertEqual(len(r0.fulfilled), 1)
             dry._initial_load_closed = True  # the initial goto returned
             asyncio.run(dry._route(r_reload_start))
         self.assertEqual(r_reload_start.aborted, ['blockedbyclient'])
@@ -2603,6 +2613,7 @@ class Round8SessionTests(unittest.TestCase):
         #    dry-run -> aborted, dry_run_done; live -> aborted without calling eligibility, needs_manual (off_destination_submit).
         dry_other = self._session(url='https://careers.kestrel-werke.de/apply', mode='dry_run', authorised=False)
         dry_other._capture_screenshot = mock.AsyncMock()
+        _prefetch(dry_other)
         r_init_d = _R5Route('GET', 'https://careers.kestrel-werke.de/apply', rtype='document', nav=True)
         r_other_d = _R5Route('GET', 'https://other-portal.example/step2', rtype='document', nav=True)
         with mock.patch.object(apply_session, '_public_host', return_value=True):
@@ -2616,6 +2627,7 @@ class Round8SessionTests(unittest.TestCase):
             url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True,
             on_before_submit=lambda: (_ for _ in ()).throw(AssertionError('must not check off-destination')),
         )
+        _prefetch(live_other)
         r_init_l = _R5Route('GET', 'https://careers.kestrel-werke.de/apply', rtype='document', nav=True)
         r_other_l = _R5Route('GET', 'https://other-portal.example/step2', rtype='document', nav=True)
         with mock.patch.object(apply_session, '_public_host', return_value=True):
@@ -2634,6 +2646,7 @@ class Round8SessionTests(unittest.TestCase):
             url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True,
             on_before_submit=lambda: (checks.append(1), True)[1],
         )
+        _prefetch(live_res)
         r_init_r = _R5Route('GET', 'https://careers.kestrel-werke.de/apply', rtype='document', nav=True)
         r_nav1 = _R5Route('GET', 'https://careers.kestrel-werke.de/step2', rtype='document', nav=True)
         r_nav2 = _R5Route('GET', 'https://careers.kestrel-werke.de/step3', rtype='document', nav=True)
@@ -2826,7 +2839,8 @@ class Round12SessionTests(unittest.TestCase):
 
         # The first main-frame document request is recorded synchronously, before any await.
         s_sync = self._session()
-        first = self._doc(self.RESERVED, responses=[ok])
+        _prefetch(s_sync, ok)
+        first = self._doc(self.RESERVED)
         seen_at_first_await = []
 
         async def chain_check(request):
@@ -2840,21 +2854,27 @@ class Round12SessionTests(unittest.TestCase):
         self.assertIsNone(s_sync.autonomous_outcome)
 
         # A request whose redirected_from chain reaches the recorded object is part of the load.
+        # Round 13 (F3c): it is still never fetched here; only the recorded request is answered,
+        # and only from the prefetch, so the chained hop ends the session.
         s_chain = self._session()
-        r_init = self._doc(self.RESERVED, responses=[ok])
+        _prefetch(s_chain, ok)
+        r_init = self._doc(self.RESERVED)
         r_mid = self._doc('https://careers.kestrel-werke.de/de/apply', redirected_from=r_init.request)
         r_hop = self._doc(
             'https://careers.kestrel-werke.de/de/apply/form', responses=[ok], redirected_from=r_mid.request,
         )
         self._run(s_chain, r_init, r_hop)
-        self.assertEqual(r_hop.aborted, [])
-        self.assertEqual(len(r_hop.fetches), 1)
-        self.assertIsNone(s_chain.autonomous_outcome)
+        self.assertEqual(r_init.fulfilled, [{'response': ok}])
+        self.assertEqual(r_hop.fetches, [])
+        self.assertEqual(r_hop.aborted, ['blockedbyclient'])
+        self.assertEqual(s_chain.autonomous_outcome, 'dry_run_done')
+        self.assertEqual(s_chain.autonomous_reason, 'redirect_chain_failed')
 
         # While goto is still pending, an unchained main-frame request is NOT part of the load,
         # even to the very same URL (no URL comparison, no "until commit" heuristic).
         s_unchained = self._session()
-        r_init2 = self._doc(self.RESERVED, responses=[ok])
+        _prefetch(s_unchained, ok)
+        r_init2 = self._doc(self.RESERVED)
         r_same_url = self._doc(self.RESERVED)
         self._run(s_unchained, r_init2, r_same_url)
         self.assertFalse(s_unchained._initial_load_closed)
@@ -2864,7 +2884,8 @@ class Round12SessionTests(unittest.TestCase):
 
         # Once the initial goto returned, even a chained request is no longer exempt.
         s_closed = self._session()
-        r_init3 = self._doc(self.RESERVED, responses=[ok])
+        _prefetch(s_closed, ok)
+        r_init3 = self._doc(self.RESERVED)
         self._run(s_closed, r_init3)
         asyncio.run(s_closed._close_initial_load())
         r_late = self._doc('https://careers.kestrel-werke.de/next?stage=2', redirected_from=r_init3.request)
@@ -2873,8 +2894,7 @@ class Round12SessionTests(unittest.TestCase):
         self.assertEqual(s_closed.autonomous_outcome, 'dry_run_done')
         self.assertEqual(s_closed.autonomous_reason, 'would submit (GET navigation)')
 
-        # The initial request's own redirects are followed in the handler (one request) and the
-        # prefetched start response is served without a second fetch.
+        # The prefetched start response is served without a second fetch.
         s_pref = self._session()
         prefetched = _R5Resp(200, {'content-type': 'text/html'}, b'<p>Prefetched</p>')
         s_pref._prefetched_initial_response = prefetched
@@ -2971,6 +2991,258 @@ class Round12SessionTests(unittest.TestCase):
 
         self._run(dry, ObservingRoute('GET', 'https://careers.kestrel-werke.de/step2', rtype='document', nav=True))
         self.assertEqual(observed, [('dry_run_done', True)])
+
+
+class _R13RequestApi:
+    """Fake ``browser_context.request``: answers each GET from ``handler(url)`` and records it."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls: list[str] = []
+        self.kwargs: list[dict] = []
+
+    async def get(self, url, **kwargs):
+        self.calls.append(url)
+        self.kwargs.append(kwargs)
+        result = self.handler(url)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+class Round13SessionTests(unittest.TestCase):
+    """Review round 13 (F3a-c): one start-URL redirect path, no fallback; invented companies only."""
+
+    START = 'https://careers.kestrel-werke.de/apply'
+    PUBLIC = frozenset({'careers.kestrel-werke.de', 'jobs.kestrel-werke.de'})
+
+    def _session(self, *, mode='live', url=None, handler=None):
+        import types
+
+        s = apply_session.ApplySession(
+            profile_id=-131, job_id=-131, url=url or self.START, title='PM',
+            context={}, files={}, autostart=False, autonomous=True,
+            autonomous_mode=mode, authorised=(mode == 'live'),
+        )
+        self.addCleanup(lambda: __import__('shutil').rmtree(s._folder, ignore_errors=True))
+        s._capture_screenshot = mock.AsyncMock()
+        api = _R13RequestApi(handler or (lambda _url: _R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>')))
+        s.browser_context = types.SimpleNamespace(request=api)
+        return s, api
+
+    def _resolve(self, session):
+        import asyncio
+
+        with mock.patch.object(apply_session, '_public_host', side_effect=lambda host: host in self.PUBLIC):
+            return asyncio.run(session._resolve_start_url())
+
+    @staticmethod
+    def _redirect(location, status=302):
+        return _R5Resp(status, {'location': location})
+
+    def _assert_stopped(self, session, outcome, reason):
+        self.assertEqual(session.autonomous_outcome, outcome)
+        self.assertEqual(session.autonomous_reason, reason)
+        self.assertIsNone(session._prefetched_initial_response)
+        self.assertTrue(session._closing.is_set())
+
+    # --- F3c: no routed redirect fallback --------------------------------------------------
+
+    def test_r13_f3c_failed_prefetch_ends_the_session_and_is_never_retried(self):
+        import types
+
+        # The first GET fails: live -> needs_manual, dry run -> dry_run_done, same reason.
+        for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
+            with self.subTest(mode=mode):
+                s, api = self._session(mode=mode, handler=lambda _url: TimeoutError('timed out'))
+                self.assertIsNone(self._resolve(s))
+                self.assertEqual(api.calls, [self.START])
+                self._assert_stopped(s, outcome, 'redirect_chain_failed')
+
+        # A failure after the first request: needs_manual, and the failed GET is not retried.
+        def fail_second(url):
+            if url == self.START:
+                return self._redirect('/de/apply')
+            return ConnectionResetError('reset')
+
+        s, api = self._session(handler=fail_second)
+        self.assertIsNone(self._resolve(s))
+        self.assertEqual(api.calls, [self.START, 'https://careers.kestrel-werke.de/de/apply'])
+        self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+
+        # An unreadable or oversized final response is a failed chain too (never re-fetched).
+        class BrokenBody(_R5Resp):
+            async def body(self):
+                raise RuntimeError('body gone')
+
+        oversized = _R5Resp(200, {'content-length': str(apply_session._MAX_AUTONOMOUS_RESPONSE_BYTES + 1)})
+        for label, resp in (('unreadable', BrokenBody(200)), ('oversized', oversized)):
+            with self.subTest(final=label):
+                s, api = self._session(handler=lambda _url, r=resp: r)
+                self.assertIsNone(self._resolve(s))
+                self.assertEqual(api.calls, [self.START])
+                self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+
+        # No request client at all: no fallback either.
+        s, _api = self._session()
+        s.browser_context = types.SimpleNamespace(request=None)
+        self.assertIsNone(self._resolve(s))
+        self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+
+    def test_r13_f3c_initial_request_without_prefetch_is_never_fetched_by_the_route(self):
+        import asyncio
+
+        for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
+            with self.subTest(mode=mode):
+                s, _api = self._session(mode=mode)
+                s._agent_active = True
+                route = _R5Route(
+                    'GET', self.START, rtype='document', nav=True,
+                    responses=[
+                        _R5Resp(302, {'location': 'https://careers.kestrel-werke.de/de/apply'}),
+                        _R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>'),
+                    ],
+                )
+                with mock.patch.object(apply_session, '_public_host', return_value=True):
+                    asyncio.run(s._route(route))
+                self.assertIs(s._initial_request, route.request)
+                self.assertEqual(route.fetches, [])
+                self.assertEqual(route.fulfilled, [])
+                self.assertEqual(route.aborted, ['blockedbyclient'])
+                self.assertEqual(s.autonomous_outcome, outcome)
+                self.assertEqual(s.autonomous_reason, 'redirect_chain_failed')
+
+    def test_r13_f3c_successful_chain_is_served_from_the_prefetch_only(self):
+        import asyncio
+
+        final = _R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>')
+
+        def chain(url):
+            return final if url.endswith('/de/apply') else self._redirect('/de/apply#form')
+
+        s, api = self._session(handler=chain)
+        self.assertEqual(self._resolve(s), 'https://careers.kestrel-werke.de/de/apply#form')
+        self.assertEqual(api.calls, [self.START, 'https://careers.kestrel-werke.de/de/apply'])
+        self.assertTrue(all(kw.get('max_redirects') == 0 for kw in api.kwargs))
+        self.assertIs(s._prefetched_initial_response, final)
+        self.assertIsNone(s.autonomous_outcome)
+        s._agent_active = True
+        route = _R5Route('GET', 'https://careers.kestrel-werke.de/de/apply', rtype='document', nav=True)
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(s._route(route))
+        self.assertEqual(route.fetches, [])
+        self.assertEqual(route.fulfilled, [{'response': final}])
+        self.assertIsNone(s.autonomous_outcome)
+
+    # --- F3a: one shared egress check before every GET -------------------------------------
+
+    def test_r13_f3a_every_prefetch_get_is_egress_checked_first_included(self):
+        # The first GET is checked too (resolving is not only guarded by the caller).
+        s, api = self._session(url='https://10.0.0.5/apply')
+        self.assertIsNone(self._resolve(s))
+        self.assertEqual(api.calls, [])
+        self.assertEqual(s.autonomous_reason, 'private_host')
+
+        s, api = self._session(url='https://de.linkedin.com/jobs/view/1')
+        self.assertIsNone(self._resolve(s))
+        self.assertEqual(api.calls, [])
+        self.assertEqual(s.autonomous_reason, 'linkedin')
+
+        # Redirect targets: the scheme is parsed and lowercased before any prefix test, the host
+        # must be present and public, and LinkedIn is blocked, all before the hop connects.
+        cases = {
+            'upper_case_scheme_private_host': ('HTTP://10.0.0.5/collect', 'private_host'),
+            'mixed_case_scheme_private_host': ('hTtPs://192.168.1.10/', 'private_host'),
+            'upper_case_scheme_linkedin': ('HTTPS://WWW.LINKEDIN.COM/jobs/view/1', 'linkedin'),
+            'non_http_scheme': ('ftp://jobs.kestrel-werke.de/cv.pdf', 'private_host'),
+            'websocket_scheme': ('wss://jobs.kestrel-werke.de/live', 'private_host'),
+            'missing_host': ('http:///apply', 'private_host'),
+            'user_info': ('https://user:pw@jobs.kestrel-werke.de/apply', 'private_host'),
+            'unknown_host': ('https://collector.fictional-tracker.example/', 'private_host'),
+        }
+        for label, (location, reason) in cases.items():
+            with self.subTest(case=label):
+                s, api = self._session(handler=lambda url, loc=location: (
+                    self._redirect(loc) if url == self.START else _R5Resp(200)
+                ))
+                self.assertIsNone(self._resolve(s))
+                self.assertEqual(api.calls, [self.START], 'the blocked hop must never be requested')
+                self.assertEqual(s.autonomous_outcome, 'needs_manual')
+                self.assertEqual(s.autonomous_reason, reason)
+
+    def test_r13_f3a_scheme_tests_use_the_parsed_lowercased_scheme(self):
+        import asyncio
+
+        s, _api = self._session()
+        with mock.patch.object(apply_session, '_public_host', side_effect=lambda host: host in self.PUBLIC):
+            # The shared check used by _route and the prefetch.
+            self.assertEqual(asyncio.run(s._check_autonomous_url('HTTP://10.0.0.5/')), 'private_host')
+            self.assertEqual(asyncio.run(s._check_autonomous_url('WSS://10.0.0.5/live')), 'private_host')
+            self.assertIsNone(asyncio.run(s._check_autonomous_url('HTTPS://JOBS.KESTREL-WERKE.DE/')))
+            # The synchronous start-URL / framenavigated check.
+            self.assertEqual(apply_session.check_autonomous_egress_url('HTTP://10.0.0.5/'), 'private_host')
+            self.assertEqual(apply_session.check_autonomous_egress_url('Https://192.168.1.10/'), 'private_host')
+        self.assertTrue(apply_session._is_blocked_dry_run_request(
+            types_namespace(method='GET', url='WSS://jobs.kestrel-werke.de/live', resource_type='other', headers={}),
+        ))
+        self.assertEqual(apply_session._url_scheme('HTTPS://X.example/'), 'https')
+        self.assertEqual(apply_session._url_scheme('http://[::1'), '')
+
+    # --- F3b: no repeats, short chain ------------------------------------------------------
+
+    def test_r13_f3b_repeated_hop_stops_the_chain_without_requesting_it_again(self):
+        b_url = 'https://jobs.kestrel-werke.de/b'
+        loops = {
+            'a_b_a': {self.START: b_url, b_url: self.START},
+            'fragment_only': {self.START: '#anchor'},
+            'same_resource_spelled_differently': {
+                self.START: 'HTTPS://CAREERS.Kestrel-Werke.DE.:443/apply#form',
+            },
+            'self_redirect': {self.START: self.START},
+        }
+        for label, table in loops.items():
+            with self.subTest(loop=label):
+                s, api = self._session(handler=lambda url, t=table: (
+                    self._redirect(t[url]) if url in t else _R5Resp(200)
+                ))
+                self.assertIsNone(self._resolve(s))
+                expected_calls = [self.START, b_url] if label == 'a_b_a' else [self.START]
+                self.assertEqual(api.calls, expected_calls)
+                self._assert_stopped(s, 'needs_manual', 'redirect_loop')
+
+        s, api = self._session(mode='dry_run', handler=lambda url: self._redirect('#anchor'))
+        self.assertIsNone(self._resolve(s))
+        self.assertEqual(api.calls, [self.START])
+        self._assert_stopped(s, 'dry_run_done', 'redirect_loop')
+
+    def test_r13_f3b_chain_is_at_most_five_gets(self):
+        def hops(final_index):
+            def handler(url):
+                index = int(url.rsplit('/h', 1)[1]) if '/h' in url else 0
+                if index >= final_index:
+                    return _R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>')
+                return self._redirect(f'/h{index + 1}')
+            return handler
+
+        self.assertEqual(apply_session._MAX_START_URL_HOPS, 5)
+        # Five GETs (four redirects) still resolve.
+        s, api = self._session(handler=hops(4))
+        self.assertEqual(self._resolve(s), 'https://careers.kestrel-werke.de/h4')
+        self.assertEqual(len(api.calls), 5)
+        self.assertIsNone(s.autonomous_outcome)
+        # A sixth GET is never made: the chain fails instead.
+        s, api = self._session(handler=hops(5))
+        self.assertIsNone(self._resolve(s))
+        self.assertEqual(len(api.calls), 5)
+        self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+        guard_logs = [e['text'] for e in s.snapshot()['log'] if e['kind'] == 'guard']
+        self.assertTrue(any(t.startswith('too_many_redirects') for t in guard_logs), guard_logs)
+
+
+def types_namespace(**kwargs):
+    import types
+
+    return types.SimpleNamespace(**kwargs)
 
 
 @unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
@@ -3501,9 +3773,10 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
         import time as _time
         from http.server import BaseHTTPRequestHandler
 
-        # Round 12 (F3): a 302 to "#anchor" is a fragment-only hop that never issues a request. It
-        # must not keep the initial-load exemption open: the later /next?stage=2 navigation is a
-        # possibly submitting request, so in dry run it never reaches the server.
+        # Round 12 (F3): a redirect ending in "#anchor" must not keep the initial-load exemption
+        # open: the later /next?stage=2 navigation is a possibly submitting request, so in dry run
+        # it never reaches the server. Round 13 (F3b): a 302 to a bare "#anchor" on the same URL is
+        # a redirect loop (see the round 13 test), so the fragment hop here lands on /form.
         hits = []
 
         class FragmentSite(BaseHTTPRequestHandler):
@@ -3512,9 +3785,9 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
 
             def do_GET(self):
                 hits.append(self.path)
-                if self.path == '/start' and hits.count('/start') == 1:
+                if self.path == '/start':
                     self.send_response(302)
-                    self.send_header('Location', '#anchor')
+                    self.send_header('Location', '/form#anchor')
                     self.end_headers()
                     return
                 self.send_response(200)
@@ -3547,10 +3820,96 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
             s._thread.join(timeout=30)
         self.assertFalse(s._thread.is_alive())
         self.assertFalse(any(path.startswith('/next') for path in hits), hits)
+        # Round 13 (F3c): each chain URL was requested once (prefetch only, no routed re-fetch).
+        self.assertEqual(hits, ['/start', '/form'])
         self.assertEqual(s.autonomous_outcome, 'dry_run_done')
         self.assertEqual(s.autonomous_reason, 'would submit (GET navigation)')
         # The page opened at the resolved start URL (fragment included), not a synthetic page.
-        self.assertTrue(ready_url.endswith('/start#anchor'), ready_url)
+        self.assertTrue(ready_url.endswith('/form#anchor'), ready_url)
+
+
+@unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
+class AutonomousBrowserRound13Tests(unittest.TestCase):
+    """Real Chromium probes for review round 13 (F3b, F3c): start URLs with redirect loops or
+    failing chains go to manual handling; nothing is requested twice."""
+
+    def _run_session(self, handler_cls, *, mode='dry_run'):
+        import time as _time
+
+        srv = _r5_server(handler_cls)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
+            s = apply_session.ApplySession(
+                profile_id=-131, job_id=-131, url=f'http://127.0.0.1:{srv.server_port}/start', title='R13-F3',
+                context={}, files={}, autostart=False, autonomous=True,
+                autonomous_mode=mode, authorised=(mode == 'live'),
+            )
+            s._agent_active = True
+            s.start()
+            deadline = _time.monotonic() + 30
+            while s._thread.is_alive() and _time.monotonic() < deadline and s.autonomous_outcome is None:
+                _time.sleep(0.1)
+            s._thread.join(timeout=30)
+            s.close()
+        self.assertFalse(s._thread.is_alive())
+        return s
+
+    def test_r13_chromium_fragment_only_redirect_loop_goes_to_manual(self):
+        from http.server import BaseHTTPRequestHandler
+
+        hits = []
+
+        class LoopSite(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path == '/start':
+                    self.send_response(302)
+                    self.send_header('Location', '#anchor')
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(b'<!doctype html><p id="anchor">Apply here</p>')
+
+        for mode, outcome in (('dry_run', 'dry_run_done'), ('live', 'needs_manual')):
+            with self.subTest(mode=mode):
+                hits.clear()
+                s = self._run_session(LoopSite, mode=mode)
+                self.assertEqual(hits, ['/start'])
+                self.assertEqual(s.autonomous_outcome, outcome)
+                self.assertEqual(s.autonomous_reason, 'redirect_loop')
+                self.assertNotEqual(s.state, 'ready')
+
+    def test_r13_chromium_failing_chain_is_not_retried_or_followed_by_the_route(self):
+        from http.server import BaseHTTPRequestHandler
+
+        hits = []
+
+        class BrokenSite(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path == '/start':
+                    self.send_response(302)
+                    self.send_header('Location', '/broken')
+                    self.end_headers()
+                    return
+                # /broken: drop the connection without any response.
+                self.close_connection = True
+
+        s = self._run_session(BrokenSite, mode='live')
+        self.assertEqual(hits.count('/start'), 1, hits)
+        self.assertEqual(hits.count('/broken'), 1, hits)
+        self.assertEqual(s.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s.autonomous_reason, 'redirect_chain_failed')
+        self.assertEqual(s.non_get_requests, 0)
 
 
 if __name__ == '__main__':

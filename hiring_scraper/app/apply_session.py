@@ -151,6 +151,44 @@ _MAX_AUTONOMOUS_RESPONSE_BYTES = 10 * 1024 * 1024
 _CREDENTIAL_HEADERS = frozenset({'authorization', 'proxy-authorization'})
 _SAFE_CROSS_ORIGIN_HOP_HEADERS = frozenset({'accept', 'accept-language', 'user-agent'})
 _DEFAULT_PORTS = {'http': 80, 'https': 443, 'ws': 80, 'wss': 443}
+_HTTP_SCHEMES = frozenset({'http', 'https'})
+_NETWORK_SCHEMES = frozenset({'http', 'https', 'ws', 'wss'})
+_LOCAL_SCHEMES = frozenset({'data', 'blob', 'about'})
+# Round 13 (F3b): the start URL's redirect chain is at most this many GET requests.
+_MAX_START_URL_HOPS = 5
+
+
+def _url_scheme(url: str | None) -> str:
+    """Round 13 (F3a): the parsed, lowercased scheme of ``url`` ('' when it does not parse).
+
+    Every scheme test uses this instead of a case-sensitive ``startswith`` prefix check.
+    """
+    try:
+        return (urlsplit(str(url or '')).scheme or '').lower()
+    except ValueError:
+        return ''
+
+
+def _start_chain_key(url: str) -> str | None:
+    """Round 13 (F3b): the fragment-free canonical network URL of one start-chain hop.
+
+    Scheme and host are canonicalised and a default port is dropped, so the same resource spelled
+    differently is still recognised as already requested. ``None`` when the URL does not parse.
+    """
+    try:
+        parts = urlsplit(urldefrag(str(url or '')).url)
+        scheme = (parts.scheme or '').lower()
+        host = canonicalize_host(parts.hostname)
+        port = parts.port
+    except ValueError:
+        return None
+    if not scheme or not host:
+        return None
+    netloc = f'[{host}]' if ':' in host else host
+    if port is not None and port != _DEFAULT_PORTS.get(scheme):
+        netloc = f'{netloc}:{port}'
+    query = f'?{parts.query}' if parts.query else ''
+    return f'{scheme}://{netloc}{parts.path or "/"}{query}'
 
 _LOGIN_PAGE_RE = re.compile(
     r'\b(create\s+(?:an?\s+)?account|register\s+(?:an?\s+)?account|sign\s+up|sign\s+in|log\s+in|'
@@ -634,8 +672,7 @@ def _is_blocked_dry_run_request(request) -> bool:
     resource_type = (getattr(request, 'resource_type', None) or '').casefold()
     if resource_type == 'websocket':
         return True
-    url = (getattr(request, 'url', None) or '').casefold()
-    if url.startswith(('ws://', 'wss://')):
+    if _url_scheme(getattr(request, 'url', None)) in {'ws', 'wss'}:
         return True
     headers = getattr(request, 'headers', None) or {}
     if isinstance(headers, dict):
@@ -674,8 +711,11 @@ def check_autonomous_egress_url(url: str | None) -> str | None:
     cleaned = url.strip()
     if is_linkedin_url(cleaned):
         return 'linkedin'
-    if cleaned.startswith(('http://', 'https://', 'ws://', 'wss://')):
-        host = canonicalize_host(urlsplit(cleaned).hostname)
+    if _url_scheme(cleaned) in _NETWORK_SCHEMES:
+        try:
+            host = canonicalize_host(urlsplit(cleaned).hostname)
+        except ValueError:
+            return 'private_host'
         if not host or not _public_host(host):
             return 'private_host'
     return None
@@ -1032,6 +1072,7 @@ class ApplySession:
         self._initial_load_closed = False
         # The start URL's redirect chain is resolved before ``goto`` (see ``_resolve_start_url``);
         # the final response is served to the recorded initial request without a second fetch.
+        # Round 13 (F3c): it is the only way the initial request is ever answered.
         self._prefetched_initial_response = None
         # Round 12 (F2b): set synchronously by a stop path whose reason needs an await to settle.
         self._stop_pending = False
@@ -1509,25 +1550,47 @@ class ApplySession:
                 await browser.close()
 
     async def _resolve_start_url(self) -> str | None:
-        """Round 12 (F3): follow the start URL's redirect chain before the initial ``goto``.
+        """Round 12 (F3) + Round 13 (F3a-c): follow the start URL's redirect chain before ``goto``.
 
         Playwright never routes the next hop of a redirect, so a redirect cannot be tied to the
         initial request by ``redirected_from``. Each hop is fetched here with ``max_redirects=0``
-        (GET, no body, the browser context's cookie jar) and checked like a routed hop (http(s),
-        no LinkedIn, public host) before it connects. ``goto`` then opens the final URL, so the page
-        keeps its real URL and origin, and the recorded initial request is served the prefetched
-        final response without a second fetch.
+        (GET, no body, the browser context's cookie jar). ``goto`` then opens the final URL, so the
+        page keeps its real URL and origin, and the recorded initial request is served the
+        prefetched final response without a second fetch.
 
-        Returns the URL to open, the start URL when resolving fails (the route handler then follows
-        any redirect itself), or ``None`` when the session stopped.
+        * Before every GET, the first included, ``_start_chain_hit`` runs the shared egress check
+          (parsed lowercased scheme http/https, a hostname, and ``_check_autonomous_url``).
+        * At most ``_MAX_START_URL_HOPS`` GETs. A hop whose fragment-free canonical URL was
+          already requested stops the chain without requesting it again (``redirect_loop``).
+        * There is no fallback: any failure (no request client, a failed GET, too many hops, an
+          oversized or unreadable final response) ends the session (``redirect_chain_failed``).
+          A GET is never retried.
+
+        Returns the URL to open, or ``None`` when the session stopped.
         """
         request_api = getattr(getattr(self, 'browser_context', None), 'request', None)
         if request_api is None:
-            return self.start_url
+            self._stop_start_chain('redirect_chain_failed', self.start_url)
+            return None
         current_url = self.start_url
-        for _hop in range(_MAX_AUTONOMOUS_REDIRECT_HOPS):
+        requested: set[str] = set()
+        for _hop in range(_MAX_START_URL_HOPS):
             if self._is_terminal_or_closing():
                 return None
+            hit = await self._start_chain_hit(current_url)
+            if self._is_terminal_or_closing():
+                return None
+            if hit is not None:
+                self._trip_egress_block(hit, current_url)
+                return None
+            key = _start_chain_key(current_url)
+            if key is None:
+                self._stop_start_chain('redirect_chain_failed', current_url)
+                return None
+            if key in requested:
+                self._stop_start_chain('redirect_loop', current_url)
+                return None
+            requested.add(key)
             try:
                 resp = await request_api.get(
                     urldefrag(current_url).url,
@@ -1535,8 +1598,9 @@ class ApplySession:
                     timeout=15_000,
                     headers={'accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'},
                 )
-            except Exception:  # noqa: BLE001 - fall back to the routed load
-                return self.start_url
+            except Exception:  # noqa: BLE001 - never retried, never handed to the route handler
+                self._stop_start_chain('redirect_chain_failed', current_url)
+                return None
             keep = False
             try:
                 if self._is_terminal_or_closing():
@@ -1545,34 +1609,55 @@ class ApplySession:
                 headers = getattr(resp, 'headers', None) or {}
                 location = headers.get('location') or headers.get('Location')
                 if 300 <= status < 400 and location:
-                    next_url = urljoin(current_url, str(location).strip())
-                    if not public_url(next_url):
-                        self._trip_egress_block('linkedin' if is_linkedin_url(next_url) else 'private_host', next_url)
-                        return None
-                    next_hit = await self._check_autonomous_url(next_url)
-                    if self._is_terminal_or_closing():
-                        return None
-                    if next_hit is not None:
-                        self._trip_egress_block(next_hit, next_url)
-                        return None
-                    current_url = next_url
+                    current_url = urljoin(current_url, str(location).strip())
                     continue
                 if self._response_too_large(headers):
-                    return current_url
+                    self._stop_start_chain('redirect_chain_failed', current_url, log_code='response_too_large')
+                    return None
                 try:
                     body = await resp.body()
                 except Exception:  # noqa: BLE001
-                    return current_url
-                if len(body or b'') > _MAX_AUTONOMOUS_RESPONSE_BYTES or self._is_terminal_or_closing():
-                    return current_url
+                    self._stop_start_chain('redirect_chain_failed', current_url)
+                    return None
+                if self._is_terminal_or_closing():
+                    return None
+                if len(body or b'') > _MAX_AUTONOMOUS_RESPONSE_BYTES:
+                    self._stop_start_chain('redirect_chain_failed', current_url, log_code='response_too_large')
+                    return None
                 self._prefetched_initial_response = resp
                 keep = True
                 return current_url
             finally:
                 if not keep:
                     await _dispose_response(resp)
-        self._log_guard('too_many_redirects', current_url)
-        return self.start_url
+        self._stop_start_chain('redirect_chain_failed', current_url, log_code='too_many_redirects')
+        return None
+
+    async def _start_chain_hit(self, url: str) -> str | None:
+        """Round 13 (F3a): the egress check before every start-chain GET, the first included.
+
+        The parsed, lowercased scheme must be http or https and the URL needs a hostname (and no
+        user info). Then the same LinkedIn and public-host check ``_route`` uses runs
+        (``_check_autonomous_url``). Returns ``'linkedin'``, ``'private_host'`` or ``None``.
+        """
+        if is_linkedin_url(url):
+            return 'linkedin'
+        try:
+            parts = urlsplit(str(url or ''))
+            hostname = parts.hostname
+            userinfo = parts.username is not None or parts.password is not None
+        except ValueError:
+            return 'private_host'
+        if _url_scheme(url) not in _HTTP_SCHEMES or not hostname or userinfo:
+            return 'private_host'
+        return await self._check_autonomous_url(url)
+
+    def _stop_start_chain(self, reason: str, detail: str = '', *, log_code: str | None = None) -> None:
+        """Round 13 (F3c): end the session when the start URL's chain cannot be resolved.
+
+        ``needs_manual`` with ``reason``; in a dry run, ``dry_run_done`` with the same reason.
+        """
+        self._stop_session(reason, detail, log_code=log_code, dry_run_outcome='dry_run_done')
 
     async def _capture_screenshot(self):
         page = getattr(self, 'page', None)
@@ -1588,17 +1673,27 @@ class ApplySession:
         """Close an autonomous session immediately on a LinkedIn or private-host hit (C4 host+reason only)."""
         self._stop_session(reason, detail, log_code=f'egress_{reason}')
 
-    def _stop_session(self, reason: str, detail: str = '', *, log_code: str | None = None) -> None:
+    def _stop_session(
+        self,
+        reason: str,
+        detail: str = '',
+        *,
+        log_code: str | None = None,
+        dry_run_outcome: str | None = None,
+    ) -> None:
         """End an autonomous session with a fixed reason code: ``needs_manual``, or ``uncertain`` when a
-        non-GET request (or a WebSocket or consumed submission) already left the browser in a live session."""
+        non-GET request (or a WebSocket or consumed submission) already left the browser in a live session.
+        ``dry_run_outcome`` replaces ``needs_manual`` in a dry run."""
         if not self._egress_blocked:
             self._egress_blocked = True
             left = self.non_get_requests > 0 or self.websockets_left > 0 or self.submission_consumed
-            self.autonomous_outcome = (
-                'uncertain'
-                if (self.autonomous_mode == 'live' and left)
-                else 'needs_manual'
-            )
+            if self.autonomous_mode == 'live' and left:
+                self.autonomous_outcome = 'uncertain'
+            elif dry_run_outcome is not None and self.autonomous_mode != 'live':
+                self.autonomous_outcome = dry_run_outcome
+                self.summary = reason
+            else:
+                self.autonomous_outcome = 'needs_manual'
             self.autonomous_reason = reason
             self._finished = True
             self._agent_active = False
@@ -1611,8 +1706,11 @@ class ApplySession:
             return None
         if is_linkedin_url(url):
             return 'linkedin'
-        if url.startswith(('http://', 'https://', 'ws://', 'wss://')):
-            host = canonicalize_host(urlsplit(url).hostname)
+        if _url_scheme(url) in _NETWORK_SCHEMES:
+            try:
+                host = canonicalize_host(urlsplit(url).hostname)
+            except ValueError:
+                return 'private_host'
             loop = asyncio.get_running_loop()
             allowed = bool(host) and await loop.run_in_executor(None, _public_host, host)
             if not allowed:
@@ -1719,12 +1817,35 @@ class ApplySession:
         except ValueError:
             return False
 
+    async def _fulfill_initial_request(self, route, request) -> None:
+        """Round 13 (F3c): answer the initial load only from a successful start-chain prefetch.
+
+        The recorded initial request is fulfilled with the prefetched final response. Anything
+        else that counts as the initial load (no prefetch, or a request that merely chains to the
+        initial one) is aborted and ends the session (``redirect_chain_failed``): the route handler
+        never follows the initial load's redirects itself.
+        """
+        prefetched = None
+        if request is self._initial_request:
+            prefetched, self._prefetched_initial_response = self._prefetched_initial_response, None
+        try:
+            if prefetched is None:
+                # Terminal state first, then abort.
+                self._stop_start_chain('redirect_chain_failed', str(getattr(request, 'url', '') or ''))
+                await route.abort('blockedbyclient')
+                return
+            if self._is_terminal_or_closing():
+                await route.abort('blockedbyclient')
+                return
+            await route.fulfill(response=prefetched)
+        finally:
+            await _dispose_response(prefetched)
+
     async def _fetch_and_fulfill_autonomous(
         self,
         route,
         *,
         sensitive: bool = False,
-        is_initial_nav: bool = False,
         is_main_doc: bool = False,
     ) -> None:
         """C1 + round 5 (2.2/2.3) + round 7 (2) + round 11 (R9-F1/F2/F3): fetch with max_redirects=0,
@@ -1733,10 +1854,9 @@ class ApplySession:
 
         * Subresources (any non-document request) whose redirect hop changes origin are aborted so
           the resource does not load; same-origin hops are followed with the per-hop check.
-        * Round 12 (F3): the recorded initial request is served the prefetched final response of
-          ``_resolve_start_url``. Any redirect it still gets is followed here, hop-checked, so the
-          whole chain stays one request (``redirected_from`` never links routed hops).
-        * Other plain GET document navigations (sub-frames) keep the synthetic HTML redirect so
+        * Round 13 (F3c): the initial load never comes here; ``_fulfill_initial_request`` serves it
+          only from the start-chain prefetch (there is no routed redirect fallback).
+        * Plain GET document navigations (sub-frames) keep the synthetic HTML redirect so
           Chromium issues the next hop as a fresh navigation with its own cookies; cross-origin
           hops suppress ``Referer``.
         * ``sensitive`` requests (non-GET, a body, or credentials) are never rewritten into a
@@ -1753,17 +1873,6 @@ class ApplySession:
         rtype = (getattr(request, 'resource_type', None) or '').casefold()
         is_nav = bool(request.is_navigation_request())
         is_document = is_nav and (not rtype or rtype == 'document')
-
-        if is_initial_nav and request is self._initial_request and self._prefetched_initial_response is not None:
-            prefetched, self._prefetched_initial_response = self._prefetched_initial_response, None
-            try:
-                if self._is_terminal_or_closing():
-                    await route.abort('blockedbyclient')
-                    return
-                await route.fulfill(response=prefetched)
-            finally:
-                await _dispose_response(prefetched)
-            return
 
         for hop in range(_MAX_AUTONOMOUS_REDIRECT_HOPS):
             # Round 11 (R9-F2b): re-check stop flags before each fetch / redirect-hop fetch.
@@ -1838,15 +1947,13 @@ class ApplySession:
                         return
                     next_method = current_method if status in (307, 308) else 'GET'
                     next_has_body = current_has_body if status in (307, 308) else False
-                    # Round 11 (R9-F1, R9-F2a): same classifier and gate as direct requests.
-                    # Round 12 (F3): an initial-load hop stays exempt only while the exemption
-                    # is open.
-                    hop_initial = is_initial_nav and not self._initial_load_closed
+                    # Round 11 (R9-F1, R9-F2a): same classifier and gate as direct requests. Round 13
+                    # (F3c): no hop here belongs to the initial load.
                     hop_submitting, hop_get_nav = self._classify_autonomous_request(
                         method=next_method,
                         has_body=next_has_body,
                         is_main_doc=is_main_doc,
-                        is_initial_nav=hop_initial,
+                        is_initial_nav=False,
                         is_get_form=False,
                     )
                     if hop_submitting:
@@ -1857,7 +1964,7 @@ class ApplySession:
                         ):
                             return
                         sensitive = True
-                    if is_document and next_method == 'GET' and not sensitive and not is_initial_nav:
+                    if is_document and next_method == 'GET' and not sensitive:
                         # Fulfill as an HTML redirect preserving Set-Cookie so Chromium issues
                         # the next hop as a fresh navigation that re-enters _route and updates page.url.
                         fwd_headers = _extract_set_cookie_headers(resp)
@@ -1918,10 +2025,11 @@ class ApplySession:
                 await route.abort('blockedbyclient')
                 return
             url = str(getattr(request, 'url', '') or '')
-            if url.startswith(('data:', 'blob:', 'about:')):
+            scheme = _url_scheme(url)
+            if scheme in _LOCAL_SCHEMES:
                 await route.continue_()
                 return
-            if not url.startswith(('http://', 'https://', 'ws://', 'wss://')):
+            if scheme not in _NETWORK_SCHEMES:
                 # Round 12 (F2b): terminal state first, then abort.
                 self._trip_egress_block('private_host', url)
                 await route.abort('blockedbyclient')
@@ -1959,7 +2067,7 @@ class ApplySession:
                 is_get_form=is_get_form,
             )
             if possibly_submitting:
-                if not url.startswith(('http://', 'https://')) and self._can_live_post():
+                if scheme not in _HTTP_SCHEMES and self._can_live_post():
                     await route.abort('blockedbyclient')
                     return
                 if not await self._gate_autonomous_possibly_submitting(
@@ -1970,20 +2078,22 @@ class ApplySession:
                     request=request,
                 ):
                     return
-                if not url.startswith(('http://', 'https://')):
+                if scheme not in _HTTP_SCHEMES:
                     await route.abort('blockedbyclient')
                     return
-                await self._fetch_and_fulfill_autonomous(
-                    route, sensitive=True, is_initial_nav=False, is_main_doc=is_main_doc,
-                )
+                await self._fetch_and_fulfill_autonomous(route, sensitive=True, is_main_doc=is_main_doc)
                 return
             if not self._can_live_post() and _is_blocked_dry_run_request(request):
                 self._dry_run_blocked_other += 1
                 self._log_guard('dry_run_blocked_other', url)
                 await route.abort('blockedbyclient')
                 return
-            if not url.startswith(('http://', 'https://')):
+            if scheme not in _HTTP_SCHEMES:
                 await route.abort('blockedbyclient')
+                return
+            if is_initial_nav:
+                # Round 13 (F3c): served only from the start-chain prefetch, never fetched here.
+                await self._fulfill_initial_request(route, request)
                 return
             rtype = (getattr(request, 'resource_type', None) or '').casefold()
             if rtype in _ABORTED_AUTONOMOUS_RESOURCE_TYPES and not request.is_navigation_request():
@@ -1996,17 +2106,15 @@ class ApplySession:
                 return
             # Round 6 (2): images, fonts, stylesheets and scripts too; each redirect hop is checked
             # before it connects (followed inside the handler, see _fetch_and_fulfill_autonomous).
-            await self._fetch_and_fulfill_autonomous(
-                route,
-                sensitive=has_creds,
-                is_initial_nav=is_initial_nav,
-                is_main_doc=is_main_doc,
-            )
+            await self._fetch_and_fulfill_autonomous(route, sensitive=has_creds, is_main_doc=is_main_doc)
             return
 
-        host = canonicalize_host(urlsplit(request.url).hostname)
-        if request.url.startswith(('http://', 'https://')):
-            allowed = await asyncio.get_running_loop().run_in_executor(None, _public_host, host)
+        if _url_scheme(request.url) in _HTTP_SCHEMES:
+            try:
+                host = canonicalize_host(urlsplit(request.url).hostname)
+            except ValueError:
+                host = ''
+            allowed =await asyncio.get_running_loop().run_in_executor(None, _public_host, host)
             if not allowed:
                 if request.is_navigation_request():
                     self._log_guard('non_public_host', host)
@@ -2415,7 +2523,7 @@ class ApplySession:
         checked_consents: list[dict] = []
         candidates: list[tuple[object, dict]] = []
         for index, frame in enumerate(self.page.frames):
-            if frame.is_detached() or (index and not frame.url.startswith('http')):
+            if frame.is_detached() or (index and _url_scheme(frame.url) not in _HTTP_SCHEMES):
                 continue
             try:
                 data = await frame.evaluate(_INSPECT_AUTONOMOUS_SUBMIT_JS, f'f{index}')
@@ -2745,7 +2853,7 @@ class ApplySession:
         self._refs = {}
         frames = []
         for index, frame in enumerate(page.frames):
-            if frame.is_detached() or (index and not frame.url.startswith('http')):
+            if frame.is_detached() or (index and _url_scheme(frame.url) not in _HTTP_SCHEMES):
                 continue
             try:
                 data = await frame.evaluate(_OBSERVE_JS, [f'f{index}e', MAX_FIELDS])

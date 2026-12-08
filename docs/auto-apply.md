@@ -338,15 +338,30 @@ WebSocket), while interactive user sessions remain unchanged:
     permanently when the initial `page.goto()` returns or raises; after that no request is exempt,
     including one reached through a fragment-only redirect (`302` to `#anchor`). Every other
     main-frame document request is classified as a navigation under the rules below.
-  * **Start-URL redirects:** Playwright never routes the next hop of a redirect (neither after
-    `route.continue_()` nor after a fulfilled 3xx), so `redirected_from` cannot link routed hops.
-    Before the initial `goto`, Radius therefore follows the start URL's redirect chain itself with
-    the browser context's request client (GET, `max_redirects=0`, shared cookie jar, at most 10
-    hops), checking every hop like a routed one (http(s) only, no LinkedIn, public host) before it
-    connects. `goto` then opens the final URL, so the page keeps its real URL and origin, and the
-    recorded initial request is served that final response without a second fetch. If resolving
-    fails, `goto` opens the start URL and the route handler follows any redirect of the initial
-    request itself, hop-checked, as part of the same request.
+  * **Start-URL redirects (one path, no fallback):** Playwright never routes the next hop of a
+    redirect (neither after `route.continue_()` nor after a fulfilled 3xx), so `redirected_from`
+    cannot link routed hops. Before the initial `goto`, Radius therefore follows the start URL's
+    redirect chain itself with the browser context's request client (GET, `max_redirects=0`,
+    shared cookie jar). `goto` then opens the final URL, so the page keeps its real URL and origin,
+    and the recorded initial request is fulfilled with that final response without a second
+    fetch.
+    * **Egress check before every GET, the first included:** the URL is parsed, its scheme
+      lowercased and required to be `http` or `https`, a hostname must be present (and no user
+      info), and the same LinkedIn and public-host check `_route` uses runs through one shared
+      function. Every other scheme test in the session also uses the parsed, lowercased scheme
+      (never a case-sensitive prefix test), so `HTTP://10.0.0.5/` is blocked like
+      `http://10.0.0.5/`.
+    * **No repeats, short chain:** at most 5 GETs. Radius tracks the fragment-free canonical URLs
+      it already requested (lowercased scheme and host, default port dropped); a hop that leads
+      back to one of them, including a `302` to a bare `#anchor`, stops the chain without
+      requesting it again (`redirect_loop`).
+    * **Start URLs with redirect loops or failing chains go to manual handling.** If resolving
+      fails for any reason (a loop, more than 5 GETs, a failed or timed-out GET, an unreadable or
+      over-10 MB final response), the session ends before `goto`: `needs_manual` with
+      `redirect_loop` or `redirect_chain_failed` (`dry_run_done` with the same reason in a dry
+      run). A GET is never retried, and the route handler never follows the initial load's
+      redirects itself: the initial request is fulfilled only from a successful prefetch, and
+      any other request that counts as the initial load is aborted (`redirect_chain_failed`).
   * **Network-boundary guarantee (`_route` and every redirect hop):** one shared classifier and gate
     handles both direct requests and `max_redirects=0` redirect hops. After the initial load,
     **every** main-frame document request to the reserved destination counts as *possibly
@@ -381,7 +396,8 @@ WebSocket), while interactive user sessions remain unchanged:
   * A plain GET sub-frame document navigation keeps the synthetic redirect page, so the browser
     issues the next hop as a fresh navigation with its own cookie policy (`<meta name="referrer"
     content="no-referrer">` suppresses `Referer` on cross-origin hops). The initial main-frame
-    request never gets a synthetic redirect page (see the initial load above); every later
+    request never gets a synthetic redirect page and is never fetched in the route handler (see
+    start-URL redirects above); every later
     main-frame navigation is possibly submitting and is followed in the handler.
   * `Referer`, `Authorization`, `Proxy-Authorization` and `Cookie` headers from the original
     request are never forwarded to a different origin: cross-origin hop headers are built fresh,
@@ -458,6 +474,9 @@ WebSocket), while interactive user sessions remain unchanged:
   `first_request_rejected = false` and clears `send_attempted`). Portals that need multiple
   possibly submitting requests (autosave + submit, multi-step POSTs, or post-submit query-string
   redirects) end `needs_manual`/`uncertain` and are resolved by the applicant.
+- **Forms:** start URLs with redirect loops or failing redirect chains go to manual handling
+  (`needs_manual`, `redirect_loop` / `redirect_chain_failed`) before the browser loads any page;
+  a portal whose redirect chain fails only transiently is not retried automatically.
 - **Forms:** confirmation wording is heuristic. A portal that confirms with unusual wording ends
   `uncertain` (safe default: the role and the company stay blocked until resolved), and a
   portal that shows a success phrase for something else could be read as `sent`.

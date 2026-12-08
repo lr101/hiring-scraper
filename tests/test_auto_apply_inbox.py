@@ -1266,6 +1266,120 @@ class AutoApplyInboxReview12PureTests(unittest.TestCase):
                     self.assertIn('dsn:scan-limit-parts', malformed)
 
 
+class AutoApplyInboxReview13PureTests(unittest.TestCase):
+    """Review round 13 (I2a, I2b) without a database; invented mailboxes only."""
+
+    ORIG_ID = AutoApplyInboxReview12PureTests.ORIG_ID
+    RCPT = AutoApplyInboxReview12PureTests.RCPT
+    BOUNDARY = AutoApplyInboxReview12PureTests.BOUNDARY
+    _dsn = AutoApplyInboxReview12PureTests._dsn
+    _assert_bounce = AutoApplyInboxReview12PureTests._assert_bounce
+    _assert_malformed = AutoApplyInboxReview12PureTests._assert_malformed
+
+    RFC822 = b'Content-Type: message/rfc822\r\n'
+
+    def _returned(self, inner_part: bytes) -> bytes:
+        return (
+            b'From: applicant@fictional-mailbox.invalid\r\n'
+            + f'To: {self.RCPT}\r\nMessage-ID: {self.ORIG_ID}\r\n'.encode()
+            + b'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="IN"\r\n\r\n'
+            + b'--IN\r\nContent-Type: text/plain\r\n\r\nCover letter.\r\n'
+            + b'--IN\r\n' + inner_part + b'\r\n--IN--\r\n'
+        )
+
+    def test_r13_i2a_decoder_is_selected_by_the_parsed_cte_token(self):
+        import base64
+
+        pdf = base64.encodebytes(b'%PDF-1.4 fictional')
+        # The parsed token (lowercased, comments removed) selects the decoder, so a commented or
+        # upper-case CTE decodes exactly like the bare token.
+        controls = {
+            'leaf_commented_base64': self._returned(
+                b'Content-Type: application/pdf\r\nContent-Transfer-Encoding: BASE64 (attachment)\r\n\r\n' + pdf
+            ),
+            'leaf_commented_qp': self._returned(
+                b'Content-Type: text/plain\r\nContent-Transfer-Encoding: (soft) quoted-printable\r\n\r\n'
+                b'Gr=C3=BC=C3=9Fe\r\n'
+            ),
+        }
+        for label, body in controls.items():
+            with self.subTest(control=label):
+                self._assert_bounce(self._dsn(p3_hdrs=self.RFC822, p3_body=body), label)
+        # The returned part itself: a commented base64 token is decoded (raw comparison rejected it).
+        self._assert_bounce(self._dsn(
+            p3_hdrs=self.RFC822 + b'Content-Transfer-Encoding: Base64 (returned)\r\n',
+            p3_body=base64.encodebytes(self._returned(b'Content-Type: text/plain\r\n\r\nCV attached.')),
+        ), 'returned_part_commented_base64')
+
+        cases = {
+            # Raw string comparison treated these as identity and never decoded them.
+            'leaf_commented_base64_bad_characters': self._returned(
+                b'Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64 (x)\r\n\r\n'
+                b'JVBE=Ri0x\r\n'
+            ),
+            'leaf_commented_base64_bad_padding': self._returned(
+                b'Content-Type: application/pdf\r\nContent-Transfer-Encoding: (x) Base64\r\n\r\n'
+                b'JVBERi0xLjQ\r\n'
+            ),
+            # Strict quoted-printable: a stray "=" is malformed (lenient decoding passed it).
+            'leaf_qp_stray_equals': self._returned(
+                b'Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n'
+                b'50% =ZZ off\r\n'
+            ),
+            # Any token other than base64, quoted-printable, 7bit, 8bit or binary is malformed.
+            'leaf_uuencode': self._returned(
+                b'Content-Type: application/pdf\r\nContent-Transfer-Encoding: x-uuencode\r\n\r\n'
+                b'begin 644 cv.pdf\r\n`\r\nend\r\n'
+            ),
+            'leaf_unknown_token': self._returned(
+                b'Content-Type: text/plain\r\nContent-Transfer-Encoding: gzip\r\n\r\nx'
+            ),
+        }
+        for label, body in cases.items():
+            with self.subTest(case=label):
+                self._assert_malformed(self._dsn(p3_hdrs=self.RFC822, p3_body=body), label)
+        # Returned part with a commented token and an undecodable body is malformed too.
+        self._assert_malformed(self._dsn(
+            p3_hdrs=self.RFC822 + b'Content-Transfer-Encoding: base64 (returned)\r\n',
+            p3_body=b'SGVsbG8=x\r\n',
+        ), 'returned_part_commented_base64_bad')
+        self._assert_malformed(self._dsn(
+            p3_hdrs=self.RFC822 + b'Content-Transfer-Encoding: x-uuencode\r\n',
+        ), 'returned_part_unknown_token')
+
+    def test_r13_i2b_reaching_the_budget_is_malformed_and_headers_only_node_counts(self):
+        from hiring_scraper import auto_apply_inbox as inbox_mod
+
+        # Units for the default fixture: MIME nodes of the top-level walk, 3 raw top-level parts,
+        # 2 raw delivery-status blocks and the headers-only returned node (compat32 also walks
+        # message/global-headers as a message, so that report has one more node).
+        units = {
+            ('message/delivery-status', 'text/rfc822-headers'): 12,
+            ('message/delivery-status', 'message/global-headers'): 13,
+            ('message/global-delivery-status', 'text/rfc822-headers'): 11,
+            ('message/global-delivery-status', 'message/global-headers'): 12,
+        }
+        for (status_type, returned_type), used in units.items():
+            raw = self._dsn(
+                p2_hdrs=f'Content-Type: {status_type}\r\n'.encode(),
+                p3_hdrs=f'Content-Type: {returned_type}\r\n'.encode(),
+            )
+            label = f'{status_type} + {returned_type}'
+            with self.subTest(report=label):
+                # Strictly under the budget: still a bounce.
+                with patch.object(inbox_mod, 'MAX_MIME_PARTS', used + 1):
+                    self._assert_bounce(raw, f'{label} under budget')
+                # Exactly at the budget: malformed. The last unit drawn is the headers-only node.
+                with patch.object(inbox_mod, 'MAX_MIME_PARTS', used):
+                    self._assert_malformed(raw, f'{label} at budget')
+                    malformed: list[str] = []
+                    msg = inbox_mod.BytesParser(policy=inbox_mod.policy.compat32).parsebytes(raw)
+                    inbox_mod._extract_dsn_info(msg, malformed, raw_bytes=raw)
+                    self.assertTrue(
+                        any(m.startswith('returned-part:dsn:scan-limit-parts:') for m in malformed), malformed,
+                    )
+
+
 class AutoApplyInboxPostgresTests(unittest.TestCase):
     def setUp(self):
         # Round 6 (5): domain-only strong matches need the provider's authserv-id configured; the

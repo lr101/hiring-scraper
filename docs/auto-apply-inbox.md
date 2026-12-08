@@ -124,26 +124,33 @@ updated_at`.
        matching `rfc822;` plus one addr-spec (balanced angle brackets if present).
      * Part 3 is sliced directly from the original raw MIME body bytes between its header block and
        its boundary (never re-serialising an already-parsed part). Exactly zero or one
-       `Content-Transfer-Encoding` header with a non-empty, known value (`7bit`, `8bit`, `binary`,
-       `base64`, `quoted-printable`, case-insensitive and whitespace-trimmed) is accepted.
+       `Content-Transfer-Encoding` header is accepted. **The transfer encoding is the parsed
+       token:** the header is parsed with `policy.default` and its `.cte` (lowercased, comments
+       removed) selects the decoder, never a raw string comparison. A defective header is
+       malformed; `base64` decodes strictly (`validate=True`), `quoted-printable` decodes
+       strictly (a stray `=` is malformed), and `7bit`/`8bit`/`binary` (or no header) is
+       identity. Any other token is malformed. The same token-selected decoder is used for part
+       3 and for every leaf inside a returned message.
        * For `message/rfc822` / `message/global`, the decoded bytes are parsed as a **full
          message** (`headersonly=False`, `policy=compat32`) and rejected on **any** parse defect in
          the message or its nested parts (including a missing inner closing boundary). The same
          bounded walk rejects a duplicated or defective `Content-Type`,
          `Content-Transfer-Encoding` or `Content-Disposition` header (parsed with
-         `policy.default`) on every node, and decodes every leaf payload: base64 must pass a strict
-         `validate=True` decode, and any defect `get_payload(decode=True)` records (including
-         `InvalidBase64*Defect`) is malformed.
+         `policy.default`) on every node, and decodes every leaf payload with the decoder its
+         parsed `Content-Transfer-Encoding` token selects (see above); any decode failure is
+         malformed.
        * For `text/rfc822-headers` / `message/global-headers`, the decoded bytes are parsed
          headers-only (`policy=compat32`) and rejected on any header defect or trailing body.
+         That headers-only node is charged to the scan budget too.
      * Part 3 yields **exactly one** `Message-ID` header whose unfolded value is a single `<…>`
        token; that is the **only** ID used for matching (there is no `Original-Message-ID`
        fallback in `message/delivery-status`).
      * No traversal or scan limit (parts, depth, or bytes) is reached; hitting any limit fails
        closed as malformed. **One scan budget** (200 units) covers the whole report: every MIME
-       node of every walk, every raw top-level part, and every raw per-message / per-recipient
-       block of `message/delivery-status` and `message/global-delivery-status` draws from it, and
-       a report that needs more is malformed.
+       node of every walk, every raw top-level part, every raw per-message / per-recipient block
+       of `message/delivery-status` and `message/global-delivery-status`, and the headers-only
+       returned node draw from it. A report must stay strictly under the budget: one that
+       reaches 200 units is malformed.
      Anything else (2-part DSNs, 4-part DSNs, wrong part types/order, defects, scan-limit hits) is
      malformed and has no automatic effect (the existing review/needs-manual path for unknown mail
      still applies), with its malformed marker fingerprinted so distinct reports stay distinct. The
@@ -291,6 +298,9 @@ model check.
 * **Eligible stages:** automatic `interview` and automatic `rejection` apply **only** from
   `waiting_for_reply` or `automated_application` (never from `open`, `in_gots_hand`, `new`,
   `interview`, `accepted`, or terminal stages).
+* **Form rows that never loaded a page:** a live form row whose start URL has a redirect loop
+  or a failing redirect chain ends `needs_manual` (`redirect_loop` / `redirect_chain_failed`)
+  before the browser loads any page, so the applicant applies by hand (see `docs/auto-apply.md`).
 * **Exact bounces:** flip the matched live ledger row to `needs_manual` (`reason = 'bounced'`)
   and release only an auto-created `automated_application` back to `new` (explicit user
   decisions stay untouched). **Daily-limit sends stay counted:** `live_sends_today` counts
