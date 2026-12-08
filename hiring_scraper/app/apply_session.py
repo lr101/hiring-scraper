@@ -46,6 +46,7 @@ MAX_SESSIONS = 2
 IDLE_SECONDS = 20 * 60
 AGENT_SECONDS = 25 * 60
 POST_AFTER_CLICK_SECONDS = 10
+FIRST_POST_ELIGIBILITY_TIMEOUT_SECONDS = 10.0
 TEXT_CHUNK = 6000
 VIEWPORT = {'width': 1280, 'height': 860}
 MAX_LOG = 400
@@ -158,7 +159,7 @@ _LOGIN_PAGE_RE = re.compile(
 
 
 _AUTONOMOUS_INIT_SCRIPT = r"""
-() => {
+(bridgeToken) => {
   const noopBeacon = () => false;
   try {
     Object.defineProperty(Navigator.prototype, 'sendBeacon', {
@@ -176,6 +177,171 @@ _AUTONOMOUS_INIT_SCRIPT = r"""
         value: () => Promise.reject(new DOMException('Service workers are disabled', 'SecurityError')),
         configurable: false, writable: false,
       });
+    }
+  } catch {}
+
+  // Round 8 (5): intercept plain-GET form submissions (submit event, form.submit(), requestSubmit()).
+  try {
+    const nativeSubmit = HTMLFormElement.prototype.submit;
+    const nativeRequestSubmit = HTMLFormElement.prototype.requestSubmit;
+    const nativeGetAttr = HTMLFormElement.prototype.getAttribute;
+    const nativeHasAttr = HTMLFormElement.prototype.hasAttribute;
+    const nativeSetAttr = HTMLFormElement.prototype.setAttribute;
+    const nativeRemoveAttr = HTMLFormElement.prototype.removeAttribute;
+
+    const effectiveMethod = (form, submitter) => {
+      let raw = '';
+      try {
+        if (submitter && typeof submitter.getAttribute === 'function') {
+          raw = submitter.getAttribute('formmethod') || '';
+        }
+      } catch {}
+      if (!raw) {
+        try {
+          raw = nativeGetAttr.call(form, 'method') || '';
+        } catch {}
+      }
+      const m = String(raw || 'get').trim().toLowerCase();
+      if (m === 'post' || m === 'dialog') return m;
+      return 'get';
+    };
+
+    const effectiveAction = (form, submitter) => {
+      let raw = '';
+      try {
+        if (submitter && typeof submitter.getAttribute === 'function') {
+          raw = submitter.getAttribute('formaction') || '';
+        }
+      } catch {}
+      if (!raw) {
+        try {
+          raw = nativeGetAttr.call(form, 'action') || '';
+        } catch {}
+      }
+      try {
+        return new URL(String(raw || '').trim() || window.location.href, document.baseURI).href;
+      } catch {
+        return window.location.href;
+      }
+    };
+
+    const buildGetFormUrl = (form, submitter) => {
+      const action = effectiveAction(form, submitter);
+      try {
+        const url = new URL(action, document.baseURI);
+        const params = new URLSearchParams();
+        let fd = null;
+        try {
+          fd = submitter ? new FormData(form, submitter) : new FormData(form);
+        } catch {
+          try { fd = new FormData(form); } catch {}
+        }
+        if (fd) {
+          for (const [k, v] of fd.entries()) {
+            params.append(k, typeof v === 'string' ? v : (v && typeof v.name === 'string' ? v.name : ''));
+          }
+        }
+        url.search = params.toString();
+        return { actionUrl: action, fullUrl: url.href };
+      } catch {
+        return { actionUrl: action, fullUrl: action };
+      }
+    };
+
+    const performNativeGetSubmit = (form, submitter) => {
+      let tempInput = null;
+      let hadAction = false;
+      let prevAction = null;
+      let changedAction = false;
+      let hadMethod = false;
+      let prevMethod = null;
+      try {
+        hadMethod = nativeHasAttr.call(form, 'method');
+        prevMethod = nativeGetAttr.call(form, 'method');
+        nativeSetAttr.call(form, 'method', 'get');
+        if (submitter && typeof submitter.getAttribute === 'function') {
+          const fa = submitter.getAttribute('formaction');
+          if (fa) {
+            hadAction = nativeHasAttr.call(form, 'action');
+            prevAction = nativeGetAttr.call(form, 'action');
+            nativeSetAttr.call(form, 'action', fa);
+            changedAction = true;
+          }
+          const sname = submitter.getAttribute('name');
+          if (sname) {
+            tempInput = document.createElement('input');
+            tempInput.type = 'hidden';
+            tempInput.name = sname;
+            tempInput.value = submitter.value || '';
+            form.appendChild(tempInput);
+          }
+        }
+        nativeSubmit.call(form);
+      } finally {
+        if (tempInput && tempInput.parentNode) tempInput.parentNode.removeChild(tempInput);
+        if (changedAction) {
+          if (hadAction && prevAction !== null) nativeSetAttr.call(form, 'action', prevAction);
+          else nativeRemoveAttr.call(form, 'action');
+        }
+        if (hadMethod && prevMethod !== null) nativeSetAttr.call(form, 'method', prevMethod);
+        else nativeRemoveAttr.call(form, 'method');
+      }
+    };
+
+    const handleGetSubmit = (form, submitter) => {
+      const { actionUrl, fullUrl } = buildGetFormUrl(form, submitter);
+      const notify = window.__radiusGetFormSubmit;
+      if (typeof notify !== 'function') return;
+      Promise.resolve(notify(bridgeToken, actionUrl, fullUrl))
+        .then((allowed) => {
+          if (allowed === true) {
+            performNativeGetSubmit(form, submitter);
+          }
+        })
+        .catch(() => {});
+    };
+
+    window.addEventListener('submit', (event) => {
+      if (event.defaultPrevented) return;
+      const form = event.target;
+      if (!form || form.tagName !== 'FORM') return;
+      const submitter = event.submitter || null;
+      if (effectiveMethod(form, submitter) !== 'get') return;
+      event.preventDefault();
+      form.__radiusSubmitHandled = true;
+      handleGetSubmit(form, submitter);
+    }, false);
+
+    HTMLFormElement.prototype.submit = function() {
+      if (effectiveMethod(this, null) === 'get') {
+        handleGetSubmit(this, null);
+        return;
+      }
+      return nativeSubmit.apply(this, arguments);
+    };
+
+    if (typeof nativeRequestSubmit === 'function') {
+      HTMLFormElement.prototype.requestSubmit = function(submitter) {
+        if (effectiveMethod(this, submitter || null) === 'get') {
+          const noVal = !!this.noValidate || !!(submitter && submitter.formNoValidate);
+          if (!noVal && typeof this.reportValidity === 'function' && !this.reportValidity()) {
+            return;
+          }
+          let evt;
+          try {
+            evt = new SubmitEvent('submit', { bubbles: true, cancelable: true, submitter: submitter || null });
+          } catch {
+            evt = new Event('submit', { bubbles: true, cancelable: true });
+          }
+          this.__radiusSubmitHandled = false;
+          const notCancelled = this.dispatchEvent(evt);
+          if (notCancelled && !evt.defaultPrevented && !this.__radiusSubmitHandled) {
+            handleGetSubmit(this, submitter || null);
+          }
+          return;
+        }
+        return nativeRequestSubmit.apply(this, arguments);
+      };
     }
   } catch {}
 }
@@ -823,18 +989,26 @@ class ApplySession:
         self.context, self.files, self.autostart = context, files, autostart
         self.autonomous = bool(autonomous)
         self.autonomous_mode = autonomous_mode if autonomous_mode in {'dry_run', 'live'} else 'dry_run'
-        # A2: Autonomous sessions start in no_post mode; live sessions switch to post_allowed
-        # ONLY after the authorising commit has completed.
+        # A2 + Round 8 (6): Every autonomous session starts with posting held (no_post), even
+        # when live + authorised. The first non-GET request (or GET-form submission) pauses in the
+        # route handler to run the eligibility re-check before unlocking post_allowed.
+        self._authorised = bool(self.autonomous and self.autonomous_mode == 'live' and authorised)
         self._post_mode = 'no_post'
-        if self.autonomous and self.autonomous_mode == 'live' and authorised:
-            self.authorize_live_posting()
+        self._post_gate_failed = False
+        self._post_gate_lock: asyncio.Lock | None = None
+        self._post_gate_lock_loop: asyncio.AbstractEventLoop | None = None
+        self._first_post_check_timeout = FIRST_POST_ELIGIBILITY_TIMEOUT_SECONDS
+        self._bridge_token = secrets.token_hex(16)
+        self._pending_get_form_urls: list[tuple[str, tuple[str, str, int, str], float]] = []
+        self._dry_run_get_form_blocked = False
+        self._get_form_submissions = 0
         self._check_claim = check_claim
         self._claim_lost = False
         self._on_before_submit = on_before_submit
         self.autonomous_outcome: str | None = None
         self.autonomous_reason: str | None = None
         self._submit_called = False
-        self._submit_committed = bool(self._post_mode == 'post_allowed')
+        self._submit_committed = bool(self._authorised)
         self.non_get_requests = 0
         # Round 5 (2.4): WebSockets are blocked in every autonomous session, so none ever leaves.
         self.websocket_attempts = 0
@@ -875,13 +1049,101 @@ class ApplySession:
         self._thread = threading.Thread(target=self._run, name=f'apply-{self.id[:6]}', daemon=True)
 
     def authorize_live_posting(self) -> None:
-        """Switch an autonomous live session from no_post to post_allowed after DB authorisation."""
+        """Switch an autonomous live session from no_post to post_allowed."""
         if self.autonomous and self.autonomous_mode == 'live':
+            self._authorised = True
             self._post_mode = 'post_allowed'
             self._submit_committed = True
 
     def _in_no_post_mode(self) -> bool:
         return self.autonomous and (self.autonomous_mode != 'live' or self._post_mode != 'post_allowed')
+
+    def _can_live_post(self) -> bool:
+        return self.autonomous and self.autonomous_mode == 'live' and self._authorised
+
+    @staticmethod
+    def _url_origin_path(url: str) -> tuple[str, str, int, str]:
+        parsed = urlsplit(str(url or ''))
+        scheme = (parsed.scheme or '').lower()
+        host = canonicalize_host(parsed.hostname)
+        port = parsed.port if parsed.port is not None else _DEFAULT_PORTS.get(scheme, 0)
+        return (scheme, host, port, parsed.path or '/')
+
+    def _consume_pending_get_form_url(self, url: str) -> bool:
+        now = time.monotonic()
+        self._pending_get_form_urls = [entry for entry in self._pending_get_form_urls if entry[2] >= now]
+        target_origin_path = self._url_origin_path(url)
+        for index, (full_url, origin_path, _expires) in enumerate(self._pending_get_form_urls):
+            if url == full_url or target_origin_path == origin_path:
+                self._pending_get_form_urls.pop(index)
+                return True
+        return False
+
+    async def _run_eligibility_recheck(self, *, timeout: float | None = None) -> bool:
+        """Run ``self._on_before_submit`` on a worker thread with a bounded timeout; fail closed."""
+        if self._on_before_submit is None:
+            return True
+        limit = self._first_post_check_timeout if timeout is None else timeout
+        loop = asyncio.get_running_loop()
+        try:
+            still_eligible = await asyncio.wait_for(
+                loop.run_in_executor(None, self._on_before_submit),
+                timeout=limit,
+            )
+        except Exception:  # noqa: BLE001 - timeout or DB error: fail closed
+            return False
+        return still_eligible is True
+
+    async def _ensure_live_post_allowed(self) -> bool:
+        """Round 8 (6): pause the first submitting request in a live session to re-check eligibility."""
+        if not self._can_live_post():
+            return False
+        if self._post_mode == 'post_allowed':
+            return True
+        loop = asyncio.get_running_loop()
+        if self._post_gate_lock is None or self._post_gate_lock_loop is not loop:
+            self._post_gate_lock = asyncio.Lock()
+            self._post_gate_lock_loop = loop
+        async with self._post_gate_lock:
+            if self._post_mode == 'post_allowed':
+                return True
+            if self._post_gate_failed:
+                return False
+            passed = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
+            if passed:
+                self._post_mode = 'post_allowed'
+                return True
+            self._post_gate_failed = True
+            self._stop_session('eligibility_changed')
+            return False
+
+    async def _end_dry_run_get_form(self) -> dict:
+        reason = 'would submit (GET form)'
+        self._finished = True
+        self.autonomous_outcome = 'dry_run_done'
+        self.autonomous_reason = reason
+        self.summary = reason
+        self.log('agent', f'Dry run: {reason}.')
+        await self._capture_screenshot()
+        self._agent_active = False
+        return {'mode': 'dry_run', 'dry_run_done': True, 'reason': reason}
+
+    async def _on_get_form_submit(self, _source, token: str = '', action_url: str = '', full_url: str = '') -> bool:
+        """Round 8 (5): bridge called by the autonomous init script when a GET form attempts to submit."""
+        if not self.autonomous or not isinstance(token, str) or not secrets.compare_digest(token, self._bridge_token):
+            return False
+        dest = str(full_url or action_url or '')
+        if not self._can_live_post():
+            self._dry_run_get_form_blocked = True
+            self._log_guard('dry_run_get_form_blocked', dest)
+            await self._end_dry_run_get_form()
+            return False
+        if self._post_gate_failed or self._egress_blocked or self._closing.is_set():
+            return False
+        now = time.monotonic()
+        self._pending_get_form_urls = [entry for entry in self._pending_get_form_urls if entry[2] >= now]
+        self._pending_get_form_urls.append((dest, self._url_origin_path(action_url or dest), now + 15.0))
+        return True
 
     def _log_guard(self, reason: str, url_or_host: str = '') -> None:
         """C4: Guard/egress diagnostics store canonical hostname and fixed reason code only."""
@@ -990,7 +1252,10 @@ class ApplySession:
                     context_kwargs['service_workers'] = 'block'
                 self.browser_context = await browser.new_context(**context_kwargs)
                 if self.autonomous:
-                    await self.browser_context.add_init_script(_AUTONOMOUS_INIT_SCRIPT)
+                    await self.browser_context.expose_binding('__radiusGetFormSubmit', self._on_get_form_submit)
+                    await self.browser_context.add_init_script(
+                        f'({_AUTONOMOUS_INIT_SCRIPT})({json.dumps(self._bridge_token)})'
+                    )
                     # B1: Register explicit WebSocket route before any page is created.
                     await self.browser_context.route_web_socket(re.compile(r'.*'), self._route_web_socket)
                 await self.browser_context.route('**/*', self._route)
@@ -1253,11 +1518,15 @@ class ApplySession:
                         await route.abort('blockedbyclient')
                         return
                     next_method = current_method if status in (307, 308) else 'GET'
-                    if self._in_no_post_mode() and next_method != 'GET':
-                        self._dry_run_step_blocked_post = True
-                        self._log_guard('dry_run_step_blocked_post', next_url)
-                        await route.abort('blockedbyclient')
-                        return
+                    if next_method != 'GET':
+                        if not self._can_live_post():
+                            self._dry_run_step_blocked_post = True
+                            self._log_guard('dry_run_step_blocked_post', next_url)
+                            await route.abort('blockedbyclient')
+                            return
+                        if self._post_mode != 'post_allowed' and not await self._ensure_live_post_allowed():
+                            await route.abort('blockedbyclient')
+                            return
                     if is_document and next_method == 'GET' and not sensitive:
                         # Fulfill as an HTML redirect preserving Set-Cookie so Chromium issues
                         # the next hop as a fresh navigation that re-enters _route and updates page.url.
@@ -1328,7 +1597,20 @@ class ApplySession:
                 self._trip_egress_block(reason, blocked_url)
                 return
             has_body = self._request_has_body(request)
-            if self._in_no_post_mode() and (_is_blocked_dry_run_request(request) or has_body):
+            method = (getattr(request, 'method', None) or 'GET').upper()
+            is_get_form = (
+                method == 'GET'
+                and not has_body
+                and request.is_navigation_request()
+                and self._consume_pending_get_form_url(url)
+            )
+            if not self._can_live_post() and (_is_blocked_dry_run_request(request) or has_body or is_get_form):
+                if is_get_form:
+                    self._dry_run_get_form_blocked = True
+                    self._log_guard('dry_run_get_form_blocked', url)
+                    await route.abort('blockedbyclient')
+                    await self._end_dry_run_get_form()
+                    return
                 if self._is_attributable_dry_run_post(request):
                     self._dry_run_step_blocked_post = True
                     self._log_guard('dry_run_step_blocked_post', url)
@@ -1340,9 +1622,8 @@ class ApplySession:
             if not url.startswith(('http://', 'https://')):
                 await route.abort('blockedbyclient')
                 return
-            method = (getattr(request, 'method', None) or 'GET').upper()
-            if method != 'GET' or has_body:
-                # Round 5 (2.1): live posts go only to the reserved destination; analytics included.
+            if method != 'GET' or has_body or is_get_form:
+                # Round 5 (2.1): live posts (and GET-form submissions) go only to the reserved destination.
                 if not post_destination_allowed(url, self.start_url):
                     self._live_blocked_other += 1
                     self._log_guard('post_destination_blocked', url)
@@ -1353,7 +1634,14 @@ class ApplySession:
                     self._log_guard('scripted_submit_blocked', url)
                     await route.abort('blockedbyclient')
                     return
+                # Round 8 (6): pause the first submitting request in a live session to re-check eligibility.
+                if self._post_mode != 'post_allowed':
+                    if not await self._ensure_live_post_allowed():
+                        await route.abort('blockedbyclient')
+                        return
                 self.non_get_requests += 1
+                if is_get_form:
+                    self._get_form_submissions += 1
                 await self._fetch_and_fulfill_autonomous(route, sensitive=True)
                 return
             rtype = (getattr(request, 'resource_type', None) or '').casefold()
@@ -1556,15 +1844,18 @@ class ApplySession:
                 raise ToolRefused('invalid_key')
             if key == 'Enter' and await self._focused_is_final():
                 raise ToolRefused('submit_enter_refused')
-            if not self._in_no_post_mode():
+            if not self.autonomous or self._can_live_post():
                 self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
             self._last_action_hosts = await self._focused_action_hosts()
             self._last_action_at = time.monotonic()
             self._dry_run_step_blocked_post = False
             await self.page.keyboard.press(key)
             await self._settle(2500)
-            if self._in_no_post_mode() and self._dry_run_step_blocked_post:
-                return await self._end_dry_run_at_post_step()
+            if self.autonomous and not self._can_live_post():
+                if self._dry_run_get_form_blocked:
+                    return {'mode': 'dry_run', 'dry_run_done': True, 'reason': 'would submit (GET form)'}
+                if self._dry_run_step_blocked_post:
+                    return await self._end_dry_run_at_post_step()
             return 'ok'
         if name == 'navigate':
             url = str(args.get('url') or '').strip()
@@ -1831,7 +2122,7 @@ class ApplySession:
         locator = chosen_frame.locator(f'[data-radius-submit-ref="{chosen_meta["ref"]}"]').first
         label = _preview(chosen_meta.get('text') or 'submit', 60)
 
-        if self._in_no_post_mode():
+        if not self._can_live_post():
             self._submit_called = True
             self._finished = True
             self.autonomous_outcome = 'dry_run_done'
@@ -1846,12 +2137,8 @@ class ApplySession:
         await self._verify_live_claim()
         # Round 5 (2.6): re-check eligibility immediately before the click; anything but True means no click.
         if self._on_before_submit is not None:
-            loop = asyncio.get_running_loop()
-            try:
-                still_eligible = await loop.run_in_executor(None, self._on_before_submit)
-            except Exception:  # noqa: BLE001 - fail closed
-                still_eligible = False
-            if still_eligible is not True:
+            still_eligible = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
+            if not still_eligible:
                 self._submit_called = True
                 self._finished = True
                 self.autonomous_outcome = 'needs_manual'
@@ -1861,6 +2148,7 @@ class ApplySession:
                 await self._capture_screenshot()
                 self._agent_active = False
                 return {'mode': 'live', 'submitted': False, 'confirmed': False, 'eligibility_changed': True}
+        self._post_mode = 'post_allowed'
 
         self._submit_called = True
         self._submit_committed = True
@@ -1962,7 +2250,7 @@ class ApplySession:
             raise ToolRefused('submit_refused')
         # Interactive and authorised live runs allow a brief post window for approved step clicks;
         # dry_run and pre-authorisation no_post NEVER allow non-GET requests.
-        if not self._in_no_post_mode():
+        if not self.autonomous or self._can_live_post():
             self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
         action_hosts: set[str] = set()
         for candidate_url in (info.get('frame_url'), info.get('form_action'),
@@ -1980,7 +2268,9 @@ class ApplySession:
         clicked_text = _preview(info.get('text') or label)
         self.log('click', clicked_text)
         await self._settle(4000)
-        if self._in_no_post_mode():
+        if self.autonomous and not self._can_live_post():
+            if self._dry_run_get_form_blocked:
+                return
             if self._dry_run_step_blocked_post:
                 await self._end_dry_run_at_post_step()
                 return

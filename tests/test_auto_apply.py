@@ -2803,10 +2803,33 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                     r = probe.get(AutoApplication, id1)
                     events.append(('login', r.state, bool(r.send_attempted)))
 
-            def send_message(self, msg):
+            def mail(self, sender):
                 with factory() as probe:
                     r = probe.get(AutoApplication, id1)
-                    events.append(('send_message', r.state, bool(r.send_attempted), bool(r.message_id)))
+                    events.append(('mail', r.state, bool(r.send_attempted)))
+                return (250, b'OK')
+
+            def rcpt(self, recip):
+                with factory() as probe:
+                    r = probe.get(AutoApplication, id1)
+                    events.append(('rcpt', r.state, bool(r.send_attempted)))
+                return (250, b'OK')
+
+            def noop(self):
+                with factory() as probe:
+                    r = probe.get(AutoApplication, id1)
+                    events.append(('noop', r.state, bool(r.send_attempted)))
+                return (250, b'OK')
+
+            def rset(self):
+                events.append(('rset',))
+                return (250, b'OK')
+
+            def data(self, raw_bytes):
+                with factory() as probe:
+                    r = probe.get(AutoApplication, id1)
+                    events.append(('data', r.state, bool(r.send_attempted), bool(r.message_id), isinstance(raw_bytes, bytes)))
+                return (250, b'OK')
 
             def quit(self):
                 events.append(('quit',))
@@ -2820,11 +2843,14 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             ('build', 'ready', False),
             ('connect', 'ready', False),
             ('login', 'ready', False),
-            ('send_message', 'sending', True, True),
+            ('mail', 'ready', False),
+            ('rcpt', 'ready', False),
+            ('noop', 'ready', False),
+            ('data', 'sending', True, True, True),
             ('quit',),
         ])
 
-        # 2. If the applicant applies while SMTP login is in flight, authorisation skips and never calls send_message.
+        # 2. If the applicant applies while SMTP login is in flight, authorisation skips and never calls data().
         job2 = self._add_job(
             company_name='Bramble Wind', title='Product Lead',
             url='https://bramble-wind.example.org/jobs/2',
@@ -2842,6 +2868,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             id2 = row2.id
 
         race_sent = []
+        race_rset = []
         race_closed = []
         profile_id = self.profile_id
 
@@ -2861,8 +2888,22 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                         profile_id=profile_id, job_id=job2, status='waiting_for_reply', auto_created=False,
                     ))
 
-            def send_message(self, msg):
-                race_sent.append(msg)
+            def mail(self, sender):
+                return (250, b'OK')
+
+            def rcpt(self, recip):
+                return (250, b'OK')
+
+            def noop(self):
+                return (250, b'OK')
+
+            def rset(self):
+                race_rset.append(True)
+                return (250, b'OK')
+
+            def data(self, raw_bytes):
+                race_sent.append(raw_bytes)
+                return (250, b'OK')
 
             def quit(self):
                 race_closed.append(True)
@@ -2871,6 +2912,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             outcome2 = auto_apply.execute_email_application(id2, session_factory=self.factory)
         self.assertEqual(outcome2, 'skipped')
         self.assertEqual(race_sent, [])
+        self.assertEqual(race_rset, [True])
         self.assertEqual(race_closed, [True])
         with self.factory() as session:
             r2 = session.get(AutoApplication, id2)
@@ -2908,8 +2950,9 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def login(self, user, password):
                 raise ConnectionResetError('dropped before auth')
 
-            def send_message(self, msg):
-                drop_sent.append(msg)
+            def data(self, raw_bytes):
+                drop_sent.append(raw_bytes)
+                return (250, b'OK')
 
             def quit(self):
                 pass
@@ -2928,6 +2971,302 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertFalse(r3.send_attempted)
             self.assertIsNone(r3.sending_started_at)
             self.assertEqual(r3.reason, 'smtp:connect_failed')
+
+    def test_r8_4_live_email_low_level_envelope_noop_timeout_and_data_started_branches(self):
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.fictional-mail.invalid',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'applicant',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'test-password',
+            'RADIUS_APPLY_FROM': 'apply@fictional-mail.invalid',
+        }
+        self._enable_settings(enabled=True, mode='live', channels=['email'], daily_limit=20)
+
+        def make_ready_email(slug: str) -> int:
+            job_id = self._add_job(
+                company_name=f'{slug.title()} Works',
+                title='Product Manager',
+                url=f'https://{slug}.example.org/jobs/1',
+                score=75,
+                application_email=f'jobs@{slug}.invalid',
+            )
+            docs = self._add_ready_docs(job_id, language='de')
+            with self.factory.begin() as session:
+                row = AutoApplication(
+                    profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                    company_keys=[f'{slug} works'], channel='email', target=f'jobs@{slug}.invalid',
+                    mode='live', state='ready', documents=docs,
+                )
+                session.add(row)
+                session.flush()
+                return row.id
+
+        # Branch A: MAIL FROM refused (non-250) -> pre-auth retry, send_attempted stays False, no data().
+        id_mail = make_ready_email('mailref')
+        mail_data = []
+
+        class MailRefusedSmtp:
+            def __init__(self, *a, **kw):
+                pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (553, b'SECRET_MAIL_FROM_DENIED')
+            def rcpt(self, recip): raise AssertionError('rcpt should not run')
+            def rset(self): return (250, b'OK')
+            def data(self, raw): mail_data.append(raw); return (250, b'OK')
+            def quit(self): pass
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', MailRefusedSmtp):
+            self.assertEqual(auto_apply.execute_email_application(id_mail, session_factory=self.factory), 'ready')
+        self.assertEqual(mail_data, [])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_mail)
+            self.assertEqual((r.state, r.send_attempted, r.reason), ('ready', False, 'smtp:sender_refused (553)'))
+
+        # Branch B: RCPT TO refused (non-250/251) -> pre-auth retry, send_attempted stays False, no data().
+        id_rcpt = make_ready_email('rcptref')
+        rcpt_data = []
+
+        class RcptRefusedSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): return (550, b'SECRET_USER_UNKNOWN')
+            def rset(self): return (250, b'OK')
+            def data(self, raw): rcpt_data.append(raw); return (250, b'OK')
+            def quit(self): pass
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', RcptRefusedSmtp):
+            self.assertEqual(auto_apply.execute_email_application(id_rcpt, session_factory=self.factory), 'ready')
+        self.assertEqual(rcpt_data, [])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_rcpt)
+            self.assertEqual((r.state, r.send_attempted, r.reason), ('ready', False, 'smtp:recipient_refused (550)'))
+
+        # Branch C: NOOP right before commit fails (dropped idle connection) -> pre-auth retry, send_attempted False.
+        id_noop = make_ready_email('noopdrop')
+        noop_data = []
+
+        class NoopDropSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): return (251, b'Will forward')
+            def noop(self): raise ConnectionResetError('idle connection dropped')
+            def data(self, raw): noop_data.append(raw); return (250, b'OK')
+            def quit(self): raise ConnectionResetError('closed')
+            def close(self): pass
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', NoopDropSmtp):
+            self.assertEqual(auto_apply.execute_email_application(id_noop, session_factory=self.factory), 'ready')
+        self.assertEqual(noop_data, [])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_noop)
+            self.assertEqual((r.state, r.send_attempted, r.reason), ('ready', False, 'smtp:connect_failed'))
+
+        # Branch D: DB wait between RCPT and commit > 30s -> RSET, close, retry later, send_attempted False, no data().
+        id_slow = make_ready_email('slowdb')
+        slow_events = []
+        clock_ticks = iter([100.0, 131.5])
+
+        class SlowWaitSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): slow_events.append('rcpt'); return (250, b'OK')
+            def noop(self): slow_events.append('noop'); return (250, b'OK')
+            def rset(self): slow_events.append('rset'); return (250, b'OK')
+            def data(self, raw): slow_events.append('data'); return (250, b'OK')
+            def quit(self): slow_events.append('quit')
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', SlowWaitSmtp):
+            outcome = auto_apply.execute_email_application(
+                id_slow, session_factory=self.factory, monotonic_fn=lambda: next(clock_ticks),
+            )
+        self.assertEqual(outcome, 'deferred')
+        self.assertEqual(slow_events, ['rcpt', 'rset', 'quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_slow)
+            self.assertEqual((r.state, r.send_attempted), ('ready', False))
+            self.assertIsNotNone(r.next_attempt_at)
+
+        # Branch E: Exception AFTER commit, BEFORE data() starts (data_started=False) -> ready + send_attempted cleared!
+        id_predata = make_ready_email('predataerr')
+        predata_events = []
+
+        class PreDataFailSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): return (250, b'OK')
+            def noop(self): return (250, b'OK')
+            def rset(self): predata_events.append('rset'); return (250, b'OK')
+            @property
+            def data(self):
+                predata_events.append('before_data')
+                raise RuntimeError('local failure before DATA started')
+            def quit(self): predata_events.append('quit')
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', PreDataFailSmtp):
+            outcome = auto_apply.execute_email_application(id_predata, session_factory=self.factory)
+        self.assertEqual(outcome, 'ready')
+        self.assertEqual(predata_events, ['before_data', 'quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_predata)
+            self.assertEqual((r.state, r.send_attempted, r.attempts), ('ready', False, 1))
+            self.assertIsNone(r.claim_token)
+            self.assertIsNone(r.sending_started_at)
+
+        # Branch E2: Post-commit >30s timeout before data() starts -> RSET + claim-token-fenced clear of send_attempted.
+        id_postcommit_slow = make_ready_email('postcommitslow')
+        postcommit_events = []
+        # 1: rcpt_done_at=100, 2: pre-noop=105, 3: post-noop=106, 4: post-commit=135 (>30s!)
+        post_ticks = iter([100.0, 105.0, 106.0, 135.0])
+
+        class PostCommitSlowSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): return (250, b'OK')
+            def noop(self): return (250, b'OK')
+            def rset(self): postcommit_events.append('rset'); return (250, b'OK')
+            def data(self, raw): postcommit_events.append('data'); return (250, b'OK')
+            def quit(self): postcommit_events.append('quit')
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', PostCommitSlowSmtp):
+            outcome = auto_apply.execute_email_application(
+                id_postcommit_slow, session_factory=self.factory, monotonic_fn=lambda: next(post_ticks),
+            )
+        self.assertEqual(outcome, 'ready')
+        self.assertEqual(postcommit_events, ['rset', 'quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_postcommit_slow)
+            self.assertEqual((r.state, r.send_attempted, r.reason), ('ready', False, 'smtp:timeout'))
+
+        # Branch F: Once data() has been called, ANY error (exception or non-250 reply) -> uncertain, send_attempted True.
+        id_data_exc = make_ready_email('dataexc')
+
+        class DataRaisesSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): return (250, b'OK')
+            def noop(self): return (250, b'OK')
+            def data(self, raw): raise TimeoutError('timed out after sending dot')
+            def quit(self): pass
+            def close(self): pass
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', DataRaisesSmtp):
+            self.assertEqual(auto_apply.execute_email_application(id_data_exc, session_factory=self.factory), 'uncertain')
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_data_exc)
+            self.assertEqual((r.state, r.send_attempted, r.reason), ('uncertain', True, 'smtp:timeout'))
+
+        id_data_554 = make_ready_email('data554')
+
+        class DataNon250Smtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): return (250, b'OK')
+            def noop(self): return (250, b'OK')
+            def data(self, raw): return (554, b'INTERNAL_SECRET_DATA_BANNER')
+            def quit(self): pass
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', DataNon250Smtp):
+            self.assertEqual(auto_apply.execute_email_application(id_data_554, session_factory=self.factory), 'uncertain')
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_data_554)
+            self.assertEqual((r.state, r.send_attempted, r.reason), ('uncertain', True, 'smtp:data_error (554)'))
+            self.assertNotIn('INTERNAL_SECRET_DATA_BANNER', str(r.log))
+
+    def test_r8_6_autosave_post_refused_by_live_db_recheck_when_score_rises_above_manual_score(self):
+        import asyncio
+        import types
+
+        self._enable_settings(enabled=True, mode='live', channels=['form'], min_score=60, manual_score=85)
+        job_id, ledger_id = self._r5_live_form_row('AutosaveCo')
+
+        observed = {}
+
+        def runner(**kw):
+            # Score rises above manual_score BEFORE the first background autosave POST fires.
+            with self.factory.begin() as session:
+                match = session.scalar(select(ProfileJobMatch).where(ProfileJobMatch.job_id == job_id))
+                match.match_score = 92
+
+            s = apply_session.ApplySession(
+                profile_id=kw['profile_id'], job_id=kw['job_id'], url=kw['url'], title=kw['title'],
+                context=kw['context'], files=kw['files'], autostart=False, autonomous=True,
+                autonomous_mode=kw['mode'], authorised=kw['authorised'],
+                check_claim=kw['check_claim'], on_before_submit=kw['on_before_submit'],
+            )
+            try:
+                observed['initial_post_mode'] = s._post_mode
+                aborted = []
+                fetches = []
+
+                class AutosaveRoute:
+                    def __init__(self):
+                        self.request = types.SimpleNamespace(
+                            method='POST', url=f"{kw['url'].rsplit('/', 1)[0]}/autosave",
+                            resource_type='fetch', is_navigation_request=lambda: False,
+                            redirected_from=None, headers={}, post_data_buffer=b'draft=1',
+                        )
+
+                    async def abort(self, code='failed'):
+                        aborted.append(code)
+
+                    async def fetch(self, **kwargs):
+                        fetches.append(kwargs)
+                        return types.SimpleNamespace(status=200, headers={}, body=lambda: b'ok', dispose=lambda: None)
+
+                    async def fulfill(self, **kwargs):
+                        pass
+
+                with patch.object(apply_session, '_public_host', return_value=True):
+                    asyncio.run(s._route(AutosaveRoute()))
+                observed['aborted'] = aborted
+                observed['fetches'] = fetches
+                return apply_session.AutonomousFormResult(
+                    outcome=s.autonomous_outcome or 'needs_manual',
+                    reason=s.autonomous_reason,
+                    summary=s.summary,
+                    log=[],
+                    screenshot=None,
+                    submit_committed=s._submit_committed,
+                    non_get_requests=s.non_get_requests,
+                    websockets_left=s.websockets_left,
+                )
+            finally:
+                s.close()
+
+        outcome = self._r5_execute(ledger_id, runner)
+        self.assertEqual(observed['initial_post_mode'], 'no_post')
+        self.assertEqual(observed['aborted'], ['blockedbyclient'])
+        self.assertEqual(observed['fetches'], [])
+        self.assertEqual(outcome, 'needs_manual')
+        with self.factory() as session:
+            row = session.get(AutoApplication, ledger_id)
+            self.assertEqual((row.state, row.reason), ('needs_manual', 'eligibility_changed'))
+            self.assertFalse(row.send_attempted)
+            self.assertIsNone(row.sent_at)
 
 
 if __name__ == '__main__':

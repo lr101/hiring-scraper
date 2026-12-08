@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email import policy as email_policy
 from email.message import EmailMessage
 from email.utils import make_msgid
 import logging
@@ -26,6 +27,7 @@ import smtplib
 import socket
 import ssl
 import threading
+import time
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 import uuid
@@ -1998,6 +2000,18 @@ class _PreSendSmtpError(Exception):
         super().__init__(format_smtp_error(self.category, self.code))
 
 
+SMTP_RCPT_TO_COMMIT_MAX_SECONDS = 30.0
+
+
+def _smtp_rset(server) -> None:
+    if server is None:
+        return
+    try:
+        server.rset()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _smtp_close(server) -> None:
     if server is None:
         return
@@ -2011,7 +2025,7 @@ def _smtp_close(server) -> None:
 
 
 def _smtp_connect(cfg: SmtpConfig):
-    """Round 7 (7): open and authenticate an SMTP connection before the authorising transaction."""
+    """Round 7 (7) + Round 8 (4): open and authenticate an SMTP connection before authorisation."""
     server = None
     try:
         if cfg.port == 465:
@@ -2035,6 +2049,36 @@ def _smtp_connect(cfg: SmtpConfig):
     except Exception:
         _smtp_close(server)
         raise
+
+
+def _smtp_prepare_envelope(server, from_address: str, to_address: str) -> None:
+    """Round 8 (4): run MAIL FROM and RCPT TO before the authorising transaction and check reply codes."""
+    try:
+        mail_code, _mail_resp = server.mail(from_address)
+    except Exception as error:  # noqa: BLE001
+        cat, code = classify_smtp_error(error)
+        raise _PreSendSmtpError(cat, code) from error
+    if mail_code != 250:
+        raise _PreSendSmtpError('sender_refused', mail_code)
+
+    try:
+        rcpt_code, _rcpt_resp = server.rcpt(to_address)
+    except Exception as error:  # noqa: BLE001
+        cat, code = classify_smtp_error(error)
+        raise _PreSendSmtpError(cat, code) from error
+    if rcpt_code not in (250, 251):
+        raise _PreSendSmtpError('recipient_refused', rcpt_code)
+
+
+def _smtp_noop_check(server) -> None:
+    """Round 8 (4): send NOOP right before commit so a dropped idle connection is caught."""
+    try:
+        code, _resp = server.noop()
+    except Exception as error:  # noqa: BLE001
+        cat, code = classify_smtp_error(error)
+        raise _PreSendSmtpError(cat, code) from error
+    if code != 250:
+        raise _PreSendSmtpError('connect_failed', code)
 
 
 def _smtp_send(cfg: SmtpConfig, message: EmailMessage) -> None:
@@ -2170,24 +2214,54 @@ def _check_ready_email_row(
     return profile, job, None
 
 
+def _record_pre_auth_email_failure(factory, ledger_id: int, error: BaseException) -> str:
+    if isinstance(error, _PreSendSmtpError):
+        category, code = error.category, error.code
+    else:
+        category, code = classify_smtp_error(error)
+    reason = format_smtp_error(category, code)
+    with factory.begin() as session:
+        acquire_authorise_lock(session)
+        row = session.scalar(
+            select(AutoApplication)
+            .where(
+                AutoApplication.id == ledger_id,
+                AutoApplication.state == 'ready',
+                AutoApplication.send_attempted.is_(False),
+            )
+            .with_for_update()
+        )
+        if row is not None:
+            row.claim_token = None
+            row.sending_started_at = None
+            record_transient_failure(row, reason, fallback_state='ready')
+            return row.state
+    return 'noop'
+
+
 def execute_email_application(
     ledger_id: int,
     *,
     session_factory=None,
     smtp_send_fn=None,
     smtp_connect_fn=None,
+    monotonic_fn=None,
 ) -> str:
     """Execute one ready email ledger row; dry_run never calls SMTP, live commits ``sending`` + lease first.
 
-    Round 7 (7): for live emails, the message is built and the SMTP connection is opened and
-    authenticated BEFORE the authorising transaction commits ``sending`` + ``send_attempted``.
-    Immediately after authorisation commits, ``send_message`` runs over that open connection, so
-    the window between the final eligibility check and transmission is a single SMTP DATA exchange.
+    Round 8 (4): before the authorising transaction commits ``sending`` + ``send_attempted``, the
+    message is serialised to bytes (``policy=SMTP``), the SMTP connection is opened/authenticated,
+    ``MAIL FROM`` and ``RCPT TO`` run with their reply codes checked, and ``NOOP`` runs right
+    before the commit (aborting with ``RSET`` if the wait after ``RCPT`` exceeded 30 s). After the
+    commit, the only network call is ``server.data(bytes)``. An exception after commit before
+    ``data()`` starts returns the row to ``ready`` with ``send_attempted`` cleared (fenced by claim
+    token); any error once ``data()`` has started marks ``uncertain``.
     """
     factory = session_factory or SessionLocal
+    mono = monotonic_fn or time.monotonic
     claim_token: str | None = None
 
-    # Phase 1: check readiness and build the message BEFORE opening SMTP or authorising.
+    # Phase 1: check readiness, build and serialise the message BEFORE opening SMTP or authorising.
     with factory.begin() as session:
         acquire_authorise_lock(session)
         settings = get_or_create_settings(session, for_update=True)
@@ -2216,7 +2290,7 @@ def execute_email_application(
         domain = from_address.rsplit('@', 1)[-1]
         message_id = row.message_id or make_msgid(domain=domain)
 
-        # Item 19: Build email inside the row's try block and mark construction errors failed.
+        # Item 19 + Round 8 (4): build and serialise inside the row's try block; errors mark failed.
         try:
             message = build_application_email(
                 from_address=from_address,
@@ -2229,6 +2303,7 @@ def execute_email_application(
                 files=files,
                 message_id=message_id,
             )
+            raw_message = message.as_bytes(policy=email_policy.SMTP)
         except Exception as error:  # noqa: BLE001
             row.state = 'failed'
             row.reason = f'Email construction failed ({type(error).__name__})'
@@ -2258,37 +2333,23 @@ def execute_email_application(
         prepared_job_title = job.title
         prepared_from = cfg.from_address
 
-    # Phase 2: open and authenticate SMTP BEFORE the authorising transaction.
-    # If the connection drops or authentication fails here, send_attempted is NOT set.
+    # Phase 2: connect, EHLO/STARTTLS, login, MAIL FROM, RCPT TO BEFORE the authorising transaction.
+    # Any failure here is a normal pre-authorisation retry; send_attempted is NOT set.
     server = None
+    rcpt_done_at: float | None = None
     if smtp_send_fn is None:
         connector = smtp_connect_fn or _smtp_connect
         try:
             server = connector(cfg)
+            _smtp_prepare_envelope(server, cfg.from_address, prepared_target)
+            rcpt_done_at = mono()
         except Exception as error:  # noqa: BLE001 - pre-authorisation failure: retry normally
-            if isinstance(error, _PreSendSmtpError):
-                category, code = error.category, error.code
-            else:
-                category, code = classify_smtp_error(error)
-            reason = format_smtp_error(category, code)
-            with factory.begin() as session:
-                acquire_authorise_lock(session)
-                row = session.scalar(
-                    select(AutoApplication)
-                    .where(
-                        AutoApplication.id == ledger_id,
-                        AutoApplication.state == 'ready',
-                        AutoApplication.send_attempted.is_(False),
-                    )
-                    .with_for_update()
-                )
-                if row is not None:
-                    row.claim_token = None
-                    row.sending_started_at = None
-                    record_transient_failure(row, reason, fallback_state='ready')
-                    return row.state
-            return 'noop'
+            _smtp_rset(server)
+            _smtp_close(server)
+            server = None
+            return _record_pre_auth_email_failure(factory, ledger_id, error)
 
+    rset_before_close = False
     try:
         # Phase 3: authorising transaction (synchronous_commit = on) right before DATA exchange.
         with factory.begin() as session:
@@ -2301,10 +2362,12 @@ def execute_email_application(
                 .with_for_update(skip_locked=True)
             )
             if row is None or row.state != 'ready' or row.channel != 'email' or row.mode != 'live':
+                rset_before_close = True
                 return 'noop'
             now = utcnow()
             profile, job, early = _check_ready_email_row(session, row, settings, now)
             if early is not None:
+                rset_before_close = True
                 return early
             assert profile is not None and job is not None
 
@@ -2313,6 +2376,7 @@ def execute_email_application(
                 row.next_attempt_at = now + timedelta(minutes=15)
                 row.claim_token = None
                 row.updated_at = now
+                rset_before_close = True
                 return 'deferred'
             if (
                 row.target != prepared_target
@@ -2325,7 +2389,34 @@ def execute_email_application(
                 row.claim_token = None
                 row.updated_at = now
                 append_log(row, 'system', 'Email inputs changed during SMTP connect; retrying without sending.')
+                rset_before_close = True
                 return 'deferred'
+
+            if smtp_send_fn is None:
+                # Round 8 (4): abort with RSET if DB wait after RCPT exceeded 30 s.
+                if rcpt_done_at is not None and (mono() - rcpt_done_at) > SMTP_RCPT_TO_COMMIT_MAX_SECONDS:
+                    row.next_attempt_at = now + timedelta(minutes=1)
+                    row.claim_token = None
+                    row.updated_at = now
+                    append_log(row, 'system', 'Database wait after RCPT exceeded 30s; aborted with RSET to retry later.')
+                    rset_before_close = True
+                    return 'deferred'
+                # Round 8 (4): NOOP right before commit catches a dropped idle connection before setting send_attempted.
+                try:
+                    _smtp_noop_check(server)
+                except Exception as error:  # noqa: BLE001
+                    category, code = classify_smtp_error(error)
+                    row.claim_token = None
+                    row.sending_started_at = None
+                    record_transient_failure(row, format_smtp_error(category, code), fallback_state='ready')
+                    return row.state
+                if rcpt_done_at is not None and (mono() - rcpt_done_at) > SMTP_RCPT_TO_COMMIT_MAX_SECONDS:
+                    row.next_attempt_at = now + timedelta(minutes=1)
+                    row.claim_token = None
+                    row.updated_at = now
+                    append_log(row, 'system', 'Database wait after RCPT exceeded 30s; aborted with RSET to retry later.')
+                    rset_before_close = True
+                    return 'deferred'
 
             # HARD INVARIANTS (Items 5 & 6): commit sending + send_attempted + claim_token + sending_started_at BEFORE DATA.
             claim_token = str(uuid.uuid4())
@@ -2339,32 +2430,46 @@ def execute_email_application(
             profile_id = row.profile_id
             job_id = row.job_id
 
-        # Phase 4: immediately transmit the already-built message over the open SMTP connection.
+        # Phase 4: after commit, the ONLY network call is server.data(raw_message).
+        data_started = False
         try:
             if smtp_send_fn is not None:
+                data_started = True
                 smtp_send_fn(cfg, message)
             else:
-                server.send_message(message)
-        except _PreSendSmtpError as error:
-            reason = format_smtp_error(error.category, error.code)
-            with factory.begin() as session:
-                acquire_authorise_lock(session)
-                row = session.scalar(
-                    select(AutoApplication)
-                    .where(
-                        AutoApplication.id == ledger_id,
-                        AutoApplication.state == 'sending',
-                        AutoApplication.claim_token == claim_token,
+                if rcpt_done_at is not None and (mono() - rcpt_done_at) > SMTP_RCPT_TO_COMMIT_MAX_SECONDS:
+                    rset_before_close = True
+                    raise _PreSendSmtpError('timeout', None)
+                data_call = server.data
+                data_started = True
+                code, resp = data_call(raw_message)
+                if code != 250:
+                    raise smtplib.SMTPDataError(code, resp)
+        except Exception as error:  # noqa: BLE001
+            # Proven failure BEFORE data() started (or _PreSendSmtpError from injected smtp_send_fn)
+            # -> return to ready with send_attempted cleared, fenced by claim_token.
+            if not data_started or (smtp_send_fn is not None and isinstance(error, _PreSendSmtpError)):
+                category, code = classify_smtp_error(error)
+                reason = format_smtp_error(category, code)
+                with factory.begin() as session:
+                    acquire_authorise_lock(session)
+                    row = session.scalar(
+                        select(AutoApplication)
+                        .where(
+                            AutoApplication.id == ledger_id,
+                            AutoApplication.state == 'sending',
+                            AutoApplication.claim_token == claim_token,
+                        )
+                        .with_for_update()
                     )
-                    .with_for_update()
-                )
-                if row is not None:
-                    row.claim_token = None
-                    row.sending_started_at = None
-                    record_transient_failure(row, reason, fallback_state='ready')
-                    return row.state
-            return 'noop'
-        except Exception as error:  # noqa: BLE001 - mid-send failure => uncertain, never auto-retry!
+                    if row is not None:
+                        row.send_attempted = False
+                        row.claim_token = None
+                        row.sending_started_at = None
+                        record_transient_failure(row, reason, fallback_state='ready')
+                        return row.state
+                return 'noop'
+            # Once data() has been called, ANY error -> uncertain, never auto-retry!
             category, code = classify_smtp_error(error)
             reason = format_smtp_error(category, code)
             LOG.warning('Email send failed mid-transmission for auto_application=%s: %s', ledger_id, reason)
@@ -2387,6 +2492,8 @@ def execute_email_application(
                     append_log(row, 'error', reason)
             return 'uncertain'
     finally:
+        if rset_before_close:
+            _smtp_rset(server)
         _smtp_close(server)
 
     now = utcnow()
@@ -2425,6 +2532,8 @@ def recheck_form_before_submit(factory, ledger_id: int, claim_token: str) -> boo
     """
     try:
         with factory.begin() as session:
+            session.execute(text("SET LOCAL lock_timeout = '10s'"))
+            session.execute(text("SET LOCAL statement_timeout = '10s'"))
             acquire_authorise_lock(session)
             settings = get_or_create_settings(session, for_update=True)
             row = session.scalar(

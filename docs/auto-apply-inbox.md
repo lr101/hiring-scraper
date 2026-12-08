@@ -111,9 +111,12 @@ updated_at`.
      balanced) and `Original-Message-ID` exactly one `<…>` token. The fields are unfolded
      first, so a folded second ID, a second `<…>`, any extra token or trailing text is part of
      the field. Returned original headers (`text/rfc822-headers`, `message/rfc822`,
-     `message/global-headers`, `message/global`) are parsed from raw header bytes with
-     `policy=compat32` rather than Python's structured `Message-ID` parser, so a folded second ID
-     or trailing text is never silently dropped. Anything other than one `<…>` token is malformed:
+     `message/global-headers`, `message/global`) are first decoded with their
+     `Content-Transfer-Encoding` (`base64` or `quoted-printable`) and then parsed from raw bytes
+     with `policy=compat32` rather than Python's structured `Message-ID` parser, so a folded second
+     ID or trailing text is never silently dropped. If decoding fails, the encoding is unsupported,
+     or the part cannot be parsed as RFC 5322 headers, the report is malformed and has no effect.
+     Anything other than one `<…>` token is malformed:
      the whole report then has no effect, and the value is fingerprinted as-is (sanitised). Two
      `Message-ID` headers in the returned original headers are malformed too. The
      report must name exactly one original `Message-ID`, and the tuple
@@ -121,10 +124,12 @@ updated_at`.
      `(message_id, target)`: the Message-ID exactly (only angle brackets stripped, case kept),
      the address case-insensitively. The tuple is checked again under the ledger lock when the
      bounce is applied, including a manual assignment (`409` if it does not match).
-  2. **Reply chain:** `In-Reply-To` (preferred) or `References` equals **exactly one** live
-     ledger row's `Message-ID`, compared exactly (Message-IDs are case-sensitive; only
-     surrounding whitespace and angle brackets are normalised). If the references point at several different ledger rows, the
-     mail is flagged as a conflict (`reference_conflict`) and routed to review.
+  2. **Reply chain:** every parent ID parsed from *all* `In-Reply-To` and `References` headers is
+     checked against live ledger rows' `Message-ID` values, compared exactly (Message-IDs are
+     case-sensitive; only surrounding whitespace and angle brackets are normalised). If all parent
+     IDs across both headers map to **exactly one** live ledger row, that row is a strong match; if
+     they map to several different ledger rows, the mail is flagged as a conflict
+     (`reference_conflict`) and routed to review.
   3. **Employer domain:** the sender's registrable domain (Public Suffix List with private
      suffixes, from the pinned `publicsuffixlist` package and its bundled list; no network fetch,
      so `acme.github.io` and `other.github.io` are different senders) equals the reservation target
@@ -185,12 +190,16 @@ any calendar summary; it is never stored. The model answers
 * **Model unavailable and retry re-verification:** when the model is unavailable (not connected,
   quota, error, timeout, malformed answer), nothing is applied. The mail stays `pending_model` and
   is retried at +1 h, +6 h and +23 h after it arrived, by re-reading it from IMAP by UID (same
-  folder and `UIDVALIDITY` only). On every retry, `match_strength` is recomputed from the
-  re-parsed mail under the current configuration (for example, if `RADIUS_APPLY_IMAP_AUTHSERV_ID`
-  was removed or changed) and persisted; the effect gate uses the recomputed strength, so a mail
-  that is no longer a strong match becomes review-only without applying any effect. After the
-  third retry or 24 h it becomes `model_unavailable` and stays in review. Polling never waits on
-  the model, and a model failure never fails the poll.
+  folder and `UIDVALIDITY` only). On every retry, the match is recomputed from the re-parsed mail
+  under the current configuration (for example, if `RADIUS_APPLY_IMAP_AUTHSERV_ID` was removed or
+  changed, or if the company's active applications changed). The recomputed match must still
+  identify the **same** target (the same ledger row, job, or sheet row) as the stored mail; if it
+  identifies a different target or none at all, no model call is made and the mail goes to review
+  only (`needs_review_reason = 'match_changed'`, `match_strength = 'none'`). Likewise, if
+  `match_strength` is no longer `strong`, the updated strength is persisted and the mail becomes
+  review-only without applying any effect. After the third retry or 24 h it becomes
+  `model_unavailable` and stays in review. Polling never waits on the model, and a model failure
+  never fails the poll.
 * Only `model_kind`, `model_confidence` and `evidence_quote` (at most 300 characters) are
   stored, and the quote only when it passed validation (found verbatim in the authored slice).
   A quote that failed is never stored: `evidence_quote` stays empty and `model_quote_invalid`

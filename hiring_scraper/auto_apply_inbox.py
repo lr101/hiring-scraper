@@ -17,17 +17,22 @@ Security & read-only invariants:
 """
 from __future__ import annotations
 
+import base64
+import binascii
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email import policy
+from email.generator import BytesGenerator
 from email.message import Message
 from email.parser import BytesParser
 from email.utils import getaddresses, parsedate_to_datetime
 import hashlib
 from html.parser import HTMLParser
 import imaplib
+import io
 import os
 from pathlib import Path
+import quopri
 import re
 import socket
 import ssl
@@ -497,6 +502,8 @@ class ParsedEmail:
     # Round 5 (5.2): the topmost Authentication-Results header shows dmarc=pass for the From domain
     # (or an aligned dkim=pass). Required for a strong match by sender domain.
     sender_authenticated: bool = False
+    # Round 8 (3): all parent Message-IDs parsed from every In-Reply-To header (not just the first).
+    in_reply_to_ids: tuple[str, ...] = ()
 
 
 # --- IMAP env configuration & error categories (never logged or returned) ---------
@@ -1367,11 +1374,92 @@ def _parse_dsn_block_lines(
     ))
 
 
+_INVALID_QP_RE = re.compile(rb'=(?![0-9A-Fa-f]{2}|[ \t]*\r?\n)')
+
+
 def _raw_compat32_header_value(value: Any) -> str:
     """Decode a raw ``policy.compat32`` header value without losing folded or trailing text."""
     if isinstance(value, str):
         return value.encode('utf-8', errors='surrogateescape').decode('utf-8', errors='replace')
     return str(value)
+
+
+def _raw_part_body_bytes(part: Message) -> bytes | None:
+    """Return the raw transfer-encoded body bytes of a ``compat32`` MIME part without synthetic blank lines."""
+    payload = part.get_payload()
+    if isinstance(payload, str):
+        return payload.encode('utf-8', errors='surrogateescape')
+    if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], Message):
+        sub = payload[0]
+        if not sub.items():
+            sub_payload = sub.get_payload()
+            if isinstance(sub_payload, str):
+                return sub_payload.encode('utf-8', errors='surrogateescape')
+            return None
+        buf = io.BytesIO()
+        BytesGenerator(buf, mangle_from_=False, maxheaderlen=0).flatten(sub)
+        return buf.getvalue()
+    return None
+
+
+def _decode_dsn_returned_part(part: Message) -> tuple[Message | None, str | None]:
+    """Round 8 (2): decode a returned DSN original-headers part with its CTE before parsing with ``compat32``.
+
+    Returns ``(sub_msg, None)`` on success or ``(None, malformed_tag)`` when decoding fails, the
+    Content-Transfer-Encoding is unsupported/ambiguous, or the decoded bytes cannot be parsed as
+    RFC 5322 headers.
+    """
+    cte_values = [
+        clean_persisted_text(_raw_compat32_header_value(v)).strip().casefold()
+        for v in (part.get_all('Content-Transfer-Encoding') or ())
+        if str(v).strip()
+    ]
+    raw_body = _raw_part_body_bytes(part)
+    digest = hashlib.sha256(raw_body or b'').hexdigest()[:16]
+    if len(cte_values) > 1:
+        return None, f'returned-part:duplicate-cte:{digest}'
+    cte = cte_values[0] if cte_values else ''
+
+    decoded: bytes
+    if cte in ('', '7bit', '8bit', 'binary'):
+        payload = part.get_payload()
+        if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], Message):
+            sub_msg = payload[0]
+            if not sub_msg.items():
+                return None, f'returned-part:unparseable:{digest}'
+            return sub_msg, None
+        if raw_body is None:
+            return None, f'returned-part:unparseable:{digest}'
+        decoded = raw_body
+    elif cte == 'base64':
+        if raw_body is None:
+            return None, f'returned-part:decode-failed:{digest}'
+        compact = re.sub(rb'[\r\n\t ]+', b'', raw_body)
+        if not compact:
+            return None, f'returned-part:decode-failed:{digest}'
+        try:
+            decoded = base64.b64decode(compact, validate=True)
+        except (binascii.Error, ValueError):
+            return None, f'returned-part:decode-failed:{digest}'
+    elif cte == 'quoted-printable':
+        if raw_body is None or not raw_body.strip() or _INVALID_QP_RE.search(raw_body):
+            return None, f'returned-part:decode-failed:{digest}'
+        try:
+            decoded = quopri.decodestring(raw_body)
+        except Exception:  # noqa: BLE001
+            return None, f'returned-part:decode-failed:{digest}'
+    else:
+        return None, f'returned-part:unsupported-cte:{cte[:48]}:{digest}'
+
+    if not decoded.strip():
+        return None, f'returned-part:unparseable:{digest}'
+    try:
+        sub_msg = BytesParser(policy=policy.compat32).parsebytes(decoded)
+    except Exception:  # noqa: BLE001
+        return None, f'returned-part:unparseable:{digest}'
+    if not sub_msg.items():
+        return None, f'returned-part:unparseable:{digest}'
+    return sub_msg, None
 
 
 def _extract_dsn_info(
@@ -1386,6 +1474,9 @@ def _extract_dsn_info(
     appended to ``malformed`` as-is so the fingerprint still keeps distinct reports apart.
     Round 7 (5): parse the DSN and returned original headers with ``policy.compat32`` so Python's
     structured ``Message-ID`` parser cannot silently drop a folded second ID or trailing text.
+    Round 8 (2): decode returned original-headers parts using their ``Content-Transfer-Encoding``
+    (base64 / quoted-printable) before parsing with ``policy.compat32``; decoding or parsing failure
+    marks the report malformed so it has no effect.
     """
     root_ctype = (msg.get_content_type() or '').casefold()
     report_type = str(msg.get_param('report-type') or '').strip().strip('"').casefold()
@@ -1397,7 +1488,9 @@ def _extract_dsn_info(
         try:
             dsn_root = BytesParser(policy=policy.compat32).parsebytes(raw_bytes)
         except Exception:  # noqa: BLE001
-            dsn_root = msg
+            if malformed is not None:
+                malformed.append('dsn:parse-failed')
+            return True, (), ()
 
     payload = dsn_root.get_payload()
     if not isinstance(payload, list):
@@ -1425,21 +1518,11 @@ def _extract_dsn_info(
                     if block.strip():
                         _parse_dsn_block_lines(block, orig_msgids, recipients, malformed)
         elif ctype in ('text/rfc822-headers', 'message/rfc822', 'message/global-headers', 'message/global'):
-            sub_msg: Message | None = None
-            if ctype in ('message/rfc822', 'message/global'):
-                sub_payload = part.get_payload()
-                if isinstance(sub_payload, list) and sub_payload and isinstance(sub_payload[0], Message):
-                    sub_msg = sub_payload[0]
-            if sub_msg is None:
-                raw_part = part.get_payload(decode=True)
-                if not isinstance(raw_part, (bytes, bytearray)):
-                    raw_text = _decode_part_text(part)
-                    raw_part = raw_text.encode('utf-8', errors='replace') if raw_text else b''
-                if raw_part:
-                    try:
-                        sub_msg = BytesParser(policy=policy.compat32).parsebytes(bytes(raw_part))
-                    except Exception:  # noqa: BLE001
-                        sub_msg = None
+            sub_msg, decode_err = _decode_dsn_returned_part(part)
+            if decode_err is not None:
+                if malformed is not None:
+                    malformed.append(decode_err)
+                continue
             if sub_msg is not None and _header_present(sub_msg, 'Message-ID'):
                 ids = [_raw_compat32_header_value(v) for v in (sub_msg.get_all('Message-ID') or ())]
                 if len(ids) != 1 and malformed is not None:
@@ -1725,7 +1808,8 @@ def parse_email_bytes(
         digest = hashlib.sha256(raw_bytes[:4096]).hexdigest()[:24]
         raw_msgid = f'<generated-{uidvalidity or 0}-{uid or 0}-{digest}@radius.invalid>'
 
-    in_reply_to = normalize_message_id(clean_persisted_text(_safe_header_str(msg, 'In-Reply-To')))
+    in_reply_to_ids = tuple(parse_references(clean_persisted_text(' '.join(_safe_header_all(msg, 'In-Reply-To')))))
+    in_reply_to = in_reply_to_ids[0] if in_reply_to_ids else None
     references = parse_references(clean_persisted_text(' '.join(_safe_header_all(msg, 'References'))))
 
     from_pairs = getaddresses(_safe_header_all(msg, 'From'))
@@ -1831,6 +1915,7 @@ def parse_email_bytes(
         fingerprint=fingerprint,
         message_id=raw_msgid,
         in_reply_to=in_reply_to,
+        in_reply_to_ids=in_reply_to_ids,
         references=tuple(references),
         from_address=from_address,
         from_name=from_name,

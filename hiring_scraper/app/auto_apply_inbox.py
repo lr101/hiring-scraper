@@ -588,8 +588,9 @@ def match_email_to_application(
     if is_job_board_domain(parsed.from_domain):
         return MatchResult(None, None, None, 0.0, 'unmatched', match_strength='none')
 
-    # Strong Tier 1: In-Reply-To (preferred) or References equals exactly ONE live ledger row's Message-ID.
-    irt_ids = _msgid_lookup_variants([parsed.in_reply_to]) if parsed.in_reply_to else []
+    # Strong Tier 1: every parent ID across In-Reply-To and References must map to at most ONE live ledger row.
+    irt_source = list(parsed.in_reply_to_ids) if parsed.in_reply_to_ids else ([parsed.in_reply_to] if parsed.in_reply_to else [])
+    irt_ids = _msgid_lookup_variants(irt_source)
     ref_ids = _msgid_lookup_variants(list(parsed.references))
     all_reply_ids = sorted(set(irt_ids) | set(ref_ids))
 
@@ -1337,15 +1338,29 @@ def _record_model_failure(row: ApplicationEmail, now: datetime) -> None:
     row.updated_at = now
 
 
+def _same_match_target(row: ApplicationEmail, match: MatchResult) -> bool:
+    """Round 8 (1): true only when ``match`` identifies the same target as the stored row."""
+    if not match.matched:
+        return False
+    return (
+        match.auto_application_id == row.auto_application_id
+        and match.job_id == row.job_id
+        and match.external_application_id == row.external_application_id
+    )
+
+
 def _recompute_retry_match_strength(
     session: Session,
     profile: UserProfile | None,
     row: ApplicationEmail,
     parsed: ParsedEmail,
 ) -> tuple[str, str | None]:
-    """Round 7 (4): recompute match_strength on a model retry from the re-parsed mail under current config."""
+    """Round 7 (4) + Round 8 (1): recompute match_strength and target on a model retry."""
     profile_id = profile.id if profile is not None else None
     match = match_email_to_application(session, profile_id, parsed, kind=row.kind)
+    if not _same_match_target(row, match):
+        row.match_strength = 'none'
+        return 'none', 'match_changed'
     row.match_strength = match.match_strength
     if match.match_strength != 'strong' or match.review_reason is not None:
         return match.match_strength, (match.review_reason or 'weak_match')

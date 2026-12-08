@@ -3733,5 +3733,366 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             ledger = session.get(AutoApplication, ledger_id)
             self.assertEqual((ledger.state, ledger.reason), ('needs_manual', 'bounced'))
 
+    # --- Review round 8 (1, 2, 3) -------------------------------------------------
+
+    def test_r8_1_retry_target_moving_from_app_a_to_b_leaves_a_unchanged(self):
+        # Application A at Larchwind Werke is initially the sole active application.
+        with self.factory.begin() as session:
+            co_a, job_a = self._create_company_and_job(
+                session,
+                company_name='Larchwind Werke GmbH',
+                title='Larchwind Backend Engineer',
+                url='https://careers.larchwind.invalid/jobs/a',
+                domain='larchwind.invalid',
+                app_email='jobs@larchwind.invalid',
+                stage='automated_application',
+            )
+            ledger_a = self._create_sent_ledger(
+                session, job_a, company_name='Larchwind Werke GmbH',
+                target='jobs@larchwind.invalid',
+                message_id='<sent-larchwind-a@fictional-mailbox.invalid>',
+            )
+            job_a_id, ledger_a_id = job_a.id, ledger_a.id
+            company_id = co_a.id
+
+        body = 'Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.'
+        domain_mail = _build_eml(
+            from_addr='talent@larchwind.invalid',
+            subject='Einladung zum Gespräch',
+            body_text=body,
+            message_id='<r8-1-move@larchwind.invalid>',
+        )
+        imap = FakeReadOnlyImap(uidvalidity=4081, messages_by_uid={1: domain_mail})
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        env = {**self._R4_ENV, 'RADIUS_APPLY_IMAP_AUTHSERV_ID': 'mx.fictional-mailbox.invalid'}
+
+        # Poll 1: model offline -> stored as strong match for application A, pending_model.
+        self.model_impl = lambda _p, _s: (_ for _ in ()).throw(RuntimeError('model temporarily offline'))
+        with patch.dict(os.environ, env, clear=True):
+            auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap, now=t0)
+        with self.factory() as session:
+            row = session.scalars(select(ApplicationEmail)).one()
+            self.assertEqual(row.auto_application_id, ledger_a_id)
+            self.assertEqual(row.job_id, job_a_id)
+            self.assertEqual(row.match_strength, 'strong')
+            self.assertEqual(row.model_status, 'pending')
+
+        # Before retry: application A becomes closed, and application B at Larchwind becomes the sole active app.
+        with self.factory.begin() as session:
+            app_a = session.scalar(select(JobApplication).where(JobApplication.job_id == job_a_id))
+            app_a.status = 'closed'
+            _co_b, job_b = self._create_company_and_job(
+                session,
+                company_name='Larchwind Werke GmbH',
+                title='Larchwind Staff Engineer',
+                url='https://careers.larchwind.invalid/jobs/b',
+                domain='larchwind.invalid',
+                app_email='jobs@larchwind.invalid',
+                stage='automated_application',
+            )
+            self._create_sent_ledger(
+                session, job_b, company_name='Larchwind Werke GmbH',
+                target='jobs@larchwind.invalid',
+                message_id='<sent-larchwind-b@fictional-mailbox.invalid>',
+            )
+            job_b_id = job_b.id
+
+        # Poll 2 (+2h): fresh match now uniquely points at B (strong!), NOT A -> review only, no model call.
+        self.model_calls.clear()
+        self.model_impl = rule_echo_model
+        with patch.dict(os.environ, env, clear=True):
+            auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory, imap_factory=lambda _c: imap, now=t0 + timedelta(hours=2),
+            )
+        self.assertEqual(self.model_calls, [])
+        with self.factory() as session:
+            row = session.scalars(select(ApplicationEmail)).one()
+            self.assertEqual(row.auto_application_id, ledger_a_id)
+            self.assertEqual(row.job_id, job_a_id)
+            self.assertEqual(row.match_strength, 'none')
+            self.assertEqual(row.needs_review_reason, 'match_changed')
+            self.assertIsNone(row.model_status)
+            self.assertFalse(row.applied)
+            self.assertEqual(self._stage(session, job_a_id), 'closed')
+            self.assertEqual(self._stage(session, job_b_id), 'automated_application')
+            listed = auto_apply_inbox.list_inbox_emails(session, filter_name='needs_review')
+            self.assertEqual([item['id'] for item in listed['items']], [row.id])
+
+    def test_r8_1_retry_match_disappearing_and_verdict_race_both_flag_match_changed(self):
+        # Branch 2: authenticated match disappears completely before retry (no active target left).
+        with self.factory.begin() as session:
+            job_id, _ledger_id = self._r4_sent_job(session, 'cedarvale')
+        body = 'Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.'
+        mail_bytes = _build_eml(
+            from_addr='talent@cedarvale.invalid', subject='Einladung', body_text=body,
+            message_id='<r8-1-gone@cedarvale.invalid>',
+        )
+        imap = FakeReadOnlyImap(uidvalidity=4082, messages_by_uid={1: mail_bytes})
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        env = {**self._R4_ENV, 'RADIUS_APPLY_IMAP_AUTHSERV_ID': 'mx.fictional-mailbox.invalid'}
+
+        self.model_impl = lambda _p, _s: (_ for _ in ()).throw(RuntimeError('offline'))
+        with patch.dict(os.environ, env, clear=True):
+            auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap, now=t0)
+
+        with self.factory.begin() as session:
+            app = session.scalar(select(JobApplication).where(JobApplication.job_id == job_id))
+            app.status = 'rejected'
+
+        self.model_calls.clear()
+        self.model_impl = rule_echo_model
+        with patch.dict(os.environ, env, clear=True):
+            auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory, imap_factory=lambda _c: imap, now=t0 + timedelta(hours=2),
+            )
+        self.assertEqual(self.model_calls, [])
+        with self.factory() as session:
+            row = session.scalars(select(ApplicationEmail)).one()
+            self.assertEqual(row.match_strength, 'none')
+            self.assertEqual(row.needs_review_reason, 'match_changed')
+            self.assertIsNone(row.model_status)
+            self.assertEqual(self._stage(session, job_id), 'rejected')
+
+        # Branch 3: apply_model_verdict also re-checks target identity if the target moves while model is in flight.
+        with self.factory.begin() as session:
+            job_c, _ = self._r4_sent_job(session, 'mossbrook')
+        mail_c = _build_eml(
+            from_addr='talent@mossbrook.invalid', subject='Einladung', body_text=body,
+            message_id='<r8-1-race@mossbrook.invalid>',
+        )
+        imap_c = FakeReadOnlyImap(uidvalidity=4083, messages_by_uid={1: mail_c})
+        self.model_impl = lambda _p, _s: (_ for _ in ()).throw(RuntimeError('offline'))
+        with patch.dict(os.environ, env, clear=True):
+            auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap_c, now=t0)
+
+        def mutate_during_model(prompt, schema):
+            with self.factory.begin() as session:
+                app = session.scalar(select(JobApplication).where(JobApplication.job_id == job_c))
+                app.status = 'closed'
+            return rule_echo_model(prompt, schema)
+
+        self.model_calls.clear()
+        self.model_impl = mutate_during_model
+        with patch.dict(os.environ, env, clear=True):
+            auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory, imap_factory=lambda _c: imap_c, now=t0 + timedelta(hours=2),
+            )
+        self.assertEqual(len(self.model_calls), 1)
+        with self.factory() as session:
+            row_c = session.scalars(
+                select(ApplicationEmail).where(ApplicationEmail.message_id == '<r8-1-race@mossbrook.invalid>')
+            ).one()
+            self.assertEqual(row_c.match_strength, 'none')
+            self.assertEqual(row_c.needs_review_reason, 'match_changed')
+            self.assertIsNone(row_c.model_status)
+            self.assertFalse(row_c.applied)
+            self.assertEqual(self._stage(session, job_c), 'closed')
+
+    def test_r8_2_dsn_returned_parts_decoded_before_validation(self):
+        import base64
+        import quopri
+
+        def _dsn_cte(part_ctype: str, cte: str, encoded_body: bytes, *, suffix: str,
+                     include_ds_orig_id: bool = True) -> bytes:
+            ds_orig = 'Original-Message-ID: <sent-dsnb64@fictional-mailbox.invalid>\r\n' if include_ds_orig_id else ''
+            return (
+                f'From: MAILER-DAEMON@mx.fictional-relay.invalid\r\n'
+                f'To: applicant@fictional-mailbox.invalid\r\n'
+                f'Subject: Undelivered Mail ({suffix})\r\n'
+                f'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+                f'Message-ID: <r8-dsn-{suffix}@mx.fictional-relay.invalid>\r\n'
+                f'MIME-Version: 1.0\r\n'
+                f'Content-Type: multipart/report; report-type=delivery-status; boundary="R8B"\r\n'
+                f'\r\n--R8B\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n'
+                f'Delivery failed permanently.\r\n'
+                f'--R8B\r\nContent-Type: message/delivery-status\r\n\r\n'
+                f'Reporting-MTA: dns; mx.fictional-relay.invalid\r\n'
+                f'{ds_orig}\r\n'
+                f'Final-Recipient: rfc822; jobs@dsnb64.invalid\r\n'
+                f'Action: failed\r\n'
+                f'Status: 5.1.1\r\n'
+                f'--R8B\r\nContent-Type: {part_ctype}\r\n'
+                f'Content-Transfer-Encoding: {cte}\r\n\r\n'
+            ).encode('utf-8') + encoded_body + b'\r\n--R8B--\r\n'
+
+        with self.factory.begin() as session:
+            _job_id, ledger_id = self._r4_sent_job(session, 'dsnb64')
+
+        folded_inner = (
+            b'From: applicant@fictional-mailbox.invalid\r\n'
+            b'To: jobs@dsnb64.invalid\r\n'
+            b'Message-ID: <sent-dsnb64@fictional-mailbox.invalid>\r\n'
+            b' <other@fictional-mailbox.invalid>\r\n'
+            b'Subject: Application\r\n\r\n'
+            b'Original body\r\n'
+        )
+        valid_inner = (
+            b'From: applicant@fictional-mailbox.invalid\r\n'
+            b'To: jobs@dsnb64.invalid\r\n'
+            b'Message-ID: <sent-dsnb64@fictional-mailbox.invalid>\r\n'
+            b'Subject: Application\r\n\r\n'
+            b'Original body\r\n'
+        )
+
+        # All malformed / undecodable / unparseable CTE variants must produce NO bounce.
+        bad_cases = [
+            ('b64_global_folded', 'message/global', 'base64', base64.encodebytes(folded_inner)),
+            ('b64_global_hdr_folded', 'message/global-headers', 'base64', base64.encodebytes(folded_inner)),
+            ('b64_rfc822_folded', 'message/rfc822', 'base64', base64.encodebytes(folded_inner)),
+            ('b64_text_hdr_folded', 'text/rfc822-headers', 'base64', base64.encodebytes(folded_inner)),
+            ('qp_global_folded', 'message/global', 'quoted-printable', quopri.encodestring(folded_inner)),
+            ('qp_encoded_angle_folded', 'message/global', 'quoted-printable',
+             b'From=3A applicant@fictional-mailbox.invalid\r\nMessage-ID=3A =3Csent-dsnb64@fictional-mailbox.invalid=3E\r\n =3Cother@fictional-mailbox.invalid=3E\r\n'),
+            ('b64_corrupt', 'message/global', 'base64', b'!!!not-valid-base64!!!'),
+            ('qp_corrupt', 'message/global', 'quoted-printable', b'From: a@x\r\nMessage-ID: =ZZbad\r\n'),
+            ('b64_garbage_no_headers', 'message/global', 'base64', base64.encodebytes(b'not rfc822 headers at all')),
+            ('unsupported_cte', 'message/global', 'x-unknown-encoding', valid_inner),
+        ]
+        uid = 1
+        for label, part_ctype, cte, payload in bad_cases:
+            with self.subTest(case=label):
+                raw = _dsn_cte(part_ctype, cte, payload, suffix=label, include_ds_orig_id=True)
+                parsed = parse_email_bytes(raw, uid=uid, uidvalidity=4084, folder='INBOX')
+                uid += 1
+                self.assertTrue(parsed.is_dsn_report)
+                self.assertEqual(parsed.dsn_original_message_ids, ())
+                with self.factory.begin() as session:
+                    row = self._ingest(session, [parsed])[0]
+                    self.assertFalse(row.applied)
+                    self.assertEqual(row.kind, 'other')
+                    self.assertEqual(session.get(AutoApplication, ledger_id).state, 'sent')
+
+        # Valid base64 message/global with a single valid Message-ID (only in the returned part) DOES bounce.
+        good_b64 = _dsn_cte(
+            'message/global', 'base64', base64.encodebytes(valid_inner),
+            suffix='good-b64', include_ds_orig_id=False,
+        )
+        parsed_b64 = parse_email_bytes(good_b64, uid=uid, uidvalidity=4084, folder='INBOX')
+        uid += 1
+        self.assertEqual(parsed_b64.dsn_original_message_ids, ('<sent-dsnb64@fictional-mailbox.invalid>',))
+        with self.factory.begin() as session:
+            self._ingest(session, [parsed_b64])
+            ledger = session.get(AutoApplication, ledger_id)
+            self.assertEqual((ledger.state, ledger.reason), ('needs_manual', 'bounced'))
+
+        # Valid quoted-printable message/global with a single valid Message-ID also parses cleanly.
+        good_qp = _dsn_cte(
+            'message/global', 'quoted-printable', quopri.encodestring(valid_inner),
+            suffix='good-qp', include_ds_orig_id=False,
+        )
+        parsed_qp = parse_email_bytes(good_qp, uid=uid, uidvalidity=4084, folder='INBOX')
+        self.assertEqual(parsed_qp.dsn_original_message_ids, ('<sent-dsnb64@fictional-mailbox.invalid>',))
+
+    def test_r8_3_in_reply_to_checks_every_parent_id_and_flags_conflict(self):
+        with self.factory.begin() as session:
+            job_a, ledger_a = self._r4_sent_job(session, 'birchstone')
+            job_b, ledger_b = self._r4_sent_job(session, 'flintbrook')
+
+        body = 'Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.'
+
+        # 1. Single In-Reply-To header with two IDs matching two applications -> reference_conflict (review).
+        raw_two_irt = (
+            'From: recruiting@shared-agency.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Einladung zum Gespräch\r\n'
+            'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+            'Message-ID: <r8-3-two-irt@shared-agency.invalid>\r\n'
+            'In-Reply-To: <sent-birchstone@fictional-mailbox.invalid> <sent-flintbrook@fictional-mailbox.invalid>\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            f'{body}\r\n'
+        ).encode('utf-8')
+        parsed_two = parse_email_bytes(raw_two_irt, uid=1, uidvalidity=4085, folder='INBOX')
+        self.assertEqual(
+            parsed_two.in_reply_to_ids,
+            ('<sent-birchstone@fictional-mailbox.invalid>', '<sent-flintbrook@fictional-mailbox.invalid>'),
+        )
+
+        # 2. Folded In-Reply-To with two IDs matching two applications -> reference_conflict.
+        raw_folded_irt = (
+            'From: recruiting@shared-agency.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Einladung zum Gespräch (folded)\r\n'
+            'Date: Tue, 08 Dec 2026 10:01:00 +0000\r\n'
+            'Message-ID: <r8-3-folded-irt@shared-agency.invalid>\r\n'
+            'In-Reply-To: <sent-birchstone@fictional-mailbox.invalid>\r\n'
+            ' <sent-flintbrook@fictional-mailbox.invalid>\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            f'{body}\r\n'
+        ).encode('utf-8')
+
+        # 3. Two separate In-Reply-To headers matching two applications -> reference_conflict.
+        raw_dup_hdr_irt = (
+            'From: recruiting@shared-agency.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Einladung zum Gespräch (two headers)\r\n'
+            'Date: Tue, 08 Dec 2026 10:02:00 +0000\r\n'
+            'Message-ID: <r8-3-dup-hdr-irt@shared-agency.invalid>\r\n'
+            'In-Reply-To: <sent-birchstone@fictional-mailbox.invalid>\r\n'
+            'In-Reply-To: <sent-flintbrook@fictional-mailbox.invalid>\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            f'{body}\r\n'
+        ).encode('utf-8')
+
+        # 4. One ID in In-Reply-To + second ID in References matching two applications -> reference_conflict.
+        raw_irt_plus_ref = (
+            'From: recruiting@shared-agency.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Einladung zum Gespräch (mixed)\r\n'
+            'Date: Tue, 08 Dec 2026 10:03:00 +0000\r\n'
+            'Message-ID: <r8-3-mixed@shared-agency.invalid>\r\n'
+            'In-Reply-To: <sent-birchstone@fictional-mailbox.invalid>\r\n'
+            'References: <sent-flintbrook@fictional-mailbox.invalid>\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            f'{body}\r\n'
+        ).encode('utf-8')
+
+        imap = FakeReadOnlyImap(
+            uidvalidity=4085,
+            messages_by_uid={1: raw_two_irt, 2: raw_folded_irt, 3: raw_dup_hdr_irt, 4: raw_irt_plus_ref},
+        )
+        t0 = datetime(2026, 12, 8, 10, 5, tzinfo=timezone.utc)
+        self.model_calls.clear()
+        self.model_impl = rule_echo_model
+        with patch.dict(os.environ, self._R4_ENV, clear=True):
+            auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap, now=t0)
+
+        self.assertEqual(self.model_calls, [])
+        with self.factory() as session:
+            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                self.assertEqual(row.needs_review_reason, 'reference_conflict')
+                self.assertEqual(row.match_strength, 'none')
+                self.assertIsNone(row.auto_application_id)
+                self.assertFalse(row.applied)
+            self.assertEqual(self._stage(session, job_a), 'automated_application')
+            self.assertEqual(self._stage(session, job_b), 'automated_application')
+
+        # 5. In-Reply-To with an unrelated first ID and a second ID matching application B -> strong match to B.
+        raw_second_matches = (
+            'From: recruiting@shared-agency.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Einladung zum Gespräch (second parent)\r\n'
+            'Date: Tue, 08 Dec 2026 10:06:00 +0000\r\n'
+            'Message-ID: <r8-3-second-parent@shared-agency.invalid>\r\n'
+            'In-Reply-To: <unrelated-thread@shared-agency.invalid> <sent-flintbrook@fictional-mailbox.invalid>\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            f'{body}\r\n'
+        ).encode('utf-8')
+        parsed_second = parse_email_bytes(raw_second_matches, uid=5, uidvalidity=4085, folder='INBOX')
+        with self.factory.begin() as session:
+            match = auto_apply_inbox.match_email_to_application(session, self.profile_id, parsed_second, kind='interview')
+            self.assertEqual(match.match_strength, 'strong')
+            self.assertEqual(match.matched_via, 'reply_chain')
+            self.assertEqual(match.auto_application_id, ledger_b)
+            self.assertEqual(match.job_id, job_b)
+            self.assertNotEqual(match.auto_application_id, ledger_a)
+
+
 if __name__ == '__main__':
     unittest.main()

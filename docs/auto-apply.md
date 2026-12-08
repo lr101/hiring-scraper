@@ -181,11 +181,16 @@ browser opens any page for a live form session** — inside a `synchronous_commi
 following the strict lock order (`auto_apply_authorise` advisory lock → settings row → ledger
 rows → `job_applications` rows):
 
-* For live email, the message is built and the SMTP connection is opened and authenticated
-  **before** the authorising transaction starts. If the SMTP connection drops or authentication
-  fails before authorisation, the row retries normally with `send_attempted` unset. Once the
-  authorising commit succeeds, `send_message` runs immediately over that open connection so the
-  gap between final eligibility verification and transmission is a single SMTP `DATA` exchange.
+* For live email, the message is built and serialised to bytes (`message.as_bytes(policy=SMTP)`),
+  the SMTP connection is opened and authenticated, and `MAIL FROM` and `RCPT TO` run with their
+  reply codes checked **before** the authorising transaction starts. Right before the `sending`
+  commit, `NOOP` catches a dropped idle connection; if the database wait after `RCPT` exceeds
+  30 s, Radius aborts with `RSET`, closes the connection, and retries later. Any failure up to the
+  commit retries normally with `send_attempted` unset. After the `sending` commit, the only network
+  call is `server.data(bytes)`. A local `data_started` flag separates pre-DATA failures (an
+  exception after commit before `data()` starts returns the row to `ready` with `send_attempted`
+  cleared in a claim-token-fenced write) from transmission errors (once `data()` has started, any
+  exception or non-250 reply becomes `uncertain`).
 
 * Re-verify `RADIUS_AUTO_APPLY_LIVE=1` (and `RADIUS_AUTO_APPLY_LIVE_FORMS=1` for a form row),
   `settings.enabled`, `settings.mode == 'live'`, and that the row's channel is still allowed.
@@ -276,14 +281,26 @@ send boundary.
 Autonomous form sessions reuse `apply_session` inside the worker process (no viewer, no
 WebSocket), while interactive user sessions remain unchanged:
 
-* **Pre-authorisation `no_post` and dry-run policy:** autonomous sessions start in `no_post`
-  mode (switching to `post_allowed` only after the live authorising commit). In `no_post` and
-  `dry_run`, the browser aborts every non-GET request and every request with a body, disables
-  `navigator.sendBeacon` and `navigator.serviceWorker.register`, and blocks service workers
-  (`service_workers='block'`). A blocked request ends dry-run as `stopped at step N (would need
-  to post)` only when it is attributable to advancing the application (a navigation request, or
-  a fetch/XHR to the form frame's host or form `action` host within 3 seconds of a click or key
-  press); analytics, beacons, and third-party requests are silently aborted and counted.
+* **Pre-authorisation `no_post`, first-request eligibility gate, and dry-run policy:** every
+  autonomous session — including an authorised live session — starts with posting held (`no_post`).
+  In `dry_run` or unauthorised `no_post`, the browser aborts every non-GET request and every request
+  with a body, disables `navigator.sendBeacon` and `navigator.serviceWorker.register`, and blocks
+  service workers (`service_workers='block'`). A blocked request ends dry-run as `stopped at step N
+  (would need to post)` only when it is attributable to advancing the application (a navigation
+  request, or a fetch/XHR to the form frame's host or form `action` host within 3 seconds of a click
+  or key press); analytics, beacons, and third-party requests are silently aborted and counted. In
+  an authorised live session, the **first** non-GET request (or GET-form submission) to the reserved
+  destination pauses in the route handler and runs the pre-submit eligibility re-check (a short
+  transaction in E1 lock order on a worker thread with a 10 s timeout): if it passes, posting is
+  unlocked for that session and the request continues; if it fails or times out, the request is
+  aborted and the session ends as `needs_manual` (`eligibility_changed`).
+* **Plain-GET form submissions:** an init script in every autonomous session intercepts the `submit`
+  event of forms whose effective method is `GET`, plus `form.submit()` and `form.requestSubmit()`
+  calls on them. In `dry_run` or unauthorised `no_post`, it calls `preventDefault()`, never sends
+  the query to the server, and ends the dry run as `dry_run_done` (`would submit (GET form)`). In
+  live mode, a GET-form submission counts as an application-bearing request: it goes through the
+  reserved-destination check and the pre-submit eligibility re-check, and counts toward
+  `non_get_requests` and the session outcome just like a POST.
 * **WebSockets are blocked in every autonomous session, live included.** `route_web_socket` is
   registered before any page exists and closes each socket without connecting. A portal that
   opens a WebSocket ends the session as `needs_manual` (`websocket_required`), or `uncertain`
@@ -363,15 +380,18 @@ WebSocket), while interactive user sessions remain unchanged:
 
 ## Accepted residual risks
 
-- **Email:** the message is built and the SMTP connection is opened and authenticated before the
-  authorising transaction commits `sending`, so the window between the final eligibility check
-  and transmission is a single SMTP `DATA` exchange. A match score crossing `manual_score` or an
-  applicant saving an application at the same company during that exchange is still possible; if
-  the connection drops before authorisation, `send_attempted` is never set and the row retries.
-- **Forms:** eligibility is re-checked right before the single submit click, so the window is
-  the click itself and the portal's processing. Requests that legitimately left before the
-  click (uploads, step saves to the reserved site) cannot be recalled; an `eligibility_changed`
-  row keeps `send_attempted` and blocks the role and company until the applicant resolves it.
+- **Email:** the message is built and serialised (`policy=SMTP`), the SMTP connection is opened and
+  authenticated, `MAIL FROM`/`RCPT TO` are validated, and `NOOP` runs right before the authorising
+  transaction commits `sending`, so the only network call after commit is `server.data(bytes)`. A
+  match score crossing `manual_score` or an applicant saving an application at the same company
+  during that `DATA` exchange is still possible; failures before `data()` starts retry cleanly with
+  `send_attempted` cleared.
+- **Forms:** eligibility is checked both before the first request that can submit (pausing the first
+  non-GET or GET-form request in the route handler) and again right before the single submit click,
+  so the window is the click itself and the portal's processing. Requests that legitimately left
+  after the first check (uploads, step saves to the reserved site) cannot be recalled; an
+  `eligibility_changed` row after requests left keeps `send_attempted` and blocks the role and
+  company until the applicant resolves it.
 - **Forms:** confirmation wording is heuristic. A portal that confirms with unusual wording ends
   `uncertain` (safe default: the role and the company stay blocked until resolved), and a
   portal that shows a success phrase for something else could be read as `sent`.
@@ -380,7 +400,6 @@ WebSocket), while interactive user sessions remain unchanged:
   claim token. The applicant sees the `uncertain` row and checks.
 - DNS rebinding between the check and the connection (same as interactive sessions); deployment-level
   egress filtering is recommended if untrusted ATS targets need network isolation.
-- Sites that submit applications with a plain GET request are not detected as posts in dry-run.
 
 ## Worker, API and UI
 
