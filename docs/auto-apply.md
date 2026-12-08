@@ -323,13 +323,30 @@ WebSocket), while interactive user sessions remain unchanged:
   `send_attempted = true`. Any later possibly submitting request — a reload, a history navigation, a
   replay, a redirect hop, or a second POST — is aborted (`submission_already_consumed`), ending
   `uncertain` if the first request may have reached the server (otherwise `needs_manual`).
+  **Every stop path is terminal before it awaits anything:** off-destination, replay
+  (`submission_already_consumed`), eligibility failure, egress blocks, cross-origin redirects,
+  WebSockets and dry-run GET-navigation stops set the terminal flags synchronously, before
+  `route.abort()` or any other await. A pending eligibility hold that resumes during such an await
+  therefore sees a terminal session and aborts its request without consuming the slot.
   **Multi-page portals go to manual in live forms** (as do portals that require autosave + submit,
   multi-step POSTs, or post-submit redirect hops); that is accepted.
-* **Sequence-based initial load and unified classification:**
-  * **Initial load:** tracked by request sequence/identity (not URL comparison): only the **first
-    main-frame document request of the session and its GET redirect chain**, up to the first
-    committed response, is exempted as the initial load. Every later main-frame document request is
-    classified as a navigation under the rules below.
+* **Identity-based initial load and unified classification:**
+  * **Initial load:** tracked by request identity only (no URL comparison, no "until commit"
+    heuristic). The first main-frame document request is recorded as the very first action of the
+    route handler, before any await. A later request is part of the initial load only if its
+    `redirected_from` chain reaches that exact Playwright `Request` object. The exemption closes
+    permanently when the initial `page.goto()` returns or raises; after that no request is exempt,
+    including one reached through a fragment-only redirect (`302` to `#anchor`). Every other
+    main-frame document request is classified as a navigation under the rules below.
+  * **Start-URL redirects:** Playwright never routes the next hop of a redirect (neither after
+    `route.continue_()` nor after a fulfilled 3xx), so `redirected_from` cannot link routed hops.
+    Before the initial `goto`, Radius therefore follows the start URL's redirect chain itself with
+    the browser context's request client (GET, `max_redirects=0`, shared cookie jar, at most 10
+    hops), checking every hop like a routed one (http(s) only, no LinkedIn, public host) before it
+    connects. `goto` then opens the final URL, so the page keeps its real URL and origin, and the
+    recorded initial request is served that final response without a second fetch. If resolving
+    fails, `goto` opens the start URL and the route handler follows any redirect of the initial
+    request itself, hop-checked, as part of the same request.
   * **Network-boundary guarantee (`_route` and every redirect hop):** one shared classifier and gate
     handles both direct requests and `max_redirects=0` redirect hops. After the initial load,
     **every** main-frame document request to the reserved destination counts as *possibly
@@ -361,9 +378,11 @@ WebSocket), while interactive user sessions remain unchanged:
   * A subresource (any non-document request) whose redirect hop changes origin is aborted so the
     resource does not load; same-origin subresource hops are still followed with the per-hop
     check.
-  * A plain GET document navigation keeps the synthetic redirect page, so the browser issues the
-    next hop as a fresh navigation with its own cookie policy (`<meta name="referrer"
-    content="no-referrer">` suppresses `Referer` on cross-origin hops).
+  * A plain GET sub-frame document navigation keeps the synthetic redirect page, so the browser
+    issues the next hop as a fresh navigation with its own cookie policy (`<meta name="referrer"
+    content="no-referrer">` suppresses `Referer` on cross-origin hops). The initial main-frame
+    request never gets a synthetic redirect page (see the initial load above); every later
+    main-frame navigation is possibly submitting and is followed in the handler.
   * `Referer`, `Authorization`, `Proxy-Authorization` and `Cookie` headers from the original
     request are never forwarded to a different origin: cross-origin hop headers are built fresh,
     and Chromium attaches target-origin cookies on document navigations.

@@ -108,6 +108,12 @@ updated_at`.
      automatically. A report is accepted for automatic effects only when **all** of these hold:
      * Top level is `multipart/report` with `report-type=delivery-status` (case-insensitive) and a
        closing `--boundary--` delimiter, with no header or multipart defects.
+     * The root and each of the 3 parts carry **exactly one** raw `Content-Type` header of
+       `type/subtype` shape that parses under `policy.default` without any header defect
+       (`InvalidHeaderDefect`, missing subtype, and so on). `get_content_type()`'s `text/plain`
+       fallback is never used, so a missing, duplicated or defective `Content-Type` is malformed.
+       Their `Content-Transfer-Encoding` and `Content-Disposition` headers must also parse without
+       defects.
      * There are **exactly 3** top-level parts in order:
        1. `text/*`
        2. `message/delivery-status` or `message/global-delivery-status`
@@ -122,14 +128,22 @@ updated_at`.
        `base64`, `quoted-printable`, case-insensitive and whitespace-trimmed) is accepted.
        * For `message/rfc822` / `message/global`, the decoded bytes are parsed as a **full
          message** (`headersonly=False`, `policy=compat32`) and rejected on **any** parse defect in
-         the message or its nested parts (including a missing inner closing boundary).
+         the message or its nested parts (including a missing inner closing boundary). The same
+         bounded walk rejects a duplicated or defective `Content-Type`,
+         `Content-Transfer-Encoding` or `Content-Disposition` header (parsed with
+         `policy.default`) on every node, and decodes every leaf payload: base64 must pass a strict
+         `validate=True` decode, and any defect `get_payload(decode=True)` records (including
+         `InvalidBase64*Defect`) is malformed.
        * For `text/rfc822-headers` / `message/global-headers`, the decoded bytes are parsed
          headers-only (`policy=compat32`) and rejected on any header defect or trailing body.
      * Part 3 yields **exactly one** `Message-ID` header whose unfolded value is a single `<…>`
        token; that is the **only** ID used for matching (there is no `Original-Message-ID`
        fallback in `message/delivery-status`).
      * No traversal or scan limit (parts, depth, or bytes) is reached; hitting any limit fails
-       closed as malformed.
+       closed as malformed. **One scan budget** (200 units) covers the whole report: every MIME
+       node of every walk, every raw top-level part, and every raw per-message / per-recipient
+       block of `message/delivery-status` and `message/global-delivery-status` draws from it, and
+       a report that needs more is malformed.
      Anything else (2-part DSNs, 4-part DSNs, wrong part types/order, defects, scan-limit hits) is
      malformed and has no automatic effect (the existing review/needs-manual path for unknown mail
      still applies), with its malformed marker fingerprinted so distinct reports stay distinct. The

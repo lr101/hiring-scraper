@@ -1458,40 +1458,150 @@ _MULTIPART_DEFECTS = (
 )
 
 
+# Round 12 (I1): an RFC 2045 ``type/subtype`` token pair, nothing else before the parameters.
+_MIME_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_CONTENT_TYPE_SHAPE_RE = re.compile(rf'{_MIME_TOKEN}/{_MIME_TOKEN}')
+# Round 12 (I2a): structured headers checked on every node of the returned message.
+_STRUCTURED_MIME_HEADERS = ('Content-Type', 'Content-Transfer-Encoding', 'Content-Disposition')
+
+
+class _ScanBudget:
+    """Round 12 (I2b): one budget per report for every unit the DSN scan examines.
+
+    MIME nodes in each walk, raw top-level parts and raw delivery-status blocks all draw from the
+    same budget. A report that needs more than ``limit`` units is malformed.
+    """
+
+    def __init__(self, limit: int | None = None) -> None:
+        self.limit = MAX_MIME_PARTS if limit is None else int(limit)
+        self.used = 0
+
+    def take(self) -> bool:
+        """Count one unit. ``False`` once the budget is spent (the report is then malformed)."""
+        self.used += 1
+        return self.used <= self.limit
+
+
+def _parse_structured_header(name: str, raw_value: Any):
+    """Parse one raw header value with ``policy.default``; ``None`` when parsing itself fails."""
+    text = _unfold_header_text(_raw_compat32_header_value(raw_value)).strip()
+    try:
+        return policy.default.header_factory(name.casefold(), text)
+    except Exception:  # noqa: BLE001 - an unparseable header is a defect
+        return None
+
+
+def _strict_content_type(headers: Message) -> tuple[str | None, Any]:
+    """Round 12 (I1): the media type of ``headers`` without any fallback.
+
+    The raw ``Content-Type`` header must exist exactly once, start with a ``type/subtype`` token
+    pair and parse under ``policy.default`` without any header defect. Returns
+    ``(content_type, parsed_header)`` or ``(None, None)``; ``get_content_type()``'s default of
+    ``text/plain`` is never used.
+    """
+    values = headers.get_all('Content-Type')
+    if values is None or len(values) != 1:
+        return None, None
+    raw = _unfold_header_text(_raw_compat32_header_value(values[0])).strip()
+    media = raw.split(';', 1)[0].strip()
+    if not _CONTENT_TYPE_SHAPE_RE.fullmatch(media):
+        return None, None
+    parsed = _parse_structured_header('Content-Type', raw)
+    if parsed is None or getattr(parsed, 'defects', None):
+        return None, None
+    content_type = str(getattr(parsed, 'content_type', '') or '').casefold()
+    if content_type != media.casefold():
+        return None, None
+    return content_type, parsed
+
+
+def _structured_header_defect(node: Message) -> str | None:
+    """Round 12 (I2a): reject duplicate or defective ``Content-Type``, ``Content-Transfer-Encoding``
+    and ``Content-Disposition`` headers on one MIME node (``policy.default`` parsing)."""
+    for name in _STRUCTURED_MIME_HEADERS:
+        values = node.get_all(name) or []
+        if len(values) > 1:
+            return f'dsn:duplicate-header:{name.casefold()}'
+        for value in values:
+            parsed = _parse_structured_header(name, value)
+            if parsed is None or getattr(parsed, 'defects', None):
+                return f'dsn:header-defect:{name.casefold()}'
+    return None
+
+
+def _leaf_decode_defect(node: Message) -> str | None:
+    """Round 12 (I2a): decode one leaf payload and fail on any defect decoding records.
+
+    Base64 is checked strictly (``validate=True``) before ``get_payload(decode=True)``, which then
+    records ``InvalidBase64*Defect`` (or quoted-printable/uuencode defects) on the node.
+    """
+    cte = str(node.get('Content-Transfer-Encoding', '') or '').strip().casefold()
+    if cte == 'base64':
+        raw_payload = node.get_payload(decode=False)
+        if not isinstance(raw_payload, str):
+            return 'dsn:leaf-decode-failed'
+        try:
+            compact = re.sub(r'[\r\n\t ]+', '', raw_payload).encode('ascii')
+            base64.b64decode(compact, validate=True)
+        except (UnicodeEncodeError, binascii.Error, ValueError):
+            return 'dsn:leaf-decode-failed'
+    before = len(getattr(node, 'defects', ()) or ())
+    try:
+        node.get_payload(decode=True)
+    except Exception:  # noqa: BLE001 - any decode failure is malformed
+        return 'dsn:leaf-decode-failed'
+    after = list(getattr(node, 'defects', ()) or ())
+    if len(after) > before:
+        return f'dsn:defect:{type(after[before]).__name__}'
+    return None
+
+
 def _scan_mime_tree_defects(
     root: Message,
     *,
     all_defects: bool = False,
-    max_parts: int | None = None,
+    strict_nodes: bool = False,
+    budget: _ScanBudget | None = None,
     max_depth: int | None = None,
 ) -> list[str]:
-    """Round 10 + Round 11 (R9-I2): walk ``root`` with bounded parts and depth, failing closed.
+    """Round 10 + Round 11 (R9-I2) + Round 12 (I2a, I2b): walk ``root`` with bounded depth,
+    drawing every node from ``budget``, failing closed.
 
     Rejects on any defect (all parse defects when ``all_defects=True``, otherwise multipart
-    defects) AND rejects when either ``max_parts`` or ``max_depth`` is exceeded.
+    defects), when ``max_depth`` is exceeded, or when the shared ``budget`` is spent. With
+    ``strict_nodes=True`` every node's structured MIME headers must parse without defects and every
+    leaf payload is decoded during the walk (see ``_leaf_decode_defect``).
     """
-    part_limit = MAX_MIME_PARTS if max_parts is None else max_parts
+    scan_budget = budget if budget is not None else _ScanBudget()
     depth_limit = MAX_MIME_DEPTH if max_depth is None else max_depth
     found: list[str] = []
-    seen = 0
     stack: list[tuple[Message, int]] = [(root, 0)]
     while stack:
         part, depth = stack.pop()
         if depth > depth_limit:
             found.append('dsn:scan-limit-depth')
             return found
-        seen += 1
-        if seen > part_limit:
+        if not scan_budget.take():
             found.append('dsn:scan-limit-parts')
             return found
         for defect in getattr(part, 'defects', ()) or ():
             if all_defects or isinstance(defect, _MULTIPART_DEFECTS):
                 found.append(f'dsn:defect:{type(defect).__name__}')
+        if strict_nodes:
+            header_problem = _structured_header_defect(part)
+            if header_problem is not None:
+                found.append(header_problem)
+                return found
         payload = part.get_payload()
         if isinstance(payload, list):
             for child in reversed(payload):
                 if isinstance(child, Message):
                     stack.append((child, depth + 1))
+        elif strict_nodes:
+            leaf_problem = _leaf_decode_defect(part)
+            if leaf_problem is not None:
+                found.append(leaf_problem)
+                return found
     return found
 
 
@@ -1518,14 +1628,14 @@ def _split_raw_multipart_parts(
     raw_bytes: bytes,
     boundary: str,
     *,
-    max_parts: int | None = None,
+    budget: _ScanBudget | None = None,
 ) -> list[bytes] | None:
-    """Round 9 (R8-2a) + Round 10 + Round 11 (R9-I2): slice raw MIME part bytes straight from
-    ``raw_bytes`` without re-serialising, requiring the closing ``--boundary--`` delimiter and
-    failing closed if ``max_parts`` is exceeded."""
+    """Round 9 (R8-2a) + Round 10 + Round 11 (R9-I2) + Round 12 (I2b): slice raw MIME part bytes
+    straight from ``raw_bytes`` without re-serialising, requiring the closing ``--boundary--``
+    delimiter and failing closed once the shared scan ``budget`` is spent."""
     if not boundary:
         return None
-    part_limit = MAX_MIME_PARTS if max_parts is None else max_parts
+    scan_budget = budget if budget is not None else _ScanBudget()
     _root_headers, root_body = _split_part_headers_and_body(raw_bytes)
     if root_body is None:
         return None
@@ -1549,7 +1659,7 @@ def _split_raw_multipart_parts(
             elif chunk.endswith(b'\n'):
                 chunk = chunk[:-1]
             parts.append(chunk)
-            if len(parts) > part_limit:
+            if not scan_budget.take():
                 return None
         if match.group(1) == b'--':
             closed = True
@@ -1565,6 +1675,7 @@ def _decode_dsn_returned_part(
     raw_body: bytes | None,
     *,
     part_ctype: str,
+    budget: _ScanBudget | None = None,
 ) -> tuple[Message | None, str | None]:
     """Round 8 (2) + Round 9 (R8-2a/R8-2b) + Round 11 (R9-I2): decode raw MIME body bytes by CTE,
     then strictly validate.
@@ -1572,6 +1683,9 @@ def _decode_dsn_returned_part(
     * For ``message/rfc822`` / ``message/global``, parses the decoded bytes as a full message
       (``headersonly=False``) and rejects on ANY parse defect in the entire nested tree (including
       a missing inner closing boundary) or if any scan limit (parts, depth, bytes) is exceeded.
+      Round 12 (I2a): the same bounded walk rejects defective or duplicate ``Content-Type``,
+      ``Content-Transfer-Encoding`` and ``Content-Disposition`` headers on every node and decodes
+      every leaf payload (strict base64), failing on any decode defect.
     * For ``text/rfc822-headers`` / ``message/global-headers``, parses headers-only and rejects on
       any header defect or unexpected trailing body.
     """
@@ -1627,7 +1741,7 @@ def _decode_dsn_returned_part(
     if not sub_msg.items():
         return None, f'returned-part:unparseable:{digest}'
     if is_full_msg:
-        tree_defects = _scan_mime_tree_defects(sub_msg, all_defects=True)
+        tree_defects = _scan_mime_tree_defects(sub_msg, all_defects=True, strict_nodes=True, budget=budget)
         if tree_defects:
             return None, f'returned-part:{tree_defects[0]}:{digest}'
     else:
@@ -1637,6 +1751,22 @@ def _decode_dsn_returned_part(
         if isinstance(trailing, str) and trailing.strip():
             return None, f'returned-part:unexpected-body:{digest}'
     return sub_msg, None
+
+
+_DSN_BLOCK_SEPARATOR_RE = re.compile(r'\r?\n\r?\n+')
+
+
+def _iter_dsn_blocks(text: str) -> Iterable[str]:
+    """Yield the non-blank blocks of a raw delivery-status body lazily (blank-line separated)."""
+    start = 0
+    for match in _DSN_BLOCK_SEPARATOR_RE.finditer(text):
+        block = text[start:match.start()]
+        if block.strip():
+            yield block
+        start = match.end()
+    tail = text[start:]
+    if tail.strip():
+        yield tail
 
 
 def _extract_dsn_info(
@@ -1658,6 +1788,11 @@ def _extract_dsn_info(
       delivery-status ``Original-Message-ID``).
     - No parse defect (including nested boundaries in full returned messages) and no scan limit
       (parts, depth, bytes) is reached.
+    - Round 12 (I1): the root and each of the 3 parts carry exactly one raw ``Content-Type``
+      header of ``type/subtype`` shape that parses under ``policy.default`` without defects
+      (``get_content_type()``'s ``text/plain`` fallback is never used).
+    - Round 12 (I2b): one ``_ScanBudget`` counts every MIME node of every walk, every raw
+      top-level part and every raw delivery-status block (both status part types).
 
     Anything else is malformed and returns ``(True, (), ())`` (no automatic effect).
     """
@@ -1667,6 +1802,7 @@ def _extract_dsn_info(
         return False, (), ()
 
     local_malformed = malformed if malformed is not None else []
+    budget = _ScanBudget()
     if raw_bytes is None:
         local_malformed.append('dsn:missing-raw-source')
         return True, (), ()
@@ -1674,7 +1810,7 @@ def _extract_dsn_info(
         local_malformed.append('dsn:scan-limit-bytes')
         return True, (), ()
 
-    mp_defects = _scan_mime_tree_defects(msg, all_defects=False)
+    mp_defects = _scan_mime_tree_defects(msg, all_defects=False, budget=budget)
     if mp_defects:
         local_malformed.extend(mp_defects)
         return True, (), ()
@@ -1687,11 +1823,26 @@ def _extract_dsn_info(
     if getattr(root_headers, 'defects', None):
         local_malformed.append('dsn:root-header-defect')
         return True, (), ()
+    # Round 12 (I1): strict root Content-Type, no fallback, no header defects.
+    strict_root_type, strict_root_header = _strict_content_type(root_headers)
+    strict_report_type = ''
+    if strict_root_header is not None:
+        strict_report_type = str(dict(strict_root_header.params).get('report-type') or '').strip().casefold()
+    if strict_root_type != 'multipart/report' or strict_report_type != 'delivery-status':
+        local_malformed.append('dsn:root-invalid-content-type')
+        return True, (), ()
+    root_header_problem = _structured_header_defect(root_headers)
+    if root_header_problem is not None:
+        local_malformed.append(f'dsn:root-{root_header_problem.removeprefix("dsn:")}')
+        return True, (), ()
 
     boundary = root_headers.get_boundary()
-    raw_parts = _split_raw_multipart_parts(raw_bytes, boundary or '')
+    raw_parts = _split_raw_multipart_parts(raw_bytes, boundary or '', budget=budget)
     if raw_parts is None:
-        local_malformed.append('dsn:missing-close-boundary')
+        if budget.used > budget.limit:
+            local_malformed.append('dsn:scan-limit-parts')
+        else:
+            local_malformed.append('dsn:missing-close-boundary')
         return True, (), ()
     if len(raw_parts) != 3:
         local_malformed.append(f'dsn:invalid-part-count:{len(raw_parts)}')
@@ -1708,7 +1859,16 @@ def _extract_dsn_info(
         if getattr(part_headers, 'defects', None):
             local_malformed.append(f'dsn:part{idx}-header-defect')
             return True, (), ()
-        parsed_parts.append((part_headers, part_body_bytes, (part_headers.get_content_type() or '').casefold()))
+        # Round 12 (I1): exactly one well-formed Content-Type; no default, no header defects.
+        part_ctype, _parsed_ct = _strict_content_type(part_headers)
+        if part_ctype is None:
+            local_malformed.append(f'dsn:part{idx}-invalid-content-type')
+            return True, (), ()
+        part_header_problem = _structured_header_defect(part_headers)
+        if part_header_problem is not None:
+            local_malformed.append(f'dsn:part{idx}-{part_header_problem.removeprefix("dsn:")}')
+            return True, (), ()
+        parsed_parts.append((part_headers, part_body_bytes, part_ctype))
 
     _p1_headers, _p1_body, p1_ctype = parsed_parts[0]
     p2_headers, p2_body, p2_ctype = parsed_parts[1]
@@ -1729,12 +1889,16 @@ def _extract_dsn_info(
 
     recipients: list[DsnRecipientStatus] = []
     raw_status_text = p2_body.decode('utf-8', errors='replace')
-    for block in re.split(r'\r?\n\r?\n+', raw_status_text):
-        if block.strip():
-            _parse_dsn_block_lines(block, recipients, local_malformed)
+    # Round 12 (I2b): every raw per-message / per-recipient block draws from the same budget, in
+    # both message/delivery-status and message/global-delivery-status.
+    for block in _iter_dsn_blocks(raw_status_text):
+        if not budget.take():
+            local_malformed.append('dsn:scan-limit-parts')
+            return True, (), ()
+        _parse_dsn_block_lines(block, recipients, local_malformed)
 
     returned_msgids: list[str] = []
-    sub_msg, decode_err = _decode_dsn_returned_part(p3_headers, p3_body, part_ctype=p3_ctype)
+    sub_msg, decode_err = _decode_dsn_returned_part(p3_headers, p3_body, part_ctype=p3_ctype, budget=budget)
     if decode_err is not None:
         local_malformed.append(decode_err)
     else:

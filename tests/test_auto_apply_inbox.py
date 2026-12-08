@@ -1107,6 +1107,165 @@ class AutoApplyInboxReview6PureTests(unittest.TestCase):
         self.assertEqual(parse_email_bytes(raw, uid=5).dsn_original_message_ids, ())
 
 
+class AutoApplyInboxReview12PureTests(unittest.TestCase):
+    """Review round 12 (I1, I2a, I2b) without a database; invented mailboxes only."""
+
+    ORIG_ID = '<sent-r12@fictional-mailbox.invalid>'
+    RCPT = 'jobs@kestrel-werke.invalid'
+    BOUNDARY = '==DSN-R12=='
+
+    def _dsn(
+        self,
+        *,
+        root_ct: bytes | None = None,
+        p1_hdrs: bytes = b'Content-Type: text/plain\r\n',
+        p2_hdrs: bytes = b'Content-Type: message/delivery-status\r\n',
+        p2_body: bytes | None = None,
+        p3_hdrs: bytes = b'Content-Type: text/rfc822-headers\r\n',
+        p3_body: bytes | None = None,
+    ) -> bytes:
+        b = self.BOUNDARY.encode()
+        if root_ct is None:
+            root_ct = b'Content-Type: multipart/report; report-type=delivery-status; boundary="' + b + b'"\r\n'
+        if p2_body is None:
+            p2_body = (
+                b'Reporting-MTA: dns; mail.fictional.invalid\r\n\r\n'
+                + f'Final-Recipient: rfc822; {self.RCPT}\r\nAction: failed\r\nStatus: 5.1.1\r\n'.encode()
+            )
+        if p3_body is None:
+            p3_body = f'From: applicant@fictional-mailbox.invalid\r\nMessage-ID: {self.ORIG_ID}\r\n'.encode()
+        return (
+            b'From: Mail Delivery System <MAILER-DAEMON@mail.fictional.invalid>\r\n'
+            b'To: applicant@fictional-mailbox.invalid\r\n'
+            b'Subject: Delivery Status Notification\r\n'
+            b'Message-ID: <dsn-r12@mail.fictional.invalid>\r\n'
+            b'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+            b'Auto-Submitted: auto-replied\r\n'
+            b'MIME-Version: 1.0\r\n'
+            + root_ct + b'\r\n'
+            + b'--' + b + b'\r\n' + p1_hdrs + b'\r\nBounce notice.\r\n'
+            + b'--' + b + b'\r\n' + p2_hdrs + b'\r\n' + p2_body
+            + b'--' + b + b'\r\n' + p3_hdrs + b'\r\n' + p3_body
+            + b'\r\n--' + b + b'--\r\n'
+        )
+
+    def _assert_bounce(self, raw: bytes, label: str = '') -> None:
+        parsed = parse_email_bytes(raw, uid=1)
+        self.assertTrue(parsed.is_dsn_report, label)
+        self.assertEqual(parsed.dsn_original_message_ids, (self.ORIG_ID,), label)
+        self.assertTrue(any(r.permanent_failure for r in parsed.dsn_recipients), label)
+
+    def _assert_malformed(self, raw: bytes, label: str = '') -> None:
+        parsed = parse_email_bytes(raw, uid=1)
+        self.assertTrue(parsed.is_dsn_report, label)
+        self.assertEqual(parsed.dsn_original_message_ids, (), label)
+        self.assertEqual(parsed.dsn_recipients, (), label)
+
+    def test_r12_i1_layout_content_types_must_be_single_well_formed_and_defect_free(self):
+        self._assert_bounce(self._dsn(), 'control')
+        b = self.BOUNDARY.encode()
+        root_param_defect = (
+            b'Content-Type: multipart/report; report-type=delivery-status; boundary="' + b + b'"; junk\r\n'
+        )
+        root_duplicate = (
+            b'Content-Type: multipart/report; report-type=delivery-status; boundary="' + b + b'"\r\n'
+        ) * 2
+        cases = {
+            # get_content_type() falls back to text/plain for a missing or subtype-less header.
+            'part1_missing_content_type': dict(p1_hdrs=b'Content-Language: en\r\n'),
+            'part1_missing_subtype': dict(p1_hdrs=b'Content-Type: text\r\n'),
+            'part1_text_after_type': dict(p1_hdrs=b'Content-Type: text/plain extra\r\n'),
+            'part2_param_without_value': dict(p2_hdrs=b'Content-Type: message/delivery-status; foo\r\n'),
+            'part2_empty_param': dict(p2_hdrs=b'Content-Type: message/delivery-status;; x=1\r\n'),
+            'part3_duplicate_content_type': dict(
+                p3_hdrs=b'Content-Type: text/rfc822-headers\r\nContent-Type: text/plain\r\n',
+            ),
+            'root_param_defect': dict(root_ct=root_param_defect),
+            'root_duplicate_content_type': dict(root_ct=root_duplicate),
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(case=label):
+                self._assert_malformed(self._dsn(**kwargs), label)
+
+    def test_r12_i2a_returned_message_nodes_are_header_checked_and_leaves_decoded(self):
+        import base64
+
+        def returned(inner_part: bytes) -> bytes:
+            return (
+                b'From: applicant@fictional-mailbox.invalid\r\n'
+                + f'To: {self.RCPT}\r\nMessage-ID: {self.ORIG_ID}\r\n'.encode()
+                + b'MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="IN"\r\n\r\n'
+                + b'--IN\r\nContent-Type: text/plain\r\n\r\nCover letter.\r\n'
+                + b'--IN\r\n' + inner_part + b'\r\n--IN--\r\n'
+            )
+
+        good_leaf = (
+            b'Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n'
+            b'Content-Disposition: attachment; filename="cv.pdf"\r\n\r\n'
+            + base64.encodebytes(b'%PDF-1.4 fictional')
+        )
+        rfc822 = b'Content-Type: message/rfc822\r\n'
+        self._assert_bounce(self._dsn(p3_hdrs=rfc822, p3_body=returned(good_leaf)), 'control')
+        # The same control wrapped in base64 still bounces.
+        self._assert_bounce(self._dsn(
+            p3_hdrs=rfc822 + b'Content-Transfer-Encoding: base64\r\n',
+            p3_body=base64.encodebytes(returned(good_leaf)),
+        ), 'control-b64')
+
+        leaf = b'Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n\r\n'
+        cases = {
+            'leaf_base64_bad_characters': returned(leaf + b'JVBE=Ri0x\r\n'),
+            'leaf_base64_bad_padding': returned(leaf + b'JVBERi0xLjQ\r\n'),
+            'leaf_base64_bad_length': returned(leaf + b'!!!notbase64\r\n'),
+            'node_disposition_defect': returned(
+                b'Content-Type: text/plain\r\nContent-Disposition: attachment; filename\r\n\r\nx'
+            ),
+            'node_duplicate_disposition': returned(
+                b'Content-Type: text/plain\r\nContent-Disposition: inline\r\n'
+                b'Content-Disposition: attachment\r\n\r\nx'
+            ),
+            'node_cte_defect': returned(
+                b'Content-Type: text/plain\r\nContent-Transfer-Encoding: 7bit extra\r\n\r\nx'
+            ),
+            'node_content_type_defect': returned(b'Content-Type: text/plain;; charset=utf-8\r\n\r\nx'),
+            # The returned message itself is the leaf: its own base64 body must decode cleanly.
+            'returned_root_leaf_bad_base64': (
+                b'From: applicant@fictional-mailbox.invalid\r\n'
+                + f'Message-ID: {self.ORIG_ID}\r\n'.encode()
+                + b'Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n\r\nSGVsbG8=x\r\n'
+            ),
+        }
+        for label, body in cases.items():
+            with self.subTest(case=label):
+                self._assert_malformed(self._dsn(p3_hdrs=rfc822, p3_body=body), label)
+
+    def test_r12_i2b_one_budget_counts_mime_nodes_and_raw_delivery_status_blocks(self):
+        from hiring_scraper import auto_apply_inbox as inbox_mod
+
+        recipients = 5
+        blocks = 1 + recipients  # per-message block + recipient blocks
+        p2_body = b'Reporting-MTA: dns; mail.fictional.invalid\r\n' + b''.join(
+            f'\r\nFinal-Recipient: rfc822; {self.RCPT}\r\nAction: failed\r\nStatus: 5.1.1\r\n'.encode()
+            for _ in range(recipients)
+        )
+        # Each count alone fits; MIME nodes + raw top-level parts + raw blocks together do not.
+        # message/delivery-status: compat32 also turns each block into a node (root, 3 parts, blocks).
+        limits = {
+            'message/delivery-status': (4 + blocks) + 3,
+            'message/global-delivery-status': 5 + 3 + blocks - 1,
+        }
+        for status_type, limit in limits.items():
+            raw = self._dsn(p2_hdrs=f'Content-Type: {status_type}\r\n'.encode(), p2_body=p2_body)
+            with self.subTest(status_type=status_type):
+                self._assert_bounce(raw, f'{status_type} control')
+                with patch.object(inbox_mod, 'MAX_MIME_PARTS', limit):
+                    self._assert_malformed(raw, f'{status_type} over budget')
+                    malformed: list[str] = []
+                    msg = inbox_mod.BytesParser(policy=inbox_mod.policy.compat32).parsebytes(raw)
+                    inbox_mod._extract_dsn_info(msg, malformed, raw_bytes=raw)
+                    self.assertIn('dsn:scan-limit-parts', malformed)
+
+
 class AutoApplyInboxPostgresTests(unittest.TestCase):
     def setUp(self):
         # Round 6 (5): domain-only strong matches need the provider's authserv-id configured; the
