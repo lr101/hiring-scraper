@@ -1507,6 +1507,53 @@ class AutoApplyInboxReview22PureTests(unittest.TestCase):
         self.assertEqual(too_large.auto_submitted, 'auto-generated')
 
 
+class AutoApplyInboxReview23PureTests(unittest.TestCase):
+    BODY = 'We would like to invite you to an interview.'
+
+    def test_item4_any_list_prefixed_header_is_list_mail(self):
+        base = _plain(self.BODY, subject='Interview')
+        self.assertIsNone(auto_apply_inbox_core.no_effect_reason(parse_email_bytes(base, uid=1), own_addresses=OWN))
+        for headers in (
+            'List-Custom-Feed: weekly\n',
+            'list-x-anything: \n',
+            'LIST-Digest: yes\n',
+            'List-Id: <alerts.fictional.invalid>\n',
+        ):
+            with self.subTest(headers=headers):
+                parsed = parse_email_bytes(headers.encode() + base, uid=1)
+                self.assertTrue(parsed.has_no_effect_header)
+                self.assertEqual(
+                    auto_apply_inbox_core.no_effect_reason(parsed, own_addresses=OWN), 'bulk_or_auto_reply',
+                )
+                self.assertEqual(classify_email(parsed, own_addresses=OWN), ('other', 0.3))
+        # Only the prefix counts: a name that merely contains "List-" is not list mail.
+        parsed = parse_email_bytes(b'X-List-Note: none\n' + base, uid=1)
+        self.assertFalse(parsed.has_no_effect_header)
+        self.assertEqual(classify_email(parsed, own_addresses=OWN)[0], 'interview')
+
+    def test_item5_fingerprint_includes_exact_message_id(self):
+        common = dict(from_addr='talent@lumen-werke.invalid', subject='Interview', body_text=self.BODY)
+        one = parse_email_bytes(_build_eml(
+            message_id='<r23-one@lumen-werke.invalid>', in_reply_to='<sent-a@fictional-mailbox.invalid>', **common,
+        ), uid=1)
+        two = parse_email_bytes(_build_eml(
+            message_id='<r23-two@lumen-werke.invalid>', in_reply_to='<sent-b@fictional-mailbox.invalid>', **common,
+        ), uid=2)
+        self.assertNotEqual(one.fingerprint, two.fingerprint)
+        # The legacy (ID-less) fingerprint is kept for the fallback and is the same for both.
+        self.assertIsNotNone(one.legacy_fingerprint)
+        self.assertEqual(one.legacy_fingerprint, two.legacy_fingerprint)
+        self.assertNotEqual(one.fingerprint, one.legacy_fingerprint)
+        # Without a valid exact Message-ID the new fingerprint carries an empty-ID marker, distinct
+        # from both the legacy fingerprint and the ones with an ID.
+        no_id = parse_email_bytes(
+            _build_eml(message_id='not-a-message-id', **common), uid=3,
+        )
+        self.assertIsNone(no_id.exact_message_id)
+        self.assertEqual(no_id.legacy_fingerprint, one.legacy_fingerprint)
+        self.assertNotIn(no_id.fingerprint, (one.legacy_fingerprint, one.fingerprint, two.fingerprint))
+
+
 class AutoApplyInboxPostgresTests(unittest.TestCase):
     def setUp(self):
         # Round 6 (5): domain-only strong matches need the provider's authserv-id configured; the
@@ -6153,6 +6200,94 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             ledger = session.get(AutoApplication, ledger_id)
             self.assertEqual(ledger.state, 'sent')
             self.assertNotEqual(ledger.reason, 'bounced')
+
+
+    # --- Round 23 (item 5): Message-ID in the dedupe fingerprint -----------------
+
+    def _r23_raw(self, message_id: str | None, in_reply_to: str | None = None) -> bytes:
+        raw = _build_eml(
+            from_addr='talent@r23-fp.invalid',
+            subject='Your application',
+            body_text='Thank you for your application. We will be in touch soon.',
+            message_id=message_id or '<placeholder@r23-fp.invalid>',
+            in_reply_to=in_reply_to,
+        )
+        if message_id is None:
+            raw = b'\n'.join(
+                line for line in raw.split(b'\n') if not line.lower().startswith(b'message-id:')
+            )
+        return raw
+
+    def test_r23_item5_messages_differing_only_in_message_id_are_two_rows(self):
+        first = parse_email_bytes(
+            self._r23_raw('<r23-first@r23-fp.invalid>', '<sent-1@fictional-mailbox.invalid>'),
+            uid=1, uidvalidity=700, folder='INBOX',
+        )
+        second = parse_email_bytes(
+            self._r23_raw('<r23-second@r23-fp.invalid>', '<sent-2@fictional-mailbox.invalid>'),
+            uid=2, uidvalidity=700, folder='INBOX',
+        )
+        with self.factory.begin() as session:
+            self._ingest(session, [first])
+            self._ingest(session, [second])
+        with self.factory() as session:
+            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
+            self.assertEqual([(r.uid, r.message_id) for r in rows], [
+                (1, '<r23-first@r23-fp.invalid>'),
+                (2, '<r23-second@r23-fp.invalid>'),
+            ])
+            self.assertNotEqual(rows[0].fingerprint, rows[1].fingerprint)
+
+    def test_r23_item5_legacy_fingerprint_fallback_requires_same_message_id(self):
+        original = parse_email_bytes(
+            self._r23_raw('<r23-legacy@r23-fp.invalid>'), uid=1, uidvalidity=700, folder='INBOX',
+        )
+        with self.factory.begin() as session:
+            row = self._ingest(session, [original])[0]
+            # Simulate a row stored before round 23 (fingerprint without the Message-ID).
+            row.fingerprint = original.legacy_fingerprint
+            legacy_id = row.id
+
+        # Same message rescanned after a UIDVALIDITY change: a duplicate; the row is moved and upgraded.
+        rescan = parse_email_bytes(
+            self._r23_raw('<r23-legacy@r23-fp.invalid>'), uid=11, uidvalidity=701, folder='INBOX',
+        )
+        with self.factory.begin() as session:
+            self.assertEqual(self._ingest(session, [rescan]), [])
+        with self.factory() as session:
+            self.assertEqual(session.scalar(select(func.count(ApplicationEmail.id))), 1)
+            row = session.get(ApplicationEmail, legacy_id)
+            self.assertEqual((row.uidvalidity, row.uid), (701, 11))
+            self.assertEqual(row.fingerprint, rescan.fingerprint)
+            # Back to the legacy fingerprint for the next checks.
+        with self.factory.begin() as session:
+            session.get(ApplicationEmail, legacy_id).fingerprint = original.legacy_fingerprint
+
+        # Same content, different Message-ID: a new row; the legacy row keeps its delivery key.
+        other = parse_email_bytes(
+            self._r23_raw('<r23-other@r23-fp.invalid>'), uid=12, uidvalidity=701, folder='INBOX',
+        )
+        self.assertEqual(other.legacy_fingerprint, original.legacy_fingerprint)
+        # Same content, no Message-ID at all: also a different message from the legacy row.
+        no_id = parse_email_bytes(self._r23_raw(None), uid=13, uidvalidity=701, folder='INBOX')
+        self.assertIsNone(no_id.exact_message_id)
+        self.assertEqual(no_id.legacy_fingerprint, original.legacy_fingerprint)
+        with self.factory.begin() as session:
+            self.assertEqual(len(self._ingest(session, [other])), 1)
+            self.assertEqual(len(self._ingest(session, [no_id])), 1)
+        with self.factory() as session:
+            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
+            self.assertEqual([r.uid for r in rows], [11, 12, 13])
+            legacy = session.get(ApplicationEmail, legacy_id)
+            self.assertEqual((legacy.uidvalidity, legacy.uid), (701, 11))
+            self.assertEqual(legacy.message_id, '<r23-legacy@r23-fp.invalid>')
+
+        # Two ID-less copies of the same content (rescan) still dedupe: both IDs are missing.
+        no_id_rescan = parse_email_bytes(self._r23_raw(None), uid=21, uidvalidity=702, folder='INBOX')
+        with self.factory.begin() as session:
+            self.assertEqual(self._ingest(session, [no_id_rescan]), [])
+        with self.factory() as session:
+            self.assertEqual(session.scalar(select(func.count(ApplicationEmail.id))), 3)
 
 
 if __name__ == '__main__':

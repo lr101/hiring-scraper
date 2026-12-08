@@ -107,7 +107,13 @@ auto-apply is off, no notification is sent.
   employer address) under a **60 s SMTP budget**: before each SMTP command the socket timeout is
   set to the remaining budget and the send stops if none remains; authentication uses a single
   `server.auth()` attempt (`PLAIN` preferred, else `LOGIN`, else definite failure — never
-  `SMTP.login()`); a `250` reply to `DATA` is delivered even when it arrives late, transitioning
+  `SMTP.login()`); right before `DATA`, a short lock-free read re-checks the master switch
+  (`settings.enabled`) and that the recipient is still owned (`RADIUS_AUTO_APPLY_NOTIFY_TO`
+  unchanged and equal to `RADIUS_APPLY_FROM`, an alias, or the current profile email) — on a
+  mismatch no `DATA` is sent, SMTP is closed, and the reservations and digest ID are released by
+  `claim_token` as a definite failure **without** backoff penalty (`notify_attempts` unchanged; the
+  rows are re-claimed once the configuration is valid again; fixed log code
+  `form_ready_notify_recipient_changed`); a `250` reply to `DATA` is delivered even when it arrives late, transitioning
   `auto_apply_notified_jobs` to `notified` by `claim_token` (even if the profile/ledger row was
   deleted mid-flight); any error *after* `DATA` started is **ambiguous** (the digest `Message-ID`
   and `reserved` rows stay in place so a later claim may re-send after the 15-minute lease); any
@@ -406,16 +412,20 @@ and use the separate interactive **Apply Prep** panel.
   authenticated, `MAIL FROM`/`RCPT TO` are validated, and `NOOP` runs outside the database lock
   bounded absolutely by the RCPT deadline; the authorising transaction sets `transaction_timeout`
   first, and the wall clock is re-checked after commit before `server.data(bytes)`.
-  Immediately before `DATA`, a short separate read (no locks, no row writes) re-checks
-  `RADIUS_AUTO_APPLY_LIVE`, `settings.enabled`, `settings.mode = 'live'` and the row's
-  `claim_token`; if any gate is off or the token is gone, `DATA` is not sent: SMTP is closed, the
-  receipts are deleted by token and the row returns to `ready` with `send_attempted = false`
-  (deferred 5 minutes, not counted as a failed attempt). No database lock is held across network
-  I/O (E1), so switching auto-apply off in the **milliseconds between that read and `DATA`** can
-  still send that one email; this window is accepted. A
-  match score crossing `manual_score` or an applicant saving an application at the same company
-  during that `DATA` exchange is still possible; failures before `data()` starts retry cleanly with
-  `send_attempted` cleared.
+  Immediately before `DATA`, one shared, short separate read (no locks, no row writes) re-checks
+  the full send eligibility: the gates (`RADIUS_AUTO_APPLY_LIVE`, `settings.enabled`,
+  `settings.mode = 'live'`), that `'email'` is still in `settings.channels`, the row's
+  `claim_token`, and the manual job/company blockers — Journey applications for the vacancy group,
+  sheet rows (role and active company), other live ledger rows and send receipts, and active
+  company blocks — excluding this row's own reservation and its own receipts. If any check fails,
+  `DATA` is not sent: SMTP is closed, the receipts are deleted by token and the row returns to
+  `ready` with `send_attempted = false` (deferred 5 minutes, not counted as a failed attempt; the
+  log names a fixed reason code such as `already_tracked`, and the next authorisation skips the row
+  through the normal eligibility rules). No database lock is held across network I/O (E1), so a
+  change in the **milliseconds between that read and `DATA`** (switching auto-apply off, or the
+  applicant saving a Journey application) can still send that one email; this window is accepted.
+  A match score crossing `manual_score` during that window is not re-checked; failures before
+  `data()` starts retry cleanly with `send_attempted` cleared.
 - **Notifications:** a crash right after sending the `form_ready` digest email and before marking
   `notified_at` can send a duplicate reminder after the 15-minute claim lease expires; this is
   accepted so no reminder is missed. Late finalisation after lease expiry is fenced by

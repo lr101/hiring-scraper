@@ -511,6 +511,9 @@ class ParsedEmail:
     in_reply_to_ids: tuple[str, ...] = ()
     # Round 19 (item 7): exact single Message-ID header value (<id>), or None if missing/multiple/extra text.
     exact_message_id: str | None = None
+    # Round 23 (item 5): the pre-round-23 fingerprint (without the Message-ID); only a fallback to
+    # dedupe rows stored before the change, never stored on new rows.
+    legacy_fingerprint: str | None = None
 
 
 # --- IMAP env configuration & error categories (never logged or returned) ---------
@@ -2142,10 +2145,24 @@ def _header_present(msg: Message, name: str) -> bool:
         return False
 
 
-_LIST_HEADERS = (
-    'List-Id', 'List-Unsubscribe', 'List-Unsubscribe-Post', 'List-Post', 'List-Help',
-    'List-Subscribe', 'List-Owner', 'List-Archive',
-)
+def _has_list_header(msg: Message) -> bool:
+    """Round 23 (item 4): True when ANY header name starts with ``List-`` (case-insensitive).
+
+    Presence counts, even with an empty value. Unreadable header names count as list mail (fail closed).
+    """
+    try:
+        names = msg.keys()
+    except Exception:  # noqa: BLE001
+        return True
+    for name in names:
+        try:
+            if str(name).strip().casefold().startswith('list-'):
+                return True
+        except Exception:  # noqa: BLE001
+            return True
+    return False
+
+
 _AUTO_REPLY_FLAG_HEADERS = ('X-Autoreply', 'X-Autorespond')
 
 
@@ -2183,7 +2200,8 @@ def _has_no_effect_headers(msg: Message) -> tuple[str, bool, bool]:
     is exempt from; every other signal below also applies to DSNs.
 
     - ``Auto-Submitted``: any occurrence other than ``no``.
-    - ``List-*`` (``List-Id``, ``List-Unsubscribe``, ``List-Post``, ...): present, even when empty.
+    - Round 23 (item 4): any header whose name starts with ``List-`` (case-insensitive): present,
+      even when empty.
     - ``X-Autoreply`` / ``X-Autorespond``: any occurrence other than exactly ``no`` or ``false``.
     - ``X-Auto-Response-Suppress``: any occurrence with a value other than empty or ``none``.
     - ``Precedence``: any occurrence of ``bulk``, ``list`` or ``junk``.
@@ -2201,11 +2219,7 @@ def _has_no_effect_headers(msg: Message) -> tuple[str, bool, bool]:
                 if not auto_submitted:
                     auto_submitted = token
 
-    no_effect = False
-    for header_name in _LIST_HEADERS:
-        values = _header_values_all(msg, header_name)
-        if values is None or values:
-            no_effect = True
+    no_effect = _has_list_header(msg)
     for header_name in _AUTO_REPLY_FLAG_HEADERS:
         values = _header_values_all(msg, header_name)
         if values is None or any(v.strip().casefold() not in ('no', 'false') for v in values):
@@ -2414,7 +2428,15 @@ def parse_email_bytes(
             *sorted(f'{r.final_recipient or ""}|{r.action}|{r.status}' for r in dsn_recipients),
             *sorted(dsn_malformed),
         ])
-    fingerprint = compute_email_fingerprint(from_address, received_at, subject, collapsed_body, dsn_extra)
+    # Round 23 (item 5): the fingerprint includes the valid, exact Message-ID (or an explicit empty
+    # marker when there is none), so two messages that differ only in Message-ID (or In-Reply-To) are
+    # stored as two rows. The legacy fingerprint (without the ID) is kept as a fallback for rows
+    # stored before this change.
+    legacy_fingerprint = compute_email_fingerprint(from_address, received_at, subject, collapsed_body, dsn_extra)
+    fingerprint = compute_email_fingerprint(
+        from_address, received_at, subject, collapsed_body,
+        f'{dsn_extra}\nmessage-id\n{exact_message_id or ""}',
+    )
 
     failed_rcpts = tuple(dict.fromkeys(
         r.final_recipient for r in dsn_recipients if r.permanent_failure and r.final_recipient
@@ -2454,6 +2476,7 @@ def parse_email_bytes(
         calendar_events=calendar.events if calendar is not None else (),
         sender_authenticated=_authentication_results_pass(msg, from_domain),
         exact_message_id=exact_message_id,
+        legacy_fingerprint=legacy_fingerprint,
     )
 
 

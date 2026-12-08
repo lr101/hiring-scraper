@@ -1012,6 +1012,128 @@ def _row_inputs_changed(
     return row.settings_version is None or row.settings_version != int(settings_version)
 
 
+def _role_blocker_reason(
+    session: Session,
+    profile_id: int,
+    group_job_ids: set[int],
+    all_vacancy_keys: set[str],
+    *,
+    ignore_ledger_id: int | None = None,
+    ignore_claim_token: str | None = None,
+) -> str | None:
+    """Rule 3 role blockers: Journey applications, send receipts and live ledger rows for this vacancy.
+
+    Round 23 (item 1): shared with the pre-DATA re-check, which excludes its own ledger row
+    (``ignore_ledger_id``) and its own receipts (``ignore_claim_token``).
+    """
+    sorted_group = sorted(group_job_ids)
+    tracked_exists = session.scalar(select(JobApplication.id).where(
+        JobApplication.profile_id == profile_id,
+        JobApplication.job_id.in_(sorted_group),
+        JobApplication.status != 'new',
+    ).limit(1))
+    if tracked_exists is not None:
+        return 'already_tracked'
+
+    # Round 19 (item 1) + Round 20 (item 1): per-job send receipts survive profile replacement
+    # and vacancy-group merges; refuse the vacancy if any job in its current group has a receipt.
+    receipt_stmt = select(AutoApplySendReceipt.id).where(AutoApplySendReceipt.job_id.in_(sorted_group))
+    if ignore_claim_token is not None:
+        receipt_stmt = receipt_stmt.where(or_(
+            AutoApplySendReceipt.claim_token.is_(None),
+            AutoApplySendReceipt.claim_token != ignore_claim_token,
+        ))
+    if session.scalar(receipt_stmt.limit(1)) is not None:
+        return 'already_sent_receipt'
+
+    # Live ledger rows in any non-skipped state OR with send_attempted=True block forever.
+    live_ledger_stmt = select(AutoApplication.id).where(
+        AutoApplication.profile_id == profile_id,
+        AutoApplication.mode == 'live',
+        or_(AutoApplication.state != 'skipped', AutoApplication.send_attempted.is_(True)),
+        or_(
+            AutoApplication.vacancy_key.in_(sorted(all_vacancy_keys)),
+            AutoApplication.job_id.in_(sorted_group),
+        ),
+    )
+    if ignore_ledger_id is not None:
+        live_ledger_stmt = live_ledger_stmt.where(AutoApplication.id != ignore_ledger_id)
+    if session.scalar(live_ledger_stmt.limit(1)) is not None:
+        return 'already_in_live_ledger'
+    return None
+
+
+def _sheet_role_blocks(
+    session: Session,
+    job: Job,
+    apply_url: str | None,
+    group_job_ids: set[int],
+    c_keys: tuple[str, ...],
+) -> bool:
+    """Sheet role dedupe: url_key match OR overlapping company_keys + equal title_key (no ILIKE, no cap)."""
+    job_norm_urls = {u for u in (normalize_url(job.url), normalize_url(apply_url)) if u}
+    job_title_key = normalize_title(job.title)
+    sheet_role_conds = [ExternalApplication.matched_job_id.in_(sorted(group_job_ids))]
+    if job_norm_urls:
+        sheet_role_conds.append(ExternalApplication.url_key.in_(sorted(job_norm_urls)))
+    if c_keys and job_title_key:
+        sheet_role_conds.append(and_(
+            ExternalApplication.company_keys.overlap(list(c_keys)),
+            ExternalApplication.title_key == job_title_key,
+        ))
+    return session.scalar(select(ExternalApplication.id).where(or_(*sheet_role_conds)).limit(1)) is not None
+
+
+def _company_blocker_reason(
+    session: Session,
+    profile_id: int,
+    c_keys: tuple[str, ...],
+    *,
+    ignore_ledger_id: int | None = None,
+) -> str | None:
+    """Rule 4 company blockers (active only; rejected/closed/not-interested do not block)."""
+    if not c_keys:
+        return None
+    c_key_set = set(c_keys)
+    # 4a: Active Radius applications
+    active_apps = session.scalars(
+        select(JobApplication)
+        .where(
+            JobApplication.profile_id == profile_id,
+            JobApplication.status.in_(ACTIVE_RADIUS_STATUSES),
+        )
+        .options(
+            joinedload(JobApplication.job).joinedload(Job.employer_company),
+            joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
+        )
+    ).unique().all()
+    for app in active_apps:
+        if app.job is not None and c_key_set.intersection(job_company_keys(app.job)):
+            return 'company_active_radius'
+
+    # 4b: Active sheet rows
+    active_sheet_company = session.scalar(select(ExternalApplication.id).where(
+        ExternalApplication.status.in_(ACTIVE_SHEET_STATUSES),
+        ExternalApplication.company_keys.overlap(list(c_keys)),
+    ).limit(1))
+    if active_sheet_company is not None:
+        return 'company_active_sheet'
+
+    # 4c: Active live ledger rows (in-flight always block; sent blocks ONLY while Journey stage is active).
+    active_ledger_stmt = select(AutoApplication).where(
+        AutoApplication.profile_id == profile_id,
+        AutoApplication.mode == 'live',
+        AutoApplication.state.in_(COMPANY_BLOCKING_LEDGER_STATUSES),
+        AutoApplication.company_keys.overlap(list(c_keys)),
+    )
+    if ignore_ledger_id is not None:
+        active_ledger_stmt = active_ledger_stmt.where(AutoApplication.id != ignore_ledger_id)
+    for ledger_row in session.scalars(active_ledger_stmt).all():
+        if ledger_row_company_is_active(session, profile_id, ledger_row):
+            return 'company_active_ledger'
+    return None
+
+
 def check_eligibility(
     session: Session,
     profile: UserProfile,
@@ -1078,37 +1200,11 @@ def check_eligibility(
         return EligibilityResult(False, 'score_below_min', score=match.match_score)
 
     # Rule 3: Role dedupe across vacancy group, ledger, and imported sheet rows.
-    tracked_exists = session.scalar(select(JobApplication.id).where(
-        JobApplication.profile_id == profile.id,
-        JobApplication.job_id.in_(sorted(group_job_ids)),
-        JobApplication.status != 'new',
-    ).limit(1))
-    if tracked_exists is not None:
-        return EligibilityResult(False, 'already_tracked')
-
-    # Round 19 (item 1) + Round 20 (item 1): per-job send receipts survive profile replacement
-    # and vacancy-group merges; refuse the vacancy if any job in its current group has a receipt.
-    if session.scalar(
-        select(AutoApplySendReceipt.id)
-        .where(AutoApplySendReceipt.job_id.in_(sorted(group_job_ids)))
-        .limit(1)
-    ) is not None:
-        return EligibilityResult(False, 'already_sent_receipt')
-
-    # Live ledger rows in any non-skipped state OR with send_attempted=True block forever.
-    live_ledger_stmt = select(AutoApplication.id).where(
-        AutoApplication.profile_id == profile.id,
-        AutoApplication.mode == 'live',
-        or_(AutoApplication.state != 'skipped', AutoApplication.send_attempted.is_(True)),
-        or_(
-            AutoApplication.vacancy_key.in_(sorted(all_vacancy_keys)),
-            AutoApplication.job_id.in_(sorted(group_job_ids)),
-        ),
+    role_reason = _role_blocker_reason(
+        session, profile.id, group_job_ids, all_vacancy_keys, ignore_ledger_id=ignore_ledger_id,
     )
-    if ignore_ledger_id is not None:
-        live_ledger_stmt = live_ledger_stmt.where(AutoApplication.id != ignore_ledger_id)
-    if session.scalar(live_ledger_stmt.limit(1)) is not None:
-        return EligibilityResult(False, 'already_in_live_ledger')
+    if role_reason is not None:
+        return EligibilityResult(False, role_reason)
 
     # Dry-run rows do NOT block live runs; reconsider dry_run_done if score or source_content_hash changed.
     if mode == 'dry_run':
@@ -1133,58 +1229,14 @@ def check_eligibility(
                 return EligibilityResult(False, 'already_in_dry_run_ledger')
 
     # Sheet role dedupe: url_key match OR overlapping company_keys + equal title_key (no ILIKE, no cap).
-    job_norm_urls = {u for u in (normalize_url(job.url), normalize_url(apply_url)) if u}
-    job_title_key = normalize_title(job.title)
-    sheet_role_conds = [ExternalApplication.matched_job_id.in_(sorted(group_job_ids))]
-    if job_norm_urls:
-        sheet_role_conds.append(ExternalApplication.url_key.in_(sorted(job_norm_urls)))
-    if c_keys and job_title_key:
-        sheet_role_conds.append(and_(
-            ExternalApplication.company_keys.overlap(list(c_keys)),
-            ExternalApplication.title_key == job_title_key,
-        ))
-    if session.scalar(select(ExternalApplication.id).where(or_(*sheet_role_conds)).limit(1)) is not None:
+    if _sheet_role_blocks(session, job, apply_url, group_job_ids, c_keys):
         return EligibilityResult(False, 'in_sheet')
 
     # Rule 4: Company dedupe (active only; rejected/closed/not-interested do not block).
     if c_keys:
-        c_key_set = set(c_keys)
-        # 4a: Active Radius applications
-        active_apps = session.scalars(
-            select(JobApplication)
-            .where(
-                JobApplication.profile_id == profile.id,
-                JobApplication.status.in_(ACTIVE_RADIUS_STATUSES),
-            )
-            .options(
-                joinedload(JobApplication.job).joinedload(Job.employer_company),
-                joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
-            )
-        ).unique().all()
-        for app in active_apps:
-            if app.job is not None and c_key_set.intersection(job_company_keys(app.job)):
-                return EligibilityResult(False, 'company_active_radius')
-
-        # 4b: Active sheet rows
-        active_sheet_company = session.scalar(select(ExternalApplication.id).where(
-            ExternalApplication.status.in_(ACTIVE_SHEET_STATUSES),
-            ExternalApplication.company_keys.overlap(list(c_keys)),
-        ).limit(1))
-        if active_sheet_company is not None:
-            return EligibilityResult(False, 'company_active_sheet')
-
-        # 4c: Active live ledger rows (in-flight always block; sent blocks ONLY while Journey stage is active).
-        active_ledger_stmt = select(AutoApplication).where(
-            AutoApplication.profile_id == profile.id,
-            AutoApplication.mode == 'live',
-            AutoApplication.state.in_(COMPANY_BLOCKING_LEDGER_STATUSES),
-            AutoApplication.company_keys.overlap(list(c_keys)),
-        )
-        if ignore_ledger_id is not None:
-            active_ledger_stmt = active_ledger_stmt.where(AutoApplication.id != ignore_ledger_id)
-        for ledger_row in session.scalars(active_ledger_stmt).all():
-            if ledger_row_company_is_active(session, profile.id, ledger_row):
-                return EligibilityResult(False, 'company_active_ledger')
+        company_reason = _company_blocker_reason(session, profile.id, c_keys, ignore_ledger_id=ignore_ledger_id)
+        if company_reason is not None:
+            return EligibilityResult(False, company_reason)
 
         # In dry_run mode, avoid queuing multiple simultaneous in-flight dry runs for the same company.
         if mode == 'dry_run':
@@ -2209,31 +2261,79 @@ class _PreSendSmtpError(Exception):
 
 
 class _LiveGateClosedBeforeData(Exception):
-    """Round 22 (item 1): a live gate was switched off (or the claim was lost) after authorisation, before DATA."""
+    """Round 22/23 (item 1): a gate, the email channel, the claim or a manual blocker changed after
+    authorisation, before DATA. ``reason`` is a fixed code (never personal data)."""
+
+    def __init__(self, reason: str = 'gate_closed'):
+        self.reason = reason
+        super().__init__(reason)
 
 
-def _live_gates_open_before_data(factory, ledger_id: int, claim_token: str | None) -> bool:
-    """Round 22 (item 1): short read right before ``DATA`` -- no locks, no row writes.
+def _email_send_block_reason_before_data(factory, ledger_id: int, claim_token: str | None) -> str | None:
+    """Round 23 (item 1): the single read-only re-check right before ``DATA`` -- no locks, no row writes.
 
-    Re-reads ``RADIUS_AUTO_APPLY_LIVE``, ``settings.enabled``, ``settings.mode == 'live'`` and the
-    row's ``claim_token``. Any failure to read counts as closed (the caller then takes the proven
-    pre-DATA abort path). The milliseconds between this read and ``DATA`` are an accepted residual risk.
+    Returns ``None`` when the send may proceed, otherwise a fixed reason code:
+
+    - the live gates: ``RADIUS_AUTO_APPLY_LIVE``, ``settings.enabled``, ``settings.mode == 'live'``;
+    - ``'email'`` still in ``settings.channels``;
+    - the row's ``claim_token`` is still ours;
+    - the manual job/company blockers: Journey applications, sheet rows and active company blocks
+      (other live ledger rows, receipts), excluding this row's own reservation and receipts.
+
+    Any failure to read counts as blocked (the caller then takes the proven pre-DATA abort path).
+    The milliseconds between this read and ``DATA`` are an accepted residual risk.
     """
-    if not live_mode_allowed() or claim_token is None:
-        return False
+    if not live_mode_allowed():
+        return 'live_env_off'
+    if claim_token is None:
+        return 'claim_lost'
     try:
         with factory() as session:
-            enabled, mode = session.execute(
-                select(AutoApplySettings.enabled, AutoApplySettings.mode).where(AutoApplySettings.id == 1)
-            ).one_or_none() or (False, None)
-            token = session.scalar(
-                select(AutoApplication.claim_token).where(AutoApplication.id == ledger_id)
-            )
-            session.rollback()
+            try:
+                settings = session.get(AutoApplySettings, 1)
+                if settings is None or not settings.enabled or settings.mode != 'live':
+                    return 'gate_closed'
+                if 'email' not in (settings.channels or []):
+                    return 'channel_disabled'
+                row = session.get(AutoApplication, ledger_id)
+                if row is None or row.claim_token is None or str(row.claim_token) != str(claim_token):
+                    return 'claim_lost'
+                if row.job_id is None:
+                    return 'job_or_profile_missing'
+                job = session.scalars(
+                    select(Job).where(Job.id == row.job_id).options(
+                        joinedload(Job.employer_company),
+                        joinedload(Job.feed).joinedload(JobFeed.company),
+                        selectinload(Job.locations),
+                    )
+                ).first()
+                if job is None:
+                    return 'job_or_profile_missing'
+                _, group_job_ids, all_vacancy_keys = _vacancy_group_scope(session, job)
+                all_vacancy_keys = set(all_vacancy_keys)
+                if row.vacancy_key:
+                    all_vacancy_keys.add(row.vacancy_key)
+                role_reason = _role_blocker_reason(
+                    session, row.profile_id, group_job_ids, all_vacancy_keys,
+                    ignore_ledger_id=row.id, ignore_claim_token=str(claim_token),
+                )
+                if role_reason is not None:
+                    return role_reason
+                c_keys = tuple(dict.fromkeys([*job_company_keys(job), *(row.company_keys or [])]))
+                apply_url = (job.raw_metadata or {}).get('apply_url') or job.url
+                if _sheet_role_blocks(session, job, apply_url, group_job_ids, c_keys):
+                    return 'in_sheet'
+                company_reason = _company_blocker_reason(
+                    session, row.profile_id, c_keys, ignore_ledger_id=row.id,
+                )
+                if company_reason is not None:
+                    return company_reason
+                return None
+            finally:
+                session.rollback()
     except Exception:  # noqa: BLE001 - fail closed: abort before DATA
-        LOG.warning('Live gate re-check before DATA failed for auto_application=%s; aborting send.', ledger_id)
-        return False
-    return bool(enabled) and mode == 'live' and token == claim_token
+        LOG.warning('Pre-DATA re-check failed for auto_application=%s; aborting send.', ledger_id)
+        return 'recheck_failed'
 
 
 class _NotificationSmtpError(Exception):
@@ -2658,9 +2758,11 @@ def execute_email_application(
     ``lock_timeout`` and ``statement_timeout`` at the same value; SQLSTATE ``25P04`` maps like
     ``55P03``/``57014``). After commit, the wall clock is re-checked before ``DATA``; if the deadline
     has passed, ``DATA`` is not called, SMTP is closed, and a claim-fenced write reverts the row to
-    ``ready`` with ``send_attempted=False``. Round 22 (item 1): immediately before ``DATA``, a short
-    lock-free read re-checks the live gates and the claim token; if any is off, the same pre-DATA
-    abort runs (receipts deleted by token, row back to ``ready``, deferred 5 minutes). After commit,
+    ``ready`` with ``send_attempted=False``. Round 22/23 (item 1): immediately before ``DATA``, one
+    short lock-free read (``_email_send_block_reason_before_data``) re-checks the live gates, the email
+    channel, the claim token and the manual job/company blockers (Journey, sheet, active company
+    blocks; this row's own reservation and receipts excluded); if any fails, the same pre-DATA abort
+    runs (receipts deleted by token, row back to ``ready``, deferred 5 minutes). After commit,
     the only network call is ``server.data(bytes)``; any error once ``data()`` has started marks
     ``uncertain``.
     """
@@ -2874,21 +2976,23 @@ def execute_email_application(
             job_id = row.job_id
 
         # Phase 4: after commit, re-check wall clock before DATA; the ONLY network call is server.data(raw_message).
-        # Round 22 (item 1): immediately before DATA, a short lock-free read re-checks the live gates
-        # (env switch, settings.enabled, settings.mode) and that the claim is still ours. No DB lock is
+        # Round 22/23 (item 1): immediately before DATA, one short lock-free read re-checks the live
+        # gates, the email channel, the claim token and the manual job/company blockers. No DB lock is
         # held across network I/O (E1); the window between this read and DATA is an accepted residual.
         if smtp_send_fn is not None:
-            if not _live_gates_open_before_data(factory, ledger_id, claim_token):
-                raise _LiveGateClosedBeforeData()
+            block_reason = _email_send_block_reason_before_data(factory, ledger_id, claim_token)
+            if block_reason is not None:
+                raise _LiveGateClosedBeforeData(block_reason)
             data_started = True
             smtp_send_fn(cfg, message)
         else:
             if rcpt_deadline is not None and mono() > rcpt_deadline:
                 rset_before_close = True
                 raise _PreSendSmtpError('timeout', None)
-            if not _live_gates_open_before_data(factory, ledger_id, claim_token):
+            block_reason = _email_send_block_reason_before_data(factory, ledger_id, claim_token)
+            if block_reason is not None:
                 rset_before_close = True
-                raise _LiveGateClosedBeforeData()
+                raise _LiveGateClosedBeforeData(block_reason)
             data_call = server.data
             data_started = True
             code, resp = data_call(raw_message)
@@ -2898,7 +3002,7 @@ def execute_email_application(
         # Proven failure BEFORE data() started (including DB transaction/lock/statement timeout,
         # post-commit deadline expiry, lost commit acknowledgement, or _PreSendSmtpError).
         if not data_started and isinstance(error, _LiveGateClosedBeforeData):
-            # Round 22 (item 1): proven pre-DATA abort for a gate switched off after authorisation.
+            # Round 22/23 (item 1): proven pre-DATA abort for a gate/blocker that changed after authorisation.
             # Close SMTP, delete receipts by claim_token, return the row to ``ready`` with
             # send_attempted=False. A gate change is not a send failure, so no attempt is counted.
             if server is not None:
@@ -2928,7 +3032,10 @@ def execute_email_application(
                 row.sending_started_at = None
                 row.next_attempt_at = now + timedelta(minutes=5)
                 row.updated_at = now
-                append_log(row, 'system', 'Live gate switched off before DATA; not sent, deferred 5 minutes.')
+                append_log(
+                    row, 'system',
+                    f'Pre-DATA re-check failed ({error.reason}); not sent, deferred 5 minutes.',
+                )
                 return 'deferred'
         if not data_started or (smtp_send_fn is not None and isinstance(error, _PreSendSmtpError)):
             is_timeout = (
@@ -3242,6 +3349,34 @@ def build_form_ready_notification_email(
     return msg
 
 
+class _NotificationRecheckFailed(Exception):
+    """Round 23 (item 3): the reminder recipient or master switch changed before the digest's DATA."""
+
+
+def _notification_allowed_before_data(factory, to_address: str) -> bool:
+    """Round 23 (item 3): read-only, lock-free re-check right before the digest's ``DATA``.
+
+    Re-runs the master switch and the recipient-ownership check (``RADIUS_APPLY_FROM``, the aliases,
+    the current profile email) and requires ``RADIUS_AUTO_APPLY_NOTIFY_TO`` to still name the claimed
+    recipient. Any failure to read counts as not allowed (fail closed).
+    """
+    current = notify_to_address()
+    if current is None or current.strip().casefold() != to_address.strip().casefold():
+        return False
+    try:
+        with factory() as session:
+            try:
+                enabled = session.scalar(
+                    select(AutoApplySettings.enabled).where(AutoApplySettings.id == 1)
+                )
+                return bool(enabled) and notify_recipient_owned(to_address, session)
+            finally:
+                session.rollback()
+    except Exception:  # noqa: BLE001 - fail closed: no DATA
+        LOG.warning('form_ready_notify_recheck_failed')
+        return False
+
+
 def _smtp_send_notification(
     cfg: SmtpConfig,
     message: EmailMessage,
@@ -3249,8 +3384,12 @@ def _smtp_send_notification(
     *,
     total_timeout: float = NOTIFY_SMTP_TOTAL_TIMEOUT_SECONDS,
     monotonic_fn=None,
+    before_data_fn=None,
 ) -> None:
     """Connect, authenticate, and send a notification strictly to ``to_address`` within a 60 s budget.
+
+    Round 23 (item 3): ``before_data_fn`` runs right before ``DATA``; if it returns False, ``DATA``
+    is not sent, SMTP is reset and closed, and ``_NotificationRecheckFailed`` is raised.
 
     Round 19 (item 6):
     - Before each SMTP command, set the socket timeout to the remaining budget; if none remains, stop.
@@ -3302,13 +3441,16 @@ def _smtp_send_notification(
         rcpt_code, rcpt_resp = server.rcpt(to_address)
         if rcpt_code not in (250, 251):
             raise smtplib.SMTPRecipientsRefused({to_address: (rcpt_code, rcpt_resp)})
+        if before_data_fn is not None and not before_data_fn():
+            _smtp_rset(server)
+            raise _NotificationRecheckFailed()
         _bound_socket(server)
         data_started = True
         data_code, data_resp = server.data(raw_message)
         if data_code != 250:
             raise smtplib.SMTPDataError(data_code, data_resp)
         # 250 reply to DATA is delivered, even when it arrives late.
-    except _NotificationSmtpError:
+    except (_NotificationSmtpError, _NotificationRecheckFailed):
         raise
     except Exception as error:  # noqa: BLE001
         if (
@@ -3472,6 +3614,9 @@ def send_form_ready_notifications_once(
       Does NOT require live mode or ``RADIUS_AUTO_APPLY_LIVE``.
     - At claim time, skips rows whose job now has a Journey application, a sheet row, or an active
       company block, and deduplicates by ``vacancy_key`` across modes (one reminder per vacancy ever).
+    - Round 23 (item 3): right before the digest's ``DATA``, re-checks the master switch and the
+      recipient ownership; on a mismatch, no ``DATA``, SMTP is closed and the reservations are released
+      by token without a backoff penalty.
     - Records the generated digest ``Message-ID`` in ``auto_apply_notifications`` so the inbox ignores
       only our own digests. Pre-DATA errors are definite failures with backoff; post-DATA errors are
       ambiguous and retried later (keeping the digest ID recorded); a 250 reply to DATA is delivered
@@ -3682,11 +3827,44 @@ def send_form_ready_notifications_once(
             row_count=len(claimed_ids),
         ))
 
+    def _before_data() -> bool:
+        return _notification_allowed_before_data(factory, to_address)
+
     try:
         if smtp_send_fn is not None:
+            if not _before_data():
+                raise _NotificationRecheckFailed()
             smtp_send_fn(cfg, message)
         else:
-            _smtp_send_notification(cfg, message, to_address, monotonic_fn=monotonic_fn)
+            _smtp_send_notification(
+                cfg, message, to_address, monotonic_fn=monotonic_fn, before_data_fn=_before_data,
+            )
+    except _NotificationRecheckFailed:
+        # Round 23 (item 3): recipient no longer owned or master switch off before DATA. A definite
+        # non-send without backoff penalty: release the reservations by token and the digest ID;
+        # the rows are re-claimed once the configuration is valid again.
+        with factory.begin() as session:
+            acquire_authorise_lock(session)
+            session.execute(
+                delete(AutoApplyNotifiedJob).where(AutoApplyNotifiedJob.claim_token == claim_token)
+            )
+            session.execute(
+                delete(AutoApplyNotification).where(AutoApplyNotification.message_id == digest_message_id)
+            )
+            for row in session.scalars(
+                select(AutoApplication)
+                .where(
+                    AutoApplication.id.in_(claimed_ids),
+                    AutoApplication.notify_claim_token == claim_token,
+                    AutoApplication.notified_at.is_(None),
+                )
+                .order_by(AutoApplication.id.asc())
+                .with_for_update()
+            ).all():
+                row.notify_claim_token = None
+                row.notify_claimed_at = None
+        LOG.warning('form_ready_notify_recipient_changed')
+        return 0
     except Exception as error:  # noqa: BLE001
         failed_at = _current_time()
         ambiguous = bool(isinstance(error, _NotificationSmtpError) and error.ambiguous)

@@ -7190,5 +7190,290 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         self.assertEqual(sent[0]['To'], 'Personal@Example.org')
 
 
+    # --- Round 23 regression tests ------------------------------------------------
+
+    def _r23_run_with_switch_after_auth(self, ledger_id: int, switch, *, env_extra=None):
+        """Run a live send whose authorising commit is followed by ``switch`` before DATA."""
+        from contextlib import contextmanager
+
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_FROM': 'radius@mail.example.org',
+            **(env_extra or {}),
+        }
+        base_factory = self.factory
+        tx_n = [0]
+        data_called: list[bool] = []
+
+        class SwitchAfterAuthFactory:
+            def __call__(self):
+                return base_factory()
+
+            @contextmanager
+            def begin(self):
+                tx_n[0] += 1
+                n = tx_n[0]
+                with base_factory.begin() as sess:
+                    yield sess
+                if n == 2 and switch is not None:
+                    switch(ledger_id)
+
+        class FakeSmtp:
+            def mail(self, _s): return (250, b'OK')
+            def rcpt(self, _r): return (250, b'OK')
+            def noop(self): return (250, b'OK')
+            def rset(self): return (250, b'OK')
+            def data(self, _raw):
+                data_called.append(True)
+                return (250, b'OK')
+            def quit(self): return (221, b'bye')
+            def close(self): pass
+
+        with patch.dict(os.environ, env, clear=False):
+            outcome = auto_apply.execute_email_application(
+                ledger_id, session_factory=SwitchAfterAuthFactory(),
+                smtp_connect_fn=lambda _cfg: FakeSmtp(),
+            )
+        return outcome, data_called
+
+    def test_r23_item1_2_pre_data_recheck_covers_channel_and_manual_blockers(self):
+        base_factory = self.factory
+
+        def journey_waiting(job_id):
+            def apply(_ledger_id):
+                with base_factory.begin() as s:
+                    s.add(JobApplication(
+                        profile_id=self.profile_id, job_id=job_id,
+                        status='waiting_for_reply', auto_created=False,
+                    ))
+            return apply
+
+        def channel_off(_job_id):
+            def apply(_ledger_id):
+                with base_factory.begin() as s:
+                    s.get(AutoApplySettings, 1).channels = ['form']
+            return apply
+
+        def sheet_row(job_id):
+            def apply(_ledger_id):
+                with base_factory.begin() as s:
+                    s.add(ExternalApplication(
+                        row_key=f'r23-sheet-{job_id}', title='Platform Engineer',
+                        title_key=normalize_title('Platform Engineer'), company='Sheet Co',
+                        company_keys=['r23-unrelated-sheet-co'], status='applied',
+                        link=None, normalized_url=None, url_key=None, matched_job_id=job_id,
+                    ))
+            return apply
+
+        def company_block(slug):
+            def factory(_job_id):
+                other_job = self._add_job(
+                    company_name=f'{slug.title()} GmbH', title='Data Engineer',
+                    url=f'https://{slug}.example.org/jobs/2', score=None,
+                )
+
+                def apply(_ledger_id):
+                    with base_factory.begin() as s:
+                        s.add(JobApplication(
+                            profile_id=self.profile_id, job_id=other_job,
+                            status='interview', auto_created=False,
+                        ))
+                return apply
+            return factory
+
+        cases = (
+            ('journey', journey_waiting, 'already_tracked'),
+            ('channel', channel_off, 'channel_disabled'),
+            ('sheet', sheet_row, 'in_sheet'),
+            ('company', company_block('r23companyblk'), 'company_active_radius'),
+            # Control: the row's own reservation and receipt never block it.
+            ('control', None, None),
+        )
+        for name, make_switch, reason in cases:
+            with self.subTest(case=name):
+                self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+                slug = 'r23companyblk' if name == 'company' else f'r23pre{name}'
+                job_id, ledger_id = self._r22_live_ready_row(slug)
+                switch = make_switch(job_id) if make_switch is not None else None
+                outcome, data_called = self._r23_run_with_switch_after_auth(ledger_id, switch)
+                with self.factory() as session:
+                    row = session.get(AutoApplication, ledger_id)
+                    receipts = session.scalar(
+                        select(func.count()).select_from(AutoApplySendReceipt)
+                        .where(AutoApplySendReceipt.job_id == job_id)
+                    )
+                    if reason is None:
+                        self.assertEqual(outcome, 'sent')
+                        self.assertEqual(data_called, [True])
+                        self.assertEqual(row.state, 'sent')
+                        self.assertEqual(receipts, 1)
+                        continue
+                    self.assertEqual(outcome, 'deferred')
+                    self.assertEqual(data_called, [])
+                    self.assertEqual(receipts, 0)
+                    self.assertEqual(row.state, 'ready')
+                    self.assertFalse(row.send_attempted)
+                    self.assertIsNone(row.claim_token)
+                    self.assertIsNone(row.sending_started_at)
+                    self.assertEqual(int(row.attempts or 0), 0)
+                    self.assertIn(f'({reason})', row.log[-1]['text'])
+                # Park the deferred row so it cannot block later cases' company or daily checks.
+                with self.factory.begin() as cleanup:
+                    cleanup.get(AutoApplication, ledger_id).state = 'skipped'
+
+    def test_r23_item3_reminder_recipient_rechecked_before_data(self):
+        self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
+        job_id = self._add_job(
+            company_name='RecheckReminderCo', title='Operations Lead',
+            url='https://recheckreminder.example.org/apply/1', score=74,
+        )
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                company_keys=['recheckreminderco'], channel='form',
+                target='https://recheckreminder.example.org/apply/1',
+                mode='dry_run', state='needs_manual', reason='form_ready', planned_score=74,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+
+        from contextlib import contextmanager
+
+        base_factory = self.factory
+        env = {
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_FROM': 'radius@mail.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'alias@mail.example.org',
+        }
+
+        def master_off():
+            with base_factory.begin() as s:
+                s.get(AutoApplySettings, 1).enabled = False
+
+        def master_on():
+            with base_factory.begin() as s:
+                s.get(AutoApplySettings, 1).enabled = True
+
+        def drop_alias():
+            os.environ['RADIUS_APPLY_ADDRESS_ALIASES'] = ''
+
+        def restore_alias():
+            os.environ['RADIUS_APPLY_ADDRESS_ALIASES'] = 'alias@mail.example.org'
+
+        def set_profile_email(value):
+            def apply():
+                with base_factory.begin() as s:
+                    profile = s.get(UserProfile, self.profile_id)
+                    prefs = dict(profile.preferences or {})
+                    prefs['application_details'] = {**prefs.get('application_details', {}), 'email': value}
+                    profile.preferences = prefs
+            return apply
+
+        cases = (
+            ('master-off', 'alias@mail.example.org', master_off, master_on),
+            ('alias-removed', 'alias@mail.example.org', drop_alias, restore_alias),
+            ('profile-email-changed', 'personal@example.org',
+             set_profile_email('changed@example.org'), set_profile_email('personal@example.org')),
+        )
+        for name, recipient, switch, restore in cases:
+            with self.subTest(case=name):
+                sent: list = []
+                begin_n = [0]
+
+                class SwitchAfterClaimFactory:
+                    def __call__(self):
+                        return base_factory()
+
+                    @contextmanager
+                    def begin(self):
+                        begin_n[0] += 1
+                        n = begin_n[0]
+                        with base_factory.begin() as sess:
+                            yield sess
+                        if n == 1:
+                            switch()
+
+                with patch.dict(os.environ, {**env, 'RADIUS_AUTO_APPLY_NOTIFY_TO': recipient}, clear=False):
+                    with self.assertLogs(auto_apply.LOG, level='WARNING') as logs:
+                        self.assertEqual(
+                            auto_apply.send_form_ready_notifications_once(
+                                session_factory=SwitchAfterClaimFactory(),
+                                smtp_send_fn=lambda _c, m: sent.append(m),
+                            ),
+                            0,
+                        )
+                    self.assertIn('form_ready_notify_recipient_changed', '\n'.join(logs.output))
+                    self.assertNotIn(recipient, '\n'.join(logs.output))
+                    self.assertEqual(sent, [])
+                    with self.factory() as session:
+                        r = session.get(AutoApplication, ledger_id)
+                        self.assertIsNone(r.notified_at)
+                        self.assertIsNone(r.notify_claim_token)
+                        self.assertIsNone(r.notify_claimed_at)
+                        # A definite failure without backoff penalty.
+                        self.assertEqual(int(r.notify_attempts or 0), 0)
+                        self.assertIsNone(r.notify_next_attempt_at)
+                        self.assertEqual(session.scalar(select(func.count()).select_from(AutoApplyNotifiedJob)), 0)
+                        self.assertEqual(session.scalar(select(func.count()).select_from(AutoApplyNotification)), 0)
+                    restore()
+        # Once the configuration is valid again, the reminder is re-claimed and sent.
+        sent_final: list = []
+        with patch.dict(os.environ, {**env, 'RADIUS_AUTO_APPLY_NOTIFY_TO': 'alias@mail.example.org'}, clear=False):
+            self.assertEqual(
+                auto_apply.send_form_ready_notifications_once(
+                    session_factory=self.factory, smtp_send_fn=lambda _c, m: sent_final.append(m),
+                ),
+                1,
+            )
+        self.assertEqual(len(sent_final), 1)
+
+    def test_r23_item3_smtp_notification_skips_data_when_recheck_fails(self):
+        events: list[str] = []
+
+        class FakeSmtp:
+            def __init__(self, *_a, **_k):
+                self.sock = None
+            def ehlo(self): events.append('ehlo')
+            def starttls(self, context=None): events.append('starttls')
+            def mail(self, _s):
+                events.append('mail')
+                return (250, b'OK')
+            def rcpt(self, _r):
+                events.append('rcpt')
+                return (250, b'OK')
+            def rset(self):
+                events.append('rset')
+                return (250, b'OK')
+            def data(self, _raw):
+                events.append('data')
+                return (250, b'OK')
+            def quit(self):
+                events.append('quit')
+                return (221, b'bye')
+            def close(self): events.append('close')
+
+        cfg = auto_apply.SmtpConfig(
+            host='smtp.example.org', port=587, user=None, password=None,
+            from_address='radius@mail.example.org',
+        )
+        message = auto_apply.build_form_ready_notification_email(
+            from_address=cfg.from_address, to_address='alias@mail.example.org',
+            items=[{'id': 1, 'job_id': 1, 'title': 'Role', 'company': 'Co', 'score': 70, 'apply_url': ''}],
+            message_id='<radius-notify.r23@mail.example.org>',
+        )
+        with patch.object(smtplib, 'SMTP', FakeSmtp):
+            with self.assertRaises(auto_apply._NotificationRecheckFailed):
+                auto_apply._smtp_send_notification(
+                    cfg, message, 'alias@mail.example.org', before_data_fn=lambda: False,
+                )
+        self.assertNotIn('data', events)
+        self.assertIn('rset', events)
+        self.assertTrue({'quit', 'close'} & set(events))
+
+
 if __name__ == '__main__':
     unittest.main()

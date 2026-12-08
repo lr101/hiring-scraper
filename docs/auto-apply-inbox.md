@@ -74,8 +74,15 @@ updated_at`.
 * **Delivery key vs dedupe:** unique partial index on `(folder, uidvalidity, uid)`
   (`NULLS NOT DISTINCT`) for exact mailbox deliveries, and unique partial index on
   `fingerprint` (SHA-256 of normalised From, UTC Date, Subject, the first 2 KB of body text,
-  and for DSNs the canonical DSN fields in full, so two reports with the same boilerplate stay
-  distinct) for rescans after a `UIDVALIDITY` change. Quarantine rows use a fingerprint over
+  for DSNs the canonical DSN fields in full, so two reports with the same boilerplate stay
+  distinct, and the valid, exact `Message-ID` — or an explicit empty marker without one — so two
+  messages that differ only in `Message-ID`/`In-Reply-To` are stored as two rows) for rescans after
+  a `UIDVALIDITY` change. A fingerprint match counts as a duplicate only when the stored row's
+  `Message-ID` equals the new one or both lack one (a generated `<generated-…@radius.invalid>` ID
+  counts as missing); a stored row's delivery key is never overwritten by a message with a
+  different `Message-ID`. Rows stored before this change carry the legacy fingerprint (without the
+  ID); it is checked as a fallback under the same `Message-ID` rule, and a legacy row matched this
+  way is upgraded to the new fingerprint. Quarantine rows use a fingerprint over
   `(folder, uidvalidity, uid)`, so a rescan never duplicates them. `message_id` has a plain (non-unique) index; a second message with the same
   `Message-ID` but a different `fingerprint` is stored and flagged `needs_review`
   (`needs_review_reason = 'duplicate_message_id'`, never auto-applied).
@@ -207,8 +214,8 @@ updated_at`.
   * mail with `Auto-Submitted` present and other than `no`. This is the **only** rule DSNs are
     exempt from (a DSN is `Auto-Submitted: auto-replied` by definition); every other rule in this
     list, including the bulk/list headers below, also applies to DSNs and suppresses their effect;
-  * mail with any `List-*` header (`List-Id`, `List-Unsubscribe`, `List-Unsubscribe-Post`,
-    `List-Post`, `List-Help`, `List-Subscribe`, `List-Owner`, `List-Archive`) present (even empty),
+  * mail with any header whose name starts with `List-` (case-insensitive; e.g. `List-Id`,
+    `List-Unsubscribe`, `List-Post`, or any non-standard `List-…` header) present (even empty),
     `X-Autoreply` or `X-Autorespond` present unless exactly `no`/`false`,
     `X-Auto-Response-Suppress` with a value other than empty or `None`, or
     `Precedence: bulk|list|junk`;

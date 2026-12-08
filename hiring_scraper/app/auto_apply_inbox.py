@@ -1849,6 +1849,22 @@ def _existing_delivery(session: Session, parsed: ParsedEmail) -> ApplicationEmai
     )
 
 
+_GENERATED_MESSAGE_ID_RE = re.compile(r'^<(?:generated|unparseable)-[^@>]*@radius\.invalid>$')
+
+
+def _message_id_or_none(value: str | None) -> str | None:
+    """Round 23 (item 5): the stored/parsed Message-ID, or None when it is missing (generated)."""
+    cleaned = clean_persisted_text(value or '')[:512].strip()
+    if not cleaned or _GENERATED_MESSAGE_ID_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _same_message_identity(existing: ApplicationEmail, parsed: ParsedEmail) -> bool:
+    """Round 23 (item 5): True when the stored row's Message-ID equals the parsed one, or both lack one."""
+    return _message_id_or_none(existing.message_id) == _message_id_or_none(parsed.message_id)
+
+
 def _ingest_one(
     session: Session,
     parsed: ParsedEmail,
@@ -1869,30 +1885,49 @@ def _ingest_one(
         return None
 
     # 2. Dedupe by fingerprint (rescans after UIDVALIDITY changes; quarantines use the delivery fingerprint).
-    if parsed.fingerprint is not None:
+    # Round 23 (item 5): new fingerprints include the exact Message-ID. A fingerprint match (new or
+    # the legacy fallback without the ID) counts as a duplicate only when the stored row's Message-ID
+    # equals the new one or both lack one, so a stored row's delivery key is never overwritten by a
+    # message with a different Message-ID. A legacy row matched this way is upgraded to the new
+    # fingerprint. If the new fingerprint is held by a different message (only possible without a
+    # valid exact ID), this message is stored without a fingerprint.
+    store_fingerprint = parsed.fingerprint
+    for fp, is_legacy in ((parsed.fingerprint, False), (parsed.legacy_fingerprint, True)):
+        if fp is None:
+            continue
         # Round 5 (4.3): lock and re-read the email row before re-associating its delivery key.
         existing_fp = session.scalar(
             select(ApplicationEmail)
-            .where(ApplicationEmail.fingerprint == parsed.fingerprint)
+            .where(ApplicationEmail.fingerprint == fp)
             .with_for_update()
             .execution_options(populate_existing=True)
         )
-        if existing_fp is not None:
-            if parsed.uid is not None and (
-                existing_fp.folder != parsed.folder
-                or existing_fp.uidvalidity != parsed.uidvalidity
-                or existing_fp.uid != parsed.uid
-            ):
-                try:
-                    with session.begin_nested():
-                        existing_fp.folder = clean_persisted_text(parsed.folder)[:255] or None
-                        existing_fp.uidvalidity = parsed.uidvalidity
-                        existing_fp.uid = parsed.uid
-                        existing_fp.updated_at = now
-                        session.flush()
-                except IntegrityError:
-                    pass
-            return None
+        if existing_fp is None:
+            continue
+        if not _same_message_identity(existing_fp, parsed):
+            if not is_legacy:
+                # The fingerprint is taken by a different message: store this one without it.
+                store_fingerprint = None
+            continue
+        try:
+            with session.begin_nested():
+                if parsed.uid is not None and (
+                    existing_fp.folder != parsed.folder
+                    or existing_fp.uidvalidity != parsed.uidvalidity
+                    or existing_fp.uid != parsed.uid
+                ):
+                    existing_fp.folder = clean_persisted_text(parsed.folder)[:255] or None
+                    existing_fp.uidvalidity = parsed.uidvalidity
+                    existing_fp.uid = parsed.uid
+                    existing_fp.updated_at = now
+                if is_legacy and parsed.fingerprint is not None and store_fingerprint is not None:
+                    # Upgrade the legacy row to the new fingerprint so later scans match directly.
+                    existing_fp.fingerprint = parsed.fingerprint
+                    existing_fp.updated_at = now
+                session.flush()
+        except IntegrityError:
+            pass
+        return None
 
     # 3. Same Message-ID with a DIFFERENT fingerprint -> store and flag needs_review.
     duplicate_msgid = False
@@ -1934,7 +1969,7 @@ def _ingest_one(
         folder=clean_persisted_text(parsed.folder)[:255] or None,
         uidvalidity=parsed.uidvalidity,
         uid=parsed.uid,
-        fingerprint=parsed.fingerprint,
+        fingerprint=store_fingerprint,
         message_id=clean_persisted_text(parsed.message_id)[:512],
         in_reply_to=clean_persisted_text(parsed.in_reply_to)[:512] or None,
         references=[clean_persisted_text(ref)[:512] for ref in all_refs if clean_persisted_text(ref)],
