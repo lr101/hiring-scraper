@@ -185,22 +185,24 @@ rows → `job_applications` rows):
   the SMTP connection is opened and authenticated, and `MAIL FROM` and `RCPT TO` run with their
   reply codes checked **before** the authorising transaction starts. A 30 s deadline is computed
   when `RCPT TO` succeeds. `NOOP` runs **before** opening the authorising transaction (never under
-  the database lock), bounded absolutely by the remaining time: its socket timeout is set to the
-  remaining time, and after it returns Radius checks `monotonic() <= deadline`. `TimeoutError`,
-  `socket.timeout`, and `SMTPServerDisconnected` whose `__cause__`/`__context__` is a timeout all
-  classify as `timeout` (`RSET` best effort, close, retry with `send_attempted = false`). If under
-  1 s remains before the authorising transaction starts, the transaction is not opened; otherwise
-  `SET LOCAL transaction_timeout` is executed as the **first** statement of the authorising
-  transaction (PostgreSQL 17, rounded down in ms, with `lock_timeout` and `statement_timeout` set
-  to the same value as a secondary bound; SQLSTATE `25P04` maps to `timeout` like `55P03`/`57014`).
-  The authorising transaction's commit/exit sits inside the `data_started = false` pre-DATA region,
-  and Radius re-checks the wall clock **after commit, before `DATA`**: if the deadline has passed
-  or a commit exception occurs (for example a lost commit acknowledgement), `DATA` is not called,
-  SMTP closes (`RSET` best effort), and a new transaction resets the row to `ready` with
-  `send_attempted = false` **only if** it is still `sending` with our `claim_token` (otherwise the
-  commit never happened and the existing retry path applies). After the `sending` commit and clock
-  check, the only network call is `server.data(bytes)`; once `data()` has started, any exception or
-  non-250 reply becomes `uncertain`.
+  the database lock) with the absolute deadline and monotonic clock passed into `_smtp_noop_check`:
+  its socket timeout is bounded by the remaining time, and after the reply arrives or an exception
+  is raised the deadline is checked **first** so any expiry classifies as `timeout` regardless of
+  the reply or exception (only within the deadline is a non-250 reply classified as
+  `connect_failed`). Next, the authorising transaction opens and checks out its database connection
+  **first**, then immediately before the first `SET LOCAL` computes the remaining time: if under
+  1 s remains, it rolls back and takes the timeout path (`RSET` best effort, close, retry with
+  `send_attempted = false`); otherwise `SET LOCAL transaction_timeout` is executed as the **first**
+  statement (PostgreSQL 17, rounded down in ms, with `lock_timeout` and `statement_timeout` set to
+  the same value; SQLSTATE `25P04` maps to `timeout` like `55P03`/`57014`). The authorising
+  transaction's commit/exit sits inside the `data_started = false` pre-DATA region, and Radius
+  re-checks the wall clock **after commit, before `DATA`**: if the deadline has passed or a commit
+  exception occurs (for example a lost commit acknowledgement), `DATA` is not called, SMTP closes
+  (`RSET` best effort), and a new transaction resets the row to `ready` with `send_attempted =
+  false` **only if** it is still `sending` with our `claim_token` (otherwise the commit never
+  happened and the existing retry path applies). After the `sending` commit and clock check, the
+  only network call is `server.data(bytes)`; once `data()` has started, any exception or non-250
+  reply becomes `uncertain`.
 
 * Re-verify `RADIUS_AUTO_APPLY_LIVE=1` (and `RADIUS_AUTO_APPLY_LIVE_FORMS=1` for a form row),
   `settings.enabled`, `settings.mode == 'live'`, and that the row's channel is still allowed.
@@ -296,40 +298,46 @@ send boundary.
 Autonomous form sessions reuse `apply_session` inside the worker process (no viewer, no
 WebSocket), while interactive user sessions remain unchanged:
 
-* **Pre-authorisation `no_post`, first-request eligibility gate, one-submission allowance, and dry-run policy:** every
+* **Pre-authorisation `no_post`, always-armed route hold, one-submission allowance, and dry-run policy:** every
   autonomous session — including an authorised live session — starts with posting held (`no_post`)
   and `submission_consumed = false`.
-  In `dry_run` or unauthorised `no_post`, the browser aborts every non-GET request and every request
-  with a body, disables `navigator.sendBeacon` and `navigator.serviceWorker.register`, and blocks
-  service workers (`service_workers='block'`). A blocked non-GET request ends dry-run as `stopped at step N
-  (would need to post)` only when it is attributable to advancing the application (a navigation
-  request, or a fetch/XHR to the form frame's host or form `action` host within 3 seconds of a click
-  or key press); analytics, beacons, and third-party non-GET subresources are silently aborted and counted. In
-  an authorised live session, **at most one possibly submitting request may be forwarded per
-  session**: the first possibly submitting request to the reserved destination (including an
-  autosave POST) pauses in the route handler to run the pre-submit eligibility re-check (a short
-  transaction in E1 lock order on a worker thread with a 10 s timeout). If it passes,
-  `submission_consumed` is set **before** forwarding and the request continues; if it fails or
-  times out, the request is aborted, `first_request_rejected` is set (only the route hold ever sets
-  this flag), and the session ends as `needs_manual` (`eligibility_changed`) keeping
-  `send_attempted = true`. Any later possibly submitting request — a reload, a replay, a redirect
-  hop to a query URL, or a second POST — is aborted (`submission_already_consumed`), ending
-  `uncertain` if the first request may have reached the server (otherwise `needs_manual`). Portals
-  that require multiple submitting requests (for example autosave + submit, multi-step POSTs, or
-  post-submit query-string redirects) therefore become `needs_manual`/`uncertain`; that is accepted.
-* **Classification before destination check, canonical initial-load exemption, and plain-GET submissions:**
-  * **Network-boundary guarantee (`_route` and every redirect hop):** `_route` decides whether a
-    request is *possibly submitting* **first, for any host** — covering non-GET requests, requests
-    with a body, GET-form submissions, and main-frame document navigations (`document`, main frame)
-    with a non-empty query string after the initial page load. The initial-load / redirect-chain
-    exemption compares **canonical network URLs** (fragment stripped, scheme and host lowercased,
-    default ports `:80`/`:443` normalised). Only **after** classifying does Radius apply the
-    reserved-destination check: a possibly submitting request to any host other than the reserved
-    destination is aborted and never sent — ending `dry_run_done` (`would submit (GET navigation)`
-    for query navigations) in dry-run, and `needs_manual` (`off_destination_submit`, or `uncertain`
-    if a submission already left) in live mode. When `_fetch_and_fulfill_autonomous` follows
-    redirects itself (`max_redirects=0` hop loop), it runs the exact same classification,
-    reserved-destination check, and `submission_consumed` gate on **each hop** before fetching it.
+  In `dry_run` or unauthorised `no_post`, the browser aborts every non-GET request, every request
+  with a body, every GET-form submission, and every post-initial main-frame document navigation,
+  disables `navigator.sendBeacon` and `navigator.serviceWorker.register`, and blocks service workers
+  (`service_workers='block'`). A blocked non-GET request ends dry-run as `stopped at step N (would
+  need to post)` only when it is attributable to advancing the application (a navigation request, or
+  a fetch/XHR to the form frame's host or form `action` host within 3 seconds of a click or key
+  press); analytics, beacons, and third-party non-GET subresources are silently aborted and counted.
+  In an authorised live session, **at most one possibly submitting request may be forwarded per
+  session**: the route eligibility hold is **always armed** (the pre-click check in
+  `submit_application` stays as an extra early stop, never sets `post_allowed`, and never skips the
+  route hold). The first possibly submitting request to the reserved destination (including an
+  autosave POST or a post-initial main-frame navigation) pauses in `_route` to run the eligibility
+  re-check (a short transaction in E1 lock order on a worker thread with a 10 s timeout). After the
+  await returns — and before consuming the slot or fetching, as well as before every redirect-hop
+  fetch — Radius re-checks that the session is neither terminal nor closing; if it is, the request
+  is aborted without consuming `submission_consumed`. If the check passes and the session is still
+  active, `submission_consumed` is set **before** forwarding and the request continues; if it fails
+  or times out, the request is aborted, `first_request_rejected` is set (only the route hold ever
+  sets this flag), and the session ends as `needs_manual` (`eligibility_changed`) keeping
+  `send_attempted = true`. Any later possibly submitting request — a reload, a history navigation, a
+  replay, a redirect hop, or a second POST — is aborted (`submission_already_consumed`), ending
+  `uncertain` if the first request may have reached the server (otherwise `needs_manual`).
+  **Multi-page portals go to manual in live forms** (as do portals that require autosave + submit,
+  multi-step POSTs, or post-submit redirect hops); that is accepted.
+* **Sequence-based initial load and unified classification:**
+  * **Initial load:** tracked by request sequence/identity (not URL comparison): only the **first
+    main-frame document request of the session and its GET redirect chain**, up to the first
+    committed response, is exempted as the initial load. Every later main-frame document request is
+    classified as a navigation under the rules below.
+  * **Network-boundary guarantee (`_route` and every redirect hop):** one shared classifier and gate
+    handles both direct requests and `max_redirects=0` redirect hops. After the initial load,
+    **every** main-frame document request to the reserved destination counts as *possibly
+    submitting* — with or without a query string, including reloads, history navigations, and every
+    redirect hop — alongside all non-GET requests, requests with a body, and GET-form submissions.
+    Main-frame navigations to other hosts (and any off-destination possibly submitting request) are
+    aborted before connecting: dry-run → `dry_run_done` (`would submit (GET navigation)`), live →
+    `needs_manual` (`off_destination_submit`, or `uncertain` if a submission already left).
   * **Init-script helper (early dry-run stop only):** a `window` **capture-phase** `submit`
     listener plus `form.submit()` / `form.requestSubmit()` wrappers use native IDL semantics
     (`form.method`, and `submitter.formMethod` only when the submitter has the `formmethod`
@@ -341,7 +349,7 @@ WebSocket), while interactive user sessions remain unchanged:
   opens a WebSocket ends the session as `needs_manual` (`websocket_required`), or `uncertain`
   when a live non-GET request already left.
 * **Live egress:** in a live session every possibly submitting request (any non-GET request, any
-  request with a body, any GET-form submission, and any post-initial main-frame query navigation)
+  request with a body, any GET-form submission, and any post-initial main-frame document navigation)
   may go only to the reserved destination: the exact reserved host, or its registrable domain when
   the host is not a multi-tenant ATS. Any off-destination possibly submitting request is aborted
   before connecting and ends the session (`off_destination_submit`).
@@ -381,13 +389,15 @@ WebSocket), while interactive user sessions remain unchanged:
   `ashbyhq.com`), checks that the page/frame is not a login/account-creation page and that no
   non-required or forbidden consents are ticked, and dispatches **exactly one** click with no
   retry fallback.
-* **Eligibility re-check right before the click:** immediately before the guarded click a short
-  transaction runs in the E1 lock order (advisory lock → settings → ledger row →
-  `job_applications`). It re-checks both server gates, the settings (enabled, live, channel), the
-  score band including `manual_score`, role and company dedupe, and that this session still owns
-  the claim token. Anything but a clean pass (including a database error) means **no click**:
-  the outcome is `needs_manual` with reason `eligibility_changed`, and `send_attempted` stays set
-  if any non-GET request already left (uploads count).
+* **Eligibility re-check right before the click (plus armed route hold):** immediately before the
+  guarded click a short transaction runs in the E1 lock order (advisory lock → settings → ledger
+  row → `job_applications`) as an extra early stop. It re-checks both server gates, the settings
+  (enabled, live, channel), the score band including `manual_score`, role and company dedupe, and
+  that this session still owns the claim token. Anything but a clean pass (including a database
+  error) means **no click**: the outcome is `needs_manual` with reason `eligibility_changed`
+  (`first_request_rejected` stays `false`), and `send_attempted` stays set only if a request
+  already left. Even when this pre-click check passes, it never sets `post_allowed` or disarms the
+  route hold: the first possibly submitting request in `_route` still runs the eligibility hold.
 * **Confirmation detection:** the diff is computed only within the frame that held the form.
   Before the click, the form's parent and its ancestors are tagged; afterwards the region is the
   nearest tagged container that is still attached (the form's container when the form survives,

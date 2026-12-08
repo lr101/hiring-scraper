@@ -3326,8 +3326,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                     yield sess
 
         under1s_events = []
-        # 1: rcpt_deadline=100+30=130, 2: remaining=130-129.4=0.6s (< 1.0s!)
-        ticks_under1s = iter([100.0, 129.4])
+        # 1: rcpt_deadline=100+30=130, 2: pre-noop=129.2, 3: post-noop=129.3, 4: post-checkout=129.4 (0.6s < 1.0s!)
+        ticks_under1s = iter([100.0, 129.2, 129.3, 129.4])
 
         class Under1sSmtp:
             def __init__(self, *a, **kw): pass
@@ -3346,20 +3346,21 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 id_under1s, session_factory=RecordingFactory(), monotonic_fn=lambda: next(ticks_under1s),
             )
         self.assertEqual(outcome, 'ready')
-        self.assertEqual(under1s_events, ['rcpt', 'rset', 'quit'])
-        # Authorising transaction (SET LOCAL synchronous_commit) was NEVER started!
+        self.assertEqual(under1s_events, ['rcpt', 'noop', 'rset', 'quit'])
+        # Under 1 s after checkout -> rolled back before any SET LOCAL ran!
         self.assertFalse(any('synchronous_commit' in s for s in tx_sqls), tx_sqls)
+        self.assertFalse(any('transaction_timeout' in s for s in tx_sqls), tx_sqls)
         with self.factory() as session:
             r = session.get(AutoApplication, id_under1s)
             self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
 
         # 2. Normal run: NOOP runs BEFORE the tx bounded by remaining time, then transaction_timeout
-        #    (first!), lock_timeout & statement_timeout are set to the post-NOOP remaining ms (rounded down).
+        #    (first!), lock_timeout & statement_timeout are set to the post-checkout remaining ms (rounded down).
         id_bounded = make_ready_email('bounded')
         tx_sqls.clear()
         sock_timeouts: list[float | None] = []
-        # 1: rcpt_deadline=100+30=130, 2: pre-noop=118.0 (12.0s), 3: post-noop=117.4321? No, 118.5 (11500ms), 4: post-commit=119.0
-        ticks_bounded = iter([100.0, 118.0, 118.5, 119.0])
+        # 1: rcpt_deadline=130, 2: pre-noop=118.0 (12.0s), 3: post-noop=118.2, 4: post-checkout=118.5 (11500ms), 5: post-commit=119.0
+        ticks_bounded = iter([100.0, 118.0, 118.2, 118.5, 119.0])
 
         class FakeSock:
             def __init__(self):
@@ -3415,8 +3416,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         holder_tx = holder_sess.begin()
         self.addCleanup(lambda: (holder_tx.rollback() if holder_tx.is_active else None, holder_sess.close()))
         # Hold the advisory lock only AFTER Phase 1 succeeds (right inside rcpt()).
-        # 1: rcpt_deadline=100+30=130, 2: pre-noop=128.5 (1.5s), 3: post-noop=129.0 (1.0s -> 1000ms).
-        ticks_lockto = iter([100.0, 128.5, 129.0])
+        # 1: rcpt_deadline=130, 2: pre-noop=128.5 (1.5s), 3: post-noop=128.8, 4: post-checkout=129.0 (1.0s -> 1000ms).
+        ticks_lockto = iter([100.0, 128.5, 128.8, 129.0])
 
         class LockTimeoutSmtp:
             def __init__(self, *a, **kw): pass
@@ -3715,8 +3716,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                     sess.execute = spy_exec
                     yield sess
 
-        # remaining after noop = 130.0 - 117.4321 = 12.5679s -> rounded down to 12567ms.
-        ticks_order = iter([100.0, 117.0, 117.4321, 118.0])
+        # remaining after checkout = 130.0 - 117.4321 = 12.5679s -> rounded down to 12567ms.
+        ticks_order = iter([100.0, 117.0, 117.1, 117.4321, 118.0])
 
         class OkSmtp:
             def __init__(self, *a, **kw): pass
@@ -3789,8 +3790,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def data(self, raw): pg17_events.append('data'); return (250, b'OK')
             def quit(self): pg17_events.append('quit')
 
-        # rcpt_deadline = 100.0 + 0.45 = 100.45; pre-noop=100.05 (0.40s); post-noop=100.10 (0.35s -> 350ms).
-        ticks_pg17 = iter([100.0, 100.05, 100.10, 100.20])
+        # rcpt_deadline = 100.0 + 0.45 = 100.45; pre-noop=100.05; post-noop=100.08; post-checkout=100.10 (0.35s -> 350ms).
+        ticks_pg17 = iter([100.0, 100.05, 100.08, 100.10, 100.20])
         with patch.dict(os.environ, env, clear=False), \
                 patch.object(smtplib, 'SMTP', Pg17Smtp), \
                 patch.object(auto_apply, 'SMTP_RCPT_TO_COMMIT_MAX_SECONDS', 0.45), \
@@ -3831,7 +3832,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def data(self, raw): fence_events.append('data'); return (250, b'OK')
             def quit(self): fence_events.append('quit')
 
-        ticks_fence = iter([100.0, 102.0, 105.0, 131.0])
+        ticks_fence = iter([100.0, 102.0, 103.0, 105.0, 131.0])
         with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', FenceSmtp):
             outcome_f = auto_apply.execute_email_application(
                 id_post_fence, session_factory=TamperAfterCommitFactory(), monotonic_fn=lambda: next(ticks_fence),
@@ -4062,6 +4063,236 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertEqual((row.state, row.reason), ('needs_manual', 'eligibility_changed'))
             # Pre-click refusal (no click, no request) follows the zero-request path and clears send_attempted!
             self.assertFalse(row.send_attempted)
+
+    def test_r11_e1_budget_computed_after_connection_checkout_and_under_1s_rolls_back(self):
+        from contextlib import contextmanager
+
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.fictional-mail.invalid',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'applicant',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'test-password',
+            'RADIUS_APPLY_FROM': 'apply@fictional-mail.invalid',
+        }
+        self._enable_settings(enabled=True, mode='live', channels=['email'], daily_limit=20)
+
+        def make_ready_email(slug: str) -> int:
+            job_id = self._add_job(
+                company_name=f'{slug.title()} GmbH',
+                title='Systems Engineer',
+                url=f'https://{slug}.example.org/jobs/1',
+                score=75,
+                application_email=f'jobs@{slug}.invalid',
+            )
+            docs = self._add_ready_docs(job_id, language='de')
+            with self.factory.begin() as session:
+                row = AutoApplication(
+                    profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                    company_keys=[f'{slug}'], channel='email', target=f'jobs@{slug}.invalid',
+                    mode='live', state='ready', documents=docs,
+                )
+                session.add(row)
+                session.flush()
+                return row.id
+
+        class OkSmtp:
+            events: list[str] = []
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): self.events.append('rcpt'); return (250, b'OK')
+            def noop(self): self.events.append('noop'); return (250, b'OK')
+            def rset(self): self.events.append('rset'); return (250, b'OK')
+            def data(self, raw): self.events.append('data'); return (250, b'OK')
+            def quit(self): self.events.append('quit')
+
+        base_factory = self.factory
+
+        # 1. Slow DB connection checkout (advances clock by 22.5s inside session.connection()):
+        #    SET LOCAL MUST use the post-checkout remaining time (7.5s -> 7500ms), NOT pre-checkout (30s).
+        id_slow_checkout = make_ready_email('slowcheckout')
+        clock_now = [100.0]
+        tx_n = [0]
+        phase3_sqls: list[str] = []
+        OkSmtp.events = []
+
+        class SlowCheckoutFactory:
+            def __call__(self):
+                return base_factory()
+
+            @contextmanager
+            def begin(self):
+                tx_n[0] += 1
+                n = tx_n[0]
+                with base_factory.begin() as sess:
+                    if n == 2:
+                        orig_conn = sess.connection
+                        orig_exec = sess.execute
+
+                        def slow_conn(*a, **kw):
+                            conn = orig_conn(*a, **kw)
+                            clock_now[0] += 22.5  # Pool checkout took 22.5s!
+                            return conn
+
+                        def spy_exec(stmt, *a, **kw):
+                            phase3_sqls.append(str(stmt))
+                            return orig_exec(stmt, *a, **kw)
+
+                        sess.connection = slow_conn
+                        sess.execute = spy_exec
+                    yield sess
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', OkSmtp):
+            outcome1 = auto_apply.execute_email_application(
+                id_slow_checkout, session_factory=SlowCheckoutFactory(), monotonic_fn=lambda: clock_now[0],
+            )
+        self.assertEqual(outcome1, 'sent')
+        self.assertEqual(phase3_sqls[0], "SET LOCAL transaction_timeout = '7500ms'")
+        self.assertEqual(phase3_sqls[1], "SET LOCAL lock_timeout = '7500ms'")
+        self.assertEqual(phase3_sqls[2], "SET LOCAL statement_timeout = '7500ms'")
+        self.assertEqual(phase3_sqls[3], 'SET LOCAL synchronous_commit = on')
+
+        # 2. Checkout consumes 29.4s leaving 0.6s (< 1s): MUST roll back BEFORE any SET LOCAL,
+        #    never call DATA, send RSET + quit, retry with send_attempted=False.
+        id_checkout_expired = make_ready_email('checkoutexp')
+        clock_now2 = [200.0]
+        tx_n2 = [0]
+        phase3_sqls2: list[str] = []
+        rolled_back = [False]
+        OkSmtp.events = []
+
+        class ExhaustingCheckoutFactory:
+            def __call__(self):
+                return base_factory()
+
+            @contextmanager
+            def begin(self):
+                tx_n2[0] += 1
+                n = tx_n2[0]
+                try:
+                    with base_factory.begin() as sess:
+                        if n == 2:
+                            orig_conn = sess.connection
+                            orig_exec = sess.execute
+
+                            def slow_conn(*a, **kw):
+                                conn = orig_conn(*a, **kw)
+                                clock_now2[0] += 29.4  # Only 0.6s left after checkout!
+                                return conn
+
+                            def spy_exec(stmt, *a, **kw):
+                                phase3_sqls2.append(str(stmt))
+                                return orig_exec(stmt, *a, **kw)
+
+                            sess.connection = slow_conn
+                            sess.execute = spy_exec
+                        yield sess
+                except Exception:
+                    if n == 2:
+                        rolled_back[0] = True
+                    raise
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', OkSmtp):
+            outcome2 = auto_apply.execute_email_application(
+                id_checkout_expired, session_factory=ExhaustingCheckoutFactory(), monotonic_fn=lambda: clock_now2[0],
+            )
+        self.assertTrue(rolled_back[0])
+        self.assertEqual(phase3_sqls2, [])
+        self.assertEqual(outcome2, 'ready')
+        self.assertEqual(OkSmtp.events, ['rcpt', 'noop', 'rset', 'quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_checkout_expired)
+            self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
+
+    def test_r11_e2_noop_helper_checks_deadline_first_on_non_250_reply_and_exception(self):
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.fictional-mail.invalid',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'applicant',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'test-password',
+            'RADIUS_APPLY_FROM': 'apply@fictional-mail.invalid',
+        }
+        self._enable_settings(enabled=True, mode='live', channels=['email'], daily_limit=20)
+
+        class ReplySmtp:
+            def __init__(self, reply=None, exc=None):
+                self._reply = reply
+                self._exc = exc
+            def noop(self):
+                if self._exc is not None:
+                    raise self._exc
+                return self._reply
+
+        # 1. Non-250 reply (421) AFTER deadline passed -> MUST be 'timeout', NOT 'connect_failed'.
+        ticks_421_late = iter([100.0, 106.0])
+        with self.assertRaises(auto_apply._PreSendSmtpError) as ctx1:
+            auto_apply._smtp_noop_check(
+                ReplySmtp(reply=(421, b'Service closing')), deadline=105.0, monotonic_fn=lambda: next(ticks_421_late),
+            )
+        self.assertEqual((ctx1.exception.category, ctx1.exception.code), ('timeout', None))
+
+        # 2. Plain SMTPServerDisconnected (no TimeoutError cause) AFTER deadline passed -> MUST be 'timeout'.
+        ticks_exc_late = iter([100.0, 105.5])
+        with self.assertRaises(auto_apply._PreSendSmtpError) as ctx2:
+            auto_apply._smtp_noop_check(
+                ReplySmtp(exc=smtplib.SMTPServerDisconnected('server closed')),
+                deadline=105.0, monotonic_fn=lambda: next(ticks_exc_late),
+            )
+        self.assertEqual((ctx2.exception.category, ctx2.exception.code), ('timeout', None))
+
+        # 3. Control: non-250 reply (421) WITHIN deadline -> still 'connect_failed' (421).
+        ticks_421_ok = iter([100.0, 102.0])
+        with self.assertRaises(auto_apply._PreSendSmtpError) as ctx3:
+            auto_apply._smtp_noop_check(
+                ReplySmtp(reply=(421, b'Service busy')), deadline=105.0, monotonic_fn=lambda: next(ticks_421_ok),
+            )
+        self.assertEqual((ctx3.exception.category, ctx3.exception.code), ('connect_failed', 421))
+
+        # 4. End-to-end execute_email_application: NOOP returns 421 after rcpt_deadline -> smtp:timeout, send_attempted=False.
+        job_id = self._add_job(
+            company_name='NoopLate GmbH', title='Backend Engineer',
+            url='https://nooplate.example.org/jobs/1', score=75, application_email='jobs@nooplate.invalid',
+        )
+        docs = self._add_ready_docs(job_id, language='de')
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                company_keys=['nooplate'], channel='email', target='jobs@nooplate.invalid',
+                mode='live', state='ready', documents=docs,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+
+        events: list[str] = []
+
+        class Late421Smtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): events.append('rcpt'); return (250, b'OK')
+            def noop(self): events.append('noop'); return (421, b'Idle timeout')
+            def rset(self): events.append('rset'); return (250, b'OK')
+            def data(self, raw): events.append('data'); return (250, b'OK')
+            def quit(self): events.append('quit')
+
+        # 1: rcpt_deadline=130, 2: pre-noop=125.0, 3: post-noop=131.0 (passed!)
+        ticks_e2e = iter([100.0, 125.0, 131.0])
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', Late421Smtp):
+            outcome = auto_apply.execute_email_application(
+                ledger_id, session_factory=self.factory, monotonic_fn=lambda: next(ticks_e2e),
+            )
+        self.assertEqual(outcome, 'ready')
+        self.assertEqual(events, ['rcpt', 'noop', 'rset', 'quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, ledger_id)
+            self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
 
 
 if __name__ == '__main__':

@@ -2106,8 +2106,13 @@ def _smtp_noop_check(
     deadline: float | None = None,
     monotonic_fn=None,
 ) -> None:
-    """Round 8 (4) + Round 9 (R8-4a) + Round 10 (R9-E2): run NOOP before the authorising transaction,
-    bounded by a socket timeout and an absolute monotonic deadline."""
+    """Round 8 (4) + Round 9 (R8-4a) + Round 11 (R9-E2): run NOOP before the authorising transaction,
+    bounded by a socket timeout and an absolute monotonic deadline.
+
+    After the reply arrives or an exception is raised, the deadline is checked first: once passed,
+    the result is ``timeout`` regardless of the reply or exception. Only within the deadline is a
+    non-250 reply classified as ``connect_failed``.
+    """
     mono = monotonic_fn or time.monotonic
     effective_timeout = timeout
     if deadline is not None:
@@ -2129,6 +2134,8 @@ def _smtp_noop_check(
     try:
         code, _resp = server.noop()
     except Exception as error:  # noqa: BLE001
+        if deadline is not None and mono() >= deadline:
+            raise _PreSendSmtpError('timeout', None) from error
         cat, err_code = classify_smtp_error(error)
         raise _PreSendSmtpError(cat, err_code) from error
     finally:
@@ -2137,7 +2144,7 @@ def _smtp_noop_check(
                 sock.settimeout(prev_timeout)
             except Exception:  # noqa: BLE001
                 pass
-    if deadline is not None and mono() > deadline:
+    if deadline is not None and mono() >= deadline:
         raise _PreSendSmtpError('timeout', None)
     if code != 250:
         raise _PreSendSmtpError('connect_failed', code)
@@ -2311,18 +2318,19 @@ def execute_email_application(
 ) -> str:
     """Execute one ready email ledger row; dry_run never calls SMTP, live commits ``sending`` + lease first.
 
-    Round 8 (4) + Round 10 (R9-E1/R9-E2): before the authorising transaction opens, the message is
-    serialised to bytes (``policy=SMTP``), the SMTP connection is opened/authenticated, ``MAIL FROM``
-    and ``RCPT TO`` run with their reply codes checked, and ``NOOP`` runs outside the DB lock
-    bounded absolutely by the 30 s RCPT deadline (setting the socket timeout and checking
-    ``monotonic() <= deadline`` afterwards; ``SMTPServerDisconnected`` caused by a timeout classifies
-    as ``timeout``). The authorising transaction sets ``SET LOCAL transaction_timeout`` as its first
-    statement (rounded down in ms, with ``lock_timeout`` and ``statement_timeout`` at the same value;
-    SQLSTATE ``25P04`` maps like ``55P03``/``57014``). After commit, the wall clock is re-checked
-    before ``DATA``; if the deadline has passed, ``DATA`` is not called, SMTP is closed, and a
-    claim-fenced write reverts the row to ``ready`` with ``send_attempted=False``. After commit, the
-    only network call is ``server.data(bytes)``; any error once ``data()`` has started marks
-    ``uncertain``.
+    Round 8 (4) + Round 10 + Round 11 (R9-E1/R9-E2): before the authorising transaction opens, the
+    message is serialised to bytes (``policy=SMTP``), the SMTP connection is opened/authenticated,
+    ``MAIL FROM`` and ``RCPT TO`` run with their reply codes checked, and ``_smtp_noop_check`` runs
+    outside the DB lock with the absolute 30 s RCPT deadline and clock passed in (checking the
+    deadline first after reply or exception so any expiry classifies as ``timeout``). The authorising
+    transaction checks out its DB connection first, then immediately before the first ``SET LOCAL``
+    computes the remaining time (rolling back and taking the timeout path if under 1 s) and executes
+    ``SET LOCAL transaction_timeout`` as its first statement (rounded down in ms, with
+    ``lock_timeout`` and ``statement_timeout`` at the same value; SQLSTATE ``25P04`` maps like
+    ``55P03``/``57014``). After commit, the wall clock is re-checked before ``DATA``; if the deadline
+    has passed, ``DATA`` is not called, SMTP is closed, and a claim-fenced write reverts the row to
+    ``ready`` with ``send_attempted=False``. After commit, the only network call is
+    ``server.data(bytes)``; any error once ``data()`` has started marks ``uncertain``.
     """
     factory = session_factory or SessionLocal
     mono = monotonic_fn or time.monotonic
@@ -2416,23 +2424,12 @@ def execute_email_application(
             server = None
             return _record_pre_auth_email_failure(factory, ledger_id, error)
 
-    # Round 9 (R8-4a) + Round 10 (R9-E1, R9-E2):
-    # Run NOOP BEFORE opening the authorising transaction, bounded absolutely by rcpt_deadline.
-    # Then compute one rounded-down ms deadline for the entire authorising transaction.
-    db_timeout_ms: int | None = None
+    # Round 9 (R8-4a) + Round 11 (R9-E2):
+    # Run NOOP BEFORE opening the authorising transaction, passing the absolute deadline and clock
+    # into _smtp_noop_check so any post-deadline reply or exception classifies as timeout.
     if smtp_send_fn is None and rcpt_deadline is not None:
         try:
-            noop_remaining = rcpt_deadline - mono()
-            if noop_remaining < SMTP_RCPT_MIN_REMAINING_SECONDS:
-                raise _PreSendSmtpError('timeout', None)
-            _smtp_noop_check(server, timeout=noop_remaining)
-            after_noop = mono()
-            if after_noop > rcpt_deadline:
-                raise _PreSendSmtpError('timeout', None)
-            tx_remaining = rcpt_deadline - after_noop
-            if tx_remaining < SMTP_RCPT_MIN_REMAINING_SECONDS:
-                raise _PreSendSmtpError('timeout', None)
-            db_timeout_ms = max(1, math.floor(tx_remaining * 1000))
+            _smtp_noop_check(server, deadline=rcpt_deadline, monotonic_fn=mono)
         except Exception as error:  # noqa: BLE001
             _smtp_rset(server)
             _smtp_close(server)
@@ -2442,10 +2439,18 @@ def execute_email_application(
     rset_before_close = False
     data_started = False
     try:
-        # Phase 3: authorising transaction (transaction_timeout first, synchronous_commit = on) right before DATA.
-        # Round 9 (R8-4b) + Round 10 (R9-E1): the transaction commit/exit is covered by the pre-DATA handler.
+        # Phase 3: authorising transaction (checkout first, then budget + transaction_timeout,
+        # synchronous_commit = on) right before DATA.
+        # Round 9 (R8-4b) + Round 11 (R9-E1): compute the remaining budget AFTER connection
+        # checkout and immediately before the first SET LOCAL; under 1 s rolls back and times out.
         with factory.begin() as session:
-            if db_timeout_ms is not None:
+            if smtp_send_fn is None and rcpt_deadline is not None:
+                session.connection()
+                tx_remaining = rcpt_deadline - mono()
+                if tx_remaining < SMTP_RCPT_MIN_REMAINING_SECONDS:
+                    rset_before_close = True
+                    raise _PreSendSmtpError('timeout', None)
+                db_timeout_ms = max(1, math.floor(tx_remaining * 1000))
                 session.execute(text(f"SET LOCAL transaction_timeout = '{db_timeout_ms}ms'"))
                 session.execute(text(f"SET LOCAL lock_timeout = '{db_timeout_ms}ms'"))
                 session.execute(text(f"SET LOCAL statement_timeout = '{db_timeout_ms}ms'"))

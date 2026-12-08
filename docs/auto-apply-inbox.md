@@ -81,9 +81,9 @@ updated_at`.
   (`needs_review_reason = 'duplicate_message_id'`, never auto-applied).
 * **No attachment or forwarded-message leakage:** the MIME walk skips the entire subtree of
   any attachment, `message/rfc822`, `message/global`, `text/rfc822-headers`,
-  `message/global-headers`, `message/delivery-status`, and non-first parts of
-  `multipart/report`. For DSNs, only allowlisted fields (`Action`, `Status`,
-  `Final-Recipient`, and the original `Message-ID`) are extracted. The 600-character snippet
+  `message/global-headers`, `message/delivery-status`, `message/global-delivery-status`, and
+  non-first parts of `multipart/report`. For DSNs, only allowlisted fields (`Action`, `Status`,
+  `Final-Recipient`, and the returned original's `Message-ID`) are extracted. The 600-character snippet
   and the classification text come only from the top-level body: `text/plain` is preferred
   inside `multipart/alternative`; otherwise the first body part is used, HTML included. A root
   part that is an attachment has no text. HTML quote containers are removed before text
@@ -104,45 +104,51 @@ updated_at`.
 ## Matching tiers (automatic effects only on strong identity)
 
 * **Strong (eligible for automatic effects):**
-  1. **Exact bounce DSN:** `multipart/report; report-type=delivery-status`. Each
-     per-recipient block is judged on its own: exactly one `Action: failed`, exactly one
-     `Status` matching `5.x.x`, and exactly one `Final-Recipient: rfc822; <address>`. The
-     `Final-Recipient` must be `rfc822;` followed by one addr-spec (angle brackets, if any,
-     balanced) and `Original-Message-ID` exactly one `<…>` token. The fields are unfolded
-     first, so a folded second ID, a second `<…>`, any extra token or trailing text is part of
-     the field. Returned original headers (`text/rfc822-headers`, `message/rfc822`,
-     `message/global-headers`, `message/global`) are sliced directly from the original raw MIME
-     body bytes between the part's header block and its boundary (never re-serialising an
-     already-parsed part). The raw multipart splitter **requires the closing `--boundary--`
-     delimiter**, and any `CloseBoundaryNotFoundDefect` (or other multipart defect) on the parsed
-     message or its nested multiparts makes the report malformed with no automatic effect.
-     Exactly zero or one `Content-Transfer-Encoding` header with a non-empty,
-     known value (`7bit`, `8bit`, `binary`, `base64`, `quoted-printable`, case-insensitive and
-     whitespace-trimmed) is accepted; any duplicate, empty, or unknown CTE makes the report
-     malformed. The raw body bytes are decoded by that CTE and their inner headers parsed with
-     `policy=compat32` (`headersonly=True`): any `compat32` header defect (such as
-     `MissingHeaderBodySeparatorDefect` or `InvalidHeaderDefect`), decoding failure, or unparseable
-     header block makes the report malformed so it has no effect. **Whenever a returned part
-     exists, it must yield exactly one `Message-ID`** (zero, empty, malformed, or two or more
-     `Message-ID` headers make the report malformed — Radius never falls back to the
-     `message/delivery-status` `Original-Message-ID` when a returned part is present). Anything
-     other than one `<…>` token is malformed:
-     the whole report then has no effect, and the value is fingerprinted as-is (sanitised). The
-     report must name exactly one original `Message-ID`, and the tuple
-     `(original Message-ID, Final-Recipient)` must match one live email ledger row's
+  1. **Exact bounce DSN (standard 3-part RFC 3464 shape only):** only standard 3-part DSNs bounce
+     automatically. A report is accepted for automatic effects only when **all** of these hold:
+     * Top level is `multipart/report` with `report-type=delivery-status` (case-insensitive) and a
+       closing `--boundary--` delimiter, with no header or multipart defects.
+     * There are **exactly 3** top-level parts in order:
+       1. `text/*`
+       2. `message/delivery-status` or `message/global-delivery-status`
+       3. a returned original (`message/rfc822`, `text/rfc822-headers`, `message/global`, or
+          `message/global-headers`)
+     * Each per-recipient block in part 2 is judged on its own (unfolded first): exactly one
+       `Action: failed`, exactly one `Status` matching `5.x.x`, and exactly one `Final-Recipient`
+       matching `rfc822;` plus one addr-spec (balanced angle brackets if present).
+     * Part 3 is sliced directly from the original raw MIME body bytes between its header block and
+       its boundary (never re-serialising an already-parsed part). Exactly zero or one
+       `Content-Transfer-Encoding` header with a non-empty, known value (`7bit`, `8bit`, `binary`,
+       `base64`, `quoted-printable`, case-insensitive and whitespace-trimmed) is accepted.
+       * For `message/rfc822` / `message/global`, the decoded bytes are parsed as a **full
+         message** (`headersonly=False`, `policy=compat32`) and rejected on **any** parse defect in
+         the message or its nested parts (including a missing inner closing boundary).
+       * For `text/rfc822-headers` / `message/global-headers`, the decoded bytes are parsed
+         headers-only (`policy=compat32`) and rejected on any header defect or trailing body.
+     * Part 3 yields **exactly one** `Message-ID` header whose unfolded value is a single `<…>`
+       token; that is the **only** ID used for matching (there is no `Original-Message-ID`
+       fallback in `message/delivery-status`).
+     * No traversal or scan limit (parts, depth, or bytes) is reached; hitting any limit fails
+       closed as malformed.
+     Anything else (2-part DSNs, 4-part DSNs, wrong part types/order, defects, scan-limit hits) is
+     malformed and has no automatic effect (the existing review/needs-manual path for unknown mail
+     still applies), with its malformed marker fingerprinted so distinct reports stay distinct. The
+     tuple `(original Message-ID, Final-Recipient)` must match one live email ledger row's
      `(message_id, target)`: the Message-ID exactly (only angle brackets stripped, case kept),
      the address case-insensitively. The tuple is checked again under the ledger lock when the
      bounce is applied, including a manual assignment (`409` if it does not match).
   2. **Reply chain:** `In-Reply-To` and `References` are read from the **raw undecoded**
      `compat32` header values (no RFC 2047 decoding; decoded values are used for display headers
-     only) before stripping RFC 5322 comments (nested parentheses and backslash quoted pairs) and
-     quoted strings and extracting `<…>` Message-ID tokens; IDs inside comments or quoted strings
-     (or encoded with RFC 2047) are ignored. Every parent ID outside
-     comments across *all* `In-Reply-To` and `References` headers is checked against live ledger
-     rows' `Message-ID` values, compared exactly (Message-IDs are case-sensitive; only surrounding
-     whitespace and angle brackets are normalised). If all parent IDs across both headers map to
-     **exactly one** live ledger row, that row is a strong match; if they map to several different
-     ledger rows, the mail is flagged as a conflict (`reference_conflict`) and routed to review.
+     only). Every RFC 2047 encoded word (`=?charset?enc?text?=`, and any unterminated `=?…` to the
+     end of its line) is treated as **opaque** and replaced with a space **before** stripping RFC
+     5322 comments (nested parentheses and backslash quoted pairs) and quoted strings and
+     extracting `<…>` Message-ID tokens. IDs or punctuation inside encoded words, comments, or
+     quoted strings are ignored. Every parent ID outside comments across *all* `In-Reply-To` and
+     `References` headers is checked against live ledger rows' `Message-ID` values, compared
+     exactly (Message-IDs are case-sensitive; only surrounding whitespace and angle brackets are
+     normalised). If all parent IDs across both headers map to **exactly one** live ledger row,
+     that row is a strong match; if they map to several different ledger rows, the mail is flagged
+     as a conflict (`reference_conflict`) and routed to review.
   3. **Employer domain:** the sender's registrable domain (Public Suffix List with private
      suffixes, from the pinned `publicsuffixlist` package and its bundled list; no network fetch,
      so `acme.github.io` and `other.github.io` are different senders) equals the reservation target

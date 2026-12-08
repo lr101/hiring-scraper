@@ -35,7 +35,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit
 
 from hiring_scraper.auto_apply_sheet import canonicalize_host, is_linkedin_url
 from hiring_scraper.auto_apply_sheet import registrable_domain as sheet_registrable_domain
@@ -661,32 +661,6 @@ def same_origin(url_a: str | None, url_b: str | None) -> bool:
     return bool(a[0] and a[1]) and a == b
 
 
-def canonical_network_url(url: str | None) -> str:
-    """R9-F3: canonical network URL (fragment stripped, scheme/host lowercased, default port omitted)."""
-    raw = str(url or '').strip()
-    if not raw:
-        return ''
-    try:
-        parts = urlsplit(raw)
-    except ValueError:
-        return raw
-    scheme = (parts.scheme or '').casefold()
-    if scheme not in _DEFAULT_PORTS:
-        return urlunsplit((scheme, parts.netloc, parts.path, parts.query, ''))
-    host = canonicalize_host(parts.hostname)
-    if not host:
-        return ''
-    try:
-        port = parts.port
-    except ValueError:
-        port = None
-    default_port = _DEFAULT_PORTS.get(scheme)
-    host_part = f'[{host}]' if ':' in host else host
-    netloc = host_part if (port is None or port == default_port) else f'{host_part}:{port}'
-    path = parts.path or '/'
-    return urlunsplit((scheme, netloc, path, parts.query, ''))
-
-
 def post_destination_allowed(url: str | None, reserved_url: str | None) -> bool:
     """Round 5 (2.1): a live non-GET request (or one with a body) may only go to the reserved destination:
     the exact reserved host, or its registrable domain when it is not a multi-tenant ATS."""
@@ -1040,8 +1014,13 @@ class ApplySession:
         self._pending_get_form_urls: list[tuple[str, tuple[str, str, int, str], float]] = []
         self._dry_run_get_form_blocked = False
         self._get_form_submissions = 0
-        self._initial_navigation_seen = False
-        self._pending_initial_redirect_url: str | None = None
+        # Round 11 (R9-F3): initial load is sequence-based (first main-frame doc request and its
+        # redirect chain up to the first committed response), not URL-based.
+        self._initial_load_started = False
+        self._initial_load_done = False
+        self._initial_load_redirect_pending = False
+        self._initial_load_hops = 0
+        self._initial_load_request_ids: set[int] = set()
         self._check_claim = check_claim
         self._claim_lost = False
         self._on_before_submit = on_before_submit
@@ -1101,6 +1080,17 @@ class ApplySession:
     def _can_live_post(self) -> bool:
         return self.autonomous and self.autonomous_mode == 'live' and self._authorised
 
+    def _is_terminal_or_closing(self) -> bool:
+        """Round 11 (R9-F2b): True once the session is terminal or closing."""
+        return bool(
+            self._closing.is_set()
+            or self._egress_blocked
+            or self._post_gate_failed
+            or self._claim_lost
+            or self.autonomous_outcome is not None
+            or getattr(self, '_finished', False)
+        )
+
     @staticmethod
     def _url_origin_path(url: str) -> tuple[str, str, int, str]:
         parsed = urlsplit(str(url or ''))
@@ -1112,10 +1102,10 @@ class ApplySession:
     def _consume_pending_get_form_url(self, url: str) -> bool:
         now = time.monotonic()
         self._pending_get_form_urls = [entry for entry in self._pending_get_form_urls if entry[2] >= now]
-        canon_url = canonical_network_url(url)
-        target_origin_path = self._url_origin_path(url)
+        raw_url = str(url or '')
+        target_origin_path = self._url_origin_path(raw_url)
         for index, (full_url, origin_path, _expires) in enumerate(self._pending_get_form_urls):
-            if canon_url == canonical_network_url(full_url) or target_origin_path == origin_path:
+            if raw_url == full_url or target_origin_path == origin_path:
                 self._pending_get_form_urls.pop(index)
                 return True
         return False
@@ -1136,40 +1126,120 @@ class ApplySession:
         return still_eligible is True
 
     async def _acquire_live_submission_slot(self, url: str = '', *, is_get_submit: bool = False) -> bool:
-        """Round 8 (6) + Round 10 (R9-F2): enforce one possibly-submitting request per live session.
+        """Round 8 (6) + Round 10 (R9-F2) + Round 11 (R9-F2b, R9-F2c): enforce one possibly-submitting
+        request per live session.
 
-        The first possibly-submitting request pauses behind the eligibility hold and consumes
-        ``submission_consumed`` before it is forwarded. Any later possibly-submitting request
-        is aborted and ends the session (``uncertain`` if the first may have reached the server,
-        otherwise ``needs_manual``).
+        The route hold is always armed: the first possibly-submitting request ALWAYS pauses behind
+        the eligibility hold (even when the pre-click check already passed) and re-checks stop flags
+        after the await before consuming ``submission_consumed``. Any later possibly-submitting
+        request is aborted and ends the session (``uncertain``).
         """
-        if not self._can_live_post():
+        if not self._can_live_post() or self._is_terminal_or_closing():
             return False
         loop = asyncio.get_running_loop()
         if self._post_gate_lock is None or self._post_gate_lock_loop is not loop:
             self._post_gate_lock = asyncio.Lock()
             self._post_gate_lock_loop = loop
         async with self._post_gate_lock:
-            if self._post_gate_failed:
+            if self._is_terminal_or_closing():
                 return False
             if self.submission_consumed:
                 self._stop_session('submission_already_consumed', url)
                 return False
-            if self._egress_blocked:
+            passed = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
+            # Round 11 (R9-F2b): re-check stop flags after the await before consuming the slot.
+            if self._is_terminal_or_closing():
                 return False
-            if self._post_mode != 'post_allowed':
-                passed = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
-                if not passed:
-                    self._post_gate_failed = True
-                    self.first_request_rejected = True
-                    self._stop_session('eligibility_changed')
-                    return False
-                self._post_mode = 'post_allowed'
+            if not passed:
+                self._post_gate_failed = True
+                self.first_request_rejected = True
+                self._stop_session('eligibility_changed')
+                return False
+            self._post_mode = 'post_allowed'
             self.submission_consumed = True
             self.non_get_requests += 1
             if is_get_submit:
                 self._get_form_submissions += 1
             return True
+
+    @staticmethod
+    def _classify_autonomous_request(
+        *,
+        method: str,
+        has_body: bool,
+        is_main_doc: bool,
+        is_initial_nav: bool,
+        is_get_form: bool = False,
+    ) -> tuple[bool, bool]:
+        """Round 11 (R9-F1, R9-F2a): single classifier for direct requests and redirect hops.
+
+        Returns ``(possibly_submitting, is_get_nav_submit)``.
+        * Any non-GET request or request with a body is possibly submitting.
+        * Any GET-form submission is possibly submitting.
+        * After the initial load, every main-frame document navigation (with or without a query
+          string, including reloads, history navigations and redirect hops) is possibly submitting.
+        """
+        is_non_get = (method != 'GET') or has_body
+        is_later_main_nav = (not is_non_get) and is_main_doc and not is_initial_nav
+        possibly_submitting = is_non_get or is_get_form or is_later_main_nav
+        is_get_nav_submit = is_get_form or is_later_main_nav
+        return possibly_submitting, is_get_nav_submit
+
+    async def _gate_autonomous_possibly_submitting(
+        self,
+        route,
+        *,
+        url: str,
+        is_get_nav_submit: bool,
+        is_get_form: bool = False,
+        request=None,
+    ) -> bool:
+        """Round 11 (R9-F1, R9-F2a/b/c): unified dry-run and live gate for direct requests and hops."""
+        if self._is_terminal_or_closing():
+            await route.abort('blockedbyclient')
+            return False
+        if not self._can_live_post():
+            if is_get_form:
+                self._dry_run_get_form_blocked = True
+                self._log_guard('dry_run_get_form_blocked', url)
+                await route.abort('blockedbyclient')
+                await self._end_dry_run_get_form(reason='would submit (GET form)')
+                return False
+            if is_get_nav_submit:
+                self._dry_run_get_form_blocked = True
+                self._log_guard('dry_run_get_nav_blocked', url)
+                await route.abort('blockedbyclient')
+                await self._end_dry_run_get_form(reason='would submit (GET navigation)')
+                return False
+            if request is None or self._is_attributable_dry_run_post(request):
+                self._dry_run_step_blocked_post = True
+                self._log_guard('dry_run_step_blocked_post', url)
+            else:
+                self._dry_run_blocked_other += 1
+                self._log_guard('dry_run_blocked_other', url)
+            await route.abort('blockedbyclient')
+            return False
+        if not post_destination_allowed(url, self.start_url):
+            self._live_blocked_other += 1
+            await route.abort('blockedbyclient')
+            self._stop_session('off_destination_submit', url)
+            return False
+        if self.submission_consumed:
+            await route.abort('blockedbyclient')
+            self._stop_session('submission_already_consumed', url)
+            return False
+        if (request is not None and self._agent_active and request.is_navigation_request()
+                and time.monotonic() > self._post_allowed_until):
+            self._log_guard('scripted_submit_blocked', url)
+            await route.abort('blockedbyclient')
+            return False
+        if not await self._acquire_live_submission_slot(url, is_get_submit=is_get_nav_submit):
+            await route.abort('blockedbyclient')
+            return False
+        if self._is_terminal_or_closing():
+            await route.abort('blockedbyclient')
+            return False
+        return True
 
     async def _end_dry_run_get_form(self, reason: str = 'would submit (GET form)') -> dict:
         self._finished = True
@@ -1213,7 +1283,7 @@ class ApplySession:
             self._log_guard('dry_run_get_form_blocked', dest)
             await self._end_dry_run_get_form()
             return False
-        if self._post_gate_failed or self._egress_blocked or self._closing.is_set():
+        if self._is_terminal_or_closing():
             return False
         now = time.monotonic()
         self._pending_get_form_urls = [entry for entry in self._pending_get_form_urls if entry[2] >= now]
@@ -1521,19 +1591,18 @@ class ApplySession:
         is_initial_nav: bool = False,
         is_main_doc: bool = False,
     ) -> None:
-        """C1 + round 5 (2.2/2.3) + round 7 (2) + round 10 (R9-F1/F2/F3): fetch with max_redirects=0
-        and re-classify and gate every hop before fetching it.
+        """C1 + round 5 (2.2/2.3) + round 7 (2) + round 11 (R9-F1/F2/F3): fetch with max_redirects=0,
+        re-checking stop flags before every hop fetch and classifying every hop through the same
+        ``_classify_autonomous_request`` / ``_gate_autonomous_possibly_submitting`` path as ``_route``.
 
         * Subresources (any non-document request) whose redirect hop changes origin are aborted so
           the resource does not load; same-origin hops are followed with the per-hop check.
-        * Plain GET document navigations keep the synthetic HTML redirect so Chromium issues a fresh
-          navigation with its own cookies; cross-origin hops suppress ``Referer``.
+        * Plain GET document navigations during the initial load keep the synthetic HTML redirect
+          so Chromium issues the next hop as a fresh navigation with its own cookies; cross-origin
+          hops suppress ``Referer``.
         * ``sensitive`` requests (non-GET, a body, or credentials) are never rewritten into a
           synthetic redirect page: a same-origin 3xx is followed here with the hop check, a
           cross-origin 3xx is aborted and ends the session.
-        * Every hop is classified as possibly submitting (non-GET/body, or post-initial main-frame
-          document navigation with a query string) before checking the reserved destination and the
-          one-submission allowance (``submission_consumed``).
         * Never forward ``Referer``, ``Authorization`` or ``Cookie`` headers from the original
           request to a different origin. Responses over 10 MB are aborted.
         """
@@ -1546,150 +1615,164 @@ class ApplySession:
         is_nav = bool(request.is_navigation_request())
         is_document = is_nav and (not rtype or rtype == 'document')
 
-        for hop in range(_MAX_AUTONOMOUS_REDIRECT_HOPS):
-            try:
-                if hop == 0:
-                    resp = await route.fetch(max_redirects=0)
-                else:
-                    fetch_kwargs: dict[str, object] = {
-                        'url': current_url,
-                        'max_redirects': 0,
-                        'method': current_method,
-                    }
-                    if current_method == 'GET' and not current_has_body:
-                        fetch_kwargs['post_data'] = b''
-                    if not same_origin(current_url, original_url):
-                        # Round 7 (2): build cross-origin hop headers fresh — never forward
-                        # Referer, Authorization, Proxy-Authorization or Cookie.
-                        orig_headers = dict(getattr(request, 'headers', None) or {})
-                        fetch_kwargs['headers'] = {
-                            str(key).lower(): value
-                            for key, value in orig_headers.items()
-                            if str(key).casefold() in _SAFE_CROSS_ORIGIN_HOP_HEADERS
+        try:
+            for hop in range(_MAX_AUTONOMOUS_REDIRECT_HOPS):
+                # Round 11 (R9-F2b): re-check stop flags before each fetch / redirect-hop fetch.
+                if self._is_terminal_or_closing():
+                    await route.abort('blockedbyclient')
+                    return
+                try:
+                    if hop == 0:
+                        resp = await route.fetch(max_redirects=0)
+                    else:
+                        fetch_kwargs: dict[str, object] = {
+                            'url': current_url,
+                            'max_redirects': 0,
+                            'method': current_method,
                         }
-                    resp = await route.fetch(**fetch_kwargs)
-            except Exception:  # noqa: BLE001
-                try:
-                    await route.abort('failed')
+                        if current_method == 'GET' and not current_has_body:
+                            fetch_kwargs['post_data'] = b''
+                        if not same_origin(current_url, original_url):
+                            # Round 7 (2): build cross-origin hop headers fresh — never forward
+                            # Referer, Authorization, Proxy-Authorization or Cookie.
+                            orig_headers = dict(getattr(request, 'headers', None) or {})
+                            fetch_kwargs['headers'] = {
+                                str(key).lower(): value
+                                for key, value in orig_headers.items()
+                                if str(key).casefold() in _SAFE_CROSS_ORIGIN_HOP_HEADERS
+                            }
+                        resp = await route.fetch(**fetch_kwargs)
                 except Exception:  # noqa: BLE001
-                    pass
-                return
-
-            try:
-                status = int(getattr(resp, 'status', 200))
-                headers = getattr(resp, 'headers', None) or {}
-                if self._response_too_large(headers):
-                    self._log_guard('response_too_large', current_url)
-                    await route.abort('blockedbyclient')
-                    return
-                location = headers.get('location') or headers.get('Location')
-                if 300 <= status < 400 and location:
-                    next_url = urljoin(current_url, str(location).strip())
-                    if not public_url(next_url):
-                        reason = 'linkedin' if is_linkedin_url(next_url) else 'private_host'
-                        await route.abort('blockedbyclient')
-                        self._trip_egress_block(reason, next_url)
-                        return
-                    next_hit = await self._check_autonomous_url(next_url)
-                    if next_hit is not None:
-                        await route.abort('blockedbyclient')
-                        self._trip_egress_block(next_hit, next_url)
-                        return
-                    cross_origin = not same_origin(next_url, current_url)
-                    if sensitive and cross_origin:
-                        # Round 5 (2.2): never carry a body or credentials across origins.
-                        await route.abort('blockedbyclient')
-                        self._stop_session('cross_origin_redirect', next_url)
-                        return
-                    if not is_document and cross_origin:
-                        # Round 7 (2): abort any subresource redirect that changes origin.
-                        self._log_guard('cross_origin_subresource_redirect', next_url)
-                        await route.abort('blockedbyclient')
-                        return
-                    next_method = current_method if status in (307, 308) else 'GET'
-                    next_has_body = current_has_body if status in (307, 308) else False
-                    # Round 10 (R9-F1, R9-F2): classify each hop as possibly submitting BEFORE
-                    # checking reserved destination and one-submission allowance.
-                    hop_is_non_get = (next_method != 'GET') or next_has_body
-                    hop_is_query_nav = (
-                        not hop_is_non_get
-                        and is_main_doc
-                        and not is_initial_nav
-                        and bool(urlsplit(next_url).query)
-                    )
-                    if hop_is_non_get or hop_is_query_nav:
-                        if not self._can_live_post():
-                            if hop_is_query_nav:
-                                self._dry_run_get_form_blocked = True
-                                self._log_guard('dry_run_get_nav_blocked', next_url)
-                                await route.abort('blockedbyclient')
-                                await self._end_dry_run_get_form(reason='would submit (GET navigation)')
-                                return
-                            self._dry_run_step_blocked_post = True
-                            self._log_guard('dry_run_step_blocked_post', next_url)
-                            await route.abort('blockedbyclient')
-                            return
-                        if not post_destination_allowed(next_url, self.start_url):
-                            self._live_blocked_other += 1
-                            await route.abort('blockedbyclient')
-                            self._stop_session('off_destination_submit', next_url)
-                            return
-                        if not await self._acquire_live_submission_slot(next_url, is_get_submit=hop_is_query_nav):
-                            await route.abort('blockedbyclient')
-                            return
-                        sensitive = True
-                    if is_document and next_method == 'GET' and not sensitive:
-                        # Fulfill as an HTML redirect preserving Set-Cookie so Chromium issues
-                        # the next hop as a fresh navigation that re-enters _route and updates page.url.
-                        fwd_headers = _extract_set_cookie_headers(resp)
-                        fwd_headers['content-type'] = 'text/html; charset=utf-8'
-                        safe_js_url = json.dumps(next_url).replace('<', '\\u003c')
-                        safe_meta_url = (
-                            next_url.replace('&', '&amp;').replace('"', '&quot;').replace('<', '&lt;')
-                        )
-                        referrer_meta = '<meta name="referrer" content="no-referrer">' if cross_origin else ''
-                        body = (
-                            '<!doctype html><html><head>'
-                            '<meta name="radius-redirect" content="1">'
-                            f'{referrer_meta}'
-                            f'<noscript><meta http-equiv="refresh" content="0;url={safe_meta_url}"></noscript>'
-                            '</head><body>'
-                            f'<script>window.location.replace({safe_js_url});</script>'
-                            '</body></html>'
-                        )
-                        if is_initial_nav:
-                            self._pending_initial_redirect_url = canonical_network_url(next_url)
-                        await route.fulfill(status=200, headers=fwd_headers, body=body)
-                        return
-                    current_url = next_url
-                    current_method = next_method
-                    current_has_body = next_has_body
-                    continue
-
-                try:
-                    body = await resp.body()
-                except Exception:  # noqa: BLE001
-                    body = b''
-                if len(body or b'') > _MAX_AUTONOMOUS_RESPONSE_BYTES:
-                    self._log_guard('response_too_large', current_url)
-                    await route.abort('blockedbyclient')
-                    return
-                await route.fulfill(response=resp)
-                return
-            finally:
-                dispose = getattr(resp, 'dispose', None)
-                if callable(dispose):
                     try:
-                        await dispose()
+                        await route.abort('failed')
                     except Exception:  # noqa: BLE001
                         pass
+                    return
 
-        self._log_guard('too_many_redirects', current_url)
-        await route.abort('blockedbyclient')
+                try:
+                    if self._is_terminal_or_closing():
+                        await route.abort('blockedbyclient')
+                        return
+                    status = int(getattr(resp, 'status', 200))
+                    headers = getattr(resp, 'headers', None) or {}
+                    if self._response_too_large(headers):
+                        self._log_guard('response_too_large', current_url)
+                        await route.abort('blockedbyclient')
+                        return
+                    location = headers.get('location') or headers.get('Location')
+                    if 300 <= status < 400 and location:
+                        next_url = urljoin(current_url, str(location).strip())
+                        if not public_url(next_url):
+                            reason = 'linkedin' if is_linkedin_url(next_url) else 'private_host'
+                            await route.abort('blockedbyclient')
+                            self._trip_egress_block(reason, next_url)
+                            return
+                        next_hit = await self._check_autonomous_url(next_url)
+                        if self._is_terminal_or_closing():
+                            await route.abort('blockedbyclient')
+                            return
+                        if next_hit is not None:
+                            await route.abort('blockedbyclient')
+                            self._trip_egress_block(next_hit, next_url)
+                            return
+                        cross_origin = not same_origin(next_url, current_url)
+                        if sensitive and cross_origin:
+                            # Round 5 (2.2): never carry a body or credentials across origins.
+                            await route.abort('blockedbyclient')
+                            self._stop_session('cross_origin_redirect', next_url)
+                            return
+                        if not is_document and cross_origin:
+                            # Round 7 (2): abort any subresource redirect that changes origin.
+                            self._log_guard('cross_origin_subresource_redirect', next_url)
+                            await route.abort('blockedbyclient')
+                            return
+                        next_method = current_method if status in (307, 308) else 'GET'
+                        next_has_body = current_has_body if status in (307, 308) else False
+                        # Round 11 (R9-F1, R9-F2a): same classifier and gate as direct requests.
+                        hop_submitting, hop_get_nav = self._classify_autonomous_request(
+                            method=next_method,
+                            has_body=next_has_body,
+                            is_main_doc=is_main_doc,
+                            is_initial_nav=is_initial_nav,
+                            is_get_form=False,
+                        )
+                        if hop_submitting:
+                            if not await self._gate_autonomous_possibly_submitting(
+                                route,
+                                url=next_url,
+                                is_get_nav_submit=hop_get_nav,
+                            ):
+                                return
+                            sensitive = True
+                        if is_document and next_method == 'GET' and not sensitive:
+                            if is_initial_nav:
+                                if self._initial_load_hops >= _MAX_AUTONOMOUS_REDIRECT_HOPS:
+                                    self._log_guard('too_many_redirects', next_url)
+                                    await route.abort('blockedbyclient')
+                                    return
+                                self._initial_load_hops += 1
+                                self._initial_load_redirect_pending = True
+                            # Fulfill as an HTML redirect preserving Set-Cookie so Chromium issues
+                            # the next hop as a fresh navigation that re-enters _route and updates page.url.
+                            fwd_headers = _extract_set_cookie_headers(resp)
+                            fwd_headers['content-type'] = 'text/html; charset=utf-8'
+                            safe_js_url = json.dumps(next_url).replace('<', '\\u003c')
+                            safe_meta_url = (
+                                next_url.replace('&', '&amp;').replace('"', '&quot;').replace('<', '&lt;')
+                            )
+                            referrer_meta = '<meta name="referrer" content="no-referrer">' if cross_origin else ''
+                            body = (
+                                '<!doctype html><html><head>'
+                                '<meta name="radius-redirect" content="1">'
+                                f'{referrer_meta}'
+                                f'<noscript><meta http-equiv="refresh" content="0;url={safe_meta_url}"></noscript>'
+                                '</head><body>'
+                                f'<script>window.location.replace({safe_js_url});</script>'
+                                '</body></html>'
+                            )
+                            await route.fulfill(status=200, headers=fwd_headers, body=body)
+                            return
+                        current_url = next_url
+                        current_method = next_method
+                        current_has_body = next_has_body
+                        continue
+
+                    try:
+                        body = await resp.body()
+                    except Exception:  # noqa: BLE001
+                        body = b''
+                    if self._is_terminal_or_closing():
+                        await route.abort('blockedbyclient')
+                        return
+                    if len(body or b'') > _MAX_AUTONOMOUS_RESPONSE_BYTES:
+                        self._log_guard('response_too_large', current_url)
+                        await route.abort('blockedbyclient')
+                        return
+                    if is_initial_nav:
+                        self._initial_load_done = True
+                        self._initial_load_redirect_pending = False
+                    await route.fulfill(response=resp)
+                    return
+                finally:
+                    dispose = getattr(resp, 'dispose', None)
+                    if callable(dispose):
+                        try:
+                            await dispose()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+            self._log_guard('too_many_redirects', current_url)
+            await route.abort('blockedbyclient')
+        finally:
+            if is_initial_nav and not self._initial_load_redirect_pending:
+                self._initial_load_done = True
 
     async def _route(self, route):
         request = route.request
         if self.autonomous:
+            if self._is_terminal_or_closing():
+                await route.abort('blockedbyclient')
+                return
             url = str(getattr(request, 'url', '') or '')
             if url.startswith(('data:', 'blob:', 'about:')):
                 await route.continue_()
@@ -1699,6 +1782,9 @@ class ApplySession:
                 self._trip_egress_block('private_host', url)
                 return
             egress_hit = await self._check_autonomous_request_chain(request)
+            if self._is_terminal_or_closing():
+                await route.abort('blockedbyclient')
+                return
             if egress_hit is not None:
                 reason, blocked_url = egress_hit
                 await route.abort('blockedbyclient')
@@ -1707,100 +1793,85 @@ class ApplySession:
             has_body = self._request_has_body(request)
             method = (getattr(request, 'method', None) or 'GET').upper()
             is_main_doc = self._is_main_frame_document_navigation(request)
-            canon_url = canonical_network_url(url)
+            # Round 11 (R9-F3): initial load is sequence-based (first main-frame document request
+            # and its redirect chain up to the first committed response), not URL-based.
             is_initial_nav = False
             if is_main_doc:
-                if not self._initial_navigation_seen:
-                    self._initial_navigation_seen = True
-                    if method == 'GET' and not has_body and canon_url == canonical_network_url(self.start_url):
+                if not self._initial_load_started:
+                    self._initial_load_started = True
+                    if method == 'GET' and not has_body:
                         is_initial_nav = True
-                elif (
-                    self._pending_initial_redirect_url is not None
-                    and method == 'GET'
-                    and not has_body
-                    and canon_url == canonical_network_url(self._pending_initial_redirect_url)
-                ):
-                    self._pending_initial_redirect_url = None
-                    is_initial_nav = True
-                else:
-                    self._pending_initial_redirect_url = None
+                        self._initial_load_request_ids.add(id(request))
+                    else:
+                        self._initial_load_done = True
+                elif not self._initial_load_done:
+                    prev = getattr(request, 'redirected_from', None)
+                    is_chained = prev is not None and id(prev) in self._initial_load_request_ids
+                    if (self._initial_load_redirect_pending or is_chained) and method == 'GET' and not has_body:
+                        self._initial_load_redirect_pending = False
+                        is_initial_nav = True
+                        self._initial_load_request_ids.add(id(request))
+                    else:
+                        self._initial_load_redirect_pending = False
+                        self._initial_load_done = True
             is_get_form = (
                 method == 'GET'
                 and not has_body
                 and request.is_navigation_request()
                 and self._consume_pending_get_form_url(url)
             )
-            # Round 9 (R8-5b) + Round 10 (R9-F1): classify "possibly submitting" FIRST, for ANY host,
-            # before applying the reserved-destination check.
-            is_query_nav = (
-                method == 'GET'
-                and not has_body
-                and is_main_doc
-                and not is_initial_nav
-                and bool(urlsplit(url).query)
+            possibly_submitting, is_get_nav_submit = self._classify_autonomous_request(
+                method=method,
+                has_body=has_body,
+                is_main_doc=is_main_doc,
+                is_initial_nav=is_initial_nav,
+                is_get_form=is_get_form,
             )
-            possibly_submitting = (method != 'GET') or has_body or is_get_form or is_query_nav
-            if not self._can_live_post() and (
-                _is_blocked_dry_run_request(request) or possibly_submitting
-            ):
-                if is_query_nav:
-                    self._dry_run_get_form_blocked = True
-                    self._log_guard('dry_run_get_nav_blocked', url)
+            if possibly_submitting:
+                if not url.startswith(('http://', 'https://')) and self._can_live_post():
                     await route.abort('blockedbyclient')
-                    await self._end_dry_run_get_form(reason='would submit (GET navigation)')
                     return
-                if is_get_form:
-                    self._dry_run_get_form_blocked = True
-                    self._log_guard('dry_run_get_form_blocked', url)
+                if not await self._gate_autonomous_possibly_submitting(
+                    route,
+                    url=url,
+                    is_get_nav_submit=is_get_nav_submit,
+                    is_get_form=is_get_form,
+                    request=request,
+                ):
+                    return
+                if not url.startswith(('http://', 'https://')):
                     await route.abort('blockedbyclient')
-                    await self._end_dry_run_get_form(reason='would submit (GET form)')
                     return
-                if self._is_attributable_dry_run_post(request):
-                    self._dry_run_step_blocked_post = True
-                    self._log_guard('dry_run_step_blocked_post', url)
-                else:
-                    self._dry_run_blocked_other += 1
-                    self._log_guard('dry_run_blocked_other', url)
+                await self._fetch_and_fulfill_autonomous(
+                    route, sensitive=True, is_initial_nav=False, is_main_doc=is_main_doc,
+                )
+                return
+            if not self._can_live_post() and _is_blocked_dry_run_request(request):
+                self._dry_run_blocked_other += 1
+                self._log_guard('dry_run_blocked_other', url)
                 await route.abort('blockedbyclient')
                 return
             if not url.startswith(('http://', 'https://')):
+                if is_initial_nav:
+                    self._initial_load_done = True
                 await route.abort('blockedbyclient')
-                return
-            if possibly_submitting:
-                # Round 10 (R9-F1): apply the reserved-destination check after classification;
-                # an off-destination possibly-submitting request is aborted and ends the session.
-                if not post_destination_allowed(url, self.start_url):
-                    self._live_blocked_other += 1
-                    await route.abort('blockedbyclient')
-                    self._stop_session('off_destination_submit', url)
-                    return
-                if self.submission_consumed:
-                    await route.abort('blockedbyclient')
-                    self._stop_session('submission_already_consumed', url)
-                    return
-                if (self._agent_active and request.is_navigation_request()
-                        and time.monotonic() > self._post_allowed_until):
-                    self._log_guard('scripted_submit_blocked', url)
-                    await route.abort('blockedbyclient')
-                    return
-                # Round 8 (6) + Round 10 (R9-F2): eligibility hold and single submission allowance.
-                if not await self._acquire_live_submission_slot(
-                    url, is_get_submit=(is_get_form or is_query_nav),
-                ):
-                    await route.abort('blockedbyclient')
-                    return
-                await self._fetch_and_fulfill_autonomous(route, sensitive=True, is_main_doc=is_main_doc)
                 return
             rtype = (getattr(request, 'resource_type', None) or '').casefold()
             if rtype in _ABORTED_AUTONOMOUS_RESOURCE_TYPES and not request.is_navigation_request():
                 self._dry_run_blocked_other += 1
                 await route.abort('blockedbyclient')
                 return
+            has_creds = await self._request_has_credentials(request)
+            if self._is_terminal_or_closing():
+                if is_initial_nav:
+                    self._initial_load_done = True
+                await route.abort('blockedbyclient')
+                return
             # Round 6 (2): images, fonts, stylesheets and scripts too; each redirect hop is checked
             # before it connects (followed inside the handler, see _fetch_and_fulfill_autonomous).
             await self._fetch_and_fulfill_autonomous(
                 route,
-                sensitive=await self._request_has_credentials(request),
+                sensitive=has_creds,
                 is_initial_nav=is_initial_nav,
                 is_main_doc=is_main_doc,
             )
@@ -2289,10 +2360,16 @@ class ApplySession:
 
         # Re-verify claim ownership right before clicking (A4).
         await self._verify_live_claim()
-        # Round 5 (2.6) + Round 10 (R9-F4): re-check eligibility immediately before the click;
-        # anything but True means no click (and leaves first_request_rejected=False).
+        # Round 5 (2.6) + Round 10 (R9-F4) + Round 11 (R9-F2c): re-check eligibility immediately
+        # before the click as an extra early stop (leaving first_request_rejected=False). This NEVER
+        # sets post_allowed or skips the route hold; the first possibly submitting request in _route
+        # always runs the eligibility hold again.
         if self._on_before_submit is not None:
             still_eligible = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
+            if self._is_terminal_or_closing():
+                self._submit_called = True
+                self._agent_active = False
+                return {'mode': 'live', 'submitted': False, 'confirmed': False, 'eligibility_changed': True}
             if not still_eligible:
                 self._submit_called = True
                 self._finished = True
@@ -2303,7 +2380,6 @@ class ApplySession:
                 await self._capture_screenshot()
                 self._agent_active = False
                 return {'mode': 'live', 'submitted': False, 'confirmed': False, 'eligibility_changed': True}
-        self._post_mode = 'post_allowed'
 
         self._submit_called = True
         self._submit_committed = True
@@ -2340,9 +2416,39 @@ class ApplySession:
             }
 
         self.log('click', f'Submitted via "{label}"')
+        if self._egress_blocked and self.autonomous_outcome is not None:
+            self._finished = True
+            self._agent_active = False
+            return {
+                'mode': 'live',
+                'submitted': self.non_get_requests > 0,
+                'confirmed': False,
+                'uncertain': self.autonomous_outcome == 'uncertain',
+                'url': self.page_url,
+            }
         try:
             await self._settle(8000)
+            if self._egress_blocked and self.autonomous_outcome is not None:
+                self._finished = True
+                self._agent_active = False
+                return {
+                    'mode': 'live',
+                    'submitted': self.non_get_requests > 0,
+                    'confirmed': False,
+                    'uncertain': self.autonomous_outcome == 'uncertain',
+                    'url': self.page_url,
+                }
             await asyncio.sleep(1.5)
+            if self._egress_blocked and self.autonomous_outcome is not None:
+                self._finished = True
+                self._agent_active = False
+                return {
+                    'mode': 'live',
+                    'submitted': self.non_get_requests > 0,
+                    'confirmed': False,
+                    'uncertain': self.autonomous_outcome == 'uncertain',
+                    'url': self.page_url,
+                }
             await self._capture_screenshot()
             post_url = self.page.url
             # Round 6 (8): the diff is computed only within the frame that held the form: the
