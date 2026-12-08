@@ -698,17 +698,13 @@ class AutoApplyInboxReview4PureTests(unittest.TestCase):
 
     def test_c1_public_suffix_list_includes_private_suffixes(self):
         from hiring_scraper.auto_apply_inbox import normalize_domain_root
-        from hiring_scraper.app.apply_session import host_allowed_for_submit, registrable_domain
+        from hiring_scraper.auto_apply_sheet import registrable_domain
         self.assertEqual(normalize_domain_root('acme.github.io'), 'acme.github.io')
         self.assertNotEqual(normalize_domain_root('acme.github.io'), normalize_domain_root('other.github.io'))
         self.assertEqual(normalize_domain_root('jobs.mail.lumen-werke.co.uk'), 'lumen-werke.co.uk')
         self.assertIsNone(normalize_domain_root('github.io'))
         self.assertEqual(registrable_domain('apply.acme.github.io'), 'acme.github.io')
         self.assertEqual(registrable_domain('127.0.0.1'), '')
-        # Host checks resolve DNS; CI containers have no network, so treat the hosts as public here.
-        with patch('hiring_scraper.app.apply_session._public_host', return_value=True):
-            self.assertTrue(host_allowed_for_submit('https://apply.acme.github.io/form', 'https://acme.github.io/careers'))
-            self.assertFalse(host_allowed_for_submit('https://other.github.io/form', 'https://acme.github.io/careers'))
 
     def test_c2_no_effect_headers_count_by_presence(self):
         body = 'We would like to invite you to an interview.'

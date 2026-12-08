@@ -106,6 +106,8 @@ def upgrade() -> None:
         sa.Column('notified_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('notify_attempts', sa.Integer(), nullable=False, server_default=sa.text('0')),
         sa.Column('notify_next_attempt_at', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('notify_claim_token', postgresql.UUID(as_uuid=False), nullable=True),
+        sa.Column('notify_claimed_at', sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint("channel IN ('email', 'form')", name='ck_auto_applications_channel'),
         sa.CheckConstraint("mode IN ('dry_run', 'live')", name='ck_auto_applications_mode'),
         sa.CheckConstraint(
@@ -138,7 +140,7 @@ def upgrade() -> None:
         'ix_auto_applications_live_sent',
         'auto_applications',
         ['profile_id', 'sent_at'],
-        postgresql_where=sa.text("mode = 'live' AND (send_attempted OR state IN ('sending', 'sent', 'uncertain'))"),
+        postgresql_where=sa.text("mode = 'live' AND channel = 'email' AND send_attempted"),
     )
     op.create_index('ix_auto_applications_vacancy_mode', 'auto_applications', ['profile_id', 'vacancy_key', 'mode'])
     op.create_index('ix_auto_applications_company_keys', 'auto_applications', ['company_keys'],
@@ -150,6 +152,15 @@ def upgrade() -> None:
         postgresql_where=sa.text(
             "state = 'needs_manual' AND reason = 'form_ready' AND notified_at IS NULL AND notify_attempts < 5"
         ),
+    )
+
+    op.create_table(
+        'auto_apply_notifications',
+        sa.Column('id', sa.Integer(), primary_key=True),
+        sa.Column('message_id', sa.String(512), nullable=False, unique=True),
+        sa.Column('sent_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
+        sa.Column('row_count', sa.Integer(), nullable=False),
+        sa.CheckConstraint('row_count >= 1', name='ck_auto_apply_notifications_row_count'),
     )
 
     op.create_table(
@@ -306,12 +317,13 @@ def upgrade() -> None:
 
     op.execute(
         'GRANT SELECT, INSERT, UPDATE, DELETE ON '
-        'auto_apply_settings, external_applications, auto_applications, '
+        'auto_apply_settings, external_applications, auto_applications, auto_apply_notifications, '
         'auto_apply_inbox_state, application_emails TO hiring_app'
     )
     op.execute(
         'GRANT USAGE, SELECT ON SEQUENCE '
-        'external_applications_id_seq, auto_applications_id_seq, application_emails_id_seq TO hiring_app'
+        'external_applications_id_seq, auto_applications_id_seq, auto_apply_notifications_id_seq, '
+        'application_emails_id_seq TO hiring_app'
     )
 
 
@@ -331,6 +343,7 @@ def downgrade() -> None:
 
     op.drop_table('application_emails')
     op.drop_table('auto_apply_inbox_state')
+    op.drop_table('auto_apply_notifications')
     op.drop_table('auto_applications')
     op.drop_table('external_applications')
     op.drop_table('auto_apply_settings')

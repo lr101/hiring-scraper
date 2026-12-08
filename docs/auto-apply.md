@@ -1,8 +1,10 @@
 # Auto-apply (v1 spec)
 
 Radius can apply on the applicant's behalf to well-matching jobs by email from a
-dedicated application mailbox, and can prepare employer/ATS web forms in dry-run mode for the
-applicant to submit manually (**v1 never submits web forms automatically**).
+dedicated application mailbox, and creates **"Open to complete"** reminders (with an
+optional digest email) for jobs whose only channel is a web form (**v1 has no browser
+automation in auto-apply** — interactive Apply Prep on the job page is a separate
+user-driven feature).
 It is opt-in, starts in **dry-run**, and is built around one invariant:
 
 > **Never apply twice, never apply where the applicant is already active, never auto-apply to
@@ -16,10 +18,10 @@ redirects to LinkedIn are always treated as manual (`needs_manual`).
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | false | Master switch. Off = the worker only imports the sheet, polls the inbox, and sends due form-ready notifications. |
-| `mode` | `dry_run` | `dry_run` plans and prepares without ever sending; `live` sends email applications and marks prepared forms `needs_manual` (`form_ready`). |
+| `mode` | `dry_run` | `dry_run` plans and prepares without ever sending emails; `live` sends email applications automatically. In both modes, form-only jobs go straight to `needs_manual` (`form_ready`) with no browser run. |
 | `min_score` | 60 | Lowest match score (0–100) that is auto-applied. |
 | `manual_score` | 85 | Jobs at or above this score are "very fitting" and left to the applicant. |
-| `daily_limit` | 5 | Max live email sends per UTC day. |
+| `daily_limit` | 5 | Max live email sends per UTC day (counts only `channel = 'email'` with `send_attempted`). |
 | `channels` | `["email","form"]` | Allowed channels. |
 | `sheet_url` | null | Google Sheets link (read-only, "anyone with the link can view"). |
 | `sheet_interval_minutes` | 30 | Import interval. |
@@ -38,19 +40,20 @@ opted in on the server, live email sending needs a server environment gate (set 
   `PUT /api/v1/auto-apply` with `mode="live"` returns **409 Conflict**, and the worker leaves
   live rows untouched (never consuming a live `ready` row as `dry_run_done`). Live and dry-run
   rows are separate; mode is fixed when planned.
-* **v1 never submits web forms:** live form submission has been removed. Autonomous form
-  sessions always run in `no_post` (dry-run) mode, aborting every non-GET request and every
-  possible submission so nothing goes to the employer. In `live` mode, a prepared form row
-  enters `needs_manual` with reason `form_ready` (unless the session already ended with another
-  manual reason). In `dry_run` mode, form rows still end `dry_run_done`.
+* **No browser automation in auto-apply (v1):** auto-apply never opens employer web pages or
+  submits web forms. A job whose only channel is a form, in **both** `dry_run` and `live`
+  modes, goes straight to `needs_manual` with reason `form_ready` once its documents are
+  ready. Because nothing is sent to the employer, there is no dry-run distinction for forms.
+  Interactive Apply Prep on the job page remains a separate user-driven feature.
 
 **Rollout order:**
 
-1. **Dry run** (default): check the planned rows, documents and dry-run form preparations.
-2. **Live email + form preparation:** set `RADIUS_AUTO_APPLY_LIVE=1`, configure SMTP (and
-   optionally `RADIUS_AUTO_APPLY_NOTIFY_TO` for digest reminders of prepared forms), and switch
-   to *Live*. Email applications send automatically; web-form applications are prepared and
-   flagged **Ready for you to submit**.
+1. **Dry run** (default): check the planned rows, documents, email dry runs, and
+   **Open to complete** form reminders.
+2. **Live email + form reminders:** set `RADIUS_AUTO_APPLY_LIVE=1`, configure SMTP (and
+   optionally `RADIUS_AUTO_APPLY_NOTIFY_TO` for digest reminders of web-form jobs), and switch
+   to *Live*. Email applications send automatically; web-form applications are flagged
+   **Open to complete** with their apply link.
 
 The inbox has its own switch (`inbox_enabled`, default off). The `RADIUS_APPLY_IMAP_*` variables
 alone never start IMAP polling or model calls, and switching it off stops a running poll before
@@ -64,27 +67,36 @@ authserv-id, e.g. `mx.google.com`); without it such mail is review only. See
 The SMTP mailbox comes from environment variables, never from the UI or the database:
 `RADIUS_APPLY_SMTP_HOST`, `RADIUS_APPLY_SMTP_PORT` (default 587, STARTTLS; 465 = implicit TLS),
 `RADIUS_APPLY_SMTP_USER`, `RADIUS_APPLY_SMTP_PASSWORD` or `RADIUS_APPLY_SMTP_PASSWORD_FILE`,
-`RADIUS_APPLY_FROM` (the application address; also used as the contact email in auto-filled
-forms). The API reports only whether it is configured and the From address.
+`RADIUS_APPLY_FROM`. The API never returns any email address or credential: both `smtp` and
+`notify` report only `configured` booleans.
 
 `RADIUS_AUTO_APPLY_NOTIFY_TO` (optional, single email address, env-only, never stored, logged, or
-returned by the API) enables digest notification emails when web-form rows enter `needs_manual`
-with reason `form_ready`. It is validated with the existing address parser (malformed values log
-only a fixed code `notify_to_invalid`), uses the same `RADIUS_APPLY_SMTP_*` settings, and does
-**not** depend on `RADIUS_AUTO_APPLY_LIVE`. If unset, no notification is sent.
+returned by the API) must be **the user's own mailbox**; because it is the operator's own
+environment setting, it is trusted. It enables digest reminder emails when web-form rows enter
+`needs_manual` with reason `form_ready`. It is validated fully — the local part by the existing
+RFC 5322 `atext` rules, and every domain label 1–63 characters of `[A-Za-z0-9-]`, not starting or
+ending with `-`, with at least two labels. An invalid value disables notifications and logs only
+the fixed code `notify_to_invalid`. Notifications use `RADIUS_APPLY_SMTP_*` and do **not** depend
+on `RADIUS_AUTO_APPLY_LIVE`. If unset, no notification is sent.
 
-* **Batching & retries:** each worker cycle claims up to 20 un-notified `form_ready` rows with
-  `FOR UPDATE SKIP LOCKED`, sends one digest email (plain text + simple HTML) with subject
-  `Radius: N application(s) ready to submit` strictly to `RADIUS_AUTO_APPLY_NOTIFY_TO` (never an
-  employer address), and then sets `notified_at`. Any remaining rows go in the next cycle.
-  On failure, `notified_at` stays null, `notify_attempts` increments with backoff (5 m, 15 m,
+* **Fenced claims, batching & retries:** each worker cycle claims up to 20 un-notified
+  `form_ready` rows with `FOR UPDATE SKIP LOCKED`, writing a UUID `notify_claim_token` and
+  `notify_claimed_at` with a **15-minute lease**. It generates a `<radius-notify.{uuid4}@{domain}>`
+  `Message-ID`, records `(message_id, sent_at, row_count)` in `auto_apply_notifications`, and
+  sends one digest email (plain text + simple HTML) with subject
+  `Radius: N application(s) to complete` strictly to `RADIUS_AUTO_APPLY_NOTIFY_TO` (never an
+  employer address) under a **hard 60 s total SMTP timeout** (socket timeout plus a monotonic
+  deadline check on every step). Finalisation updates only rows whose `notify_claim_token` still
+  matches and clears `notify_claim_token` / `notify_claimed_at`. On failure, `notified_at` stays
+  null, `notify_attempts` increments with backoff measured from the time of failure (5 m, 15 m,
   1 h, 4 h; max 5 attempts before logging `form_ready_notify_gave_up`), and row `state`/`reason`
-  are never modified. A duplicate reminder after a crash is acceptable; a missed one is not.
+  are never modified. An expired lease can be reclaimed by another worker, and the first worker's
+  late finalisation changes nothing. A duplicate reminder after a crash is acceptable; a missed
+  one is not.
 * **Content & inbox isolation:** each entry lists only job title, company, match score, and apply
-  URL (never filled form contents, CV text, or sheet notes). The email carries
-  `Auto-Submitted: auto-generated`, `X-Radius-Notification: form-ready-digest`, and a
-  `<radius-notify.…>` `Message-ID` that is never stored on any ledger row, so the inbox reader
-  ignores it completely with zero effect on any application.
+  URL (never CV text or sheet notes). The inbox ignores a message **only** when its `Message-ID`
+  exactly matches a recorded row in `auto_apply_notifications`; there is no header-marker or
+  From-address skip filter, so copying marker headers has no effect.
 
 ## Manual-application sheet import
 
@@ -186,8 +198,9 @@ A job is a candidate when all of these hold:
    * Company keys: casefold, strip accents, drop legal suffixes (`gmbh, ag, se, kg, co, mbh,
      inc, ltd, llc, plc, ug, e.v., group, holding`), drop punctuation; names containing `/`, `|`,
      ` & ` or parentheses yield multiple keys (`nordsol / AuWerk r.e.` → `{auwerk re, nordsol}`).
-5. Daily limit not reached (live mode only), and if `sheet_url` is configured, at least one
-   successful import of that URL has completed.
+5. Daily live email limit not reached (live mode only; counts only rows with `channel = 'email'`
+   and `send_attempted = true` — a `form_ready` row marked as sent by the user never counts), and
+   if `sheet_url` is configured, at least one successful import of that URL has completed.
 
 ### Re-authorisation at the send boundary
 
@@ -236,11 +249,13 @@ advisory lock → settings row → ledger rows → `job_applications` rows):
 Key columns: `id, profile_id, job_id, vacancy_key, company_keys, channel, target, mode, state,
 reason, attempts, next_attempt_at, claim_token (uuid), sending_started_at, send_attempted (bool),
 rearmed_at, planned_score, planned_content_hash, message_id, documents, log, screenshot,
-created_at, updated_at, sent_at, notified_at, notify_attempts, notify_next_attempt_at`.
+created_at, updated_at, sent_at, notified_at, notify_attempts, notify_next_attempt_at,
+notify_claim_token (uuid), notify_claimed_at`. Digest IDs are recorded in `auto_apply_notifications`
+(`id, message_id unique, sent_at, row_count`).
 
-States: `queued → preparing → ready → sending → sent` (live email), `→ needs_manual` (live form
-`form_ready` or manual blocker), or `→ dry_run_done`; terminal `needs_manual`, `failed`,
-`skipped`, `uncertain`.
+States: `queued → preparing → ready → sending → sent` (live email), `→ needs_manual` (form
+`form_ready` in both modes, or manual blocker), or `→ dry_run_done` (dry-run email); terminal
+`needs_manual`, `failed`, `skipped`, `uncertain`.
 
 * **`send_attempted`:** set to `true` in the exact same synchronous commit that sets
   `state = 'sending'` before live email SMTP `DATA`. The unique partial index enforces uniqueness
@@ -277,7 +292,7 @@ it up again once both documents and their verified PDF renders exist. Never auto
 hand-edited documents, and re-verify input digest, revisions, language, and render IDs at the
 send boundary.
 
-## Channels and autonomous browser safety
+## Channels
 
 ### Email
 
@@ -290,142 +305,15 @@ send boundary.
   `sender_refused`, `data_error`, `timeout`, `other`) and the numeric SMTP code are stored in
   `reason` and `log` — server response text is never persisted.
 
-### Autonomous form sessions (dry-run / `no_post` only)
+### Web-form reminders (no browser automation in v1)
 
-Autonomous form sessions reuse `apply_session` inside the worker process (no viewer, no
-WebSocket), while interactive user sessions remain unchanged. **Radius never submits web forms in
-v1:** every autonomous form session always runs in `no_post` (dry-run) mode.
-
-* **Always-on `no_post` (dry-run) policy:** every autonomous session aborts every non-GET request,
-  every request with a body, every GET-form submission, every post-initial main-frame document
-  navigation, and every `fetch`/XHR request issued after the initial load (any method; a GET one
-  ends the session as `dry_run_done`, `would submit (GET fetch/XHR)`), disables
-  `navigator.sendBeacon` and `navigator.serviceWorker.register`, and blocks service workers
-  (`service_workers='block'`). A blocked non-GET request ends the session as `stopped at step N
-  (would need to post)` only when it is attributable to advancing the application (a navigation
-  request, or a fetch/XHR to the form frame's host or form `action` host within 3 seconds of a
-  click or key press); analytics, beacons, and third-party non-GET subresources are silently
-  aborted and counted. Every stop path sets terminal flags synchronously before any `await`.
-* **Identity-based initial load and unified classification:**
-  * **Initial load:** tracked by request identity only (no URL comparison, no "until commit"
-    heuristic). The first main-frame document request is recorded as the very first action of the
-    route handler, before any await. A later request is part of the initial load only if its
-    `redirected_from` chain reaches that exact Playwright `Request` object. The exemption closes
-    permanently when the initial `page.goto()` returns or raises; after that no request is exempt,
-    including one reached through a fragment-only redirect (`302` to `#anchor`). Every other
-    main-frame document request is classified as a navigation under the rules below.
-  * **Start-URL redirects (one path, no fallback):** Playwright never routes the next hop of a
-    redirect (neither after `route.continue_()` nor after a fulfilled 3xx), so `redirected_from`
-    cannot link routed hops. Before the initial `goto`, Radius therefore follows the start URL's
-    redirect chain itself with the browser context's request client (GET, `max_redirects=0`,
-    shared cookie jar). `goto` then opens the final URL, so the page keeps its real URL and origin,
-    and the recorded initial request is fulfilled with that final response without a second
-    fetch.
-    * **Egress check before every GET, the first included:** the URL is parsed, its scheme
-      lowercased and required to be `http` or `https`, a hostname must be present (and no user
-      info), and the same LinkedIn and public-host check `_route` uses runs through one shared
-      function. Every other scheme test in the session also uses the parsed, lowercased scheme
-      (never a case-sensitive prefix test), so `HTTP://10.0.0.5/` is blocked like
-      `http://10.0.0.5/`.
-    * **Ambiguous paths stop the chain:** before every GET, the first included, a URL whose path
-      is ambiguous ends the chain (`redirect_chain_failed`, guard code
-      `redirect_path_ambiguous`). A path is ambiguous when any segment is `.` or `..` after
-      case-insensitive decoding of `%2e` (`/sub/../apply`, `/sub/%2E%2e/apply`), or when it
-      contains a backslash, `%2f`, `%5c` or `%00`. Radius does not try to replicate the client's
-      normalisation, so a redirect to a dot-segment spelling of an already-requested URL is never
-      requested. The check runs on the resolved URL: `urljoin` already removes literal dot
-      segments from a relative `Location` (`../de/apply` stays allowed), while an absolute
-      `Location` and `%2e%2e` keep them and stop.
-    * **No repeats, short chain:** at most 5 GETs. Radius tracks the fragment-free canonical URLs
-      it already requested (lowercased scheme and host, default port dropped). Each redirect
-      response is checked in this order: an invalid or missing target ends the chain
-      (`redirect_chain_failed`); then an ambiguous path (`redirect_chain_failed`); then a target
-      that leads back to an already-requested URL, including a `302` to a bare `#anchor`, stops
-      the chain without requesting it again (`redirect_loop`, even when the 5-GET cap is reached
-      at the same time); only then does a new target past the cap end it
-      (`redirect_chain_failed`, guard code `too_many_redirects`).
-    * **Non-ASCII characters and spaces stop the chain:** before every GET, the first included, a
-      URL whose path or query contains a non-ASCII character or a literal space is ambiguous
-      (the client may encode it differently) and ends the chain (`redirect_chain_failed`, guard
-      code `redirect_path_ambiguous`). Percent-encoded forms (`%C3%BC`, `%20`) stay allowed; the
-      fragment is not checked.
-    * **Control characters are invalid:** a `Location` that contains an ASCII control character
-      (`\x00`–`\x1f`, `\x7f`) after stripping leading and trailing ASCII whitespace is invalid
-      and is judged before it is parsed or joined (`redirect_chain_failed`, guard code
-      `redirect_target_invalid`), so `urlsplit` can never silently drop a tab or newline. The start
-      URL itself gets the same check before the first GET (`redirect_chain_failed`, guard code
-      `start_url_invalid`).
-    * **Invalid or missing redirect targets are terminal:** a 3xx whose `Location` is missing,
-      empty or whitespace-only, contains a control character, that `urljoin`/`urlsplit` rejects,
-      or that has no hostname after resolution ends the chain (`redirect_chain_failed`, guard code
-      `redirect_target_invalid`); it is never read as the final response.
-    * **Start URLs with redirect loops or failing chains stop before `goto`:** if resolving fails
-      for any reason (a loop, more than 5 GETs, an ambiguous path, an invalid redirect target, a
-      failed or timed-out GET, an unreadable or over-10 MB final response), the session ends
-      before `goto` (`dry_run_done` with `redirect_loop` or `redirect_chain_failed`; in live mode
-      the ledger row records `needs_manual` with that exact reason, never `form_ready`). Any
-      exception once the first GET was attempted is the same terminal outcome (guard code
-      `redirect_chain_error`), never a transient error, so the worker never retries the start GET;
-      an exception before the first GET is attempted stays transient. A GET is never retried, and
-      the route handler never follows the initial load's redirects itself.
-  * **Network-boundary guarantee (`_route` and every redirect hop):** one shared classifier and gate
-    handles both direct requests and `max_redirects=0` redirect hops. After the initial load,
-    **every** main-frame document request counts as *possibly submitting* — with or without a query
-    string, including reloads, history navigations, and every redirect hop — alongside all non-GET
-    requests, requests with a body, and GET-form submissions. After the initial-load exemption
-    closes (`goto` returned or raised), every request whose Playwright resource type is `fetch` or
-    `xhr` is possibly submitting too, **whatever its method and host**, both as a direct request
-    and as a redirect hop. Every possibly submitting request is aborted before connecting and ends
-    the session (`would submit (GET navigation)` / `would submit (GET fetch/XHR)` / attributable
-    POST step). A `fetch`/XHR issued while the initial `goto` is still pending is not affected.
-  * **Init-script helper (early stop):** a `window` **capture-phase** `submit` listener plus
-    `form.submit()` / `form.requestSubmit()` wrappers use native IDL semantics (`form.method`, and
-    `submitter.formMethod` only when the submitter has the `formmethod` attribute and the IDL value
-    is non-empty) to stop GET forms early as `dry_run_done` (`would submit (GET form)`).
-* **WebSockets are blocked in every autonomous session.** `route_web_socket` is registered before
-  any page exists and closes each socket without connecting. A portal that opens a WebSocket ends
-  the session as `needs_manual` (`websocket_required`).
-* **Redirects:** every routed http(s) request (documents, XHR/fetch and every GET subresource:
-  images, fonts, stylesheets, scripts) is fetched with `route.fetch(max_redirects=0)` and each
-  hop is re-checked before connecting. `route.continue_()` is never used for them: the pinned
-  Playwright does not call the route handler again for the redirect hops of a continued request
-  (nor for a fulfilled 3xx), so those hops would go unchecked.
-  * A subresource (any non-document request) whose redirect hop changes origin is aborted so the
-    resource does not load; same-origin subresource hops are still followed with the per-hop
-    check.
-  * A plain GET sub-frame document navigation keeps the synthetic redirect page, so the browser
-    issues the next hop as a fresh navigation with its own cookie policy (`<meta name="referrer"
-    content="no-referrer">` suppresses `Referer` on cross-origin hops).
-  * `Referer`, `Authorization`, `Proxy-Authorization` and `Cookie` headers from the original
-    request are never forwarded to a different origin: cross-origin hop headers are built fresh,
-    and Chromium attaches target-origin cookies on document navigations.
-  * A request that carries credentials (`Authorization` / `Proxy-Authorization`) is never
-    rewritten; a cross-origin 3xx on such a request is aborted and ends the session
-    (`cross_origin_redirect`, `needs_manual`).
-* **Bounded responses:** downloads are disabled (`accept_downloads=False`). Media
-  (`media` resource type) and event streams (`eventsource`) are aborted outright; a form needs
-  neither. A response whose `Content-Length` is over 10 MB is aborted before its body is read,
-  and one without a `Content-Length` is aborted when the fetched body is over 10 MB.
-* **Dry-run completion (`submit_application`):** `submit_application` takes no free element ref.
-  The session locates the single visible final-submit control (`is_final_submit` true) inside the
-  currently filled form, verifies BOTH the frame holding the form and the form's resolved
-  `action` URL against the reserved target host (equal host or same registrable domain via the
-  pinned `publicsuffixlist` package with no network fetch; **exact host match required** on
-  multi-tenant ATS domains such as `myworkdayjobs.com`, `workday.com`, `greenhouse.io`,
-  `lever.co`, `personio.de/com`, `softgarden.io/de`, `dvinci-easy.com`, `smartrecruiters.com`,
-  `successfactors.*`, `recruitee.com`, `join.com`, `workable.com`, `ashbyhq.com`), checks that
-  the page/frame is not a login/account-creation page and that no non-required or forbidden
-  consents are ticked, and **records what would be submitted without clicking**. In `live` mode
-  the ledger row becomes `needs_manual` (`form_ready`); in `dry_run` mode it becomes
-  `dry_run_done`.
-* **Blocked hosts and diagnostics:** each hop is checked against canonicalised hostnames
-  (lowercase, trailing dot stripped, IDNA-encoded) for public hosts and LinkedIn
-  (`linkedin.com`, `lnkd.in`, and subdomains) **before connecting**. Any hit closes the session
-  immediately (`needs_manual`). Guard messages and browser exceptions in autonomous sessions log
-  only a fixed reason code and the canonical hostname (`tool_error`, `page_load_incomplete`, the
-  exception type name): never page text, exception text, a URL path or a query. The tool bridge
-  returns fixed error codes to the agent (`timeout: …`, `tool_error: …`) and fixed `ToolRefused`
-  refusal codes/text, never page-derived labels such as consent checkbox text.
+Auto-apply does **not** open employer pages or run browser sessions in v1. After a form-only
+job's tailored CV and cover letter PDFs are ready, the row goes straight to `needs_manual` with
+reason `form_ready` in **both** `dry_run` and `live` modes (nothing is sent to the employer and
+there is no dry-run distinction). The UI shows it as **"Open to complete"** with its apply link,
+and the worker sends an optional digest reminder email (`Radius: N application(s) to complete`)
+to `RADIUS_AUTO_APPLY_NOTIFY_TO`. To fill a form with Codex interactively, open the job in Radius
+and use the separate interactive **Apply Prep** panel.
 
 ## Accepted residual risks
 
@@ -436,19 +324,13 @@ v1:** every autonomous form session always runs in `no_post` (dry-run) mode.
   match score crossing `manual_score` or an applicant saving an application at the same company
   during that `DATA` exchange is still possible; failures before `data()` starts retry cleanly with
   `send_attempted` cleared.
-- **Forms (v1 never submits):** start URLs with redirect loops or failing redirect chains go to
-  manual handling (`redirect_loop` / `redirect_chain_failed`) before the browser loads any page;
-  portals that load data with `fetch`/XHR after the first load end form preparation early as
-  `dry_run_done` (`would submit (GET fetch/XHR)`). In live mode, prepared forms are handed to the
-  applicant (`needs_manual`, `form_ready`) and optionally listed in a digest email.
 - **Notifications:** a crash right after sending the `form_ready` digest email and before marking
-  `notified_at` can send a duplicate reminder on the next cycle; this is accepted so no reminder is
-  missed.
+  `notified_at` can send a duplicate reminder after the 15-minute claim lease expires; this is
+  accepted so no reminder is missed. Late finalisation after lease expiry is fenced by
+  `notify_claim_token`.
 - A sender process suspended for longer than the lease (45 min) and then resumed can still finish its
   external email send after recovery marked the row `uncertain`. Its database writes are fenced by the
   claim token. The applicant sees the `uncertain` row and checks.
-- DNS rebinding between the check and the connection (same as interactive sessions); deployment-level
-  egress filtering is recommended if untrusted ATS targets need network isolation.
 
 ## Worker, API and UI
 
@@ -461,8 +343,8 @@ digest email per cycle for up to 20 un-notified `form_ready` rows (runs even whe
 off and does not depend on `RADIUS_AUTO_APPLY_LIVE`).
 
 `/api/v1/auto-apply`: `GET` settings (including `inbox_enabled`, `settings_version`) +
-`live_allowed` + SMTP/notify/inbox/sheet status + counts (never returns SMTP credentials or
-`RADIUS_AUTO_APPLY_NOTIFY_TO`);
+`live_allowed` + SMTP/notify/inbox/sheet status + counts (never returns SMTP credentials or any
+email address — `smtp` and `notify` return only `configured` booleans);
 `PUT` settings (returns 409 for `mode="live"` without `RADIUS_AUTO_APPLY_LIVE=1`);
 `POST /sheet/import`; `GET /applications` (ledger + inbox mail timeline + notification status);
 `POST /applications/{id}/resolve` (`resolution`, optional `confirm_not_sent`);
@@ -471,6 +353,6 @@ off and does not depend on `RADIUS_AUTO_APPLY_LIVE`).
 Frontend **Settings → Auto-apply**: fetches settings once on mount, keys activity list fetches
 on `(filter, page)` with an `AbortController` so unsaved settings inputs are never reset by
 list reloads, defaults uncertain resolution to **Mark as sent**, requires confirmation for
-**"Didn't go out — allow again?"**, shows `form_ready` rows as **"Ready for you to submit"**
+**"Didn't go out — allow again?"**, shows `form_ready` rows as **"Open to complete"**
 with the apply link and notification status (`sent` / `pending` / `not configured` / `failed`),
-and clearly states that Radius never submits web forms in v1.
+and clearly states that auto-apply does not open or submit web forms in v1.

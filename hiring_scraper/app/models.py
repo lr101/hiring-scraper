@@ -1119,7 +1119,7 @@ class AutoApplication(Base):
         Index(
             'ix_auto_applications_live_sent',
             'profile_id', 'sent_at',
-            postgresql_where=text("mode = 'live' AND (send_attempted OR state IN ('sending', 'sent', 'uncertain'))"),
+            postgresql_where=text("mode = 'live' AND channel = 'email' AND send_attempted"),
         ),
         Index('ix_auto_applications_vacancy_mode', 'profile_id', 'vacancy_key', 'mode'),
         Index('ix_auto_applications_company_keys', 'company_keys', postgresql_using='gin'),
@@ -1163,8 +1163,23 @@ class AutoApplication(Base):
     notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notify_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text('0'))
     notify_next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notify_claim_token: Mapped[str | None] = mapped_column(UUID(as_uuid=False), nullable=True)
+    notify_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     job: Mapped[Job | None] = relationship()
+
+
+class AutoApplyNotification(Base):
+    """Recorded Message-IDs of Radius's own form-ready digest notification emails."""
+    __tablename__ = 'auto_apply_notifications'
+    __table_args__ = (
+        CheckConstraint('row_count >= 1', name='ck_auto_apply_notifications_row_count'),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    row_count: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class AutoApplyInboxState(Base):

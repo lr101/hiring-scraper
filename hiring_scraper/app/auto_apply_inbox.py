@@ -21,6 +21,7 @@ from hiring_scraper.app.models import (
     ApplicationMomentumEvent,
     AutoApplication,
     AutoApplyInboxState,
+    AutoApplyNotification,
     AutoApplySettings,
     ExternalApplication,
     Job,
@@ -545,14 +546,16 @@ def _match_exact_dsn_bounce(
     return None
 
 
-def _is_own_radius_notification(parsed: ParsedEmail, own_set: frozenset[str]) -> bool:
-    """Round 17: True for Radius's own form-ready notification emails (must be ignored by inbox)."""
-    if not parsed.from_address or parsed.from_address.casefold() not in own_set:
+def _is_recorded_digest_notification(session: Session, parsed: ParsedEmail) -> bool:
+    """Round 18 (item 2): True ONLY when Message-ID exactly matches a recorded digest ID."""
+    raw_mid = (parsed.message_id or '').strip()
+    if not raw_mid:
         return False
-    if parsed.is_radius_notification:
-        return True
-    bare_mid = _bare_message_id(parsed.message_id)
-    return parsed.auto_submitted == 'auto-generated' and bare_mid.startswith('radius-notify.')
+    return session.scalar(
+        select(AutoApplyNotification.id)
+        .where(AutoApplyNotification.message_id == raw_mid)
+        .limit(1)
+    ) is not None
 
 
 def match_email_to_application(
@@ -580,8 +583,7 @@ def match_email_to_application(
     if kind in QUARANTINE_KINDS:
         return MatchResult(None, None, None, 0.0, kind, match_strength='none', review_reason=kind)
 
-    own_set = own_addresses if own_addresses is not None else own_application_addresses()
-    if _is_own_radius_notification(parsed, own_set):
+    if _is_recorded_digest_notification(session, parsed):
         return MatchResult(None, None, None, 0.0, 'unmatched', match_strength='none')
 
     # Exact DSN bounce check (Item 2): never fall through to fuzzy matching for DSNs.
@@ -1667,8 +1669,8 @@ def _ingest_one(
 ) -> ApplicationEmail | None:
     profile_id = profile.id if profile is not None else None
 
-    # Round 17: ignore Radius's own form-ready digest notifications completely (never store or match).
-    if _is_own_radius_notification(parsed, own_set):
+    # Round 18 (item 2): ignore ONLY messages whose Message-ID exactly matches a recorded digest ID.
+    if _is_recorded_digest_notification(session, parsed):
         return None
 
     # 1. Dedupe by delivery key (folder, uidvalidity, uid); NULL uidvalidity compares equal (G5).

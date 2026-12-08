@@ -32,6 +32,7 @@ from hiring_scraper.app.models import (
     ApplicationDocumentRender,
     ApplicationMomentumEvent,
     AutoApplication,
+    AutoApplyNotification,
     AutoApplySettings,
     Company,
     ExternalApplication,
@@ -202,22 +203,13 @@ class SheetPureTests(unittest.TestCase):
         self.assertEqual(normalize_title('Product Manager, Cloud (F/M/D)'), normalize_title('Product Manager Cloud'))
         self.assertEqual(normalize_title('Strategische:r Produktplaner:in'), 'strategische produktplaner')
 
-    def test_autonomous_consent_and_mcp_guards(self):
-        # Required employer data-processing consent allowed only when checked & required
-        self.assertTrue(apply_session.autonomous_consent_allowed(
-            'Ich stimme der Verarbeitung meiner Daten gemäß Datenschutzerklärung zu *', required=True, checked=True))
-        self.assertFalse(apply_session.autonomous_consent_allowed(
-            'Datenschutzerklärung akzeptieren', required=False, checked=True))
-        self.assertFalse(apply_session.autonomous_consent_allowed(
-            'Aufnahme in den Talent Pool *', required=True, checked=True))
-        self.assertFalse(apply_session.autonomous_consent_allowed(
-            'Subscribe to our newsletter and job alerts *', required=True, checked=True))
-        self.assertFalse(apply_session.autonomous_consent_allowed(
-            'Marketing communications consent *', required=True, checked=True))
-
-        # Interactive MCP tools never expose submit_application; autonomous does.
+    def test_interactive_mcp_has_no_autonomous_submit_tool(self):
+        # Round 18 (item 1): autonomous browser path and submit_application tool are removed.
         self.assertNotIn('submit_application', [t['name'] for t in apply_mcp.TOOLS])
-        self.assertIn('submit_application', [t['name'] for t in apply_mcp.AUTONOMOUS_TOOLS])
+        self.assertFalse(hasattr(apply_mcp, 'AUTONOMOUS_TOOLS'))
+        self.assertFalse(hasattr(apply_mcp, 'SUBMIT_TOOL'))
+        self.assertFalse(hasattr(apply_session, 'run_autonomous'))
+        self.assertFalse(hasattr(apply_session, 'AutonomousFormResult'))
 
 
 _UNSET = object()
@@ -797,13 +789,13 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             session.rollback()
             self.assertEqual(check(j_live_blocked, mode='live').reason, 'already_in_live_ledger')
 
-        # 11. Daily limit (live mode only)
+        # 11. Daily limit (live mode only; counts only email rows with send_attempted=True)
         with self.factory.begin() as session:
             for idx in range(2):
                 session.add(AutoApplication(
                     profile_id=self.profile_id, job_id=None, vacancy_key=f'sent:{idx}',
                     company_keys=[f'other{idx}'], channel='email', target=f'hr{idx}@other.de',
-                    mode='live', state='sent', sent_at=utcnow(),
+                    mode='live', state='sent', send_attempted=True, sent_at=utcnow(),
                 ))
         with self.factory() as session:
             profile = session.get(UserProfile, self.profile_id)
@@ -991,7 +983,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         self.assertEqual(outcome, 'skipped')
         self.assertEqual(smtp_calls, [])
 
-    def test_form_dry_run_and_live_mode_prepare_without_submitting(self):
+    def test_form_dry_run_and_live_mode_go_straight_to_form_ready_without_browser(self):
         job_id = self._add_job(
             company_name='FormCo', title='Product Lead', url='https://formco.example.org/apply/1',
             score=75, description='We are looking for a Product Lead to join our team.',
@@ -1008,37 +1000,16 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             session.flush()
             dry_id = dry_row.id
 
-        seen_calls = []
-
-        def fake_runner(**kwargs):
-            seen_calls.append(kwargs)
-            self.assertNotIn('authorised', kwargs)
-            self.assertNotIn('on_before_submit', kwargs)
-            self.assertNotIn('check_claim', kwargs)
-            return apply_session.AutonomousFormResult(
-                outcome='dry_run_done',
-                reason='Dry run: would submit via "Apply".',
-                summary='Filled form',
-                log=[{'kind': 'agent', 'text': 'Opened https://formco.example.org/secret/path?tok=123'}],
-                screenshot=b'\xff\xd8fakejpeg',
-            )
-
-        with patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
-                patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}), \
-                patch.dict(os.environ, {'RADIUS_APPLY_FROM': 'apply@my-domain.de'}, clear=False):
-            outcome = auto_apply.execute_form_application(
-                dry_id, session_factory=self.factory, form_runner=fake_runner,
-            )
-        self.assertEqual(outcome, 'dry_run_done')
-        self.assertEqual(seen_calls[0]['context']['applicant']['contact']['email'], 'apply@my-domain.de')
+        # Both dry_run and live modes go straight to needs_manual (form_ready) with no browser run.
+        outcome = auto_apply.execute_form_application(dry_id, session_factory=self.factory)
+        self.assertEqual(outcome, 'needs_manual')
         with self.factory() as probe:
             dry = probe.get(AutoApplication, dry_id)
-            joined_logs = ' '.join(e.get('text', '') for e in (dry.log or []))
-            self.assertNotIn('/secret/path', joined_logs)
-            self.assertNotIn('tok=123', joined_logs)
+            self.assertEqual((dry.state, dry.reason), ('needs_manual', 'form_ready'))
+            self.assertFalse(dry.send_attempted)
+            self.assertIsNone(dry.sent_at)
+            self.assertIsNone(dry.claim_token)
 
-        # Live mode, form channel: prepares via dry-run session -> needs_manual (form_ready),
-        # never enters sending and never sets send_attempted.
         self._enable_settings(enabled=True, mode='live')
         with self.factory.begin() as session:
             live_row = AutoApplication(
@@ -1050,31 +1021,9 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             session.flush()
             live_id = live_row.id
 
-        state_at_browser_start = []
-
-        def fake_live_runner(**kwargs):
-            self.assertNotIn('authorised', kwargs)
-            self.assertNotIn('on_before_submit', kwargs)
-            self.assertNotIn('check_claim', kwargs)
-            with self.factory() as probe:
-                r = probe.get(AutoApplication, live_id)
-                state_at_browser_start.append((r.state, r.send_attempted, bool(r.claim_token), r.sending_started_at is not None))
-            return apply_session.AutonomousFormResult(
-                outcome='dry_run_done',
-                reason='Dry run: would submit via "Apply".',
-                summary='Filled form',
-                log=[],
-                screenshot=b'\xff\xd8ok',
-            )
-
-        with patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
-                patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}), \
-                patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '1'}, clear=False):
-            outcome = auto_apply.execute_form_application(
-                live_id, session_factory=self.factory, form_runner=fake_live_runner,
-            )
+        with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '1'}, clear=False):
+            outcome = auto_apply.execute_form_application(live_id, session_factory=self.factory)
         self.assertEqual(outcome, 'needs_manual')
-        self.assertEqual(state_at_browser_start, [('ready', False, True, False)])
         with self.factory() as probe:
             r = probe.get(AutoApplication, live_id)
             self.assertEqual((r.state, r.reason), ('needs_manual', 'form_ready'))
@@ -1096,6 +1045,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             'RADIUS_APPLY_SMTP_USER': 'secret-user',
             'RADIUS_APPLY_SMTP_PASSWORD': 'SUPER_SECRET_PASSWORD_123',
             'RADIUS_APPLY_FROM': 'apply@my-domain.de',
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'owner@private-mail.de',
         }
         with patch.dict(os.environ, env, clear=False), \
                 patch.object(auto_apply_api, 'SessionLocal', self.factory):
@@ -1104,7 +1054,11 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             body = resp.json()
             self.assertFalse(body['settings']['enabled'])
             self.assertEqual(body['settings']['mode'], 'dry_run')
-            self.assertEqual(body['smtp'], {'configured': True, 'from_address': 'apply@my-domain.de'})
+            self.assertEqual(body['smtp'], {'configured': True})
+            self.assertEqual(body['notify'], {'configured': True, 'recipient_configured': True})
+            self.assertNotIn('from_address', body['smtp'])
+            self.assertNotIn('apply@my-domain.de', resp.text)
+            self.assertNotIn('owner@private-mail.de', resp.text)
             self.assertNotIn('SUPER_SECRET_PASSWORD_123', resp.text)
             self.assertNotIn('secret-user', resp.text)
             self.assertNotIn('smtp.secret-host.invalid', resp.text)
@@ -1275,23 +1229,10 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             session.flush()
             ledger_id = row.id
 
-        # Case A (A1): settings switched to dry_run BEFORE form session -> deferred BEFORE browser starts!
+        # Case A (A1): settings switched to dry_run -> deferred!
         self._enable_settings(enabled=True, mode='dry_run')
-        browser_started = []
-
-        def should_not_run(**kwargs):
-            browser_started.append(True)
-            return apply_session.AutonomousFormResult(
-                outcome='needs_manual', reason='refused', summary='', log=[], screenshot=None,
-            )
-
-        with patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
-                patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}), \
-                patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '1'}, clear=False):
-            outcome = auto_apply.execute_form_application(
-                ledger_id, session_factory=self.factory, form_runner=should_not_run,
-            )
-        self.assertEqual(browser_started, [])
+        with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '1'}, clear=False):
+            outcome = auto_apply.execute_form_application(ledger_id, session_factory=self.factory)
         self.assertEqual(outcome, 'deferred')
         with self.factory() as probe:
             r = probe.get(AutoApplication, ledger_id)
@@ -1299,20 +1240,15 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertIsNotNone(r.next_attempt_at)
             self.assertFalse(r.send_attempted)
 
-        # Case B: auto-apply disabled BEFORE form session -> deferred BEFORE browser starts!
+        # Case B: auto-apply disabled -> deferred!
         self._enable_settings(enabled=False, mode='live')
         with self.factory.begin() as session:
             r = session.get(AutoApplication, ledger_id)
             r.next_attempt_at = None
             r.claim_token = None
 
-        with patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
-                patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}), \
-                patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '1'}, clear=False):
-            outcome = auto_apply.execute_form_application(
-                ledger_id, session_factory=self.factory, form_runner=should_not_run,
-            )
-        self.assertEqual(browser_started, [])
+        with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '1'}, clear=False):
+            outcome = auto_apply.execute_form_application(ledger_id, session_factory=self.factory)
         self.assertEqual(outcome, 'deferred')
         with self.factory() as session:
             r = session.get(AutoApplication, ledger_id)
@@ -1426,12 +1362,10 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             session.flush()
             form_id = r_form.id
 
-        with patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
-                patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}):
-            self.assertEqual(
-                auto_apply.execute_form_application(form_id, session_factory=self.factory),
-                'noop',
-            )
+        self.assertEqual(
+            auto_apply.execute_form_application(form_id, session_factory=self.factory),
+            'noop',
+        )
 
     def test_item6_skipping_uncertain_keeps_deduped_unless_explicitly_confirmed(self):
         job_id = self._add_job(
@@ -2057,17 +1991,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 r.documents = docs_meta
                 r.state = 'ready'
 
-            # Execute form -> MUST NOT fail with target_changed; prepares as needs_manual (form_ready).
-            with patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
-                    patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}):
-                outcome = auto_apply.execute_form_application(
-                    ledger_id,
-                    session_factory=self.factory,
-                    form_runner=lambda **_kw: apply_session.AutonomousFormResult(
-                        outcome='dry_run_done', reason='Dry run: would submit via "Apply".',
-                        summary='Prepared', log=[], screenshot=None,
-                    ),
-                )
+            # Execute form -> MUST NOT fail with target_changed; goes straight to needs_manual (form_ready).
+            outcome = auto_apply.execute_form_application(ledger_id, session_factory=self.factory)
             self.assertEqual(outcome, 'needs_manual')
             with self.factory() as session:
                 r = session.get(AutoApplication, ledger_id)
@@ -2097,9 +2022,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             session.flush()
             live_id, dry_id = r_live.id, r_dry.id
 
-        with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '0'}, clear=False), \
-                patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
-                patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}):
+        with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '0'}, clear=False):
             # Direct form execution on live row -> noop, row untouched!
             self.assertEqual(auto_apply.execute_form_application(live_id, session_factory=self.factory), 'noop')
             # send_next_ready_once picks the dry_run row, never the live row!
@@ -2422,12 +2345,10 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             session.flush()
             return job_id, row.id
 
-    def _r5_execute(self, ledger_id, runner):
+    def _r5_execute(self, ledger_id):
         env = {'RADIUS_AUTO_APPLY_LIVE': '1'}
-        with patch.dict(os.environ, env, clear=False), \
-                patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
-                patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}):
-            return auto_apply.execute_form_application(ledger_id, session_factory=self.factory, form_runner=runner)
+        with patch.dict(os.environ, env, clear=False):
+            return auto_apply.execute_form_application(ledger_id, session_factory=self.factory)
 
     def test_r5_4_1_changing_manual_score_alone_reconsiders_a_skipped_role(self):
         def override_session():
@@ -3878,72 +3799,21 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
 
 
-    # --- Review round 14 ------------------------------------------------------------------------
+    # --- Round 17 / 18: no browser preparation in v1; fenced digest notifications ----
 
-    def test_r14_f3c_start_chain_exception_after_first_get_is_never_retried(self):
-        """Round 14 (F3c): an exception once the first start-URL GET was attempted ends the session
-        (``redirect_chain_failed``); the ledger never schedules a retry of the start GET."""
-        import types
-
-        self._enable_settings(enabled=True, mode='live', channels=['form'])
-        gets: list[str] = []
-
-        class InvalidLocationApi:
-            async def get(self, url, **_kwargs):
-                gets.append(url)
-                # urljoin/urlsplit raise ValueError on this Location (unclosed IPv6 bracket).
-                return types.SimpleNamespace(status=302, headers={'location': 'http://[::1/apply'})
-
-        async def fake_main(session_self):
-            # The real session up to the prefetch, without launching Chromium.
-            session_self._browser_started = True
-            session_self.browser_context = types.SimpleNamespace(request=InvalidLocationApi())
-            await session_self._resolve_start_url()
-
-        for mode, company in (('live', 'ChainLiveCo'), ('dry_run', 'ChainDryCo')):
-            with self.subTest(mode=mode):
-                gets.clear()
-                _job_id, ledger_id = self._r5_live_form_row(company)
-                if mode == 'dry_run':
-                    with self.factory.begin() as session:
-                        session.get(AutoApplication, ledger_id).mode = 'dry_run'
-                with patch.object(apply_session.ApplySession, '_main', fake_main), \
-                        patch.object(apply_session, '_public_host', return_value=True):
-                    # The default runner (apply_session.run_autonomous) maps the outcome.
-                    outcome = self._r5_execute(ledger_id, None)
-                expected = 'needs_manual' if mode == 'live' else 'dry_run_done'
-                self.assertEqual(outcome, expected)
-                self.assertEqual(gets, [f'https://{company.lower()}.example.org/apply/1'])
-                with self.factory() as session:
-                    row = session.get(AutoApplication, ledger_id)
-                    self.assertEqual((row.state, row.reason), (expected, 'redirect_chain_failed'))
-                    self.assertIsNone(row.next_attempt_at, 'no retry may be scheduled')
-                    self.assertEqual(int(row.attempts or 0), 0)
-                    self.assertFalse(row.send_attempted)
-                    self.assertIsNone(row.claim_token)
-
-    # --- Round 17: no live form submission in v1; email digest for form_ready ----
-
-    def test_r17_live_form_channel_ends_form_ready_and_preserves_other_manual_reasons(self):
+    def test_r18_form_channel_goes_straight_to_form_ready_in_both_modes_without_browser(self):
         self._enable_settings(enabled=True, mode='live', channels=['form'], min_score=60, manual_score=85)
         with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': '1'}, clear=False):
             with self.factory() as session:
                 payload = auto_apply_api._status_payload(session)
                 self.assertNotIn('live_forms_allowed', payload)
                 self.assertIn('notify', payload)
+                self.assertNotIn('from_address', payload['smtp'])
 
-            # 1. Prepared form in live mode -> needs_manual (form_ready), never sending, never send_attempted.
+            # 1. Form in live mode -> needs_manual (form_ready), never sending, never send_attempted, no browser.
             _j1, id1 = self._r5_live_form_row('Kestrel Solar')
-            out1 = self._r5_execute(
-                id1,
-                lambda **_kw: apply_session.AutonomousFormResult(
-                    outcome='dry_run_done',
-                    reason='Dry run: would submit via "Submit".',
-                    summary='Prepared form',
-                    log=[],
-                    screenshot=b'\xff\xd8shot',
-                ),
-            )
+            with patch.object(apply_session, 'create', side_effect=AssertionError('browser must not start')):
+                out1 = self._r5_execute(id1)
             self.assertEqual(out1, 'needs_manual')
             with self.factory() as session:
                 r1 = session.get(AutoApplication, id1)
@@ -3952,41 +3822,18 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 self.assertIsNone(r1.sent_at)
                 self.assertIsNone(r1.sending_started_at)
 
-            # 2. Form session that ended with another manual reason -> keeps that reason (not form_ready).
-            _j2, id2 = self._r5_live_form_row('Bramble Wind')
-            out2 = self._r5_execute(
-                id2,
-                lambda **_kw: apply_session.AutonomousFormResult(
-                    outcome='needs_manual',
-                    reason='login_page',
-                    summary='Account login required.',
-                    log=[],
-                    screenshot=None,
-                ),
-            )
+            # 2. Form in dry_run mode ALSO goes straight to needs_manual (form_ready) — no dry-run distinction.
+            _j2, id2 = self._r5_live_form_row('Alder Grid')
+            with self.factory.begin() as session:
+                session.get(AutoApplication, id2).mode = 'dry_run'
+            with patch.object(apply_session, 'create', side_effect=AssertionError('browser must not start')):
+                out2 = self._r5_execute(id2)
             self.assertEqual(out2, 'needs_manual')
             with self.factory() as session:
                 r2 = session.get(AutoApplication, id2)
-                self.assertEqual((r2.state, r2.reason), ('needs_manual', 'login_page'))
+                self.assertEqual((r2.state, r2.reason), ('needs_manual', 'form_ready'))
                 self.assertFalse(r2.send_attempted)
-
-            # 3. Dry-run mode remains dry_run_done.
-            _j3, id3 = self._r5_live_form_row('Alder Grid')
-            with self.factory.begin() as session:
-                session.get(AutoApplication, id3).mode = 'dry_run'
-            out3 = self._r5_execute(
-                id3,
-                lambda **_kw: apply_session.AutonomousFormResult(
-                    outcome='dry_run_done',
-                    reason='Dry run: would submit via "Submit".',
-                    summary='Prepared',
-                    log=[],
-                    screenshot=None,
-                ),
-            )
-            self.assertEqual(out3, 'dry_run_done')
-            with self.factory() as session:
-                self.assertEqual(session.get(AutoApplication, id3).state, 'dry_run_done')
+                self.assertIsNone(r2.sent_at)
 
     def test_r17_digest_notification_sent_once_with_batching_at_20_and_api_never_leaks_notify_to(self):
         # Populate 25 form_ready rows plus a sheet note and CV text that must NEVER appear in the email.
@@ -4065,7 +3912,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertEqual(len(sent_messages), 1)
             msg1 = sent_messages[0]
             self.assertEqual(msg1['To'], notify_addr)
-            self.assertEqual(msg1['Subject'], 'Radius: 20 applications ready to submit')
+            self.assertEqual(msg1['Subject'], 'Radius: 20 applications to complete')
+            self.assertRegex(msg1['Message-ID'], r'^<radius-notify\.[0-9a-f-]{36}@mail\.example\.org>$')
             self.assertEqual(msg1['Auto-Submitted'], 'auto-generated')
             self.assertEqual(msg1['X-Radius-Notification'], 'form-ready-digest')
             plain1 = msg1.get_body(preferencelist=('plain',)).get_content()
@@ -4092,7 +3940,15 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 smtp_send_fn=lambda _cfg, msg: sent_messages.append(msg),
             )
             self.assertEqual(len(sent_messages), 2)
-            self.assertEqual(sent_messages[1]['Subject'], 'Radius: 5 applications ready to submit')
+            self.assertEqual(sent_messages[1]['Subject'], 'Radius: 5 applications to complete')
+            with self.factory() as session:
+                recorded = session.scalars(
+                    select(AutoApplyNotification).order_by(AutoApplyNotification.id.asc())
+                ).all()
+                self.assertEqual(
+                    [(n.message_id, n.row_count) for n in recorded],
+                    [(sent_messages[0]['Message-ID'], 20), (sent_messages[1]['Message-ID'], 5)],
+                )
             plain2 = sent_messages[1].get_body(preferencelist=('plain',)).get_content()
             self.assertIn('Product Manager 20', plain2)
             self.assertIn('Product Manager 24', plain2)
@@ -4314,23 +4170,37 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
 
         class SpySmtp:
             def __init__(self, *a, **kw):
-                pass
+                self._from = None
+                self._rcpts: list[str] = []
+                self.sock = None
             def ehlo(self):
-                pass
+                return (250, b'ok')
             def starttls(self, context=None):
-                pass
+                return (220, b'ok')
             def login(self, u, p):
-                pass
-            def send_message(self, message, from_addr=None, to_addrs=None):
+                return (235, b'ok')
+            def mail(self, sender):
+                self._from = sender
+                return (250, b'ok')
+            def rcpt(self, recip):
+                self._rcpts.append(recip)
+                return (250, b'ok')
+            def data(self, raw_bytes):
+                from email import policy as email_policy
+                from email.parser import BytesParser
+                parsed_msg = BytesParser(policy=email_policy.default).parsebytes(raw_bytes)
                 captured.append({
-                    'from_addr': from_addr,
-                    'to_addrs': list(to_addrs or []),
-                    'to_header': message.get_all('To', []),
-                    'cc_header': message.get_all('Cc', []),
-                    'bcc_header': message.get_all('Bcc', []),
-                    'raw': message.as_string(),
+                    'from_addr': self._from,
+                    'to_addrs': list(self._rcpts),
+                    'to_header': parsed_msg.get_all('To', []),
+                    'cc_header': parsed_msg.get_all('Cc', []),
+                    'bcc_header': parsed_msg.get_all('Bcc', []),
+                    'raw': raw_bytes.decode('utf-8', errors='replace'),
                 })
+                return (250, b'ok')
             def quit(self):
+                return (221, b'bye')
+            def close(self):
                 pass
 
         env = {
@@ -4425,6 +4295,14 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         del msg['X-Radius-Notification']
         raw_stripped = msg.as_bytes()
 
+        # Record the digest's Message-ID in auto_apply_notifications (exact match only).
+        with self.factory.begin() as session:
+            session.add(AutoApplyNotification(
+                message_id=msg['Message-ID'],
+                sent_at=utcnow(),
+                row_count=1,
+            ))
+
         own_env = {'RADIUS_APPLY_FROM': 'radius@mail.example.org'}
         with patch.dict(os.environ, own_env, clear=False):
             for idx, raw in enumerate((raw_with_header, raw_stripped), start=1):
@@ -4447,6 +4325,403 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             )
             journey = session.scalar(select(JobApplication).where(JobApplication.job_id == job_sent))
             self.assertEqual(journey.status, 'waiting_for_reply')
+
+    # --- Round 18: exact digest filter, fenced notification claims, quota, strict NOTIFY_TO ---
+
+    def test_r18_item2_inbox_stores_and_processes_mail_with_marker_headers_and_unknown_msgid(self):
+        from email.message import EmailMessage
+        from hiring_scraper.app import auto_apply_inbox
+        from hiring_scraper.app.models import ApplicationEmail
+        from hiring_scraper.auto_apply_inbox import parse_email_bytes
+
+        # 1. Mail with marker headers AND user's own From, but an UNKNOWN Message-ID (even <radius-notify.…>)
+        #    MUST NOT be dropped; it is stored and processed normally.
+        spoofed = EmailMessage()
+        spoofed['From'] = 'radius@mail.example.org'
+        spoofed['To'] = 'radius@mail.example.org'
+        spoofed['Subject'] = 'Radius: 1 application to complete'
+        spoofed['Message-ID'] = f'<radius-notify.{uuid.uuid4()}@mail.example.org>'
+        spoofed['Auto-Submitted'] = 'auto-generated'
+        spoofed['X-Radius-Notification'] = 'form-ready-digest'
+        spoofed.set_content('Copied marker headers with an unrecorded Message-ID.')
+
+        # 2. Employer interview reply that also carries X-Radius-Notification header and unknown Message-ID
+        #    MUST be stored and processed normally (copying marker headers has no effect).
+        employer = EmailMessage()
+        employer['From'] = 'hr@nordstern-grid.example.org'
+        employer['To'] = 'radius@mail.example.org'
+        employer['Subject'] = 'Interview invitation'
+        employer['Message-ID'] = f'<emp-{uuid.uuid4()}@nordstern-grid.example.org>'
+        employer['X-Radius-Notification'] = 'form-ready-digest'
+        employer.set_content('We would like to invite you to an interview next week.')
+
+        own_env = {'RADIUS_APPLY_FROM': 'radius@mail.example.org'}
+        with patch.dict(os.environ, own_env, clear=False):
+            parsed1 = parse_email_bytes(spoofed.as_bytes(), uid=101, folder='INBOX', uidvalidity=1)
+            parsed2 = parse_email_bytes(employer.as_bytes(), uid=102, folder='INBOX', uidvalidity=1)
+            with self.factory.begin() as session:
+                stored = auto_apply_inbox.ingest_parsed_emails(session, [parsed1, parsed2])
+                self.assertEqual(len(stored), 2)
+
+        with self.factory() as session:
+            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid.asc())).all()
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(rows[0].message_id, spoofed['Message-ID'])
+            self.assertEqual(rows[1].message_id, employer['Message-ID'])
+            self.assertEqual(rows[1].kind, 'interview')
+
+    def test_r18_item3_expired_lease_reclaimed_and_late_finalisation_changes_nothing(self):
+        job_id = self._add_job(
+            company_name='LeaseCo',
+            title='Backend Engineer',
+            url='https://leaseco.example.org/apply/1',
+            score=75,
+            description='Apply online.',
+        )
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job_id,
+                vacancy_key=f'job:{job_id}',
+                company_keys=['leaseco'],
+                channel='form',
+                target='https://leaseco.example.org/apply/1',
+                mode='live',
+                state='needs_manual',
+                reason='form_ready',
+                planned_score=75,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+
+        env = {
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'mailer',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'secret-password',
+            'RADIUS_APPLY_FROM': 'radius@mail.example.org',
+        }
+        t0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+        t_still_leased = t0 + timedelta(minutes=14, seconds=59)
+        t_expired = t0 + timedelta(minutes=15)
+        t_w2_done = t0 + timedelta(minutes=15, seconds=5)
+        t_w1_late = t0 + timedelta(minutes=16)
+
+        w2_sent: list[object] = []
+
+        # Case A: worker 1 stalls past the 15-min lease, worker 2 reclaims and succeeds,
+        # then worker 1's late failure MUST NOT alter notified_at, notify_attempts, or notify_next_attempt_at.
+        def slow_worker1_then_fail(_cfg, _msg):
+            with self.factory() as probe:
+                r = probe.get(AutoApplication, ledger_id)
+                self.assertIsNotNone(r.notify_claim_token)
+                self.assertEqual(r.notify_claimed_at, t0)
+                w1_token = r.notify_claim_token
+
+            # Before 15 minutes expire, worker 2 cannot reclaim the row.
+            self.assertEqual(
+                auto_apply.send_form_ready_notifications_once(
+                    session_factory=self.factory,
+                    smtp_send_fn=lambda _c, m: w2_sent.append(m),
+                    now=t_still_leased,
+                ),
+                0,
+            )
+            self.assertEqual(w2_sent, [])
+
+            # At 15 minutes, lease is expired -> worker 2 reclaims with a new token and succeeds!
+            w2_clock = iter([t_expired, t_w2_done])
+            reclaimed = auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory,
+                smtp_send_fn=lambda _c, m: w2_sent.append(m),
+                now_fn=lambda: next(w2_clock),
+            )
+            self.assertEqual(reclaimed, 1)
+            self.assertEqual(len(w2_sent), 1)
+            with self.factory() as probe:
+                r = probe.get(AutoApplication, ledger_id)
+                self.assertEqual(r.notified_at, t_w2_done)
+                self.assertIsNone(r.notify_claim_token)
+                self.assertIsNone(r.notify_claimed_at)
+                self.assertNotEqual(r.notify_claim_token, w1_token)
+
+            # Now worker 1 fails late.
+            raise TimeoutError('worker 1 timed out after lease expiry')
+
+        w1_clock = iter([t0, t_w1_late])
+        with patch.dict(os.environ, env, clear=False), self.assertLogs(auto_apply.LOG, level='WARNING'):
+            res1 = auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory,
+                smtp_send_fn=slow_worker1_then_fail,
+                now_fn=lambda: next(w1_clock),
+            )
+        self.assertEqual(res1, 0)
+        with self.factory() as session:
+            r = session.get(AutoApplication, ledger_id)
+            self.assertEqual(r.notified_at, t_w2_done)
+            self.assertEqual(r.notify_attempts, 0)
+            self.assertIsNone(r.notify_next_attempt_at)
+            self.assertIsNone(r.notify_claim_token)
+            self.assertIsNone(r.notify_claimed_at)
+
+        # Case B: worker 1 stalls past the 15-min lease, worker 2 reclaims and FAILS (setting backoff),
+        # then worker 1 returns late SUCCESS -> worker 1 MUST NOT set notified_at or overwrite worker 2's backoff!
+        job_id2 = self._add_job(
+            company_name='LeaseCoTwo',
+            title='Data Engineer',
+            url='https://leasecotwo.example.org/apply/2',
+            score=76,
+            description='Apply online.',
+        )
+        with self.factory.begin() as session:
+            row2 = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job_id2,
+                vacancy_key=f'job:{job_id2}',
+                company_keys=['leasecotwo'],
+                channel='form',
+                target='https://leasecotwo.example.org/apply/2',
+                mode='live',
+                state='needs_manual',
+                reason='form_ready',
+                planned_score=76,
+            )
+            session.add(row2)
+            session.flush()
+            ledger_id2 = row2.id
+
+        t_w2_fail = t_expired + timedelta(seconds=45)
+
+        def slow_worker1_then_succeed(_cfg, _msg):
+            # Worker 2 reclaims at t_expired and fails 45 seconds later -> backoff measured from t_w2_fail!
+            w2_times = iter([t_expired, t_w2_fail])
+            with self.assertLogs(auto_apply.LOG, level='WARNING'):
+                auto_apply.send_form_ready_notifications_once(
+                    session_factory=self.factory,
+                    smtp_send_fn=lambda _c, _m: (_ for _ in ()).throw(smtplib.SMTPConnectError(421, b'busy')),
+                    now_fn=lambda: next(w2_times),
+                )
+            # Worker 1 returns normally (late success).
+
+        w1_times_b = iter([t0, t_w1_late])
+        with patch.dict(os.environ, env, clear=False):
+            res_b = auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory,
+                smtp_send_fn=slow_worker1_then_succeed,
+                now_fn=lambda: next(w1_times_b),
+            )
+        self.assertEqual(res_b, 0)
+        with self.factory() as session:
+            r2 = session.get(AutoApplication, ledger_id2)
+            self.assertIsNone(r2.notified_at)
+            self.assertEqual(r2.notify_attempts, 1)
+            # Backoff measured from time of failure (t_w2_fail), NOT claim time (t_expired).
+            self.assertEqual(r2.notify_next_attempt_at, t_w2_fail + timedelta(minutes=5))
+            self.assertIsNone(r2.notify_claim_token)
+            self.assertIsNone(r2.notify_claimed_at)
+
+    def test_r18_item3_notification_smtp_hard_60s_total_timeout(self):
+        cfg = auto_apply.SmtpConfig(
+            host='smtp.example.org',
+            port=587,
+            user='mailer',
+            password='secret',
+            from_address='radius@mail.example.org',
+        )
+        msg = auto_apply.build_form_ready_notification_email(
+            from_address=cfg.from_address,
+            to_address='applicant@alerts.example.org',
+            items=[{
+                'job_id': 1,
+                'title': 'Engineer',
+                'company': 'TimeoutCo',
+                'score': 75,
+                'apply_url': 'https://timeoutco.example.org/apply/1',
+            }],
+        )
+
+        clock = [1000.0]
+        socket_timeouts: list[float] = []
+
+        class FakeSock:
+            def settimeout(self, val):
+                socket_timeouts.append(val)
+
+        class SlowSmtp:
+            def __init__(self, host, port, timeout=None):
+                socket_timeouts.append(timeout)
+                self.sock = FakeSock()
+                self.timeout = timeout
+                clock[0] += 25.0  # connect took 25s
+            def ehlo(self):
+                clock[0] += 20.0  # ehlo took 20s (45s elapsed)
+                return (250, b'ok')
+            def starttls(self, context=None):
+                clock[0] += 20.0  # starttls took 20s (65s elapsed > 60s hard total timeout!)
+                return (220, b'ok')
+            def login(self, u, p):
+                raise AssertionError('must not reach login after 60s total timeout')
+            def mail(self, sender):
+                raise AssertionError('must not reach mail after 60s total timeout')
+            def rcpt(self, recip):
+                raise AssertionError('must not reach rcpt after 60s total timeout')
+            def data(self, raw):
+                raise AssertionError('must not reach data after 60s total timeout')
+            def quit(self):
+                pass
+            def close(self):
+                pass
+
+        with patch.object(smtplib, 'SMTP', SlowSmtp):
+            with self.assertRaises(TimeoutError):
+                auto_apply._smtp_send_notification(
+                    cfg, msg, 'applicant@alerts.example.org', monotonic_fn=lambda: clock[0],
+                )
+        # Socket timeouts must shrink strictly with the remaining 60s budget.
+        self.assertEqual(socket_timeouts[0], 60.0)
+        self.assertEqual(socket_timeouts[1], 35.0)
+        self.assertEqual(socket_timeouts[2], 15.0)
+
+    def test_r18_item4_quota_counts_only_email_with_send_attempted(self):
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'], daily_limit=1)
+        j_form = self._add_job(
+            company_name='ManualFormCo',
+            title='PM',
+            url='https://manualform.example.org/apply/1',
+            score=75,
+            description='Apply online.',
+        )
+        j_email_next = self._add_job(
+            company_name='NextEmailCo',
+            title='PM',
+            url='https://nextemail.example.org/jobs/1',
+            score=75,
+            application_email='jobs@nextemail.de',
+        )
+        with self.factory.begin() as session:
+            form_row = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=j_form,
+                vacancy_key=f'job:{j_form}',
+                company_keys=['manualformco'],
+                channel='form',
+                target='https://manualform.example.org/apply/1',
+                mode='live',
+                state='needs_manual',
+                reason='form_ready',
+                send_attempted=False,
+            )
+            session.add(form_row)
+            session.flush()
+            form_id = form_row.id
+
+        # User completes the form manually and marks the form_ready row as sent.
+        with self.factory.begin() as session:
+            auto_apply.resolve_auto_application(session, form_id, resolution='sent')
+
+        smtp_env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_FROM': 'apply@my-domain.de',
+        }
+        with patch.dict(os.environ, smtp_env, clear=False), self.factory() as session:
+            self.assertEqual(auto_apply.live_sends_today(session, self.profile_id), 0)
+            profile = session.get(UserProfile, self.profile_id)
+            settings = session.get(AutoApplySettings, 1)
+            job = session.get(Job, j_email_next)
+            _ = job.employer_company, job.feed.company, job.locations
+            # Daily limit is 1, and the completed form_ready row MUST NOT block a live email!
+            res = auto_apply.check_eligibility(session, profile, job, settings, mode='live')
+            self.assertTrue(res.eligible, res.reason)
+
+        # Also: an email row with state='sent' and send_attempted=False does NOT count,
+        # while a live email row with send_attempted=True DOES count.
+        with self.factory.begin() as session:
+            session.add(AutoApplication(
+                profile_id=self.profile_id, job_id=None, vacancy_key='email-no-attempt',
+                company_keys=['noattempt'], channel='email', target='jobs@noattempt.de',
+                mode='live', state='sent', send_attempted=False, sent_at=utcnow(),
+            ))
+        with self.factory() as session:
+            self.assertEqual(auto_apply.live_sends_today(session, self.profile_id), 0)
+
+        with self.factory.begin() as session:
+            session.add(AutoApplication(
+                profile_id=self.profile_id, job_id=None, vacancy_key='email-attempted',
+                company_keys=['attempted'], channel='email', target='jobs@attempted.de',
+                mode='live', state='needs_manual', reason='bounced', send_attempted=True,
+                sending_started_at=utcnow(),
+            ))
+        with self.factory() as session:
+            self.assertEqual(auto_apply.live_sends_today(session, self.profile_id), 1)
+
+    def test_r18_item5_strict_notify_to_validation_and_no_addresses_in_api(self):
+        valid_addresses = (
+            'applicant@alerts.example.org',
+            "o'connor+radius@my-mail.de",
+            'a@b.co',
+            f'user@{"a" * 63}.example.org',
+            'user@sub-1.my-domain.internal',
+        )
+        for addr in valid_addresses:
+            with self.subTest(valid=addr), patch.dict(os.environ, {'RADIUS_AUTO_APPLY_NOTIFY_TO': addr}, clear=False):
+                self.assertEqual(auto_apply.notify_to_address(log_invalid=True), addr)
+
+        invalid_addresses = (
+            'user@localhost',                         # fewer than 2 labels
+            'user@-leading.example.org',              # label starts with '-'
+            'user@trailing-.example.org',             # label ends with '-'
+            'user@double..dot.example.org',           # empty label
+            'user@.leadingdot.example.org',           # empty leading label
+            'user@trailingdot.example.org.',          # empty trailing label
+            f'user@{"a" * 64}.example.org',           # label > 63 chars
+            'user@bad_underscore.example.org',        # invalid char in label
+            'user@münchen.de',                        # non-ASCII domain label
+            '.leadingdot@example.org',                # invalid local part
+            'trailingdot.@example.org',               # invalid local part
+            'a..b@example.org',                       # consecutive dots in local part
+            f'{"a" * 65}@example.org',                # local part > 64 chars
+            'two@a.de@b.de',                          # multiple '@'
+        )
+        for bad in invalid_addresses:
+            with self.subTest(invalid=bad), \
+                    patch.dict(os.environ, {'RADIUS_AUTO_APPLY_NOTIFY_TO': bad}, clear=False), \
+                    self.assertLogs(auto_apply.LOG, level='WARNING') as logs:
+                self.assertIsNone(auto_apply.notify_to_address(log_invalid=True))
+                self.assertFalse(auto_apply.notify_configured())
+            joined = '\n'.join(logs.output)
+            self.assertIn('notify_to_invalid', joined)
+            self.assertNotIn(bad, joined)
+
+        # API never returns any address (neither smtp.from_address nor notify address).
+        def override_session():
+            with self.factory() as session:
+                yield session
+
+        api.app.dependency_overrides[database.get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+        client = TestClient(api.app)
+        env = {
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_FROM': 'sender-secret@my-domain.de',
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'notify-secret@my-domain.de',
+        }
+        with patch.dict(os.environ, env, clear=False):
+            resp = client.get('/api/v1/auto-apply')
+            self.assertEqual(resp.status_code, 200)
+            body = resp.json()
+            self.assertEqual(body['smtp'], {'configured': True})
+            self.assertEqual(body['notify'], {'configured': True, 'recipient_configured': True})
+            self.assertNotIn('sender-secret@my-domain.de', resp.text)
+            self.assertNotIn('notify-secret@my-domain.de', resp.text)
+
+            put_resp = client.put('/api/v1/auto-apply', json={'daily_limit': 4})
+            self.assertEqual(put_resp.status_code, 200)
+            self.assertEqual(put_resp.json()['smtp'], {'configured': True})
+            self.assertNotIn('sender-secret@my-domain.de', put_resp.text)
+            self.assertNotIn('notify-secret@my-domain.de', put_resp.text)
 
 
 if __name__ == '__main__':

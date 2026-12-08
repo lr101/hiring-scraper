@@ -141,9 +141,10 @@ the session never touches the database.
 ## Auto-apply
 
 `app.auto_apply_worker` (service `auto-apply-worker`, migration `0054_auto_apply`) automates
-well-matching non-LinkedIn applications by email or autonomous Codex form filling while leaving
-very-fitting roles (`match_score >= manual_score`) to the applicant (see [auto-apply spec](auto-apply.md)).
-It is disabled and in `dry_run` mode by default.
+well-matching non-LinkedIn applications by email and creates "Open to complete" reminders for
+web-form jobs while leaving very-fitting roles (`match_score >= manual_score`) to the applicant
+(see [auto-apply spec](auto-apply.md)). Auto-apply runs no browser automation in v1 (interactive
+Apply Prep on the job page is separate). It is disabled and in `dry_run` mode by default.
 
 - **Manual-application sheet:** `auto_apply_sheet.py` converts public `docs.google.com` Google Sheets
   links to CSV exports, fetches them through the SSRF-checked HTTP client, and discards every
@@ -162,19 +163,17 @@ It is disabled and in `dry_run` mode by default.
   fail-closed document freshness, and commits `state = 'sending'`, `send_attempted = true`,
   `claim_token`, and `sending_started_at` synchronously. All final writes fence on `claim_token`;
   startup and periodic recovery mark only `sending` rows older than 45 minutes as `uncertain` and
-  never auto-retry. For web-form jobs in live mode, the worker runs a dry-run (`no_post`) browser
-  session to prepare the form, marks the row `needs_manual` (`form_ready`) unless another manual
-  reason occurred, and sends a batched digest notification email (up to 20 per cycle, with retry
-  backoff up to 5 attempts via `notified_at`/`notify_attempts`) to `RADIUS_AUTO_APPLY_NOTIFY_TO`
-  when configured.
-- **Channels and credentials:** SMTP credentials and `RADIUS_AUTO_APPLY_NOTIFY_TO` come solely
-  from environment variables (`RADIUS_APPLY_SMTP_*`, `RADIUS_APPLY_FROM`,
-  `RADIUS_AUTO_APPLY_NOTIFY_TO`) and are never stored, logged or returned. Autonomous form
-  sessions reuse `apply_session.py` inside the worker without a viewer, always running in
-  `no_post` (dry-run) mode: checking every redirect hop via `route.fetch(max_redirects=0)` before
-  connecting, aborting every non-GET request, WebSocket, post-initial main-frame navigation and
-  late `fetch`/XHR, verifying form frame + action host (exact host on multi-tenant ATS domains),
-  and recording what would be submitted without ever clicking submit.
+  never auto-retry. For web-form jobs in both modes, the worker opens no browser and marks the
+  row `needs_manual` (`form_ready`) once documents are ready, then sends a batched digest reminder
+  email (up to 20 per cycle, fenced 15-minute `notify_claim_token`/`notify_claimed_at` lease, 60 s
+  hard SMTP total timeout, recorded in `auto_apply_notifications`, retry backoff up to 5 attempts
+  from failure time) to `RADIUS_AUTO_APPLY_NOTIFY_TO` when configured. The live daily quota counts
+  only `channel = 'email'` rows with `send_attempted`.
+- **Channels and credentials:** SMTP credentials, `RADIUS_APPLY_FROM`, and
+  `RADIUS_AUTO_APPLY_NOTIFY_TO` (the user's own trusted mailbox) come solely from environment
+  variables (`RADIUS_APPLY_SMTP_*`, `RADIUS_APPLY_FROM`, `RADIUS_AUTO_APPLY_NOTIFY_TO`) and are
+  never stored, logged or returned by the API (which reports only `configured` booleans). Auto-apply
+  never opens employer pages in v1.
 - **Application inbox (phase 2, in migration `0054_auto_apply`):**
   `auto_apply_inbox.py` and `app/auto_apply_inbox.py` poll the dedicated mailbox every 5 minutes over
   TLS using strictly read-only IMAP (`EXAMINE`, `RFC822.SIZE`, `INTERNALDATE`, `BODY.PEEK[]` only;

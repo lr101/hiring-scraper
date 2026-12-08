@@ -1,4 +1,4 @@
-"""Core auto-apply engine: settings, sheet import, eligibility, documents, email and form preparation.
+"""Core auto-apply engine: settings, sheet import, eligibility, documents, email sending and form reminders.
 
 Hard invariants:
 1. Never apply twice: unique partial index + durable ``sending`` commit before any
@@ -7,12 +7,12 @@ Hard invariants:
    ledger row to ``sending`` (serialized with a PostgreSQL advisory lock).
 3. Sheet notes / unrecognised columns are discarded at parse time and never stored,
    logged or returned.
-4. Default is disabled + dry_run. Dry-run never contacts SMTP. Radius never submits web
-   forms automatically in v1: form sessions always run in dry-run (no-post) mode, and in
-   live mode prepared forms enter ``needs_manual`` (``form_ready``) with an optional digest
-   notification email to ``RADIUS_AUTO_APPLY_NOTIFY_TO``.
-5. SMTP credentials and ``RADIUS_AUTO_APPLY_NOTIFY_TO`` come only from environment
-   variables, never stored, logged or returned by the API.
+4. Default is disabled + dry_run. Dry-run never contacts SMTP. Auto-apply never opens
+   employer web pages or submits web forms in v1: form-only jobs go straight to
+   ``needs_manual`` (``form_ready``) in both modes with an optional digest reminder email
+   to ``RADIUS_AUTO_APPLY_NOTIFY_TO``.
+5. SMTP credentials, ``RADIUS_APPLY_FROM`` and ``RADIUS_AUTO_APPLY_NOTIFY_TO`` come only
+   from environment variables, never stored, logged or returned by the API.
 """
 from __future__ import annotations
 
@@ -46,7 +46,6 @@ from hiring_scraper.app import (
     application_pdf,
     application_preparation_queue,
     apply_session,
-    apply_sessions,
     auto_preparation,
     codex_runtime,
 )
@@ -60,6 +59,7 @@ from hiring_scraper.app.models import (
     ApplicationDocument,
     ApplicationMomentumEvent,
     AutoApplication,
+    AutoApplyNotification,
     AutoApplySettings,
     Company,
     ExternalApplication,
@@ -134,7 +134,6 @@ SMTP_ERROR_CATEGORIES = frozenset({
 RETRY_BACKOFF = (timedelta(minutes=10), timedelta(hours=1), timedelta(hours=6))
 MAX_ATTEMPTS = 3
 FORM_READY_REASON = 'form_ready'
-_START_CHAIN_MANUAL_REASONS = frozenset({'redirect_chain_failed', 'redirect_loop'})
 NOTIFY_BATCH_LIMIT = 20
 MAX_NOTIFY_ATTEMPTS = 5
 NOTIFY_RETRY_BACKOFF = (
@@ -143,7 +142,8 @@ NOTIFY_RETRY_BACKOFF = (
     timedelta(hours=1),
     timedelta(hours=4),
 )
-NOTIFY_CLAIM_LEASE = timedelta(minutes=5)
+NOTIFY_CLAIM_LEASE = timedelta(minutes=15)
+NOTIFY_SMTP_TOTAL_TIMEOUT_SECONDS = 60.0
 MAX_LOG_ENTRIES = 60
 PLAN_BATCH_LIMIT = 25
 MAX_QUEUED_BATCH = 5
@@ -186,6 +186,8 @@ _EMAIL_ATEXT = r"A-Z0-9!#$%&'*+/=?^_`{|}~-"
 _EMAIL_ATEXT_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-/=?^_`{|}~"
 )
+_EMAIL_LOCAL_FULL_RE = re.compile(rf'^[{_EMAIL_ATEXT}]+(?:\.[{_EMAIL_ATEXT}]+)*$', re.I)
+_DOMAIN_LABEL_RE = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$')
 _EMAIL_ADDR_PATTERN = rf"[{_EMAIL_ATEXT}]+(?:\.[{_EMAIL_ATEXT}]+)*@[A-Z0-9.-]+\.[A-Z]{{2,}}"
 _EMAIL_RE = re.compile(rf"\b{_EMAIL_ADDR_PATTERN}\b", re.I)
 _EMAIL_FULL_RE = re.compile(_EMAIL_ADDR_PATTERN, re.I)
@@ -283,6 +285,35 @@ class EligibilityResult:
 
 # --- SMTP configuration (env only, never logged or returned) ----------------------
 
+def _valid_domain_labels(domain: str) -> bool:
+    """Validate domain labels: >= 2 labels, each 1-63 chars of [A-Za-z0-9-], no leading/trailing '-'."""
+    if not domain or len(domain) > 253 or not domain.isascii():
+        return False
+    labels = domain.split('.')
+    if len(labels) < 2:
+        return False
+    return all(_DOMAIN_LABEL_RE.fullmatch(label) is not None for label in labels)
+
+
+def _valid_notify_address(value: str | None) -> str | None:
+    """Validate ``RADIUS_AUTO_APPLY_NOTIFY_TO`` by RFC atext local-part and strict domain-label rules."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 254 or any(ch.isspace() or ch in '\r\n<>' for ch in cleaned):
+        return None
+    if cleaned.count('@') != 1:
+        return None
+    local, domain = cleaned.split('@', 1)
+    if not local or len(local) > 64 or not local.isascii():
+        return None
+    if not _EMAIL_LOCAL_FULL_RE.fullmatch(local):
+        return None
+    if not _valid_domain_labels(domain):
+        return None
+    return cleaned
+
+
 def _valid_email(value: str | None) -> str | None:
     if not isinstance(value, str):
         return None
@@ -292,6 +323,8 @@ def _valid_email(value: str | None) -> str | None:
     if not _EMAIL_FULL_RE.fullmatch(cleaned):
         return None
     local, domain = cleaned.rsplit('@', 1)
+    if len(local) > 64 or not _valid_domain_labels(domain):
+        return None
     if domain.casefold() in _IGNORED_EMAIL_DOMAINS:
         return None
     if not registrable_domain(domain):
@@ -336,10 +369,8 @@ def smtp_config() -> SmtpConfig | None:
 
 
 def smtp_status() -> dict[str, Any]:
-    """API-safe SMTP status: reports only whether configured and the From address."""
-    cfg = smtp_config()
-    from_addr = cfg.from_address if cfg else _valid_email(os.environ.get('RADIUS_APPLY_FROM'))
-    return {'configured': cfg is not None, 'from_address': from_addr}
+    """API-safe SMTP status: reports only whether configured (never returns any address)."""
+    return {'configured': smtp_config() is not None}
 
 
 def notify_to_address(*, log_invalid: bool = False) -> str | None:
@@ -350,7 +381,7 @@ def notify_to_address(*, log_invalid: bool = False) -> str | None:
     raw = os.environ.get('RADIUS_AUTO_APPLY_NOTIFY_TO')
     if raw is None or not raw.strip():
         return None
-    parsed = _valid_email(raw)
+    parsed = _valid_notify_address(raw)
     if parsed is None:
         if log_invalid:
             LOG.warning('notify_to_invalid')
@@ -781,7 +812,11 @@ def _vacancy_group_scope(session: Session, job: Job) -> tuple[str, set[int], set
 
 def live_sends_today(session: Session, profile_id: int, *, ignore_ledger_id: int | None = None,
                      now: datetime | None = None) -> int:
-    """Count live send attempts for today (UTC) by send time, regardless of current state (e.g. bounced)."""
+    """Count live email send attempts for today (UTC) by send time, regardless of current state (e.g. bounced).
+
+    Round 18 (item 4): counts only ``channel = 'email'`` rows with ``send_attempted = True``;
+    manually completed ``form_ready`` rows never count against the live email quota.
+    """
     current = now or utcnow()
     day_start = current.replace(hour=0, minute=0, second=0, microsecond=0)
     send_time = func.coalesce(
@@ -792,10 +827,8 @@ def live_sends_today(session: Session, profile_id: int, *, ignore_ledger_id: int
     stmt = select(func.count()).select_from(AutoApplication).where(
         AutoApplication.profile_id == profile_id,
         AutoApplication.mode == 'live',
-        or_(
-            AutoApplication.send_attempted.is_(True),
-            AutoApplication.state.in_(('sending', 'sent', 'uncertain')),
-        ),
+        AutoApplication.channel == 'email',
+        AutoApplication.send_attempted.is_(True),
         send_time >= day_start,
     )
     if ignore_ledger_id is not None:
@@ -2653,37 +2686,20 @@ def execute_email_application(
     return 'noop'
 
 
-# --- Form preparation (dry-run / no-post only; v1 never submits forms) ------------
+# --- Form reminders (no browser session in v1) ------------------------------------
 
 def execute_form_application(
     ledger_id: int,
     *,
     session_factory=None,
-    form_runner=None,
 ) -> str:
-    """Prepare one ready form ledger row using dry-run (no-post) ``apply_session``.
+    """Mark one ready form ledger row as ``needs_manual`` (``form_ready``) without opening any browser.
 
-    Radius never submits web forms automatically in v1. Every form session runs in
-    ``no_post`` (dry-run) mode so no non-GET or submitting request leaves the browser.
-    In ``live`` mode, a prepared form enters ``needs_manual`` with reason ``form_ready``
-    (unless the session already ended with another manual reason). In ``dry_run`` mode,
-    behavior is unchanged (``dry_run_done``).
+    Round 18 (item 1): auto-apply no longer runs any browser session or opens employer pages.
+    A job whose only channel is a form goes straight to ``needs_manual`` with reason
+    ``form_ready`` in both ``dry_run`` and ``live`` modes; nothing is sent to the employer.
     """
     factory = session_factory or SessionLocal
-    runner = form_runner or apply_session.run_autonomous
-
-    if not codex_runtime.status().get('enabled') or not codex_runtime.subscription_usage().get('allowed'):
-        with factory.begin() as session:
-            acquire_authorise_lock(session)
-            row = session.scalar(select(AutoApplication).where(AutoApplication.id == ledger_id).with_for_update())
-            if row is not None and row.state == 'ready':
-                if live_row_gated_off(row):
-                    return 'noop'
-                row.next_attempt_at = utcnow() + timedelta(minutes=10)
-                row.updated_at = utcnow()
-        return 'deferred'
-
-    claim_token = str(uuid.uuid4())
     now = utcnow()
     lease_cutoff = now - SENDING_LEASE_TIMEOUT
 
@@ -2713,14 +2729,14 @@ def execute_form_application(
                 row.next_attempt_at = now + timedelta(minutes=5)
                 row.claim_token = None
                 row.updated_at = now
-                append_log(row, 'system', 'Live form preparation deferred: auto-apply disabled or switched to dry_run.')
+                append_log(row, 'system', 'Live form reminder deferred: auto-apply disabled or switched to dry_run.')
                 return 'deferred'
             if row.channel not in (settings.channels or []):
                 row.state = 'skipped'
                 row.reason = 'channel_disabled'
                 row.claim_token = None
                 row.updated_at = now
-                append_log(row, 'system', 'Skipped before form session: form channel is disabled.')
+                append_log(row, 'system', 'Skipped: form channel is disabled.')
                 return row.state
 
         profile = session.get(UserProfile, row.profile_id)
@@ -2761,7 +2777,7 @@ def execute_form_application(
             row.reason = check.reason
             row.claim_token = None
             row.updated_at = now
-            append_log(row, 'system', f'Skipped before form session: {check.reason}')
+            append_log(row, 'system', f'Skipped before manual handoff: {check.reason}')
             return row.state
 
         if not _reservation_matches(row, check):
@@ -2769,7 +2785,7 @@ def execute_form_application(
             row.reason = 'target_changed'
             row.claim_token = None
             row.updated_at = now
-            append_log(row, 'system', 'Target, channel, or company changed before form session; returned to planning.')
+            append_log(row, 'system', 'Target, channel, or company changed; returned to planning.')
             return row.state
 
         docs_ok, stale_reason = verify_documents_fresh(session, profile, job, row)
@@ -2779,90 +2795,14 @@ def execute_form_application(
             row.claim_token = None
             row.next_attempt_at = None
             row.updated_at = now
-            append_log(row, 'system', f'Documents stale before form session ({stale_reason}); returning to preparing.')
+            append_log(row, 'system', f'Documents stale ({stale_reason}); returning to preparing.')
             return row.state
 
-        name, _phone = _applicant_contact(profile)
-        try:
-            files, letter_body, language = _load_verified_pdfs(session, row, name)
-        except Exception as error:  # noqa: BLE001
-            row.claim_token = None
-            record_transient_failure(row, str(error), fallback_state='preparing')
-            return row.state
-
-        letter_text = apply_sessions._letter_text(letter_body) if letter_body else ''
-        context = apply_sessions._context(profile, job, letter_text)
-        # Use RADIUS_APPLY_FROM as the contact email in auto-filled forms when configured.
-        apply_from = _valid_email(os.environ.get('RADIUS_APPLY_FROM'))
-        if apply_from:
-            context.setdefault('applicant', {}).setdefault('contact', {})['email'] = apply_from
-        context['locale'] = 'de-DE' if language == 'de' else 'en-GB'
-
-        row.claim_token = claim_token
-        row.updated_at = now
-
-        profile_id = row.profile_id
-        job_id = row.job_id
-        target_url = row.target
-        job_title = job.title
-
-    # Outside DB transaction: always run the dry-run (no_post) autonomous browser session.
-    result = runner(
-        profile_id=profile_id,
-        job_id=job_id,
-        url=target_url,
-        title=job_title,
-        context=context,
-        files=files,
-    )
-
-    now = utcnow()
-    with factory.begin() as session:
-        acquire_authorise_lock(session)
-        row = session.scalar(
-            select(AutoApplication)
-            .where(
-                AutoApplication.id == ledger_id,
-                AutoApplication.state == 'ready',
-                AutoApplication.claim_token == claim_token,
-            )
-            .with_for_update()
-        )
-        if row is None:
-            return 'noop'
-        if result.screenshot:
-            row.screenshot = result.screenshot
-        for entry in (result.log or [])[-20:]:
-            append_log(row, str(entry.get('kind') or 'form'), str(entry.get('text') or ''))
-
-        if result.outcome == 'transient_error':
-            row.claim_token = None
-            record_transient_failure(row, result.reason or 'Form browser failed to start', fallback_state='ready')
-            return row.state
-
-        if run_mode != 'live':
-            if result.outcome == 'dry_run_done':
-                row.state = 'dry_run_done'
-                row.reason = result.reason or result.summary or 'Dry run completed.'
-                row.claim_token = None
-                row.updated_at = now
-                return row.state
-            row.state = 'needs_manual'
-            row.reason = result.reason or result.summary or 'Form requires manual completion.'
-            row.claim_token = None
-            row.updated_at = now
-            return row.state
-
-        # Live mode, form channel: never submits. Prepared forms become needs_manual (form_ready)
-        # unless the session already ended with another manual reason.
         row.state = 'needs_manual'
+        row.reason = FORM_READY_REASON
         row.claim_token = None
         row.updated_at = now
-        if result.outcome == 'dry_run_done' and result.reason not in _START_CHAIN_MANUAL_REASONS:
-            row.reason = FORM_READY_REASON
-            append_log(row, 'system', 'Form prepared in dry-run mode; ready for manual submission.')
-        else:
-            row.reason = result.reason or result.summary or 'Form requires manual completion.'
+        append_log(row, 'system', 'Documents ready; open the apply link to complete the form manually.')
         return row.state
 
 
@@ -2888,10 +2828,10 @@ def build_form_ready_notification_email(
     if not items:
         raise ValueError('Notification digest requires at least one item.')
     domain = clean_from.rsplit('@', 1)[-1]
-    clean_msgid = _normalize_header_value(message_id or f'<radius-notify.{uuid.uuid4().hex}@{domain}>')
+    clean_msgid = _normalize_header_value(message_id or f'<radius-notify.{uuid.uuid4()}@{domain}>')
     count = len(items)
     noun = 'application' if count == 1 else 'applications'
-    subject = _normalize_header_value(f'Radius: {count} {noun} ready to submit', max_length=200)
+    subject = _normalize_header_value(f'Radius: {count} {noun} to complete', max_length=200)
 
     clean_base = str(base_url or '').strip().rstrip('/')
     if clean_base and not apply_session.public_url(clean_base):
@@ -2907,7 +2847,7 @@ def build_form_ready_notification_email(
 
     intro = (
         f'{count} web-form {"application is" if count == 1 else "applications are"} '
-        'prepared and ready for you to submit manually:'
+        'waiting for you to open and complete:'
     )
     plain_lines = [intro, '']
     html_items: list[str] = []
@@ -2944,7 +2884,7 @@ def build_form_ready_notification_email(
             parts.append('<br>' + ' &middot; '.join(links))
         html_items.append(f'<li>{"".join(parts)}</li>')
 
-    footer = 'Radius never submits web forms automatically. Open each apply link above to submit, then mark it as sent in Radius.'
+    footer = 'Radius does not open or submit web forms automatically. Open each apply link above to complete it, then mark it as sent in Radius.'
     plain_lines.append(footer)
     msg.set_content('\n'.join(plain_lines) + '\n', charset='utf-8')
 
@@ -2959,13 +2899,83 @@ def build_form_ready_notification_email(
     return msg
 
 
-def _smtp_send_notification(cfg: SmtpConfig, message: EmailMessage, to_address: str) -> None:
-    """Connect, authenticate, and send a notification strictly to ``to_address``."""
-    server = _smtp_connect(cfg)
+def _smtp_send_notification(
+    cfg: SmtpConfig,
+    message: EmailMessage,
+    to_address: str,
+    *,
+    total_timeout: float = NOTIFY_SMTP_TOTAL_TIMEOUT_SECONDS,
+    monotonic_fn=None,
+) -> None:
+    """Connect, authenticate, and send a notification strictly to ``to_address`` within a hard total timeout."""
+    mono = monotonic_fn or time.monotonic
+    deadline = mono() + float(total_timeout)
+    raw_message = message.as_bytes(policy=email_policy.SMTP)
+
+    def _remaining() -> float:
+        rem = deadline - mono()
+        if rem <= 0:
+            raise TimeoutError('Notification SMTP total timeout exceeded.')
+        return rem
+
+    def _bound_socket(server) -> None:
+        rem = _remaining()
+        server.timeout = rem
+        sock = getattr(server, 'sock', None)
+        if sock is not None and hasattr(sock, 'settimeout'):
+            sock.settimeout(max(0.001, rem))
+
+    server = None
     try:
-        server.send_message(message, from_addr=cfg.from_address, to_addrs=[to_address])
+        if cfg.port == 465:
+            server = smtplib.SMTP_SSL(
+                cfg.host, cfg.port, timeout=_remaining(), context=ssl.create_default_context(),
+            )
+            _bound_socket(server)
+            server.ehlo()
+        else:
+            server = smtplib.SMTP(cfg.host, cfg.port, timeout=_remaining())
+            _bound_socket(server)
+            server.ehlo()
+            _bound_socket(server)
+            server.starttls(context=ssl.create_default_context())
+            _bound_socket(server)
+            server.ehlo()
+        if cfg.user and cfg.password:
+            _bound_socket(server)
+            server.login(cfg.user, cfg.password)
+        _bound_socket(server)
+        mail_code, mail_resp = server.mail(cfg.from_address)
+        if mail_code != 250:
+            raise smtplib.SMTPSenderRefused(mail_code, mail_resp, cfg.from_address)
+        _bound_socket(server)
+        rcpt_code, rcpt_resp = server.rcpt(to_address)
+        if rcpt_code not in (250, 251):
+            raise smtplib.SMTPRecipientsRefused({to_address: (rcpt_code, rcpt_resp)})
+        _bound_socket(server)
+        data_code, data_resp = server.data(raw_message)
+        if data_code != 250:
+            raise smtplib.SMTPDataError(data_code, data_resp)
+    except Exception as error:  # noqa: BLE001
+        if mono() >= deadline and not isinstance(error, (TimeoutError, socket.timeout)):
+            raise TimeoutError('Notification SMTP total timeout exceeded.') from error
+        raise
     finally:
-        _smtp_close(server)
+        if server is not None:
+            rem = deadline - mono()
+            if rem > 0.25:
+                sock = getattr(server, 'sock', None)
+                if sock is not None and hasattr(sock, 'settimeout'):
+                    try:
+                        sock.settimeout(min(2.0, rem))
+                    except Exception:  # noqa: BLE001
+                        pass
+                _smtp_close(server)
+            else:
+                try:
+                    server.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def send_form_ready_notifications_once(
@@ -2973,12 +2983,16 @@ def send_form_ready_notifications_once(
     session_factory=None,
     smtp_send_fn=None,
     now: datetime | None = None,
+    now_fn=None,
+    monotonic_fn=None,
     batch_limit: int = NOTIFY_BATCH_LIMIT,
 ) -> int:
-    """Claim up to 20 un-notified ``form_ready`` rows and send one digest email to ``RADIUS_AUTO_APPLY_NOTIFY_TO``.
+    """Claim up to 20 un-notified ``form_ready`` rows with a fenced 15-minute lease and send one digest email.
 
     Does not depend on ``RADIUS_AUTO_APPLY_LIVE``; requires only ``RADIUS_AUTO_APPLY_NOTIFY_TO`` and SMTP.
-    Failures increment ``notify_attempts`` with backoff (max 5) and never alter row ``state`` or ``reason``.
+    Records the generated digest ``Message-ID`` in ``auto_apply_notifications`` so the inbox ignores
+    only our own digests. Finalisation updates only rows whose ``notify_claim_token`` still matches,
+    clears the claim token, and measures failure backoff from the time of failure.
     """
     to_address = notify_to_address(log_invalid=True)
     if to_address is None:
@@ -2987,9 +3001,18 @@ def send_form_ready_notifications_once(
     if cfg is None:
         return 0
 
+    def _current_time() -> datetime:
+        if now_fn is not None:
+            return now_fn()
+        return now if now is not None else utcnow()
+
     factory = session_factory or SessionLocal
-    current = now or utcnow()
+    claimed_at = _current_time()
+    lease_cutoff = claimed_at - NOTIFY_CLAIM_LEASE
+    claim_token = str(uuid.uuid4())
     limit = max(1, min(int(batch_limit), NOTIFY_BATCH_LIMIT))
+    domain = cfg.from_address.rsplit('@', 1)[-1]
+    digest_message_id = f'<radius-notify.{uuid.uuid4()}@{domain}>'
 
     with factory.begin() as session:
         rows = session.scalars(
@@ -3001,7 +3024,12 @@ def send_form_ready_notifications_once(
                 AutoApplication.notify_attempts < MAX_NOTIFY_ATTEMPTS,
                 or_(
                     AutoApplication.notify_next_attempt_at.is_(None),
-                    AutoApplication.notify_next_attempt_at <= current,
+                    AutoApplication.notify_next_attempt_at <= claimed_at,
+                ),
+                or_(
+                    AutoApplication.notify_claim_token.is_(None),
+                    AutoApplication.notify_claimed_at.is_(None),
+                    AutoApplication.notify_claimed_at <= lease_cutoff,
                 ),
             )
             .order_by(AutoApplication.created_at.asc(), AutoApplication.id.asc())
@@ -3052,21 +3080,28 @@ def send_form_ready_notifications_once(
                 'score': int(score) if score is not None else None,
                 'apply_url': apply_url,
             })
-            # Short lease while SMTP runs so concurrent workers skip this batch without losing it on crash.
-            row.notify_next_attempt_at = current + NOTIFY_CLAIM_LEASE
+            row.notify_claim_token = claim_token
+            row.notify_claimed_at = claimed_at
 
-    message = build_form_ready_notification_email(
-        from_address=cfg.from_address,
-        to_address=to_address,
-        items=items,
-    )
+        message = build_form_ready_notification_email(
+            from_address=cfg.from_address,
+            to_address=to_address,
+            items=items,
+            message_id=digest_message_id,
+        )
+        session.add(AutoApplyNotification(
+            message_id=digest_message_id,
+            sent_at=claimed_at,
+            row_count=len(claimed_ids),
+        ))
 
     try:
         if smtp_send_fn is not None:
             smtp_send_fn(cfg, message)
         else:
-            _smtp_send_notification(cfg, message, to_address)
+            _smtp_send_notification(cfg, message, to_address, monotonic_fn=monotonic_fn)
     except Exception as error:  # noqa: BLE001
+        failed_at = _current_time()
         category, code = classify_smtp_error(error)
         safe_err = format_smtp_error(category, code)
         gave_up = False
@@ -3075,6 +3110,7 @@ def send_form_ready_notifications_once(
                 select(AutoApplication)
                 .where(
                     AutoApplication.id.in_(claimed_ids),
+                    AutoApplication.notify_claim_token == claim_token,
                     AutoApplication.notified_at.is_(None),
                 )
                 .order_by(AutoApplication.id.asc())
@@ -3082,24 +3118,27 @@ def send_form_ready_notifications_once(
             ).all()
             for row in failed_rows:
                 row.notify_attempts = int(row.notify_attempts or 0) + 1
+                row.notify_claim_token = None
+                row.notify_claimed_at = None
                 if row.notify_attempts >= MAX_NOTIFY_ATTEMPTS:
                     row.notify_next_attempt_at = None
                     gave_up = True
                 else:
                     delay = NOTIFY_RETRY_BACKOFF[min(row.notify_attempts - 1, len(NOTIFY_RETRY_BACKOFF) - 1)]
-                    row.notify_next_attempt_at = current + delay
+                    row.notify_next_attempt_at = failed_at + delay
         if gave_up:
             LOG.warning('form_ready_notify_gave_up (%s)', safe_err)
         else:
             LOG.warning('form_ready_notify_failed (%s)', safe_err)
         return 0
 
-    sent_at = now or utcnow()
+    sent_at = _current_time()
     with factory.begin() as session:
         sent_rows = session.scalars(
             select(AutoApplication)
             .where(
                 AutoApplication.id.in_(claimed_ids),
+                AutoApplication.notify_claim_token == claim_token,
                 AutoApplication.notified_at.is_(None),
             )
             .order_by(AutoApplication.id.asc())
@@ -3108,7 +3147,15 @@ def send_form_ready_notifications_once(
         for row in sent_rows:
             row.notified_at = sent_at
             row.notify_next_attempt_at = None
-    return len(claimed_ids)
+            row.notify_claim_token = None
+            row.notify_claimed_at = None
+        if sent_rows:
+            notif = session.scalar(
+                select(AutoApplyNotification).where(AutoApplyNotification.message_id == digest_message_id)
+            )
+            if notif is not None:
+                notif.sent_at = sent_at
+    return len(sent_rows)
 
 
 # --- Reconciliation & Candidate Planning ------------------------------------------
@@ -3476,7 +3523,7 @@ def advance_preparing_once(*, session_factory=None) -> int:
     return advanced
 
 
-def send_next_ready_once(*, session_factory=None, smtp_send_fn=None, form_runner=None) -> str | None:
+def send_next_ready_once(*, session_factory=None, smtp_send_fn=None) -> str | None:
     """D3: Send at most one ``ready`` application for the current effective mode; never consume live rows when gated off."""
     factory = session_factory or SessionLocal
     now = utcnow()
@@ -3506,7 +3553,7 @@ def send_next_ready_once(*, session_factory=None, smtp_send_fn=None, form_runner
 
     if channel == 'email':
         return execute_email_application(ledger_id, session_factory=factory, smtp_send_fn=smtp_send_fn)
-    return execute_form_application(ledger_id, session_factory=factory, form_runner=form_runner)
+    return execute_form_application(ledger_id, session_factory=factory)
 
 
 # --- Resolution & serialization ---------------------------------------------------

@@ -34,7 +34,7 @@ type AutoApplySettingsData = {
 
 type AutoApplyLiveStatus = {
   live_allowed: boolean
-  smtp: { configured: boolean; from_address: string | null }
+  smtp: { configured: boolean }
   notify?: { configured: boolean; recipient_configured?: boolean }
   inbox?: InboxStatusData
   sheet: {
@@ -113,7 +113,7 @@ function isFormReady(item: AutoApplicationItem): boolean {
 }
 
 function formatStateLabel(item: AutoApplicationItem): string {
-  if (isFormReady(item)) return 'Ready for you to submit'
+  if (isFormReady(item)) return 'Open to complete'
   return STATE_LABELS[item.state] ?? item.state
 }
 
@@ -140,7 +140,7 @@ function formatReason(item: AutoApplicationItem): string | null {
     return 'Very fitting match — left for you to apply personally.'
   }
   if (item.reason === 'form_ready') {
-    return 'Form prepared in dry-run mode — open the apply link to submit manually.'
+    return 'Web-form application — open the apply link to complete manually.'
   }
   return item.reason
 }
@@ -445,7 +445,7 @@ export default function AutoApplySettings() {
     <div className="settings-row">
       <div className="settings-row-label">
         <h3 id="auto-apply-mode-heading">Mode</h3>
-        <p>Dry run prepares documents, validates emails and fills forms without sending. Live mode sends email applications automatically; web forms are prepared for you to submit manually (v1 never submits web forms).</p>
+        <p>Dry run prepares documents and previews email sends without contacting SMTP. Live mode sends email applications automatically. In both modes, web-form jobs go straight to Open to complete (auto-apply never opens employer pages or submits web forms in v1).</p>
       </div>
       <div className="settings-row-control">
         <div className="settings-segmented" role="radiogroup" aria-labelledby="auto-apply-mode-heading">
@@ -491,12 +491,12 @@ export default function AutoApplySettings() {
               disabled={saving}
               onChange={event => toggleChannel('form', event.target.checked)}
             />
-            Web form channel (Codex)
+            Web form reminders
           </label>
         </div>
         {settings.channels.includes('form') && (
           <p className="settings-note">
-            Radius never submits web forms in v1. In live mode, form applications are prepared in dry-run mode and marked <strong>Ready for you to submit</strong> (with a digest email when notifications are configured).
+            Auto-apply does not open or submit web forms in v1. Form-only jobs are marked <strong>Open to complete</strong> with their apply link (and included in a digest email when notifications are configured).
           </p>
         )}
       </div>
@@ -571,7 +571,6 @@ export default function AutoApplySettings() {
           <span className={`auto-apply-chip auto-apply-chip-${smtp.configured ? 'sent' : 'skipped'}`}>
             {smtp.configured ? 'SMTP configured' : 'SMTP not configured'}
           </span>
-          {smtp.from_address && <span className="settings-note">From: <strong>{smtp.from_address}</strong></span>}
         </div>
         <div className="auto-apply-mailbox">
           <span className={`auto-apply-chip auto-apply-chip-${notifyConfigured ? 'sent' : 'skipped'}`}>
@@ -610,7 +609,7 @@ export default function AutoApplySettings() {
         )}
         {!notifyConfigured && (
           <p className="settings-note">
-            Set <code>RADIUS_AUTO_APPLY_NOTIFY_TO</code> (together with SMTP) to receive digest emails when web-form applications are ready for you to submit.
+            Set <code>RADIUS_AUTO_APPLY_NOTIFY_TO</code> (your own mailbox, together with SMTP) to receive digest emails when web-form applications are waiting for you to complete.
           </p>
         )}
         {!inbox?.configured && (

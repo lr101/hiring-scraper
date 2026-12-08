@@ -804,6 +804,7 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 'auto_apply_settings',
                 'external_applications',
                 'auto_applications',
+                'auto_apply_notifications',
                 'auto_apply_inbox_state',
                 'application_emails',
             }
@@ -825,8 +826,18 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertIn('notified_at', cols('auto_applications'))
             self.assertIn('notify_attempts', cols('auto_applications'))
             self.assertIn('notify_next_attempt_at', cols('auto_applications'))
+            self.assertIn('notify_claim_token', cols('auto_applications'))
+            self.assertIn('notify_claimed_at', cols('auto_applications'))
+            self.assertEqual(
+                cols('auto_apply_notifications'),
+                {'id', 'message_id', 'sent_at', 'row_count'},
+            )
+            self.assertIn('auto_apply_notifications_message_id_key', con_names('auto_apply_notifications'))
             self.assertIn('send_attempted', idx_def('uq_auto_applications_live_vacancy') or '')
-            self.assertIn('send_attempted', idx_def('ix_auto_applications_live_sent') or '')
+            live_sent_idx = idx_def('ix_auto_applications_live_sent') or ''
+            self.assertIn('send_attempted', live_sent_idx)
+            self.assertIn("channel", live_sent_idx)
+            self.assertIn('email', live_sent_idx)
             self.assertIn('form_ready', idx_def('ix_auto_applications_form_ready_notify') or '')
             self.assertIn('ck_application_emails_match_strength', con_names('application_emails'))
             self.assertNotIn('uq_application_emails_message_id', con_names('application_emails'))

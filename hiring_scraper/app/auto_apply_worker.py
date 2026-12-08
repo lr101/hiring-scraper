@@ -102,7 +102,6 @@ def run_cycle(
     session_factory=None,
     fetch_fn=None,
     smtp_send_fn=None,
-    form_runner=None,
     imap_factory=None,
     send_pause_seconds: float | None = None,
 ) -> bool:
@@ -184,7 +183,6 @@ def run_cycle(
                 outcome = auto_apply.send_next_ready_once(
                     session_factory=factory,
                     smtp_send_fn=smtp_send_fn,
-                    form_runner=form_runner,
                 )
                 if outcome and outcome != 'noop':
                     worked = True
