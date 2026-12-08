@@ -1215,16 +1215,15 @@ class AutoApplyNotifiedJob(Base):
 
 
 class AutoApplyInboxState(Base):
-    """Singleton IMAP polling cursor and connection status for the application inbox."""
+    """IMAP polling cursor and connection status of the application inbox, one row per IMAP account."""
     __tablename__ = 'auto_apply_inbox_state'
     __table_args__ = (
-        CheckConstraint('id = 1', name='ck_auto_apply_inbox_state_singleton'),
         CheckConstraint('last_uid >= 0', name='ck_auto_apply_inbox_state_last_uid'),
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
-    # Round 28 (item 4): ``imap_account_id`` the cursor belongs to; another account starts a fresh cursor.
-    account_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # Round 29 (item 1): keyed by ``imap_account_id`` (a hash, never the username). Each account keeps
+    # its own cursor; switching back to an account resumes it.
+    account_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     folder: Mapped[str] = mapped_column(String(255), nullable=False, default='INBOX', server_default=text("'INBOX'"))
     uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_uid: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text('0'))

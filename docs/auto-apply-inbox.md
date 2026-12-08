@@ -35,7 +35,8 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
 
 * **Error categories only:** IMAP failures are stored (`last_error`), logged, and returned
   solely as closed categories: `connect_failed`, `tls_failed`, `auth_failed`,
-  `folder_missing`, `protocol_error`, `timeout`, `parse_error`, or `other`. Raw exception
+  `folder_missing`, `protocol_error`, `timeout`, `parse_error`, `db` (round 29: a transient
+  database error stopped ingestion), or `other`. Raw exception
   text and server responses are never stored or returned; a literal credential scrubber
   remains as a second layer.
 * **One poll at a time (round 27):** before it reads the cursor, a poll takes the session-level
@@ -51,13 +52,20 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
 * **IMAP account (round 28):** the cursor and stored mail are scoped to
   `account_id = sha256(lower(host) + ':' + port + ':' + lower(username))`, first 32 hex
   characters. Only this hash is stored; the username is never stored, logged or returned (neither
-  is the hash: the status API does not expose it). When the configured account differs from the
-  cursor's `account_id` (a new host, port or username), the poll starts a fresh cursor with the
-  first-scan rules below, even if the new server reports the same `UIDVALIDITY` and UIDs.
-* **Cursor (`auto_apply_inbox_state`):** persists `(account_id, folder, uidvalidity, last_uid)`
+  is the hash: the status API does not expose it).
+* **One cursor per account (round 29):** `auto_apply_inbox_state` has one row per IMAP account,
+  keyed by `account_id`, each with its own folder, `UIDVALIDITY`, `last_uid`, boundary,
+  `rescan_since`, `initial_scan`, poll times and `last_error`. A poll reads and writes only the
+  configured account's row. An account seen for the first time gets a fresh row and follows the
+  first-scan rules below, even if its server reports the same `UIDVALIDITY` and UIDs as another
+  account. Switching back to an account resumes its stored cursor; if that account's
+  `UIDVALIDITY` or folder changed meanwhile, the generation-change rules apply (a rescan boundary;
+  rows below it that do not merge are review-only). The settings/status API shows the active
+  account's row only.
+* **Cursor (`auto_apply_inbox_state`):** persists `(folder, uidvalidity, last_uid)` of its account
   together, plus `rescan_boundary_uid`, `rescan_since` and `initial_scan` while a scan up to a
   boundary is pending (see below). As soon as a poll has the generation and its boundary, and
-  before it searches or fetches any message, it commits the account, folder, `UIDVALIDITY`,
+  before it searches or fetches any message, it commits the folder, `UIDVALIDITY`,
   `rescan_boundary_uid`, `rescan_since`, `initial_scan` and a resume UID of 0 in a short
   transaction of its own (round 27), only if the cursor still has the value read at the start;
   otherwise the poll stops before fetching and keeps the newer cursor. A retry of that scan reuses the stored boundary and date and
@@ -65,8 +73,9 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
   A server that reports no `UIDVALIDITY` fails the poll (`protocol_error`) and leaves the
   cursor alone. The poll reads the cursor at the start and writes it back only if it is still
   that value, so an overlapping poll can never move it backwards; a failed poll only records
-  `last_attempt_at` and the error category. A different account, `folder` or `uidvalidity`
-  starts a fresh state with a boundary and a 30-day `SINCE` scan up to it.
+  `last_attempt_at` and the error category (chunks it committed before failing keep the cursor
+  they advanced). A different `folder` or `uidvalidity` of the account starts a fresh state with
+  a boundary and a 30-day `SINCE` scan up to it.
 * **Searches (round 28):** while `last_uid` is below the boundary, a poll searches
   `UID 1:<boundary> SINCE <rescan_since>` for the part up to the boundary and
   `UID <max(boundary, last_uid) + 1>:*` with **no** date filter for everything after it. The two
@@ -91,11 +100,22 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
   5 MiB is accepted, and a literal shorter than `RFC822.SIZE` is quarantined as `truncated`. MIME
   parsing walks at most **200 parts** per message. Unparseable or overflowing `Date` headers
   fall back to the IMAP `INTERNALDATE`, or to `now`. One bad message never aborts the batch.
+* **Persistence while fetching (round 29):** fetched messages are not held until the fetch
+  loop ends. Every 10 fetched messages (and the rest when the loop ends) are handed over, in UID
+  order, and stored before the next message is fetched; then the cursor advances to the highest
+  stored UID of that chunk, with no gaps: a failure stops before the failed UID. A deadline or
+  failure therefore loses at most the chunk not yet committed, and the next poll resumes from the
+  committed cursor. A poll that stops early this way neither covers the boundary nor re-reads
+  model retries.
 * **Persistence:** each message is stored in its own short transaction and savepoint. A
-  duplicate key is a verified duplicate; any other database error stores a content-free
-  `unparseable` quarantine row instead and logs only the error type, never SQL parameters.
-  NUL and other control characters (except newline and tab) are removed from every stored
-  string.
+  duplicate key is a verified duplicate. A **transient** database error (round 29: serialization
+  failure `40001`, deadlock `40P01`, lock timeout `55P03`, query canceled `57014`, server
+  shutdown `57P01`–`57P03`, or a connection error, SQLSTATE class `08` or a lost connection) is
+  never quarantined: the poll stops before that UID with `partial_error = 'db'` and the next poll
+  reads the message again. Any other database error stores a content-free `unparseable`
+  quarantine row instead, so one message that can never be stored does not block the inbox. Only
+  the error type is logged, never SQL parameters. NUL and other control characters (except
+  newline and tab) are removed from every stored string.
 
 ## Stored message (`application_emails`), dedupe, and privacy
 
@@ -297,9 +317,11 @@ updated_at`.
 
 Every mail with a strong match that is not excluded (own `From`, auto-reply, bulk, calendar
 cancel, out-of-office) is stored with `model_status = 'pending'` and
-`needs_review_reason = 'pending_model'`, and has no effect yet. After the poll has saved its
-cursor, the worker asks the selected ChatGPT model through `codex_runtime.generate` (at most
-5 calls per poll, 90 s each, 240 s in total). The prompt holds only the authored,
+`needs_review_reason = 'pending_model'`, and has no effect yet. After fetching, once the poll
+has saved its cursor, the worker asks the selected ChatGPT model through `codex_runtime.generate`
+(at most 5 calls per poll, 90 s each). Round 29: the model checks share the poll's deadline; no
+check starts once it has passed (a call already started can run up to its 90 s timeout). Checks
+left undone stay `pending` and due, and the next poll re-reads and checks them. The prompt holds only the authored,
 quote-stripped text (max 4000 characters), the subject, the matched job title and company, and
 any calendar summary; it is never stored. The model answers
 `{kind, addressed_to_applicant, decision_is_current, evidence_quote, confidence}`.

@@ -10,7 +10,7 @@ from typing import Any, Callable, Iterator
 
 from fastapi import HTTPException
 from sqlalchemy import and_, case, create_engine, delete, func, or_, select, text
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, IntegrityError, InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.pool import NullPool
 
@@ -175,16 +175,48 @@ class MatchResult:
 
 # --- Inbox state helpers ----------------------------------------------------------
 
-def get_or_create_inbox_state(session: Session, *, folder: str = 'INBOX') -> AutoApplyInboxState:
-    row = session.get(AutoApplyInboxState, 1)
+def get_or_create_inbox_state(session: Session, *, account_id: str, folder: str = 'INBOX') -> AutoApplyInboxState:
+    """Round 29 (item 1): the cursor row of one IMAP account; a new account gets a fresh first-scan row."""
+    row = session.get(AutoApplyInboxState, account_id)
     if row is None:
         now = utcnow()
         insert = dialect_insert(session)
         session.execute(insert(AutoApplyInboxState).values(
-            id=1, folder=folder, uidvalidity=None, last_uid=0, updated_at=now,
+            account_id=account_id, folder=folder, uidvalidity=None, last_uid=0, updated_at=now,
         ).on_conflict_do_nothing())
-        row = session.get(AutoApplyInboxState, 1)
+        row = session.get(AutoApplyInboxState, account_id)
     return row
+
+
+def active_inbox_state(session: Session) -> AutoApplyInboxState | None:
+    """Round 29 (item 1): the cursor row of the configured IMAP account (None when not configured)."""
+    cfg = imap_config()
+    if cfg is None:
+        return None
+    return session.get(AutoApplyInboxState, imap_account_id(cfg))
+
+
+# Round 29 (item 3): SQLSTATEs of database errors that go away on a retry. Class 08 (connection
+# exceptions) and 57P01-57P03 (server shutdown, cannot connect now) are connection errors too.
+TRANSIENT_DB_SQLSTATES = frozenset({'40001', '40P01', '55P03', '57014', '57P01', '57P02', '57P03'})
+
+
+def is_transient_db_error(error: BaseException) -> bool:
+    """Round 29 (item 3): True for a database error worth retrying on the next poll.
+
+    Serialization failure, deadlock, lock timeout, query canceled, and lost or refused connections.
+    Never inspects the error text (it can contain SQL parameters).
+    """
+    if not isinstance(error, DBAPIError):
+        return False
+    if error.connection_invalidated:
+        return True
+    orig = error.orig
+    code = getattr(orig, 'sqlstate', None) or getattr(orig, 'pgcode', None)
+    if isinstance(code, str) and code:
+        return code in TRANSIENT_DB_SQLSTATES or code.startswith('08')
+    # A driver OperationalError/InterfaceError without a SQLSTATE is a client-side connection failure.
+    return isinstance(error, (OperationalError, InterfaceError))
 
 
 def _unmatched_clause():
@@ -272,7 +304,8 @@ def inbox_still_enabled(session_factory) -> bool:
 def inbox_status_json(session: Session) -> dict[str, Any]:
     """API-safe IMAP inbox status (never returns host, user, password, or raw IMAP error text)."""
     cfg = imap_config()
-    state = session.get(AutoApplyInboxState, 1)
+    # Round 29 (item 1): only the active account's cursor row; other accounts' rows stay private.
+    state = session.get(AutoApplyInboxState, imap_account_id(cfg)) if cfg is not None else None
     raw_err = state.last_error if state else None
     safe_err = (
         raw_err if raw_err in IMAP_ERROR_CATEGORIES else ('other' if raw_err else None)
@@ -280,7 +313,7 @@ def inbox_status_json(session: Session) -> dict[str, Any]:
     return {
         'configured': cfg is not None,
         'enabled': inbox_enabled(session),
-        'folder': cfg.folder if cfg is not None else (state.folder if state is not None else 'INBOX'),
+        'folder': cfg.folder if cfg is not None else 'INBOX',
         'last_poll_at': state.last_poll_at.isoformat() if state and state.last_poll_at else None,
         'last_attempt_at': state.last_attempt_at.isoformat() if state and state.last_attempt_at else None,
         'last_error': safe_err,
@@ -2049,9 +2082,13 @@ def ingest_parsed_emails(
       generation change) may merge; one that does not merge is stored review-only
       (``rescan_unverified``: no automatic effect, no model check). Higher UIDs never merge.
     - G4: each message persists in a savepoint. A duplicate key is a verified duplicate; any other
-      database error quarantines the message (kind ``unparseable``, no content) and logs only the
-      error type, never SQL parameters. If even the quarantine fails, the error propagates and the
-      caller stops before this message.
+      permanent database error quarantines the message (kind ``unparseable``, no content) and logs
+      only the error type, never SQL parameters. If even the quarantine fails, the error propagates
+      and the caller stops before this message.
+    - Round 29 (item 3): a transient database error (``is_transient_db_error``: serialization
+      failure, deadlock, lock timeout, query canceled, connection errors) is never quarantined: it
+      propagates, the caller stops before this message (``partial_error = 'db'``) and the next poll
+      reads it again.
     - A: strong matches that are not excluded are stored ``pending_model`` without an effect; the
       caller runs the model check afterwards.
     """
@@ -2070,11 +2107,11 @@ def ingest_parsed_emails(
                     session, parsed, profile=profile, candidates=candidates, own_set=own_set, now=current_time,
                     rescan_boundary_uid=rescan_boundary_uid,
                 )
-        except IntegrityError:
-            if _existing_delivery(session, parsed) is not None:
-                continue  # verified duplicate (a concurrent poll stored it)
-            row = _quarantine_after_error(session, parsed, current_time, 'IntegrityError')
         except SQLAlchemyError as error:
+            if is_transient_db_error(error):
+                raise  # Round 29 (item 3): retried by the next poll, never quarantined
+            if isinstance(error, IntegrityError) and _existing_delivery(session, parsed) is not None:
+                continue  # verified duplicate (a concurrent poll stored it)
             row = _quarantine_after_error(session, parsed, current_time, type(error).__name__)
         if row is not None:
             stored.append(row)
@@ -2193,14 +2230,19 @@ def poll_inbox_once(
       the short ``auto_apply_authorise`` and cursor transactions taken inside it cannot deadlock.
     - Round 27 (items 1, 3): a new generation, its rescan boundary, the ``SEARCH SINCE`` date and a
       resume UID of 0 are committed before any message is fetched; retries reuse them.
-    - Round 28 (item 4): the cursor belongs to ``imap_account_id(cfg)``; another account starts a fresh
-      cursor with the first-scan rules, and stored rows carry the account in their delivery key.
-    - G1: the cursor write is conditional on the ``(account_id, folder, uidvalidity, last_uid)`` read at
-      the start,
-      so an overlapping poll never moves it backwards; a failed poll never touches it.
-    - G3: one deadline covers IMAP, parsing and persistence.
-    - G4: the cursor advances only past committed rows, quarantines and verified duplicates.
-    - A3: model checks run after the cursor is saved and never fail the poll.
+    - Round 28 (item 4) + round 29 (item 1): each IMAP account (``imap_account_id(cfg)``) has its own
+      cursor row. A new account starts a fresh row with the first-scan rules; switching back to an
+      account resumes its stored cursor (generation-change rules if its folder or UIDVALIDITY changed
+      since). Stored rows carry the account in their delivery key.
+    - G1: every cursor write is conditional on the ``(folder, uidvalidity, last_uid)`` this poll read
+      or last wrote, so an overlapping poll never moves it backwards.
+    - G3: one deadline covers IMAP, parsing, persistence and (round 29) the model checks.
+    - G4 + round 29 (item 2): fetched mails are stored in chunks of at most 10 inside the fetch loop,
+      and after each chunk the cursor advances to its highest stored UID (in UID order, no gaps). A
+      deadline or failure loses at most the chunk not yet committed.
+    - Round 29 (item 3): a transient database error stops the poll before that UID with
+      ``partial_error = 'db'``; the message is read again next poll, never quarantined.
+    - A3: model checks run after fetching and never fail the poll; checks left undone stay pending.
     """
     factory = session_factory or SessionLocal
     # Round 5 (1.2): no IMAP contact and no model call unless the applicant switched the inbox on.
@@ -2278,29 +2320,30 @@ def _poll_inbox_locked(
 
     account_id = imap_account_id(cfg)
 
-    def cursor_of(state: AutoApplyInboxState) -> tuple[str | None, str, int | None, int]:
-        return (state.account_id, state.folder, state.uidvalidity, int(state.last_uid or 0))
+    def cursor_of(state: AutoApplyInboxState) -> tuple[str, int | None, int]:
+        return (state.folder, state.uidvalidity, int(state.last_uid or 0))
+
+    def load_state(session: Session) -> AutoApplyInboxState:
+        # Round 29 (item 1): every write goes to this account's own cursor row.
+        lock_inbox_state(session)
+        return get_or_create_inbox_state(session, account_id=account_id, folder=cfg.folder)
 
     with factory.begin() as session:
-        lock_inbox_state(session)
-        state = get_or_create_inbox_state(session, folder=cfg.folder)
+        state = load_state(session)
         snapshot = cursor_of(state)
         saved_boundary = state.rescan_boundary_uid
         saved_since = state.rescan_since
         saved_initial = bool(state.initial_scan)
-    if snapshot[0] != account_id:
-        # Round 28 (item 4): the cursor belongs to another IMAP account (or none yet): start fresh
-        # with the first-scan rules.
-        saved_folder, saved_uidvalidity, saved_last_uid = None, None, 0
-        generation_uidvalidity = None
-        saved_boundary, saved_since, saved_initial = None, None, False
-    elif snapshot[1] == cfg.folder:
-        saved_folder, saved_uidvalidity, saved_last_uid = snapshot[1], snapshot[2], snapshot[3]
+    # Round 29 (item 1): a new account starts from a fresh row (no UIDVALIDITY: the first-scan rules);
+    # an account seen before resumes its stored cursor. A changed folder or UIDVALIDITY since then
+    # follows the generation-change rules (rescan boundary, review-only rows that do not merge).
+    if snapshot[0] == cfg.folder:
+        saved_folder, saved_uidvalidity, saved_last_uid = snapshot
         generation_uidvalidity = saved_uidvalidity
     else:
-        saved_folder, saved_uidvalidity, saved_last_uid = snapshot[1], None, 0
+        saved_folder, saved_uidvalidity, saved_last_uid = snapshot[0], None, 0
         # Round 26: the saved generation (even of another folder) so a change sets a rescan boundary.
-        generation_uidvalidity = snapshot[2]
+        generation_uidvalidity = snapshot[1]
 
     with factory.begin() as session:
         auto_apply.acquire_authorise_lock(session)
@@ -2309,6 +2352,9 @@ def _poll_inbox_locked(
         )
     _record_model_failures(factory, unreachable, current_time)
 
+    # The pending boundary of the generation being read (round 28: a first scan never merges).
+    generation = {'boundary': saved_boundary, 'initial': saved_initial}
+
     def persist_generation(
         folder: str, uidvalidity: int, boundary: int | None, since: date | None, initial: bool,
     ) -> None:
@@ -2316,13 +2362,11 @@ def _poll_inbox_locked(
         # of 0 before any message is fetched, so a retry reuses them instead of recomputing them.
         nonlocal snapshot
         with factory.begin() as session:
-            lock_inbox_state(session)
-            state = get_or_create_inbox_state(session, folder=cfg.folder)
+            state = load_state(session)
             session.refresh(state, with_for_update=True)
             if cursor_of(state) != snapshot:
                 # G1: another writer moved the cursor; never move it back. Stop before fetching.
                 raise ImapPollCancelled()
-            state.account_id = account_id
             state.folder = folder
             state.uidvalidity = uidvalidity
             state.last_uid = 0
@@ -2330,7 +2374,106 @@ def _poll_inbox_locked(
             state.rescan_since = since
             state.initial_scan = initial
             state.updated_at = current_time
-        snapshot = (account_id, folder, uidvalidity, 0)
+        snapshot = (folder, uidvalidity, 0)
+        generation['boundary'], generation['initial'] = boundary, initial
+
+    def parse_fetched(msg: FetchedRawEmail, uidvalidity: int | None) -> ParsedEmail:
+        if msg.too_large or msg.raw_bytes is None:
+            parsed_email = parse_too_large_email(
+                msg, folder=cfg.folder, uidvalidity=uidvalidity, fallback_received_at=current_time,
+            )
+        else:
+            try:
+                parsed_email = parser(
+                    msg.raw_bytes,
+                    uid=msg.uid,
+                    uidvalidity=uidvalidity,
+                    folder=cfg.folder,
+                    fallback_received_at=msg.internal_date or current_time,
+                )
+            except Exception:  # noqa: BLE001 - quarantine unparseable message so cursor can pass it
+                parsed_email = make_unparseable_email(
+                    msg, folder=cfg.folder, uidvalidity=uidvalidity, fallback_received_at=current_time,
+                )
+        # Round 28 (item 4): the delivery key is scoped to the IMAP account.
+        return dataclass_replace(parsed_email, account_id=account_id)
+
+    def advance_cursor(through: int) -> bool:
+        # Round 29 (item 2): move this account's cursor past a committed chunk. The generation was
+        # stored before the first fetch, so only ``last_uid`` moves (and a covered boundary clears).
+        nonlocal snapshot
+        with factory.begin() as session:
+            state = load_state(session)
+            session.refresh(state, with_for_update=True)
+            if cursor_of(state) != snapshot:
+                return False  # G1: never move a cursor another writer moved
+            state.last_uid = max(0, int(through))
+            if state.rescan_boundary_uid is not None and state.last_uid >= state.rescan_boundary_uid:
+                state.rescan_boundary_uid = None
+                state.rescan_since = None
+                state.initial_scan = False
+            state.updated_at = current_time
+            snapshot = cursor_of(state)
+        return True
+
+    # E1/F: each message in its own short transaction that starts with the advisory lock.
+    ingested_count = 0
+    persisted_through: int | None = None
+    stop_error: str | None = None
+    model_inputs: list[ModelInput] = []
+    switched_off = False
+    cursor_moved = False
+
+    def failure_category(error: BaseException) -> str:
+        return 'db' if is_transient_db_error(error) else 'other'
+
+    def persist_chunk(messages: tuple[FetchedRawEmail, ...], uidvalidity: int) -> bool:
+        """Round 29 (item 2): store one fetched chunk, then advance the cursor through it.
+
+        Messages are stored in UID order; the first failure stops before its UID, so the cursor never
+        skips a message. Returns False to stop the fetch loop.
+        """
+        nonlocal ingested_count, persisted_through, stop_error, switched_off, cursor_moved
+        # Round 28 (item 2): the boundary of a first scan follows the first-poll rules (no merge, not
+        # review-only); only a generation change makes UIDs at or below it rescans.
+        ingest_boundary = None if generation['initial'] else generation['boundary']
+        chunk_through: int | None = None
+        for msg in messages:
+            if mono() >= deadline:
+                stop_error = 'timeout'
+                break
+            try:
+                item = parse_fetched(msg, uidvalidity)
+                with factory.begin() as session:
+                    auto_apply.acquire_authorise_lock(session)
+                    # Round 6 (3): ingestion can apply effects (exact bounces); stop once switched off.
+                    if not inbox_enabled(session):
+                        switched_off = True
+                        break
+                    rows = ingest_parsed_emails(
+                        session, [item], now=current_time, rescan_boundary_uid=ingest_boundary,
+                    )
+                    for row in rows:
+                        if row.model_status == 'pending':
+                            title, company = _application_context(session, row)
+                            model_inputs.append(ModelInput(row.id, item, title, company))
+            except Exception as error:  # noqa: BLE001 - never log SQL parameters; stop before this UID
+                stop_error = failure_category(error)
+                LOG.warning('Application inbox persistence failed (%s); retrying next cycle', type(error).__name__)
+                break
+            ingested_count += len(rows)
+            if item.uid is not None:
+                chunk_through = item.uid
+        if chunk_through is not None:
+            try:
+                if advance_cursor(chunk_through):
+                    persisted_through = chunk_through
+                else:
+                    cursor_moved = True
+            except Exception as error:  # noqa: BLE001 - the rows are stored; the next poll dedupes them
+                stop_error = stop_error or failure_category(error)
+                LOG.warning('Application inbox cursor could not be saved (%s); retrying next cycle', type(error).__name__)
+        return stop_error is None and not switched_off and not cursor_moved
 
     try:
         batch = fetch_new_emails(
@@ -2342,6 +2485,7 @@ def _poll_inbox_locked(
             saved_rescan_since=saved_since,
             saved_initial_scan=saved_initial,
             on_generation=persist_generation,
+            on_messages=persist_chunk,
             now=current_time,
             max_messages=max_messages,
             budget_seconds=budget_seconds,
@@ -2354,44 +2498,20 @@ def _poll_inbox_locked(
     except ImapPollCancelled:
         LOG.info('Application inbox cursor moved during this poll; keeping the newer cursor')
         with factory.begin() as session:
-            lock_inbox_state(session)
-            state = get_or_create_inbox_state(session, folder=cfg.folder)
+            state = load_state(session)
             state.last_attempt_at = current_time
             state.updated_at = current_time
         return {'configured': True, 'fetched': 0, 'ingested': 0, 'partial_error': None, 'model_checked': 0}
     except Exception as error:  # noqa: BLE001 - record ONLY closed error category
         category = safe_imap_error_category(classify_imap_error(error), cfg)
         with factory.begin() as session:
-            lock_inbox_state(session)
-            state = get_or_create_inbox_state(session, folder=cfg.folder)
-            # Item 12 / G1: never overwrite folder/uidvalidity/last_uid on failure.
+            state = load_state(session)
+            # Item 12 / G1: never overwrite folder/uidvalidity/last_uid on failure (round 29: chunks
+            # committed before the failure keep the cursor they advanced).
             state.last_attempt_at = current_time
             state.last_error = category
             state.updated_at = current_time
         raise ImapPollError(category) from None
-
-    def parse_fetched(msg: FetchedRawEmail) -> ParsedEmail:
-        if msg.too_large or msg.raw_bytes is None:
-            parsed_email = parse_too_large_email(
-                msg, folder=batch.folder, uidvalidity=batch.uidvalidity, fallback_received_at=current_time,
-            )
-        else:
-            try:
-                parsed_email = parser(
-                    msg.raw_bytes,
-                    uid=msg.uid,
-                    uidvalidity=batch.uidvalidity,
-                    folder=batch.folder,
-                    fallback_received_at=msg.internal_date or current_time,
-                )
-            except Exception:  # noqa: BLE001 - quarantine unparseable message so cursor can pass it
-                parsed_email = make_unparseable_email(
-                    msg, folder=batch.folder, uidvalidity=batch.uidvalidity, fallback_received_at=current_time,
-                )
-        # Round 28 (item 4): the delivery key is scoped to the IMAP account.
-        return dataclass_replace(parsed_email, account_id=account_id)
-
-    parsed = [parse_fetched(msg) for msg in batch.messages]
 
     safe_partial_err = (
         safe_imap_error_category(batch.partial_error, cfg)
@@ -2399,43 +2519,10 @@ def _poll_inbox_locked(
         else None
     )
 
-    # Round 28 (item 2): the boundary of a first scan follows the first-poll rules (no merge, not
-    # review-only); only a generation change makes UIDs at or below it rescans.
-    ingest_boundary = None if batch.initial_scan else batch.rescan_boundary_uid
-
-    # E1/F: each message in its own short transaction that starts with the advisory lock.
-    ingested_count = 0
-    persisted_through: int | None = None
-    stop_error: str | None = None
-    model_inputs: list[ModelInput] = []
-    switched_off = False
-    for item in parsed:
-        if mono() >= deadline:
-            stop_error = 'timeout'
-            break
-        try:
-            with factory.begin() as session:
-                auto_apply.acquire_authorise_lock(session)
-                # Round 6 (3): ingestion can apply effects (exact bounces); stop once switched off.
-                if not inbox_enabled(session):
-                    switched_off = True
-                    break
-                rows = ingest_parsed_emails(
-                    session, [item], now=current_time, rescan_boundary_uid=ingest_boundary,
-                )
-                for row in rows:
-                    if row.model_status == 'pending':
-                        title, company = _application_context(session, row)
-                        model_inputs.append(ModelInput(row.id, item, title, company))
-        except Exception as error:  # noqa: BLE001 - never log SQL parameters; stop before this UID
-            LOG.warning('Application inbox persistence failed (%s); retrying next cycle', type(error).__name__)
-            stop_error = 'other'
-            break
-        ingested_count += len(rows)
-        if item.uid is not None:
-            persisted_through = item.uid
-
-    complete = stop_error is None and safe_partial_err is None and not switched_off
+    complete = (
+        stop_error is None and safe_partial_err is None and not switched_off and not cursor_moved
+        and not batch.stopped
+    )
 
     def boundary_after(cursor_uid: int) -> int | None:
         # Round 26 (items 1, 4): keep the boundary until the cursor has covered it.
@@ -2445,7 +2532,6 @@ def _poll_inbox_locked(
     def save_cursor(state: AutoApplyInboxState, last_uid: int) -> None:
         # Round 27 (item 3) + round 28 (item 2): the SINCE date and the first-scan flag stay exactly
         # as long as the boundary is pending (every scan from UID 0 has one now).
-        state.account_id = account_id
         state.folder = batch.folder
         state.uidvalidity = batch.uidvalidity
         state.last_uid = max(0, int(last_uid))
@@ -2455,20 +2541,20 @@ def _poll_inbox_locked(
         state.initial_scan = bool(batch.initial_scan) if pending else False
 
     with factory.begin() as session:
-        lock_inbox_state(session)
-        state = get_or_create_inbox_state(session, folder=cfg.folder)
+        state = load_state(session)
         session.refresh(state, with_for_update=True)
         state.last_attempt_at = current_time
         state.updated_at = current_time
-        if cursor_of(state) != snapshot:
+        if cursor_moved or cursor_of(state) != snapshot:
             LOG.info('Application inbox cursor moved during this poll; keeping the newer cursor')
         elif complete:
-            # Full success: persist account, folder, uidvalidity, and last_uid together.
+            # Full success: persist folder, uidvalidity, and last_uid together.
             save_cursor(state, batch.last_uid)
             state.last_poll_at = current_time
             state.last_error = None
         else:
-            # Advance ONLY through persisted/quarantined/duplicate UIDs.
+            # Advance ONLY through persisted/quarantined/duplicate UIDs (round 29: each committed
+            # chunk already moved it this far).
             if persisted_through is not None:
                 save_cursor(state, persisted_through)
             if not switched_off:
@@ -2496,12 +2582,12 @@ def _poll_inbox_locked(
         email_id = refetch_map.get(msg.uid)
         if email_id is None:
             continue
-        again = parse_fetched(msg)
+        again = parse_fetched(msg, batch.uidvalidity)
         if again.kind_override is not None:
             continue
         reread_ids.add(email_id)
         refetched_inputs.append(ModelInput(email_id, again, '', '', is_retry=True))
-    if safe_partial_err is None:
+    if safe_partial_err is None and not batch.stopped:
         # The re-read was attempted: a mail that is gone, too large or unreadable uses up one retry.
         _record_model_failures(
             factory, [eid for eid in refetch_map.values() if eid not in reread_ids], current_time,
@@ -2510,8 +2596,14 @@ def _poll_inbox_locked(
     model_checked = 0
     all_inputs = refetched_inputs + model_inputs
     if all_inputs:
+        # Round 29 (item 2): model checks share the poll's deadline; checks it leaves undone stay
+        # pending (due now) and the next poll re-reads them.
+        model_budget = min(MODEL_CALL_BUDGET_SECONDS, max(0.0, deadline - mono()))
         try:
-            model_checked = run_model_checks(factory, all_inputs, now=current_time, model_fn=model_fn)
+            model_checked = run_model_checks(
+                factory, all_inputs, now=current_time, model_fn=model_fn,
+                budget_seconds=model_budget, monotonic_fn=mono,
+            )
         except Exception as error:  # noqa: BLE001 - the poll already succeeded
             LOG.warning('Inbox model checks failed (%s); will retry', type(error).__name__)
 

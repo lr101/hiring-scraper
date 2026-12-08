@@ -51,6 +51,8 @@ IMAP_TIMEOUT_SECONDS = 30
 IMAP_RESCAN_DAYS = 30
 IMAP_DEFAULT_MAX_MESSAGES = 50
 IMAP_CYCLE_BUDGET_SECONDS = 60.0
+# Round 29 (item 2): fetched messages are handed to the caller to persist in chunks of at most 10.
+IMAP_PERSIST_CHUNK = 10
 IMAP_MAX_MESSAGE_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_MIME_PARTS = 200
 MAX_MIME_DEPTH = 32
@@ -64,6 +66,8 @@ IMAP_ERROR_CATEGORIES = frozenset({
     'protocol_error',
     'timeout',
     'parse_error',
+    # Round 29 (item 3): a transient database error stopped ingestion; the message is retried.
+    'db',
     'other',
 })
 
@@ -470,6 +474,8 @@ class ImapPollBatch:
     # Round 28 (item 2): the pending boundary belongs to the first scan of this account (first-poll
     # rules: rows below it never merge and are not review-only).
     initial_scan: bool = False
+    # Round 29 (item 2): the ``on_messages`` callback asked the fetch loop to stop (it records why).
+    stopped: bool = False
 
 
 @dataclass(frozen=True)
@@ -896,6 +902,8 @@ def fetch_new_emails(
     saved_rescan_since: date | None = None,
     saved_initial_scan: bool = False,
     on_generation: Callable[[str, int, int | None, date | None, bool], None] | None = None,
+    on_messages: Callable[[tuple[FetchedRawEmail, ...], int], bool] | None = None,
+    persist_chunk: int = IMAP_PERSIST_CHUNK,
 ) -> ImapPollBatch:
     """Poll the mailbox read-only using EXAMINE + RFC822.SIZE + BODY.PEEK[] only.
 
@@ -915,6 +923,10 @@ def fetch_new_emails(
       poll fails (``other``) before any message is read; if it raises ``ImapPollCancelled``, that
       propagates unchanged and nothing is fetched.
     - Round 28 (item 1): every early exit of the fetch loop (deadline included) sets ``partial_error``.
+    - Round 29 (item 2): inside the fetch loop, every ``persist_chunk`` (10) fetched messages, and the
+      rest once the loop ends, are passed in UID order to ``on_messages(messages, uidvalidity)`` so the
+      caller can store them and advance its cursor before the next message is fetched. When it returns
+      False the loop stops, ``stopped`` is set, the boundary is not covered and no retry is re-read.
     - G1: A server that reports no UIDVALIDITY fails the poll (``protocol_error``).
     - G2: Checks ``RFC822.SIZE`` before the body; unknown size or > 5 MB is quarantined with
       headers only, and the body fetch is a partial fetch capped at 5 MB.
@@ -1044,6 +1056,17 @@ def fetch_new_emails(
         messages: list[FetchedRawEmail] = []
         highest_uid = cursor
         partial_error: str | None = None
+        unpersisted: list[FetchedRawEmail] = []
+        stopped = False
+        chunk_size = max(1, int(persist_chunk))
+
+        def hand_over() -> bool:
+            # Round 29 (item 2): the caller persists this chunk before the next message is fetched.
+            if on_messages is None or not unpersisted:
+                return True
+            chunk = tuple(unpersisted)
+            unpersisted.clear()
+            return on_messages(chunk, current_uidvalidity) is not False
 
         # Round 28 (item 1): every early exit is partial, so a pending scan keeps its SINCE date.
         for uid in uids:
@@ -1077,16 +1100,23 @@ def fetch_new_emails(
             messages.append(fetched)
             if uid > highest_uid:
                 highest_uid = uid
+            unpersisted.append(fetched)
+            if len(unpersisted) >= chunk_size and not hand_over():
+                stopped = True
+                break
+        if not stopped and not hand_over():
+            stopped = True
 
         # Round 26 (item 4): every rescan UID was read, so the rescan covered its whole boundary
         # (UIDs at or below it that the search did not return are skipped like any rescan).
         fetched_uids = {msg.uid for msg in messages}
-        if rescan_pending and partial_error is None and fetched_uids.issuperset(rescan_uids):
+        if rescan_pending and partial_error is None and not stopped and fetched_uids.issuperset(rescan_uids):
             highest_uid = max(highest_uid, rescan_boundary_uid)
 
         refetched: list[FetchedRawEmail] = []
         if (
             partial_error is None
+            and not stopped
             and same_folder
             and saved_uidvalidity is not None
             and saved_uidvalidity == current_uidvalidity
@@ -1125,6 +1155,7 @@ def fetch_new_emails(
             rescan_boundary_uid=rescan_boundary_uid,
             rescan_since=rescan_since,
             initial_scan=initial_scan,
+            stopped=stopped,
         )
     finally:
         try:

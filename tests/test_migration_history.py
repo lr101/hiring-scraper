@@ -875,6 +875,15 @@ class HistoricalUpgradeTests(unittest.TestCase):
             }.issubset(idx_names('application_emails')))
             # Round 28 (item 4): the cursor and the delivery key are scoped to the IMAP account.
             self.assertTrue({'account_id', 'initial_scan'}.issubset(cols('auto_apply_inbox_state')))
+            # Round 29 (item 1): one cursor row per IMAP account.
+            self.assertNotIn('id', cols('auto_apply_inbox_state'))
+            with engine.connect() as connection:
+                inbox_state_pk = connection.scalars(text(
+                    "SELECT a.attname FROM pg_index i "
+                    "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
+                    "WHERE i.indrelid = to_regclass('auto_apply_inbox_state') AND i.indisprimary"
+                )).all()
+            self.assertEqual(inbox_state_pk, ['account_id'])
             self.assertIn('account_id', cols('application_emails'))
             self.assertIn(
                 '(account_id, folder, uidvalidity, uid) NULLS NOT DISTINCT',

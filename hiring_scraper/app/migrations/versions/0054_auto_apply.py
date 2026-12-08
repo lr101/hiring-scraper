@@ -203,9 +203,8 @@ def upgrade() -> None:
 
     op.create_table(
         'auto_apply_inbox_state',
-        sa.Column('id', sa.Integer(), primary_key=True),
-        # Round 28: the IMAP account the cursor belongs to (a hash, never the username).
-        sa.Column('account_id', sa.String(32), nullable=True),
+        # Round 29: one cursor row per IMAP account (a hash, never the username).
+        sa.Column('account_id', sa.String(32), primary_key=True),
         sa.Column('folder', sa.String(255), nullable=False, server_default=sa.text("'INBOX'")),
         sa.Column('uidvalidity', sa.BigInteger(), nullable=True),
         sa.Column('last_uid', sa.BigInteger(), nullable=False, server_default=sa.text('0')),
@@ -219,7 +218,6 @@ def upgrade() -> None:
         sa.Column('last_attempt_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('last_error', sa.Text(), nullable=True),
         sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
-        sa.CheckConstraint('id = 1', name='ck_auto_apply_inbox_state_singleton'),
         sa.CheckConstraint('last_uid >= 0', name='ck_auto_apply_inbox_state_last_uid'),
     )
 

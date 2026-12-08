@@ -22,7 +22,7 @@ import time
 
 from hiring_scraper.app import auto_apply, auto_apply_inbox
 from hiring_scraper.app.database import SessionLocal, log_worker_failure
-from hiring_scraper.app.models import AutoApplyInboxState, AutoApplySettings, utcnow
+from hiring_scraper.app.models import AutoApplySettings, utcnow
 from hiring_scraper.auto_apply_inbox import ImapPollError, imap_config
 
 LOG = logging.getLogger(__name__)
@@ -87,7 +87,8 @@ def poll_inbox_if_due(*, session_factory=None, imap_factory=None) -> bool:
         return False
     now = utcnow()
     with factory() as session:
-        state = session.get(AutoApplyInboxState, 1)
+        # Round 29 (item 1): the configured account's own cursor row.
+        state = auto_apply_inbox.active_inbox_state(session)
         if state is not None and state.last_attempt_at is not None:
             if now - state.last_attempt_at < timedelta(seconds=INBOX_POLL_SECONDS):
                 return False
