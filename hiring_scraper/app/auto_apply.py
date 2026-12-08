@@ -37,7 +37,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from fastapi import HTTPException
-from sqlalchemy import and_, case, delete, func, or_, select, text, tuple_
+from sqlalchemy import and_, case, delete, func, or_, select, text, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
@@ -60,7 +60,7 @@ from hiring_scraper.app.models import (
     ApplicationMomentumEvent,
     AutoApplication,
     AutoApplyNotification,
-    AutoApplyNotifiedVacancy,
+    AutoApplyNotifiedJob,
     AutoApplySendReceipt,
     AutoApplySettings,
     Company,
@@ -1028,10 +1028,11 @@ def check_eligibility(
     if tracked_exists is not None:
         return EligibilityResult(False, 'already_tracked')
 
-    # Round 19 (item 1): send receipts survive profile replacement and permanently refuse the vacancy.
+    # Round 19 (item 1) + Round 20 (item 1): per-job send receipts survive profile replacement
+    # and vacancy-group merges; refuse the vacancy if any job in its current group has a receipt.
     if session.scalar(
         select(AutoApplySendReceipt.id)
-        .where(AutoApplySendReceipt.vacancy_key.in_(sorted(all_vacancy_keys)))
+        .where(AutoApplySendReceipt.job_id.in_(sorted(group_job_ids)))
         .limit(1)
     ) is not None:
         return EligibilityResult(False, 'already_sent_receipt')
@@ -1571,138 +1572,148 @@ def import_sheet_now(
                 raise ValueError(
                     f'Sheet returned 0 data rows while the previous good import had {prev_good_count} rows.'
                 )
-        except Exception as error:  # noqa: BLE001 - keep last good set and record error
-            message = f'{type(error).__name__}: {str(error)[:400]}'
+
+            # Compute job matches OUTSIDE any lock, in bounded keyset batches.
+            matched_job_ids = _match_sheet_rows_in_batches(factory, rows, batch_size=match_batch_size)
+
+            # Short publish transaction: non-blocking xact import lock -> authorise lock -> settings FOR UPDATE.
             with factory.begin() as session:
+                import_lock_ok = bool(session.scalar(
+                    text('SELECT pg_try_advisory_xact_lock(:ns, :key)'),
+                    {'ns': AUTO_APPLY_LOCK_NAMESPACE, 'key': AUTO_APPLY_SHEET_LOCK_KEY},
+                ))
+                if not import_lock_ok:
+                    return {
+                        'imported': 0,
+                        'matched': 0,
+                        'coalesced': True,
+                        'message': 'import already running',
+                    }
+
                 acquire_authorise_lock(session)
                 settings = get_or_create_settings(session, for_update=True)
-                settings.sheet_last_attempt_at = now
-                settings.sheet_last_error = message
-                settings.updated_at = now
-            raise RuntimeError(message) from error
+                # Require settings.sheet_url IS NOT DISTINCT FROM import_url (abort if changed OR cleared!).
+                if settings.sheet_url != target_url:
+                    raise RuntimeError('Configured Google Sheet URL changed or was cleared during import; publish aborted.')
+                if int(settings.sheet_generation or 0) != start_generation:
+                    # Round 5 (4.2): another import published while this one fetched; never publish stale rows.
+                    LOG.info('Discarded a stale sheet fetch (generation %s, now %s)',
+                             start_generation, int(settings.sheet_generation or 0))
+                    return {
+                        'imported': 0,
+                        'matched': 0,
+                        'discarded': True,
+                        'message': 'a newer import was published; this fetch was discarded',
+                        'sheet': sheet_status_json(settings),
+                    }
 
-        # Compute job matches OUTSIDE any lock, in bounded keyset batches.
-        matched_job_ids = _match_sheet_rows_in_batches(factory, rows, batch_size=match_batch_size)
+                next_generation = int(settings.sheet_generation or 0) + 1
+                profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
 
-        # Short publish transaction: non-blocking xact import lock -> authorise lock -> settings FOR UPDATE.
-        with factory.begin() as session:
-            import_lock_ok = bool(session.scalar(
-                text('SELECT pg_try_advisory_xact_lock(:ns, :key)'),
-                {'ns': AUTO_APPLY_LOCK_NAMESPACE, 'key': AUTO_APPLY_SHEET_LOCK_KEY},
-            ))
-            if not import_lock_ok:
-                return {
-                    'imported': 0,
-                    'matched': 0,
-                    'coalesced': True,
-                    'message': 'import already running',
+                candidate_job_ids = sorted({jid for jid in matched_job_ids.values() if jid is not None})
+                jobs_by_id: dict[int, Job] = {}
+                if candidate_job_ids:
+                    for job in session.scalars(select(Job).where(Job.id.in_(candidate_job_ids))).all():
+                        jobs_by_id[int(job.id)] = job
+                present_ids = sorted(jobs_by_id)
+                if present_ids:
+                    index_vacancy_identities(session, present_ids)
+
+                existing_by_key = {
+                    item.row_key: item
+                    for item in session.scalars(select(ExternalApplication)).all()
                 }
-
-            acquire_authorise_lock(session)
-            settings = get_or_create_settings(session, for_update=True)
-            # Require settings.sheet_url IS NOT DISTINCT FROM import_url (abort if changed OR cleared!).
-            if settings.sheet_url != target_url:
-                raise RuntimeError('Configured Google Sheet URL changed or was cleared during import; publish aborted.')
-            if int(settings.sheet_generation or 0) != start_generation:
-                # Round 5 (4.2): another import published while this one fetched; never publish stale rows.
-                LOG.info('Discarded a stale sheet fetch (generation %s, now %s)',
-                         start_generation, int(settings.sheet_generation or 0))
-                return {
-                    'imported': 0,
-                    'matched': 0,
-                    'discarded': True,
-                    'message': 'a newer import was published; this fetch was discarded',
-                    'sheet': sheet_status_json(settings),
-                }
-
-            next_generation = int(settings.sheet_generation or 0) + 1
-            profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
-
-            candidate_job_ids = sorted({jid for jid in matched_job_ids.values() if jid is not None})
-            jobs_by_id: dict[int, Job] = {}
-            if candidate_job_ids:
-                for job in session.scalars(select(Job).where(Job.id.in_(candidate_job_ids))).all():
-                    jobs_by_id[int(job.id)] = job
-            present_ids = sorted(jobs_by_id)
-            if present_ids:
-                index_vacancy_identities(session, present_ids)
-
-            existing_by_key = {
-                item.row_key: item
-                for item in session.scalars(select(ExternalApplication)).all()
-            }
-            incoming_keys = {row.row_key for row in rows}
-            stale_keys = set(existing_by_key) - incoming_keys
-            if stale_keys:
-                session.execute(delete(ExternalApplication).where(
-                    ExternalApplication.row_key.in_(sorted(stale_keys))
-                ))
-
-            matched_count = 0
-            matched_jobs: dict[str, Job | None] = {}
-            for row in rows:
-                jid = matched_job_ids.get(row.row_key)
-                job = jobs_by_id.get(jid) if jid is not None else None
-                matched_jobs[row.row_key] = job
-                if job is not None:
-                    matched_count += 1
-                url_key = row.url_key or row.normalized_url
-                title_key = row.title_key or normalize_title(row.title)
-                existing = existing_by_key.get(row.row_key)
-                if existing is None:
-                    session.add(ExternalApplication(
-                        row_key=row.row_key,
-                        title=row.title,
-                        title_key=title_key,
-                        company=row.company,
-                        company_keys=list(row.company_keys),
-                        location=row.location,
-                        status=row.status,
-                        raw_status=row.raw_status,
-                        event_date=row.event_date,
-                        link=row.link,
-                        normalized_url=url_key,
-                        url_key=url_key,
-                        source_url=target_url,
-                        generation=next_generation,
-                        matched_job_id=job.id if job is not None else None,
-                        first_seen_at=now,
-                        updated_at=now,
+                incoming_keys = {row.row_key for row in rows}
+                stale_keys = set(existing_by_key) - incoming_keys
+                if stale_keys:
+                    session.execute(delete(ExternalApplication).where(
+                        ExternalApplication.row_key.in_(sorted(stale_keys))
                     ))
-                else:
-                    existing.title = row.title
-                    existing.title_key = title_key
-                    existing.company = row.company
-                    existing.company_keys = list(row.company_keys)
-                    existing.location = row.location
-                    existing.status = row.status
-                    existing.raw_status = row.raw_status
-                    existing.event_date = row.event_date
-                    existing.link = row.link
-                    existing.normalized_url = url_key
-                    existing.url_key = url_key
-                    existing.source_url = target_url
-                    existing.generation = next_generation
-                    existing.matched_job_id = job.id if job is not None else None
-                    existing.updated_at = now
 
-            if profile is not None:
-                hold_profiles(session, [profile.id])
+                matched_count = 0
+                matched_jobs: dict[str, Job | None] = {}
                 for row in rows:
-                    job = matched_jobs[row.row_key]
+                    jid = matched_job_ids.get(row.row_key)
+                    job = jobs_by_id.get(jid) if jid is not None else None
+                    matched_jobs[row.row_key] = job
                     if job is not None:
-                        sync_matched_job_from_sheet(session, profile, job, row, now)
+                        matched_count += 1
+                    url_key = row.url_key or row.normalized_url
+                    title_key = row.title_key or normalize_title(row.title)
+                    existing = existing_by_key.get(row.row_key)
+                    if existing is None:
+                        session.add(ExternalApplication(
+                            row_key=row.row_key,
+                            title=row.title,
+                            title_key=title_key,
+                            company=row.company,
+                            company_keys=list(row.company_keys),
+                            location=row.location,
+                            status=row.status,
+                            raw_status=row.raw_status,
+                            event_date=row.event_date,
+                            link=row.link,
+                            normalized_url=url_key,
+                            url_key=url_key,
+                            source_url=target_url,
+                            generation=next_generation,
+                            matched_job_id=job.id if job is not None else None,
+                            first_seen_at=now,
+                            updated_at=now,
+                        ))
                     else:
-                        sync_sheet_row_momentum(session, profile, row, None, now)
+                        existing.title = row.title
+                        existing.title_key = title_key
+                        existing.company = row.company
+                        existing.company_keys = list(row.company_keys)
+                        existing.location = row.location
+                        existing.status = row.status
+                        existing.raw_status = row.raw_status
+                        existing.event_date = row.event_date
+                        existing.link = row.link
+                        existing.normalized_url = url_key
+                        existing.url_key = url_key
+                        existing.source_url = target_url
+                        existing.generation = next_generation
+                        existing.matched_job_id = job.id if job is not None else None
+                        existing.updated_at = now
 
-            settings.sheet_imported_url = target_url
-            settings.sheet_generation = next_generation
-            settings.sheet_last_import_at = now
-            settings.sheet_last_attempt_at = now
-            settings.sheet_last_error = None
-            settings.sheet_row_count = len(rows)
-            settings.updated_at = now
-            sheet_payload = sheet_status_json(settings)
+                if profile is not None:
+                    hold_profiles(session, [profile.id])
+                    for row in rows:
+                        job = matched_jobs[row.row_key]
+                        if job is not None:
+                            sync_matched_job_from_sheet(session, profile, job, row, now)
+                        else:
+                            sync_sheet_row_momentum(session, profile, row, None, now)
+
+                settings.sheet_imported_url = target_url
+                settings.sheet_generation = next_generation
+                settings.sheet_last_import_at = now
+                settings.sheet_last_attempt_at = now
+                settings.sheet_last_error = None
+                settings.sheet_row_count = len(rows)
+                settings.updated_at = now
+                sheet_payload = sheet_status_json(settings)
+        except Exception as error:  # noqa: BLE001 - keep last good set and record failure conditionally
+            message = f'{type(error).__name__}: {str(error)[:400]}'
+            try:
+                with factory.begin() as session:
+                    acquire_authorise_lock(session)
+                    settings = get_or_create_settings(session, for_update=True)
+                    # Round 20 (item 6): only record the failure if sheet URL and generation
+                    # still match what this import started with; never overwrite a newer success.
+                    if (
+                        settings.sheet_url == target_url
+                        and int(settings.sheet_generation or 0) == start_generation
+                    ):
+                        failed_at = utcnow()
+                        settings.sheet_last_attempt_at = failed_at
+                        settings.sheet_last_error = message
+                        settings.updated_at = failed_at
+            except Exception:  # noqa: BLE001
+                LOG.warning('Could not record manual application sheet import failure')
+            raise RuntimeError(message) from error
 
         return {
             'imported': len(rows),
@@ -2088,6 +2099,8 @@ def classify_smtp_error(error: BaseException) -> tuple[str, int | None]:
         return error.category, error.code
     if isinstance(error, smtplib.SMTPAuthenticationError):
         return 'auth_failed', _int_or_none(getattr(error, 'smtp_code', None))
+    if isinstance(error, smtplib.SMTPNotSupportedError):
+        return 'auth_failed', None
     if isinstance(error, smtplib.SMTPRecipientsRefused):
         code = None
         recipients = getattr(error, 'recipients', None)
@@ -2191,8 +2204,52 @@ def _smtp_close(server) -> None:
             pass
 
 
+def _smtp_auth_once(
+    server,
+    user: str,
+    password: str,
+    *,
+    bound_socket_fn=None,
+) -> None:
+    """Round 20 (item 9): perform a single SMTP AUTH attempt (PLAIN preferred, else LOGIN).
+
+    Never calls ``SMTP.login()``, which loops through multiple mechanisms. Fails definitely when
+    neither PLAIN nor LOGIN is advertised by the server.
+    """
+    features = getattr(server, 'esmtp_features', None) or {}
+    raw_auth = features.get('auth') or ''
+    advertised = {token.upper() for token in str(raw_auth).split() if token}
+    if 'PLAIN' in advertised:
+        mechanism = 'PLAIN'
+
+        def authobject(challenge=None):
+            return f'\0{user}\0{password}'
+    elif 'LOGIN' in advertised:
+        mechanism = 'LOGIN'
+        step = [0]
+
+        def authobject(challenge=None):
+            idx = step[0]
+            step[0] += 1
+            if idx == 0:
+                return user
+            if bound_socket_fn is not None:
+                bound_socket_fn(server)
+            return password
+    else:
+        raise smtplib.SMTPNotSupportedError('SMTP server does not advertise PLAIN or LOGIN AUTH.')
+
+    if bound_socket_fn is not None:
+        bound_socket_fn(server)
+    result = server.auth(mechanism, authobject)
+    if isinstance(result, tuple) and len(result) >= 1:
+        code = _int_or_none(result[0])
+        if code is not None and code not in (235, 503):
+            raise smtplib.SMTPAuthenticationError(code, result[1] if len(result) > 1 else b'')
+
+
 def _smtp_connect(cfg: SmtpConfig):
-    """Round 7 (7) + Round 8 (4): open and authenticate an SMTP connection before authorisation."""
+    """Round 7 (7) + Round 8 (4) + Round 20 (9): open and authenticate an SMTP connection before authorisation."""
     server = None
     try:
         if cfg.port == 465:
@@ -2204,11 +2261,12 @@ def _smtp_connect(cfg: SmtpConfig):
             server.starttls(context=ssl.create_default_context())
             server.ehlo()
         if cfg.user and cfg.password:
-            server.login(cfg.user, cfg.password)
+            _smtp_auth_once(server, cfg.user, cfg.password)
         return server
     except (
         TimeoutError, socket.timeout, OSError, smtplib.SMTPConnectError,
-        smtplib.SMTPHeloError, smtplib.SMTPAuthenticationError, ssl.SSLError,
+        smtplib.SMTPHeloError, smtplib.SMTPAuthenticationError,
+        smtplib.SMTPNotSupportedError, ssl.SSLError,
     ) as error:
         _smtp_close(server)
         cat, code = classify_smtp_error(error)
@@ -2311,6 +2369,51 @@ def _next_utc_midnight(now: datetime | None = None) -> datetime:
     return current.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
 
 
+def _insert_send_receipts(
+    session: Session,
+    *,
+    job_ids: set[int] | list[int],
+    row: AutoApplication,
+    now: datetime,
+    claim_token: str | None,
+    ignore_conflicts: bool = False,
+) -> None:
+    """Round 20 (items 1-3): write one profile-independent receipt per job_id in the vacancy group."""
+    sorted_ids = sorted({int(jid) for jid in job_ids})
+    if not sorted_ids:
+        return
+    company_key = row.company_keys[0] if row.company_keys else None
+    if ignore_conflicts:
+        insert = dialect_insert(session)
+        session.execute(
+            insert(AutoApplySendReceipt)
+            .values([
+                {
+                    'job_id': jid,
+                    'vacancy_key': row.vacancy_key,
+                    'company_key': company_key,
+                    'channel': row.channel,
+                    'first_attempt_at': now,
+                    'claim_token': claim_token,
+                    'auto_application_id': row.id,
+                }
+                for jid in sorted_ids
+            ])
+            .on_conflict_do_nothing(index_elements=['job_id'])
+        )
+        return
+    for jid in sorted_ids:
+        session.add(AutoApplySendReceipt(
+            job_id=jid,
+            vacancy_key=row.vacancy_key,
+            company_key=company_key,
+            channel=row.channel,
+            first_attempt_at=now,
+            claim_token=claim_token,
+            auto_application_id=row.id,
+        ))
+
+
 def _reservation_matches(row: AutoApplication, check: EligibilityResult) -> bool:
     """Verify recomputed channel, target, and company_keys match the reserved ledger row."""
     if check.channel != row.channel:
@@ -2388,7 +2491,7 @@ def _check_ready_email_row(
             return None, None, 'deferred'
         if check.reason in ('sheet_not_imported', 'sheet_stale'):
             row.reason = 'sheet_stale'
-            row.next_attempt_at = None
+            row.next_attempt_at = now + timedelta(minutes=15)
             row.claim_token = None
             row.updated_at = now
             append_log(row, 'system', 'Configured sheet is missing, stale, or last import failed; deferred.')
@@ -2633,8 +2736,9 @@ def execute_email_application(
                 rset_before_close = True
                 return 'deferred'
 
-            # HARD INVARIANTS (Items 5 & 6 + Round 19 item 1): commit sending + send_attempted +
-            # claim_token + sending_started_at + profile-independent send receipt BEFORE DATA.
+            # HARD INVARIANTS (Items 5 & 6 + Round 19 item 1 + Round 20 items 1 & 3):
+            # commit sending + send_attempted + claim_token + sending_started_at +
+            # profile-independent per-job send receipts (tagged with claim_token) BEFORE DATA.
             claim_token = str(uuid.uuid4())
             row.message_id = message_id
             row.state = 'sending'
@@ -2642,14 +2746,15 @@ def execute_email_application(
             row.claim_token = claim_token
             row.sending_started_at = now
             row.updated_at = now
-            company_key = row.company_keys[0] if row.company_keys else None
-            session.add(AutoApplySendReceipt(
-                vacancy_key=row.vacancy_key,
-                company_key=company_key,
-                channel=row.channel,
-                first_attempt_at=now,
-                auto_application_id=row.id,
-            ))
+            _, group_job_ids, _ = _vacancy_group_scope(session, job)
+            _insert_send_receipts(
+                session,
+                job_ids=group_job_ids,
+                row=row,
+                now=now,
+                claim_token=claim_token,
+                ignore_conflicts=False,
+            )
             append_log(row, 'system', f'Sending email to {row.target} (Message-ID {message_id}).')
             profile_id = row.profile_id
             job_id = row.job_id
@@ -2692,6 +2797,13 @@ def execute_email_application(
             if claim_token is not None:
                 with factory.begin() as session:
                     acquire_authorise_lock(session)
+                    # Round 20 (item 3): proven pre-DATA abort deletes receipts by claim_token
+                    # even if the ledger row is already gone (e.g. profile deleted mid-flight).
+                    session.execute(
+                        delete(AutoApplySendReceipt).where(
+                            AutoApplySendReceipt.claim_token == claim_token
+                        )
+                    )
                     row = session.scalar(
                         select(AutoApplication)
                         .where(
@@ -2705,11 +2817,6 @@ def execute_email_application(
                         row.send_attempted = False
                         row.claim_token = None
                         row.sending_started_at = None
-                        session.execute(
-                            delete(AutoApplySendReceipt).where(
-                                AutoApplySendReceipt.auto_application_id == row.id
-                            )
-                        )
                         record_transient_failure(row, reason, fallback_state='ready')
                         return row.state
             # Either we failed before committing, or the commit never took effect on PostgreSQL:
@@ -3031,8 +3138,7 @@ def _smtp_send_notification(
             _bound_socket(server)
             server.ehlo()
         if cfg.user and cfg.password:
-            _bound_socket(server)
-            server.login(cfg.user, cfg.password)
+            _smtp_auth_once(server, cfg.user, cfg.password, bound_socket_fn=_bound_socket)
         _bound_socket(server)
         mail_code, mail_resp = server.mail(cfg.from_address)
         if mail_code != 250:
@@ -3085,42 +3191,23 @@ def _should_skip_form_ready_reminder(
     group_job_ids: set[int],
     c_keys: tuple[str, ...],
     seen_vacancy_keys: set[str],
-    lease_cutoff: datetime,
+    seen_job_ids: set[int],
     active_radius_company_keys_cache: dict[int, set[str]],
 ) -> str | None:
-    """Round 19 (item 4): return skip reason if this ``form_ready`` row should not be reminded."""
-    # 1. Deduplicate by vacancy_key across modes: at most one reminder per vacancy ever.
-    if seen_vacancy_keys.intersection(all_vacancy_keys):
+    """Round 19 (item 4) + Round 20 (items 1 & 4): return skip reason if this ``form_ready`` row should not be reminded."""
+    # 1. Deduplicate within the current batch by job_id (falling back to vacancy_key if job_id is absent).
+    if group_job_ids and seen_job_ids.intersection(group_job_ids):
         return 'duplicate_vacancy'
-    sorted_vkeys = sorted(all_vacancy_keys)
-    if session.scalar(
-        select(AutoApplyNotifiedVacancy.vacancy_key)
-        .where(AutoApplyNotifiedVacancy.vacancy_key.in_(sorted_vkeys))
+    if not group_job_ids and seen_vacancy_keys.intersection(all_vacancy_keys):
+        return 'duplicate_vacancy'
+
+    # 1b. Per-job send receipt already exists (e.g. applied via email or form marked sent).
+    if group_job_ids and session.scalar(
+        select(AutoApplySendReceipt.id)
+        .where(AutoApplySendReceipt.job_id.in_(sorted(group_job_ids)))
         .limit(1)
     ) is not None:
-        return 'already_notified_vacancy'
-    other_notified = session.scalar(
-        select(AutoApplication.id)
-        .where(
-            AutoApplication.id != row.id,
-            AutoApplication.vacancy_key.in_(sorted_vkeys),
-            or_(
-                and_(
-                    AutoApplication.notified_at.is_not(None),
-                    AutoApplication.notify_skipped.is_(False),
-                ),
-                and_(
-                    AutoApplication.notified_at.is_(None),
-                    AutoApplication.notify_claim_token.is_not(None),
-                    AutoApplication.notify_claimed_at.is_not(None),
-                    AutoApplication.notify_claimed_at > lease_cutoff,
-                ),
-            ),
-        )
-        .limit(1)
-    )
-    if other_notified is not None:
-        return 'already_notified_vacancy'
+        return 'already_sent_receipt'
 
     # 2. Job now has a Journey application (status != 'new').
     if group_job_ids:
@@ -3254,13 +3341,21 @@ def send_form_ready_notifications_once(
     limit = max(1, min(int(batch_limit), NOTIFY_BATCH_LIMIT))
     domain = cfg.from_address.rsplit('@', 1)[-1]
     digest_message_id = f'<radius-notify.{uuid.uuid4()}@{domain}>'
-    claimed_vacancy_keys: dict[int, set[str]] = {}
 
     with factory.begin() as session:
         acquire_authorise_lock(session)
         settings = session.get(AutoApplySettings, 1)
         if settings is None or not settings.enabled:
             return 0
+
+        # Round 20 (item 4): expire stale 'reserved' reminder leases before claiming so ambiguous
+        # failures or crashed claims can be re-sent once the 15-minute lease elapses.
+        session.execute(
+            delete(AutoApplyNotifiedJob).where(
+                AutoApplyNotifiedJob.state == 'reserved',
+                AutoApplyNotifiedJob.reserved_at <= lease_cutoff,
+            )
+        )
 
         rows = session.scalars(
             select(AutoApplication)
@@ -3302,17 +3397,18 @@ def send_form_ready_notifications_once(
         claimed_ids: list[int] = []
         items: list[dict[str, Any]] = []
         seen_vacancy_keys: set[str] = set()
+        seen_job_ids: set[int] = set()
         active_radius_company_keys_cache: dict[int, set[str]] = {}
+        insert = dialect_insert(session)
 
         for row in rows:
             job = jobs_by_id.get(int(row.job_id)) if row.job_id is not None else None
             if job is not None:
-                canonical_vk, group_job_ids, all_vkeys = _vacancy_group_scope(session, job)
+                _canonical_vk, group_job_ids, all_vkeys = _vacancy_group_scope(session, job)
                 all_vkeys = set(all_vkeys) | {row.vacancy_key}
                 c_keys = tuple(sorted(set(row.company_keys or ()) | set(job_company_keys(job))))
             else:
-                canonical_vk = row.vacancy_key
-                group_job_ids = set()
+                group_job_ids = _vacancy_group_job_ids(session, int(row.job_id)) if row.job_id is not None else set()
                 all_vkeys = {row.vacancy_key}
                 c_keys = tuple(sorted(set(row.company_keys or ())))
 
@@ -3324,7 +3420,7 @@ def send_form_ready_notifications_once(
                 group_job_ids=group_job_ids,
                 c_keys=c_keys,
                 seen_vacancy_keys=seen_vacancy_keys,
-                lease_cutoff=lease_cutoff,
+                seen_job_ids=seen_job_ids,
                 active_radius_company_keys_cache=active_radius_company_keys_cache,
             )
             if skip_reason is not None:
@@ -3336,9 +3432,55 @@ def send_form_ready_notifications_once(
                 append_log(row, 'system', f'Skipped form-ready reminder at claim time ({skip_reason}).')
                 continue
 
+            # Round 20 (item 4): insert per-job reservations into auto_apply_notified_jobs with
+            # ON CONFLICT DO NOTHING. Any conflict skips the job (permanently if 'notified',
+            # deferred until lease expiry if 'reserved').
+            if group_job_ids:
+                sorted_gids = sorted(group_job_ids)
+                reserved_ok = False
+                with session.begin_nested() as sp:
+                    inserted_ids = list(session.scalars(
+                        insert(AutoApplyNotifiedJob)
+                        .values([
+                            {
+                                'job_id': jid,
+                                'claim_token': claim_token,
+                                'state': 'reserved',
+                                'reserved_at': claimed_at,
+                            }
+                            for jid in sorted_gids
+                        ])
+                        .on_conflict_do_nothing(index_elements=['job_id'])
+                        .returning(AutoApplyNotifiedJob.job_id)
+                    ).all())
+                    if len(inserted_ids) == len(sorted_gids):
+                        reserved_ok = True
+                    else:
+                        sp.rollback()
+                if not reserved_ok:
+                    existing = session.scalars(
+                        select(AutoApplyNotifiedJob).where(AutoApplyNotifiedJob.job_id.in_(sorted_gids))
+                    ).all()
+                    if any(rec.state == 'notified' for rec in existing):
+                        row.notified_at = claimed_at
+                        row.notify_skipped = True
+                        row.notify_next_attempt_at = None
+                        row.notify_claim_token = None
+                        row.notify_claimed_at = None
+                        append_log(row, 'system', 'Skipped form-ready reminder at claim time (already_notified_job).')
+                    else:
+                        max_reserved = max((rec.reserved_at for rec in existing), default=claimed_at)
+                        row.notify_next_attempt_at = max(
+                            claimed_at + timedelta(minutes=1),
+                            max_reserved + NOTIFY_CLAIM_LEASE,
+                        )
+                        row.notify_claim_token = None
+                        row.notify_claimed_at = None
+                    continue
+
             seen_vacancy_keys.update(all_vkeys)
+            seen_job_ids.update(group_job_ids)
             claimed_ids.append(int(row.id))
-            claimed_vacancy_keys[int(row.id)] = {row.vacancy_key, canonical_vk}
             title = (job.title if job is not None and job.title else None) or (
                 f'Job #{row.job_id}' if row.job_id is not None else row.vacancy_key
             )
@@ -3392,6 +3534,7 @@ def send_form_ready_notifications_once(
         safe_err = format_smtp_error(category, code)
         gave_up = False
         with factory.begin() as session:
+            acquire_authorise_lock(session)
             failed_rows = session.scalars(
                 select(AutoApplication)
                 .where(
@@ -3411,9 +3554,17 @@ def send_form_ready_notifications_once(
                     gave_up = True
                 else:
                     delay = NOTIFY_RETRY_BACKOFF[min(row.notify_attempts - 1, len(NOTIFY_RETRY_BACKOFF) - 1)]
-                    row.notify_next_attempt_at = failed_at + delay
+                    next_at = failed_at + delay
+                    if ambiguous:
+                        # Ambiguous failure keeps the reservation until the lease expires.
+                        next_at = max(next_at, claimed_at + NOTIFY_CLAIM_LEASE)
+                    row.notify_next_attempt_at = next_at
             if not ambiguous:
-                # Proven pre-DATA failure: this digest Message-ID was never transmitted.
+                # Proven pre-DATA failure: delete per-job reservations by token (even if ledger rows
+                # are gone) and remove the unused digest Message-ID.
+                session.execute(
+                    delete(AutoApplyNotifiedJob).where(AutoApplyNotifiedJob.claim_token == claim_token)
+                )
                 session.execute(
                     delete(AutoApplyNotification).where(AutoApplyNotification.message_id == digest_message_id)
                 )
@@ -3427,6 +3578,19 @@ def send_form_ready_notifications_once(
 
     sent_at = _current_time()
     with factory.begin() as session:
+        acquire_authorise_lock(session)
+        # Round 20 (item 4): transition per-job reservations to 'notified' by token, independent
+        # of whether the ledger rows still exist (e.g. profile deleted while SMTP was in flight).
+        session.execute(
+            update(AutoApplyNotifiedJob)
+            .where(AutoApplyNotifiedJob.claim_token == claim_token)
+            .values(state='notified')
+        )
+        notif = session.scalar(
+            select(AutoApplyNotification).where(AutoApplyNotification.message_id == digest_message_id)
+        )
+        if notif is not None:
+            notif.sent_at = sent_at
         sent_rows = session.scalars(
             select(AutoApplication)
             .where(
@@ -3443,23 +3607,6 @@ def send_form_ready_notifications_once(
             row.notify_next_attempt_at = None
             row.notify_claim_token = None
             row.notify_claimed_at = None
-        if sent_rows:
-            notif = session.scalar(
-                select(AutoApplyNotification).where(AutoApplyNotification.message_id == digest_message_id)
-            )
-            if notif is not None:
-                notif.sent_at = sent_at
-            notif_id = notif.id if notif is not None else None
-            insert = dialect_insert(session)
-            vkeys_to_mark: set[str] = set()
-            for row in sent_rows:
-                vkeys_to_mark.update(claimed_vacancy_keys.get(int(row.id), {row.vacancy_key}))
-            for vkey in sorted(vkeys_to_mark):
-                session.execute(
-                    insert(AutoApplyNotifiedVacancy)
-                    .values(vacancy_key=vkey, notified_at=sent_at, notification_id=notif_id)
-                    .on_conflict_do_nothing(index_elements=['vacancy_key'])
-                )
     return len(sent_rows)
 
 
@@ -3709,9 +3856,11 @@ def plan_candidates_once(*, session_factory=None) -> int:
             if total_budget <= 0:
                 # Stop advancing cursor before eligible jobs we did not have budget to queue.
                 break
+            # Round 20 (item 8): advance the cursor past email-capacity skips so lower-scoring
+            # form candidates are reached; the wrap revisits skipped email rows later.
+            last_evaluated = (match_score, job.id)
             if result.channel == 'email' and email_budget <= 0:
                 continue
-            last_evaluated = (match_score, job.id)
             try:
                 with session.begin_nested():
                     row = AutoApplication(
@@ -3805,7 +3954,7 @@ def advance_preparing_once(*, session_factory=None) -> int:
                     if check.reason == 'daily_limit_reached':
                         row.next_attempt_at = _next_utc_midnight(now)
                     elif check.reason in ('sheet_not_imported', 'sheet_stale'):
-                        row.next_attempt_at = now + timedelta(minutes=5)
+                        row.next_attempt_at = now + timedelta(minutes=15)
                     else:
                         row.next_attempt_at = now + timedelta(minutes=15)
                     row.updated_at = now
@@ -3892,24 +4041,55 @@ def resolve_auto_application(
         raise HTTPException(409, f'Only uncertain or needs_manual entries can be resolved (current state: {row.state}).')
     now = utcnow()
     if resolution == 'sent':
+        receipt_token = row.claim_token or str(uuid.uuid4())
         row.state = 'sent'
         row.sent_at = row.sent_at or now
         row.claim_token = None
         row.reason = reason[:500] if reason else None
         row.updated_at = now
         append_log(row, 'user', 'Resolved as sent by applicant.')
+        # Round 20 (item 2): resolving a form_ready (or uncertain) row as sent writes
+        # profile-independent per-job receipts in the same transaction.
+        if row.job_id is not None:
+            job = session.get(Job, row.job_id)
+            if job is not None:
+                _, group_job_ids, _ = _vacancy_group_scope(session, job)
+            else:
+                group_job_ids = _vacancy_group_job_ids(session, int(row.job_id))
+            _insert_send_receipts(
+                session,
+                job_ids=group_job_ids,
+                row=row,
+                now=row.sent_at or now,
+                claim_token=receipt_token,
+                ignore_conflicts=True,
+            )
         mark_job_applied_on_sent(session, row.profile_id, row.job_id, now)
     else:
         was_uncertain_or_attempted = bool(row.send_attempted)
+        row_claim_token = row.claim_token
         row.state = 'skipped'
         row.claim_token = None
         row.updated_at = now
         if confirm_not_sent:
-            # D4: Explicit "allow again" clears send_attempted, removes its receipt, and sets rearmed_at > last attempt.
+            # D4 + Round 20 (item 3): explicit "allow again" clears send_attempted, deletes
+            # receipts by claim_token (and ledger id), and sets rearmed_at > last attempt.
             row.send_attempted = False
-            session.execute(
-                delete(AutoApplySendReceipt).where(AutoApplySendReceipt.auto_application_id == row.id)
-            )
+            tokens = {
+                tok for tok in session.scalars(
+                    select(AutoApplySendReceipt.claim_token).where(
+                        AutoApplySendReceipt.auto_application_id == row.id,
+                        AutoApplySendReceipt.claim_token.is_not(None),
+                    )
+                ).all()
+                if tok is not None
+            }
+            if row_claim_token is not None:
+                tokens.add(row_claim_token)
+            delete_conds = [AutoApplySendReceipt.auto_application_id == row.id]
+            if tokens:
+                delete_conds.append(AutoApplySendReceipt.claim_token.in_(sorted(tokens)))
+            session.execute(delete(AutoApplySendReceipt).where(or_(*delete_conds)))
             attempt_times = [dt for dt in (row.sending_started_at, row.sent_at, row.created_at) if dt is not None]
             last_attempt = max(attempt_times) if attempt_times else now
             row.rearmed_at = max(now, last_attempt + timedelta(microseconds=1))

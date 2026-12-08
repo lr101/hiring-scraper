@@ -821,27 +821,149 @@ def _is_real_message_id(message_id: str | None) -> bool:
     return bool(cleaned) and not cleaned.casefold().endswith('@radius.invalid>')
 
 
-def _store_form_confirmation_message_id(session: Session, row: ApplicationEmail, now: datetime) -> None:
-    """Store the Message-ID on a form-channel AutoApplication ONLY on strong/user matches (E4: callers
-    skip this for weak or flagged mails that the applicant has not explicitly confirmed)."""
+REMATCH_THREAD_WINDOW = timedelta(days=30)
+REMATCH_THREAD_LIMIT = 50
+
+
+def _store_form_confirmation_message_id(session: Session, row: ApplicationEmail, now: datetime) -> str | None:
+    """Store the Message-ID on a form/email AutoApplication ONLY on strong/user matches (E4: callers
+    skip this for weak or flagged mails that the applicant has not explicitly confirmed).
+
+    Returns the newly recorded thread parent Message-ID, or ``None`` if unchanged.
+    """
     if row.ignored or row.auto_application_id is None:
-        return
+        return None
     if row.match_strength not in ('strong', 'user') or row.needs_review_reason is not None:
-        return
+        return None
     if row.kind not in ('acknowledgement', 'interview', 'request', 'offer'):
-        return
+        return None
     if not _is_real_message_id(row.message_id):
-        return
+        return None
     ledger = session.scalar(
         select(AutoApplication)
         .where(AutoApplication.id == row.auto_application_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if ledger is not None and ledger.channel == 'form' and not ledger.message_id:
+    if (
+        ledger is not None
+        and ledger.channel in ('form', 'email')
+        and not ledger.message_id
+        and (ledger.mode == 'live' or (ledger.channel == 'form' and ledger.state == 'sent'))
+    ):
         ledger.message_id = row.message_id.strip()[:512]
         ledger.updated_at = now
-        auto_apply.append_log(ledger, 'inbox', 'Stored form confirmation Message-ID.')
+        label = 'Stored form confirmation Message-ID.' if ledger.channel == 'form' else 'Stored thread parent Message-ID.'
+        auto_apply.append_log(ledger, 'inbox', label)
+        return ledger.message_id
+    return None
+
+
+def _rematch_thread_replies(
+    session: Session,
+    profile: UserProfile | None,
+    parent_message_id: str,
+    now: datetime,
+    *,
+    exclude_email_id: int | None = None,
+    own_addresses: frozenset[str] | None = None,
+) -> int:
+    """Round 20 (item 11): rematch up to 50 unmatched stored replies from the last 30 days
+    whose ``In-Reply-To``/``References`` contain ``parent_message_id``."""
+    id_variants = _msgid_lookup_variants([parent_message_id])
+    if not id_variants:
+        return 0
+    cutoff = now - REMATCH_THREAD_WINDOW
+    stmt = (
+        select(ApplicationEmail)
+        .where(
+            ApplicationEmail.auto_application_id.is_(None),
+            ApplicationEmail.job_id.is_(None),
+            ApplicationEmail.external_application_id.is_(None),
+            ApplicationEmail.match_strength == 'none',
+            ApplicationEmail.ignored.is_(False),
+            ApplicationEmail.resolved_by == 'auto',
+            ApplicationEmail.kind.notin_(('bounce', 'delivery_delay', *QUARANTINE_KINDS)),
+            ApplicationEmail.received_at >= cutoff,
+            or_(
+                func.trim(ApplicationEmail.in_reply_to).in_(id_variants),
+                ApplicationEmail.references.overlap(id_variants),
+            ),
+        )
+        .order_by(ApplicationEmail.received_at.asc(), ApplicationEmail.id.asc())
+        .limit(REMATCH_THREAD_LIMIT)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    )
+    if exclude_email_id is not None:
+        stmt = stmt.where(ApplicationEmail.id != exclude_email_id)
+    children = session.scalars(stmt).all()
+    if not children:
+        return 0
+
+    profile_id = profile.id if profile is not None else None
+    candidates = _load_candidates(session, profile_id)
+    own_set = own_addresses if own_addresses is not None else own_application_addresses()
+    rematched = 0
+    for child in children:
+        stored_parsed = ParsedEmail(
+            uid=child.uid,
+            folder=child.folder,
+            uidvalidity=child.uidvalidity,
+            fingerprint=child.fingerprint,
+            message_id=child.message_id,
+            in_reply_to=child.in_reply_to,
+            in_reply_to_ids=(child.in_reply_to,) if child.in_reply_to else (),
+            references=tuple(child.references or ()),
+            from_address=child.from_address,
+            from_name='',
+            from_domain=child.from_domain,
+            subject=child.subject,
+            received_at=child.received_at,
+            snippet=child.snippet,
+            match_body=child.snippet,
+            classify_body=child.snippet,
+            has_calendar_invite=False,
+            is_dsn_report=False,
+            links=(),
+            dsn_original_message_ids=(),
+            dsn_failed_recipients=(),
+            sender_authenticated=False,
+        )
+        match = match_email_to_application(
+            session,
+            profile_id,
+            stored_parsed,
+            kind=child.kind,
+            candidates=candidates,
+            own_addresses=own_set,
+        )
+        if match.review_reason == 'reference_conflict':
+            child.needs_review_reason = 'reference_conflict'
+            child.updated_at = now
+            rematched += 1
+            continue
+        if (
+            match.auto_application_id is None
+            and match.job_id is None
+            and match.external_application_id is None
+        ):
+            continue
+        child.auto_application_id = match.auto_application_id
+        child.job_id = match.job_id
+        child.external_application_id = match.external_application_id
+        child.match_strength = match.match_strength
+        child.updated_at = now
+        if match.match_strength == 'strong':
+            is_own_sender = (child.from_address or '').strip().casefold() in own_set
+            if child.needs_review_reason is None and not is_own_sender and child.model_status is None:
+                child.model_status = 'pending'
+                child.model_next_attempt_at = now
+                child.needs_review_reason = 'pending_model'
+        elif match.match_strength == 'weak' and child.needs_review_reason is None:
+            child.needs_review_reason = match.review_reason or 'weak_match'
+        rematched += 1
+    return rematched
 
 
 def _utc_dt(value: datetime) -> datetime:
@@ -858,6 +980,7 @@ def apply_email_effect(
     *,
     force: bool = False,
     allow_message_id: bool = True,
+    own_addresses: frozenset[str] | None = None,
 ) -> bool:
     """Apply a classification's effect.
 
@@ -890,8 +1013,19 @@ def apply_email_effect(
     # (including the form-confirmation Message-ID write).
     auto_apply.acquire_authorise_lock(session)
 
+    stored_parent_id: str | None = None
     if allow_message_id:
-        _store_form_confirmation_message_id(session, row, now)
+        stored_parent_id = _store_form_confirmation_message_id(session, row, now)
+    if stored_parent_id:
+        session.flush()
+        _rematch_thread_replies(
+            session,
+            profile,
+            stored_parent_id,
+            now,
+            exclude_email_id=row.id,
+            own_addresses=own_addresses,
+        )
 
     # Bounce: ledger row -> needs_manual (reason bounced); send_attempted preserved; company no longer active.
     if row.kind == 'bounce':
@@ -1500,7 +1634,7 @@ def apply_model_verdict(
     row.confidence = verdict.confidence
     row.needs_review_reason = None
     session.flush()
-    return apply_email_effect(session, profile, row, now)
+    return apply_email_effect(session, profile, row, now, own_addresses=own_addresses)
 
 
 def _application_context(session: Session, row: ApplicationEmail) -> tuple[str, str]:

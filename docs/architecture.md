@@ -154,28 +154,35 @@ Apply Prep on the job page is separate). It is disabled and in `dry_run` mode by
   Journey momentum without double counting.
 - **Never apply twice:** `auto_applications` enforces a unique partial index on
   `(profile_id, vacancy_key)` where `mode = 'live' AND (state <> 'skipped' OR send_attempted)`,
-  and `auto_apply_send_receipts` records a profile-independent unique `vacancy_key` receipt in the
-  same authorising commit so never-apply-twice survives profile replacement (squashed migration
-  `0054_auto_apply`). Live mode requires the server env gate `RADIUS_AUTO_APPLY_LIVE=1` (otherwise
+  and `auto_apply_send_receipts` records one profile-independent receipt per `job_id` in the
+  vacancy group (tagged with `claim_token`) in the same authorising commit (and when a `form_ready`
+  row is marked `sent`) so never-apply-twice survives profile replacement and vacancy-group merges
+  (squashed migration `0054_auto_apply`); deleting the profile also resets `auto_apply_settings` to
+  `enabled = false, mode = 'dry_run'` in the same transaction while preserving receipts and
+  reservations. Live mode requires the server env gate `RADIUS_AUTO_APPLY_LIVE=1` (otherwise
   `PUT mode='live'` returns 409 and the worker leaves live rows untouched). Radius never opens
-  employer pages or submits web forms in v1: before every live email SMTP send, the worker follows
-  the lock order (`auto_apply_authorise` advisory lock `(85793011, 12)` → settings → ledger rows →
-  `job_applications` rows), re-verifies settings, eligibility via the unified `resolve_channel`
-  (deferring live email with `sheet_stale` when a configured sheet has never succeeded, failed its
-  latest import, or is older than `max(2 × interval, 6 h)`, while keeping the last good rows in
-  effect), reservation target/channel/company, and fail-closed document freshness, and commits
-  `state = 'sending'`, `send_attempted = true`, `claim_token`, `sending_started_at`, and the send
-  receipt synchronously. All final writes fence on `claim_token`; startup and periodic recovery
-  mark only `sending` rows older than 45 minutes as `uncertain` and never auto-retry. For web-form
-  jobs in both modes, the worker opens no browser and marks the row `needs_manual` (`form_ready`)
-  once documents are ready; when `settings.enabled` is true (in either `dry_run` or `live` mode),
-  it rechecks Journey/sheet/company-block state and deduplicates by `vacancy_key` across modes
-  (`auto_apply_notified_vacancies`), then sends a batched digest reminder email (up to 20 per
-  cycle, fenced 15-minute `notify_claim_token`/`notify_claimed_at` lease, 60 s SMTP budget where
-  a late 250 reply to `DATA` counts as delivered, post-DATA errors are ambiguous and retried, and
-  pre-DATA errors back off up to 5 attempts from failure time) to `RADIUS_AUTO_APPLY_NOTIFY_TO`
-  when configured. The live daily quota is enforced and counted only for `channel = 'email'`;
-  `form_ready` rows are never deferred by quota.
+  employer pages or submits web forms in v1: before every live email SMTP send (using a single
+  `server.auth()` attempt with `PLAIN` preferred over `LOGIN`, never `SMTP.login()`), the worker
+  follows the lock order (`auto_apply_authorise` advisory lock `(85793011, 12)` → settings → ledger
+  rows → `job_applications` rows), re-verifies settings, eligibility via the unified
+  `resolve_channel` (deferring live email with `sheet_stale` and `next_attempt_at = now + 15 min`
+  when a configured sheet has never succeeded, failed its latest import, or is older than
+  `max(2 × interval, 6 h)`, while keeping the last good rows in effect), reservation
+  target/channel/company, and fail-closed document freshness, and commits `state = 'sending'`,
+  `send_attempted = true`, `claim_token`, `sending_started_at`, and the per-job send receipts
+  synchronously (rolled back by `claim_token` on proven pre-DATA aborts, even if the ledger row is
+  gone). All final writes fence on `claim_token`; startup and periodic recovery mark only `sending`
+  rows older than 45 minutes as `uncertain` and never auto-retry. For web-form jobs in both modes,
+  the worker opens no browser and marks the row `needs_manual` (`form_ready`) once documents are
+  ready; when `settings.enabled` is true (in either `dry_run` or `live` mode), it rechecks
+  receipt/Journey/sheet/company-block state and reserves each job in `auto_apply_notified_jobs`
+  (`ON CONFLICT DO NOTHING`, independent of the ledger), then sends a batched digest reminder email
+  (up to 20 per cycle, fenced 15-minute lease, 60 s SMTP budget with a single `server.auth()`
+  attempt where a late 250 reply to `DATA` marks `notified` by token, post-DATA errors keep
+  `reserved` for re-send after the lease, and pre-DATA errors delete the reservation by token and
+  back off up to 5 attempts from failure time) to `RADIUS_AUTO_APPLY_NOTIFY_TO` when configured. The
+  live daily quota is enforced and counted only for `channel = 'email'`; `form_ready` rows are
+  never deferred by quota.
 - **Channels and credentials:** SMTP credentials, `RADIUS_APPLY_FROM`, and
   `RADIUS_AUTO_APPLY_NOTIFY_TO` (the user's own trusted mailbox) come solely from environment
   variables (`RADIUS_APPLY_SMTP_*`, `RADIUS_APPLY_FROM`, `RADIUS_AUTO_APPLY_NOTIFY_TO`) and are

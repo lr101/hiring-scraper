@@ -1192,6 +1192,16 @@ def html_to_text(html: str) -> tuple[str, list[str]]:
     return parser.text_lines(), parser.links
 
 
+_HEADER_TERMINATOR_RE = re.compile(rb'\r?\n\r?\n')
+
+
+def _has_complete_header_block(raw_bytes: bytes | None) -> bool:
+    """Round 20 (item 10): True only when a blank-line separator ends the header block in ``raw_bytes``."""
+    if not raw_bytes:
+        return False
+    return _HEADER_TERMINATOR_RE.search(raw_bytes) is not None
+
+
 def _extract_exact_single_message_id(raw_hdr_msg: Message) -> str | None:
     """Round 19 (item 7): return ``<id>`` only if the message has exactly one ``Message-ID`` header
     whose whole undecoded value, stripped of surrounding whitespace, is exactly ``<id>``."""
@@ -2245,14 +2255,16 @@ def parse_email_bytes(
         digest = hashlib.sha256(raw_bytes[:4096]).hexdigest()[:24]
         raw_msgid = f'<generated-{uidvalidity or 0}-{uid or 0}-{digest}@radius.invalid>'
 
-    # Round 10 (R9-I3) + Round 19 (item 7): read In-Reply-To, References, and exact single Message-ID
-    # from raw undecoded compat32 headers (no RFC 2047 decoding).
+    # Round 10 (R9-I3) + Round 19 (item 7) + Round 20 (item 10): read In-Reply-To, References,
+    # and exact single Message-ID from raw undecoded compat32 headers (no RFC 2047 decoding).
+    # Suppress a digest ONLY when a complete header block (blank-line separator) was fetched.
     exact_message_id: str | None = None
     try:
         raw_hdr_msg = BytesParser(policy=policy.compat32).parsebytes(raw_bytes, headersonly=True)
         raw_irt_values = [_raw_compat32_header_value(v) for v in (raw_hdr_msg.get_all('In-Reply-To') or ())]
         raw_ref_values = [_raw_compat32_header_value(v) for v in (raw_hdr_msg.get_all('References') or ())]
-        exact_message_id = _extract_exact_single_message_id(raw_hdr_msg)
+        if _has_complete_header_block(raw_bytes):
+            exact_message_id = _extract_exact_single_message_id(raw_hdr_msg)
     except Exception:  # noqa: BLE001
         raw_irt_values = []
         raw_ref_values = []
@@ -2412,12 +2424,16 @@ def parse_too_large_email(
     raw_msgid = None
     exact_message_id: str | None = None
 
+    reason = fetched.quarantine or 'too_large'
     if fetched.header_bytes:
-        try:
-            raw_hdr_msg = BytesParser(policy=policy.compat32).parsebytes(fetched.header_bytes, headersonly=True)
-            exact_message_id = _extract_exact_single_message_id(raw_hdr_msg)
-        except Exception:  # noqa: BLE001
-            exact_message_id = None
+        # Round 20 (item 10): a truncated message is NEVER suppressed, and headers-only fetches
+        # suppress a digest only when a blank-line separator confirms the complete header block.
+        if reason != 'truncated' and _has_complete_header_block(fetched.header_bytes):
+            try:
+                raw_hdr_msg = BytesParser(policy=policy.compat32).parsebytes(fetched.header_bytes, headersonly=True)
+                exact_message_id = _extract_exact_single_message_id(raw_hdr_msg)
+            except Exception:  # noqa: BLE001
+                exact_message_id = None
         try:
             hdr = BytesParser(policy=policy.default).parsebytes(fetched.header_bytes)
             raw_msgid = normalize_message_id(clean_persisted_text(_safe_header_str(hdr, 'Message-ID')))
@@ -2436,7 +2452,6 @@ def parse_too_large_email(
     if not raw_msgid:
         raw_msgid = f'<too-large-{uidvalidity or 0}-{fetched.uid}@radius.invalid>'
 
-    reason = fetched.quarantine or 'too_large'
     kind = 'size_unknown' if reason == 'size_unknown' else 'too_large'
     return ParsedEmail(
         uid=fetched.uid,

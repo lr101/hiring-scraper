@@ -1170,17 +1170,19 @@ class AutoApplication(Base):
 
 
 class AutoApplySendReceipt(Base):
-    """Profile-independent send receipt written in the authorising commit so never-apply-twice survives profile replacement."""
+    """Profile-independent per-job send receipt so never-apply-twice survives profile replacement and group merges."""
     __tablename__ = 'auto_apply_send_receipts'
     __table_args__ = (
         CheckConstraint("channel IN ('email', 'form')", name='ck_auto_apply_send_receipts_channel'),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    vacancy_key: Mapped[str] = mapped_column(String(128), nullable=False, unique=True)
+    job_id: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
+    vacancy_key: Mapped[str] = mapped_column(String(128), nullable=False)
     company_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     channel: Mapped[str] = mapped_column(String(16), nullable=False)
     first_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    claim_token: Mapped[str | None] = mapped_column(UUID(as_uuid=False), nullable=True, index=True)
     auto_application_id: Mapped[int | None] = mapped_column(
         ForeignKey('auto_applications.id', ondelete='SET NULL'), nullable=True, index=True,
     )
@@ -1199,15 +1201,17 @@ class AutoApplyNotification(Base):
     row_count: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
-class AutoApplyNotifiedVacancy(Base):
-    """Per-vacancy marker ensuring at most one form-ready reminder per vacancy across modes."""
-    __tablename__ = 'auto_apply_notified_vacancies'
-
-    vacancy_key: Mapped[str] = mapped_column(String(128), primary_key=True)
-    notified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
-    notification_id: Mapped[int | None] = mapped_column(
-        ForeignKey('auto_apply_notifications.id', ondelete='SET NULL'), nullable=True, index=True,
+class AutoApplyNotifiedJob(Base):
+    """Profile-independent per-job reminder reservation/notification marker across modes and group merges."""
+    __tablename__ = 'auto_apply_notified_jobs'
+    __table_args__ = (
+        CheckConstraint("state IN ('reserved', 'notified')", name='ck_auto_apply_notified_jobs_state'),
     )
+
+    job_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    claim_token: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False, index=True)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    reserved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class AutoApplyInboxState(Base):

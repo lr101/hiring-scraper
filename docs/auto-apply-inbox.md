@@ -197,10 +197,11 @@ updated_at`.
   and title tie-break matches across multiple applications. Stored as suggestions
   (`match_strength = 'weak'`) for the user to confirm.
 * **Digest reminder suppression:** Radius's own form-ready digest emails are suppressed **only**
-  when the message carries **exactly one** `Message-ID` header whose whole undecoded value,
-  stripped of surrounding whitespace, is exactly `<id>` and equals a row in
-  `auto_apply_notifications`. This check applies on every parse path, including headers-only
-  quarantines.
+  when the complete header block was parsed (a blank-line separator was found within the fetched
+  bytes; truncated messages are **never** suppressed and are processed normally) and carries
+  **exactly one** `Message-ID` header whose whole undecoded value, stripped of surrounding
+  whitespace, is exactly `<id>` and equals a row in `auto_apply_notifications`. This check applies
+  on every parse path, including headers-only quarantines.
 * **No effects ever (`other`, confidence 0.3):**
   * mail `From` the application/mailbox address itself;
   * mail with `Auto-Submitted` present and other than `no` (except DSNs handled above);
@@ -315,9 +316,13 @@ model check.
   and release only an auto-created `automated_application` back to `new` (explicit user
   decisions stay untouched). **Daily-limit sends stay counted:** `live_sends_today` counts
   rows with `send_attempted` by their send time regardless of current state.
-* **Form confirmations:** a strong acknowledgement, interview, request or offer stores its
-  `Message-ID` on a form-channel ledger row that has none, so later replies match by reply
-  chain. A weak or flagged mail writes it only after the applicant confirms.
+* **Thread parent confirmation and reply rematching:** a strong acknowledgement, interview, request
+  or offer stores its `Message-ID` on a form/email ledger row that has none, so later replies match
+  by reply chain. A weak or flagged mail writes it only after the applicant confirms. Whenever a
+  confirmed message records a new thread parent `Message-ID` on a ledger row, Radius also finds
+  unmatched stored messages from the last 30 days whose `In-Reply-To`/`References` contain that ID
+  (bounded to 50 messages) and re-runs matching for them (queuing newly strong-matched replies for
+  the model check).
 * **Exact undo:** each applied effect persists `effect_record` on the email row
   (`job_application_id`, prior `status`/`previous_status`, written `updated_at`, inserted
   `ApplicationMomentumEvent.id`, whether the effect created the Journey row, and any ledger

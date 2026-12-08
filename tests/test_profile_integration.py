@@ -376,3 +376,16 @@ class ProfileIntegrationTests(unittest.TestCase):
                         [{**valid,'current':True}], [valid,valid], [valid,{**valid,'id':'role-2'}]]:
             with self.subTest(entries=entries), self.assertRaises(ValidationError):
                 profiles.ProfileRequest(name='Engineer', application_details={'experiences':entries})
+
+    def test_delete_profile_disables_auto_apply_and_resets_mode_to_dry_run(self):
+        profiles = self.profile_api()
+        with Session(self.engine) as session:
+            created = profiles.create_profile(profiles.ProfileRequest(name='AutoApply Applicant'), session)
+            session.add(models.AutoApplySettings(id=1, enabled=True, mode='live'))
+            session.commit()
+            profiles.delete_profile(created['id'], session)
+        with Session(self.engine) as session:
+            settings = session.get(models.AutoApplySettings, 1)
+            self.assertIsNotNone(settings)
+            self.assertFalse(settings.enabled)
+            self.assertEqual(settings.mode, 'dry_run')

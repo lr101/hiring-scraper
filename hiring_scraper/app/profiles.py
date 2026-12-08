@@ -18,7 +18,7 @@ from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import dialect_insert, get_session
 from hiring_scraper.app.models import (
     ApplicationDocument, ApplicationDocumentRender, ApplicationRenderTask,
-    ProfileCV, ProfilePhoto, UserProfile, hold_profiles, utcnow,
+    AutoApplySettings, ProfileCV, ProfilePhoto, UserProfile, hold_profiles, utcnow,
 )
 from hiring_scraper.app.cv_documents import MAX_BYTES, TYPES
 from hiring_scraper.app.job_search import (
@@ -415,7 +415,16 @@ def _delete_legacy_drafts(profile_id):
 
 @router.delete('/{profile_id}')
 def delete_profile(profile_id: int, session: Session = Depends(get_session)):
-    session.delete(require_profile(profile_id, session))
+    from hiring_scraper.app import auto_apply
+
+    auto_apply.acquire_authorise_lock(session)
+    profile = require_profile(profile_id, session)
+    settings = session.scalar(select(AutoApplySettings).where(AutoApplySettings.id == 1).with_for_update())
+    if settings is not None:
+        settings.enabled = False
+        settings.mode = 'dry_run'
+        settings.updated_at = utcnow()
+    session.delete(profile)
     source_changes.profile_changed(session, profile_id)  # cascade removed its derived rows
     _delete_legacy_drafts(profile_id)
     session.commit()

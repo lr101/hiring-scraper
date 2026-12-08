@@ -185,7 +185,7 @@ def run_cycle(
                     session_factory=factory,
                     smtp_send_fn=smtp_send_fn,
                 )
-                if outcome and outcome != 'noop':
+                if outcome and outcome not in ('noop', 'deferred'):
                     worked = True
                     if outcome in ('sent', 'dry_run_done', 'uncertain', 'needs_manual'):
                         state['next_send_at'] = time.monotonic() + pause_between

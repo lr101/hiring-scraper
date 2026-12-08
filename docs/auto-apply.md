@@ -82,34 +82,44 @@ require live mode or `RADIUS_AUTO_APPLY_LIVE` (reminders work in `dry_run` too, 
 reminder to the user's own mailbox is not an employer-facing application). If unset or when
 auto-apply is off, no notification is sent.
 
-* **Fenced claims, recheck, dedupe, batching & retries:** each worker cycle (when
+* **Fenced claims, recheck, per-job reservations, batching & retries:** each worker cycle (when
   `settings.enabled` is true) claims up to 20 un-notified `form_ready` rows with
   `FOR UPDATE SKIP LOCKED`, writing a UUID `notify_claim_token` and `notify_claimed_at` with a
   **15-minute lease**. At claim time:
-  * any row whose job now has a Journey application, a sheet row, or an active company block is
-    skipped (`notified_at` set with `notify_skipped = true`);
-  * reminders are deduplicated by `vacancy_key` across modes (tracked in
-    `auto_apply_notified_vacancies`): at most one reminder per vacancy ever.
+  * stale `reserved` leases older than 15 minutes are expired from `auto_apply_notified_jobs`;
+  * any row whose job now has a per-job send receipt (`auto_apply_send_receipts`), a Journey
+    application, a sheet row, or an active company block is skipped (`notified_at` set with
+    `notify_skipped = true`);
+  * per-job reservations are inserted into `auto_apply_notified_jobs` (`job_id` PK, `claim_token`,
+    `state` `reserved|notified`, `reserved_at`) for every job in the vacancy group using
+    `ON CONFLICT DO NOTHING` — independent of `auto_applications` and `user_profiles`, so
+    deduplication survives both profile replacement and vacancy-group merges. A conflict with a
+    `notified` row skips the job permanently (`notify_skipped = true`); a conflict with an active
+    `reserved` row defers until the lease expires.
   For the remaining claimed rows, Radius generates a `<radius-notify.{uuid4}@{domain}>`
   `Message-ID`, records `(message_id, sent_at, row_count)` in `auto_apply_notifications`, and
   sends one digest email (plain text + simple HTML) with subject
   `Radius: N application(s) to complete` strictly to `RADIUS_AUTO_APPLY_NOTIFY_TO` (never an
   employer address) under a **60 s SMTP budget**: before each SMTP command the socket timeout is
-  set to the remaining budget and the send stops if none remains; a `250` reply to `DATA` is
-  delivered even when it arrives late; any error *after* `DATA` started is **ambiguous** (the
-  digest `Message-ID` stays recorded and the row is retried later, since a duplicate reminder is
-  acceptable); any error *before* `DATA` is a definite failure with backoff (5 m, 15 m, 1 h, 4 h;
-  max 5 attempts before logging `form_ready_notify_gave_up`, measured from failure time).
-  Finalisation updates only rows whose `notify_claim_token` still matches and clears
-  `notify_claim_token` / `notify_claimed_at`; row `state`/`reason` are never modified. An expired
-  lease can be reclaimed by another worker, and the first worker's late finalisation changes
-  nothing.
+  set to the remaining budget and the send stops if none remains; authentication uses a single
+  `server.auth()` attempt (`PLAIN` preferred, else `LOGIN`, else definite failure — never
+  `SMTP.login()`); a `250` reply to `DATA` is delivered even when it arrives late, transitioning
+  `auto_apply_notified_jobs` to `notified` by `claim_token` (even if the profile/ledger row was
+  deleted mid-flight); any error *after* `DATA` started is **ambiguous** (the digest `Message-ID`
+  and `reserved` rows stay in place so a later claim may re-send after the 15-minute lease); any
+  error *before* `DATA` is a definite failure that deletes the `auto_apply_notified_jobs` rows by
+  `claim_token` (even if the ledger row is gone), removes the unused digest ID, and backs off
+  (5 m, 15 m, 1 h, 4 h; max 5 attempts before logging `form_ready_notify_gave_up`, measured from
+  failure time). Finalisation updates only rows whose `notify_claim_token` still matches and
+  clears `notify_claim_token` / `notify_claimed_at`; row `state`/`reason` are never modified. An
+  expired lease can be reclaimed by another worker, and the first worker's late finalisation
+  changes nothing.
 * **Content & inbox isolation:** each entry lists only job title, company, match score, and apply
-  URL (never CV text or sheet notes). The inbox suppresses a message **only** when it has
+  URL (never CV text or sheet notes). The inbox suppresses a message **only** when a complete
+  header block (blank-line separator within the fetched bytes, never a truncated message) carries
   **exactly one** `Message-ID` header whose whole undecoded value, stripped of surrounding
-  whitespace, is exactly `<id>` and equals a recorded row in `auto_apply_notifications` (enforced
-  on every parse path, including headers-only); there is no header-marker or From-address skip
-  filter.
+  whitespace, is exactly `<id>` and equals a recorded row in `auto_apply_notifications`; there is
+  no header-marker or From-address skip filter.
 
 ## Manual-application sheet import
 
@@ -139,15 +149,20 @@ auto-apply is off, no notification is sent.
     locking `auto_apply_settings` `FOR UPDATE`, requiring `settings.sheet_url IS NOT DISTINCT FROM
     import_url` (aborting without publishing if changed or cleared), and replacing the rows. No
     session-level lock is held across the fetch, and only one pooled connection is used at a time.
-  * **Stale fetches never publish:** the import reads `sheet_generation` before fetching and
-    publishes only if the generation under the publish lock is still the same. Otherwise a newer
-    import has published meanwhile and this result is discarded (`discarded: true`).
+  * **Stale fetches never publish and every-stage failure recording:** the import reads
+    `sheet_generation` before fetching and publishes only if the generation under the publish lock
+    is still the same (otherwise a newer import has published meanwhile and this result is
+    discarded with `discarded: true`). The entire import (fetch, parse, match, and publish) is
+    wrapped so any exception rolls back and, in a new transaction, records `sheet_last_error` and
+    `sheet_last_attempt_at` **only if** `sheet_url` and `sheet_generation` still match what the
+    import started with (never overwriting a newer success or a changed URL).
   * **Fresh sheet required for live email:** a failed import never deletes or replaces the last
     good imported rows. Whenever `sheet_url` is configured, live email authorisation is deferred
-    (`reason = 'sheet_stale'`, retried next cycle) inside the authorising transaction if no import
-    of the configured URL has ever succeeded, if the latest import attempt failed, or if the last
-    successful import is older than `max(2 × sheet_interval_minutes, 6 h)`. With no `sheet_url`
-    configured, there is no deferral.
+    (`reason = 'sheet_stale'`, `next_attempt_at = now + 15 min`, not counted as progress for the
+    worker's no-sleep loop) inside the authorising transaction if no import of the configured URL
+    has ever succeeded, if the latest import attempt failed, or if the last successful import is
+    older than `max(2 × sheet_interval_minutes, 6 h)`. With no `sheet_url` configured, there is no
+    deferral.
 * Rows are stored in `external_applications` with normalised `url_key` (btree-indexed),
   `title_key`, and `company_keys` (GIN-indexed). Role matching and role dedupe compare the
   normalised job URL and `raw_metadata.apply_url` against `url_key`, or overlapping
@@ -196,9 +211,10 @@ A job is a candidate when all of these hold:
    * If neither email nor form is unambiguous, the row is marked `needs_manual` (`ambiguous_channel`).
 2. `min_score <= match_score < manual_score` on a current, non-stale `ProfileJobMatch` with a
    **non-null**, current `score_version` (`current_score_version()`).
-3. **Role dedupe (permanent, surviving profile replacement):** no `auto_apply_send_receipts` row
-   for any vacancy key of the job (whatever the profile); no `JobApplication` for any job in the
-   vacancy group with `status <> 'new'`; no live `auto_applications` row for the vacancy matching
+3. **Role dedupe (permanent, surviving profile replacement and vacancy-group merges):** no
+   `auto_apply_send_receipts` row for **any `job_id` in the job's current vacancy group**
+   (whatever the profile); no `JobApplication` for any job in the vacancy group with
+   `status <> 'new'`; no live `auto_applications` row for the vacancy matching
    `mode = 'live' AND (state <> 'skipped' OR send_attempted)`; no sheet row matching by
    `matched_job_id`, `url_key`, or overlapping `company_keys` + equal `title_key`.
 4. **Company dedupe (active only):** no active application at an overlapping company key:
@@ -229,27 +245,30 @@ Before any live email send begins — **before SMTP transmission (`DATA`)** — 
 advisory lock → settings row → ledger rows → `job_applications` rows):
 
 * For live email, the message is built and serialised to bytes (`message.as_bytes(policy=SMTP)`),
-  the SMTP connection is opened and authenticated, and `MAIL FROM` and `RCPT TO` run with their
-  reply codes checked **before** the authorising transaction starts. A 30 s deadline is computed
-  when `RCPT TO` succeeds. `NOOP` runs **before** opening the authorising transaction (never under
-  the database lock) with the absolute deadline and monotonic clock passed into `_smtp_noop_check`:
-  its socket timeout is bounded by the remaining time, and after the reply arrives or an exception
-  is raised the deadline is checked **first** so any expiry classifies as `timeout` regardless of
-  the reply or exception (only within the deadline is a non-250 reply classified as
-  `connect_failed`). Next, the authorising transaction opens and checks out its database connection
-  **first**, then immediately before the first `SET LOCAL` computes the remaining time: if under
-  1 s remains, it rolls back and takes the timeout path (`RSET` best effort, close, retry with
-  `send_attempted = false`); otherwise `SET LOCAL transaction_timeout` is executed as the **first**
-  statement (PostgreSQL 17, rounded down in ms, with `lock_timeout` and `statement_timeout` set to
-  the same value; SQLSTATE `25P04` maps to `timeout` like `55P03`/`57014`). The authorising
-  transaction's commit/exit sits inside the `data_started = false` pre-DATA region, and Radius
-  re-checks the wall clock **after commit, before `DATA`**: if the deadline has passed or a commit
-  exception occurs (for example a lost commit acknowledgement), `DATA` is not called, SMTP closes
-  (`RSET` best effort), and a new transaction resets the row to `ready` with `send_attempted =
-  false` **only if** it is still `sending` with our `claim_token` (otherwise the commit never
-  happened and the existing retry path applies). After the `sending` commit and clock check, the
-  only network call is `server.data(bytes)`; once `data()` has started, any exception or non-250
-  reply becomes `uncertain`.
+  the SMTP connection is opened and authenticated via one `server.auth()` attempt (`PLAIN`
+  preferred, else `LOGIN`, else definite failure — never `SMTP.login()`), and `MAIL FROM` and
+  `RCPT TO` run with their reply codes checked **before** the authorising transaction starts. A
+  30 s deadline is computed when `RCPT TO` succeeds. `NOOP` runs **before** opening the
+  authorising transaction (never under the database lock) with the absolute deadline and monotonic
+  clock passed into `_smtp_noop_check`: its socket timeout is bounded by the remaining time, and
+  after the reply arrives or an exception is raised the deadline is checked **first** so any
+  expiry classifies as `timeout` regardless of the reply or exception (only within the deadline is
+  a non-250 reply classified as `connect_failed`). Next, the authorising transaction opens and
+  checks out its database connection **first**, then immediately before the first `SET LOCAL`
+  computes the remaining time: if under 1 s remains, it rolls back and takes the timeout path
+  (`RSET` best effort, close, retry with `send_attempted = false`); otherwise
+  `SET LOCAL transaction_timeout` is executed as the **first** statement (PostgreSQL 17, rounded
+  down in ms, with `lock_timeout` and `statement_timeout` set to the same value; SQLSTATE `25P04`
+  maps to `timeout` like `55P03`/`57014`). The authorising transaction's commit/exit sits inside
+  the `data_started = false` pre-DATA region, and Radius re-checks the wall clock **after commit,
+  before `DATA`**: if the deadline has passed or a commit exception occurs (for example a lost
+  commit acknowledgement), `DATA` is not called, SMTP closes (`RSET` best effort), and a new
+  transaction deletes receipts written for that `claim_token` (even if the ledger row is already
+  gone) and resets the row to `ready` with `send_attempted = false` **only if** it is still
+  `sending` with our `claim_token` (otherwise the commit never happened and the existing retry
+  path applies). After the `sending` commit and clock check, the only network call is
+  `server.data(bytes)`; once `data()` has started, any exception or non-250 reply becomes
+  `uncertain`.
 
 * Re-verify `RADIUS_AUTO_APPLY_LIVE=1`, `settings.enabled`, `settings.mode == 'live'`, and that
   the row's channel is still allowed. Selecting the next `ready` row already takes the
@@ -261,9 +280,15 @@ advisory lock → settings row → ledger rows → `job_applications` rows):
   checks fail closed: a missing fresh digest or missing render ID sends the row back to
   `preparing` (no send attempted).
 * For live email, commit `state = 'sending'`, `send_attempted = true`, `claim_token`,
-  `sending_started_at`, and a profile-independent row in `auto_apply_send_receipts` synchronously
-  before `DATA`. Form rows never enter `sending` and never set `send_attempted = true` because v1
-  never submits forms.
+  `sending_started_at`, and one profile-independent `auto_apply_send_receipts` row per `job_id` in
+  the vacancy group (tagged with `claim_token`) synchronously before `DATA`. Form rows never enter
+  `sending` and never set `send_attempted = true` because v1 never submits forms; resolving a
+  `form_ready` row as `sent` writes the same per-job receipts in the same transaction.
+* **Profile deletion disables auto-apply:** deleting the profile sets `auto_apply_settings` to
+  `enabled = false, mode = 'dry_run'` in the same transaction (enforced in both the profile
+  deletion path and an `AFTER DELETE ON user_profiles` trigger), while keeping
+  `auto_apply_send_receipts` and `auto_apply_notified_jobs` intact. The user re-enables auto-apply
+  explicitly on a replacement profile.
 
 ## Ledger, receipts, ownership lease, and `send_attempted`
 
@@ -274,47 +299,56 @@ log, created_at, updated_at, sent_at, notified_at, notify_skipped, notify_attemp
 notify_next_attempt_at, notify_claim_token (uuid), notify_claimed_at`.
 
 Supporting tables:
-* `auto_apply_send_receipts` (`id, vacancy_key unique, company_key, channel, first_attempt_at,
-  auto_application_id nullable ON DELETE SET NULL`): has no foreign key to `user_profiles`, so
-  send receipts survive profile replacement and permanently refuse re-applying to the same
-  vacancy.
+* `auto_apply_send_receipts` (`id, job_id unique, vacancy_key, company_key, channel,
+  first_attempt_at, claim_token, auto_application_id nullable ON DELETE SET NULL`): one row per
+  `job_id` in the vacancy group at receipt time, with no foreign key to `user_profiles`, so send
+  receipts survive profile replacement and cover vacancy-group merges by construction. Written in
+  the live email authorising commit and when resolving a `form_ready` row as `sent`; rolled back by
+  `claim_token` on proven pre-DATA aborts (even if the ledger row is gone) and on
+  `confirm_not_sent`.
 * `auto_apply_notifications` (`id, message_id unique, sent_at, row_count`): records digest
   `Message-ID`s for exact inbox suppression.
-* `auto_apply_notified_vacancies` (`vacancy_key PK, notified_at, notification_id`): ensures at
-  most one form-ready reminder per vacancy across modes.
+* `auto_apply_notified_jobs` (`job_id PK, claim_token, state reserved|notified, reserved_at`):
+  profile-independent per-job reminder reservations inserted with `ON CONFLICT DO NOTHING` at
+  claim time, updated to `notified` by token on SMTP acceptance, deleted by token on definite
+  failure, and kept `reserved` on ambiguous failure so a later claim may re-send after the
+  15-minute lease.
 
 States: `queued → preparing → ready → sending → sent` (live email), `→ needs_manual` (form
 `form_ready` in both modes, or manual blocker), or `→ dry_run_done` (dry-run email); terminal
 `needs_manual`, `failed`, `skipped`, `uncertain`.
 
-* **`send_attempted` & receipts:** set to `true` (and a receipt inserted in
-  `auto_apply_send_receipts`) in the exact same synchronous commit that sets `state = 'sending'`
-  before live email SMTP `DATA`. The unique partial index enforces uniqueness on
-  `(profile_id, vacancy_key)` where `mode = 'live' AND (state <> 'skipped' OR send_attempted)`,
-  while `auto_apply_send_receipts.vacancy_key` enforces uniqueness across profile replacements.
-  Form rows never submit and never set `send_attempted = true`.
+* **`send_attempted` & receipts:** set to `true` (and per-job receipts inserted in
+  `auto_apply_send_receipts` with `claim_token`) in the exact same synchronous commit that sets
+  `state = 'sending'` before live email SMTP `DATA`. The unique partial index enforces uniqueness
+  on `(profile_id, vacancy_key)` where `mode = 'live' AND (state <> 'skipped' OR send_attempted)`,
+  while `auto_apply_send_receipts.job_id` enforces uniqueness across profile replacements and
+  vacancy-group merges. Form rows never submit and never set `send_attempted = true`, and resolving
+  a `form_ready` row as `sent` writes the same per-job receipts in that transaction.
 * **Uncertain resolution and explicit rearm:** the default action on an `uncertain` row is
   **Mark as sent**. Skipping an `uncertain` row without explicit confirmation keeps
-  `send_attempted = true` and its send receipt so the role stays permanently deduped. In the UI,
+  `send_attempted = true` and its send receipts so the role stays permanently deduped. In the UI,
   the secondary button is labelled **"Didn't go out — allow again?"** and requires explicit
-  confirmation (`confirm_not_sent: true`), which clears `send_attempted`, removes its receipt,
-  and sets `rearmed_at`.
+  confirmation (`confirm_not_sent: true`), which clears `send_attempted`, removes its receipts by
+  `claim_token` (and ledger id), and sets `rearmed_at`.
 * **Owner token and 45-minute lease:** every live email runner sets `claim_token` and
   `sending_started_at` when entering `sending`. All final writes condition on `claim_token`.
   Startup and periodic recovery mark **only** `sending` rows older than **45 minutes** as
   `uncertain` (never auto-retried).
 * **Planner fairness and transient blocks:** the planner walks the score band with a rotating
-  keyset cursor stored on `auto_apply_settings`. Transient rejections (company blocked, daily
-  limit, sheet not yet imported) are never persisted; a row in `preparing` that hits a transient
-  block stays `preparing` with a defer time (`next_attempt_at`) and is never turned into
-  `skipped`. A `dry_run_done` or `skipped` (`send_attempted = false`) row is reconsidered when
-  `rearmed_at` is newer than its last attempt, when its score or `source_content_hash`
-  changed (null-safe `IS DISTINCT FROM`), or when its `settings_version` differs from the
-  current one. `settings_version` is bumped only by a save that changes `min_score`,
-  `manual_score` or `channels`: changing `manual_score` alone lets a role left as "very fitting"
-  be planned again, while unrelated saves (inbox switch, daily limit, sheet) do not re-run dry
-  runs. Rows planned before the column existed (`NULL`) count as older than the current
-  version, so they are reconsidered like any other row after a threshold edit.
+  keyset cursor stored on `auto_apply_settings`. A row skipped only because of email capacity
+  (`email_budget <= 0`) still advances the cursor so lower-scoring form candidates are reached, and
+  the wrap revisits skipped email rows later. Transient rejections (company blocked, daily limit,
+  sheet not yet imported) are never persisted; a row in `preparing` that hits a transient block
+  stays `preparing` with a defer time (`next_attempt_at`) and is never turned into `skipped`. A
+  `dry_run_done` or `skipped` (`send_attempted = false`) row is reconsidered when `rearmed_at` is
+  newer than its last attempt, when its score or `source_content_hash` changed (null-safe
+  `IS DISTINCT FROM`), or when its `settings_version` differs from the current one.
+  `settings_version` is bumped only by a save that changes `min_score`, `manual_score` or
+  `channels`: changing `manual_score` alone lets a role left as "very fitting" be planned again,
+  while unrelated saves (inbox switch, daily limit, sheet) do not re-run dry runs. Rows planned
+  before the column existed (`NULL`) count as older than the current version, so they are
+  reconsidered like any other row after a threshold edit.
 
 ## Documents
 

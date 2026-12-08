@@ -806,7 +806,7 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 'auto_applications',
                 'auto_apply_send_receipts',
                 'auto_apply_notifications',
-                'auto_apply_notified_vacancies',
+                'auto_apply_notified_jobs',
                 'auto_apply_inbox_state',
                 'application_emails',
             }
@@ -816,6 +816,7 @@ class HistoricalUpgradeTests(unittest.TestCase):
 
             command.upgrade(self.config, '0054_auto_apply')
             self.assertTrue(expected_tables.issubset(tables()))
+            self.assertNotIn('auto_apply_notified_vacancies', tables())
 
             # Verify migrated schema matches ORM models for every auto-apply table + application_momentum_events.
             for table_name in (*sorted(expected_tables), 'application_momentum_events'):
@@ -834,18 +835,26 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertIn('notify_claimed_at', cols('auto_applications'))
             self.assertEqual(
                 cols('auto_apply_send_receipts'),
-                {'id', 'vacancy_key', 'company_key', 'channel', 'first_attempt_at', 'auto_application_id'},
+                {'id', 'job_id', 'vacancy_key', 'company_key', 'channel', 'first_attempt_at', 'claim_token', 'auto_application_id'},
             )
-            self.assertIn('auto_apply_send_receipts_vacancy_key_key', con_names('auto_apply_send_receipts'))
+            self.assertIn('auto_apply_send_receipts_job_id_key', con_names('auto_apply_send_receipts'))
+            self.assertNotIn('auto_apply_send_receipts_vacancy_key_key', con_names('auto_apply_send_receipts'))
             self.assertEqual(
                 cols('auto_apply_notifications'),
                 {'id', 'message_id', 'sent_at', 'row_count'},
             )
             self.assertIn('auto_apply_notifications_message_id_key', con_names('auto_apply_notifications'))
             self.assertEqual(
-                cols('auto_apply_notified_vacancies'),
-                {'vacancy_key', 'notified_at', 'notification_id'},
+                cols('auto_apply_notified_jobs'),
+                {'job_id', 'claim_token', 'state', 'reserved_at'},
             )
+            self.assertIn('ck_auto_apply_notified_jobs_state', con_names('auto_apply_notified_jobs'))
+            with engine.connect() as connection:
+                triggers = set(connection.scalars(text(
+                    "SELECT tgname FROM pg_trigger "
+                    "WHERE tgrelid = to_regclass('user_profiles') AND NOT tgisinternal"
+                )).all())
+            self.assertIn('user_profiles_disable_auto_apply', triggers)
             self.assertIn('send_attempted', idx_def('uq_auto_applications_live_vacancy') or '')
             live_sent_idx = idx_def('ix_auto_applications_live_sent') or ''
             self.assertIn('send_attempted', live_sent_idx)
@@ -869,6 +878,12 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertNotIn('sheet_row_key', cols('application_momentum_events'))
             self.assertNotIn('source', cols('application_momentum_events'))
             self.assertIsNone(idx_def('uq_application_momentum_sheet_row'))
+            with engine.connect() as connection:
+                triggers_after = set(connection.scalars(text(
+                    "SELECT tgname FROM pg_trigger "
+                    "WHERE tgrelid = to_regclass('user_profiles') AND NOT tgisinternal"
+                )).all())
+            self.assertNotIn('user_profiles_disable_auto_apply', triggers_after)
 
             command.upgrade(self.config, 'head')
             self.assertTrue(expected_tables.issubset(tables()))

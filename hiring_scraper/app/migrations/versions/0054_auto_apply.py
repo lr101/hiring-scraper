@@ -157,10 +157,12 @@ def upgrade() -> None:
     op.create_table(
         'auto_apply_send_receipts',
         sa.Column('id', sa.Integer(), primary_key=True),
-        sa.Column('vacancy_key', sa.String(128), nullable=False, unique=True),
+        sa.Column('job_id', sa.Integer(), nullable=False, unique=True),
+        sa.Column('vacancy_key', sa.String(128), nullable=False),
         sa.Column('company_key', sa.Text(), nullable=True),
         sa.Column('channel', sa.String(16), nullable=False),
         sa.Column('first_attempt_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
+        sa.Column('claim_token', postgresql.UUID(as_uuid=False), nullable=True),
         sa.Column('auto_application_id', sa.Integer(),
                   sa.ForeignKey('auto_applications.id', ondelete='SET NULL'), nullable=True),
         sa.CheckConstraint("channel IN ('email', 'form')", name='ck_auto_apply_send_receipts_channel'),
@@ -169,6 +171,11 @@ def upgrade() -> None:
         'ix_auto_apply_send_receipts_auto_application_id',
         'auto_apply_send_receipts',
         ['auto_application_id'],
+    )
+    op.create_index(
+        'ix_auto_apply_send_receipts_claim_token',
+        'auto_apply_send_receipts',
+        ['claim_token'],
     )
 
     op.create_table(
@@ -181,16 +188,17 @@ def upgrade() -> None:
     )
 
     op.create_table(
-        'auto_apply_notified_vacancies',
-        sa.Column('vacancy_key', sa.String(128), primary_key=True),
-        sa.Column('notified_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
-        sa.Column('notification_id', sa.Integer(),
-                  sa.ForeignKey('auto_apply_notifications.id', ondelete='SET NULL'), nullable=True),
+        'auto_apply_notified_jobs',
+        sa.Column('job_id', sa.Integer(), primary_key=True),
+        sa.Column('claim_token', postgresql.UUID(as_uuid=False), nullable=False),
+        sa.Column('state', sa.String(16), nullable=False),
+        sa.Column('reserved_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
+        sa.CheckConstraint("state IN ('reserved', 'notified')", name='ck_auto_apply_notified_jobs_state'),
     )
     op.create_index(
-        'ix_auto_apply_notified_vacancies_notification_id',
-        'auto_apply_notified_vacancies',
-        ['notification_id'],
+        'ix_auto_apply_notified_jobs_claim_token',
+        'auto_apply_notified_jobs',
+        ['claim_token'],
     )
 
     op.create_table(
@@ -345,10 +353,29 @@ def upgrade() -> None:
         postgresql_where=sa.text('sheet_row_key IS NOT NULL'),
     )
 
+    op.execute("""
+        CREATE OR REPLACE FUNCTION disable_auto_apply_on_profile_delete() RETURNS trigger AS $$
+        BEGIN
+            UPDATE auto_apply_settings
+               SET enabled = false,
+                   mode = 'dry_run',
+                   updated_at = now()
+             WHERE id = 1;
+            RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql
+    """)
+    op.execute('DROP TRIGGER IF EXISTS user_profiles_disable_auto_apply ON user_profiles')
+    op.execute("""
+        CREATE TRIGGER user_profiles_disable_auto_apply
+        AFTER DELETE ON user_profiles
+        FOR EACH ROW EXECUTE FUNCTION disable_auto_apply_on_profile_delete()
+    """)
+
     op.execute(
         'GRANT SELECT, INSERT, UPDATE, DELETE ON '
         'auto_apply_settings, external_applications, auto_applications, auto_apply_send_receipts, '
-        'auto_apply_notifications, auto_apply_notified_vacancies, auto_apply_inbox_state, '
+        'auto_apply_notifications, auto_apply_notified_jobs, auto_apply_inbox_state, '
         'application_emails TO hiring_app'
     )
     op.execute(
@@ -359,6 +386,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute('DROP TRIGGER IF EXISTS user_profiles_disable_auto_apply ON user_profiles')
+    op.execute('DROP FUNCTION IF EXISTS disable_auto_apply_on_profile_delete()')
+
     op.drop_index('uq_application_momentum_sheet_row', table_name='application_momentum_events')
     op.drop_constraint('ck_application_momentum_target', 'application_momentum_events', type_='check')
     op.drop_constraint('ck_application_momentum_source', 'application_momentum_events', type_='check')
@@ -374,7 +404,7 @@ def downgrade() -> None:
 
     op.drop_table('application_emails')
     op.drop_table('auto_apply_inbox_state')
-    op.drop_table('auto_apply_notified_vacancies')
+    op.drop_table('auto_apply_notified_jobs')
     op.drop_table('auto_apply_notifications')
     op.drop_table('auto_apply_send_receipts')
     op.drop_table('auto_applications')

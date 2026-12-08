@@ -5411,6 +5411,301 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
                 self.assertFalse(match_dry.matched)
                 self.assertNotEqual(match_dry.auto_application_id, dry_email_ledger_id)
 
+    # --- Round 20 regression tests ------------------------------------------------
+
+    def test_r20_item10_no_digest_suppression_from_truncated_headers(self):
+        from hiring_scraper.app.models import AutoApplyNotification
+        from hiring_scraper.auto_apply_inbox import FetchedRawEmail, parse_too_large_email
+
+        digest_id = '<radius-notify.r20-trunc-1@fictional-mailbox.invalid>'
+        with self.factory.begin() as session:
+            session.add(AutoApplyNotification(
+                message_id=digest_id,
+                sent_at=utcnow(),
+                row_count=1,
+            ))
+
+        now = utcnow()
+        # 1. A truncated message (quarantine='truncated') is NEVER suppressed, even if header_bytes
+        #    happens to contain a blank-line separator and the digest Message-ID.
+        complete_hdrs = (
+            'From: radius@fictional-mailbox.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Truncated message\r\n'
+            'Date: Tue, 08 Dec 2026 12:00:00 +0000\r\n'
+            f'Message-ID: {digest_id}\r\n\r\n'
+            'Body prefix...\r\n'
+        ).encode('utf-8')
+        parsed_trunc = parse_too_large_email(
+            FetchedRawEmail(
+                uid=9101, raw_bytes=None, size_bytes=100_000, too_large=True,
+                header_bytes=complete_hdrs, quarantine='truncated',
+            ),
+            folder='INBOX', uidvalidity=9010, fallback_received_at=now,
+        )
+        self.assertIsNone(parsed_trunc.exact_message_id)
+        with self.factory.begin() as session:
+            stored_trunc = self._ingest(session, [parsed_trunc])
+            self.assertEqual(len(stored_trunc), 1)
+            self.assertEqual(stored_trunc[0].needs_review_reason, 'truncated')
+
+        # 2. A headers-only fetch (too_large) WITHOUT a blank-line separator is NOT suppressed.
+        unterminated_hdrs = (
+            'From: radius@fictional-mailbox.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Cut-off headers\r\n'
+            'Date: Tue, 08 Dec 2026 12:01:00 +0000\r\n'
+            f'Message-ID: {digest_id}\r\n'
+        ).encode('utf-8')
+        parsed_cut_hdr = parse_too_large_email(
+            FetchedRawEmail(
+                uid=9102, raw_bytes=None, size_bytes=9_000_000, too_large=True,
+                header_bytes=unterminated_hdrs, quarantine='too_large',
+            ),
+            folder='INBOX', uidvalidity=9010, fallback_received_at=now,
+        )
+        self.assertIsNone(parsed_cut_hdr.exact_message_id)
+        with self.factory.begin() as session:
+            stored_cut = self._ingest(session, [parsed_cut_hdr])
+            self.assertEqual(len(stored_cut), 1)
+            self.assertEqual(stored_cut[0].needs_review_reason, 'too_large')
+
+        # 3. Full parse WITHOUT a blank-line separator is ALSO NOT suppressed.
+        parsed_cut_full = parse_email_bytes(
+            unterminated_hdrs, uid=9103, uidvalidity=9010, folder='INBOX',
+        )
+        self.assertIsNone(parsed_cut_full.exact_message_id)
+        with self.factory.begin() as session:
+            stored_cut_full = self._ingest(session, [parsed_cut_full])
+            self.assertEqual(len(stored_cut_full), 1)
+
+        # 4. Control: non-truncated message WITH complete blank-line separator IS still suppressed.
+        parsed_ok = parse_email_bytes(
+            complete_hdrs, uid=9104, uidvalidity=9010, folder='INBOX',
+        )
+        self.assertEqual(parsed_ok.exact_message_id, digest_id)
+        with self.factory.begin() as session:
+            self.assertEqual(self._ingest(session, [parsed_ok]), [])
+
+    def test_r20_item11_rematch_unmatched_replies_after_thread_parent_confirmed(self):
+        now = utcnow()
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='RematchForm AG',
+                title='Platform Engineer',
+                url='https://rematchform.de/apply/10',
+                domain='rematchform.de',
+            )
+            form_ledger = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job.id,
+                vacancy_key=f'job:{job.id}',
+                company_keys=['rematchform'],
+                channel='form',
+                target='https://rematchform.de/apply/10',
+                mode='dry_run',
+                state='sent',
+                sent_at=now - timedelta(days=2),
+                send_attempted=False,
+                message_id=None,
+            )
+            session.add(form_ledger)
+            session.flush()
+            form_ledger_id = form_ledger.id
+            form_job_id = job.id
+
+        parent_mid = '<form-ack-r20@rematchform.de>'
+        parent_raw = (
+            'Authentication-Results: mx.fictional.invalid; dmarc=pass header.from=rematchform.de\r\n'
+            'From: recruiting@rematchform.de\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Eingangsbestaetigung Ihrer Bewerbung\r\n'
+            'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+            f'Message-ID: {parent_mid}\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            'Vielen Dank fuer Ihre Bewerbung bei RematchForm AG.\r\n'
+        ).encode('utf-8')
+        reply_irt_raw = (
+            'From: coordinator@external-recruiter.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Next steps\r\n'
+            'Date: Tue, 08 Dec 2026 11:00:00 +0000\r\n'
+            'Message-ID: <reply-irt-r20@external-recruiter.invalid>\r\n'
+            f'In-Reply-To: {parent_mid}\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            'We would like to invite you to an interview next Wednesday.\r\n'
+        ).encode('utf-8')
+        reply_refs_raw = (
+            'From: coordinator@external-recruiter.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Scheduling\r\n'
+            'Date: Tue, 08 Dec 2026 11:30:00 +0000\r\n'
+            'Message-ID: <reply-refs-r20@external-recruiter.invalid>\r\n'
+            f'References: <other-parent@external.invalid> {parent_mid}\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            'Could you send your available slots for an interview?\r\n'
+        ).encode('utf-8')
+
+        with patch.dict(os.environ, {'RADIUS_APPLY_IMAP_AUTHSERV_ID': 'mx.fictional.invalid'}, clear=False):
+            parsed_parent = parse_email_bytes(parent_raw, uid=9201, uidvalidity=9020, folder='INBOX', fallback_received_at=now)
+            parsed_irt = parse_email_bytes(reply_irt_raw, uid=9202, uidvalidity=9020, folder='INBOX', fallback_received_at=now)
+            parsed_refs = parse_email_bytes(reply_refs_raw, uid=9203, uidvalidity=9020, folder='INBOX', fallback_received_at=now)
+            with self.factory.begin() as session:
+                rows = auto_apply_inbox.ingest_parsed_emails(session, [parsed_parent, parsed_irt, parsed_refs], now=now)
+                parent_row, irt_row, refs_row = rows
+                # Override received_at to be strictly within last 30 days relative to `now`.
+                parent_row.received_at = now - timedelta(hours=2)
+                irt_row.received_at = now - timedelta(hours=1)
+                refs_row.received_at = now - timedelta(minutes=30)
+                # Also add an unmatched reply older than 30 days (MUST NOT be rematched).
+                old_row = ApplicationEmail(
+                    folder='INBOX', uidvalidity=9020, uid=9200,
+                    fingerprint='r20-old-reply-fp',
+                    message_id='<reply-old-r20@external-recruiter.invalid>',
+                    in_reply_to=parent_mid,
+                    references=[parent_mid],
+                    from_address='coordinator@external-recruiter.invalid',
+                    from_domain='external-recruiter.invalid',
+                    subject='Old thread reply',
+                    received_at=now - timedelta(days=35),
+                    snippet='We would like to invite you to an interview.',
+                    kind='interview',
+                    confidence=0.9,
+                    match_strength='none',
+                    created_at=now - timedelta(days=35),
+                    updated_at=now - timedelta(days=35),
+                )
+                session.add(old_row)
+                session.flush()
+                parent_id, irt_id, refs_id, old_id = parent_row.id, irt_row.id, refs_row.id, old_row.id
+
+        # Before model confirmation: parent is pending_model, ledger.message_id is None, replies are unmatched!
+        with self.factory() as session:
+            self.assertIsNone(session.get(AutoApplication, form_ledger_id).message_id)
+            self.assertEqual(session.get(ApplicationEmail, parent_id).model_status, 'pending')
+            self.assertIsNone(session.get(ApplicationEmail, irt_id).auto_application_id)
+            self.assertIsNone(session.get(ApplicationEmail, refs_id).auto_application_id)
+
+        # Model confirms the form confirmation -> records parent_mid and rematches stored replies!
+        with self.factory.begin() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            p_row = session.get(ApplicationEmail, parent_id)
+            verdict = auto_apply_inbox.ModelVerdict(
+                kind='acknowledgement',
+                confidence=0.95,
+                evidence_quote='Vielen Dank fuer Ihre Bewerbung bei RematchForm AG.',
+                addressed_to_applicant=True,
+                decision_is_current=True,
+            )
+            inp = auto_apply_inbox.ModelInput(parent_id, parsed_parent, 'Platform Engineer', 'RematchForm AG')
+            auto_apply_inbox.apply_model_verdict(session, profile, p_row, inp, verdict, now)
+
+        with self.factory() as session:
+            self.assertEqual(session.get(AutoApplication, form_ledger_id).message_id, parent_mid)
+            for rid in (irt_id, refs_id):
+                r = session.get(ApplicationEmail, rid)
+                self.assertEqual(r.auto_application_id, form_ledger_id)
+                self.assertEqual(r.job_id, form_job_id)
+                self.assertEqual(r.match_strength, 'strong')
+                self.assertEqual(r.model_status, 'pending')
+                self.assertEqual(r.needs_review_reason, 'pending_model')
+            # Reply older than 30 days stays untouched!
+            old = session.get(ApplicationEmail, old_id)
+            self.assertIsNone(old.auto_application_id)
+            self.assertEqual(old.match_strength, 'none')
+
+        # Bounded to 50 messages: 55 unmatched stored replies -> exactly 50 rematched!
+        with self.factory.begin() as session:
+            _co2, job2 = self._create_company_and_job(
+                session,
+                company_name='BoundForm GmbH',
+                title='Data Engineer',
+                url='https://boundform.de/apply/20',
+                domain='boundform.de',
+            )
+            form_ledger2 = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job2.id,
+                vacancy_key=f'job:{job2.id}',
+                company_keys=['boundform'],
+                channel='form',
+                target='https://boundform.de/apply/20',
+                mode='live',
+                state='sent',
+                sent_at=now - timedelta(days=1),
+                send_attempted=False,
+                message_id=None,
+            )
+            session.add(form_ledger2)
+            session.flush()
+            form_ledger2_id = form_ledger2.id
+
+        parent2_mid = '<form-ack-bound50@boundform.de>'
+        parent2_raw = (
+            'Authentication-Results: mx.fictional.invalid; dmarc=pass header.from=boundform.de\r\n'
+            'From: hr@boundform.de\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Eingangsbestaetigung\r\n'
+            'Date: Tue, 08 Dec 2026 12:00:00 +0000\r\n'
+            f'Message-ID: {parent2_mid}\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            'Vielen Dank fuer Ihre Bewerbung bei BoundForm GmbH.\r\n'
+        ).encode('utf-8')
+        with patch.dict(os.environ, {'RADIUS_APPLY_IMAP_AUTHSERV_ID': 'mx.fictional.invalid'}, clear=False):
+            parsed_parent2 = parse_email_bytes(parent2_raw, uid=9300, uidvalidity=9020, folder='INBOX', fallback_received_at=now)
+            with self.factory.begin() as session:
+                p2_rows = auto_apply_inbox.ingest_parsed_emails(session, [parsed_parent2], now=now)
+                p2_id = p2_rows[0].id
+                reply_ids = []
+                for idx in range(55):
+                    rep = ApplicationEmail(
+                        folder='INBOX', uidvalidity=9020, uid=9400 + idx,
+                        fingerprint=f'r20-bound50-fp-{idx}',
+                        message_id=f'<bound50-reply-{idx}@external-recruiter.invalid>',
+                        in_reply_to=parent2_mid,
+                        references=[parent2_mid],
+                        from_address='coordinator@external-recruiter.invalid',
+                        from_domain='external-recruiter.invalid',
+                        subject=f'Follow-up {idx}',
+                        received_at=now - timedelta(minutes=60 - idx),
+                        snippet='Quick update on your application.',
+                        kind='request',
+                        confidence=0.85,
+                        match_strength='none',
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    session.add(rep)
+                    session.flush()
+                    reply_ids.append(rep.id)
+
+        with self.factory.begin() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            p2_row = session.get(ApplicationEmail, p2_id)
+            verdict2 = auto_apply_inbox.ModelVerdict(
+                kind='acknowledgement',
+                confidence=0.95,
+                evidence_quote='Vielen Dank fuer Ihre Bewerbung bei BoundForm GmbH.',
+                addressed_to_applicant=True,
+                decision_is_current=True,
+            )
+            inp2 = auto_apply_inbox.ModelInput(p2_id, parsed_parent2, 'Data Engineer', 'BoundForm GmbH')
+            auto_apply_inbox.apply_model_verdict(session, profile, p2_row, inp2, verdict2, now)
+
+        with self.factory() as session:
+            matched_count = session.scalar(
+                select(func.count()).select_from(ApplicationEmail).where(
+                    ApplicationEmail.id.in_(reply_ids),
+                    ApplicationEmail.auto_application_id == form_ledger2_id,
+                )
+            )
+            self.assertEqual(matched_count, 50)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -33,7 +33,7 @@ from hiring_scraper.app.models import (
     ApplicationMomentumEvent,
     AutoApplication,
     AutoApplyNotification,
-    AutoApplyNotifiedVacancy,
+    AutoApplyNotifiedJob,
     AutoApplySendReceipt,
     AutoApplySettings,
     Company,
@@ -2481,6 +2481,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             return orig_build(*args, **kwargs)
 
         class FakeSmtp:
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+
             def __init__(self, host, port, timeout=None):
                 with factory() as probe:
                     r = probe.get(AutoApplication, id1)
@@ -2492,10 +2494,11 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def starttls(self, context=None):
                 pass
 
-            def login(self, user, password):
+            def auth(self, mechanism, authobject):
                 with factory() as probe:
                     r = probe.get(AutoApplication, id1)
                     events.append(('login', r.state, bool(r.send_attempted)))
+                return (235, b'OK')
 
             def mail(self, sender):
                 with factory() as probe:
@@ -2567,6 +2570,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         profile_id = self.profile_id
 
         class RaceSmtp:
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+
             def __init__(self, *a, **kw):
                 pass
 
@@ -2576,11 +2581,12 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def starttls(self, context=None):
                 pass
 
-            def login(self, user, password):
+            def auth(self, mechanism, authobject):
                 with factory.begin() as session:
                     session.add(JobApplication(
                         profile_id=profile_id, job_id=job2, status='waiting_for_reply', auto_created=False,
                     ))
+                return (235, b'OK')
 
             def mail(self, sender):
                 return (250, b'OK')
@@ -2632,6 +2638,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         drop_sent = []
 
         class DroppingSmtp:
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+
             def __init__(self, *a, **kw):
                 pass
 
@@ -2641,7 +2649,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def starttls(self, context=None):
                 pass
 
-            def login(self, user, password):
+            def auth(self, mechanism, authobject):
                 raise ConnectionResetError('dropped before auth')
 
             def data(self, raw_bytes):
@@ -2705,7 +2713,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (553, b'SECRET_MAIL_FROM_DENIED')
             def rcpt(self, recip): raise AssertionError('rcpt should not run')
             def rset(self): return (250, b'OK')
@@ -2727,7 +2736,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): return (550, b'SECRET_USER_UNKNOWN')
             def rset(self): return (250, b'OK')
@@ -2749,7 +2759,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): return (251, b'Will forward')
             def noop(self): raise ConnectionResetError('idle connection dropped')
@@ -2773,7 +2784,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): slow_events.append('rcpt'); return (250, b'OK')
             def noop(self): slow_events.append('noop'); return (250, b'OK')
@@ -2800,7 +2812,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): return (250, b'OK')
             def noop(self): return (250, b'OK')
@@ -2831,7 +2844,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): return (250, b'OK')
             def noop(self): return (250, b'OK')
@@ -2856,7 +2870,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): return (250, b'OK')
             def noop(self): return (250, b'OK')
@@ -2876,7 +2891,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): return (250, b'OK')
             def noop(self): return (250, b'OK')
@@ -2952,7 +2968,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): under1s_events.append('rcpt'); return (250, b'OK')
             def noop(self): under1s_events.append('noop'); return (250, b'OK')
@@ -2997,7 +3014,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 self.sock = FakeSock()
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): return (250, b'OK')
             def noop(self):
@@ -3042,7 +3060,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip):
                 lock_events.append('rcpt')
@@ -3080,7 +3099,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): noopto_events.append('rcpt'); return (250, b'OK')
             def noop(self):
@@ -3182,7 +3202,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): return (250, b'OK')
             def noop(self): return (250, b'OK')
@@ -3295,7 +3316,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): return (250, b'OK')
             def noop(self): return (250, b'OK')
@@ -3470,7 +3492,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): return (250, b'OK')
             def noop(self):
@@ -3506,7 +3529,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): trickle_events.append('rcpt'); return (250, b'OK')
             def noop(self): trickle_events.append('noop'); return (250, b'OK')
@@ -3559,7 +3583,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): disc_events.append('rcpt'); return (250, b'OK')
             def noop(self):
@@ -3617,7 +3642,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): self.events.append('rcpt'); return (250, b'OK')
             def noop(self): self.events.append('noop'); return (250, b'OK')
@@ -3790,7 +3816,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def __init__(self, *a, **kw): pass
             def ehlo(self): pass
             def starttls(self, context=None): pass
-            def login(self, u, p): pass
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject): return (235, b'OK')
             def mail(self, sender): return (250, b'OK')
             def rcpt(self, recip): events.append('rcpt'); return (250, b'OK')
             def noop(self): events.append('noop'); return (421, b'Idle timeout')
@@ -4201,7 +4228,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 return (250, b'ok')
             def starttls(self, context=None):
                 return (220, b'ok')
-            def login(self, u, p):
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject):
                 return (235, b'ok')
             def mail(self, sender):
                 self._from = sender
@@ -4586,8 +4614,9 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def starttls(self, context=None):
                 clock[0] += 20.0  # starttls took 20s (65s elapsed > 60s hard total timeout!)
                 return (220, b'ok')
-            def login(self, u, p):
-                raise AssertionError('must not reach login after 60s total timeout')
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject):
+                raise AssertionError('must not reach auth after 60s total timeout')
             def mail(self, sender):
                 raise AssertionError('must not reach mail after 60s total timeout')
             def rcpt(self, recip):
@@ -4798,15 +4827,17 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         self.assertEqual(outcome, 'sent')
         self.assertEqual(len(sent), 1)
 
-        # Receipt exists in auto_apply_send_receipts linked to ledger_id.
+        # Receipt exists in auto_apply_send_receipts linked to ledger_id (one row per job_id).
         with self.factory() as session:
             receipt = session.scalar(
-                select(AutoApplySendReceipt).where(AutoApplySendReceipt.vacancy_key == f'job:{job_id}')
+                select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id == job_id)
             )
             self.assertIsNotNone(receipt)
+            self.assertEqual(receipt.vacancy_key, f'job:{job_id}')
             self.assertEqual(receipt.company_key, 'receiptsolar')
             self.assertEqual(receipt.channel, 'email')
             self.assertEqual(receipt.auto_application_id, ledger_id)
+            self.assertIsNotNone(receipt.claim_token)
             self.assertIsNotNone(receipt.first_attempt_at)
 
         # Replace the profile completely (CASCADE deletes auto_applications, SET NULL preserves receipt!).
@@ -4848,11 +4879,17 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             # Old auto_application was cascaded away, but receipt survived with auto_application_id=NULL.
             self.assertIsNone(session.get(AutoApplication, ledger_id))
             receipt = session.scalar(
-                select(AutoApplySendReceipt).where(AutoApplySendReceipt.vacancy_key == f'job:{job_id}')
+                select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id == job_id)
             )
             self.assertIsNotNone(receipt)
             self.assertIsNone(receipt.auto_application_id)
 
+            # Profile deletion disabled auto-apply; re-enable explicitly to verify receipt refusal.
+            settings = session.get(AutoApplySettings, 1)
+            self.assertFalse(settings.enabled)
+            self.assertEqual(settings.mode, 'dry_run')
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        with self.factory() as session:
             # Eligibility refuses the vacancy for the replacement profile.
             profile = session.get(UserProfile, new_profile_id)
             settings = session.get(AutoApplySettings, 1)
@@ -4952,7 +4989,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         with self.factory() as session:
             r = session.get(AutoApplication, ledger_id)
             self.assertEqual((r.state, r.reason), ('ready', 'sheet_stale'))
-            self.assertIsNone(r.next_attempt_at)
+            self.assertIsNotNone(r.next_attempt_at)
+            self.assertGreater(r.next_attempt_at, r.updated_at + timedelta(minutes=14))
             self.assertFalse(r.send_attempted)
 
         # Import 9 good rows successfully.
@@ -4981,7 +5019,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         with self.factory() as session:
             r = session.get(AutoApplication, ledger_id)
             self.assertEqual((r.state, r.reason), ('ready', 'sheet_stale'))
-            self.assertIsNone(r.next_attempt_at)
+            self.assertIsNotNone(r.next_attempt_at)
+            self.assertGreater(r.next_attempt_at, r.updated_at + timedelta(minutes=14))
 
         # Case 3: last successful import older than max(2 * interval, 6 h) -> deferred with sheet_stale.
         # With interval=30m, threshold is 6h; 6h 1m old is stale.
@@ -5285,8 +5324,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 self.assertIsNotNone(r.notified_at)
                 self.assertFalse(r.notify_skipped)
                 self.assertEqual(auto_apply.form_ready_notification_status(r), 'sent')
-            self.assertIsNotNone(session.get(AutoApplyNotifiedVacancy, f'job:{j_dup}'))
-            self.assertIsNotNone(session.get(AutoApplyNotifiedVacancy, f'job:{j_clean}'))
+            self.assertEqual(session.get(AutoApplyNotifiedJob, j_dup).state, 'notified')
+            self.assertEqual(session.get(AutoApplyNotifiedJob, j_clean).state, 'notified')
 
         # A brand-new form_ready row for the already-notified vacancy (e.g. later cycle) is ALSO skipped!
         with self.factory.begin() as session:
@@ -5424,6 +5463,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         clock_late = [2000.0]
 
         class Late250Smtp:
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+
             def __init__(self, host, port, timeout=None):
                 self.sock = type('S', (), {'settimeout': lambda _s, _v: None})()
                 self.timeout = timeout
@@ -5434,7 +5475,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             def starttls(self, context=None):
                 clock_late[0] += 5.0
                 return (220, b'ok')
-            def login(self, _u, _p):
+            def auth(self, _mech, _authobj):
                 clock_late[0] += 5.0
                 return (235, b'ok')
             def mail(self, _sender):
@@ -5461,9 +5502,9 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             r = session.get(AutoApplication, id_late)
             self.assertEqual(r.notified_at, t0)
             self.assertEqual(r.notify_attempts, 0)
-            self.assertIsNotNone(session.get(AutoApplyNotifiedVacancy, r.vacancy_key))
+            self.assertEqual(session.get(AutoApplyNotifiedJob, r.job_id).state, 'notified')
 
-        # 2. Error AFTER DATA started -> ambiguous: logs ambiguous, keeps AutoApplyNotification, retries later!
+        # 2. Error AFTER DATA started -> ambiguous: logs ambiguous, keeps AutoApplyNotification & reserved job, retries after lease!
         id_amb = _make_form_ready('AmbiguousCo', 'ambiguous')
         clock_amb = [3000.0]
 
@@ -5475,7 +5516,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                 return (250, b'ok')
             def starttls(self, context=None):
                 return (220, b'ok')
-            def login(self, _u, _p):
+            def auth(self, _mech, _authobj):
                 return (235, b'ok')
             def mail(self, _sender):
                 return (250, b'ok')
@@ -5497,20 +5538,23 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             r = session.get(AutoApplication, id_amb)
             self.assertIsNone(r.notified_at)
             self.assertEqual(r.notify_attempts, 1)
-            self.assertEqual(r.notify_next_attempt_at, t0 + timedelta(minutes=5))
+            self.assertEqual(r.notify_next_attempt_at, t0 + timedelta(minutes=15))
+            self.assertEqual(session.get(AutoApplyNotifiedJob, r.job_id).state, 'reserved')
             # Digest Message-ID stays recorded in auto_apply_notifications (in case it arrives late!).
             self.assertEqual(session.scalar(select(func.count()).select_from(AutoApplyNotification)), 2)
 
-        # Retry after backoff succeeds (duplicate acceptable).
+        # Retry after lease expires succeeds (duplicate acceptable) and promotes reservation to notified.
         with patch.dict(os.environ, env, clear=False):
             res_retry = auto_apply.send_form_ready_notifications_once(
                 session_factory=self.factory,
                 smtp_send_fn=lambda _cfg, _msg: None,
-                now=t0 + timedelta(minutes=5),
+                now=t0 + timedelta(minutes=15),
             )
         self.assertEqual(res_retry, 1)
         with self.factory() as session:
-            self.assertEqual(session.get(AutoApplication, id_amb).notified_at, t0 + timedelta(minutes=5))
+            r = session.get(AutoApplication, id_amb)
+            self.assertEqual(r.notified_at, t0 + timedelta(minutes=15))
+            self.assertEqual(session.get(AutoApplyNotifiedJob, r.job_id).state, 'notified')
 
         # 3. Error BEFORE DATA started -> definite failure with backoff, DATA never called, unused digest ID removed!
         id_pre = _make_form_ready('PreDataFailCo', 'predatafail')
@@ -5598,6 +5642,966 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         frontend_src = (root / 'frontend' / 'src' / 'AutoApplySettings.tsx').read_text(encoding='utf-8')
         self.assertNotIn('has_screenshot', frontend_src)
         self.assertNotIn('screenshot', frontend_src.lower())
+
+    # --- Round 20 regression tests ------------------------------------------------
+
+    def test_r20_item1_per_job_send_receipts_survive_vacancy_group_merge(self):
+        from sqlalchemy import delete as sa_delete
+
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        smtp_env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_FROM': 'applicant@my-domain.de',
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+        }
+
+        # 1. Send standalone job_a -> writes receipt for job_a.
+        job_a = self._add_job(
+            company_name='MergeSolar GmbH',
+            title='Platform Engineer',
+            url='https://mergesolar.example.org/jobs/1',
+            score=75,
+            description='Please send your application to jobs@mergesolar.de.',
+            application_email='jobs@mergesolar.de',
+        )
+        self._add_ready_docs(job_a, language='en')
+        with self.factory.begin() as session:
+            row_a = AutoApplication(
+                profile_id=self.profile_id, job_id=job_a, vacancy_key=f'job:{job_a}',
+                company_keys=['mergesolar'], channel='email', target='jobs@mergesolar.de',
+                mode='live', state='ready', planned_score=75, settings_version=1,
+            )
+            session.add(row_a)
+            session.flush()
+            ledger_a = row_a.id
+        with self.factory.begin() as session:
+            auto_apply.advance_documents(
+                session, session.get(UserProfile, self.profile_id),
+                session.get(Job, job_a), session.get(AutoApplication, ledger_a),
+            )
+        with patch.dict(os.environ, smtp_env, clear=False):
+            self.assertEqual(
+                auto_apply.execute_email_application(
+                    ledger_a, session_factory=self.factory, smtp_send_fn=lambda _c, _m: None,
+                ),
+                'sent',
+            )
+
+        # 2. Later, job_b is scraped and merged with job_a into a new vacancy group (vg:<job_b>)!
+        job_b = self._add_job(
+            company_name='MergeSolar GmbH',
+            title='Platform Engineer',
+            url='https://mergesolar.example.org/jobs/2',
+            score=76,
+            description='Please send your application to jobs@mergesolar.de.',
+            application_email='jobs@mergesolar.de',
+        )
+        with self.factory.begin() as session:
+            session.add_all([
+                JobVacancyGroup(job_id=job_a, vacancy_group_id=job_b),
+                JobVacancyGroup(job_id=job_b, vacancy_group_id=job_b),
+            ])
+            # Also delete the old ledger row to prove eligibility relies purely on the per-job receipt.
+            session.delete(session.get(AutoApplication, ledger_a))
+            session.execute(sa_delete(JobApplication).where(JobApplication.profile_id == self.profile_id))
+
+        with self.factory() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            settings = session.get(AutoApplySettings, 1)
+            jb = session.get(Job, job_b)
+            _ = jb.employer_company, jb.feed.company, jb.locations
+            with patch.dict(os.environ, smtp_env, clear=False):
+                res = auto_apply.check_eligibility(session, profile, jb, settings, mode='live')
+            self.assertFalse(res.eligible)
+            self.assertEqual(res.reason, 'already_sent_receipt')
+
+        # Reminders also refuse a form_ready row for job_b when job_a in its group has a receipt.
+        with self.factory.begin() as session:
+            form_row_b = AutoApplication(
+                profile_id=self.profile_id, job_id=job_b, vacancy_key=f'vg:{job_b}',
+                company_keys=['mergesolar'], channel='form', target='https://mergesolar.example.org/jobs/2',
+                mode='dry_run', state='needs_manual', reason='form_ready', planned_score=76,
+            )
+            session.add(form_row_b)
+            session.flush()
+            form_row_b_id = form_row_b.id
+        sent_digests = []
+        with patch.dict(os.environ, smtp_env, clear=False):
+            reminded = auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory, smtp_send_fn=lambda _c, m: sent_digests.append(m),
+            )
+        self.assertEqual(reminded, 0)
+        self.assertEqual(sent_digests, [])
+        with self.factory() as session:
+            rb = session.get(AutoApplication, form_row_b_id)
+            self.assertIsNotNone(rb.notified_at)
+            self.assertTrue(rb.notify_skipped)
+
+        # 3. Sending a job that already has a sibling in its group writes one receipt per job_id.
+        job_c = self._add_job(
+            company_name='TwinReceipt AG', title='Data PM',
+            url='https://twinreceipt.example.org/jobs/1', score=74,
+            description='Please send your application to jobs@twinreceipt.de.',
+            application_email='jobs@twinreceipt.de',
+        )
+        job_d = self._add_job(
+            company_name='TwinReceipt AG', title='Data PM',
+            url='https://twinreceipt.example.org/jobs/2', score=74,
+            description='Please send your application to jobs@twinreceipt.de.',
+            application_email='jobs@twinreceipt.de',
+        )
+        with self.factory.begin() as session:
+            session.add_all([
+                JobVacancyGroup(job_id=job_c, vacancy_group_id=job_c),
+                JobVacancyGroup(job_id=job_d, vacancy_group_id=job_c),
+            ])
+        self._add_ready_docs(job_c, language='en')
+        with self.factory.begin() as session:
+            row_c = AutoApplication(
+                profile_id=self.profile_id, job_id=job_c, vacancy_key=f'vg:{job_c}',
+                company_keys=['twinreceipt'], channel='email', target='jobs@twinreceipt.de',
+                mode='live', state='ready', planned_score=74, settings_version=1,
+            )
+            session.add(row_c)
+            session.flush()
+            ledger_c = row_c.id
+        with self.factory.begin() as session:
+            auto_apply.advance_documents(
+                session, session.get(UserProfile, self.profile_id),
+                session.get(Job, job_c), session.get(AutoApplication, ledger_c),
+            )
+        with patch.dict(os.environ, smtp_env, clear=False):
+            self.assertEqual(
+                auto_apply.execute_email_application(
+                    ledger_c, session_factory=self.factory, smtp_send_fn=lambda _c, _m: None,
+                ),
+                'sent',
+            )
+        with self.factory() as session:
+            receipts = session.scalars(
+                select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id.in_([job_c, job_d]))
+            ).all()
+            self.assertEqual({r.job_id for r in receipts}, {job_c, job_d})
+            self.assertEqual(len({r.claim_token for r in receipts}), 1)
+            self.assertIsNotNone(receipts[0].claim_token)
+
+    def test_r20_item2_resolving_form_ready_as_sent_writes_per_job_receipts(self):
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        job_a = self._add_job(
+            company_name='FormReceipt GmbH', title='Backend Lead',
+            url='https://formreceipt.example.org/apply/1', score=76,
+            description='Apply via portal.',
+        )
+        job_b = self._add_job(
+            company_name='FormReceipt GmbH', title='Backend Lead',
+            url='https://formreceipt.example.org/apply/2', score=76,
+            description='Apply via portal.',
+        )
+        with self.factory.begin() as session:
+            session.add_all([
+                JobVacancyGroup(job_id=job_a, vacancy_group_id=job_a),
+                JobVacancyGroup(job_id=job_b, vacancy_group_id=job_a),
+            ])
+            form_row = AutoApplication(
+                profile_id=self.profile_id, job_id=job_a, vacancy_key=f'vg:{job_a}',
+                company_keys=['formreceipt'], channel='form', target='https://formreceipt.example.org/apply/1',
+                mode='dry_run', state='needs_manual', reason='form_ready', planned_score=76,
+            )
+            session.add(form_row)
+            session.flush()
+            form_id = form_row.id
+
+        # Resolving form_ready as sent inserts per-job receipts in the same transaction.
+        with self.factory.begin() as session:
+            resolved = auto_apply.resolve_auto_application(session, form_id, resolution='sent')
+            self.assertEqual(resolved.state, 'sent')
+            receipts_in_tx = session.scalars(
+                select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id.in_([job_a, job_b]))
+            ).all()
+            self.assertEqual({r.job_id for r in receipts_in_tx}, {job_a, job_b})
+            self.assertTrue(all(r.channel == 'form' and r.auto_application_id == form_id for r in receipts_in_tx))
+
+        # After replacing the profile, receipts survive with auto_application_id=NULL and block both jobs.
+        with self.factory.begin() as session:
+            session.delete(session.get(UserProfile, self.profile_id))
+            session.flush()
+            new_profile = UserProfile(name='Replacement Form Applicant', preferences={})
+            session.add(new_profile)
+            session.flush()
+            new_profile.match_index_version = job_search._profile_index_version(new_profile)
+            for jid in (job_a, job_b):
+                session.add(ProfileJobMatch(
+                    profile_id=new_profile.id, job_id=jid, match_score=76,
+                    match_tier='good', match_uncertain=False, explanation={},
+                    score_version=current_score_version(),
+                ))
+            self.profile_id = new_profile.id
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        with self.factory() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            settings = session.get(AutoApplySettings, 1)
+            for jid in (job_a, job_b):
+                r = session.scalar(select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id == jid))
+                self.assertIsNotNone(r)
+                self.assertIsNone(r.auto_application_id)
+                j = session.get(Job, jid)
+                _ = j.employer_company, j.feed.company, j.locations
+                res = auto_apply.check_eligibility(session, profile, j, settings, mode='live')
+                self.assertFalse(res.eligible)
+                self.assertEqual(res.reason, 'already_sent_receipt')
+
+    def test_r20_item3_receipt_rollback_by_claim_token_pre_data_and_confirm_not_sent(self):
+        from contextlib import contextmanager
+
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'applicant',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'test-password',
+            'RADIUS_APPLY_FROM': 'applicant@my-domain.de',
+        }
+
+        # 1. Pre-DATA abort deletes receipts by claim_token EVEN IF the profile/ledger row was deleted!
+        job_a = self._add_job(
+            company_name='RollbackToken GmbH', title='SRE',
+            url='https://rollbacktoken.example.org/jobs/1', score=76,
+            description='Please send your application to jobs@rollbacktoken.de.',
+            application_email='jobs@rollbacktoken.de',
+        )
+        job_b = self._add_job(
+            company_name='RollbackToken GmbH', title='SRE',
+            url='https://rollbacktoken.example.org/jobs/2', score=76,
+            description='Please send your application to jobs@rollbacktoken.de.',
+            application_email='jobs@rollbacktoken.de',
+        )
+        with self.factory.begin() as session:
+            session.add_all([
+                JobVacancyGroup(job_id=job_a, vacancy_group_id=job_a),
+                JobVacancyGroup(job_id=job_b, vacancy_group_id=job_a),
+            ])
+        self._add_ready_docs(job_a, language='en')
+        with self.factory.begin() as session:
+            row_a = AutoApplication(
+                profile_id=self.profile_id, job_id=job_a, vacancy_key=f'vg:{job_a}',
+                company_keys=['rollbacktoken'], channel='email', target='jobs@rollbacktoken.de',
+                mode='live', state='ready', planned_score=76, settings_version=1,
+            )
+            session.add(row_a)
+            session.flush()
+            ledger_a = row_a.id
+        with self.factory.begin() as session:
+            auto_apply.advance_documents(
+                session, session.get(UserProfile, self.profile_id),
+                session.get(Job, job_a), session.get(AutoApplication, ledger_a),
+            )
+
+        base_factory = self.factory
+        tx_n = [0]
+        data_called = []
+        profile_to_delete = self.profile_id
+
+        class DeleteProfileAfterAuthFactory:
+            def __call__(self):
+                return base_factory()
+
+            @contextmanager
+            def begin(self):
+                tx_n[0] += 1
+                n = tx_n[0]
+                with base_factory.begin() as sess:
+                    yield sess
+                if n == 2:
+                    # Right after authorising commit (before DATA): delete profile so ledger row vanishes
+                    # and receipts have auto_application_id=NULL!
+                    with base_factory.begin() as deleter:
+                        deleter.delete(deleter.get(UserProfile, profile_to_delete))
+
+        class PreDataAbortSmtp:
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def auth(self, _m, _ao): return (235, b'OK')
+            def mail(self, _s): return (250, b'OK')
+            def rcpt(self, _r): return (250, b'OK')
+            def noop(self): return (250, b'OK')
+            def rset(self): return (250, b'OK')
+            def data(self, _raw):
+                data_called.append(True)
+                return (250, b'OK')
+            def quit(self): pass
+            def close(self): pass
+
+        # Post-commit tick (131.0 > 130.0) triggers proven pre-DATA timeout abort.
+        ticks = iter([100.0, 102.0, 103.0, 105.0, 131.0])
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', PreDataAbortSmtp):
+            outcome = auto_apply.execute_email_application(
+                ledger_a, session_factory=DeleteProfileAfterAuthFactory(), monotonic_fn=lambda: next(ticks),
+            )
+        self.assertEqual(outcome, 'noop')
+        self.assertEqual(data_called, [])
+        with self.factory() as session:
+            # Ledger row is gone AND both receipts were rolled back by claim_token!
+            self.assertIsNone(session.get(AutoApplication, ledger_a))
+            remaining = session.scalars(
+                select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id.in_([job_a, job_b]))
+            ).all()
+            self.assertEqual(remaining, [])
+
+        # 2. confirm_not_sent deletes all receipts for an uncertain row's token without touching others.
+        with self.factory.begin() as session:
+            new_p = UserProfile(
+                name='ConfirmNotSent Applicant',
+                preferences={'application_details': {'first_name': 'Ada', 'last_name': 'Lovelace'}},
+            )
+            session.add(new_p)
+            session.flush()
+            self.profile_id = new_p.id
+            session.add(ProfileCV(
+                profile_id=self.profile_id, filename='cv.tex', content_type='text/plain',
+                size_bytes=10, data=b'cv',
+                variants={'en': {'document': _cv_doc('en')}, 'de': {'document': _cv_doc('de')}},
+                extracted_text='SRE',
+            ))
+            session.flush()
+            new_p.match_index_version = job_search._profile_index_version(new_p)
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        job_c = self._add_job(
+            company_name='UncertainCo GmbH', title='Platform Lead',
+            url='https://uncertainco.example.org/jobs/1', score=76,
+            description='Please send your application to jobs@uncertainco.de.',
+            application_email='jobs@uncertainco.de',
+        )
+        job_d = self._add_job(
+            company_name='UncertainCo GmbH', title='Platform Lead',
+            url='https://uncertainco.example.org/jobs/2', score=76,
+            description='Please send your application to jobs@uncertainco.de.',
+            application_email='jobs@uncertainco.de',
+        )
+        job_other = self._add_job(
+            company_name='KeepReceiptCo GmbH', title='QA Lead',
+            url='https://keepreceipt.example.org/jobs/1', score=76,
+            description='Please send your application to jobs@keepreceipt.de.',
+            application_email='jobs@keepreceipt.de',
+        )
+        with self.factory.begin() as session:
+            session.add_all([
+                JobVacancyGroup(job_id=job_c, vacancy_group_id=job_c),
+                JobVacancyGroup(job_id=job_d, vacancy_group_id=job_c),
+                AutoApplySendReceipt(
+                    job_id=job_other, vacancy_key=f'job:{job_other}', company_key='keepreceiptco',
+                    channel='email', first_attempt_at=utcnow(), claim_token=str(uuid.uuid4()),
+                ),
+            ])
+        self._add_ready_docs(job_c, language='en')
+        with self.factory.begin() as session:
+            row_c = AutoApplication(
+                profile_id=self.profile_id, job_id=job_c, vacancy_key=f'vg:{job_c}',
+                company_keys=['uncertainco'], channel='email', target='jobs@uncertainco.de',
+                mode='live', state='ready', planned_score=76, settings_version=1,
+            )
+            session.add(row_c)
+            session.flush()
+            ledger_c = row_c.id
+        with self.factory.begin() as session:
+            auto_apply.advance_documents(
+                session, session.get(UserProfile, self.profile_id),
+                session.get(Job, job_c), session.get(AutoApplication, ledger_c),
+            )
+        with patch.dict(os.environ, env, clear=False):
+            out_unc = auto_apply.execute_email_application(
+                ledger_c, session_factory=self.factory,
+                smtp_send_fn=lambda _c, _m: (_ for _ in ()).throw(TimeoutError('mid-data timeout')),
+            )
+        self.assertEqual(out_unc, 'uncertain')
+        with self.factory() as session:
+            self.assertEqual(
+                len(session.scalars(
+                    select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id.in_([job_c, job_d]))
+                ).all()),
+                2,
+            )
+        with self.factory.begin() as session:
+            auto_apply.resolve_auto_application(
+                session, ledger_c, resolution='skipped', confirm_not_sent=True,
+            )
+        with self.factory() as session:
+            self.assertEqual(
+                session.scalars(
+                    select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id.in_([job_c, job_d]))
+                ).all(),
+                [],
+            )
+            # Unrelated receipt is untouched.
+            self.assertIsNotNone(
+                session.scalar(select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id == job_other))
+            )
+
+    def test_r20_item4_reminder_reservations_independent_of_ledger_and_group_merges(self):
+        self._enable_settings(enabled=True, mode='dry_run', channels=['email', 'form'])
+        env = {
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'applicant',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'test-password',
+            'RADIUS_APPLY_FROM': 'radius@mail.example.org',
+        }
+        t0 = utcnow()
+
+        # 1. SMTP acceptance marks 'notified' by token even if the profile/ledger row is deleted mid-SMTP,
+        #    and a newly merged sibling job_b is skipped with no stray reservation.
+        job_a = self._add_job(
+            company_name='NotifySurviveCo', title='PM', url='https://notifysurvive.example.org/apply/1',
+            score=75, description='Apply online.',
+        )
+        with self.factory.begin() as session:
+            session.add(AutoApplication(
+                profile_id=self.profile_id, job_id=job_a, vacancy_key=f'job:{job_a}',
+                company_keys=['notifysurviveco'], channel='form', target='https://notifysurvive.example.org/apply/1',
+                mode='dry_run', state='needs_manual', reason='form_ready', planned_score=75,
+            ))
+
+        seen_reserved_mid_flight = []
+        old_profile_id = self.profile_id
+
+        def accept_while_profile_deleted(_cfg, _msg):
+            with self.factory.begin() as s:
+                rec = s.get(AutoApplyNotifiedJob, job_a)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec.state, 'reserved')
+                seen_reserved_mid_flight.append(rec.claim_token)
+                # Delete profile while SMTP is in flight -> ledger row cascades away!
+                s.delete(s.get(UserProfile, old_profile_id))
+
+        with patch.dict(os.environ, env, clear=False):
+            auto_apply.send_form_ready_notifications_once(
+                session_factory=self.factory, smtp_send_fn=accept_while_profile_deleted, now=t0,
+            )
+        self.assertEqual(len(seen_reserved_mid_flight), 1)
+        with self.factory() as session:
+            rec = session.get(AutoApplyNotifiedJob, job_a)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.state, 'notified')
+            self.assertEqual(rec.claim_token, seen_reserved_mid_flight[0])
+
+        # Create replacement profile, re-enable, merge job_b with job_a -> job_b MUST be skipped.
+        with self.factory.begin() as session:
+            p2 = UserProfile(name='Replacement Notify Profile', preferences={})
+            session.add(p2)
+            session.flush()
+            self.profile_id = p2.id
+        self._enable_settings(enabled=True, mode='dry_run', channels=['email', 'form'])
+        job_b = self._add_job(
+            company_name='NotifySurviveCo', title='PM', url='https://notifysurvive.example.org/apply/2',
+            score=75, description='Apply online.',
+        )
+        with self.factory.begin() as session:
+            session.add_all([
+                JobVacancyGroup(job_id=job_a, vacancy_group_id=job_b),
+                JobVacancyGroup(job_id=job_b, vacancy_group_id=job_b),
+            ])
+            row_b = AutoApplication(
+                profile_id=self.profile_id, job_id=job_b, vacancy_key=f'vg:{job_b}',
+                company_keys=['notifysurviveco'], channel='form', target='https://notifysurvive.example.org/apply/2',
+                mode='dry_run', state='needs_manual', reason='form_ready', planned_score=75,
+            )
+            session.add(row_b)
+            session.flush()
+            row_b_id = row_b.id
+        sent_b = []
+        with patch.dict(os.environ, env, clear=False):
+            self.assertEqual(
+                auto_apply.send_form_ready_notifications_once(
+                    session_factory=self.factory, smtp_send_fn=lambda _c, m: sent_b.append(m),
+                    now=t0 + timedelta(minutes=1),
+                ),
+                0,
+            )
+        self.assertEqual(sent_b, [])
+        with self.factory() as session:
+            self.assertTrue(session.get(AutoApplication, row_b_id).notify_skipped)
+            # Savepoint rolled back so no stray reserved row for job_b was left behind.
+            self.assertIsNone(session.get(AutoApplyNotifiedJob, job_b))
+
+        # 2. Definite pre-DATA failure deletes reservation by token even when ledger row vanishes.
+        job_c = self._add_job(
+            company_name='DefiniteDeleteCo', title='PM', url='https://defdel.example.org/apply/1',
+            score=75, description='Apply online.',
+        )
+        with self.factory.begin() as session:
+            session.add(AutoApplication(
+                profile_id=self.profile_id, job_id=job_c, vacancy_key=f'job:{job_c}',
+                company_keys=['definitedeleteco'], channel='form', target='https://defdel.example.org/apply/1',
+                mode='dry_run', state='needs_manual', reason='form_ready', planned_score=75,
+            ))
+        cur_p = self.profile_id
+
+        class DefiniteFailAfterProfileDeleteSmtp:
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def __init__(self, *a, **kw):
+                self.sock = type('S', (), {'settimeout': lambda _s, _v: None})()
+            def ehlo(self): return (250, b'ok')
+            def starttls(self, context=None): return (220, b'ok')
+            def auth(self, _m, _ao): return (235, b'ok')
+            def mail(self, _s): return (250, b'ok')
+            def rcpt(self, _r):
+                with self.factory.begin() as s:
+                    s.delete(s.get(UserProfile, cur_p))
+                return (450, b'temp fail')
+            def quit(self): pass
+            def close(self): pass
+
+        DefiniteFailAfterProfileDeleteSmtp.factory = self.factory
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(smtplib, 'SMTP', DefiniteFailAfterProfileDeleteSmtp):
+            auto_apply.send_form_ready_notifications_once(session_factory=self.factory, now=t0)
+        with self.factory() as session:
+            self.assertIsNone(session.get(AutoApplyNotifiedJob, job_c))
+
+        # 3. Ambiguous failure keeps 'reserved'; a claim during lease skips without permanently skipping;
+        #    a claim after the 15-minute lease reclaims and re-sends!
+        with self.factory.begin() as session:
+            p3 = UserProfile(name='Ambiguous Lease Profile', preferences={})
+            session.add(p3)
+            session.flush()
+            self.profile_id = p3.id
+        self._enable_settings(enabled=True, mode='dry_run', channels=['email', 'form'])
+        job_d = self._add_job(
+            company_name='AmbiguousLeaseCo', title='PM', url='https://amblease.example.org/apply/1',
+            score=75, description='Apply online.',
+        )
+        with self.factory.begin() as session:
+            row_d = AutoApplication(
+                profile_id=self.profile_id, job_id=job_d, vacancy_key=f'job:{job_d}',
+                company_keys=['ambiguousleaseco'], channel='form', target='https://amblease.example.org/apply/1',
+                mode='dry_run', state='needs_manual', reason='form_ready', planned_score=75,
+            )
+            session.add(row_d)
+            session.flush()
+            row_d_id = row_d.id
+
+        class AmbiguousDataSmtp:
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def __init__(self, *a, **kw):
+                self.sock = type('S', (), {'settimeout': lambda _s, _v: None})()
+            def ehlo(self): return (250, b'ok')
+            def starttls(self, context=None): return (220, b'ok')
+            def auth(self, _m, _ao): return (235, b'ok')
+            def mail(self, _s): return (250, b'ok')
+            def rcpt(self, _r): return (250, b'ok')
+            def data(self, _raw): raise TimeoutError('post-DATA timeout')
+            def quit(self): pass
+            def close(self): pass
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', AmbiguousDataSmtp):
+            self.assertEqual(
+                auto_apply.send_form_ready_notifications_once(session_factory=self.factory, now=t0), 0,
+            )
+        with self.factory() as session:
+            rec_d = session.get(AutoApplyNotifiedJob, job_d)
+            self.assertEqual(rec_d.state, 'reserved')
+            first_token = rec_d.claim_token
+
+        # Even if a row is due before the 15-min lease expires, the active reservation blocks re-send!
+        with self.factory.begin() as session:
+            session.get(AutoApplication, row_d_id).notify_next_attempt_at = t0 + timedelta(minutes=5)
+        sent_early = []
+        with patch.dict(os.environ, env, clear=False):
+            self.assertEqual(
+                auto_apply.send_form_ready_notifications_once(
+                    session_factory=self.factory, smtp_send_fn=lambda _c, m: sent_early.append(m),
+                    now=t0 + timedelta(minutes=5),
+                ),
+                0,
+            )
+        self.assertEqual(sent_early, [])
+        with self.factory() as session:
+            rd = session.get(AutoApplication, row_d_id)
+            self.assertIsNone(rd.notified_at)
+            self.assertFalse(rd.notify_skipped)
+            self.assertEqual(session.get(AutoApplyNotifiedJob, job_d).state, 'reserved')
+
+        # After the 15-min lease expires, a later claim reclaims and re-sends!
+        sent_late = []
+        with patch.dict(os.environ, env, clear=False):
+            self.assertEqual(
+                auto_apply.send_form_ready_notifications_once(
+                    session_factory=self.factory, smtp_send_fn=lambda _c, m: sent_late.append(m),
+                    now=t0 + timedelta(minutes=15),
+                ),
+                1,
+            )
+        self.assertEqual(len(sent_late), 1)
+        with self.factory() as session:
+            rec_d2 = session.get(AutoApplyNotifiedJob, job_d)
+            self.assertEqual(rec_d2.state, 'notified')
+            self.assertNotEqual(rec_d2.claim_token, first_token)
+
+    def test_r20_item5_profile_deletion_disables_auto_apply_and_keeps_receipts(self):
+        from sqlalchemy import delete as sa_delete
+        from hiring_scraper.app import profiles
+
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        job_id = self._add_job(
+            company_name='ProfileDelCo', title='PM', url='https://profdel.example.org/jobs/1', score=75,
+        )
+        with self.factory.begin() as session:
+            session.add(AutoApplySendReceipt(
+                job_id=job_id, vacancy_key=f'job:{job_id}', company_key='profiledelco',
+                channel='email', first_attempt_at=utcnow(), claim_token=str(uuid.uuid4()),
+            ))
+            session.add(AutoApplyNotifiedJob(
+                job_id=job_id, claim_token=str(uuid.uuid4()), state='notified', reserved_at=utcnow(),
+            ))
+
+        # 1. API profile deletion path disables auto-apply and resets mode to dry_run in same tx,
+        #    while keeping receipts and reminder reservations.
+        with self.factory() as session:
+            profiles.delete_profile(self.profile_id, session)
+        with self.factory() as session:
+            st = session.get(AutoApplySettings, 1)
+            self.assertFalse(st.enabled)
+            self.assertEqual(st.mode, 'dry_run')
+            self.assertIsNotNone(session.scalar(select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id == job_id)))
+            self.assertIsNotNone(session.get(AutoApplyNotifiedJob, job_id))
+
+        # 2. Direct SQL/ORM deletion of user_profiles ALSO disables auto-apply via the DB trigger.
+        with self.factory.begin() as session:
+            p2 = UserProfile(name='Direct Delete Profile', preferences={})
+            session.add(p2)
+            session.flush()
+            p2_id = p2.id
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        with self.factory.begin() as session:
+            session.execute(sa_delete(UserProfile).where(UserProfile.id == p2_id))
+            st_in_tx = session.scalar(select(AutoApplySettings).where(AutoApplySettings.id == 1))
+            session.refresh(st_in_tx)
+            self.assertFalse(st_in_tx.enabled)
+            self.assertEqual(st_in_tx.mode, 'dry_run')
+        with self.factory() as session:
+            self.assertIsNotNone(session.scalar(select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id == job_id)))
+            self.assertIsNotNone(session.get(AutoApplyNotifiedJob, job_id))
+
+    def test_r20_item6_sheet_import_records_failures_from_every_stage_without_overwriting_newer_success(self):
+        sheet_url = 'https://docs.google.com/spreadsheets/d/1Round20StageFail/edit#gid=0'
+        self._enable_settings(enabled=True, mode='live', sheet_url=sheet_url)
+
+        # Initial good import -> generation 1, 9 good rows.
+        res1 = auto_apply.import_sheet_now(
+            session_factory=self.factory, fetch_fn=lambda _u: SAMPLE_CSV.encode('utf-8'),
+        )
+        self.assertEqual(res1['imported'], 9)
+        self.assertEqual(res1['generation'], 1)
+
+        # 1. Failure during MATCH stage records sheet_last_error and keeps the 9 good rows.
+        with patch.object(
+            auto_apply, '_match_sheet_rows_in_batches', side_effect=RuntimeError('match stage exploded'),
+        ):
+            with self.assertRaises(RuntimeError):
+                auto_apply.import_sheet_now(
+                    session_factory=self.factory, fetch_fn=lambda _u: SAMPLE_CSV.encode('utf-8'),
+                )
+        with self.factory() as session:
+            st = session.get(AutoApplySettings, 1)
+            self.assertEqual(st.sheet_generation, 1)
+            self.assertIn('match stage exploded', st.sheet_last_error or '')
+            self.assertTrue(auto_apply.sheet_is_stale(st))
+            self.assertEqual(len(session.scalars(select(ExternalApplication)).all()), 9)
+
+        # Fresh good import -> generation 2, clears error.
+        res2 = auto_apply.import_sheet_now(
+            session_factory=self.factory, fetch_fn=lambda _u: SAMPLE_CSV.encode('utf-8'),
+        )
+        self.assertEqual(res2['generation'], 2)
+
+        # 2. Failure during PUBLISH stage rolls back mutations and records error in a new transaction.
+        with patch.object(
+            auto_apply, 'sync_sheet_row_momentum', side_effect=RuntimeError('publish stage exploded'),
+        ):
+            with self.assertRaises(RuntimeError):
+                auto_apply.import_sheet_now(
+                    session_factory=self.factory,
+                    fetch_fn=lambda _u: b'Puesto,Empresa,Location,Estatus,Link\nOnlyOne,SoloCo,Berlin,TBD,\n',
+                )
+        with self.factory() as session:
+            st = session.get(AutoApplySettings, 1)
+            self.assertEqual(st.sheet_generation, 2)
+            self.assertIn('publish stage exploded', st.sheet_last_error or '')
+            self.assertTrue(auto_apply.sheet_is_stale(st))
+            # Rolled back: all 9 previous good rows are still intact!
+            self.assertEqual(len(session.scalars(select(ExternalApplication)).all()), 9)
+
+        # 3. Failure of a stale import MUST NOT overwrite a newer success (generation bumped mid-flight).
+        newer_ts = utcnow() + timedelta(seconds=5)
+
+        def fail_after_newer_success(_u):
+            with self.factory.begin() as s:
+                st_cur = s.get(AutoApplySettings, 1)
+                st_cur.sheet_generation = 3
+                st_cur.sheet_last_import_at = newer_ts
+                st_cur.sheet_last_attempt_at = newer_ts
+                st_cur.sheet_last_error = None
+            raise OSError('older fetch failed late')
+
+        with self.assertRaises(RuntimeError):
+            auto_apply.import_sheet_now(session_factory=self.factory, fetch_fn=fail_after_newer_success)
+        with self.factory() as session:
+            st = session.get(AutoApplySettings, 1)
+            self.assertEqual(st.sheet_generation, 3)
+            self.assertIsNone(st.sheet_last_error)
+            self.assertEqual(st.sheet_last_attempt_at, newer_ts)
+            self.assertFalse(auto_apply.sheet_is_stale(st, now=newer_ts))
+
+        # 4. Failure after sheet_url changed MUST NOT write an error for the new URL.
+        other_url = 'https://docs.google.com/spreadsheets/d/1OtherSheetUrl/edit#gid=0'
+
+        def fail_after_url_change(_u):
+            with self.factory.begin() as s:
+                st_cur = s.get(AutoApplySettings, 1)
+                st_cur.sheet_url = other_url
+                st_cur.sheet_last_error = None
+            raise OSError('old url fetch failed')
+
+        with self.assertRaises(RuntimeError):
+            auto_apply.import_sheet_now(session_factory=self.factory, fetch_fn=fail_after_url_change)
+        with self.factory() as session:
+            st = session.get(AutoApplySettings, 1)
+            self.assertEqual(st.sheet_url, other_url)
+            self.assertIsNone(st.sheet_last_error)
+
+    def test_r20_item7_stale_sheet_deferral_sets_15min_backoff_and_worker_sleeps(self):
+        import time
+
+        sheet_url = 'https://docs.google.com/spreadsheets/d/1StaleWorkerLoop/edit#gid=0'
+        self._enable_settings(enabled=True, mode='live', channels=['email'], sheet_url=sheet_url)
+        # Mark sheet attempt as recent so import_sheet_if_due does not run during run_cycle.
+        with self.factory.begin() as session:
+            st = session.get(AutoApplySettings, 1)
+            st.sheet_last_attempt_at = utcnow()
+            st.sheet_last_error = 'OSError: upstream 503'
+
+        job_id = self._add_job(
+            company_name='StaleLoopCo', title='PM', url='https://staleloop.example.org/jobs/1',
+            score=76,
+            description='Please send your application to jobs@staleloop.de.',
+            application_email='jobs@staleloop.de',
+        )
+        self._add_ready_docs(job_id, language='en')
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                company_keys=['staleloopco'], channel='email', target='jobs@staleloop.de',
+                mode='live', state='ready', planned_score=76, settings_version=1,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+        with self.factory.begin() as session:
+            auto_apply.advance_documents(
+                session, session.get(UserProfile, self.profile_id),
+                session.get(Job, job_id), session.get(AutoApplication, ledger_id),
+            )
+
+        smtp_env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_FROM': 'applicant@my-domain.de',
+        }
+        before = utcnow()
+        with patch.dict(os.environ, smtp_env, clear=False):
+            should_sleep = auto_apply_worker.run_cycle(
+                {'reconciled': True, 'next_reconcile_at': time.monotonic() + 3600, 'next_send_at': 0.0},
+                session_factory=self.factory,
+                smtp_send_fn=lambda _c, _m: self.fail('must defer on stale sheet'),
+            )
+        # Deferral MUST NOT count as progress for the no-sleep loop (should_sleep=True).
+        self.assertTrue(should_sleep)
+        with self.factory() as session:
+            r = session.get(AutoApplication, ledger_id)
+            self.assertEqual((r.state, r.reason), ('ready', 'sheet_stale'))
+            self.assertIsNotNone(r.next_attempt_at)
+            self.assertGreaterEqual(r.next_attempt_at, before + timedelta(minutes=14, seconds=50))
+            self.assertLessEqual(r.next_attempt_at, before + timedelta(minutes=16))
+
+        # Immediate next send_next_ready_once skips the deferred row (returns None).
+        with patch.dict(os.environ, smtp_env, clear=False):
+            self.assertIsNone(auto_apply.send_next_ready_once(session_factory=self.factory))
+
+    def test_r20_item8_planner_cursor_advances_past_email_capacity_skips(self):
+        self._enable_settings(
+            enabled=True, mode='dry_run', min_score=60, manual_score=95,
+            daily_limit=1, channels=['email', 'form'],
+        )
+        # 1 email row already in-flight -> email_budget = 0, total_budget = 4.
+        inflight_job = self._add_job(
+            company_name='InFlightEmailCo', title='InFlight PM',
+            url='https://inflightemail.example.org/jobs/0', score=84,
+            application_email='jobs@inflightemail.de',
+        )
+        with self.factory.begin() as session:
+            inflight_row = AutoApplication(
+                profile_id=self.profile_id, job_id=inflight_job, vacancy_key=f'job:{inflight_job}',
+                company_keys=['inflightemailco'], channel='email', target='jobs@inflightemail.de',
+                mode='dry_run', state='queued', planned_score=84, settings_version=1,
+            )
+            session.add(inflight_row)
+            session.flush()
+            inflight_id = inflight_row.id
+
+        # Fill an entire planner batch (PLAN_BATCH_LIMIT = 25) with high-scoring email jobs,
+        # plus 2 lower-scoring form jobs behind them.
+        email_job_ids = []
+        for idx in range(auto_apply.PLAN_BATCH_LIMIT):
+            jid = self._add_job(
+                company_name=f'EmailCapCo{idx}', title=f'Email Role {idx}',
+                url=f'https://emailcap{idx}.example.org/jobs/1',
+                score=80,
+                application_email=f'jobs@emailcap{idx}.de',
+            )
+            email_job_ids.append(jid)
+        form_job_1 = self._add_job(
+            company_name='FormBehindCo1', title='Form Role 1',
+            url='https://formbehind1.example.org/apply/1', score=65,
+            description='Apply via online form.',
+        )
+        form_job_2 = self._add_job(
+            company_name='FormBehindCo2', title='Form Role 2',
+            url='https://formbehind2.example.org/apply/1', score=64,
+            description='Apply via online form.',
+        )
+
+        # Pass 1: all 25 candidates are skipped only for email capacity, YET the cursor advances!
+        planned_1 = auto_apply.plan_candidates_once(session_factory=self.factory)
+        self.assertEqual(planned_1, 0)
+        with self.factory() as session:
+            st = session.get(AutoApplySettings, 1)
+            self.assertEqual(st.planner_cursor_score, 80)
+            self.assertEqual(st.planner_cursor_job_id, min(email_job_ids))
+
+        # Pass 2: past the cursor, the planner finds and queues both form jobs, then wraps cursor to None!
+        planned_2 = auto_apply.plan_candidates_once(session_factory=self.factory)
+        self.assertEqual(planned_2, 2)
+        with self.factory() as session:
+            queued_form_ids = set(session.scalars(
+                select(AutoApplication.job_id).where(AutoApplication.channel == 'form')
+            ).all())
+            self.assertEqual(queued_form_ids, {form_job_1, form_job_2})
+            st = session.get(AutoApplySettings, 1)
+            self.assertIsNone(st.planner_cursor_score)
+            self.assertIsNone(st.planner_cursor_job_id)
+
+        # Pass 3: once email capacity opens up, the wrapped cursor revisits and queues an email job!
+        with self.factory.begin() as session:
+            session.get(AutoApplication, inflight_id).state = 'dry_run_done'
+        planned_3 = auto_apply.plan_candidates_once(session_factory=self.factory)
+        self.assertEqual(planned_3, 1)
+
+    def test_r20_item9_single_smtp_auth_attempt_plain_login_and_unsupported(self):
+        cfg = auto_apply.SmtpConfig(
+            host='smtp.example.org', port=587, user='applicant', password='test-password',
+            from_address='radius@mail.example.org',
+        )
+        msg = auto_apply.build_form_ready_notification_email(
+            from_address=cfg.from_address,
+            to_address='applicant@alerts.example.org',
+            items=[{'id': 1, 'job_id': 1, 'title': 'PM', 'company': 'Acme', 'score': 75, 'apply_url': 'https://acme.example.org/apply'}],
+        )
+
+        # 1. Both PLAIN and LOGIN advertised -> picks PLAIN, calls auth() ONCE, never calls login(),
+        #    and bounds socket timeout to remaining budget!
+        plain_calls = []
+        plain_timeouts = []
+        clock_plain = [1000.0]
+
+        class PlainPreferredSmtp:
+            esmtp_features = {'auth': 'CRAM-MD5 LOGIN PLAIN'}
+            def __init__(self, host, port, timeout=None):
+                self.timeout = timeout
+                self.sock = type('S', (), {'settimeout': lambda _s, v: plain_timeouts.append(v)})()
+                clock_plain[0] += 10.0
+            def ehlo(self): clock_plain[0] += 5.0; return (250, b'ok')
+            def starttls(self, context=None): clock_plain[0] += 5.0; return (220, b'ok')
+            def login(self, _u, _p): raise AssertionError('SMTP.login() must never be called')
+            def auth(self, mechanism, authobject):
+                plain_calls.append((mechanism, authobject(), plain_timeouts[-1] if plain_timeouts else None))
+                return (235, b'ok')
+            def mail(self, _s): return (250, b'ok')
+            def rcpt(self, _r): return (250, b'ok')
+            def data(self, _raw): return (250, b'ok')
+            def quit(self): pass
+            def close(self): pass
+
+        with patch.object(smtplib, 'SMTP', PlainPreferredSmtp):
+            auto_apply._smtp_send_notification(
+                cfg, msg, 'applicant@alerts.example.org', monotonic_fn=lambda: clock_plain[0],
+            )
+        self.assertEqual(len(plain_calls), 1)
+        self.assertEqual(plain_calls[0][0], 'PLAIN')
+        self.assertEqual(plain_calls[0][1], '\0applicant\0test-password')
+        # Remaining budget at auth time: 60 - (10 connect + 5 ehlo + 5 starttls + 5 ehlo) = 35s.
+        self.assertEqual(plain_calls[0][2], 35.0)
+
+        # Application email path (_smtp_connect) uses the same helper and picks PLAIN without login().
+        plain_calls.clear()
+        with patch.object(smtplib, 'SMTP', PlainPreferredSmtp):
+            srv = auto_apply._smtp_connect(cfg)
+            auto_apply._smtp_close(srv)
+        self.assertEqual(len(plain_calls), 1)
+        self.assertEqual(plain_calls[0][0], 'PLAIN')
+
+        # 2. Only LOGIN advertised -> picks LOGIN once, authobject yields user then password.
+        login_calls = []
+
+        class LoginOnlySmtp(PlainPreferredSmtp):
+            esmtp_features = {'auth': 'CRAM-MD5 LOGIN'}
+            def auth(self, mechanism, authobject):
+                first = authobject()
+                second = authobject(b'Password:')
+                login_calls.append((mechanism, first, second))
+                return (235, b'ok')
+
+        with patch.object(smtplib, 'SMTP', LoginOnlySmtp):
+            auto_apply._smtp_send_notification(cfg, msg, 'applicant@alerts.example.org')
+        self.assertEqual(login_calls, [('LOGIN', 'applicant', 'test-password')])
+
+        # 3. PLAIN fails even when LOGIN is also advertised -> ONLY ONE auth() attempt, definite failure!
+        fail_attempts = []
+
+        class FailOnceSmtp(PlainPreferredSmtp):
+            esmtp_features = {'auth': 'PLAIN LOGIN'}
+            def auth(self, mechanism, authobject):
+                fail_attempts.append(mechanism)
+                raise smtplib.SMTPAuthenticationError(535, b'5.7.8 bad credentials')
+
+        with patch.object(smtplib, 'SMTP', FailOnceSmtp):
+            with self.assertRaises(auto_apply._NotificationSmtpError) as ctx:
+                auto_apply._smtp_send_notification(cfg, msg, 'applicant@alerts.example.org')
+        self.assertEqual(fail_attempts, ['PLAIN'])
+        self.assertFalse(ctx.exception.ambiguous)
+        self.assertEqual(ctx.exception.category, 'auth_failed')
+
+        # 4. Neither PLAIN nor LOGIN advertised -> definite failure without calling auth() or login().
+        unsupported_auth_calls = []
+
+        class UnsupportedAuthSmtp(PlainPreferredSmtp):
+            esmtp_features = {'auth': 'CRAM-MD5 XOAUTH2'}
+            def auth(self, mechanism, authobject):
+                unsupported_auth_calls.append(mechanism)
+                return (235, b'ok')
+
+        with patch.object(smtplib, 'SMTP', UnsupportedAuthSmtp):
+            with self.assertRaises(auto_apply._NotificationSmtpError) as ctx_n:
+                auto_apply._smtp_send_notification(cfg, msg, 'applicant@alerts.example.org')
+            self.assertFalse(ctx_n.exception.ambiguous)
+            self.assertEqual(ctx_n.exception.category, 'auth_failed')
+            with self.assertRaises(auto_apply._PreSendSmtpError) as ctx_e:
+                auto_apply._smtp_connect(cfg)
+            self.assertEqual(ctx_e.exception.category, 'auth_failed')
+        self.assertEqual(unsupported_auth_calls, [])
 
 
 if __name__ == '__main__':
