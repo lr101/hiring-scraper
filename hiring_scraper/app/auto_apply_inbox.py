@@ -545,6 +545,16 @@ def _match_exact_dsn_bounce(
     return None
 
 
+def _is_own_radius_notification(parsed: ParsedEmail, own_set: frozenset[str]) -> bool:
+    """Round 17: True for Radius's own form-ready notification emails (must be ignored by inbox)."""
+    if not parsed.from_address or parsed.from_address.casefold() not in own_set:
+        return False
+    if parsed.is_radius_notification:
+        return True
+    bare_mid = _bare_message_id(parsed.message_id)
+    return parsed.auto_submitted == 'auto-generated' and bare_mid.startswith('radius-notify.')
+
+
 def match_email_to_application(
     session: Session,
     profile_id: int | None,
@@ -552,6 +562,7 @@ def match_email_to_application(
     *,
     kind: str,
     candidates: list[ApplicationCandidate] | None = None,
+    own_addresses: frozenset[str] | None = None,
 ) -> MatchResult:
     """Match a parsed email to an application with explicit strong vs weak tiers (Items 2 & 5).
 
@@ -568,6 +579,10 @@ def match_email_to_application(
     """
     if kind in QUARANTINE_KINDS:
         return MatchResult(None, None, None, 0.0, kind, match_strength='none', review_reason=kind)
+
+    own_set = own_addresses if own_addresses is not None else own_application_addresses()
+    if _is_own_radius_notification(parsed, own_set):
+        return MatchResult(None, None, None, 0.0, 'unmatched', match_strength='none')
 
     # Exact DSN bounce check (Item 2): never fall through to fuzzy matching for DSNs.
     if parsed.is_dsn_report:
@@ -1652,6 +1667,10 @@ def _ingest_one(
 ) -> ApplicationEmail | None:
     profile_id = profile.id if profile is not None else None
 
+    # Round 17: ignore Radius's own form-ready digest notifications completely (never store or match).
+    if _is_own_radius_notification(parsed, own_set):
+        return None
+
     # 1. Dedupe by delivery key (folder, uidvalidity, uid); NULL uidvalidity compares equal (G5).
     if _existing_delivery(session, parsed) is not None:
         return None
@@ -1693,7 +1712,9 @@ def _ingest_one(
         duplicate_msgid = existing_mid is not None
 
     kind, class_confidence = classify_email(parsed, own_addresses=own_set)
-    match = match_email_to_application(session, profile_id, parsed, kind=kind, candidates=candidates)
+    match = match_email_to_application(
+        session, profile_id, parsed, kind=kind, candidates=candidates, own_addresses=own_set,
+    )
 
     # Item 2: A permanent-failure DSN that did NOT exactly match one live ledger row's
     # (message_id, target) is NOT a bounce and has NO effect.

@@ -1103,6 +1103,7 @@ class AutoApplication(Base):
             "'dry_run_done', 'needs_manual', 'failed', 'skipped', 'uncertain')",
             name='ck_auto_applications_state',
         ),
+        CheckConstraint('notify_attempts >= 0', name='ck_auto_applications_notify_attempts'),
         Index(
             'uq_auto_applications_live_vacancy',
             'profile_id', 'vacancy_key',
@@ -1122,6 +1123,13 @@ class AutoApplication(Base):
         ),
         Index('ix_auto_applications_vacancy_mode', 'profile_id', 'vacancy_key', 'mode'),
         Index('ix_auto_applications_company_keys', 'company_keys', postgresql_using='gin'),
+        Index(
+            'ix_auto_applications_form_ready_notify',
+            'notify_next_attempt_at', 'id',
+            postgresql_where=text(
+                "state = 'needs_manual' AND reason = 'form_ready' AND notified_at IS NULL AND notify_attempts < 5"
+            ),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -1152,6 +1160,9 @@ class AutoApplication(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    notify_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text('0'))
+    notify_next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     job: Mapped[Job | None] = relationship()
 

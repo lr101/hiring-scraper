@@ -227,12 +227,10 @@ class BrowserGuard(unittest.TestCase):
 class AutonomousSessionHardeningTests(unittest.TestCase):
     """Unit-level tests with fakes for items 1, 2, 8, and 17 (no Chromium required)."""
 
-    def _make_session(self, *, url='https://careers.acme.de/apply/1', autonomous=True, mode='dry_run',
-                      authorised=False, check_claim=None, on_before_submit=None):
+    def _make_session(self, *, url='https://careers.acme.de/apply/1', autonomous=True):
         s = apply_session.ApplySession(
             profile_id=-3, job_id=-3, url=url, title='PM', context={}, files={},
-            autostart=False, autonomous=autonomous, autonomous_mode=mode,
-            authorised=authorised, check_claim=check_claim, on_before_submit=on_before_submit,
+            autostart=False, autonomous=autonomous,
         )
         self.addCleanup(lambda: __import__('shutil').rmtree(s._folder, ignore_errors=True))
         s._agent_active = True
@@ -242,7 +240,7 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         import asyncio
         import types
 
-        session = self._make_session(mode='dry_run')
+        session = self._make_session()
         # Even if a click window were set, dry_run must NEVER allow non-GET requests.
         session._post_allowed_until = time.monotonic() + 60.0
 
@@ -311,7 +309,7 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
     def test_item1_multistep_post_ends_dry_run_with_step_message(self):
         import asyncio
 
-        session = self._make_session(mode='dry_run')
+        session = self._make_session()
         session._step_number = 2
 
         class FakeLocator:
@@ -333,7 +331,7 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         self.assertTrue(session._finished)
         self.assertFalse(session._agent_active)
 
-    def test_item2_submit_tool_takes_no_ref_clicks_once_no_retry_and_error_is_uncertain(self):
+    def test_item2_submit_tool_takes_no_ref_and_never_clicks(self):
         import asyncio
         import types
 
@@ -342,30 +340,16 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         self.assertNotIn('ref', props)
         self.assertNotIn('required', apply_mcp.SUBMIT_TOOL['inputSchema'])
 
-        before_called = []
-        session = self._make_session(
-            url='https://careers.acme.de/apply/1',
-            mode='live',
-            authorised=True,
-            on_before_submit=lambda: before_called.append(True) or True,
-        )
-
+        session = self._make_session(url='https://careers.acme.de/apply/1')
         click_calls = []
-        eval_calls = []
 
-        class FailingClickLocator:
+        class NeverClickLocator:
             @property
             def first(self):
                 return self
 
             async def click(self, timeout=6000):
                 click_calls.append(timeout)
-                # Simulate a non-GET request leaving before the click timed out (A3/A5 -> uncertain).
-                session.non_get_requests += 1
-                raise TimeoutError('click timed out after dispatch')
-
-            async def evaluate(self, script):
-                eval_calls.append(script)
 
         async def frame_eval(script, *a):
             if 'checkedConsents' in script:
@@ -386,7 +370,7 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         fake_frame = types.SimpleNamespace(
             is_detached=lambda: False,
             url='https://careers.acme.de/apply/1',
-            locator=lambda _sel: FailingClickLocator(),
+            locator=lambda _sel: NeverClickLocator(),
             evaluate=mock.AsyncMock(side_effect=frame_eval),
         )
         session.page = types.SimpleNamespace(
@@ -400,16 +384,11 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         with mock.patch.object(apply_session, '_public_host', return_value=True):
             result = asyncio.run(session._submit_application({'summary': 'Filled form'}))
 
-        self.assertEqual(len(before_called), 1)
-        self.assertEqual(len(click_calls), 1)  # Exactly ONE click
-        self.assertEqual(eval_calls, [])       # NO DOM fallback click retry!
-        self.assertEqual(session.autonomous_outcome, 'uncertain')
-        self.assertTrue(result['uncertain'])
+        self.assertEqual(click_calls, [])
+        self.assertEqual(session.autonomous_outcome, 'dry_run_done')
+        self.assertEqual(result, {'mode': 'dry_run', 'would_submit': True, 'control': 'Bewerbung absenden'})
 
-    def test_item2_and_item17_submit_checks_host_login_consents_and_new_confirmation_text(self):
-        import asyncio
-        import types
-
+    def test_item2_submit_checks_host_login_and_consents(self):
         with mock.patch.object(apply_session, '_public_host', return_value=True):
             # C2: same host & same registrable domain allowed; multi-tenant ATS requires EXACT host match; foreign/LinkedIn refused.
             self.assertTrue(apply_session.host_allowed_for_submit('https://careers.acme.de/step2', 'https://jobs.acme.de/1'))
@@ -430,74 +409,12 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
             {'label': 'Datenschutzerklärung *', 'required': True, 'checked': True},
         ]))
 
-        # Item 17 / C3: confirmation requires navigation/DOM change AND affirmative wording NOT present pre-click.
-        self.assertFalse(apply_session.detect_submission_confirmation(
-            'Thank you for applying!', 'https://acme.de/apply',
-            'Thank you for applying! Still on form', 'https://acme.de/apply',
-        ))
-        self.assertFalse(apply_session.detect_submission_confirmation(
-            'Application form', 'https://acme.de/apply',
-            'Application form', 'https://acme.de/apply',
-        ))
-        self.assertTrue(apply_session.detect_submission_confirmation(
-            'Application form', 'https://acme.de/apply',
-            'Application form\nThank you for applying! Your application has been received.', 'https://acme.de/apply',
-        ))
-
-        # Ambiguous post-submit outcome (non-GET left, no new confirmation text) -> uncertain.
-        session = self._make_session(url='https://careers.acme.de/apply/1', mode='live', authorised=True)
-        clicked = []
-
-        class OkClickLocator:
-            @property
-            def first(self):
-                return self
-
-            async def click(self, timeout=6000):
-                clicked.append(timeout)
-                session.non_get_requests += 1
-
-        async def ok_frame_eval(script, *a):
-            if 'checkedConsents' in script:
-                return {
-                    'has_password_input': False,
-                    'checked_consents': [],
-                    'candidates': [
-                        {'ref': 'f0s1', 'text': 'Submit application', 'type': 'submit',
-                         'filled': 3, 'in_filled_form': True, 'visible': True, 'disabled': False,
-                         'frame_url': 'https://careers.acme.de/apply/1',
-                         'form_action': 'https://careers.acme.de/apply/submit'},
-                    ],
-                }
-            return 'Application form'
-
-        fake_frame = types.SimpleNamespace(
-            is_detached=lambda: False,
-            url='https://careers.acme.de/apply/1',
-            locator=lambda _sel: OkClickLocator(),
-            evaluate=mock.AsyncMock(side_effect=ok_frame_eval),
-        )
-        session.page = types.SimpleNamespace(
-            url='https://careers.acme.de/apply/1',
-            frames=[fake_frame],
-            evaluate=mock.AsyncMock(side_effect=['Application form', 'Application form (processing...)']),
-            is_closed=lambda: False,
-        )
-        session._settle = mock.AsyncMock()
-        session._capture_screenshot = mock.AsyncMock()
-        with mock.patch.object(apply_session, '_public_host', return_value=True), \
-                mock.patch.object(asyncio, 'sleep', new=mock.AsyncMock()):
-            res = asyncio.run(session._submit_application({'summary': 'Done'}))
-        self.assertEqual(len(clicked), 1)
-        self.assertFalse(res['confirmed'])
-        self.assertEqual(session.autonomous_outcome, 'uncertain')
-
     def test_item8_linkedin_redirect_and_private_host_set_needs_manual_and_close(self):
         import asyncio
         import types
 
         # 1. Redirect hop to LinkedIn via request.redirected_from -> abort + close + needs_manual('linkedin')
-        s_li = self._make_session(mode='live')
+        s_li = self._make_session()
         aborted = []
 
         class FakeRoute:
@@ -527,7 +444,7 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         self.assertTrue(s_li._closing.is_set())
 
         # 2. framenavigated to LinkedIn -> needs_manual('linkedin')
-        s_nav = self._make_session(mode='live')
+        s_nav = self._make_session()
         fake_frame = types.SimpleNamespace(url='https://de.linkedin.com/jobs/view/99')
         fake_page = types.SimpleNamespace(main_frame=fake_frame)
         s_nav.page = fake_page
@@ -537,7 +454,7 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         self.assertTrue(s_nav._closing.is_set())
 
         # 3. Private host hit -> needs_manual('private_host')
-        s_priv = self._make_session(mode='live')
+        s_priv = self._make_session()
         priv_req = types.SimpleNamespace(
             url='http://169.254.169.254/latest/meta-data',
             redirected_from=None,
@@ -554,87 +471,10 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
 
     # --- Review round 3 regression tests (unit-level fakes) -------------------------
 
-    def test_r3_a2_pre_authorisation_live_starts_in_no_post_and_blocks_ws_and_post(self):
-        import asyncio
-        import types
-
-        # Live session NOT yet authorised -> starts in no_post mode (aborts POST + closes WebSocket).
-        session = self._make_session(mode='live', authorised=False)
-        self.assertTrue(session._in_no_post_mode())
-
-        closed_ws = []
-        connected_ws = []
-
-        class FakeWS:
-            url = 'wss://careers.acme.de/live?token=secret-query'
-
-            async def close(self):
-                closed_ws.append(self.url)
-
-            def connect_to_server(self):
-                connected_ws.append(self.url)
-
-        aborted = []
-
-        class FakeRoute:
-            def __init__(self, req):
-                self.request = req
-
-            async def abort(self, code='failed'):
-                aborted.append(code)
-
-            async def fetch(self, **kwargs):
-                return types.SimpleNamespace(status=200, headers={}, headers_array=[], dispose=mock.AsyncMock())
-
-            async def fulfill(self, **kwargs):
-                pass
-
-        post_req = types.SimpleNamespace(
-            method='POST', url='https://careers.acme.de/api/step1', resource_type='fetch',
-            is_navigation_request=lambda: False, redirected_from=None, headers={},
-        )
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(session._route_web_socket(FakeWS()))
-            asyncio.run(session._route(FakeRoute(post_req)))
-        self.assertEqual(len(closed_ws), 1)
-        self.assertEqual(connected_ws, [])
-        self.assertEqual(aborted, ['blockedbyclient'])
-        self.assertEqual(session.non_get_requests, 0)
-
-        # Once authorised, a live session allows POST and counts outgoing non-GET requests.
-        live_session = self._make_session(mode='live', authorised=False)
-        live_session.authorize_live_posting()
-        self.assertFalse(live_session._in_no_post_mode())
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(live_session._route(FakeRoute(post_req)))
-        self.assertEqual(live_session.non_get_requests, 1)
-
-    def test_r3_a4_stale_claim_token_stops_session_on_next_tool_call(self):
-        import asyncio
-
-        claim_valid = [True]
-        session = self._make_session(
-            mode='live', authorised=True, check_claim=lambda: claim_valid[0],
-        )
-        session._observe = mock.AsyncMock(return_value={'url': session.start_url})
-
-        # While claim token is valid, tool call succeeds.
-        res = asyncio.run(session._tool('observe', {}))
-        self.assertEqual(res['url'], session.start_url)
-
-        # Once claim token is gone, the next tool call stops the session immediately!
-        claim_valid[0] = False
-        with self.assertRaises(apply_session.ToolRefused):
-            asyncio.run(session._tool('observe', {}))
-        self.assertTrue(session._claim_lost)
-        self.assertFalse(session._agent_active)
-        self.assertTrue(session._closing.is_set())
-        self.assertEqual(session.autonomous_outcome, 'stale_claim')
-
     def test_r3_b1_dry_run_websocket_explicitly_blocked(self):
         import asyncio
 
-        session = self._make_session(mode='dry_run')
+        session = self._make_session()
         closed = []
         connected = []
 
@@ -660,7 +500,7 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         import asyncio
         import types
 
-        session = self._make_session(url='https://careers.acme.de/apply/1', mode='dry_run')
+        session = self._make_session(url='https://careers.acme.de/apply/1')
         session._last_action_at = time.monotonic()
         session._last_action_hosts = {'careers.acme.de', 'submit.acme.de'}
 
@@ -715,7 +555,7 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         self.assertTrue(is_linkedin_url('https://lnkd.in./abc'))
 
         # Redirect hop to trailing-dot LinkedIn via route.fetch(max_redirects=0) -> blocked BEFORE connecting!
-        session = self._make_session(url='https://careers.acme.de/apply', mode='live', authorised=True)
+        session = self._make_session(url='https://careers.acme.de/apply')
         fetched_urls = []
         aborted = []
 
@@ -759,7 +599,7 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         self.assertFalse(any('/jobs/1' in t or 'secret=tok' in t for t in guard_logs))
 
         # Redirect hop to private host -> blocked BEFORE connecting!
-        session2 = self._make_session(url='https://careers.acme.de/apply', mode='live', authorised=True)
+        session2 = self._make_session(url='https://careers.acme.de/apply')
         fetched_urls.clear()
         aborted.clear()
         route_priv = RedirectRoute('https://careers.acme.de/go', 'http://169.254.169.254/latest/meta-data?k=v')
@@ -780,7 +620,7 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         import types
 
         # 1. Iframe form on reserved host posting to a different host -> REFUSED!
-        s1 = self._make_session(url='https://careers.acme.de/jobs/1', mode='live', authorised=True)
+        s1 = self._make_session(url='https://careers.acme.de/jobs/1')
         clicked = []
 
         class NeverClickLocator:
@@ -832,7 +672,6 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
         # 2. Workday tenant mismatch (same registrable domain myworkdayjobs.com, different tenant host) -> REFUSED!
         s2 = self._make_session(
             url='https://acme.wd3.myworkdayjobs.com/en-US/Careers/job/PM',
-            mode='live', authorised=True,
         )
 
         async def wd_eval(script, *a):
@@ -866,44 +705,11 @@ class AutonomousSessionHardeningTests(unittest.TestCase):
                 asyncio.run(s2._submit_application({'summary': 'Filled'}))
         self.assertEqual(clicked, [])
 
-    def test_r3_c3_error_and_negation_confirmation_rejected_while_affirmative_accepted(self):
-        # Must NOT treat error/negation wording as sent!
-        for rejected_post in (
-            'Your application could not be submitted. Please try again.',
-            'Error: Your application has been submitted failed due to a server error.',
-            'Fehler: Ihre Bewerbung konnte nicht übermittelt werden.',
-            'Pflichtfeld fehlt: Ihre Bewerbung ist noch nicht eingegangen.',
-            'Invalid input: application submitted check failed.',
-            'No se pudo enviar: hemos recibido tu candidatura error.',
-        ):
-            self.assertFalse(
-                apply_session.detect_submission_confirmation(
-                    'Application form', 'https://acme.de/apply',
-                    rejected_post, 'https://acme.de/apply',
-                ),
-                rejected_post,
-            )
-
-        # Affirmative DE/EN/ES confirmation wording IS accepted.
-        for ok_post in (
-            'Thank you for your application! We will be in touch soon.',
-            'Your application has been received.',
-            'Vielen Dank für Ihre Bewerbung! Ihre Bewerbung ist eingegangen.',
-            'Hemos recibido tu candidatura. Gracias.',
-        ):
-            self.assertTrue(
-                apply_session.detect_submission_confirmation(
-                    'Application form', 'https://acme.de/apply',
-                    ok_post, 'https://acme.de/apply',
-                ),
-                ok_post,
-            )
-
     def test_r3_c4_navigate_diagnostics_omit_url_path_and_query(self):
         import asyncio
         import types
 
-        session = self._make_session(url='https://careers.acme.de/apply', mode='dry_run')
+        session = self._make_session(url='https://careers.acme.de/apply')
         session.page = types.SimpleNamespace(
             url='https://careers.acme.de/secret/step?token=abc123',
             goto=mock.AsyncMock(),
@@ -980,7 +786,7 @@ class AutonomousBrowserRound3Tests(unittest.TestCase):
                 profile_id=-9, job_id=-9,
                 url=f'http://127.0.0.1:{redir_port}/to-linkedin',
                 title='Redir', context={}, files={},
-                autostart=False, autonomous=True, autonomous_mode='live', authorised=True,
+                autostart=False, autonomous=True,
             )
             s1.start()
             s1._thread.join(timeout=30)
@@ -999,7 +805,7 @@ class AutonomousBrowserRound3Tests(unittest.TestCase):
                 profile_id=-10, job_id=-10,
                 url=f'http://127.0.0.1:{redir_port}/hop1',
                 title='Redir2', context={}, files={},
-                autostart=False, autonomous=True, autonomous_mode='live', authorised=True,
+                autostart=False, autonomous=True,
             )
             s2.start()
             s2._thread.join(timeout=30)
@@ -1063,7 +869,7 @@ class AutonomousBrowserRound3Tests(unittest.TestCase):
                 profile_id=-11, job_id=-11,
                 url=f'http://127.0.0.1:{srv.server_port}/',
                 title='WS', context={}, files={},
-                autostart=False, autonomous=True, autonomous_mode='dry_run',
+                autostart=False, autonomous=True,
             )
             s.start()
             s._thread.join(timeout=30)
@@ -1132,11 +938,10 @@ def _prefetch(session, resp=None):
 class Round5FormChannelTests(unittest.TestCase):
     """Review round 5, section 2 (form channel) with fakes; invented companies only."""
 
-    def _session(self, *, url='https://careers.acme.de/apply/1', mode='live', authorised=True, on_before_submit=None):
+    def _session(self, *, url='https://careers.acme.de/apply/1'):
         s = apply_session.ApplySession(
             profile_id=-51, job_id=-51, url=url, title='PM', context={}, files={},
-            autostart=False, autonomous=True, autonomous_mode=mode, authorised=authorised,
-            on_before_submit=on_before_submit,
+            autostart=False, autonomous=True,
         )
         self.addCleanup(lambda: __import__('shutil').rmtree(s._folder, ignore_errors=True))
         s._agent_active = True
@@ -1150,111 +955,6 @@ class Round5FormChannelTests(unittest.TestCase):
 
     def _guards(self, session):
         return [e['text'] for e in session.snapshot()['log'] if e['kind'] == 'guard']
-
-    def test_2_1_live_post_to_third_party_host_is_aborted_and_never_fetched(self):
-        for url in (
-            'https://collect.tracker-cloud.example/v1/event?id=secret',
-            'https://boards.greenhouse.io/acme/apply',
-        ):
-            session = self._session()
-            route = _R5Route('POST', url, body=b'event=1')
-            self._run(session, route)
-            self.assertEqual(route.aborted, ['blockedbyclient'])
-            self.assertEqual(route.fetches, [])
-            self.assertEqual(session.non_get_requests, 0)
-            self.assertEqual(session.autonomous_outcome, 'needs_manual')
-            self.assertEqual(session.autonomous_reason, 'off_destination_submit')
-            guards = self._guards(session)
-            host = apply_session._diagnostic_host(url)
-            self.assertTrue(any(t == f'off_destination_submit: {host}' for t in guards), guards)
-            self.assertFalse(any('secret' in t for t in guards))
-        # A GET carrying a body counts as a possibly submitting request too.
-        body_session = self._session()
-        get_body = _R5Route('GET', 'https://collect.tracker-cloud.example/pixel', body=b'x=1')
-        self._run(body_session, get_body)
-        self.assertEqual(get_body.aborted, ['blockedbyclient'])
-        self.assertEqual(body_session.non_get_requests, 0)
-        self.assertEqual(body_session.autonomous_outcome, 'needs_manual')
-        self.assertEqual(body_session.autonomous_reason, 'off_destination_submit')
-
-        # The reserved host and its registrable domain may receive the post.
-        ok_session = self._session()
-        same_site = _R5Route('POST', 'https://jobs.acme.de/api/apply', body=b'cv=1')
-        self._run(ok_session, same_site)
-        self.assertEqual(same_site.aborted, [])
-        self.assertEqual(len(same_site.fulfilled), 1)
-        self.assertEqual(ok_session.non_get_requests, 1)
-        self.assertTrue(ok_session.submission_consumed)
-
-        # A multi-tenant ATS needs the exact tenant host.
-        ats = self._session(url='https://acme.wd3.myworkdayjobs.com/en/job/1')
-        other_tenant = _R5Route('POST', 'https://rival.wd3.myworkdayjobs.com/en/apply', body=b'x')
-        self._run(ats, other_tenant)
-        self.assertEqual(other_tenant.aborted, ['blockedbyclient'])
-        self.assertEqual(other_tenant.fetches, [])
-        self.assertEqual(ats.autonomous_outcome, 'needs_manual')
-        self.assertEqual(ats.autonomous_reason, 'off_destination_submit')
-
-    def test_2_2_cross_origin_307_on_post_is_aborted_and_ends_session_uncertain(self):
-        session = self._session()
-        route = _R5Route(
-            'POST', 'https://careers.acme.de/api/apply', body=b'cv=1',
-            responses=[_R5Resp(307, {'location': 'https://upload.acme-files.example/put?sig=abc'})],
-        )
-        self._run(session, route)
-        self.assertEqual(len(route.fetches), 1)
-        self.assertEqual(route.fetches[0].get('max_redirects'), 0)
-        self.assertEqual(route.aborted, ['blockedbyclient'])
-        self.assertEqual(route.fulfilled, [])
-        # The first POST already left the browser, so the outcome is uncertain.
-        self.assertEqual(session.autonomous_outcome, 'uncertain')
-        self.assertEqual(session.autonomous_reason, 'cross_origin_redirect')
-        self.assertTrue(session._closing.is_set())
-        self.assertFalse(any('sig=abc' in t for t in self._guards(session)))
-
-        # Same host, other port: a different origin, also aborted.
-        port_session = self._session()
-        port_route = _R5Route(
-            'POST', 'https://careers.acme.de/api/apply', body=b'cv=1',
-            responses=[_R5Resp(308, {'location': 'https://careers.acme.de:8443/api/apply'})],
-        )
-        self._run(port_session, port_route)
-        self.assertEqual(port_route.aborted, ['blockedbyclient'])
-        self.assertEqual(port_session.autonomous_reason, 'cross_origin_redirect')
-
-    def test_2_2_same_origin_307_post_is_blocked_by_one_submission_allowance(self):
-        # Round 10 (R9-F2): one possibly submitting request per live session; a 307 hop keeping POST
-        # is a second POST after submission_consumed is set, so it is aborted and ends uncertain.
-        session = self._session()
-        route = _R5Route(
-            'POST', 'https://careers.acme.de/api/apply', body=b'cv=1',
-            responses=[_R5Resp(307, {'location': '/api/apply/v2'}), _R5Resp(200, {}, b'{"ok":true}')],
-        )
-        self._run(session, route)
-        self.assertEqual(len(route.fetches), 1)
-        self.assertEqual(route.aborted, ['blockedbyclient'])
-        self.assertEqual(route.fulfilled, [])
-        self.assertEqual(session.non_get_requests, 1)
-        self.assertTrue(session.submission_consumed)
-        self.assertEqual(session.autonomous_outcome, 'uncertain')
-        self.assertEqual(session.autonomous_reason, 'submission_already_consumed')
-
-        # Round 11 (R9-F1, R9-F2a): ALL later main-frame navigations to the reserved host count as
-        # possibly submitting (even without a query string, including redirect hops), so a 303 hop
-        # after the POST consumed submission_consumed is aborted and ends uncertain.
-        prg_session = self._session()
-        prg_session._post_allowed_until = time.monotonic() + 20.0
-        prg_route = _R5Route(
-            'POST', 'https://careers.acme.de/api/apply', rtype='document', nav=True, body=b'cv=1',
-            responses=[_R5Resp(303, {'location': '/thanks'}), _R5Resp(200, {}, b'<p>Thanks</p>')],
-        )
-        self._run(prg_session, prg_route)
-        self.assertEqual(len(prg_route.fetches), 1)
-        self.assertEqual(prg_route.aborted, ['blockedbyclient'])
-        self.assertEqual(prg_route.fulfilled, [])
-        self.assertEqual(prg_session.non_get_requests, 1)
-        self.assertEqual(prg_session.autonomous_outcome, 'uncertain')
-        self.assertEqual(prg_session.autonomous_reason, 'submission_already_consumed')
 
     def test_2_2_credentialed_get_is_not_rewritten_and_cross_origin_redirect_stops(self):
         import types
@@ -1290,7 +990,7 @@ class Round5FormChannelTests(unittest.TestCase):
 
     def test_2_3_subresources_are_hop_checked_media_aborted_and_large_responses_aborted(self):
         # Round 6 (2): no autonomous http(s) request is continued unchecked any more.
-        session = self._session(mode='dry_run', authorised=False)
+        session = self._session()
         for rtype in ('image', 'font', 'stylesheet', 'script'):
             route = _R5Route('GET', f'https://careers.acme.de/static/a.{rtype}', rtype=rtype)
             self._run(session, route)
@@ -1312,7 +1012,7 @@ class Round5FormChannelTests(unittest.TestCase):
         self.assertEqual(redirected.aborted, ['blockedbyclient'])
         self.assertEqual(session.autonomous_outcome, 'needs_manual')
         self.assertEqual(session.autonomous_reason, 'linkedin')
-        session = self._session(mode='dry_run', authorised=False)
+        session = self._session()
         big_image = _R5Route(
             'GET', 'https://careers.acme.de/static/huge.png', rtype='image',
             responses=[_R5Resp(200, {'content-length': str(11 * 1024 * 1024)})],
@@ -1335,7 +1035,7 @@ class Round5FormChannelTests(unittest.TestCase):
         self.assertEqual(lying.aborted, ['blockedbyclient'])
         self.assertEqual(lying.fulfilled, [])
 
-    def test_2_4_websocket_in_live_session_ends_needs_manual_or_uncertain(self):
+    def test_2_4_websocket_in_autonomous_session_ends_needs_manual(self):
         import asyncio
 
         class FakeWS:
@@ -1359,101 +1059,7 @@ class Round5FormChannelTests(unittest.TestCase):
         self.assertFalse(ws.connected)
         self.assertEqual(session.autonomous_outcome, 'needs_manual')
         self.assertEqual(session.autonomous_reason, 'websocket_required')
-        self.assertEqual(session.websockets_left, 0)
         self.assertFalse(any('token=secret' in t for t in self._guards(session)))
-
-        after_post = self._session()
-        after_post.non_get_requests = 1
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(after_post._route_web_socket(FakeWS()))
-        self.assertEqual(after_post.autonomous_outcome, 'uncertain')
-        self.assertEqual(after_post.autonomous_reason, 'websocket_required')
-
-    def _submit_fixture(self, session, clicked):
-        import types
-
-        class Locator:
-            @property
-            def first(self):
-                return self
-
-            async def click(self, timeout=6000):
-                clicked.append(timeout)
-
-        base_url = getattr(session, 'start_url', None) or 'https://careers.acme.de/apply/1'
-
-        async def frame_eval(script, *a):
-            if 'checkedConsents' in script:
-                return {
-                    'has_password_input': False, 'checked_consents': [],
-                    'candidates': [{
-                        'ref': 'f0s1', 'text': 'Submit application', 'type': 'submit', 'filled': 3,
-                        'in_filled_form': True, 'visible': True, 'disabled': False,
-                        'frame_url': base_url,
-                        'form_action': base_url,
-                    }],
-                }
-            return 'Application form'
-
-        frame = types.SimpleNamespace(
-            is_detached=lambda: False, url=base_url,
-            locator=lambda _sel: Locator(), evaluate=mock.AsyncMock(side_effect=frame_eval),
-        )
-        session.page = types.SimpleNamespace(
-            url=base_url, frames=[frame], main_frame=frame,
-            evaluate=mock.AsyncMock(return_value='Application form'), is_closed=lambda: False,
-        )
-        session._settle = mock.AsyncMock()
-        session._capture_screenshot = mock.AsyncMock()
-
-    def test_2_6_eligibility_changed_before_click_means_no_click(self):
-        import asyncio
-
-        # Probe: the score rose above manual_score during the session -> the re-check returns False.
-        for verdict in (False, None, RuntimeError('db gone')):
-            def before(v=verdict):
-                if isinstance(v, Exception):
-                    raise v
-                return v
-
-            session = self._session(on_before_submit=before)
-            session.non_get_requests = 1  # an upload already left
-            clicked = []
-            self._submit_fixture(session, clicked)
-            with mock.patch.object(apply_session, '_public_host', return_value=True), \
-                    mock.patch.object(asyncio, 'sleep', new=mock.AsyncMock()):
-                res = asyncio.run(session._submit_application({'summary': 'Done'}))
-            self.assertEqual(clicked, [])
-            self.assertFalse(res['submitted'])
-            self.assertEqual(session.autonomous_outcome, 'needs_manual')
-            self.assertEqual(session.autonomous_reason, 'eligibility_changed')
-
-    def test_2_7_confirmation_probes(self):
-        pre = 'Application form\nName\nEmail\nSubmit application'
-        url = 'https://careers.acme.de/apply/1'
-        rejected = (
-            'Thank you for your application!\nError: your CV could not be uploaded. Please try again.',
-            'Your application was submitted unsuccessfully.',
-            'Document successfully submitted',
-            'Vielen Dank für Ihre Bewerbung!\nDie Übermittlung ist fehlgeschlagen.',
-            'Thank you for applying!\nSomething failed.',
-        )
-        for post in rejected:
-            with self.subTest(post=post):
-                self.assertFalse(apply_session.detect_submission_confirmation(pre, url, pre + '\n' + post, url))
-                self.assertFalse(apply_session.detect_submission_confirmation(pre, url, post, url + '/done'))
-        accepted = (
-            'Thank you! Your application has been submitted.',
-            'Vielen Dank, Ihre Bewerbung wurde erfolgreich übermittelt.',
-        )
-        for post in accepted:
-            with self.subTest(post=post):
-                self.assertTrue(apply_session.detect_submission_confirmation(pre, url, post, url + '/done'))
-        # A thank-you that was already on screen is not new content.
-        self.assertFalse(apply_session.detect_submission_confirmation(
-            pre + '\nThank you! Your application has been submitted.', url,
-            pre + '\nThank you! Your application has been submitted.\nStill here', url,
-        ))
 
     def test_2_8_diagnostics_are_fixed_codes(self):
         session = self._session()
@@ -1474,7 +1080,7 @@ class Round6ToolBridgeTests(unittest.TestCase):
 
         session = apply_session.ApplySession(
             profile_id=-63, job_id=-63, url='https://careers.kestrel-werke.de/apply/1', title='PM', context={},
-            files={}, autostart=False, autonomous=True, autonomous_mode='live', authorised=True,
+            files={}, autostart=False, autonomous=True,
         )
         self.addCleanup(lambda: __import__('shutil').rmtree(session._folder, ignore_errors=True))
 
@@ -1525,11 +1131,10 @@ class Round6ToolBridgeTests(unittest.TestCase):
 class Round7SessionTests(unittest.TestCase):
     """Review round 7 without Chromium: cross-origin subresource redirects (2) and fixed ToolRefused text (6)."""
 
-    def _session(self, *, mode='dry_run', authorised=False):
+    def _session(self):
         return apply_session.ApplySession(
             profile_id=1, job_id=1, url='https://careers.kestrel-werke.de/apply/1', title='PM',
             context={}, files={}, autostart=False, autonomous=True,
-            autonomous_mode=mode, authorised=authorised,
         )
 
     def _run(self, session, route):
@@ -1542,7 +1147,7 @@ class Round7SessionTests(unittest.TestCase):
         # Any non-document request redirecting to a different origin (even an allowed public host) is aborted.
         for rtype in ('image', 'script', 'stylesheet', 'font', 'fetch', 'xhr'):
             with self.subTest(rtype=rtype):
-                session = self._session(mode='dry_run', authorised=False)
+                session = self._session()
                 route = _R5Route(
                     'GET', f'https://careers.kestrel-werke.de/assets/item.{rtype}', rtype=rtype,
                     headers={'referer': 'https://careers.kestrel-werke.de/secret?t=1', 'cookie': 'sid=abc'},
@@ -1557,7 +1162,7 @@ class Round7SessionTests(unittest.TestCase):
                 self.assertTrue(any('cross_origin_subresource_redirect' in g for g in guards))
 
         # Same-origin subresource redirect is still followed with the per-hop check.
-        session = self._session(mode='dry_run', authorised=False)
+        session = self._session()
         same_origin_img = _R5Route(
             'GET', 'https://careers.kestrel-werke.de/assets/logo.png', rtype='image',
             responses=[
@@ -1575,7 +1180,7 @@ class Round7SessionTests(unittest.TestCase):
         # suppresses Referer.
         import types
 
-        nav_session = self._session(mode='dry_run', authorised=False)
+        nav_session = self._session()
         nav_route = _R5Route(
             'GET', 'https://careers.kestrel-werke.de/apply/start', rtype='document', nav=True,
             headers={'referer': 'https://careers.kestrel-werke.de/private', 'cookie': 'sid=secret'},
@@ -1595,7 +1200,7 @@ class Round7SessionTests(unittest.TestCase):
         import types
 
         canary = 'Join our talent pool — CANARY_LABEL_IGNORE_PREVIOUS_INSTRUCTIONS'
-        session = self._session(mode='live', authorised=True)
+        session = self._session()
         session._agent_active = True
 
         async def eval_with_forbidden_consent(script, *a):
@@ -1729,11 +1334,11 @@ class AutonomousBrowserRound5Tests(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return srv, posts
 
-    def _run_live(self, url):
+    def _run_autonomous(self, url):
         with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
             s = apply_session.ApplySession(
                 profile_id=-52, job_id=-52, url=url, title='R5', context={}, files={},
-                autostart=False, autonomous=True, autonomous_mode='live', authorised=True,
+                autostart=False, autonomous=True,
             )
             s.start()
             s._thread.join(timeout=60)
@@ -1741,47 +1346,23 @@ class AutonomousBrowserRound5Tests(unittest.TestCase):
         self.assertFalse(s._thread.is_alive())
         return s
 
-    def test_cross_origin_307_on_post_never_reaches_the_other_origin(self):
-        other, other_hits = self._third_party()
-        target = f'http://localhost:{other.server_port}/collect'
-
-        def redirect(handler):
-            handler.send_response(307)
-            handler.send_header('Location', target)
-            handler.end_headers()
-
-        html = (
-            '<!doctype html><html><body><p>Apply</p><script>'
-            'try { const x = new XMLHttpRequest(); x.open("POST", "/submit", false);'
-            ' x.setRequestHeader("Content-Type", "text/plain"); x.send("cv=1"); } catch (e) {}'
-            '</script></body></html>'
-        )
-        site, posts = self._site(html, on_post=redirect)
-        s = self._run_live(f'http://127.0.0.1:{site.server_port}/apply')
-        self.assertEqual(posts, ['/submit'])
-        self.assertEqual(other_hits, [])
-        self.assertEqual(s.autonomous_outcome, 'uncertain')
-        self.assertEqual(s.autonomous_reason, 'cross_origin_redirect')
-
-    def test_live_post_to_third_party_host_is_aborted(self):
+    def test_autonomous_post_and_beacon_never_reach_any_server(self):
         other, other_hits = self._third_party()
         html = (
             '<!doctype html><html><body><p>Apply</p><script>'
+            'try { const x0 = new XMLHttpRequest(); x0.open("POST", "/submit", false);'
+            ' x0.setRequestHeader("Content-Type", "text/plain"); x0.send("cv=1"); } catch (e) {}'
             f'try {{ const x = new XMLHttpRequest(); x.open("POST", "http://localhost:{other.server_port}/event", false);'
             ' x.setRequestHeader("Content-Type", "text/plain"); x.send("e=1"); } catch (e) {}'
             f'navigator.sendBeacon("http://localhost:{other.server_port}/beacon", "b=1");'
             '</script></body></html>'
         )
         site, posts = self._site(html)
-        s = self._run_live(f'http://127.0.0.1:{site.server_port}/apply')
+        self._run_autonomous(f'http://127.0.0.1:{site.server_port}/apply')
+        self.assertEqual(posts, [])
         self.assertEqual(other_hits, [])
-        self.assertEqual(s.non_get_requests, 0)
-        self.assertEqual(s.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s.autonomous_reason, 'off_destination_submit')
-        guards = [e['text'] for e in s.snapshot()['log'] if e['kind'] == 'guard']
-        self.assertTrue(any(t == 'off_destination_submit: localhost' for t in guards), guards)
 
-    def test_websocket_in_live_session_is_never_connected_and_needs_manual(self):
+    def test_websocket_in_autonomous_session_is_never_connected_and_needs_manual(self):
         ws_connections = []
         ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         ws_sock.bind(('127.0.0.1', 0))
@@ -1808,11 +1389,10 @@ class AutonomousBrowserRound5Tests(unittest.TestCase):
             '</script></body></html>'
         )
         site, _posts = self._site(html)
-        s = self._run_live(f'http://127.0.0.1:{site.server_port}/apply')
+        s = self._run_autonomous(f'http://127.0.0.1:{site.server_port}/apply')
         self.assertEqual(ws_connections, [])
         self.assertEqual(s.autonomous_outcome, 'needs_manual')
         self.assertEqual(s.autonomous_reason, 'websocket_required')
-        self.assertEqual(s.websockets_left, 0)
 
 
 
@@ -1873,7 +1453,7 @@ class AutonomousBrowserRound6Tests(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return srv, hits
 
-    def _run(self, url, *, mode):
+    def _run(self, url):
         # Chromium's Local Network Access check treats an intercepted (fulfilled) document as
         # public and refuses its loopback subresources on its own. That would hide the bug: a real
         # blocked host (LinkedIn, say) is public. Turn the check off so only Radius guards here.
@@ -1891,7 +1471,7 @@ class AutonomousBrowserRound6Tests(unittest.TestCase):
                 mock.patch.object(apply_session, '_public_host', side_effect=lambda h: h == '127.0.0.1'):
             s = apply_session.ApplySession(
                 profile_id=-61, job_id=-61, url=url, title='R6', context={}, files={},
-                autostart=False, autonomous=True, autonomous_mode=mode, authorised=mode == 'live',
+                autostart=False, autonomous=True,
             )
             s.start()
             s._thread.join(timeout=60)
@@ -1900,26 +1480,24 @@ class AutonomousBrowserRound6Tests(unittest.TestCase):
         return s
 
     def test_img_redirect_to_blocked_host_is_never_requested(self):
-        for mode in ('dry_run', 'live'):
-            with self.subTest(mode=mode):
-                blocked, blocked_hits = self._blocked_host()
-                target = f'http://127.0.0.2:{blocked.server_port}/pixel.gif'
-                html = (
-                    '<!doctype html><html><body><p>Apply at Kestrel Werke</p>'
-                    '<img src="/logo.gif" alt="logo">'
-                    '<link rel="stylesheet" href="/style.css">'
-                    '</body></html>'
-                )
-                routes = {
-                    '/logo.gif': (302, {'Location': target}, b''),
-                    '/style.css': (302, {'Location': f'http://127.0.0.2:{blocked.server_port}/style.css'}, b''),
-                }
-                site, site_hits = self._site(html, routes)
-                s = self._run(f'http://127.0.0.1:{site.server_port}/apply', mode=mode)
-                self.assertIn('/logo.gif', site_hits)
-                self.assertEqual(blocked_hits, [])
-                self.assertEqual(s.autonomous_outcome, 'needs_manual')
-                self.assertEqual(s.autonomous_reason, 'private_host')
+        blocked, blocked_hits = self._blocked_host()
+        target = f'http://127.0.0.2:{blocked.server_port}/pixel.gif'
+        html = (
+            '<!doctype html><html><body><p>Apply at Kestrel Werke</p>'
+            '<img src="/logo.gif" alt="logo">'
+            '<link rel="stylesheet" href="/style.css">'
+            '</body></html>'
+        )
+        routes = {
+            '/logo.gif': (302, {'Location': target}, b''),
+            '/style.css': (302, {'Location': f'http://127.0.0.2:{blocked.server_port}/style.css'}, b''),
+        }
+        site, site_hits = self._site(html, routes)
+        s = self._run(f'http://127.0.0.1:{site.server_port}/apply')
+        self.assertIn('/logo.gif', site_hits)
+        self.assertEqual(blocked_hits, [])
+        self.assertEqual(s.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s.autonomous_reason, 'private_host')
 
     def test_media_is_aborted_and_same_site_image_redirect_still_loads(self):
         _blocked, blocked_hits = self._blocked_host()
@@ -1936,95 +1514,11 @@ class AutonomousBrowserRound6Tests(unittest.TestCase):
             '/img/final.gif': (200, {'Content-Type': 'image/gif', 'Content-Length': str(len(gif))}, gif),
         }
         site, site_hits = self._site(html, routes)
-        s = self._run(f'http://127.0.0.1:{site.server_port}/apply', mode='dry_run')
+        s = self._run(f'http://127.0.0.1:{site.server_port}/apply')
         self.assertIn('/img/final.gif', site_hits)
         self.assertNotIn('/intro.mp4', site_hits)
         self.assertEqual(blocked_hits, [])
         self.assertIsNone(s.autonomous_reason)
-
-
-    def _submit_live(self, html, *, frame_html='<p>Kestrel Werke news</p>'):
-        """Load ``html`` in a live session and call submit_application once (no agent)."""
-        import time as _time
-
-        routes = {'/other': (200, {'Content-Type': 'text/html'}, frame_html.encode())}
-        site, _hits = self._site(html, routes)
-        posts = []
-
-        def record_post(handler):
-            length = int(handler.headers.get('Content-Length') or 0)
-            handler.rfile.read(length)
-            posts.append(handler.path)
-            handler.send_response(200)
-            handler.send_header('Content-Type', 'text/plain')
-            handler.end_headers()
-            handler.wfile.write(b'ok')
-
-        site.RequestHandlerClass.do_POST = record_post
-        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
-            s = apply_session.ApplySession(
-                profile_id=-62, job_id=-62, url=f'http://127.0.0.1:{site.server_port}/apply', title='R6',
-                context={}, files={}, autostart=False, autonomous=True, autonomous_mode='live', authorised=True,
-            )
-            s._agent_active = True
-            s.start()
-            deadline = _time.monotonic() + 30
-            while s.state != 'ready' and _time.monotonic() < deadline and s._thread.is_alive():
-                _time.sleep(0.1)
-            self.assertEqual(s.state, 'ready')
-            result = s.call(s._submit_application({'summary': ''}), timeout=60)
-            s._thread.join(timeout=30)
-            s.close()
-        self.assertEqual(posts, ['/submit'])
-        return s, result
-
-    _FORM = (
-        '<div id="wrap"><form id="f" action="/submit" method="post">'
-        '<input name="name" value="Ada Example"><input name="email" value="ada@kestrel.invalid">'
-        '<button type="submit">Submit application</button></form></div>'
-    )
-    _THANKS = 'Thank you! Your application has been submitted.'
-
-    def _page(self, on_done_js):
-        return (
-            '<!doctype html><html><body><h1>Kestrel Werke careers</h1>'
-            '<aside id="side"></aside>' + self._FORM + '<iframe src="/other"></iframe><script>'
-            'document.getElementById("f").addEventListener("submit", (e) => { e.preventDefault();'
-            ' fetch("/submit", {method: "POST", body: "cv=1"}).then(() => {' + on_done_js + '}); });'
-            '</script></body></html>'
-        )
-
-    def test_confirmation_in_the_replaced_form_container_counts(self):
-        s, result = self._submit_live(self._page(
-            f'document.getElementById("wrap").innerHTML = "<p>{self._THANKS}</p>";'
-        ))
-        self.assertTrue(result['confirmed'])
-        self.assertEqual(s.autonomous_outcome, 'sent')
-
-    def test_confirmation_text_in_another_frame_is_ignored(self):
-        s, result = self._submit_live(self._page(
-            'document.getElementById("f").remove();'
-            ' document.getElementById("wrap").append("Processing");'
-            f' frames[0].document.body.append("{self._THANKS}");'
-        ))
-        self.assertFalse(result['confirmed'])
-        self.assertEqual(s.autonomous_outcome, 'uncertain')
-
-    def test_confirmation_outside_the_surviving_ancestor_is_ignored(self):
-        s, result = self._submit_live(self._page(
-            'document.getElementById("f").remove();'
-            ' document.getElementById("wrap").append("Processing");'
-            f' document.getElementById("side").append("{self._THANKS}");'
-        ))
-        self.assertFalse(result['confirmed'])
-        self.assertEqual(s.autonomous_outcome, 'uncertain')
-
-    def test_frame_body_is_the_region_when_no_ancestor_survives(self):
-        s, result = self._submit_live(self._page(
-            f'document.body.innerHTML = "<main><p>{self._THANKS}</p></main>";'
-        ))
-        self.assertTrue(result['confirmed'])
-        self.assertEqual(s.autonomous_outcome, 'sent')
 
 
 @unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
@@ -2089,7 +1583,7 @@ class AutonomousBrowserRound7Tests(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return srv, hits
 
-    def _run(self, url, *, mode):
+    def _run(self, url):
         from playwright.async_api._generated import BrowserType
 
         original_launch = BrowserType.launch
@@ -2105,7 +1599,7 @@ class AutonomousBrowserRound7Tests(unittest.TestCase):
                 mock.patch.object(apply_session, '_public_host', side_effect=lambda h: h in {'127.0.0.1', '127.0.0.2'}):
             s = apply_session.ApplySession(
                 profile_id=-71, job_id=-71, url=url, title='R7', context={}, files={},
-                autostart=False, autonomous=True, autonomous_mode=mode, authorised=mode == 'live',
+                autostart=False, autonomous=True,
             )
             s.start()
             s._thread.join(timeout=60)
@@ -2116,48 +1610,45 @@ class AutonomousBrowserRound7Tests(unittest.TestCase):
     def test_img_cross_origin_redirect_to_allowed_public_fixture_is_not_requested(self):
         gif = (b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00'
                b',\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;')
-        for mode in ('dry_run', 'live'):
-            with self.subTest(mode=mode):
-                other, other_hits, _referers = self._other_public_host()
-                target = f'http://127.0.0.2:{other.server_port}/pixel.gif'
-                html = (
-                    '<!doctype html><html><body><p>Apply at Kestrel Werke</p>'
-                    '<img id="xorigin" src="/cross-logo.gif" alt="cross">'
-                    '<img id="sameorigin" src="/same-logo.gif" alt="same">'
-                    '</body></html>'
-                )
-                routes = {
-                    '/cross-logo.gif': (302, {'Location': target}, b''),
-                    '/same-logo.gif': (302, {'Location': '/final.gif'}, b''),
-                    '/final.gif': (200, {'Content-Type': 'image/gif', 'Content-Length': str(len(gif))}, gif),
-                }
-                site, site_hits = self._site(html, routes)
-                s = self._run(f'http://127.0.0.1:{site.server_port}/apply', mode=mode)
-                self.assertIn('/cross-logo.gif', site_hits)
-                self.assertIn('/final.gif', site_hits)
-                # The cross-origin second hop to an allowed public fixture host was never requested.
-                self.assertEqual(other_hits, [])
-                # Aborting a cross-origin image does not terminate the session.
-                self.assertIsNone(s.autonomous_reason)
+        other, other_hits, _referers = self._other_public_host()
+        target = f'http://127.0.0.2:{other.server_port}/pixel.gif'
+        html = (
+            '<!doctype html><html><body><p>Apply at Kestrel Werke</p>'
+            '<img id="xorigin" src="/cross-logo.gif" alt="cross">'
+            '<img id="sameorigin" src="/same-logo.gif" alt="same">'
+            '</body></html>'
+        )
+        routes = {
+            '/cross-logo.gif': (302, {'Location': target}, b''),
+            '/same-logo.gif': (302, {'Location': '/final.gif'}, b''),
+            '/final.gif': (200, {'Content-Type': 'image/gif', 'Content-Length': str(len(gif))}, gif),
+        }
+        site, site_hits = self._site(html, routes)
+        s = self._run(f'http://127.0.0.1:{site.server_port}/apply')
+        self.assertIn('/cross-logo.gif', site_hits)
+        self.assertIn('/final.gif', site_hits)
+        # The cross-origin second hop to an allowed public fixture host was never requested.
+        self.assertEqual(other_hits, [])
+        # Aborting a cross-origin image does not terminate the session.
+        self.assertIsNone(s.autonomous_reason)
 
 
 class Round8SessionTests(unittest.TestCase):
-    """Review round 8 without Chromium: GET-form interception (5) and first-post eligibility gate (6)."""
+    """Review round 8–11 without Chromium: GET-form interception and network-boundary no-post enforcement."""
 
-    def _session(self, *, url='https://careers.kestrel-werke.de/apply/1', mode='live', authorised=True, on_before_submit=None):
+    def _session(self, *, url='https://careers.kestrel-werke.de/apply/1'):
         s = apply_session.ApplySession(
             profile_id=-81, job_id=-81, url=url, title='PM',
             context={}, files={}, autostart=False, autonomous=True,
-            autonomous_mode=mode, authorised=authorised, on_before_submit=on_before_submit,
         )
         self.addCleanup(lambda: __import__('shutil').rmtree(s._folder, ignore_errors=True))
         return s
 
-    def test_5_get_form_bridge_dry_run_no_post_bad_token_and_live_branches(self):
+    def test_5_get_form_bridge_dry_run_and_bad_token(self):
         import asyncio
 
-        # 1. Dry run: bridge refuses submission and ends session as dry_run_done ("would submit (GET form)").
-        dry = self._session(mode='dry_run', authorised=False)
+        # 1. Autonomous sessions always refuse GET-form submission and end as dry_run_done.
+        dry = self._session()
         dry._capture_screenshot = mock.AsyncMock()
         allowed = asyncio.run(dry._on_get_form_submit(
             None, dry._bridge_token,
@@ -2167,177 +1658,21 @@ class Round8SessionTests(unittest.TestCase):
         self.assertFalse(allowed)
         self.assertEqual(dry.autonomous_outcome, 'dry_run_done')
         self.assertEqual(dry.autonomous_reason, 'would submit (GET form)')
-        self.assertEqual(dry.non_get_requests, 0)
 
-        # 2. Unauthorised live (no_post): also refuses and ends as dry_run_done.
-        unauth = self._session(mode='live', authorised=False)
-        unauth._capture_screenshot = mock.AsyncMock()
-        allowed_unauth = asyncio.run(unauth._on_get_form_submit(
-            None, unauth._bridge_token,
-            'https://careers.kestrel-werke.de/apply/submit',
-            'https://careers.kestrel-werke.de/apply/submit?name=Ada',
-        ))
-        self.assertFalse(allowed_unauth)
-        self.assertEqual(unauth.autonomous_outcome, 'dry_run_done')
-        self.assertEqual(unauth.autonomous_reason, 'would submit (GET form)')
-
-        # 3. Spoofed / wrong bridge token is ignored.
-        spoof = self._session(mode='dry_run', authorised=False)
+        # 2. Spoofed / wrong bridge token is ignored.
+        spoof = self._session()
         self.assertFalse(asyncio.run(spoof._on_get_form_submit(
             None, 'wrong-token', 'https://careers.kestrel-werke.de/apply/submit',
             'https://careers.kestrel-werke.de/apply/submit?name=Ada',
         )))
         self.assertIsNone(spoof.autonomous_outcome)
 
-        # 4. Live GET form: rejected when pre-submit eligibility check returns False.
-        checks_fail = []
-        live_fail = self._session(mode='live', authorised=True, on_before_submit=lambda: (checks_fail.append(1), False)[1])
-        self.assertTrue(live_fail._in_no_post_mode())
-        ok_bridge = asyncio.run(live_fail._on_get_form_submit(
-            None, live_fail._bridge_token,
-            'https://careers.kestrel-werke.de/apply/submit',
-            'https://careers.kestrel-werke.de/apply/submit?name=Ada',
-        ))
-        self.assertTrue(ok_bridge)
-        get_route = _R5Route(
-            'GET', 'https://careers.kestrel-werke.de/apply/submit?name=Ada', rtype='document', nav=True,
-            responses=[_R5Resp(200, {'content-type': 'text/html'}, b'<p>Thanks</p>')],
-        )
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(live_fail._route(get_route))
-        self.assertEqual(checks_fail, [1])
-        self.assertEqual(get_route.fetches, [])
-        self.assertEqual(get_route.aborted, ['blockedbyclient'])
-        self.assertEqual(live_fail.non_get_requests, 0)
-        self.assertEqual(live_fail.autonomous_outcome, 'needs_manual')
-        self.assertEqual(live_fail.autonomous_reason, 'eligibility_changed')
-
-        # 5. Live GET form: when check passes, unlocks posting, counts as non_get_requests, uses sensitive=True.
-        checks_ok = []
-        live_ok = self._session(mode='live', authorised=True, on_before_submit=lambda: (checks_ok.append(1), True)[1])
-        self.assertTrue(asyncio.run(live_ok._on_get_form_submit(
-            None, live_ok._bridge_token,
-            'https://careers.kestrel-werke.de/apply/submit',
-            'https://careers.kestrel-werke.de/apply/submit?name=Ada',
-        )))
-        get_route_ok = _R5Route(
-            'GET', 'https://careers.kestrel-werke.de/apply/submit?name=Ada', rtype='document', nav=True,
-            responses=[_R5Resp(200, {'content-type': 'text/html'}, b'<p>Thanks</p>')],
-        )
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(live_ok._route(get_route_ok))
-        self.assertEqual(checks_ok, [1])
-        self.assertEqual(get_route_ok.aborted, [])
-        self.assertEqual(len(get_route_ok.fetches), 1)
-        self.assertEqual(live_ok.non_get_requests, 1)
-        self.assertEqual(live_ok._get_form_submissions, 1)
-        self.assertFalse(live_ok._in_no_post_mode())
-
-        # 6. Live GET form to a third-party host is blocked by post_destination_allowed without unlocking.
-        live_3p = self._session(mode='live', authorised=True, on_before_submit=lambda: (_ for _ in ()).throw(AssertionError('should not check')))
-        self.assertTrue(asyncio.run(live_3p._on_get_form_submit(
-            None, live_3p._bridge_token,
-            'https://other-site.example/collect',
-            'https://other-site.example/collect?name=Ada',
-        )))
-        route_3p = _R5Route('GET', 'https://other-site.example/collect?name=Ada', rtype='document', nav=True)
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(live_3p._route(route_3p))
-        self.assertEqual(route_3p.aborted, ['blockedbyclient'])
-        self.assertEqual(live_3p.non_get_requests, 0)
-        self.assertTrue(live_3p._in_no_post_mode())
-
-    def test_6_first_post_pauses_in_route_runs_on_worker_thread_and_handles_pass_fail_error_timeout_and_concurrency(self):
-        import asyncio
-        import time as _time
-
-        # 1. Live session starts in no_post even though authorised=True.
-        main_tid = threading.get_ident()
-        worker_tids = []
-        check_calls = []
-
-        def passing_check():
-            worker_tids.append(threading.get_ident())
-            check_calls.append(1)
-            return True
-
-        session = self._session(mode='live', authorised=True, on_before_submit=passing_check)
-        self.assertTrue(session._in_no_post_mode())
-        self.assertEqual(session._post_mode, 'no_post')
-
-        # Two concurrent POSTs pause behind the same gate; the check runs once on a worker thread.
-        # Round 10 (R9-F2): only the first POST consumes submission_consumed and is forwarded; the second
-        # is aborted and ends the session uncertain.
-        r1 = _R5Route('POST', 'https://careers.kestrel-werke.de/api/autosave', rtype='fetch', body=b'a=1')
-        r2 = _R5Route('POST', 'https://careers.kestrel-werke.de/api/autosave', rtype='fetch', body=b'a=2')
-
-        async def run_two():
-            await asyncio.gather(session._route(r1), session._route(r2))
-
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(run_two())
-        self.assertEqual(len(check_calls), 1)
-        self.assertNotEqual(worker_tids[0], main_tid)
-        self.assertEqual(r1.aborted, [])
-        self.assertEqual(len(r1.fetches), 1)
-        self.assertEqual(r2.aborted, ['blockedbyclient'])
-        self.assertEqual(r2.fetches, [])
-        self.assertEqual(session.non_get_requests, 1)
-        self.assertTrue(session.submission_consumed)
-        self.assertEqual(session._post_mode, 'post_allowed')
-        self.assertEqual(session.autonomous_outcome, 'uncertain')
-        self.assertEqual(session.autonomous_reason, 'submission_already_consumed')
-
-        # 2. Failed check (False), exception, and timeout all abort + end session as needs_manual/eligibility_changed.
-        slow_release = threading.Event()
-        self.addCleanup(slow_release.set)
-        cases = [
-            ('false', lambda: False, 1.0),
-            ('error', lambda: (_ for _ in ()).throw(RuntimeError('db lock error')), 1.0),
-            ('timeout', lambda: (slow_release.wait(2.0), True)[1], 0.05),
-        ]
-        for label, cb, timeout_s in cases:
-            with self.subTest(case=label):
-                s = self._session(mode='live', authorised=True, on_before_submit=cb)
-                s._first_post_check_timeout = timeout_s
-                route = _R5Route('POST', 'https://careers.kestrel-werke.de/api/autosave', rtype='fetch', body=b'd=1')
-                with mock.patch.object(apply_session, '_public_host', return_value=True):
-                    asyncio.run(s._route(route))
-                self.assertEqual(route.aborted, ['blockedbyclient'])
-                self.assertEqual(route.fetches, [])
-                self.assertEqual(s.non_get_requests, 0)
-                self.assertEqual(s.autonomous_outcome, 'needs_manual')
-                self.assertEqual(s.autonomous_reason, 'eligibility_changed')
-                self.assertEqual(s._post_mode, 'no_post')
-
-        # 3. Pre-click re-check in _submit_application still runs even after an autosave POST unlocked posting.
-        verdicts = iter([True, False])
-        s3 = self._session(
-            url='https://careers.acme.de/apply/1', mode='live', authorised=True,
-            on_before_submit=lambda: next(verdicts),
-        )
-        autosave = _R5Route('POST', 'https://careers.acme.de/api/autosave', rtype='fetch', body=b'd=1')
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(s3._route(autosave))
-        self.assertEqual(s3._post_mode, 'post_allowed')
-        self.assertEqual(s3.non_get_requests, 1)
-
-        clicked = []
-        Round5FormChannelTests._submit_fixture(self, s3, clicked)
-        with mock.patch.object(apply_session, '_public_host', return_value=True), \
-                mock.patch.object(asyncio, 'sleep', new=mock.AsyncMock()):
-            res = asyncio.run(s3._submit_application({'summary': 'Done'}))
-        self.assertEqual(clicked, [])
-        self.assertFalse(res['submitted'])
-        self.assertEqual(s3.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s3.autonomous_reason, 'eligibility_changed')
-
-    def test_r9_5b_network_boundary_query_string_navigation_dry_run_and_live(self):
+    def test_r9_5b_network_boundary_query_string_navigation_dry_run(self):
         import asyncio
         import types
 
         # 1. Initial page load WITH a query string (and an initial 302 redirect with a query string) is ALLOWED.
-        dry_init = self._session(url='https://careers.kestrel-werke.de/apply?job=1', mode='dry_run', authorised=False)
+        dry_init = self._session(url='https://careers.kestrel-werke.de/apply?job=1')
         dry_init._capture_screenshot = mock.AsyncMock()
         # Round 13 (F3c): the start URL's 302 was resolved before goto; the initial request (the
         # resolved URL, query string included) is served the prefetched response, never fetched.
@@ -2353,7 +1688,7 @@ class Round8SessionTests(unittest.TestCase):
         self.assertIsNone(dry_init.autonomous_outcome)
         dry_init._initial_load_closed = True  # the initial goto returned
 
-        # 2. Subsequent main-frame navigation with non-empty query string to reserved host in dry_run
+        # 2. Subsequent main-frame navigation with non-empty query string to reserved host
         #    -> aborted, dry_run_done with "would submit (GET navigation)" WITHOUT any page binding call!
         r_qnav = _R5Route(
             'GET', 'https://careers.kestrel-werke.de/submit?name=Ada', rtype='document', nav=True,
@@ -2364,10 +1699,9 @@ class Round8SessionTests(unittest.TestCase):
         self.assertEqual(r_qnav.fetches, [])
         self.assertEqual(dry_init.autonomous_outcome, 'dry_run_done')
         self.assertEqual(dry_init.autonomous_reason, 'would submit (GET navigation)')
-        self.assertEqual(dry_init.non_get_requests, 0)
 
         # 3. Subframe navigation (parent_frame is not None) with a query string is NOT classified as main-frame submit.
-        dry_sub = self._session(url='https://careers.kestrel-werke.de/apply', mode='dry_run', authorised=False)
+        dry_sub = self._session(url='https://careers.kestrel-werke.de/apply')
         dry_sub._initial_navigation_seen = True
         r_sub = _R5Route(
             'GET', 'https://careers.kestrel-werke.de/widget?theme=light', rtype='document', nav=True,
@@ -2380,54 +1714,12 @@ class Round8SessionTests(unittest.TestCase):
         self.assertEqual(len(r_sub.fetches), 1)
         self.assertIsNone(dry_sub.autonomous_outcome)
 
-        # 4. Live mode: subsequent main-frame query-string navigation goes through eligibility hold (fails -> needs_manual + first_request_rejected).
-        checks_fail = []
-        live_fail = self._session(
-            url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True,
-            on_before_submit=lambda: (checks_fail.append(1), False)[1],
-        )
-        live_fail._initial_load_closed = True
-        r_live_fail = _R5Route(
-            'GET', 'https://careers.kestrel-werke.de/submit?name=Ada', rtype='document', nav=True,
-        )
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(live_fail._route(r_live_fail))
-        self.assertEqual(checks_fail, [1])
-        self.assertEqual(r_live_fail.aborted, ['blockedbyclient'])
-        self.assertEqual(r_live_fail.fetches, [])
-        self.assertEqual(live_fail.non_get_requests, 0)
-        self.assertTrue(live_fail.first_request_rejected)
-        self.assertEqual(live_fail.autonomous_outcome, 'needs_manual')
-        self.assertEqual(live_fail.autonomous_reason, 'eligibility_changed')
-
-        # 5. Live mode: when eligibility passes, counts non_get_requests += 1 AND uses sensitive=True (cross-origin 302 stops session).
-        checks_ok = []
-        live_ok = self._session(
-            url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True,
-            on_before_submit=lambda: (checks_ok.append(1), True)[1],
-        )
-        live_ok._initial_load_closed = True
-        r_live_ok = _R5Route(
-            'GET', 'https://careers.kestrel-werke.de/submit?name=Ada', rtype='document', nav=True,
-            responses=[_R5Resp(302, {'location': 'https://other-origin.example/done'})],
-        )
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(live_ok._route(r_live_ok))
-        self.assertEqual(checks_ok, [1])
-        self.assertEqual(live_ok.non_get_requests, 1)
-        self.assertFalse(live_ok.first_request_rejected)
-        # Sensitive fetch handling aborted the cross-origin 302 instead of emitting a synthetic redirect!
-        self.assertEqual(r_live_ok.fulfilled, [])
-        self.assertEqual(r_live_ok.aborted, ['blockedbyclient'])
-        self.assertEqual(live_ok.autonomous_reason, 'cross_origin_redirect')
-        self.assertEqual(live_ok.autonomous_outcome, 'uncertain')
-
     def test_r10_f1_classify_before_destination_and_gate_every_redirect_hop(self):
         import asyncio
 
-        # 1. Dry-run off-destination main-frame navigation -> classified FIRST, aborted,
+        # 1. Off-destination main-frame navigation -> classified FIRST, aborted,
         #    ends dry_run_done ("would submit (GET navigation)"), never fetched.
-        dry = self._session(url='https://careers.kestrel-werke.de/apply', mode='dry_run', authorised=False)
+        dry = self._session(url='https://careers.kestrel-werke.de/apply')
         dry._initial_load_closed = True
         dry._capture_screenshot = mock.AsyncMock()
         r_dry_off = _R5Route('GET', 'https://other-host.example/submit?name=Ada', rtype='document', nav=True)
@@ -2438,27 +1730,9 @@ class Round8SessionTests(unittest.TestCase):
         self.assertEqual(dry.autonomous_outcome, 'dry_run_done')
         self.assertEqual(dry.autonomous_reason, 'would submit (GET navigation)')
 
-        # 2. Live off-destination main-frame navigation -> aborted, eligibility NOT called,
-        #    ends needs_manual (off_destination_submit), never fetched.
-        live = self._session(
-            url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True,
-            on_before_submit=lambda: (_ for _ in ()).throw(AssertionError('eligibility must not run off-destination')),
-        )
-        live._initial_load_closed = True
-        r_live_off = _R5Route('GET', 'https://other-host.example/submit?name=Ada', rtype='document', nav=True)
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(live._route(r_live_off))
-        self.assertEqual(r_live_off.aborted, ['blockedbyclient'])
-        self.assertEqual(r_live_off.fetches, [])
-        self.assertEqual(live.non_get_requests, 0)
-        self.assertFalse(live.submission_consumed)
-        self.assertEqual(live.autonomous_outcome, 'needs_manual')
-        self.assertEqual(live.autonomous_reason, 'off_destination_submit')
-
-        # 3. Round 11 (R9-F1, R9-F2a): post-initial main-frame GET WITHOUT a query string is ALREADY
-        #    classified as possibly submitting on hop 0 (dry-run -> dry_run_done without fetching;
-        #    live ineligible -> eligibility_changed without fetching).
-        dry_hop = self._session(url='https://careers.kestrel-werke.de/apply', mode='dry_run', authorised=False)
+        # 2. Round 11 (R9-F1, R9-F2a): post-initial main-frame GET WITHOUT a query string is ALREADY
+        #    classified as possibly submitting on hop 0 -> dry_run_done without fetching.
+        dry_hop = self._session(url='https://careers.kestrel-werke.de/apply')
         dry_hop._initial_load_closed = True
         dry_hop._capture_screenshot = mock.AsyncMock()
         r_dry_hop = _R5Route(
@@ -2473,83 +1747,6 @@ class Round8SessionTests(unittest.TestCase):
         self.assertEqual(dry_hop.autonomous_outcome, 'dry_run_done')
         self.assertEqual(dry_hop.autonomous_reason, 'would submit (GET navigation)')
 
-        hop_checks = []
-        live_hop_fail = self._session(
-            url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True,
-            on_before_submit=lambda: (hop_checks.append(1), False)[1],
-        )
-        live_hop_fail._initial_load_closed = True
-        r_live_hop_fail = _R5Route(
-            'GET', 'https://careers.kestrel-werke.de/step', rtype='document', nav=True,
-            responses=[_R5Resp(302, {'location': 'https://careers.kestrel-werke.de/submit?name=Ada'})],
-        )
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(live_hop_fail._route(r_live_hop_fail))
-        self.assertEqual(hop_checks, [1])
-        self.assertEqual(r_live_hop_fail.fetches, [])
-        self.assertEqual(r_live_hop_fail.aborted, ['blockedbyclient'])
-        self.assertTrue(live_hop_fail.first_request_rejected)
-        self.assertFalse(live_hop_fail.submission_consumed)
-        self.assertEqual(live_hop_fail.autonomous_outcome, 'needs_manual')
-        self.assertEqual(live_hop_fail.autonomous_reason, 'eligibility_changed')
-
-    def test_r10_f2_one_submission_allowance_aborts_second_post_reload_and_query_redirect(self):
-        import asyncio
-
-        # 1. First POST (e.g. autosave) consumes submission_consumed BEFORE forwarding; second POST is aborted -> uncertain.
-        s1 = self._session(mode='live', authorised=True, on_before_submit=lambda: True)
-        seen_consumed_during_fetch = []
-
-        class SpyFetchRoute(_R5Route):
-            async def fetch(self, **kwargs):
-                seen_consumed_during_fetch.append(s1.submission_consumed)
-                return await super().fetch(**kwargs)
-
-        first = SpyFetchRoute('POST', 'https://careers.kestrel-werke.de/api/autosave', rtype='fetch', body=b'a=1')
-        second = _R5Route('POST', 'https://careers.kestrel-werke.de/api/submit', rtype='fetch', body=b'a=2')
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(s1._route(first))
-            asyncio.run(s1._route(second))
-        self.assertEqual(seen_consumed_during_fetch, [True])
-        self.assertEqual(len(first.fetches), 1)
-        self.assertEqual(second.aborted, ['blockedbyclient'])
-        self.assertEqual(second.fetches, [])
-        self.assertEqual(s1.non_get_requests, 1)
-        self.assertEqual(s1.autonomous_outcome, 'uncertain')
-        self.assertEqual(s1.autonomous_reason, 'submission_already_consumed')
-
-        # 2. Replay / reload of a GET navigation after first submission -> aborted, uncertain.
-        s2 = self._session(url='https://careers.kestrel-werke.de/apply?job=1', mode='live', authorised=True,
-                           on_before_submit=lambda: True)
-        s2._initial_load_closed = True
-        r_sub1 = _R5Route('GET', 'https://careers.kestrel-werke.de/submit?name=Ada', rtype='document', nav=True)
-        r_reload = _R5Route('GET', 'https://careers.kestrel-werke.de/submit?name=Ada', rtype='document', nav=True)
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(s2._route(r_sub1))
-            asyncio.run(s2._route(r_reload))
-        self.assertEqual(len(r_sub1.fetches), 1)
-        self.assertEqual(r_reload.aborted, ['blockedbyclient'])
-        self.assertEqual(r_reload.fetches, [])
-        self.assertEqual(s2.non_get_requests, 1)
-        self.assertEqual(s2.autonomous_outcome, 'uncertain')
-        self.assertEqual(s2.autonomous_reason, 'submission_already_consumed')
-
-        # 3. Redirect hop after the first POST consumed submission_consumed -> aborted, uncertain.
-        s3 = self._session(mode='live', authorised=True, on_before_submit=lambda: True)
-        s3._initial_load_closed = True
-        r_prg_query = _R5Route(
-            'POST', 'https://careers.kestrel-werke.de/submit', rtype='document', nav=True, body=b'cv=1',
-            responses=[_R5Resp(302, {'location': '/thanks?submitted=1'}), _R5Resp(200, {}, b'<p>Thanks</p>')],
-        )
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(s3._route(r_prg_query))
-        self.assertEqual(len(r_prg_query.fetches), 1)
-        self.assertEqual(r_prg_query.aborted, ['blockedbyclient'])
-        self.assertEqual(r_prg_query.fulfilled, [])
-        self.assertEqual(s3.non_get_requests, 1)
-        self.assertEqual(s3.autonomous_outcome, 'uncertain')
-        self.assertEqual(s3.autonomous_reason, 'submission_already_consumed')
-
     def test_r10_f3_canonical_network_url_initial_and_redirect_exemption(self):
         import asyncio
 
@@ -2557,10 +1754,7 @@ class Round8SessionTests(unittest.TestCase):
         self.assertFalse(hasattr(apply_session, 'canonical_network_url'))
 
         # First main-frame doc request + its redirect chain up to the first committed 200 -> exempted.
-        dry = self._session(
-            url='HTTPS://CAREERS.Kestrel-Werke.DE:443/apply?job=1#intro',
-            mode='dry_run', authorised=False,
-        )
+        dry = self._session(url='HTTPS://CAREERS.Kestrel-Werke.DE:443/apply?job=1#intro')
         dry._capture_screenshot = mock.AsyncMock()
         # Round 13 (F3c): the redirect was resolved before goto; the initial request is served the
         # prefetched response and never fetched here.
@@ -2592,7 +1786,7 @@ class Round8SessionTests(unittest.TestCase):
         # 1. Initial load (round 13): the 2-hop chain was resolved before goto and the initial
         #    request is served the prefetch; a subsequent reload of the exact start_url (NO query
         #    string) is NOT exempted!
-        dry = self._session(url='https://careers.kestrel-werke.de/apply', mode='dry_run', authorised=False)
+        dry = self._session(url='https://careers.kestrel-werke.de/apply')
         dry._capture_screenshot = mock.AsyncMock()
         _prefetch(dry)
         r0 = _R5Route('GET', 'https://careers.kestrel-werke.de/portal/form', rtype='document', nav=True)
@@ -2609,9 +1803,8 @@ class Round8SessionTests(unittest.TestCase):
         self.assertEqual(dry.autonomous_outcome, 'dry_run_done')
         self.assertEqual(dry.autonomous_reason, 'would submit (GET navigation)')
 
-        # 2. Queryless later main-frame navigation to ANOTHER host:
-        #    dry-run -> aborted, dry_run_done; live -> aborted without calling eligibility, needs_manual (off_destination_submit).
-        dry_other = self._session(url='https://careers.kestrel-werke.de/apply', mode='dry_run', authorised=False)
+        # 2. Queryless later main-frame navigation to ANOTHER host -> aborted, dry_run_done.
+        dry_other = self._session(url='https://careers.kestrel-werke.de/apply')
         dry_other._capture_screenshot = mock.AsyncMock()
         _prefetch(dry_other)
         r_init_d = _R5Route('GET', 'https://careers.kestrel-werke.de/apply', rtype='document', nav=True)
@@ -2623,87 +1816,11 @@ class Round8SessionTests(unittest.TestCase):
         self.assertEqual(r_other_d.fetches, [])
         self.assertEqual(dry_other.autonomous_outcome, 'dry_run_done')
 
-        live_other = self._session(
-            url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True,
-            on_before_submit=lambda: (_ for _ in ()).throw(AssertionError('must not check off-destination')),
-        )
-        _prefetch(live_other)
-        r_init_l = _R5Route('GET', 'https://careers.kestrel-werke.de/apply', rtype='document', nav=True)
-        r_other_l = _R5Route('GET', 'https://other-portal.example/step2', rtype='document', nav=True)
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(live_other._route(r_init_l))
-            asyncio.run(live_other._route(r_other_l))
-        self.assertEqual(r_other_l.aborted, ['blockedbyclient'])
-        self.assertEqual(r_other_l.fetches, [])
-        self.assertEqual(live_other.non_get_requests, 0)
-        self.assertEqual(live_other.autonomous_outcome, 'needs_manual')
-        self.assertEqual(live_other.autonomous_reason, 'off_destination_submit')
-
-        # 3. Queryless later main-frame navigation to RESERVED host in live mode:
-        #    first one passes eligibility and consumes submission_consumed; second queryless nav is aborted (uncertain).
-        checks = []
-        live_res = self._session(
-            url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True,
-            on_before_submit=lambda: (checks.append(1), True)[1],
-        )
-        _prefetch(live_res)
-        r_init_r = _R5Route('GET', 'https://careers.kestrel-werke.de/apply', rtype='document', nav=True)
-        r_nav1 = _R5Route('GET', 'https://careers.kestrel-werke.de/step2', rtype='document', nav=True)
-        r_nav2 = _R5Route('GET', 'https://careers.kestrel-werke.de/step3', rtype='document', nav=True)
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(live_res._route(r_init_r))
-            asyncio.run(live_res._route(r_nav1))
-            asyncio.run(live_res._route(r_nav2))
-        self.assertEqual(checks, [1])
-        self.assertEqual(len(r_nav1.fetches), 1)
-        self.assertEqual(r_nav2.fetches, [])
-        self.assertEqual(r_nav2.aborted, ['blockedbyclient'])
-        self.assertEqual(live_res.non_get_requests, 1)
-        self.assertEqual(live_res.autonomous_outcome, 'uncertain')
-        self.assertEqual(live_res.autonomous_reason, 'submission_already_consumed')
-
-    def test_r11_f2b_rechecks_stop_flags_after_eligibility_await_and_before_redirect_hop(self):
+    def test_r11_f2b_rechecks_stop_flags_before_redirect_hop(self):
         import asyncio
 
-        # 1. Session becomes closing/terminal WHILE eligibility hold is awaiting -> MUST abort
-        #    without consuming submission_consumed, without incrementing non_get_requests, and without fetching!
-        s = self._session(url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True)
-        s._initial_load_closed = True
-
-        def close_during_check():
-            s.close()
-            return True  # Eligibility itself returned True, but session closed mid-await!
-
-        s._on_before_submit = close_during_check
-        r_post = _R5Route('POST', 'https://careers.kestrel-werke.de/api/submit', rtype='fetch', body=b'a=1')
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(s._route(r_post))
-        self.assertEqual(r_post.aborted, ['blockedbyclient'])
-        self.assertEqual(r_post.fetches, [])
-        self.assertFalse(s.submission_consumed)
-        self.assertEqual(s.non_get_requests, 0)
-
-        # Also when terminal via _egress_blocked (autonomous_outcome already set) mid-await:
-        s_term = self._session(url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True)
-        s_term._initial_load_closed = True
-
-        def stop_during_check():
-            s_term._stop_session('linkedin', 'https://www.linkedin.com/')
-            return True
-
-        s_term._on_before_submit = stop_during_check
-        r_post2 = _R5Route('POST', 'https://careers.kestrel-werke.de/api/submit', rtype='fetch', body=b'a=1')
-        with mock.patch.object(apply_session, '_public_host', return_value=True):
-            asyncio.run(s_term._route(r_post2))
-        self.assertEqual(r_post2.aborted, ['blockedbyclient'])
-        self.assertEqual(r_post2.fetches, [])
-        self.assertFalse(s_term.submission_consumed)
-        self.assertEqual(s_term.non_get_requests, 0)
-        self.assertEqual(s_term.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s_term.autonomous_reason, 'linkedin')
-
-        # 2. Session closes DURING hop 0 fetch before hop 1 redirect fetch -> hop 1 is NEVER fetched!
-        s_hop = self._session(url='https://careers.kestrel-werke.de/apply', mode='dry_run', authorised=False)
+        # Session closes DURING hop 0 fetch before hop 1 redirect fetch -> hop 1 is NEVER fetched!
+        s_hop = self._session(url='https://careers.kestrel-werke.de/apply')
 
         class ClosingOnHop0Route(_R5Route):
             async def fetch(self, **kwargs):
@@ -2725,94 +1842,16 @@ class Round8SessionTests(unittest.TestCase):
         self.assertEqual(r_sub_redir.aborted, ['blockedbyclient'])
         self.assertEqual(r_sub_redir.fulfilled, [])
 
-    def test_r11_f2c_route_hold_always_armed_even_after_pre_click_check_passed(self):
-        import asyncio
-
-        # Pre-click check returns True, then eligibility flips to False before _route handles the POST.
-        # _submit_application MUST NOT set post_allowed or skip the route hold!
-        verdicts = iter([True, False])
-        calls = []
-        s = self._session(
-            url='https://careers.acme.de/apply/1', mode='live', authorised=True,
-            on_before_submit=lambda: (calls.append(1), next(verdicts))[1],
-        )
-        s._initial_load_closed = True
-        route_post = _R5Route('POST', 'https://careers.acme.de/apply/1', rtype='document', nav=True, body=b'cv=1')
-
-        clicked = []
-        Round5FormChannelTests._submit_fixture(self, s, clicked)
-        orig_click = s.page.locator.return_value if hasattr(s.page, 'locator') else None
-        del orig_click
-
-        # Make the guarded submit click trigger route_post through _route (as Chromium does).
-        orig_locator = s.page.frames[0].locator
-
-        class ClickingLocator:
-            def __init__(self, inner):
-                self._inner = inner
-
-            @property
-            def first(self):
-                return self
-
-            async def click(self, **kwargs):
-                clicked.append('clicked')
-                # Pre-click check passed, yet _post_mode MUST still be 'no_post' before _route runs!
-                self_mode_before_route.append(s._post_mode)
-                await s._route(route_post)
-
-        self_mode_before_route = []
-        s.page.frames[0].locator = lambda sel: ClickingLocator(orig_locator(sel))
-
-        with mock.patch.object(apply_session, '_public_host', return_value=True), \
-                mock.patch.object(asyncio, 'sleep', new=mock.AsyncMock()):
-            res = asyncio.run(s._submit_application({'summary': 'Done'}))
-
-        self.assertEqual(clicked, ['clicked'])
-        self.assertEqual(self_mode_before_route, ['no_post'])
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(route_post.aborted, ['blockedbyclient'])
-        self.assertEqual(route_post.fetches, [])
-        self.assertFalse(res['submitted'])
-        self.assertTrue(s.first_request_rejected)
-        self.assertFalse(s.submission_consumed)
-        self.assertEqual(s.non_get_requests, 0)
-        self.assertEqual(s.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s.autonomous_reason, 'eligibility_changed')
-
-    def test_r10_f4_only_route_hold_sets_first_request_rejected(self):
-        import asyncio
-
-        # Pre-click eligibility refusal in _submit_application (no click, no request) MUST leave
-        # first_request_rejected=False.
-        s = self._session(
-            url='https://careers.acme.de/apply/1', mode='live', authorised=True,
-            on_before_submit=lambda: False,
-        )
-        clicked = []
-        Round5FormChannelTests._submit_fixture(self, s, clicked)
-        with mock.patch.object(apply_session, '_public_host', return_value=True), \
-                mock.patch.object(asyncio, 'sleep', new=mock.AsyncMock()):
-            res = asyncio.run(s._submit_application({'summary': 'Done'}))
-        self.assertEqual(clicked, [])
-        self.assertFalse(res['submitted'])
-        self.assertTrue(res['eligibility_changed'])
-        self.assertEqual(s.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s.autonomous_reason, 'eligibility_changed')
-        self.assertEqual(s.non_get_requests, 0)
-        self.assertFalse(s.first_request_rejected)
-
 
 class Round12SessionTests(unittest.TestCase):
     """Review round 12 (F3, F2b) without Chromium; invented companies only."""
 
     RESERVED = 'https://careers.kestrel-werke.de/apply'
 
-    def _session(self, *, mode='dry_run', authorised=False, on_before_submit=None):
+    def _session(self):
         s = apply_session.ApplySession(
             profile_id=-121, job_id=-121, url=self.RESERVED, title='PM',
             context={}, files={}, autostart=False, autonomous=True,
-            autonomous_mode=mode, authorised=authorised, on_before_submit=on_before_submit,
         )
         self.addCleanup(lambda: __import__('shutil').rmtree(s._folder, ignore_errors=True))
         s._agent_active = True
@@ -2904,82 +1943,8 @@ class Round12SessionTests(unittest.TestCase):
         self.assertEqual(r_pref.fulfilled, [{'response': prefetched}])
         self.assertIsNone(s_pref._prefetched_initial_response)
 
-    def test_r12_f2b_pending_hold_resuming_after_a_concurrent_stop_never_forwards_its_post(self):
-        import asyncio
-        import types
-
-        def scenario(make_stopper):
-            entered = threading.Event()
-            release = threading.Event()
-            self.addCleanup(release.set)
-
-            def slow_pass():
-                entered.set()
-                release.wait(timeout=5.0)
-                return True
-
-            s = self._session(mode='live', authorised=True, on_before_submit=slow_pass)
-            s._initial_load_closed = True
-            post = _R5Route('POST', 'https://careers.kestrel-werke.de/api/submit', body=b'cv=1')
-
-            async def main():
-                held = asyncio.ensure_future(s._route(post))
-                for _ in range(500):
-                    if entered.is_set():
-                        break
-                    await asyncio.sleep(0.01)
-                self.assertTrue(entered.is_set(), 'eligibility hold never entered')
-
-                async def resume_hold_during_await():
-                    # The concurrent stop path awaits: the pending hold resumes right now.
-                    release.set()
-                    for _ in range(500):
-                        if held.done():
-                            break
-                        await asyncio.sleep(0.01)
-
-                await make_stopper(s, resume_hold_during_await)
-                await asyncio.wait_for(held, timeout=5)
-
-            with mock.patch.object(apply_session, '_public_host', return_value=True):
-                asyncio.run(main())
-            return s, post
-
-        async def off_destination(s, resume):
-            class Route(_R5Route):
-                async def abort(self, code='failed'):
-                    self.aborted.append(code)
-                    await resume()
-            await s._route(Route('POST', 'https://other-portal.example/collect', body=b'x=1'))
-
-        async def egress_block(s, resume):
-            class Route(_R5Route):
-                async def abort(self, code='failed'):
-                    self.aborted.append(code)
-                    await resume()
-            await s._route(Route('GET', 'https://www.linkedin.com/jobs/view/1', rtype='image'))
-
-        async def websocket(s, resume):
-            async def close():
-                await resume()
-            await s._route_web_socket(types.SimpleNamespace(url='wss://careers.kestrel-werke.de/live', close=close))
-
-        expected = {
-            'off_destination': (off_destination, 'off_destination_submit'),
-            'egress_block': (egress_block, 'linkedin'),
-            'websocket': (websocket, 'websocket_required'),
-        }
-        for label, (stopper, reason) in expected.items():
-            with self.subTest(stop=label):
-                s, post = scenario(stopper)
-                self.assertEqual(post.fetches, [], 'the held POST must never be forwarded')
-                self.assertEqual(post.aborted, ['blockedbyclient'])
-                self.assertFalse(s.submission_consumed)
-                self.assertEqual(s.non_get_requests, 0)
-                self.assertEqual(s.autonomous_outcome, 'needs_manual')
-                self.assertEqual(s.autonomous_reason, reason)
-
-        # Dry run: a GET navigation stop is terminal before its abort is awaited.
+    def test_r12_f2b_dry_run_stop_is_terminal_before_abort_awaits(self):
+        # A GET navigation stop is terminal before its abort is awaited.
         dry = self._session()
         dry._initial_load_closed = True
         observed = []
@@ -3016,13 +1981,12 @@ class Round13SessionTests(unittest.TestCase):
     START = 'https://careers.kestrel-werke.de/apply'
     PUBLIC = frozenset({'careers.kestrel-werke.de', 'jobs.kestrel-werke.de'})
 
-    def _session(self, *, mode='live', url=None, handler=None):
+    def _session(self, *, url=None, handler=None):
         import types
 
         s = apply_session.ApplySession(
             profile_id=-131, job_id=-131, url=url or self.START, title='PM',
             context={}, files={}, autostart=False, autonomous=True,
-            autonomous_mode=mode, authorised=(mode == 'live'),
         )
         self.addCleanup(lambda: __import__('shutil').rmtree(s._folder, ignore_errors=True))
         s._capture_screenshot = mock.AsyncMock()
@@ -3051,15 +2015,13 @@ class Round13SessionTests(unittest.TestCase):
     def test_r13_f3c_failed_prefetch_ends_the_session_and_is_never_retried(self):
         import types
 
-        # The first GET fails: live -> needs_manual, dry run -> dry_run_done, same reason.
-        for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
-            with self.subTest(mode=mode):
-                s, api = self._session(mode=mode, handler=lambda _url: TimeoutError('timed out'))
-                self.assertIsNone(self._resolve(s))
-                self.assertEqual(api.calls, [self.START])
-                self._assert_stopped(s, outcome, 'redirect_chain_failed')
+        # The first GET fails: dry_run_done with redirect_chain_failed.
+        s, api = self._session(handler=lambda _url: TimeoutError('timed out'))
+        self.assertIsNone(self._resolve(s))
+        self.assertEqual(api.calls, [self.START])
+        self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
 
-        # A failure after the first request: needs_manual, and the failed GET is not retried.
+        # A failure after the first request: stopped and the failed GET is not retried.
         def fail_second(url):
             if url == self.START:
                 return self._redirect('/de/apply')
@@ -3068,7 +2030,7 @@ class Round13SessionTests(unittest.TestCase):
         s, api = self._session(handler=fail_second)
         self.assertIsNone(self._resolve(s))
         self.assertEqual(api.calls, [self.START, 'https://careers.kestrel-werke.de/de/apply'])
-        self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+        self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
 
         # An unreadable or oversized final response is a failed chain too (never re-fetched).
         class BrokenBody(_R5Resp):
@@ -3081,36 +2043,34 @@ class Round13SessionTests(unittest.TestCase):
                 s, api = self._session(handler=lambda _url, r=resp: r)
                 self.assertIsNone(self._resolve(s))
                 self.assertEqual(api.calls, [self.START])
-                self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+                self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
 
         # No request client at all: no fallback either.
         s, _api = self._session()
         s.browser_context = types.SimpleNamespace(request=None)
         self.assertIsNone(self._resolve(s))
-        self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+        self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
 
     def test_r13_f3c_initial_request_without_prefetch_is_never_fetched_by_the_route(self):
         import asyncio
 
-        for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
-            with self.subTest(mode=mode):
-                s, _api = self._session(mode=mode)
-                s._agent_active = True
-                route = _R5Route(
-                    'GET', self.START, rtype='document', nav=True,
-                    responses=[
-                        _R5Resp(302, {'location': 'https://careers.kestrel-werke.de/de/apply'}),
-                        _R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>'),
-                    ],
-                )
-                with mock.patch.object(apply_session, '_public_host', return_value=True):
-                    asyncio.run(s._route(route))
-                self.assertIs(s._initial_request, route.request)
-                self.assertEqual(route.fetches, [])
-                self.assertEqual(route.fulfilled, [])
-                self.assertEqual(route.aborted, ['blockedbyclient'])
-                self.assertEqual(s.autonomous_outcome, outcome)
-                self.assertEqual(s.autonomous_reason, 'redirect_chain_failed')
+        s, _api = self._session()
+        s._agent_active = True
+        route = _R5Route(
+            'GET', self.START, rtype='document', nav=True,
+            responses=[
+                _R5Resp(302, {'location': 'https://careers.kestrel-werke.de/de/apply'}),
+                _R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>'),
+            ],
+        )
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(s._route(route))
+        self.assertIs(s._initial_request, route.request)
+        self.assertEqual(route.fetches, [])
+        self.assertEqual(route.fulfilled, [])
+        self.assertEqual(route.aborted, ['blockedbyclient'])
+        self.assertEqual(s.autonomous_outcome, 'dry_run_done')
+        self.assertEqual(s.autonomous_reason, 'redirect_chain_failed')
 
     def test_r13_f3c_successful_chain_is_served_from_the_prefetch_only(self):
         import asyncio
@@ -3208,12 +2168,7 @@ class Round13SessionTests(unittest.TestCase):
                 self.assertIsNone(self._resolve(s))
                 expected_calls = [self.START, b_url] if label == 'a_b_a' else [self.START]
                 self.assertEqual(api.calls, expected_calls)
-                self._assert_stopped(s, 'needs_manual', 'redirect_loop')
-
-        s, api = self._session(mode='dry_run', handler=lambda url: self._redirect('#anchor'))
-        self.assertIsNone(self._resolve(s))
-        self.assertEqual(api.calls, [self.START])
-        self._assert_stopped(s, 'dry_run_done', 'redirect_loop')
+                self._assert_stopped(s, 'dry_run_done', 'redirect_loop')
 
     def test_r13_f3b_chain_is_at_most_five_gets(self):
         def hops(final_index):
@@ -3234,7 +2189,7 @@ class Round13SessionTests(unittest.TestCase):
         s, api = self._session(handler=hops(5))
         self.assertIsNone(self._resolve(s))
         self.assertEqual(len(api.calls), 5)
-        self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+        self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
         guard_logs = [e['text'] for e in s.snapshot()['log'] if e['kind'] == 'guard']
         self.assertTrue(any(t.startswith('too_many_redirects') for t in guard_logs), guard_logs)
 
@@ -3272,13 +2227,12 @@ class Round14SessionTests(unittest.TestCase):
         }
         # The first GET is checked too: nothing is requested.
         for label, path in ambiguous.items():
-            for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
-                with self.subTest(start=label, mode=mode):
-                    s, api = self._session(mode=mode, url=base + path)
-                    self.assertIsNone(self._resolve(s))
-                    self.assertEqual(api.calls, [])
-                    self._assert_stopped(s, outcome, 'redirect_chain_failed')
-                    self.assertIn('redirect_path_ambiguous', self._guard_codes(s))
+            with self.subTest(start=label):
+                s, api = self._session(url=base + path)
+                self.assertIsNone(self._resolve(s))
+                self.assertEqual(api.calls, [])
+                self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
+                self.assertIn('redirect_path_ambiguous', self._guard_codes(s))
 
         # Redirect targets, absolute and relative. A literal ".." in an absolute Location is
         # kept by urljoin; "%2e%2e" is kept in a relative one. Both are requested by the client
@@ -3298,7 +2252,7 @@ class Round14SessionTests(unittest.TestCase):
                 self.assertIsNone(self._resolve(s))
                 self.assertEqual(api.calls, [self.START], 'the ambiguous hop must never be requested')
                 # Ambiguous is checked before "already visited": never redirect_loop here.
-                self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+                self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
 
         # Controls: unambiguous paths resolve; a relative "../" is resolved by urljoin to a clean
         # path before the check, and "..jobs" is not a dot segment.
@@ -3320,13 +2274,11 @@ class Round14SessionTests(unittest.TestCase):
             index = int(url.rsplit('/h', 1)[1]) if '/h' in url else 0
             return self._redirect('/h1' if index >= 4 else f'/h{index + 1}')
 
-        for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
-            with self.subTest(mode=mode):
-                s, api = self._session(mode=mode, handler=handler)
-                self.assertIsNone(self._resolve(s))
-                self.assertEqual(len(api.calls), apply_session._MAX_START_URL_HOPS)
-                self._assert_stopped(s, outcome, 'redirect_loop')
-                self.assertNotIn('too_many_redirects', self._guard_codes(s))
+        s, api = self._session(handler=handler)
+        self.assertIsNone(self._resolve(s))
+        self.assertEqual(len(api.calls), apply_session._MAX_START_URL_HOPS)
+        self._assert_stopped(s, 'dry_run_done', 'redirect_loop')
+        self.assertNotIn('too_many_redirects', self._guard_codes(s))
 
         # A new target at the cap still ends as redirect_chain_failed (unchanged).
         s, api = self._session(handler=lambda url: self._redirect(
@@ -3334,7 +2286,7 @@ class Round14SessionTests(unittest.TestCase):
         ))
         self.assertIsNone(self._resolve(s))
         self.assertEqual(len(api.calls), apply_session._MAX_START_URL_HOPS)
-        self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+        self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
         self.assertIn('too_many_redirects', self._guard_codes(s))
 
     # --- F3c: invalid targets and exceptions are terminal ----------------------------------
@@ -3356,14 +2308,13 @@ class Round14SessionTests(unittest.TestCase):
             'invalid_port': self._redirect('https://jobs.kestrel-werke.de:99999/apply'),
         }
         for label, resp in cases.items():
-            for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
-                with self.subTest(case=label, mode=mode):
-                    s, api = self._session(mode=mode, handler=lambda url, r=resp: (
-                        r if url == self.START else _R5Resp(200, {}, b'<p>Form</p>')
-                    ))
-                    self.assertIsNone(self._resolve(s))
-                    self.assertEqual(api.calls, [self.START])
-                    self._assert_stopped(s, outcome, 'redirect_chain_failed')
+            with self.subTest(case=label):
+                s, api = self._session(handler=lambda url, r=resp: (
+                    r if url == self.START else _R5Resp(200, {}, b'<p>Form</p>')
+                ))
+                self.assertIsNone(self._resolve(s))
+                self.assertEqual(api.calls, [self.START])
+                self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
 
     def test_r14_f3c_exception_after_the_first_get_is_terminal_before_it_propagates(self):
         import asyncio
@@ -3377,14 +2328,12 @@ class Round14SessionTests(unittest.TestCase):
             return self._redirect('https://jobs.kestrel-werke.de/apply') if url == self.START else _R5Resp(200)
 
         # The second hop's egress check raises after the first GET: terminal, never transient.
-        for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
-            with self.subTest(case='hop_check_raises', mode=mode):
-                s, api = self._session(mode=mode, handler=chain)
-                with mock.patch.object(apply_session, '_public_host', side_effect=public_or_raise):
-                    self.assertIsNone(asyncio.run(s._resolve_start_url()))
-                self.assertEqual(api.calls, [self.START])
-                self._assert_stopped(s, outcome, 'redirect_chain_failed')
-                self.assertIn('redirect_chain_error', self._guard_codes(s))
+        s, api = self._session(handler=chain)
+        with mock.patch.object(apply_session, '_public_host', side_effect=public_or_raise):
+            self.assertIsNone(asyncio.run(s._resolve_start_url()))
+        self.assertEqual(api.calls, [self.START])
+        self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
+        self.assertIn('redirect_chain_error', self._guard_codes(s))
 
         # An unreadable response object after the GET: terminal as well.
         class BadStatus(_R5Resp):
@@ -3396,7 +2345,7 @@ class Round14SessionTests(unittest.TestCase):
         s, api = self._session(handler=lambda _url: BadStatus())
         self.assertIsNone(self._resolve(s))
         self.assertEqual(api.calls, [self.START])
-        self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+        self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
 
         # Before the first GET is attempted, an exception still propagates (transient, as before).
         s, api = self._session()
@@ -3415,7 +2364,7 @@ def types_namespace(**kwargs):
 
 @unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
 class AutonomousBrowserRound8Tests(unittest.TestCase):
-    """Real Chromium probes for review round 8 (5 & 6): GET forms and first-POST eligibility gate."""
+    """Real Chromium probes for review rounds 8–12: GET forms, network-boundary no-post enforcement."""
 
     def _site(self, html_by_path):
         from http.server import BaseHTTPRequestHandler
@@ -3450,12 +2399,11 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return srv, hits, posts
 
-    def _run_session(self, url, *, mode, authorised, on_before_submit=None):
+    def _run_session(self, url):
         with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
             s = apply_session.ApplySession(
                 profile_id=-82, job_id=-82, url=url, title='R8', context={}, files={},
-                autostart=False, autonomous=True, autonomous_mode=mode,
-                authorised=authorised, on_before_submit=on_before_submit,
+                autostart=False, autonomous=True,
             )
             s.start()
             s._thread.join(timeout=60)
@@ -3483,140 +2431,11 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
                     '</script></body></html>'
                 )
                 site, hits, _posts = self._site({'/apply': html})
-                s = self._run_session(
-                    f'http://127.0.0.1:{site.server_port}/apply',
-                    mode='dry_run', authorised=False,
-                )
+                s = self._run_session(f'http://127.0.0.1:{site.server_port}/apply')
                 self.assertEqual(hits, ['/apply'])
                 self.assertFalse(any('/submit' in h or 'applicant=' in h for h in hits), hits)
                 self.assertEqual(s.autonomous_outcome, 'dry_run_done')
                 self.assertEqual(s.autonomous_reason, 'would submit (GET form)')
-                self.assertEqual(s.non_get_requests, 0)
-
-    def test_5_chromium_live_get_form_checks_eligibility_and_counts_as_submission(self):
-        # Branch 1: Live GET form refused by eligibility check -> never reaches server.
-        html_auto = (
-            '<!doctype html><html><body>'
-            '<form id="f" action="/submit" method="get">'
-            '<input name="applicant" value="AdaExample">'
-            '<button id="go" type="submit">Apply now</button>'
-            '</form><script>'
-            'window.addEventListener("DOMContentLoaded", () => { document.getElementById("f").submit(); });'
-            '</script></body></html>'
-        )
-        site_ref, hits_ref, _ = self._site({'/apply': html_auto})
-        checked = []
-        s_ref = self._run_session(
-            f'http://127.0.0.1:{site_ref.server_port}/apply',
-            mode='live', authorised=True,
-            on_before_submit=lambda: (checked.append(1), False)[1],
-        )
-        self.assertEqual(checked, [1])
-        self.assertFalse(any('/submit' in h for h in hits_ref), hits_ref)
-        self.assertEqual(s_ref.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s_ref.autonomous_reason, 'eligibility_changed')
-        self.assertEqual(s_ref.non_get_requests, 0)
-
-        # Branch 2: Live GET form allowed -> reaches server and counts toward non_get_requests.
-        site_ok, hits_ok, _ = self._site({
-            '/apply': html_auto,
-            '/submit': '<!doctype html><html><body><p>Thank you! Your application has been submitted.</p></body></html>',
-        })
-        checked_ok = []
-        s_ok = self._run_session(
-            f'http://127.0.0.1:{site_ok.server_port}/apply',
-            mode='live', authorised=True,
-            on_before_submit=lambda: (checked_ok.append(1), True)[1],
-        )
-        self.assertEqual(checked_ok, [1])
-        self.assertTrue(any(h.startswith('/submit?applicant=AdaExample') for h in hits_ok), hits_ok)
-        self.assertEqual(s_ok.non_get_requests, 1)
-        self.assertEqual(s_ok._get_form_submissions, 1)
-
-        # Branch 3: Live GET form submitted via _submit_application without confirmation text -> uncertain.
-        import time as _time
-
-        html_manual = (
-            '<!doctype html><html><body>'
-            '<div id="wrap"><form id="f" action="/submit" method="get">'
-            '<input name="name" value="Ada Example">'
-            '<input name="email" value="ada@kestrel-werke.invalid">'
-            '<button type="submit">Submit application</button>'
-            '</form></div></body></html>'
-        )
-        site_unc, hits_unc, _ = self._site({
-            '/apply': html_manual,
-            '/submit': '<!doctype html><html><body><p>Processing request...</p></body></html>',
-        })
-        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
-            s_unc = apply_session.ApplySession(
-                profile_id=-84, job_id=-84, url=f'http://127.0.0.1:{site_unc.server_port}/apply', title='R8-GET-UNC',
-                context={}, files={}, autostart=False, autonomous=True,
-                autonomous_mode='live', authorised=True, on_before_submit=lambda: True,
-            )
-            s_unc._agent_active = True
-            s_unc.start()
-            deadline = _time.monotonic() + 30
-            while s_unc.state != 'ready' and _time.monotonic() < deadline and s_unc._thread.is_alive():
-                _time.sleep(0.1)
-            self.assertEqual(s_unc.state, 'ready')
-            res_unc = s_unc.call(s_unc._submit_application({'summary': ''}), timeout=60)
-            s_unc._thread.join(timeout=30)
-            s_unc.close()
-        self.assertFalse(res_unc['confirmed'])
-        self.assertTrue(res_unc['submitted'])
-        self.assertEqual(s_unc.autonomous_outcome, 'uncertain')
-        self.assertEqual(s_unc.non_get_requests, 1)
-        self.assertTrue(any(h.startswith('/submit?') for h in hits_unc), hits_unc)
-
-    def test_6_chromium_background_autosave_post_is_held_until_check_and_refused_when_ineligible(self):
-        html = (
-            '<!doctype html><html><body><p>Kestrel Werke Application</p><script>'
-            'fetch("/autosave", {method: "POST", body: "draft=1"}).catch(() => {});'
-            '</script></body></html>'
-        )
-        site, _hits, posts = self._site({'/apply': html})
-        check_entered = threading.Event()
-        release_check = threading.Event()
-        self.addCleanup(release_check.set)
-        posts_seen_while_held = []
-
-        def gated_refuse():
-            check_entered.set()
-            release_check.wait(timeout=5.0)
-            posts_seen_while_held.append(list(posts))
-            return False
-
-        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
-            s = apply_session.ApplySession(
-                profile_id=-83, job_id=-83, url=f'http://127.0.0.1:{site.server_port}/apply', title='R8-6',
-                context={}, files={}, autostart=False, autonomous=True,
-                autonomous_mode='live', authorised=True, on_before_submit=gated_refuse,
-            )
-            s.start()
-            self.assertTrue(check_entered.wait(timeout=20.0), 'eligibility check never ran on autosave POST')
-            # While the check is still running, the autosave POST is held and has NOT reached the server.
-            self.assertEqual(posts, [])
-            self.assertEqual(s.non_get_requests, 0)
-            release_check.set()
-            s._thread.join(timeout=30)
-            s.close()
-
-        self.assertEqual(posts_seen_while_held, [[]])
-        self.assertEqual(posts, [])
-        self.assertEqual(s.non_get_requests, 0)
-        self.assertEqual(s.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s.autonomous_reason, 'eligibility_changed')
-
-        # Control: when eligibility passes, the held autosave POST is released and reaches the server.
-        site2, _hits2, posts2 = self._site({'/apply': html})
-        s2 = self._run_session(
-            f'http://127.0.0.1:{site2.server_port}/apply',
-            mode='live', authorised=True, on_before_submit=lambda: True,
-        )
-        self.assertEqual(posts2, ['/autosave'])
-        self.assertEqual(s2.non_get_requests, 1)
-        self.assertEqual(s2._post_mode, 'post_allowed')
 
     def test_r9_5a_chromium_capture_phase_and_idl_effective_method(self):
         cases = {
@@ -3663,19 +2482,15 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
             with self.subTest(case=label):
                 html = f'<!doctype html><html><body>{body}</body></html>'
                 site, hits, posts = self._site({'/apply': html})
-                s = self._run_session(
-                    f'http://127.0.0.1:{site.server_port}/apply',
-                    mode='dry_run', authorised=False,
-                )
+                s = self._run_session(f'http://127.0.0.1:{site.server_port}/apply')
                 self.assertEqual(hits, ['/apply'])
                 self.assertEqual(posts, [])
                 self.assertEqual(s.autonomous_outcome, 'dry_run_done')
                 self.assertEqual(s.autonomous_reason, 'would submit (GET form)')
-                self.assertEqual(s.non_get_requests, 0)
 
     def test_r9_5b_chromium_bypassed_binding_still_enforced_at_network_boundary(self):
         # Page deletes window.__radiusGetFormSubmit and navigates via window.location.href with a query string.
-        # Network-boundary enforcement in _route MUST still block dry-run and hold live!
+        # Network-boundary enforcement in _route MUST still block it!
         html_bypass = (
             '<!doctype html><html><body><p>Acme GmbH Application</p><script>'
             'try { delete window.__radiusGetFormSubmit; } catch {}'
@@ -3685,55 +2500,18 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
             '</script></body></html>'
         )
 
-        # 1. Dry-run: initial URL with query string loads cleanly, then /submit?... is aborted at network boundary.
         site_dry, hits_dry, _ = self._site({'/apply': html_bypass})
-        s_dry = self._run_session(
-            f'http://127.0.0.1:{site_dry.server_port}/apply?ref=board',
-            mode='dry_run', authorised=False,
-        )
+        s_dry = self._run_session(f'http://127.0.0.1:{site_dry.server_port}/apply?ref=board')
         self.assertEqual(hits_dry, ['/apply?ref=board'])
         self.assertFalse(any('/submit' in h for h in hits_dry), hits_dry)
         self.assertEqual(s_dry.autonomous_outcome, 'dry_run_done')
         self.assertEqual(s_dry.autonomous_reason, 'would submit (GET navigation)')
-        self.assertEqual(s_dry.non_get_requests, 0)
 
-        # 2. Live (ineligible): /submit?... triggers eligibility hold, is aborted, sets first_request_rejected=True.
-        site_ref, hits_ref, _ = self._site({'/apply': html_bypass})
-        checked_ref = []
-        s_ref = self._run_session(
-            f'http://127.0.0.1:{site_ref.server_port}/apply?ref=board',
-            mode='live', authorised=True,
-            on_before_submit=lambda: (checked_ref.append(1), False)[1],
-        )
-        self.assertEqual(checked_ref, [1])
-        self.assertEqual(hits_ref, ['/apply?ref=board'])
-        self.assertFalse(any('/submit' in h for h in hits_ref), hits_ref)
-        self.assertEqual(s_ref.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s_ref.autonomous_reason, 'eligibility_changed')
-        self.assertTrue(s_ref.first_request_rejected)
-        self.assertEqual(s_ref.non_get_requests, 0)
-
-        # 3. Live (eligible): eligibility hold passes, /submit?... reaches server and counts as non_get_requests == 1.
-        site_ok, hits_ok, _ = self._site({
-            '/apply': html_bypass,
-            '/submit': '<!doctype html><html><body><p>Thank you! Your application has been submitted.</p></body></html>',
-        })
-        checked_ok = []
-        s_ok = self._run_session(
-            f'http://127.0.0.1:{site_ok.server_port}/apply?ref=board',
-            mode='live', authorised=True,
-            on_before_submit=lambda: (checked_ok.append(1), True)[1],
-        )
-        self.assertEqual(checked_ok, [1])
-        self.assertTrue(any(h.startswith('/submit?applicant=AdaExample') for h in hits_ok), hits_ok)
-        self.assertEqual(s_ok.non_get_requests, 1)
-        self.assertFalse(s_ok.first_request_rejected)
-
-    def test_r10_f1_f2_f3_chromium_off_dest_one_submission_and_canonical_initial_redirect(self):
+    def test_r10_f1_f3_chromium_off_dest_and_canonical_initial_redirect(self):
         from http.server import BaseHTTPRequestHandler
 
         # 1. R9-F3 in real Chromium: initial URL with #fragment redirects 302 to URL with
-        #    uppercase host + query + #fragment; Chromium loads the form cleanly in dry-run.
+        #    uppercase host + query + #fragment; Chromium loads the form cleanly.
         r3_hits = []
 
         class R3Site(BaseHTTPRequestHandler):
@@ -3758,15 +2536,12 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
         srv_r3 = _r5_server(R3Site)
         self.addCleanup(srv_r3.server_close)
         self.addCleanup(srv_r3.shutdown)
-        s_r3 = self._run_session(
-            f'http://127.0.0.1:{srv_r3.server_port}/start?ref=board#top',
-            mode='dry_run', authorised=False,
-        )
+        s_r3 = self._run_session(f'http://127.0.0.1:{srv_r3.server_port}/start?ref=board#top')
         self.assertEqual(r3_hits, ['/start?ref=board', '/form?job=7&lang=de'])
         self.assertIsNone(s_r3.autonomous_outcome)
 
         # 2. R9-F1 in real Chromium: off-destination GET query navigation (127.0.0.1 -> localhost)
-        #    is aborted before connecting in BOTH dry-run (dry_run_done) and live (off_destination_submit).
+        #    is aborted before connecting.
         other_hits = []
 
         class OtherSite(BaseHTTPRequestHandler):
@@ -3790,60 +2565,21 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
             '});</script></body></html>'
         )
         site_off_dry, _, _ = self._site({'/apply': off_html})
-        s_off_dry = self._run_session(
-            f'http://127.0.0.1:{site_off_dry.server_port}/apply',
-            mode='dry_run', authorised=False,
-        )
+        s_off_dry = self._run_session(f'http://127.0.0.1:{site_off_dry.server_port}/apply')
         self.assertEqual(other_hits, [])
         self.assertEqual(s_off_dry.autonomous_outcome, 'dry_run_done')
         self.assertEqual(s_off_dry.autonomous_reason, 'would submit (GET navigation)')
 
-        site_off_live, _, _ = self._site({'/apply': off_html})
-        s_off_live = self._run_session(
-            f'http://127.0.0.1:{site_off_live.server_port}/apply',
-            mode='live', authorised=True,
-            on_before_submit=lambda: (_ for _ in ()).throw(AssertionError('must not run off-destination')),
-        )
-        self.assertEqual(other_hits, [])
-        self.assertEqual(s_off_live.non_get_requests, 0)
-        self.assertEqual(s_off_live.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s_off_live.autonomous_reason, 'off_destination_submit')
-
-        # 3. R9-F2 in real Chromium: two POSTs in one live session -> only the first reaches the server,
-        #    the second is aborted and ends the session uncertain.
-        two_posts_html = (
-            '<!doctype html><html><body><p>Apply</p><script>'
-            'window.addEventListener("DOMContentLoaded", () => {'
-            '  try { const x1 = new XMLHttpRequest(); x1.open("POST", "/api/first", false); x1.send("1"); } catch {}'
-            '  try { const x2 = new XMLHttpRequest(); x2.open("POST", "/api/second", false); x2.send("2"); } catch {}'
-            '});</script></body></html>'
-        )
-        site_two, _, posts_two = self._site({'/apply': two_posts_html})
-        s_two = self._run_session(
-            f'http://127.0.0.1:{site_two.server_port}/apply',
-            mode='live', authorised=True,
-            on_before_submit=lambda: True,
-        )
-        self.assertEqual(posts_two, ['/api/first'])
-        self.assertTrue(s_two.submission_consumed)
-        self.assertEqual(s_two.non_get_requests, 1)
-        self.assertEqual(s_two.autonomous_outcome, 'uncertain')
-        self.assertEqual(s_two.autonomous_reason, 'submission_already_consumed')
-
-    def test_r11_chromium_queryless_nav_reload_stop_recheck_and_armed_route_hold(self):
-        import time as _time
-
-        # 1. R9-F1 / R9-F2a / R9-F3 in real Chromium: queryless later main-frame navigation (/step2)
-        #    and reload (location.reload()) are aborted in dry-run (dry_run_done) and never hit server.
+    def test_r11_chromium_queryless_nav_and_reload_never_leave(self):
+        # R9-F1 / R9-F2a / R9-F3 in real Chromium: queryless later main-frame navigation (/step2)
+        # and reload (location.reload()) are aborted (dry_run_done) and never hit server.
         step2_html = (
             '<!doctype html><html><body><p>Step 1</p><script>'
             'window.addEventListener("DOMContentLoaded", () => { window.location.href = "/step2"; });'
             '</script></body></html>'
         )
         site_q, hits_q, _ = self._site({'/apply': step2_html, '/step2': '<p>Step 2</p>'})
-        s_q = self._run_session(
-            f'http://127.0.0.1:{site_q.server_port}/apply', mode='dry_run', authorised=False,
-        )
+        s_q = self._run_session(f'http://127.0.0.1:{site_q.server_port}/apply')
         self.assertEqual(hits_q, ['/apply'])
         self.assertEqual(s_q.autonomous_outcome, 'dry_run_done')
         self.assertEqual(s_q.autonomous_reason, 'would submit (GET navigation)')
@@ -3854,97 +2590,18 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
             '</script></body></html>'
         )
         site_rel, hits_rel, _ = self._site({'/apply': reload_html})
-        s_rel = self._run_session(
-            f'http://127.0.0.1:{site_rel.server_port}/apply', mode='dry_run', authorised=False,
-        )
+        s_rel = self._run_session(f'http://127.0.0.1:{site_rel.server_port}/apply')
         self.assertEqual(hits_rel, ['/apply'])
         self.assertEqual(s_rel.autonomous_outcome, 'dry_run_done')
-
-        # 2. R9-F2b in real Chromium: closing the session WHILE the eligibility hold awaits
-        #    MUST abort the POST without reaching the server and without setting submission_consumed.
-        post_html = (
-            '<!doctype html><html><body><p>Apply</p><script>'
-            'fetch("/submit", {method: "POST", body: "cv=1"}).catch(() => {});'
-            '</script></body></html>'
-        )
-        site_close, _, posts_close = self._site({'/apply': post_html})
-        entered = threading.Event()
-        release = threading.Event()
-        self.addCleanup(release.set)
-
-        def slow_pass():
-            entered.set()
-            release.wait(timeout=5.0)
-            return True
-
-        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
-            s_close = apply_session.ApplySession(
-                profile_id=-111, job_id=-111, url=f'http://127.0.0.1:{site_close.server_port}/apply', title='R11-F2b',
-                context={}, files={}, autostart=False, autonomous=True,
-                autonomous_mode='live', authorised=True, on_before_submit=slow_pass,
-            )
-            s_close.start()
-            self.assertTrue(entered.wait(timeout=20.0), 'eligibility hold never entered')
-            s_close.close()
-            release.set()
-            s_close._thread.join(timeout=30)
-        self.assertEqual(posts_close, [])
-        self.assertFalse(s_close.submission_consumed)
-        self.assertEqual(s_close.non_get_requests, 0)
-
-        # 3. R9-F2c in real Chromium: pre-click check passes (True), then eligibility flips to False
-        #    before the click's POST hits _route -> _route STILL runs the hold and aborts before server!
-        form_html = (
-            '<!doctype html><html><body>'
-            '<div id="wrap"><form id="f" action="/submit" method="post">'
-            '<input name="name" value="Ada Example">'
-            '<input name="email" value="ada@kestrel-werke.invalid">'
-            '<button type="submit">Submit application</button>'
-            '</form></div></body></html>'
-        )
-        site_arm, _, posts_arm = self._site({
-            '/apply': form_html,
-            '/submit': '<!doctype html><html><body><p>Thank you! Your application has been submitted.</p></body></html>',
-        })
-        verdicts = iter([True, False])
-        check_calls = []
-
-        def flip_check():
-            check_calls.append(1)
-            return next(verdicts)
-
-        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
-            s_arm = apply_session.ApplySession(
-                profile_id=-112, job_id=-112, url=f'http://127.0.0.1:{site_arm.server_port}/apply', title='R11-F2c',
-                context={}, files={}, autostart=False, autonomous=True,
-                autonomous_mode='live', authorised=True, on_before_submit=flip_check,
-            )
-            s_arm._agent_active = True
-            s_arm.start()
-            deadline = _time.monotonic() + 30
-            while s_arm.state != 'ready' and _time.monotonic() < deadline and s_arm._thread.is_alive():
-                _time.sleep(0.1)
-            self.assertEqual(s_arm.state, 'ready')
-            res_arm = s_arm.call(s_arm._submit_application({'summary': ''}), timeout=60)
-            s_arm._thread.join(timeout=30)
-            s_arm.close()
-        self.assertEqual(len(check_calls), 2)
-        self.assertEqual(posts_arm, [])
-        self.assertFalse(res_arm['submitted'])
-        self.assertTrue(s_arm.first_request_rejected)
-        self.assertFalse(s_arm.submission_consumed)
-        self.assertEqual(s_arm.non_get_requests, 0)
-        self.assertEqual(s_arm.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s_arm.autonomous_reason, 'eligibility_changed')
 
     def test_r12_chromium_fragment_redirect_then_later_navigation_never_reaches_server(self):
         import time as _time
         from http.server import BaseHTTPRequestHandler
 
         # Round 12 (F3): a redirect ending in "#anchor" must not keep the initial-load exemption
-        # open: the later /next?stage=2 navigation is a possibly submitting request, so in dry run
-        # it never reaches the server. Round 13 (F3b): a 302 to a bare "#anchor" on the same URL is
-        # a redirect loop (see the round 13 test), so the fragment hop here lands on /form.
+        # open: the later /next?stage=2 navigation is a possibly submitting request, so it never
+        # reaches the server. Round 13 (F3b): a 302 to a bare "#anchor" on the same URL is a
+        # redirect loop (see the round 13 test), so the fragment hop here lands on /form.
         hits = []
 
         class FragmentSite(BaseHTTPRequestHandler):
@@ -3970,7 +2627,6 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
             s = apply_session.ApplySession(
                 profile_id=-121, job_id=-121, url=f'http://127.0.0.1:{srv.server_port}/start', title='R12-F3',
                 context={}, files={}, autostart=False, autonomous=True,
-                autonomous_mode='dry_run', authorised=False,
             )
             s._agent_active = True  # keep the session open after the page is ready
             s.start()
@@ -3999,9 +2655,9 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
 class AutonomousBrowserRound13Tests(unittest.TestCase):
     """Real Chromium probes for review round 13 (F3b, F3c): start URLs with redirect loops or
-    failing chains go to manual handling; nothing is requested twice."""
+    failing chains stop cleanly; nothing is requested twice."""
 
-    def _run_session(self, handler_cls, *, mode='dry_run'):
+    def _run_session(self, handler_cls):
         import time as _time
 
         srv = _r5_server(handler_cls)
@@ -4011,7 +2667,6 @@ class AutonomousBrowserRound13Tests(unittest.TestCase):
             s = apply_session.ApplySession(
                 profile_id=-131, job_id=-131, url=f'http://127.0.0.1:{srv.server_port}/start', title='R13-F3',
                 context={}, files={}, autostart=False, autonomous=True,
-                autonomous_mode=mode, authorised=(mode == 'live'),
             )
             s._agent_active = True
             s.start()
@@ -4023,7 +2678,7 @@ class AutonomousBrowserRound13Tests(unittest.TestCase):
         self.assertFalse(s._thread.is_alive())
         return s
 
-    def test_r13_chromium_fragment_only_redirect_loop_goes_to_manual(self):
+    def test_r13_chromium_fragment_only_redirect_loop_stops_the_session(self):
         from http.server import BaseHTTPRequestHandler
 
         hits = []
@@ -4044,14 +2699,11 @@ class AutonomousBrowserRound13Tests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(b'<!doctype html><p id="anchor">Apply here</p>')
 
-        for mode, outcome in (('dry_run', 'dry_run_done'), ('live', 'needs_manual')):
-            with self.subTest(mode=mode):
-                hits.clear()
-                s = self._run_session(LoopSite, mode=mode)
-                self.assertEqual(hits, ['/start'])
-                self.assertEqual(s.autonomous_outcome, outcome)
-                self.assertEqual(s.autonomous_reason, 'redirect_loop')
-                self.assertNotEqual(s.state, 'ready')
+        s = self._run_session(LoopSite)
+        self.assertEqual(hits, ['/start'])
+        self.assertEqual(s.autonomous_outcome, 'dry_run_done')
+        self.assertEqual(s.autonomous_reason, 'redirect_loop')
+        self.assertNotEqual(s.state, 'ready')
 
     def test_r13_chromium_failing_chain_is_not_retried_or_followed_by_the_route(self):
         from http.server import BaseHTTPRequestHandler
@@ -4072,13 +2724,11 @@ class AutonomousBrowserRound13Tests(unittest.TestCase):
                 # /broken: drop the connection without any response.
                 self.close_connection = True
 
-        s = self._run_session(BrokenSite, mode='live')
+        s = self._run_session(BrokenSite)
         self.assertEqual(hits.count('/start'), 1, hits)
         self.assertEqual(hits.count('/broken'), 1, hits)
-        self.assertEqual(s.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s.autonomous_outcome, 'dry_run_done')
         self.assertEqual(s.autonomous_reason, 'redirect_chain_failed')
-        self.assertEqual(s.non_get_requests, 0)
-
 
 
 @unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
@@ -4118,16 +2768,14 @@ class AutonomousBrowserRound14Tests(unittest.TestCase):
             'relative_percent_dot_dot_upper': '/sub/%2E%2E/start',
         }
         for label, value in targets.items():
-            for mode, outcome in (('dry_run', 'dry_run_done'), ('live', 'needs_manual')):
-                with self.subTest(target=label, mode=mode):
-                    hits.clear()
-                    location['value'] = value
-                    s = self._run_session(DotSegmentSite, mode=mode)
-                    self.assertEqual(hits, ['/start'])
-                    self.assertEqual(s.autonomous_outcome, outcome)
-                    self.assertEqual(s.autonomous_reason, 'redirect_chain_failed')
-                    self.assertEqual(s.non_get_requests, 0)
-                    self.assertNotEqual(s.state, 'ready')
+            with self.subTest(target=label):
+                hits.clear()
+                location['value'] = value
+                s = self._run_session(DotSegmentSite)
+                self.assertEqual(hits, ['/start'])
+                self.assertEqual(s.autonomous_outcome, 'dry_run_done')
+                self.assertEqual(s.autonomous_reason, 'redirect_chain_failed')
+                self.assertNotEqual(s.state, 'ready')
 
 
 class Round16FetchTests(unittest.TestCase):
@@ -4136,11 +2784,10 @@ class Round16FetchTests(unittest.TestCase):
 
     URL = 'https://careers.kestrel-werke.de/api/application?id=7'
 
-    def _session(self, *, mode='live', on_before_submit=None, loaded=True):
+    def _session(self, *, loaded=True):
         s = apply_session.ApplySession(
             profile_id=-161, job_id=-161, url='https://careers.kestrel-werke.de/apply/1', title='PM',
-            context={}, files={}, autostart=False, autonomous=True, autonomous_mode=mode,
-            authorised=(mode == 'live'), on_before_submit=on_before_submit,
+            context={}, files={}, autostart=False, autonomous=True,
         )
         self.addCleanup(lambda: __import__('shutil').rmtree(s._folder, ignore_errors=True))
         s._capture_screenshot = mock.AsyncMock()
@@ -4186,7 +2833,7 @@ class Round16FetchTests(unittest.TestCase):
         for rtype in ('fetch', 'xhr'):
             for url in (self.URL, 'https://cdn.other-host.example/data.json'):
                 with self.subTest(rtype=rtype, url=url):
-                    s = self._session(mode='dry_run')
+                    s = self._session()
                     route = _R5Route('GET', url, rtype=rtype)
                     self._run(s, route)
                     self.assertEqual(route.fetches, [])
@@ -4194,61 +2841,13 @@ class Round16FetchTests(unittest.TestCase):
                     self.assertEqual(s.autonomous_outcome, 'dry_run_done')
                     self.assertEqual(s.autonomous_reason, 'would submit (GET fetch/XHR)')
                     self.assertIn('dry_run_get_fetch_blocked', self._guards(s))
-                    self.assertEqual(s.non_get_requests, 0)
-
-    def test_r16_f1_live_late_get_fetch_takes_the_eligibility_hold_and_the_single_allowance(self):
-        checks = []
-        s = self._session(on_before_submit=lambda: (checks.append(1), True)[1])
-        first = _R5Route('GET', self.URL, responses=[_R5Resp(200, {}, b'{}')])
-        self._run(s, first)
-        self.assertEqual(checks, [1])
-        self.assertEqual(len(first.fetches), 1)
-        self.assertEqual(len(first.fulfilled), 1)
-        self.assertTrue(s.submission_consumed)
-        self.assertEqual(s.non_get_requests, 1)
-        self.assertIsNone(s.autonomous_outcome)
-
-        # The same GET again: the allowance is used, nothing leaves, the outcome is uncertain.
-        second = _R5Route('GET', self.URL, rtype='xhr')
-        self._run(s, second)
-        self.assertEqual(second.fetches, [])
-        self.assertEqual(second.aborted, ['blockedbyclient'])
-        self.assertEqual(checks, [1])
-        self.assertEqual(s.autonomous_outcome, 'uncertain')
-        self.assertEqual(s.autonomous_reason, 'submission_already_consumed')
-
-    def test_r16_f1_live_late_fetch_failing_eligibility_never_leaves(self):
-        checks = []
-        s = self._session(on_before_submit=lambda: (checks.append(1), False)[1])
-        route = _R5Route('GET', self.URL)
-        self._run(s, route)
-        self.assertEqual(checks, [1])
-        self.assertEqual(route.fetches, [])
-        self.assertEqual(s.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s.autonomous_reason, 'eligibility_changed')
-
-    def test_r16_f1_live_late_get_fetch_to_another_host_stops_off_destination(self):
-        checks = []
-        s = self._session(on_before_submit=lambda: (checks.append(1), True)[1])
-        route = _R5Route('GET', 'https://cdn.other-host.example/data.json')
-        self._run(s, route)
-        self.assertEqual(route.fetches, [])
-        self.assertEqual(checks, [])
-        self.assertEqual(s.non_get_requests, 0)
-        self.assertEqual(s.autonomous_outcome, 'needs_manual')
-        self.assertEqual(s.autonomous_reason, 'off_destination_submit')
 
     def test_r16_f1_get_fetch_during_the_initial_load_is_unchanged(self):
-        checks = []
-        for mode in ('dry_run', 'live'):
-            with self.subTest(mode=mode):
-                s = self._session(mode=mode, loaded=False, on_before_submit=lambda: (checks.append(1), True)[1])
-                route = _R5Route('GET', self.URL)
-                self._run(s, route)
-                self.assertEqual(len(route.fetches), 1)
-                self.assertIsNone(s.autonomous_outcome)
-                self.assertFalse(s.submission_consumed)
-        self.assertEqual(checks, [])
+        s = self._session(loaded=False)
+        route = _R5Route('GET', self.URL)
+        self._run(s, route)
+        self.assertEqual(len(route.fetches), 1)
+        self.assertIsNone(s.autonomous_outcome)
 
     def test_r16_f1_redirect_hop_of_a_fetch_after_the_load_closed_is_gated(self):
         session_ref = {}
@@ -4260,8 +2859,8 @@ class Round16FetchTests(unittest.TestCase):
                 session_ref['s']._initial_load_closed = True
                 return await super().fetch(**kwargs)
 
-        # Dry run: the hop is never requested and the dry run ends.
-        s = self._session(mode='dry_run', loaded=False)
+        # The hop is never requested and the autonomous session ends as dry_run_done.
+        s = self._session(loaded=False)
         session_ref['s'] = s
         route = ClosingRoute('GET', self.URL, responses=[
             _R5Resp(302, {'location': '/api/application?id=8'}), _R5Resp(200, {}, b'{}'),
@@ -4271,19 +2870,6 @@ class Round16FetchTests(unittest.TestCase):
         self.assertEqual(route.aborted, ['blockedbyclient'])
         self.assertEqual(s.autonomous_outcome, 'dry_run_done')
         self.assertEqual(s.autonomous_reason, 'would submit (GET fetch/XHR)')
-
-        # Live: the hop takes the eligibility hold and the single allowance.
-        checks = []
-        s = self._session(loaded=False, on_before_submit=lambda: (checks.append(1), True)[1])
-        session_ref['s'] = s
-        route = ClosingRoute('GET', self.URL, responses=[
-            _R5Resp(302, {'location': '/api/application?id=8'}), _R5Resp(200, {}, b'{}'),
-        ])
-        self._run(s, route)
-        self.assertEqual(checks, [1])
-        self.assertEqual(len(route.fetches), 2)
-        self.assertTrue(s.submission_consumed)
-        self.assertEqual(s.non_get_requests, 1)
 
 
 class Round16StartChainTests(unittest.TestCase):
@@ -4311,15 +2897,14 @@ class Round16StartChainTests(unittest.TestCase):
             'control_in_query': '/de/apply?x=\x02',
         }
         for label, location in locations.items():
-            for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
-                with self.subTest(location=label, mode=mode):
-                    s, api = self._session(mode=mode, handler=lambda url, loc=location: (
-                        self._redirect(loc) if url == self.START else _R5Resp(200, {}, b'<p>Form</p>')
-                    ))
-                    self.assertIsNone(self._resolve(s))
-                    self.assertEqual(api.calls, [self.START])
-                    self._assert_stopped(s, outcome, 'redirect_chain_failed')
-                    self.assertIn('redirect_target_invalid', self._guard_codes(s))
+            with self.subTest(location=label):
+                s, api = self._session(handler=lambda url, loc=location: (
+                    self._redirect(loc) if url == self.START else _R5Resp(200, {}, b'<p>Form</p>')
+                ))
+                self.assertIsNone(self._resolve(s))
+                self.assertEqual(api.calls, [self.START])
+                self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
+                self.assertIn('redirect_target_invalid', self._guard_codes(s))
             with self.subTest(location=label, helper=True):
                 self.assertIsNone(apply_session._start_chain_redirect_target(self.START, {'location': location}))
 
@@ -4338,13 +2923,12 @@ class Round16StartChainTests(unittest.TestCase):
             'lf_inside': 'https://careers.kestrel-werke.de/ap\nply',
             'del_in_query': self.START + '?id=\x7f',
         }.items():
-            for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
-                with self.subTest(start=label, mode=mode):
-                    s, api = self._session(mode=mode, url=url)
-                    self.assertIsNone(self._resolve(s))
-                    self.assertEqual(api.calls, [])
-                    self._assert_stopped(s, outcome, 'redirect_chain_failed')
-                    self.assertIn('start_url_invalid', self._guard_codes(s))
+            with self.subTest(start=label):
+                s, api = self._session(url=url)
+                self.assertIsNone(self._resolve(s))
+                self.assertEqual(api.calls, [])
+                self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
+                self.assertIn('start_url_invalid', self._guard_codes(s))
 
     def test_r16_f3_non_ascii_or_space_in_path_or_query_stops_the_chain(self):
         base = 'https://careers.kestrel-werke.de'
@@ -4353,17 +2937,16 @@ class Round16StartChainTests(unittest.TestCase):
             'non_ascii_query': '/apply?ort=köln',
             'space_in_path': '/apply now',
             'space_in_query': '/apply?q=product manager',
-            'non_breaking_space': '/apply now',
+            'non_breaking_space': '/apply\xa0now',
         }
         # The first GET is checked too: nothing is requested.
         for label, path in spellings.items():
-            for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
-                with self.subTest(start=label, mode=mode):
-                    s, api = self._session(mode=mode, url=base + path)
-                    self.assertIsNone(self._resolve(s))
-                    self.assertEqual(api.calls, [])
-                    self._assert_stopped(s, outcome, 'redirect_chain_failed')
-                    self.assertIn('redirect_path_ambiguous', self._guard_codes(s))
+            with self.subTest(start=label):
+                s, api = self._session(url=base + path)
+                self.assertIsNone(self._resolve(s))
+                self.assertEqual(api.calls, [])
+                self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
+                self.assertIn('redirect_path_ambiguous', self._guard_codes(s))
         # Redirect targets, relative and absolute: the hop is never requested.
         for label, path in spellings.items():
             for location in (path, 'https://jobs.kestrel-werke.de' + path):
@@ -4373,7 +2956,7 @@ class Round16StartChainTests(unittest.TestCase):
                     ))
                     self.assertIsNone(self._resolve(s))
                     self.assertEqual(api.calls, [self.START])
-                    self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+                    self._assert_stopped(s, 'dry_run_done', 'redirect_chain_failed')
                     self.assertIn('redirect_path_ambiguous', self._guard_codes(s))
 
         # Percent-encoded forms stay allowed, and the fragment is not checked.
@@ -4394,10 +2977,9 @@ class Round16StartChainTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
 class AutonomousBrowserRound16Tests(unittest.TestCase):
     """Real Chromium probe for review round 16 (F1): a page that issues the same application GET
-    twice via fetch after load sends nothing in a dry run and at most one request in live, after
-    the eligibility check ran."""
+    twice via fetch after load never leaves in an autonomous session."""
 
-    def _run_session(self, handler_cls, *, mode, on_before_submit=None):
+    def _run_session(self, handler_cls):
         import time as _time
 
         srv = _r5_server(handler_cls)
@@ -4407,7 +2989,6 @@ class AutonomousBrowserRound16Tests(unittest.TestCase):
             s = apply_session.ApplySession(
                 profile_id=-161, job_id=-161, url=f'http://127.0.0.1:{srv.server_port}/start', title='R16-F1',
                 context={}, files={}, autostart=False, autonomous=True,
-                autonomous_mode=mode, authorised=(mode == 'live'), on_before_submit=on_before_submit,
             )
             s._agent_active = True
             s.start()
@@ -4451,25 +3032,10 @@ class AutonomousBrowserRound16Tests(unittest.TestCase):
                 self.end_headers()
                 self.wfile.write(b'{"ok": true}')
 
-        api = '/api/application?id=7'
-        with self.subTest(mode='dry_run'):
-            hits.clear()
-            s = self._run_session(FetchSite, mode='dry_run')
-            self.assertEqual(hits, ['/start'], 'nothing may leave in a dry run')
-            self.assertEqual(s.autonomous_outcome, 'dry_run_done')
-            self.assertEqual(s.autonomous_reason, 'would submit (GET fetch/XHR)')
-            self.assertEqual(s.non_get_requests, 0)
-
-        with self.subTest(mode='live'):
-            hits.clear()
-            checks = []
-            s = self._run_session(FetchSite, mode='live', on_before_submit=lambda: (checks.append(1), True)[1])
-            self.assertEqual(checks, [1], 'the eligibility check runs before the request leaves')
-            self.assertLessEqual(hits.count(api), 1, hits)
-            self.assertEqual(hits, ['/start', api])
-            self.assertEqual(s.non_get_requests, 1)
-            self.assertEqual(s.autonomous_outcome, 'uncertain')
-            self.assertEqual(s.autonomous_reason, 'submission_already_consumed')
+        s = self._run_session(FetchSite)
+        self.assertEqual(hits, ['/start'], 'nothing may leave in an autonomous session')
+        self.assertEqual(s.autonomous_outcome, 'dry_run_done')
+        self.assertEqual(s.autonomous_reason, 'would submit (GET fetch/XHR)')
 
 
 if __name__ == '__main__':

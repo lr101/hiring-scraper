@@ -1,5 +1,11 @@
 # Auto-apply review round 16: decided fixes
 
+> **Superseded (2026-12-08):** The live-form findings and notes below are superseded by
+> [round 17](auto-apply-review-17.md): Radius never submits web forms in v1 (live form
+> submission and `RADIUS_AUTO_APPLY_LIVE_FORMS` have been removed). Dry-run `no_post`
+> form preparation, late `fetch`/XHR dry-run blocking, and start-chain redirect hardening
+> remain in place.
+
 sol re-checked `85926f1b`. Every mode is ready except live forms, which has 3 findings.
 Every fix needs a test that fails without it (real Chromium where the finding came from
 it).

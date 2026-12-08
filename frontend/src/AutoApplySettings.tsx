@@ -34,8 +34,8 @@ type AutoApplySettingsData = {
 
 type AutoApplyLiveStatus = {
   live_allowed: boolean
-  live_forms_allowed?: boolean
   smtp: { configured: boolean; from_address: string | null }
+  notify?: { configured: boolean; recipient_configured?: boolean }
   inbox?: InboxStatusData
   sheet: {
     configured: boolean
@@ -67,6 +67,8 @@ type TimelineEmail = {
   resolved_by: 'auto' | 'user'
 }
 
+type NotificationStatus = 'sent' | 'pending' | 'not_configured' | 'failed'
+
 type AutoApplicationItem = {
   id: number
   profile_id: number
@@ -87,6 +89,9 @@ type AutoApplicationItem = {
   created_at: string
   updated_at: string
   sent_at: string | null
+  notified_at?: string | null
+  notify_attempts?: number
+  notification_status?: NotificationStatus | null
   emails?: TimelineEmail[]
 }
 
@@ -103,10 +108,39 @@ const STATE_LABELS: Record<LedgerState, string> = {
   uncertain: 'Check status',
 }
 
+function isFormReady(item: AutoApplicationItem): boolean {
+  return item.state === 'needs_manual' && item.reason === 'form_ready'
+}
+
+function formatStateLabel(item: AutoApplicationItem): string {
+  if (isFormReady(item)) return 'Ready for you to submit'
+  return STATE_LABELS[item.state] ?? item.state
+}
+
+function formatNotificationStatus(item: AutoApplicationItem, notifyConfigured: boolean): string | null {
+  if (!isFormReady(item)) return null
+  const status: NotificationStatus =
+    item.notification_status ??
+    (item.notified_at ? 'sent' : notifyConfigured ? 'pending' : 'not_configured')
+  if (status === 'sent') {
+    return item.notified_at ? `Notification: sent (${formatDate(item.notified_at)})` : 'Notification: sent'
+  }
+  if (status === 'pending') return 'Notification: pending'
+  if (status === 'failed') return 'Notification: failed'
+  return 'Notification: not configured'
+}
+
+function isHttpUrl(value: string | null | undefined): boolean {
+  return typeof value === 'string' && /^https?:\/\//i.test(value.trim())
+}
+
 function formatReason(item: AutoApplicationItem): string | null {
   if (!item.reason) return null
   if (item.reason === 'very_fitting_manual') {
     return 'Very fitting match — left for you to apply personally.'
+  }
+  if (item.reason === 'form_ready') {
+    return 'Form prepared in dry-run mode — open the apply link to submit manually.'
   }
   return item.reason
 }
@@ -121,8 +155,8 @@ function formatDate(iso: string | null): string {
 function extractLiveStatus(data: AutoApplyStatusResponse): AutoApplyLiveStatus {
   return {
     live_allowed: data.live_allowed ?? false,
-    live_forms_allowed: data.live_forms_allowed ?? false,
     smtp: data.smtp,
+    notify: data.notify,
     inbox: data.inbox,
     sheet: data.sheet,
     counts: data.counts,
@@ -366,9 +400,9 @@ export default function AutoApplySettings() {
   }
 
   const settings = savedSettings
-  const { smtp, inbox, sheet, counts } = liveStatus
+  const { smtp, notify, inbox, sheet, counts } = liveStatus
   const liveAllowed = liveStatus.live_allowed
-  const liveFormsAllowed = liveStatus.live_forms_allowed ?? false
+  const notifyConfigured = Boolean(notify?.configured)
   const thresholdsDirty =
     Number(minScore) !== settings.min_score ||
     Number(manualScore) !== settings.manual_score ||
@@ -411,7 +445,7 @@ export default function AutoApplySettings() {
     <div className="settings-row">
       <div className="settings-row-label">
         <h3 id="auto-apply-mode-heading">Mode</h3>
-        <p>Dry run prepares documents, validates emails and fills forms without ever sending or submitting. Switch to Live only when ready.</p>
+        <p>Dry run prepares documents, validates emails and fills forms without sending. Live mode sends email applications automatically; web forms are prepared for you to submit manually (v1 never submits web forms).</p>
       </div>
       <div className="settings-row-control">
         <div className="settings-segmented" role="radiogroup" aria-labelledby="auto-apply-mode-heading">
@@ -460,9 +494,9 @@ export default function AutoApplySettings() {
             Web form channel (Codex)
           </label>
         </div>
-        {settings.mode === 'live' && settings.channels.includes('form') && !liveFormsAllowed && (
+        {settings.channels.includes('form') && (
           <p className="settings-note">
-            Web forms still run as dry runs: live form submission is experimental and needs <code>RADIUS_AUTO_APPLY_LIVE_FORMS=1</code> on the server as well. Live mode sends email only.
+            Radius never submits web forms in v1. In live mode, form applications are prepared in dry-run mode and marked <strong>Ready for you to submit</strong> (with a digest email when notifications are configured).
           </p>
         )}
       </div>
@@ -540,6 +574,11 @@ export default function AutoApplySettings() {
           {smtp.from_address && <span className="settings-note">From: <strong>{smtp.from_address}</strong></span>}
         </div>
         <div className="auto-apply-mailbox">
+          <span className={`auto-apply-chip auto-apply-chip-${notifyConfigured ? 'sent' : 'skipped'}`}>
+            {notifyConfigured ? 'Form-ready notifications configured' : 'Form-ready notifications not configured'}
+          </span>
+        </div>
+        <div className="auto-apply-mailbox">
           <span className={`auto-apply-chip auto-apply-chip-${inbox?.configured ? 'sent' : 'skipped'}`}>
             {inbox?.configured ? `Inbox connected (${inbox.folder})` : 'Inbox not configured'}
           </span>
@@ -567,6 +606,11 @@ export default function AutoApplySettings() {
         {!smtp.configured && (
           <p className="settings-note">
             Set <code>RADIUS_APPLY_SMTP_HOST</code>, <code>RADIUS_APPLY_SMTP_USER</code>, <code>RADIUS_APPLY_SMTP_PASSWORD</code> (or <code>_FILE</code>) and <code>RADIUS_APPLY_FROM</code> to send email applications.
+          </p>
+        )}
+        {!notifyConfigured && (
+          <p className="settings-note">
+            Set <code>RADIUS_AUTO_APPLY_NOTIFY_TO</code> (together with SMTP) to receive digest emails when web-form applications are ready for you to submit.
           </p>
         )}
         {!inbox?.configured && (
@@ -675,6 +719,9 @@ export default function AutoApplySettings() {
         <ul className="auto-apply-list">
           {items.map(item => {
             const reason = formatReason(item)
+            const formReady = isFormReady(item)
+            const notifyLabel = formatNotificationStatus(item, notifyConfigured)
+            const applyLink = formReady && isHttpUrl(item.target) ? item.target.trim() : null
             const needsAction = item.state === 'uncertain' || item.state === 'needs_manual'
             return (
               <li key={item.id} className="auto-apply-item">
@@ -689,13 +736,26 @@ export default function AutoApplySettings() {
                   </div>
                   <div className="auto-apply-item-meta">
                     <span className={`auto-apply-chip auto-apply-chip-${item.state}`}>
-                      {STATE_LABELS[item.state] ?? item.state}
+                      {formatStateLabel(item)}
                     </span>
                     <span className="auto-apply-tag">{item.channel}</span>
                     <span className="auto-apply-tag">{item.mode === 'live' ? 'live' : 'dry run'}</span>
+                    {notifyLabel && <span className="auto-apply-tag">{notifyLabel}</span>}
                     <span className="auto-apply-time">{formatDate(item.sent_at || item.updated_at)}</span>
                   </div>
-                  {reason && <p className="auto-apply-reason">{reason}</p>}
+                  {reason && (
+                    <p className="auto-apply-reason">
+                      {reason}
+                      {applyLink && (
+                        <>
+                          {' '}
+                          <a href={applyLink} target="_blank" rel="noopener noreferrer">
+                            Open apply link
+                          </a>
+                        </>
+                      )}
+                    </p>
+                  )}
                   {item.emails && item.emails.length > 0 && (
                     <ul className="auto-apply-timeline" aria-label="Email timeline">
                       {item.emails.map(mail => (

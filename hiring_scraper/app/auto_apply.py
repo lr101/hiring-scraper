@@ -1,16 +1,18 @@
-"""Core auto-apply engine: settings, sheet import, eligibility, documents, email and form execution.
+"""Core auto-apply engine: settings, sheet import, eligibility, documents, email and form preparation.
 
 Hard invariants:
 1. Never apply twice: unique partial index + durable ``sending`` commit before any
-   SMTP send or form submit + crash recovery marks ``sending`` as ``uncertain``
-   (never auto-retried).
+   SMTP send + crash recovery marks ``sending`` as ``uncertain`` (never auto-retried).
 2. All eligibility rules are re-checked inside the same transaction that moves a
    ledger row to ``sending`` (serialized with a PostgreSQL advisory lock).
 3. Sheet notes / unrecognised columns are discarded at parse time and never stored,
    logged or returned.
-4. Default is disabled + dry_run. Dry-run never contacts SMTP and never submits forms.
-5. SMTP credentials come only from ``RADIUS_APPLY_SMTP_*`` environment variables,
-   never stored, logged or returned by the API.
+4. Default is disabled + dry_run. Dry-run never contacts SMTP. Radius never submits web
+   forms automatically in v1: form sessions always run in dry-run (no-post) mode, and in
+   live mode prepared forms enter ``needs_manual`` (``form_ready``) with an optional digest
+   notification email to ``RADIUS_AUTO_APPLY_NOTIFY_TO``.
+5. SMTP credentials and ``RADIUS_AUTO_APPLY_NOTIFY_TO`` come only from environment
+   variables, never stored, logged or returned by the API.
 """
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from email import policy as email_policy
 from email.message import EmailMessage
 from email.utils import make_msgid
+import html
 import logging
 import math
 import os
@@ -130,6 +133,17 @@ SMTP_ERROR_CATEGORIES = frozenset({
 
 RETRY_BACKOFF = (timedelta(minutes=10), timedelta(hours=1), timedelta(hours=6))
 MAX_ATTEMPTS = 3
+FORM_READY_REASON = 'form_ready'
+_START_CHAIN_MANUAL_REASONS = frozenset({'redirect_chain_failed', 'redirect_loop'})
+NOTIFY_BATCH_LIMIT = 20
+MAX_NOTIFY_ATTEMPTS = 5
+NOTIFY_RETRY_BACKOFF = (
+    timedelta(minutes=5),
+    timedelta(minutes=15),
+    timedelta(hours=1),
+    timedelta(hours=4),
+)
+NOTIFY_CLAIM_LEASE = timedelta(minutes=5)
 MAX_LOG_ENTRIES = 60
 PLAN_BATCH_LIMIT = 25
 MAX_QUEUED_BATCH = 5
@@ -235,11 +249,6 @@ def live_mode_allowed() -> bool:
     return (os.environ.get('RADIUS_AUTO_APPLY_LIVE') or '').strip() == '1'
 
 
-def live_forms_allowed() -> bool:
-    """Round 5 (1.1): live *form* submissions additionally need RADIUS_AUTO_APPLY_LIVE_FORMS=1 (experimental)."""
-    return live_mode_allowed() and (os.environ.get('RADIUS_AUTO_APPLY_LIVE_FORMS') or '').strip() == '1'
-
-
 def effective_mode(requested_mode: str | None) -> str:
     """Treat every row as dry_run unless RADIUS_AUTO_APPLY_LIVE=1 is set on the server."""
     if requested_mode == 'live' and live_mode_allowed():
@@ -247,21 +256,9 @@ def effective_mode(requested_mode: str | None) -> str:
     return 'dry_run'
 
 
-def effective_channel_mode(requested_mode: str | None, channel: str | None) -> str:
-    """Mode a row of ``channel`` runs in: form rows stay dry-run without the live-forms gate."""
-    mode = effective_mode(requested_mode)
-    if mode == 'live' and channel == 'form' and not live_forms_allowed():
-        return 'dry_run'
-    return mode
-
-
 def live_row_gated_off(row: AutoApplication) -> bool:
-    """True when the server gates no longer allow this live row to run (it is left untouched)."""
-    if row.mode != 'live':
-        return False
-    if not live_mode_allowed():
-        return True
-    return row.channel == 'form' and not live_forms_allowed()
+    """True when the server gate no longer allows this live row to run (it is left untouched)."""
+    return row.mode == 'live' and not live_mode_allowed()
 
 
 @dataclass(frozen=True)
@@ -343,6 +340,50 @@ def smtp_status() -> dict[str, Any]:
     cfg = smtp_config()
     from_addr = cfg.from_address if cfg else _valid_email(os.environ.get('RADIUS_APPLY_FROM'))
     return {'configured': cfg is not None, 'from_address': from_addr}
+
+
+def notify_to_address(*, log_invalid: bool = False) -> str | None:
+    """Return validated ``RADIUS_AUTO_APPLY_NOTIFY_TO`` address, or None if unset/malformed.
+
+    Never logs the raw address; logs a fixed code when malformed.
+    """
+    raw = os.environ.get('RADIUS_AUTO_APPLY_NOTIFY_TO')
+    if raw is None or not raw.strip():
+        return None
+    parsed = _valid_email(raw)
+    if parsed is None:
+        if log_invalid:
+            LOG.warning('notify_to_invalid')
+        return None
+    return parsed
+
+
+def notify_configured(*, log_invalid: bool = False) -> bool:
+    """True when ``RADIUS_AUTO_APPLY_NOTIFY_TO`` (valid) and SMTP are both configured."""
+    return notify_to_address(log_invalid=log_invalid) is not None and smtp_config() is not None
+
+
+def notify_status() -> dict[str, Any]:
+    """API-safe notification status: never returns the notify address or credentials."""
+    has_recipient = notify_to_address() is not None
+    has_smtp = smtp_config() is not None
+    return {
+        'configured': has_recipient and has_smtp,
+        'recipient_configured': has_recipient,
+    }
+
+
+def form_ready_notification_status(row: AutoApplication) -> str | None:
+    """Return notification status for a ``form_ready`` row: sent, pending, not_configured, or failed."""
+    if row.state != 'needs_manual' or row.reason != FORM_READY_REASON:
+        return None
+    if row.notified_at is not None:
+        return 'sent'
+    if not notify_configured():
+        return 'not_configured'
+    if int(row.notify_attempts or 0) >= MAX_NOTIFY_ATTEMPTS:
+        return 'failed'
+    return 'pending'
 
 
 # --- Settings helpers -------------------------------------------------------------
@@ -903,9 +944,8 @@ def check_eligibility(
             .with_for_update()
         ).all()
 
-    # A pure dry run previews email even without SMTP. When live sending is in effect, channels resolve
-    # against the real SMTP state, so a form row forced to dry-run (no forms gate) keeps its channel.
-    smtp_configured = (mode != 'live' and effective_mode(settings.mode) != 'live') or (smtp_config() is not None)
+    # Dry run previews email even without SMTP; live mode resolves channels against the real SMTP state.
+    smtp_configured = (mode != 'live') or (smtp_config() is not None)
     channel_res = resolve_channel(job, settings, smtp_configured)
     if match.match_score >= settings.manual_score:
         return EligibilityResult(
@@ -2613,56 +2653,7 @@ def execute_email_application(
     return 'noop'
 
 
-# --- Form execution ---------------------------------------------------------------
-
-def recheck_form_before_submit(factory, ledger_id: int, claim_token: str) -> bool:
-    """Round 5 (2.6): Re-authorise a live form row immediately before the guarded submit click.
-
-    A short read-only transaction in the E1 lock order (advisory lock -> settings -> ledger row ->
-    job_applications) re-checks the server gates, settings, the score band (including
-    ``manual_score``), role and company dedupe, and that this session still owns the claim token.
-    Any failure, including a database error, means "do not click".
-    """
-    try:
-        with factory.begin() as session:
-            session.execute(text("SET LOCAL lock_timeout = '10s'"))
-            session.execute(text("SET LOCAL statement_timeout = '10s'"))
-            acquire_authorise_lock(session)
-            settings = get_or_create_settings(session, for_update=True)
-            row = session.scalar(
-                select(AutoApplication)
-                .where(
-                    AutoApplication.id == ledger_id,
-                    AutoApplication.state == 'sending',
-                    AutoApplication.claim_token == claim_token,
-                )
-                .with_for_update()
-            )
-            if row is None or row.mode != 'live' or live_row_gated_off(row):
-                return False
-            if not settings.enabled or settings.mode != 'live' or row.channel not in (settings.channels or []):
-                return False
-            profile = session.get(UserProfile, row.profile_id)
-            job = session.scalars(
-                select(Job).where(Job.id == row.job_id).options(
-                    joinedload(Job.employer_company),
-                    joinedload(Job.feed).joinedload(JobFeed.company),
-                    selectinload(Job.locations),
-                )
-            ).first() if row.job_id is not None else None
-            if profile is None or job is None:
-                return False
-            check = check_eligibility(
-                session, profile, job, settings,
-                mode='live',
-                ignore_ledger_id=row.id,
-                lock_job_applications=True,
-            )
-            return bool(check.eligible and _reservation_matches(row, check))
-    except Exception as error:  # noqa: BLE001 - fail closed: never click on an unknown state
-        LOG.warning('Pre-submit eligibility check failed (%s); not submitting', type(error).__name__)
-        return False
-
+# --- Form preparation (dry-run / no-post only; v1 never submits forms) ------------
 
 def execute_form_application(
     ledger_id: int,
@@ -2670,12 +2661,13 @@ def execute_form_application(
     session_factory=None,
     form_runner=None,
 ) -> str:
-    """Execute one ready form ledger row using autonomous ``apply_session``.
+    """Prepare one ready form ledger row using dry-run (no-post) ``apply_session``.
 
-    Section A: A live form row is fully authorised and moved to ``sending``
-    (``send_attempted=True``, ``claim_token``, ``sending_started_at``) BEFORE the
-    browser opens any page. The outcome is decided by confirmation and the count of
-    non-GET requests that left the browser.
+    Radius never submits web forms automatically in v1. Every form session runs in
+    ``no_post`` (dry-run) mode so no non-GET or submitting request leaves the browser.
+    In ``live`` mode, a prepared form enters ``needs_manual`` with reason ``form_ready``
+    (unless the session already ended with another manual reason). In ``dry_run`` mode,
+    behavior is unchanged (``dry_run_done``).
     """
     factory = session_factory or SessionLocal
     runner = form_runner or apply_session.run_autonomous
@@ -2695,11 +2687,7 @@ def execute_form_application(
     now = utcnow()
     lease_cutoff = now - SENDING_LEASE_TIMEOUT
 
-    # A1 + E1: Lock order = authorise advisory lock -> settings -> ledger row -> job_applications.
-    # For a live row, commit state='sending', send_attempted=True, claim_token, sending_started_at
-    # BEFORE starting the browser so every request in the session is covered by this reservation.
     with factory.begin() as session:
-        session.execute(text('SET LOCAL synchronous_commit = on'))
         acquire_authorise_lock(session)
         settings = get_or_create_settings(session, for_update=True)
         row = session.scalar(
@@ -2716,7 +2704,6 @@ def execute_form_application(
             return 'noop'
 
         # D3: Live and dry-run rows are separate; gate-off worker leaves live rows alone.
-        # Round 5 (1.1): live form rows also need RADIUS_AUTO_APPLY_LIVE_FORMS=1.
         run_mode = row.mode
         if live_row_gated_off(row):
             return 'noop'
@@ -2726,7 +2713,7 @@ def execute_form_application(
                 row.next_attempt_at = now + timedelta(minutes=5)
                 row.claim_token = None
                 row.updated_at = now
-                append_log(row, 'system', 'Live form deferred: auto-apply disabled or switched to dry_run.')
+                append_log(row, 'system', 'Live form preparation deferred: auto-apply disabled or switched to dry_run.')
                 return 'deferred'
             if row.channel not in (settings.channels or []):
                 row.state = 'skipped'
@@ -2813,33 +2800,13 @@ def execute_form_application(
 
         row.claim_token = claim_token
         row.updated_at = now
-        if run_mode == 'live':
-            row.state = 'sending'
-            row.send_attempted = True
-            row.sending_started_at = now
-            append_log(row, 'system', 'Authorised live form session; starting browser.')
 
         profile_id = row.profile_id
         job_id = row.job_id
         target_url = row.target
         job_title = job.title
 
-    def check_claim() -> bool:
-        """A4: Verify our claim token is still current on the sending row."""
-        with factory() as probe:
-            return probe.scalar(
-                select(AutoApplication.id).where(
-                    AutoApplication.id == ledger_id,
-                    AutoApplication.state == 'sending',
-                    AutoApplication.claim_token == claim_token,
-                )
-            ) is not None
-
-    def before_submit() -> bool:
-        return recheck_form_before_submit(factory, ledger_id, claim_token)
-
-    # Outside DB transaction: run autonomous browser session.
-    # For live mode, sending + send_attempted are already committed, so pass authorised=True.
+    # Outside DB transaction: always run the dry-run (no_post) autonomous browser session.
     result = runner(
         profile_id=profile_id,
         job_id=job_id,
@@ -2847,24 +2814,18 @@ def execute_form_application(
         title=job_title,
         context=context,
         files=files,
-        mode=run_mode,
-        authorised=(run_mode == 'live'),
-        check_claim=check_claim if run_mode == 'live' else None,
-        on_before_submit=before_submit if run_mode == 'live' else None,
     )
 
     now = utcnow()
     with factory.begin() as session:
         acquire_authorise_lock(session)
-        fence_filters = [
-            AutoApplication.id == ledger_id,
-            AutoApplication.claim_token == claim_token,
-        ]
-        if run_mode == 'live':
-            fence_filters.append(AutoApplication.state == 'sending')
         row = session.scalar(
             select(AutoApplication)
-            .where(*fence_filters)
+            .where(
+                AutoApplication.id == ledger_id,
+                AutoApplication.state == 'ready',
+                AutoApplication.claim_token == claim_token,
+            )
             .with_for_update()
         )
         if row is None:
@@ -2874,11 +2835,12 @@ def execute_form_application(
         for entry in (result.log or [])[-20:]:
             append_log(row, str(entry.get('kind') or 'form'), str(entry.get('text') or ''))
 
+        if result.outcome == 'transient_error':
+            row.claim_token = None
+            record_transient_failure(row, result.reason or 'Form browser failed to start', fallback_state='ready')
+            return row.state
+
         if run_mode != 'live':
-            if result.outcome == 'transient_error':
-                row.claim_token = None
-                record_transient_failure(row, result.reason or 'Form browser failed to start', fallback_state='ready')
-                return row.state
             if result.outcome == 'dry_run_done':
                 row.state = 'dry_run_done'
                 row.reason = result.reason or result.summary or 'Dry run completed.'
@@ -2891,67 +2853,262 @@ def execute_form_application(
             row.updated_at = now
             return row.state
 
-        # A3 + Round 9 (R8-6): Live form session outcome based on confirmation, explicit
-        # first-request rejection, and non-GET request count.
-        non_get_count = int(getattr(result, 'non_get_requests', 0) or 0)
-        websockets_left = int(getattr(result, 'websockets_left', 0) or 0)
-        first_request_rejected = bool(getattr(result, 'first_request_rejected', False))
-        if result.outcome == 'sent':
-            row.state = 'sent'
-            row.sent_at = now
-            row.reason = None
-            row.claim_token = None
-            row.updated_at = now
-            mark_job_applied_on_sent(session, profile_id, job_id, now)
-            return row.state
-
-        if first_request_rejected:
-            # Round 9 (R8-6): when the eligibility hold rejects the first submitting request in an
-            # authorised live session, finalise as needs_manual (eligibility_changed) and KEEP
-            # send_attempted=True (carried explicitly; never inferred from non_get_requests == 0).
-            row.state = 'needs_manual'
-            row.reason = result.reason or 'eligibility_changed'
-            row.claim_token = None
-            row.updated_at = now
-            append_log(row, 'system', 'Eligibility hold rejected first submitting request; marked needs_manual and kept send_attempted.')
-            return row.state
-
-        if non_get_count == 0 and websockets_left == 0:
-            # Safe automatic clearing of send_attempted: no non-GET request and no WebSocket ever left.
-            row.send_attempted = False
-            row.sending_started_at = None
-            row.claim_token = None
-            if result.outcome == 'needs_manual':
-                row.state = 'needs_manual'
-                row.reason = result.reason or result.summary or 'Form requires manual completion.'
-                row.updated_at = now
-                append_log(row, 'system', 'Ended with zero non-GET requests; marked needs_manual and cleared send_attempted.')
-                return row.state
-            record_transient_failure(
-                row,
-                result.reason or 'Live form session ended before any non-GET request left.',
-                fallback_state='ready',
-            )
-            append_log(row, 'system', 'Ended with zero non-GET requests; cleared send_attempted for retry.')
-            return row.state
-
-        if result.outcome == 'needs_manual' and (non_get_count == 0 or result.reason == 'eligibility_changed'):
-            # Round 5 (2.4/2.6): the session stopped before the submit click (a WebSocket left, or the
-            # pre-submit re-check failed after uploads). send_attempted stays set: the row keeps the
-            # role and company blocked until the applicant resolves it.
-            row.state = 'needs_manual'
-            row.reason = result.reason or 'Form requires manual completion.'
-            row.claim_token = None
-            row.updated_at = now
-            append_log(row, 'system', 'Stopped before submitting after requests left; send attempt kept.')
-            return row.state
-
-        # Any non-GET request left the browser without clear confirmation -> uncertain (send_attempted stays True).
-        row.state = 'uncertain'
-        row.reason = result.reason or 'Non-GET request sent without clear confirmation; verify in employer portal.'
+        # Live mode, form channel: never submits. Prepared forms become needs_manual (form_ready)
+        # unless the session already ended with another manual reason.
+        row.state = 'needs_manual'
         row.claim_token = None
         row.updated_at = now
+        if result.outcome == 'dry_run_done' and result.reason not in _START_CHAIN_MANUAL_REASONS:
+            row.reason = FORM_READY_REASON
+            append_log(row, 'system', 'Form prepared in dry-run mode; ready for manual submission.')
+        else:
+            row.reason = result.reason or result.summary or 'Form requires manual completion.'
         return row.state
+
+
+# --- Manual form-ready digest notifications ---------------------------------------
+
+def build_form_ready_notification_email(
+    *,
+    from_address: str,
+    to_address: str,
+    items: list[dict[str, Any]],
+    message_id: str | None = None,
+    base_url: str | None = None,
+) -> EmailMessage:
+    """Build a digest notification email (plain text + simple HTML) for ``form_ready`` rows.
+
+    Includes only job title, company, match score, apply URL, and (when ``base_url`` is given)
+    a Radius link. Never includes filled form contents, CV text, or sheet notes.
+    """
+    clean_from = _normalize_header_value(from_address)
+    clean_to = _normalize_header_value(to_address)
+    if not clean_from or not clean_to:
+        raise ValueError('From and To headers must be non-empty.')
+    if not items:
+        raise ValueError('Notification digest requires at least one item.')
+    domain = clean_from.rsplit('@', 1)[-1]
+    clean_msgid = _normalize_header_value(message_id or f'<radius-notify.{uuid.uuid4().hex}@{domain}>')
+    count = len(items)
+    noun = 'application' if count == 1 else 'applications'
+    subject = _normalize_header_value(f'Radius: {count} {noun} ready to submit', max_length=200)
+
+    clean_base = str(base_url or '').strip().rstrip('/')
+    if clean_base and not apply_session.public_url(clean_base):
+        clean_base = ''
+
+    msg = EmailMessage()
+    msg['From'] = clean_from
+    msg['To'] = clean_to
+    msg['Subject'] = subject
+    msg['Message-ID'] = clean_msgid
+    msg['Auto-Submitted'] = 'auto-generated'
+    msg['X-Radius-Notification'] = 'form-ready-digest'
+
+    intro = (
+        f'{count} web-form {"application is" if count == 1 else "applications are"} '
+        'prepared and ready for you to submit manually:'
+    )
+    plain_lines = [intro, '']
+    html_items: list[str] = []
+
+    for index, item in enumerate(items, start=1):
+        title = _normalize_header_value(item.get('title') or 'Untitled role', max_length=300)
+        company = _normalize_header_value(item.get('company') or 'Unknown company', max_length=300)
+        score = item.get('score')
+        score_text = f' (match score: {int(score)})' if score is not None else ''
+        raw_apply_url = str(item.get('apply_url') or '').strip()
+        apply_url = raw_apply_url if apply_session.public_url(raw_apply_url) else ''
+        job_id = item.get('job_id')
+        radius_url = f'{clean_base}/jobs/{int(job_id)}' if (clean_base and job_id is not None) else ''
+
+        plain_lines.append(f'{index}. {title} — {company}{score_text}')
+        if apply_url:
+            plain_lines.append(f'   Apply: {apply_url}')
+        if radius_url:
+            plain_lines.append(f'   Radius: {radius_url}')
+        plain_lines.append('')
+
+        esc_title = html.escape(title, quote=True)
+        esc_company = html.escape(company, quote=True)
+        esc_score = html.escape(score_text, quote=True)
+        parts = [f'<strong>{esc_title}</strong> &mdash; {esc_company}{esc_score}']
+        links: list[str] = []
+        if apply_url:
+            esc_apply = html.escape(apply_url, quote=True)
+            links.append(f'<a href="{esc_apply}">Apply</a>')
+        if radius_url:
+            esc_radius = html.escape(radius_url, quote=True)
+            links.append(f'<a href="{esc_radius}">Open in Radius</a>')
+        if links:
+            parts.append('<br>' + ' &middot; '.join(links))
+        html_items.append(f'<li>{"".join(parts)}</li>')
+
+    footer = 'Radius never submits web forms automatically. Open each apply link above to submit, then mark it as sent in Radius.'
+    plain_lines.append(footer)
+    msg.set_content('\n'.join(plain_lines) + '\n', charset='utf-8')
+
+    html_body = (
+        '<!doctype html><html><body>'
+        f'<p>{html.escape(intro, quote=True)}</p>'
+        f'<ol>{"".join(html_items)}</ol>'
+        f'<p>{html.escape(footer, quote=True)}</p>'
+        '</body></html>'
+    )
+    msg.add_alternative(html_body, subtype='html', charset='utf-8')
+    return msg
+
+
+def _smtp_send_notification(cfg: SmtpConfig, message: EmailMessage, to_address: str) -> None:
+    """Connect, authenticate, and send a notification strictly to ``to_address``."""
+    server = _smtp_connect(cfg)
+    try:
+        server.send_message(message, from_addr=cfg.from_address, to_addrs=[to_address])
+    finally:
+        _smtp_close(server)
+
+
+def send_form_ready_notifications_once(
+    *,
+    session_factory=None,
+    smtp_send_fn=None,
+    now: datetime | None = None,
+    batch_limit: int = NOTIFY_BATCH_LIMIT,
+) -> int:
+    """Claim up to 20 un-notified ``form_ready`` rows and send one digest email to ``RADIUS_AUTO_APPLY_NOTIFY_TO``.
+
+    Does not depend on ``RADIUS_AUTO_APPLY_LIVE``; requires only ``RADIUS_AUTO_APPLY_NOTIFY_TO`` and SMTP.
+    Failures increment ``notify_attempts`` with backoff (max 5) and never alter row ``state`` or ``reason``.
+    """
+    to_address = notify_to_address(log_invalid=True)
+    if to_address is None:
+        return 0
+    cfg = smtp_config()
+    if cfg is None:
+        return 0
+
+    factory = session_factory or SessionLocal
+    current = now or utcnow()
+    limit = max(1, min(int(batch_limit), NOTIFY_BATCH_LIMIT))
+
+    with factory.begin() as session:
+        rows = session.scalars(
+            select(AutoApplication)
+            .where(
+                AutoApplication.state == 'needs_manual',
+                AutoApplication.reason == FORM_READY_REASON,
+                AutoApplication.notified_at.is_(None),
+                AutoApplication.notify_attempts < MAX_NOTIFY_ATTEMPTS,
+                or_(
+                    AutoApplication.notify_next_attempt_at.is_(None),
+                    AutoApplication.notify_next_attempt_at <= current,
+                ),
+            )
+            .order_by(AutoApplication.created_at.asc(), AutoApplication.id.asc())
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        ).all()
+        if not rows:
+            return 0
+
+        job_ids = sorted({int(row.job_id) for row in rows if row.job_id is not None})
+        jobs_by_id: dict[int, Job] = {}
+        if job_ids:
+            for job in session.scalars(
+                select(Job)
+                .where(Job.id.in_(job_ids))
+                .options(
+                    joinedload(Job.employer_company),
+                    joinedload(Job.feed).joinedload(JobFeed.company),
+                )
+            ).unique().all():
+                jobs_by_id[int(job.id)] = job
+
+        claimed_ids: list[int] = []
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            claimed_ids.append(int(row.id))
+            job = jobs_by_id.get(int(row.job_id)) if row.job_id is not None else None
+            title = (job.title if job is not None and job.title else None) or (
+                f'Job #{row.job_id}' if row.job_id is not None else row.vacancy_key
+            )
+            company = (job_company_name(job) if job is not None else None) or 'Unknown company'
+            score = row.planned_score
+            if score is None and row.job_id is not None:
+                score = session.scalar(
+                    select(ProfileJobMatch.match_score).where(
+                        ProfileJobMatch.profile_id == row.profile_id,
+                        ProfileJobMatch.job_id == row.job_id,
+                    )
+                )
+            apply_url = row.target if apply_session.public_url(row.target or '') else (
+                job.url if job is not None and apply_session.public_url(job.url or '') else ''
+            )
+            items.append({
+                'id': int(row.id),
+                'job_id': int(row.job_id) if row.job_id is not None else None,
+                'title': title,
+                'company': company,
+                'score': int(score) if score is not None else None,
+                'apply_url': apply_url,
+            })
+            # Short lease while SMTP runs so concurrent workers skip this batch without losing it on crash.
+            row.notify_next_attempt_at = current + NOTIFY_CLAIM_LEASE
+
+    message = build_form_ready_notification_email(
+        from_address=cfg.from_address,
+        to_address=to_address,
+        items=items,
+    )
+
+    try:
+        if smtp_send_fn is not None:
+            smtp_send_fn(cfg, message)
+        else:
+            _smtp_send_notification(cfg, message, to_address)
+    except Exception as error:  # noqa: BLE001
+        category, code = classify_smtp_error(error)
+        safe_err = format_smtp_error(category, code)
+        gave_up = False
+        with factory.begin() as session:
+            failed_rows = session.scalars(
+                select(AutoApplication)
+                .where(
+                    AutoApplication.id.in_(claimed_ids),
+                    AutoApplication.notified_at.is_(None),
+                )
+                .order_by(AutoApplication.id.asc())
+                .with_for_update()
+            ).all()
+            for row in failed_rows:
+                row.notify_attempts = int(row.notify_attempts or 0) + 1
+                if row.notify_attempts >= MAX_NOTIFY_ATTEMPTS:
+                    row.notify_next_attempt_at = None
+                    gave_up = True
+                else:
+                    delay = NOTIFY_RETRY_BACKOFF[min(row.notify_attempts - 1, len(NOTIFY_RETRY_BACKOFF) - 1)]
+                    row.notify_next_attempt_at = current + delay
+        if gave_up:
+            LOG.warning('form_ready_notify_gave_up (%s)', safe_err)
+        else:
+            LOG.warning('form_ready_notify_failed (%s)', safe_err)
+        return 0
+
+    sent_at = now or utcnow()
+    with factory.begin() as session:
+        sent_rows = session.scalars(
+            select(AutoApplication)
+            .where(
+                AutoApplication.id.in_(claimed_ids),
+                AutoApplication.notified_at.is_(None),
+            )
+            .order_by(AutoApplication.id.asc())
+            .with_for_update()
+        ).all()
+        for row in sent_rows:
+            row.notified_at = sent_at
+            row.notify_next_attempt_at = None
+    return len(claimed_ids)
 
 
 # --- Reconciliation & Candidate Planning ------------------------------------------
@@ -3083,11 +3240,9 @@ def plan_candidates_once(*, session_factory=None) -> int:
 
         run_mode = effective_mode(settings.mode)
         settings_version = int(settings.settings_version or 1)
-        # Round 5 (1.1): without RADIUS_AUTO_APPLY_LIVE_FORMS=1, form rows are planned as dry-run.
-        planned_modes = sorted({run_mode, effective_channel_mode(settings.mode, 'form')})
         in_flight = int(session.scalar(select(func.count()).select_from(AutoApplication).where(
             AutoApplication.profile_id == profile.id,
-            AutoApplication.mode.in_(planned_modes),
+            AutoApplication.mode == run_mode,
             AutoApplication.state.in_(IN_FLIGHT_LEDGER_STATUSES),
         )) or 0)
         budget = max(0, min(settings.daily_limit, MAX_QUEUED_BATCH) - in_flight)
@@ -3124,15 +3279,6 @@ def plan_candidates_once(*, session_factory=None) -> int:
                 session, profile, job, settings,
                 mode=run_mode, require_smtp_for_live_email=True,
             )
-            row_mode = run_mode
-            if result.eligible:
-                row_mode = effective_channel_mode(settings.mode, result.channel)
-                if row_mode != run_mode:
-                    # A live form row without the forms gate runs as dry-run: apply the dry-run rules.
-                    result = check_eligibility(
-                        session, profile, job, settings,
-                        mode=row_mode, require_smtp_for_live_email=True,
-                    )
             if not result.eligible:
                 last_evaluated = (match_score, job.id)
                 if result.reason == 'very_fitting_manual' and result.vacancy_key and result.channel and result.target:
@@ -3214,13 +3360,13 @@ def plan_candidates_once(*, session_factory=None) -> int:
                         company_keys=list(result.company_keys),
                         channel=result.channel or 'form',
                         target=result.target or job.url,
-                        mode=row_mode,
+                        mode=run_mode,
                         state='queued',
                         planned_score=result.score,
                         planned_content_hash=job.source_content_hash,
                         settings_version=settings_version,
                         log=[{'at': now.isoformat(), 'kind': 'system',
-                              'text': f'Queued ({row_mode}, {result.channel}, score {result.score}).'}],
+                              'text': f'Queued ({run_mode}, {result.channel}, score {result.score}).'}],
                         created_at=now,
                         updated_at=now,
                     )
@@ -3261,11 +3407,9 @@ def advance_preparing_once(*, session_factory=None) -> int:
             AutoApplication.state.in_(('queued', 'preparing')),
             or_(AutoApplication.next_attempt_at.is_(None), AutoApplication.next_attempt_at <= now),
         ]
-        # D3: When gated off live, leave live rows untouched (live form rows also need the forms gate).
+        # D3: When gated off live, leave live rows untouched.
         if not live_mode_allowed():
             filters.append(AutoApplication.mode == 'dry_run')
-        elif not live_forms_allowed():
-            filters.append(or_(AutoApplication.mode == 'dry_run', AutoApplication.channel != 'form'))
         rows = session.scalars(
             select(AutoApplication)
             .where(*filters)
@@ -3343,16 +3487,12 @@ def send_next_ready_once(*, session_factory=None, smtp_send_fn=None, form_runner
         settings = session.get(AutoApplySettings, 1)
         if settings is None or not settings.enabled:
             return None
-        email_mode = effective_channel_mode(settings.mode, 'email')
-        form_mode = effective_channel_mode(settings.mode, 'form')
+        run_mode = effective_mode(settings.mode)
         row = session.scalars(
             select(AutoApplication)
             .where(
                 AutoApplication.state == 'ready',
-                or_(
-                    and_(AutoApplication.channel == 'email', AutoApplication.mode == email_mode),
-                    and_(AutoApplication.channel == 'form', AutoApplication.mode == form_mode),
-                ),
+                AutoApplication.mode == run_mode,
                 or_(AutoApplication.next_attempt_at.is_(None), AutoApplication.next_attempt_at <= now),
                 or_(AutoApplication.claim_token.is_(None), AutoApplication.updated_at <= lease_cutoff),
             )
@@ -3446,6 +3586,9 @@ def auto_application_json(row: AutoApplication, *, has_screenshot: bool = False)
         'created_at': row.created_at.isoformat(),
         'updated_at': row.updated_at.isoformat(),
         'sent_at': row.sent_at.isoformat() if row.sent_at else None,
+        'notified_at': row.notified_at.isoformat() if row.notified_at else None,
+        'notify_attempts': int(row.notify_attempts or 0),
+        'notification_status': form_ready_notification_status(row),
     }
 
 

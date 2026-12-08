@@ -7,6 +7,8 @@ Loop order:
 3. Plan highest-scoring eligible candidates in a bounded batch.
 4. Advance ``queued`` / ``preparing`` rows once their AI documents and verified PDFs exist.
 5. Send at most one ``ready`` application per cycle, with a pause between sends.
+6. Send one digest notification email for un-notified ``form_ready`` rows (runs even when
+   auto-apply is disabled and does not depend on ``RADIUS_AUTO_APPLY_LIVE``).
 """
 from __future__ import annotations
 
@@ -148,49 +150,64 @@ def run_cycle(
     # Check master switch before planning/preparing/sending.
     if STOP.is_set():
         return False
+    enabled = False
     try:
         with factory() as session:
             settings = session.get(AutoApplySettings, 1)
             enabled = bool(settings and settings.enabled)
     except Exception as error:  # noqa: BLE001
+        failed = True
         log_worker_failure(LOG, 'Could not read auto-apply settings', error)
-        return True
-    if not enabled:
-        return True
 
-    # 3. Plan eligible candidates (best score first, bounded batch).
+    if enabled:
+        # 3. Plan eligible candidates (best score first, bounded batch).
+        if not STOP.is_set():
+            try:
+                if auto_apply.plan_candidates_once(session_factory=factory):
+                    worked = True
+            except Exception as error:  # noqa: BLE001
+                failed = True
+                log_worker_failure(LOG, 'Could not plan auto-apply candidates', error)
+
+        # 4. Advance queued / preparing rows once documents & PDFs exist.
+        if not STOP.is_set():
+            try:
+                if auto_apply.advance_preparing_once(session_factory=factory):
+                    worked = True
+            except Exception as error:  # noqa: BLE001
+                failed = True
+                log_worker_failure(LOG, 'Could not advance preparing auto-apply rows', error)
+
+        # 5. Send at most one ready application per cycle, with a pause between sends.
+        if not STOP.is_set() and time.monotonic() >= state.get('next_send_at', 0.0):
+            try:
+                outcome = auto_apply.send_next_ready_once(
+                    session_factory=factory,
+                    smtp_send_fn=smtp_send_fn,
+                    form_runner=form_runner,
+                )
+                if outcome and outcome != 'noop':
+                    worked = True
+                    if outcome in ('sent', 'dry_run_done', 'uncertain', 'needs_manual'):
+                        state['next_send_at'] = time.monotonic() + pause_between
+            except Exception as error:  # noqa: BLE001
+                failed = True
+                log_worker_failure(LOG, 'Auto-apply send step failed; retrying next cycle', error)
+
+    # 6. Send one digest notification email per cycle for un-notified form_ready rows
+    # (does not depend on enabled or RADIUS_AUTO_APPLY_LIVE; requires only NOTIFY_TO + SMTP).
     if not STOP.is_set():
         try:
-            if auto_apply.plan_candidates_once(session_factory=factory):
-                worked = True
-        except Exception as error:  # noqa: BLE001
-            failed = True
-            log_worker_failure(LOG, 'Could not plan auto-apply candidates', error)
-
-    # 4. Advance queued / preparing rows once documents & PDFs exist.
-    if not STOP.is_set():
-        try:
-            if auto_apply.advance_preparing_once(session_factory=factory):
-                worked = True
-        except Exception as error:  # noqa: BLE001
-            failed = True
-            log_worker_failure(LOG, 'Could not advance preparing auto-apply rows', error)
-
-    # 5. Send at most one ready application per cycle, with a pause between sends.
-    if not STOP.is_set() and time.monotonic() >= state.get('next_send_at', 0.0):
-        try:
-            outcome = auto_apply.send_next_ready_once(
+            notified = auto_apply.send_form_ready_notifications_once(
                 session_factory=factory,
                 smtp_send_fn=smtp_send_fn,
-                form_runner=form_runner,
             )
-            if outcome and outcome != 'noop':
+            if notified:
+                LOG.info('Sent form-ready digest notification for %s application(s)', notified)
                 worked = True
-                if outcome in ('sent', 'dry_run_done', 'uncertain', 'needs_manual'):
-                    state['next_send_at'] = time.monotonic() + pause_between
         except Exception as error:  # noqa: BLE001
             failed = True
-            log_worker_failure(LOG, 'Auto-apply send step failed; retrying next cycle', error)
+            log_worker_failure(LOG, 'Form-ready digest notification failed; retrying next cycle', error)
 
     return bool(failed or not worked)
 

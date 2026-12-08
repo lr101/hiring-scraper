@@ -74,10 +74,10 @@ TOOLS = [
 SUBMIT_TOOL = {
     'name': 'submit_application',
     'description': (
-        'Submit the completed application form. The session itself locates and validates the final '
-        'submit control inside the filled form — do not pass an element ref. '
-        'Only available in autonomous sessions after every required field is filled, files are uploaded, '
-        'and validation errors are resolved. In dry-run mode this records what would be submitted without clicking.'
+        'Record that the completed application form is ready for the applicant to submit manually, '
+        'without clicking submit. The session itself locates and validates the final submit control '
+        'inside the filled form — do not pass an element ref. Only available in autonomous sessions '
+        'after every required field is filled, files are uploaded, and validation errors are resolved.'
     ),
     'inputSchema': {
         'type': 'object',

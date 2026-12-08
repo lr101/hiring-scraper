@@ -99,8 +99,8 @@ def _status_payload(session: Session) -> dict[str, Any]:
     return {
         'settings': auto_apply.settings_json(settings),
         'live_allowed': auto_apply.live_mode_allowed(),
-        'live_forms_allowed': auto_apply.live_forms_allowed(),
         'smtp': auto_apply.smtp_status(),
+        'notify': auto_apply.notify_status(),
         'inbox': auto_apply_inbox.inbox_status_json(session),
         'sheet': auto_apply.sheet_status_json(settings),
         'counts': auto_apply.ledger_counts(session, profile_id, settings),

@@ -822,8 +822,12 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 self.assertTrue(orm_indexes.issubset(idx_names(table_name)), table_name)
 
             self.assertIn('rearmed_at', cols('auto_applications'))
+            self.assertIn('notified_at', cols('auto_applications'))
+            self.assertIn('notify_attempts', cols('auto_applications'))
+            self.assertIn('notify_next_attempt_at', cols('auto_applications'))
             self.assertIn('send_attempted', idx_def('uq_auto_applications_live_vacancy') or '')
             self.assertIn('send_attempted', idx_def('ix_auto_applications_live_sent') or '')
+            self.assertIn('form_ready', idx_def('ix_auto_applications_form_ready_notify') or '')
             self.assertIn('ck_application_emails_match_strength', con_names('application_emails'))
             self.assertNotIn('uq_application_emails_message_id', con_names('application_emails'))
             self.assertTrue({

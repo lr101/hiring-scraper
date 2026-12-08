@@ -504,6 +504,8 @@ class ParsedEmail:
     sender_authenticated: bool = False
     # Round 8 (3): all parent Message-IDs parsed from every In-Reply-To header (not just the first).
     in_reply_to_ids: tuple[str, ...] = ()
+    # Round 17: X-Radius-Notification marker set on Radius's own form-ready digest emails.
+    is_radius_notification: bool = False
 
 
 # --- IMAP env configuration & error categories (never logged or returned) ---------
@@ -2366,6 +2368,7 @@ def parse_email_bytes(
         calendar_text=calendar.text if calendar is not None else '',
         calendar_events=calendar.events if calendar is not None else (),
         sender_authenticated=_authentication_results_pass(msg, from_domain),
+        is_radius_notification=bool(_safe_header_str(msg, 'X-Radius-Notification').strip()),
     )
 
 

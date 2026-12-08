@@ -46,7 +46,6 @@ MAX_SESSIONS = 2
 IDLE_SECONDS = 20 * 60
 AGENT_SECONDS = 25 * 60
 POST_AFTER_CLICK_SECONDS = 10
-FIRST_POST_ELIGIBILITY_TIMEOUT_SECONDS = 10.0
 TEXT_CHUNK = 6000
 VIEWPORT = {'width': 1280, 'height': 860}
 MAX_LOG = 400
@@ -84,8 +83,7 @@ _FORBIDDEN_AUTONOMOUS_CONSENT = re.compile(
 _DATA_PROCESSING_CONSENT = re.compile(
     r'(datenschutz|privacy|data processing|datenverarbeitung|dsgvo|gdpr|'
     r'einwillig|processing of .*data|bewerbungsprozess|application process)', re.I)
-# Round 5 (2.7): confirmation needs application-specific wording (application, Bewerbung or
-# candidatura) together with a success verb; a bare "successfully submitted" is not enough.
+# Used to distinguish confirmation pages from login walls in is_login_or_account_page.
 _CONFIRMATION_RE = re.compile(
     r'(?:'
     r'\b(?:vielen\s+)?dank\s+f(?:ü|ue)r\s+(?:ihre|deine)\s+bewerbung\b'
@@ -98,26 +96,6 @@ _CONFIRMATION_RE = re.compile(
     r'|\bhemos\s+recibido\s+(?:tu|su)\s+candidatura\b'
     r'|\b(?:tu|su)\s+candidatura\s+(?:ha\s+sido\s+)?(?:recibida|enviada|registrada)\b'
     r'|\bgracias\s+por\s+(?:tu|su)\s+candidatura\b'
-    r')',
-    re.I,
-)
-_CONFIRMATION_NEGATION_RE = re.compile(
-    r"(?:\bunsuccessful\w*|\bnicht\s+erfolgreich\b|\bnot\s+(?:been\s+)?(?:successful|submitted|received|sent)\b|"
-    r"\bcould\s+not\b|\bcouldn'?t\b|\bcan\s*not\b|\bcan'?t\b|\bunable\s+to\b|\bkonnte\s+nicht\b|"
-    r"\bnicht\s+(?:gesendet|(?:ü|ue)bermittelt|abgeschickt|eingegangen|gespeichert)\b|"
-    r"\berrors?\b|\bfehler\w*|\bfailed\b|\bfailure\b|\bfehlgeschlagen\b|\brequired\b|\bpflichtfeld\w*|"
-    r"\binvalid\b|\bung(?:ü|ue)ltig\w*|\bno\s+se\s+pudo\b|\btry\s+again\b|\berneut\s+versuchen\b)",
-    re.I,
-)
-# A document or file upload succeeding is not an application confirmation.
-_DOCUMENT_ONLY_SUCCESS_RE = re.compile(
-    r'(?:'
-    r'\b(?:documents?|files?|attachments?|uploads?|cv|resume|r(?:é|e)sum(?:é|e)|lebenslauf|dokument(?:e)?|datei(?:en)?|'
-    r'anschreiben|anh(?:ä|ae)nge?|documentos?|archivos?)\b[^.!?\n]{0,40}'
-    r'\b(?:successfully\s+)?(?:submitted|uploaded|received|saved|attached|added|hochgeladen|gespeichert|'
-    r'(?:ü|ue)bermittelt|eingereicht|subidos?|cargados?|enviados?)\b'
-    r'|\b(?:successfully|erfolgreich)\s+(?:uploaded|hochgeladen)\b'
-    r'|\bupload\w*\s+(?:complete|erfolgreich|abgeschlossen)\b'
     r')',
     re.I,
 )
@@ -296,9 +274,6 @@ _AUTONOMOUS_INIT_SCRIPT = r"""
     const nativeSubmit = HTMLFormElement.prototype.submit;
     const nativeRequestSubmit = HTMLFormElement.prototype.requestSubmit;
     const nativeGetAttr = HTMLFormElement.prototype.getAttribute;
-    const nativeHasAttr = HTMLFormElement.prototype.hasAttribute;
-    const nativeSetAttr = HTMLFormElement.prototype.setAttribute;
-    const nativeRemoveAttr = HTMLFormElement.prototype.removeAttribute;
     const elemHasAttr = Element.prototype.hasAttribute;
     const formMethodGetter = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'method')?.get;
     const btnFormMethodGetter = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, 'formMethod')?.get;
@@ -367,57 +342,11 @@ _AUTONOMOUS_INIT_SCRIPT = r"""
       }
     };
 
-    const performNativeGetSubmit = (form, submitter) => {
-      let tempInput = null;
-      let hadAction = false;
-      let prevAction = null;
-      let changedAction = false;
-      let hadMethod = false;
-      let prevMethod = null;
-      try {
-        hadMethod = nativeHasAttr.call(form, 'method');
-        prevMethod = nativeGetAttr.call(form, 'method');
-        nativeSetAttr.call(form, 'method', 'get');
-        if (submitter && typeof submitter.getAttribute === 'function') {
-          const fa = submitter.getAttribute('formaction');
-          if (fa) {
-            hadAction = nativeHasAttr.call(form, 'action');
-            prevAction = nativeGetAttr.call(form, 'action');
-            nativeSetAttr.call(form, 'action', fa);
-            changedAction = true;
-          }
-          const sname = submitter.getAttribute('name');
-          if (sname) {
-            tempInput = document.createElement('input');
-            tempInput.type = 'hidden';
-            tempInput.name = sname;
-            tempInput.value = submitter.value || '';
-            form.appendChild(tempInput);
-          }
-        }
-        nativeSubmit.call(form);
-      } finally {
-        if (tempInput && tempInput.parentNode) tempInput.parentNode.removeChild(tempInput);
-        if (changedAction) {
-          if (hadAction && prevAction !== null) nativeSetAttr.call(form, 'action', prevAction);
-          else nativeRemoveAttr.call(form, 'action');
-        }
-        if (hadMethod && prevMethod !== null) nativeSetAttr.call(form, 'method', prevMethod);
-        else nativeRemoveAttr.call(form, 'method');
-      }
-    };
-
     const handleGetSubmit = (form, submitter) => {
       const { actionUrl, fullUrl } = buildGetFormUrl(form, submitter);
       const notify = window.__radiusGetFormSubmit;
       if (typeof notify !== 'function') return;
-      Promise.resolve(notify(bridgeToken, actionUrl, fullUrl))
-        .then((allowed) => {
-          if (allowed === true) {
-            performNativeGetSubmit(form, submitter);
-          }
-        })
-        .catch(() => {});
+      Promise.resolve(notify(bridgeToken, actionUrl, fullUrl)).catch(() => {});
     };
 
     window.addEventListener('submit', (event) => {
@@ -491,7 +420,6 @@ TOOL_ERROR_MESSAGES = {
 # and never includes page-derived labels (such as consent checkbox text).
 TOOL_REFUSAL_MESSAGES = {
     'unknown_ref': 'unknown_ref: Unknown element ref. Call observe again to get current refs.',
-    'claim_token_lost': 'claim_token_lost: Claim token is no longer current; session stopped.',
     'applicant_takeover': 'applicant_takeover: The applicant has taken over. Stop and call finish.',
     'invalid_key': 'invalid_key: Use a key name such as Enter, Tab, Escape, ArrowDown.',
     'submit_enter_refused': 'submit_enter_refused: Enter here could submit the application. Radius never submits; call finish.',
@@ -524,7 +452,7 @@ TOOL_REFUSAL_MESSAGES = {
     ),
     'submit_use_tool': (
         'submit_use_tool: Do not use click on the final submit button. '
-        'Verify every field is complete, then call submit_application.'
+        'Verify every field is complete, then call submit_application to record that the form is ready.'
     ),
     'submit_refused': (
         'submit_refused: This control would submit the application. Radius never submits. '
@@ -544,98 +472,6 @@ def tool_error_code(error: BaseException) -> str:
     """Round 6 (9): the fixed message the tool bridge returns for an unexpected tool exception."""
     is_timeout = isinstance(error, (TimeoutError, asyncio.TimeoutError)) or type(error).__name__ == 'TimeoutError'
     return TOOL_ERROR_MESSAGES['timeout' if is_timeout else 'tool_error']
-
-
-_MARK_CONFIRMATION_REGION_JS = r"""
-({ref, attr}) => {
-  const control = document.querySelector(`[data-radius-submit-ref="${CSS.escape(ref)}"]`);
-  if (!control) return 0;
-  const form = control.form || control.closest('form') || control;
-  let node = form.parentElement;
-  let depth = 1;
-  while (node && node !== document.body && node !== document.documentElement) {
-    node.setAttribute(attr, String(depth));
-    node = node.parentElement;
-    depth += 1;
-  }
-  return depth;
-}
-"""
-
-_CONFIRMATION_REGION_TEXT_JS = r"""
-({attr}) => {
-  const body = document.body;
-  if (!body) return '';
-  if (attr) {
-    let best = null;
-    let bestDepth = Infinity;
-    for (const el of document.querySelectorAll(`[${attr}]`)) {
-      const depth = Number(el.getAttribute(attr));
-      if (el.isConnected && depth < bestDepth) { best = el; bestDepth = depth; }
-    }
-    if (best) return best.innerText || '';
-  }
-  return body.innerText || '';
-}
-"""
-
-
-def _norm_line(line: str) -> str:
-    return ' '.join(str(line or '').split()).casefold()
-
-
-def confirmation_region(pre_text: str, post_text: str) -> str:
-    """Round 5 (2.7): the content that is new after the click in the form's frame.
-
-    That is the element that replaced the form, a message added next to it, or the page that a
-    navigation opened. Lines that were already on screen before the click (navigation, footers, the
-    form itself) are not part of the region.
-    """
-    before = {_norm_line(line) for line in str(pre_text or '').splitlines() if line.strip()}
-    new_lines = [
-        ' '.join(line.split()) for line in str(post_text or '').splitlines()
-        if line.strip() and _norm_line(line) not in before
-    ]
-    return '\n'.join(new_lines)
-
-
-def region_confirms_application(region: str) -> bool:
-    """A region confirms only with application wording and no error, negation or document-only success."""
-    text = str(region or '')
-    if not text.strip():
-        return False
-    if _CONFIRMATION_NEGATION_RE.search(text) or _DOCUMENT_ONLY_SUCCESS_RE.search(text):
-        return False
-    return bool(_CONFIRMATION_RE.search(text))
-
-
-def has_submission_confirmation(text: str, url: str = '') -> bool:
-    """Return True when ``text`` as one region confirms the application (no error, negation or document-only success)."""
-    return region_confirms_application(text or '')
-
-
-def detect_submission_confirmation(
-    pre_text: str,
-    pre_url: str,
-    post_text: str,
-    post_url: str,
-) -> bool:
-    """Require a navigation or DOM change whose new content confirms the application (round 5, 2.7)."""
-    norm_pre = ' '.join(str(pre_text or '').split())
-    norm_post = ' '.join(str(post_text or '').split())
-    navigated = (post_url or '').strip() != (pre_url or '').strip()
-    dom_changed = norm_post != norm_pre
-    if not navigated and not dom_changed:
-        return False
-    region = confirmation_region(pre_text, post_text)
-    if not region_confirms_application(region):
-        return False
-    # The confirmation wording itself must be new, not text that was already on screen.
-    pre_lower = norm_pre.casefold()
-    return any(
-        ' '.join(match.group(0).split()).casefold() not in pre_lower
-        for match in _CONFIRMATION_RE.finditer(region)
-    )
 
 
 def is_multi_tenant_ats_host(host: str | None) -> bool:
@@ -767,12 +603,6 @@ def same_origin(url_a: str | None, url_b: str | None) -> bool:
     """Scheme, canonical host and port are equal (default ports filled in)."""
     a, b = _origin(url_a), _origin(url_b)
     return bool(a[0] and a[1]) and a == b
-
-
-def post_destination_allowed(url: str | None, reserved_url: str | None) -> bool:
-    """Round 5 (2.1): a live non-GET request (or one with a body) may only go to the reserved destination:
-    the exact reserved host, or its registrable domain when it is not a multi-tenant ATS."""
-    return host_allowed_for_submit(str(url or ''), str(reserved_url or ''))
 
 
 def check_autonomous_egress_url(url: str | None) -> str | None:
@@ -1112,28 +942,16 @@ async def _dispose_response(resp) -> None:
 class ApplySession:
     def __init__(self, *, profile_id: int, job_id: int, url: str, title: str, context: dict,
                  files: dict[str, tuple[str, bytes]], autostart: bool = True,
-                 autonomous: bool = False, autonomous_mode: str = 'dry_run',
-                 authorised: bool = False, check_claim=None, on_before_submit=None):
+                 autonomous: bool = False):
         self.id = secrets.token_urlsafe(18)
         self.profile_id, self.job_id, self.start_url, self.job_title = profile_id, job_id, url, title
         self.context, self.files, self.autostart = context, files, autostart
         self.autonomous = bool(autonomous)
-        self.autonomous_mode = autonomous_mode if autonomous_mode in {'dry_run', 'live'} else 'dry_run'
-        # A2 + Round 8 (6): Every autonomous session starts with posting held (no_post), even
-        # when live + authorised. The first non-GET request (or GET-form submission) pauses in the
-        # route handler to run the eligibility re-check before unlocking post_allowed.
-        self._authorised = bool(self.autonomous and self.autonomous_mode == 'live' and authorised)
-        self._post_mode = 'no_post'
-        self._post_gate_failed = False
-        self.first_request_rejected = False
-        self.submission_consumed = False
-        self._post_gate_lock: asyncio.Lock | None = None
-        self._post_gate_lock_loop: asyncio.AbstractEventLoop | None = None
-        self._first_post_check_timeout = FIRST_POST_ELIGIBILITY_TIMEOUT_SECONDS
+        # Autonomous form sessions always run in no_post (dry-run) mode: Radius never submits
+        # web forms in v1; every non-GET request is aborted and every possible submission ends
+        # the session.
         self._bridge_token = secrets.token_hex(16)
-        self._pending_get_form_urls: list[tuple[str, tuple[str, str, int, str], float]] = []
         self._dry_run_get_form_blocked = False
-        self._get_form_submissions = 0
         # Round 12 (F3): the initial load is identified by request identity. ``_initial_request``
         # is the first main-frame document request (recorded synchronously in ``_route``); a later
         # request belongs to the initial load only if its ``redirected_from`` chain reaches that
@@ -1147,18 +965,11 @@ class ApplySession:
         self._prefetched_initial_response = None
         # Round 12 (F2b): set synchronously by a stop path whose reason needs an await to settle.
         self._stop_pending = False
-        self._check_claim = check_claim
-        self._claim_lost = False
-        self._on_before_submit = on_before_submit
         self.autonomous_outcome: str | None = None
         self.autonomous_reason: str | None = None
         self._submit_called = False
-        self._submit_committed = bool(self._authorised)
-        self.non_get_requests = 0
         # Round 5 (2.4): WebSockets are blocked in every autonomous session, so none ever leaves.
         self.websocket_attempts = 0
-        self.websockets_left = 0
-        self._live_blocked_other = 0
         self._step_number = 1
         self._dry_run_step_blocked_post = False
         self._dry_run_blocked_other = 0
@@ -1193,27 +1004,12 @@ class ApplySession:
         self.socket_path = str(self._folder / 'tools.sock')
         self._thread = threading.Thread(target=self._run, name=f'apply-{self.id[:6]}', daemon=True)
 
-    def authorize_live_posting(self) -> None:
-        """Switch an autonomous live session from no_post to post_allowed."""
-        if self.autonomous and self.autonomous_mode == 'live':
-            self._authorised = True
-            self._post_mode = 'post_allowed'
-            self._submit_committed = True
-
-    def _in_no_post_mode(self) -> bool:
-        return self.autonomous and (self.autonomous_mode != 'live' or self._post_mode != 'post_allowed')
-
-    def _can_live_post(self) -> bool:
-        return self.autonomous and self.autonomous_mode == 'live' and self._authorised
-
     def _is_terminal_or_closing(self) -> bool:
         """Round 11 (R9-F2b): True once the session is terminal or closing."""
         return bool(
             self._closing.is_set()
             or self._stop_pending
             or self._egress_blocked
-            or self._post_gate_failed
-            or self._claim_lost
             or self.autonomous_outcome is not None
             or getattr(self, '_finished', False)
         )
@@ -1244,77 +1040,6 @@ class ApplySession:
         self._initial_load_closed = True
         resp, self._prefetched_initial_response = self._prefetched_initial_response, None
         await _dispose_response(resp)
-
-    @staticmethod
-    def _url_origin_path(url: str) -> tuple[str, str, int, str]:
-        parsed = urlsplit(str(url or ''))
-        scheme = (parsed.scheme or '').lower()
-        host = canonicalize_host(parsed.hostname)
-        port = parsed.port if parsed.port is not None else _DEFAULT_PORTS.get(scheme, 0)
-        return (scheme, host, port, parsed.path or '/')
-
-    def _consume_pending_get_form_url(self, url: str) -> bool:
-        now = time.monotonic()
-        self._pending_get_form_urls = [entry for entry in self._pending_get_form_urls if entry[2] >= now]
-        raw_url = str(url or '')
-        target_origin_path = self._url_origin_path(raw_url)
-        for index, (full_url, origin_path, _expires) in enumerate(self._pending_get_form_urls):
-            if raw_url == full_url or target_origin_path == origin_path:
-                self._pending_get_form_urls.pop(index)
-                return True
-        return False
-
-    async def _run_eligibility_recheck(self, *, timeout: float | None = None) -> bool:
-        """Run ``self._on_before_submit`` on a worker thread with a bounded timeout; fail closed."""
-        if self._on_before_submit is None:
-            return True
-        limit = self._first_post_check_timeout if timeout is None else timeout
-        loop = asyncio.get_running_loop()
-        try:
-            still_eligible = await asyncio.wait_for(
-                loop.run_in_executor(None, self._on_before_submit),
-                timeout=limit,
-            )
-        except Exception:  # noqa: BLE001 - timeout or DB error: fail closed
-            return False
-        return still_eligible is True
-
-    async def _acquire_live_submission_slot(self, url: str = '', *, is_get_submit: bool = False) -> bool:
-        """Round 8 (6) + Round 10 (R9-F2) + Round 11 (R9-F2b, R9-F2c): enforce one possibly-submitting
-        request per live session.
-
-        The route hold is always armed: the first possibly-submitting request ALWAYS pauses behind
-        the eligibility hold (even when the pre-click check already passed) and re-checks stop flags
-        after the await before consuming ``submission_consumed``. Any later possibly-submitting
-        request is aborted and ends the session (``uncertain``).
-        """
-        if not self._can_live_post() or self._is_terminal_or_closing():
-            return False
-        loop = asyncio.get_running_loop()
-        if self._post_gate_lock is None or self._post_gate_lock_loop is not loop:
-            self._post_gate_lock = asyncio.Lock()
-            self._post_gate_lock_loop = loop
-        async with self._post_gate_lock:
-            if self._is_terminal_or_closing():
-                return False
-            if self.submission_consumed:
-                self._stop_session('submission_already_consumed', url)
-                return False
-            passed = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
-            # Round 11 (R9-F2b): re-check stop flags after the await before consuming the slot.
-            if self._is_terminal_or_closing():
-                return False
-            if not passed:
-                self._post_gate_failed = True
-                self.first_request_rejected = True
-                self._stop_session('eligibility_changed')
-                return False
-            self._post_mode = 'post_allowed'
-            self.submission_consumed = True
-            self.non_get_requests += 1
-            if is_get_submit:
-                self._get_form_submissions += 1
-            return True
 
     @staticmethod
     def _classify_autonomous_request(
@@ -1358,66 +1083,42 @@ class ApplySession:
         is_get_form: bool = False,
         is_get_fetch: bool = False,
         request=None,
-    ) -> bool:
-        """Round 11 (R9-F1, R9-F2a/b/c) + Round 16 (F1): unified dry-run and live gate for direct
-        requests and hops. A GET ``fetch``/XHR after the initial load (``is_get_fetch``) ends a dry
-        run like a GET navigation; in live it takes the same off-destination stop, eligibility
-        hold and single submission allowance as any possible submission."""
+    ) -> None:
+        """Round 11 (R9-F1, R9-F2a/b) + Round 16 (F1) + Round 17: autonomous sessions always run
+        in no_post (dry-run) mode, so every possibly-submitting direct request or redirect hop is
+        unconditionally aborted and never leaves the browser."""
         if self._is_terminal_or_closing():
             await route.abort('blockedbyclient')
-            return False
-        if not self._can_live_post():
-            # Round 12 (F2b): the session is terminal before the first await on every stop path.
-            if is_get_fetch:
-                self._dry_run_get_form_blocked = True
-                self._log_guard('dry_run_get_fetch_blocked', url)
-                self._mark_dry_run_done('would submit (GET fetch/XHR)')
-                await route.abort('blockedbyclient')
-                await self._end_dry_run_get_form(reason='would submit (GET fetch/XHR)')
-                return False
-            if is_get_form:
-                self._dry_run_get_form_blocked = True
-                self._log_guard('dry_run_get_form_blocked', url)
-                self._mark_dry_run_done('would submit (GET form)')
-                await route.abort('blockedbyclient')
-                await self._end_dry_run_get_form(reason='would submit (GET form)')
-                return False
-            if is_get_nav_submit:
-                self._dry_run_get_form_blocked = True
-                self._log_guard('dry_run_get_nav_blocked', url)
-                self._mark_dry_run_done('would submit (GET navigation)')
-                await route.abort('blockedbyclient')
-                await self._end_dry_run_get_form(reason='would submit (GET navigation)')
-                return False
-            if request is None or self._is_attributable_dry_run_post(request):
-                self._dry_run_step_blocked_post = True
-                self._log_guard('dry_run_step_blocked_post', url)
-            else:
-                self._dry_run_blocked_other += 1
-                self._log_guard('dry_run_blocked_other', url)
+            return
+        # Round 12 (F2b): the session is terminal before the first await on every stop path.
+        if is_get_fetch:
+            self._dry_run_get_form_blocked = True
+            self._log_guard('dry_run_get_fetch_blocked', url)
+            self._mark_dry_run_done('would submit (GET fetch/XHR)')
             await route.abort('blockedbyclient')
-            return False
-        if not post_destination_allowed(url, self.start_url):
-            self._live_blocked_other += 1
-            self._stop_session('off_destination_submit', url)
+            await self._end_dry_run_get_form(reason='would submit (GET fetch/XHR)')
+            return
+        if is_get_form:
+            self._dry_run_get_form_blocked = True
+            self._log_guard('dry_run_get_form_blocked', url)
+            self._mark_dry_run_done('would submit (GET form)')
             await route.abort('blockedbyclient')
-            return False
-        if self.submission_consumed:
-            self._stop_session('submission_already_consumed', url)
+            await self._end_dry_run_get_form(reason='would submit (GET form)')
+            return
+        if is_get_nav_submit:
+            self._dry_run_get_form_blocked = True
+            self._log_guard('dry_run_get_nav_blocked', url)
+            self._mark_dry_run_done('would submit (GET navigation)')
             await route.abort('blockedbyclient')
-            return False
-        if (request is not None and self._agent_active and request.is_navigation_request()
-                and time.monotonic() > self._post_allowed_until):
-            self._log_guard('scripted_submit_blocked', url)
-            await route.abort('blockedbyclient')
-            return False
-        if not await self._acquire_live_submission_slot(url, is_get_submit=is_get_nav_submit):
-            await route.abort('blockedbyclient')
-            return False
-        if self._is_terminal_or_closing():
-            await route.abort('blockedbyclient')
-            return False
-        return True
+            await self._end_dry_run_get_form(reason='would submit (GET navigation)')
+            return
+        if request is None or self._is_attributable_dry_run_post(request):
+            self._dry_run_step_blocked_post = True
+            self._log_guard('dry_run_step_blocked_post', url)
+        else:
+            self._dry_run_blocked_other += 1
+            self._log_guard('dry_run_blocked_other', url)
+        await route.abort('blockedbyclient')
 
     def _mark_dry_run_done(self, reason: str) -> bool:
         """Round 12 (F2b): make a dry run terminal synchronously. False if it already ended."""
@@ -1459,21 +1160,15 @@ class ApplySession:
         return True
 
     async def _on_get_form_submit(self, _source, token: str = '', action_url: str = '', full_url: str = '') -> bool:
-        """Round 8 (5): bridge called by the autonomous init script when a GET form attempts to submit."""
+        """Round 8 (5) + Round 17: bridge called by the autonomous init script when a GET form
+        attempts to submit; always ends the dry run and returns False."""
         if not self.autonomous or not isinstance(token, str) or not secrets.compare_digest(token, self._bridge_token):
             return False
         dest = str(full_url or action_url or '')
-        if not self._can_live_post():
-            self._dry_run_get_form_blocked = True
-            self._log_guard('dry_run_get_form_blocked', dest)
-            await self._end_dry_run_get_form()
-            return False
-        if self._is_terminal_or_closing():
-            return False
-        now = time.monotonic()
-        self._pending_get_form_urls = [entry for entry in self._pending_get_form_urls if entry[2] >= now]
-        self._pending_get_form_urls.append((dest, self._url_origin_path(action_url or dest), now + 15.0))
-        return True
+        self._dry_run_get_form_blocked = True
+        self._log_guard('dry_run_get_form_blocked', dest)
+        await self._end_dry_run_get_form()
+        return False
 
     def _log_guard(self, reason: str, url_or_host: str = '') -> None:
         """C4: Guard/egress diagnostics store canonical hostname and fixed reason code only."""
@@ -1807,15 +1502,10 @@ class ApplySession:
         log_code: str | None = None,
         dry_run_outcome: str | None = None,
     ) -> None:
-        """End an autonomous session with a fixed reason code: ``needs_manual``, or ``uncertain`` when a
-        non-GET request (or a WebSocket or consumed submission) already left the browser in a live session.
-        ``dry_run_outcome`` replaces ``needs_manual`` in a dry run."""
+        """End an autonomous session with a fixed reason code (``needs_manual`` or ``dry_run_outcome``)."""
         if not self._egress_blocked:
             self._egress_blocked = True
-            left = self.non_get_requests > 0 or self.websockets_left > 0 or self.submission_consumed
-            if self.autonomous_mode == 'live' and left:
-                self.autonomous_outcome = 'uncertain'
-            elif dry_run_outcome is not None and self.autonomous_mode != 'live':
+            if dry_run_outcome is not None:
                 self.autonomous_outcome = dry_run_outcome
                 self.summary = reason
             else:
@@ -2086,14 +1776,13 @@ class ApplySession:
                         is_late_fetch=hop_late_fetch,
                     )
                     if hop_submitting:
-                        if not await self._gate_autonomous_possibly_submitting(
+                        await self._gate_autonomous_possibly_submitting(
                             route,
                             url=next_url,
                             is_get_nav_submit=hop_get_nav,
                             is_get_fetch=hop_late_fetch and next_method == 'GET' and not next_has_body,
-                        ):
-                            return
-                        sensitive = True
+                        )
+                        return
                     if is_document and next_method == 'GET' and not sensitive:
                         # Fulfill as an HTML redirect preserving Set-Cookie so Chromium issues
                         # the next hop as a fresh navigation that re-enters _route and updates page.url.
@@ -2183,12 +1872,6 @@ class ApplySession:
                 and not has_body
                 and self._is_initial_load_request(request)
             )
-            is_get_form = (
-                method == 'GET'
-                and not has_body
-                and request.is_navigation_request()
-                and self._consume_pending_get_form_url(url)
-            )
             # Round 16 (F1): every fetch/XHR after the initial load is possibly submitting.
             is_late_fetch = self._is_late_fetch(getattr(request, 'resource_type', None) or '')
             possibly_submitting, is_get_nav_submit = self._classify_autonomous_request(
@@ -2196,28 +1879,18 @@ class ApplySession:
                 has_body=has_body,
                 is_main_doc=is_main_doc,
                 is_initial_nav=is_initial_nav,
-                is_get_form=is_get_form,
                 is_late_fetch=is_late_fetch,
             )
             if possibly_submitting:
-                if scheme not in _HTTP_SCHEMES and self._can_live_post():
-                    await route.abort('blockedbyclient')
-                    return
-                if not await self._gate_autonomous_possibly_submitting(
+                await self._gate_autonomous_possibly_submitting(
                     route,
                     url=url,
                     is_get_nav_submit=is_get_nav_submit,
-                    is_get_form=is_get_form,
                     is_get_fetch=is_late_fetch and method == 'GET' and not has_body,
                     request=request,
-                ):
-                    return
-                if scheme not in _HTTP_SCHEMES:
-                    await route.abort('blockedbyclient')
-                    return
-                await self._fetch_and_fulfill_autonomous(route, sensitive=True, is_main_doc=is_main_doc)
+                )
                 return
-            if not self._can_live_post() and _is_blocked_dry_run_request(request):
+            if _is_blocked_dry_run_request(request):
                 self._dry_run_blocked_other += 1
                 self._log_guard('dry_run_blocked_other', url)
                 await route.abort('blockedbyclient')
@@ -2384,29 +2057,12 @@ class ApplySession:
             raise ToolRefused('unknown_ref')
         return frame.locator(f'[data-radius-ref="{ref}"]').first
 
-    async def _verify_live_claim(self) -> None:
-        """A4: Live autonomous sessions verify their claim token is still current before each tool call."""
-        if not self.autonomous or self.autonomous_mode != 'live' or self._check_claim is None:
-            return
-        loop = asyncio.get_running_loop()
-        valid = bool(await loop.run_in_executor(None, self._check_claim))
-        if not valid:
-            self._claim_lost = True
-            self._finished = True
-            self._agent_active = False
-            self.autonomous_outcome = 'uncertain' if self.non_get_requests > 0 else 'stale_claim'
-            self.autonomous_reason = 'Claim token is no longer current; session stopped.'
-            self._log_guard('claim_token_lost')
-            self.close()
-            raise ToolRefused('claim_token_lost')
-
     async def _tool(self, name: str, args: dict):
         self.touched = time.monotonic()
         # A post is only allowed as the direct result of the previous approved click or key.
         self._post_allowed_until = 0.0
         if not self._agent_active:
             raise ToolRefused('applicant_takeover')
-        await self._verify_live_claim()
         if name == 'observe':
             return await self._observe(int(args.get('text_offset') or 0))
         if name == 'submit_application':
@@ -2416,11 +2072,7 @@ class ApplySession:
             self.needs_user = [str(item)[:1500] for item in (args.get('needs_user') or [])][:30]
             self._finished = True
             if self.autonomous and self.autonomous_outcome is None:
-                self.autonomous_outcome = (
-                    'uncertain'
-                    if (self.autonomous_mode == 'live' and self.non_get_requests > 0)
-                    else 'needs_manual'
-                )
+                self.autonomous_outcome = 'needs_manual'
                 self.autonomous_reason = '; '.join(self.needs_user) or self.summary or 'Blocked before submission.'
             self.log('agent', 'Finished: ' + self.summary)
             return 'Recorded. The applicant will review and submit.'
@@ -2434,14 +2086,14 @@ class ApplySession:
                 raise ToolRefused('invalid_key')
             if key == 'Enter' and await self._focused_is_final():
                 raise ToolRefused('submit_enter_refused')
-            if not self.autonomous or self._can_live_post():
+            if not self.autonomous:
                 self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
             self._last_action_hosts = await self._focused_action_hosts()
             self._last_action_at = time.monotonic()
             self._dry_run_step_blocked_post = False
             await self.page.keyboard.press(key)
             await self._settle(2500)
-            if self.autonomous and not self._can_live_post():
+            if self.autonomous:
                 if self._dry_run_get_form_blocked:
                     return {
                         'mode': 'dry_run',
@@ -2602,32 +2254,6 @@ class ApplySession:
         except Exception:  # noqa: BLE001
             return ''
 
-    async def _mark_confirmation_region(self, frame, submit_ref: str) -> str:
-        """Round 6 (8): tag the submit control's form container and its ancestors before the click.
-
-        The form's parent gets depth 1, its parent depth 2, and so on up to (not including) the
-        body. The attribute name carries a per-call random token. Returns the token ('' on error).
-        """
-        token = secrets.token_hex(6)
-        try:
-            await frame.evaluate(_MARK_CONFIRMATION_REGION_JS, {'ref': str(submit_ref), 'attr': f'data-radius-r{token}'})
-        except Exception:  # noqa: BLE001 - no markers: the frame body is the region
-            return ''
-        return token
-
-    async def _confirmation_region_text(self, frame, token: str) -> str:
-        """Round 6 (8): text of the nearest surviving marked container in ``frame``, else its body."""
-        if frame is None:
-            return ''
-        try:
-            if getattr(frame, 'is_detached', lambda: False)():
-                return ''
-            return str(await frame.evaluate(
-                _CONFIRMATION_REGION_TEXT_JS, {'attr': f'data-radius-r{token}' if token else ''},
-            ) or '')
-        except Exception:  # noqa: BLE001
-            return ''
-
     async def _focused_action_hosts(self) -> set[str]:
         hosts: set[str] = set()
         try:
@@ -2713,169 +2339,17 @@ class ApplySession:
         if is_login_or_account_page(pre_frame_text, has_password_input=has_password, url=frame_url):
             raise ToolRefused('login_page')
 
-        locator = chosen_frame.locator(f'[data-radius-submit-ref="{chosen_meta["ref"]}"]').first
         label = _preview(chosen_meta.get('text') or 'submit', 60)
 
-        if not self._can_live_post():
-            self._submit_called = True
-            self._finished = True
-            self.autonomous_outcome = 'dry_run_done'
-            self.summary = summary or f'Dry run: would submit via "{label}".'
-            self.autonomous_reason = self.summary
-            self.log('agent', f'Dry run: would submit via "{label}".')
-            await self._capture_screenshot()
-            self._agent_active = False
-            return {'mode': 'dry_run', 'would_submit': True, 'control': label}
-
-        # Re-verify claim ownership right before clicking (A4).
-        await self._verify_live_claim()
-        # Round 5 (2.6) + Round 10 (R9-F4) + Round 11 (R9-F2c): re-check eligibility immediately
-        # before the click as an extra early stop (leaving first_request_rejected=False). This NEVER
-        # sets post_allowed or skips the route hold; the first possibly submitting request in _route
-        # always runs the eligibility hold again.
-        if self._on_before_submit is not None:
-            still_eligible = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
-            if self._is_terminal_or_closing():
-                self._submit_called = True
-                self._agent_active = False
-                return {'mode': 'live', 'submitted': False, 'confirmed': False, 'eligibility_changed': True}
-            if not still_eligible:
-                self._submit_called = True
-                self._finished = True
-                self.autonomous_outcome = 'needs_manual'
-                self.autonomous_reason = 'eligibility_changed'
-                self.summary = 'Eligibility changed before the submit click; nothing was submitted.'
-                self._log_guard('eligibility_changed')
-                await self._capture_screenshot()
-                self._agent_active = False
-                return {'mode': 'live', 'submitted': False, 'confirmed': False, 'eligibility_changed': True}
-
         self._submit_called = True
-        self._submit_committed = True
-        # Round 6 (8): mark the form's ancestors so the confirmation region can be found again.
-        region_token = await self._mark_confirmation_region(chosen_frame, chosen_meta['ref'])
-        self._post_allowed_until = time.monotonic() + 20.0
-        pre_url = current_url
-        pre_frame_url = frame_url
-
-        # A5: Dispatch EXACTLY ONE click with NO retry fallback; on timeout/error evaluate outcome as in A3.
-        # Round 5 (2.8): browser exceptions are logged as fixed reason codes only.
-        try:
-            await locator.click(timeout=6000)
-        except Exception:  # noqa: BLE001
-            self._finished = True
-            if not (self._egress_blocked and self.autonomous_outcome is not None):
-                if self.non_get_requests > 0:
-                    self.autonomous_outcome = 'uncertain'
-                    self.summary = summary or 'Submit click failed or timed out after a request left.'
-                    self.autonomous_reason = 'submit_click_error_after_post'
-                else:
-                    self.autonomous_outcome = 'transient_error'
-                    self.summary = summary or 'Submit click failed before any request left.'
-                    self.autonomous_reason = 'submit_click_error'
-                self._log_guard(self.autonomous_reason)
-                await self._capture_screenshot()
-            self._agent_active = False
-            return {
-                'mode': 'live',
-                'submitted': self.non_get_requests > 0,
-                'confirmed': False,
-                'uncertain': self.autonomous_outcome == 'uncertain',
-                'url': self.page_url,
-            }
-
-        self.log('click', f'Submitted via "{label}"')
-        if self._egress_blocked and self.autonomous_outcome is not None:
-            self._finished = True
-            self._agent_active = False
-            return {
-                'mode': 'live',
-                'submitted': self.non_get_requests > 0,
-                'confirmed': False,
-                'uncertain': self.autonomous_outcome == 'uncertain',
-                'url': self.page_url,
-            }
-        try:
-            await self._settle(8000)
-            if self._egress_blocked and self.autonomous_outcome is not None:
-                self._finished = True
-                self._agent_active = False
-                return {
-                    'mode': 'live',
-                    'submitted': self.non_get_requests > 0,
-                    'confirmed': False,
-                    'uncertain': self.autonomous_outcome == 'uncertain',
-                    'url': self.page_url,
-                }
-            await asyncio.sleep(1.5)
-            if self._egress_blocked and self.autonomous_outcome is not None:
-                self._finished = True
-                self._agent_active = False
-                return {
-                    'mode': 'live',
-                    'submitted': self.non_get_requests > 0,
-                    'confirmed': False,
-                    'uncertain': self.autonomous_outcome == 'uncertain',
-                    'url': self.page_url,
-                }
-            await self._capture_screenshot()
-            post_url = self.page.url
-            # Round 6 (8): the diff is computed only within the frame that held the form: the
-            # form's container (the form and what sits next to it), or, when the form was
-            # detached, its nearest surviving ancestor, or the frame body when none survives (the
-            # frame navigated). Text from other frames is ignored; a detached frame has no region.
-            region_post = await self._confirmation_region_text(chosen_frame, region_token)
-            region_pre_url = pre_frame_url
-            region_post_url = str(getattr(chosen_frame, 'url', '') or post_url)
-            confirmed = detect_submission_confirmation(pre_frame_text, region_pre_url, region_post, region_post_url)
-        except Exception:  # noqa: BLE001
-            self._finished = True
-            if not (self._egress_blocked and self.autonomous_outcome is not None):
-                if self.non_get_requests > 0:
-                    self.autonomous_outcome = 'uncertain'
-                    self.summary = summary or 'Error while checking for a confirmation after submitting.'
-                    self.autonomous_reason = 'post_submit_check_error'
-                else:
-                    self.autonomous_outcome = 'transient_error'
-                    self.summary = summary or 'Error after the submit click with no outgoing request.'
-                    self.autonomous_reason = 'post_submit_check_error_no_post'
-                self._log_guard(self.autonomous_reason)
-            self._agent_active = False
-            return {
-                'mode': 'live',
-                'submitted': self.non_get_requests > 0,
-                'confirmed': False,
-                'uncertain': self.autonomous_outcome == 'uncertain',
-                'url': self.page_url,
-            }
-
         self._finished = True
-        if self._egress_blocked and self.autonomous_outcome is not None:
-            self._agent_active = False
-            return {
-                'mode': 'live',
-                'submitted': self.non_get_requests > 0,
-                'confirmed': False,
-                'uncertain': self.autonomous_outcome == 'uncertain',
-                'url': self.page_url,
-            }
-        if confirmed:
-            self.autonomous_outcome = 'sent'
-            self.summary = summary or 'Application submitted and confirmation page detected.'
-            self.autonomous_reason = None
-            self.log('system', 'Confirmation detected after submit.')
-        elif self.non_get_requests > 0:
-            self.autonomous_outcome = 'uncertain'
-            self.summary = summary or 'Submit clicked, but no new confirmation text was detected.'
-            self.autonomous_reason = 'Submitted form without a clear confirmation message; verify in employer portal.'
-            self.log('system', 'No new confirmation message detected after submit; marked uncertain.')
-        else:
-            self.autonomous_outcome = 'needs_manual'
-            self.summary = summary or 'Submit clicked, but no non-GET request left the browser.'
-            self.autonomous_reason = 'No submission request left the browser after clicking submit.'
-            self.log('system', 'No non-GET request left after submit click; marked needs_manual.')
+        self.autonomous_outcome = 'dry_run_done'
+        self.summary = summary or f'Dry run: would submit via "{label}".'
+        self.autonomous_reason = self.summary
+        self.log('agent', f'Dry run: would submit via "{label}".')
+        await self._capture_screenshot()
         self._agent_active = False
-        return {'mode': 'live', 'submitted': confirmed or self.non_get_requests > 0, 'confirmed': confirmed, 'url': self.page.url}
+        return {'mode': 'dry_run', 'would_submit': True, 'control': label}
 
     async def _guarded_click(self, locator, label):
         info = await locator.evaluate(_CLICK_INFO_JS)
@@ -2889,9 +2363,9 @@ class ApplySession:
             if self.autonomous:
                 raise ToolRefused('submit_use_tool')
             raise ToolRefused('submit_refused')
-        # Interactive and authorised live runs allow a brief post window for approved step clicks;
-        # dry_run and pre-authorisation no_post NEVER allow non-GET requests.
-        if not self.autonomous or self._can_live_post():
+        # Interactive sessions allow a brief post window for approved step clicks;
+        # autonomous sessions always run in no_post mode and never allow non-GET requests.
+        if not self.autonomous:
             self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
         action_hosts: set[str] = set()
         for candidate_url in (info.get('frame_url'), info.get('form_action'),
@@ -2909,7 +2383,7 @@ class ApplySession:
         clicked_text = _preview(info.get('text') or label)
         self.log('click', clicked_text)
         await self._settle(4000)
-        if self.autonomous and not self._can_live_post():
+        if self.autonomous:
             if self._dry_run_get_form_blocked:
                 return
             if self._dry_run_step_blocked_post:
@@ -3020,7 +2494,7 @@ class ApplySession:
             mcp_command = [sys.executable, '-m', 'hiring_scraper.app.apply_mcp', self.socket_path]
             if self.autonomous:
                 mcp_command.append('--autonomous')
-            prompt = (build_autonomous_prompt(self.context, sorted(self.files), mode=self.autonomous_mode)
+            prompt = (build_autonomous_prompt(self.context, sorted(self.files))
                       if self.autonomous
                       else build_prompt(self.context, sorted(self.files), instruction))
             codex_runtime.run_tool_agent(
@@ -3036,10 +2510,7 @@ class ApplySession:
                 self.message = 'Codex stopped before finishing. Check the form, continue by hand or let Codex continue.'
                 self.log('system', 'Codex ended without finishing the form.')
                 if self.autonomous and self.autonomous_outcome is None:
-                    if self.autonomous_mode == 'live':
-                        self.autonomous_outcome = 'uncertain' if self.non_get_requests > 0 else 'transient_error'
-                    else:
-                        self.autonomous_outcome = 'needs_manual'
+                    self.autonomous_outcome = 'needs_manual'
                     self.autonomous_reason = 'Codex ended without completing the application.'
             elif self.state == 'filling':
                 self.state = 'review'
@@ -3051,10 +2522,7 @@ class ApplySession:
                 self.state = 'user'
                 self.message = f'Codex stopped: {detail} You can continue by hand.'
             if self.autonomous and self.autonomous_outcome is None:
-                if self.autonomous_mode == 'live':
-                    self.autonomous_outcome = 'uncertain' if self.non_get_requests > 0 else 'transient_error'
-                else:
-                    self.autonomous_outcome = 'needs_manual'
+                self.autonomous_outcome = 'needs_manual'
                 self.autonomous_reason = 'agent_stopped'
             if self.autonomous:
                 self._log_guard('agent_stopped')
@@ -3132,19 +2600,19 @@ Documents you can upload: {documents}
 {instruction}"""
 
 
-AUTONOMOUS_PROMPT = """You fill in and submit a job application form autonomously on the applicant's behalf using only the `radius` tools.
-Current mode: {mode}.
+AUTONOMOUS_PROMPT = """You fill in a job application form in dry-run (no-post) mode to prepare it for the applicant using only the `radius` tools.
+Radius never submits web forms automatically; the applicant submits manually after review.
 
 How to work:
 1. Call `observe` to see the page: its text, open tabs and every field/button/link with a `ref`.
 2. Reach the real application form (click "Apply"/"Jetzt bewerben", navigate to the ATS, follow multi-step pages).
 3. Fill every required and relevant field using only the facts below: `fill`, `select_option`, `set_checked`, `type_text`, and `upload_file` with "cv" and "cover_letter".
 4. `observe` after filling to confirm every required field has a value and there are no validation errors.
-5. Once complete, call `submit_application` (no element ref — the session finds and validates the final submit control itself; in dry_run mode this records "would submit" without clicking).
+5. Once complete, call `submit_application` (no element ref — the session finds and validates the final submit control itself and records what would be submitted without clicking).
 6. If blocked by anything below, call `finish` with the reason in `needs_user` and do NOT call `submit_application`.
 
 Hard rules:
-- Use `submit_application` as the ONLY way to submit. Never use `click` on the final submit button.
+- NEVER click the final submit button. Use `submit_application` to validate the completed form and record that it is ready.
 - Use only the facts below. Never invent dates, numbers, employers, degrees or answers. If a required question has no supporting fact, stop and call `finish`.
 - You may tick a consent checkbox ONLY when it is required to submit AND is the employer's data-processing / privacy consent. Talent-pool, newsletter, marketing and job-alert checkboxes MUST stay unticked.
 - NEVER create accounts, enter passwords, or solve CAPTCHAs. If login, account creation, email verification code, CAPTCHA, or upload failure blocks you, call `finish` immediately with the explanation in `needs_user`.
@@ -3164,10 +2632,9 @@ def build_prompt(context: dict, documents: list[str], instruction: str = '') -> 
                          documents=', '.join(names[d] for d in documents if d in names) or 'none', instruction=extra)
 
 
-def build_autonomous_prompt(context: dict, documents: list[str], *, mode: str = 'dry_run') -> str:
+def build_autonomous_prompt(context: dict, documents: list[str]) -> str:
     names = {'cv': '"cv" (tailored CV PDF)', 'cover_letter': '"cover_letter" (cover letter PDF)'}
     return AUTONOMOUS_PROMPT.format(
-        mode=mode,
         context=json.dumps(context, ensure_ascii=False, indent=1),
         documents=', '.join(names[d] for d in documents if d in names) or 'none',
     )
@@ -3175,21 +2642,16 @@ def build_autonomous_prompt(context: dict, documents: list[str], *, mode: str = 
 
 @dataclass
 class AutonomousFormResult:
-    outcome: str  # 'sent' | 'dry_run_done' | 'needs_manual' | 'uncertain' | 'transient_error' | 'stale_claim'
+    outcome: str  # 'dry_run_done' | 'needs_manual' | 'transient_error'
     reason: str | None
     summary: str
     log: list[dict]
     screenshot: bytes | None
-    submit_committed: bool
-    non_get_requests: int = 0
-    websockets_left: int = 0
-    first_request_rejected: bool = False
 
 
 def run_autonomous(*, profile_id: int, job_id: int, url: str, title: str, context: dict,
-                   files: dict[str, tuple[str, bytes]], mode: str = 'dry_run',
-                   authorised: bool = False, check_claim=None, on_before_submit=None) -> AutonomousFormResult:
-    """Run one headless autonomous apply session inside the worker process (no viewer, no WebSocket)."""
+                   files: dict[str, tuple[str, bytes]]) -> AutonomousFormResult:
+    """Run one headless autonomous dry-run (no_post) apply session inside the worker process."""
     session = ApplySession(
         profile_id=profile_id,
         job_id=job_id,
@@ -3199,10 +2661,6 @@ def run_autonomous(*, profile_id: int, job_id: int, url: str, title: str, contex
         files=files,
         autostart=True,
         autonomous=True,
-        autonomous_mode=mode,
-        authorised=authorised,
-        check_claim=check_claim,
-        on_before_submit=on_before_submit,
     )
     session.start()
     session._thread.join(timeout=AGENT_SECONDS + 90)
@@ -3218,17 +2676,8 @@ def run_autonomous(*, profile_id: int, job_id: int, url: str, title: str, contex
             summary='',
             log=entries,
             screenshot=session.frame,
-            submit_committed=session._submit_committed,
-            non_get_requests=session.non_get_requests,
-            websockets_left=session.websockets_left,
-            first_request_rejected=session.first_request_rejected,
         )
-    if session.autonomous_outcome is not None:
-        outcome = session.autonomous_outcome
-    elif mode == 'live':
-        outcome = 'uncertain' if session.non_get_requests > 0 else 'transient_error'
-    else:
-        outcome = 'needs_manual'
+    outcome = session.autonomous_outcome if session.autonomous_outcome is not None else 'needs_manual'
     reason = session.autonomous_reason or ('; '.join(session.needs_user) if session.needs_user else None)
     return AutonomousFormResult(
         outcome=outcome,
@@ -3236,10 +2685,6 @@ def run_autonomous(*, profile_id: int, job_id: int, url: str, title: str, contex
         summary=session.summary,
         log=entries,
         screenshot=session.frame,
-        submit_committed=session._submit_committed,
-        non_get_requests=session.non_get_requests,
-        websockets_left=session.websockets_left,
-        first_request_rejected=session.first_request_rejected,
     )
 
 

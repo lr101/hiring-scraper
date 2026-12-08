@@ -103,6 +103,9 @@ def upgrade() -> None:
         sa.Column('created_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
         sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False, server_default=sa.text('now()')),
         sa.Column('sent_at', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('notified_at', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('notify_attempts', sa.Integer(), nullable=False, server_default=sa.text('0')),
+        sa.Column('notify_next_attempt_at', sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint("channel IN ('email', 'form')", name='ck_auto_applications_channel'),
         sa.CheckConstraint("mode IN ('dry_run', 'live')", name='ck_auto_applications_mode'),
         sa.CheckConstraint(
@@ -110,6 +113,7 @@ def upgrade() -> None:
             "'dry_run_done', 'needs_manual', 'failed', 'skipped', 'uncertain')",
             name='ck_auto_applications_state',
         ),
+        sa.CheckConstraint('notify_attempts >= 0', name='ck_auto_applications_notify_attempts'),
     )
     op.create_index('ix_auto_applications_job_id', 'auto_applications', ['job_id'])
     op.create_index(
@@ -139,6 +143,14 @@ def upgrade() -> None:
     op.create_index('ix_auto_applications_vacancy_mode', 'auto_applications', ['profile_id', 'vacancy_key', 'mode'])
     op.create_index('ix_auto_applications_company_keys', 'auto_applications', ['company_keys'],
                     postgresql_using='gin')
+    op.create_index(
+        'ix_auto_applications_form_ready_notify',
+        'auto_applications',
+        ['notify_next_attempt_at', 'id'],
+        postgresql_where=sa.text(
+            "state = 'needs_manual' AND reason = 'form_ready' AND notified_at IS NULL AND notify_attempts < 5"
+        ),
+    )
 
     op.create_table(
         'auto_apply_inbox_state',

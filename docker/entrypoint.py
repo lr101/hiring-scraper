@@ -323,7 +323,7 @@ def _process_environment(module: str | None) -> dict[str, str]:
     if module is None:
         return {"DB_APPLICATION_NAME": "radius-api"}
     if module == "auto_apply_worker":
-        # Auto-apply commits 'sending' durably before every live send.
+        # Auto-apply commits 'sending' durably before every live email send (v1 never submits forms).
         return {
             "DB_APPLICATION_NAME": f"radius-{module}",
             "DB_SYNCHRONOUS_COMMIT": "on",
