@@ -1,0 +1,386 @@
+# Auto-apply (v1 spec)
+
+Radius can apply on the applicant's behalf to well-matching jobs, either by email from a
+dedicated application mailbox or by having Codex fill and submit an employer/ATS web form.
+It is opt-in, starts in **dry-run**, and is built around one invariant:
+
+> **Never apply twice, never apply where the applicant is already active, never auto-apply to
+> the very best matches (those stay manual).**
+
+LinkedIn is out of scope for v1 (automating LinkedIn breaks its terms). LinkedIn URLs and
+redirects to LinkedIn are always treated as manual (`needs_manual`).
+
+## Settings and server-side live gate (`auto_apply_settings`)
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | false | Master switch. Off = the worker only imports the sheet and polls the inbox. |
+| `mode` | `dry_run` | `dry_run` plans and fills without ever posting/sending/submitting; `live` sends. |
+| `min_score` | 60 | Lowest match score (0–100) that is auto-applied. |
+| `manual_score` | 85 | Jobs at or above this score are "very fitting" and left to the applicant. |
+| `daily_limit` | 5 | Max live sends (email + form) per UTC day. |
+| `channels` | `["email","form"]` | Allowed channels. |
+| `sheet_url` | null | Google Sheets link (read-only, "anyone with the link can view"). |
+| `sheet_interval_minutes` | 30 | Import interval. |
+| `inbox_enabled` | false | Read the application inbox (IMAP) and run the inbox model check. See `docs/auto-apply-inbox.md`. |
+| `settings_version` | 1 | Bumped by a save that changes `min_score`, `manual_score` or `channels`; stored on every planned row. |
+
+### Server-side live gates (`RADIUS_AUTO_APPLY_LIVE`, `RADIUS_AUTO_APPLY_LIVE_FORMS`)
+
+Radius endpoints have no app-level authentication; production deployments run behind an OIDC
+forward-auth proxy, while Compose binds `0.0.0.0` by default for local convenience. To ensure
+an unprotected API cannot trigger real outbound applications unless the operator explicitly
+opted in on the server, live sending needs server environment gates (set them on both `app`
+and `auto-apply-worker`). Each channel has its own gate:
+
+| Gate | Enables |
+| --- | --- |
+| `RADIUS_AUTO_APPLY_LIVE=1` | Live mode, which sends **email** only. |
+| `RADIUS_AUTO_APPLY_LIVE_FORMS=1` (with `RADIUS_AUTO_APPLY_LIVE=1`) | **Experimental:** live web-form submissions as well. |
+
+* Without `RADIUS_AUTO_APPLY_LIVE=1`, `PUT /api/v1/auto-apply` with `mode="live"` returns
+  **409 Conflict**, and the worker leaves live rows untouched (never consuming a live `ready`
+  row as `dry_run_done`). Live and dry-run rows are separate; mode is fixed when planned.
+* Without `RADIUS_AUTO_APPLY_LIVE_FORMS=1`, form rows are always planned and run as **dry-run**,
+  even in live mode (`effective_channel_mode`). Any live form row left from before is never
+  prepared, claimed or executed while the gate is off. `GET /api/v1/auto-apply` reports
+  `live_forms_allowed`, and Settings says that web forms still run as dry runs.
+* Channels still resolve against the real SMTP configuration when live mode is in effect, so a
+  form row forced to dry-run keeps its channel instead of previewing email without SMTP.
+
+**Rollout order:**
+
+1. **Dry run** (default): check the planned rows, documents and filled forms.
+2. **Live email:** set `RADIUS_AUTO_APPLY_LIVE=1`, configure SMTP, switch to *Live*. Forms keep
+   running as dry runs.
+3. **Live forms (experimental):** add `RADIUS_AUTO_APPLY_LIVE_FORMS=1` only after email has run
+   cleanly; read the residual risks below first.
+
+The inbox has its own switch (`inbox_enabled`, default off). The `RADIUS_APPLY_IMAP_*` variables
+alone never start IMAP polling or model calls, and switching it off stops a running poll before
+its next model call or effect. Automatic stage changes from employer mail that is not a reply to
+an application Radius sent also need `RADIUS_APPLY_IMAP_AUTHSERV_ID` (your provider's
+authserv-id, e.g. `mx.google.com`); without it such mail is review only. See
+`docs/auto-apply-inbox.md`.
+
+### Mail credentials
+
+The SMTP mailbox comes from environment variables, never from the UI or the database:
+`RADIUS_APPLY_SMTP_HOST`, `RADIUS_APPLY_SMTP_PORT` (default 587, STARTTLS; 465 = implicit TLS),
+`RADIUS_APPLY_SMTP_USER`, `RADIUS_APPLY_SMTP_PASSWORD` or `RADIUS_APPLY_SMTP_PASSWORD_FILE`,
+`RADIUS_APPLY_FROM` (the application address; also used as the contact email in auto-filled
+forms). The API reports only whether it is configured and the From address.
+
+## Manual-application sheet import
+
+* Accept a normal Sheets URL (`/spreadsheets/d/<id>/edit#gid=<gid>` or `?gid=`) and convert it to
+  `https://docs.google.com/spreadsheets/d/<id>/export?format=csv&gid=<gid>`; also accept
+  `/pub?output=csv` and direct `export?format=csv` URLs. Only `docs.google.com` hosts.
+  Fetch through the repository's public-host-checked HTTP client (bounded size/time/redirects).
+* Columns are found by header aliases (case/accents-insensitive):
+  title `Puesto|Position|Title|Job|Stelle`, company `Empresa|Company|Firma|Unternehmen`,
+  location `Location|Ubicación|Ort`, status `Estatus|Status|Estado`,
+  date `Último movimiento|Last update|Date|Datum`, link `Link|URL`.
+  **Every other column (notably `Notes / Salary`, which holds passwords) is discarded at
+  parse time and never stored or logged.**
+* Status mapping: empty status and no date → `planned`; empty status with a date or `TBD`
+  → `applied` (waiting); `No`/`Rechazado`/`Rejected`/`Absage` → `rejected`;
+  `Ya no disponible`/`Closed`/`Not available` → `closed`; `Entrevista`/`Interview` →
+  `interview`; `Oferta`/`Offer`/`Accepted` → `accepted`; anything else → `applied`.
+* Date: `2/oct/26`, `18/sep/26` (Spanish/English month abbreviations, `d/mon/yy`), ISO, and
+  `dd.mm.yyyy`. Unparseable → null.
+* Validation and atomic publish:
+  * A response with no header row, missing title/company columns, or **0 data rows when the
+    last good set had more than 3 rows** is rejected as a failure and the last good set is kept.
+  * The sheet is fetched without holding any database lock, and job matches are computed outside
+    the lock in bounded batches. The publish runs in one short transaction taking a non-blocking
+    transaction-level `pg_try_advisory_xact_lock` on the import key (coalescing concurrent imports
+    with `"import already running"`), then the shared `auto_apply_authorise` advisory lock, then
+    locking `auto_apply_settings` `FOR UPDATE`, requiring `settings.sheet_url IS NOT DISTINCT FROM
+    import_url` (aborting without publishing if changed or cleared), and replacing the rows. No
+    session-level lock is held across the fetch, and only one pooled connection is used at a time.
+  * **Stale fetches never publish:** the import reads `sheet_generation` before fetching and
+    publishes only if the generation under the publish lock is still the same. Otherwise a newer
+    import has published meanwhile and this result is discarded (`discarded: true`).
+  * **Live sends require at least one successful import of the currently configured `sheet_url`**,
+    whenever a sheet URL is configured.
+* Rows are stored in `external_applications` with normalised `url_key` (btree-indexed),
+  `title_key`, and `company_keys` (GIN-indexed). Role matching and role dedupe compare the
+  normalised job URL and `raw_metadata.apply_url` against `url_key`, or overlapping
+  `company_keys` plus equal `title_key` (no SQL `ILIKE` prefilter on raw names and no result
+  cap before exact matching, so umlauts/accents like `Müller` / `Muller` always match).
+* Journey sync and momentum:
+  * An **explicit decision** in Radius means `auto_created = false`, OR `previous_status IS NOT NULL`,
+    OR `status <> 'new'`. Matched sheet upserts (and auto-apply `sent` upserts) use an atomic
+    `INSERT … ON CONFLICT DO UPDATE … WHERE (auto_created IS TRUE AND previous_status IS NULL AND status = 'new')`
+    so explicit decisions are never overwritten.
+  * Sheet momentum events carry `source = 'sheet'` and `sheet_row_key` in
+    `application_momentum_events` (unique per `(profile_id, event_type, sheet_row_key)`) and are
+    counted once per sheet row key whether or not the row is matched to a Radius job now.
+
+## Eligibility and send-boundary re-authorisation
+
+A job is a candidate when all of these hold:
+
+1. Job is active, not expired, not a LinkedIn URL (canonicalised host: lowercase, trailing dot
+   stripped, IDNA-encoded), and has an unambiguous allowed channel resolved via the single
+   `resolve_channel(job, settings, smtp_configured)` helper (used identically at planning,
+   preparing, form claim, and final authorisation):
+   * **Email evidence:** text is split into clauses on `.`, `;`, `!`, `?` (whether or not
+     whitespace follows; dots inside email addresses, URLs, host names and numbers never split),
+     line breaks, and immediately before `Fragen`, `questions`, `Rückfragen`, `Ansprechpartner`,
+     `contact`, `Kontakt`. An email address is accepted only when application-intent wording
+     sits in the **same clause** as the address and that clause is **not negated** ("do not
+     send", "don't send", "never send", "nicht an … senden", "keine Bewerbungen an",
+     "no envíes", "no se aceptan", "… are not accepted", "… werden nicht berücksichtigt",
+     "… no serán consideradas"). Negation and intent wording are matched on the clause with
+     every address replaced by a placeholder token, so wording around an address counts
+     (`nicht an jobs@acme.example senden`). `raw_metadata.application_email` goes through the
+     same check against the description.
+   * **Addresses are never shortened.** An address is taken exactly as the pattern matched it,
+     and its domain must have a registrable domain under the Public Suffix List. When its end
+     is ambiguous (a letter the pattern did not consume follows it, as in
+     `jobs@acme.de.Über uns`, or a capitalised label follows a complete domain, as in
+     `jobs@acme.de.Send your CV`), Radius does not guess: the job gets **no email channel**
+     (a form may still be used). `jobs@acme.de. Send your CV` (with a space) is an ordinary
+     sentence end and yields `jobs@acme.de`.
+   * **Form:** a public non-LinkedIn http(s) `apply_url` / job URL.
+   * If neither email nor form is unambiguous, the row is marked `needs_manual` (`ambiguous_channel`).
+2. `min_score <= match_score < manual_score` on a current, non-stale `ProfileJobMatch` with a
+   **non-null**, current `score_version` (`current_score_version()`).
+3. **Role dedupe (permanent):** no `JobApplication` for any job in the vacancy group with
+   `status <> 'new'`; no live `auto_applications` row for the vacancy matching
+   `mode = 'live' AND (state <> 'skipped' OR send_attempted)`; no sheet row matching by
+   `matched_job_id`, `url_key`, or overlapping `company_keys` + equal `title_key`.
+4. **Company dedupe (active only):** no active application at an overlapping company key:
+   * Radius `JobApplication` in `open, in_gots_hand, waiting_for_reply, automated_application,
+     interview, accepted`;
+   * sheet rows in `planned, applied, interview, accepted`;
+   * live ledger rows in flight (`queued, preparing, ready, sending`), OR a `sent` live ledger
+     row **unless the job's current Journey stage is terminal (`rejected`, `closed`,
+     `not_interested`)**. An explicit `new` stage does *not* release the company block while
+     role dedupe stays permanent.
+   * an **uncertain send**: a live row in `uncertain`, or in `needs_manual` with
+     `send_attempted` (something may have left the browser), blocks every role at its company
+     until the applicant resolves it. An exact bounce (`needs_manual`, reason `bounced`) proves
+     the mail never arrived and releases the company.
+   * Company keys: casefold, strip accents, drop legal suffixes (`gmbh, ag, se, kg, co, mbh,
+     inc, ltd, llc, plc, ug, e.v., group, holding`), drop punctuation; names containing `/`, `|`,
+     ` & ` or parentheses yield multiple keys (`nordsol / AuWerk r.e.` → `{auwerk re, nordsol}`).
+5. Daily limit not reached (live mode only), and if `sheet_url` is configured, at least one
+   successful import of that URL has completed.
+
+### Re-authorisation at the send boundary
+
+Before any live send begins — **before SMTP contact for email, and before the browser opens any
+page for a live form session** — inside a `synchronous_commit = on` transaction following the
+strict lock order (`auto_apply_authorise` advisory lock → settings row → ledger rows →
+`job_applications` rows):
+
+* Re-verify `RADIUS_AUTO_APPLY_LIVE=1` (and `RADIUS_AUTO_APPLY_LIVE_FORMS=1` for a form row),
+  `settings.enabled`, `settings.mode == 'live'`, and that the row's channel is still allowed.
+  Selecting the next `ready` row already takes the `auto_apply_authorise` advisory lock first
+  (E1 order).
+* Re-run all eligibility checks using the unified `resolve_channel(job, settings, smtp_configured)`
+  and recompute `company_keys`. Any mismatch against the reservation marks the row `skipped`
+  (`target_changed`) with no send attempted and returns it to planning.
+* Recompute the prepared documents' input digest, revisions, language, and render ID. Stale
+  checks fail closed: a missing fresh digest or missing render ID sends the row back to
+  `preparing` (no send attempted).
+* Commit `state = 'sending'`, `send_attempted = true`, `claim_token`, and `sending_started_at`
+  synchronously before any external I/O or browser start.
+
+## Ledger, ownership lease, and `send_attempted` (`auto_applications`)
+
+Key columns: `id, profile_id, job_id, vacancy_key, company_keys, channel, target, mode, state,
+reason, attempts, next_attempt_at, claim_token (uuid), sending_started_at, send_attempted (bool),
+rearmed_at, planned_score, planned_content_hash, message_id, documents, log, screenshot,
+created_at, updated_at, sent_at`.
+
+States: `queued → preparing → ready → sending → sent` (live) or `→ dry_run_done`;
+terminal `needs_manual`, `failed`, `skipped`, `uncertain`.
+
+* **`send_attempted` and live form outcomes:** set to `true` in the exact same synchronous commit
+  that sets `state = 'sending'` (before SMTP send or before the browser opens any page). The
+  unique partial index enforces uniqueness on `(profile_id, vacancy_key)` where
+  `mode = 'live' AND (state <> 'skipped' OR send_attempted)`. For a live form session, the
+  browser counts outgoing non-GET requests:
+  * **Confirmation detected** → `sent`.
+  * **Zero non-GET requests and zero WebSockets ever left the browser** → nothing could have
+    been submitted; the row returns to `ready` (retry with backoff) or `needs_manual`, clearing
+    `send_attempted` in the same claim-token-fenced write (the only automatic clearing of
+    `send_attempted`).
+  * **The pre-submit re-check failed** (`eligibility_changed`, no click) → `needs_manual`;
+    `send_attempted` stays set when any non-GET request (an upload, say) already left.
+  * **The session stopped with nothing submitted, but a WebSocket had left** → `needs_manual`
+    with `send_attempted` kept.
+  * **Any non-GET request left the browser without clear confirmation** → `uncertain`.
+* **Uncertain resolution and explicit rearm:** the default action on an `uncertain` row is
+  **Mark as sent**. Skipping an `uncertain` row without explicit confirmation keeps
+  `send_attempted = true` so the role stays permanently deduped. In the UI, the secondary button
+  is labelled **"Didn't go out — allow again?"** and requires explicit confirmation
+  (`confirm_not_sent: true`), which clears `send_attempted` and sets `rearmed_at`.
+* **Owner token and 45-minute lease:** every live runner sets `claim_token` and
+  `sending_started_at` when entering `sending` (above `AGENT_SECONDS` = 25 min plus startup). A
+  live form session verifies its `claim_token` is still current before every tool call and stops
+  if the token is gone. All final writes condition on `claim_token`. Startup and periodic
+  recovery mark **only** `sending` rows older than **45 minutes** as `uncertain` (never
+  auto-retried).
+* **Planner fairness and transient blocks:** the planner walks the score band with a rotating
+  keyset cursor stored on `auto_apply_settings`. Transient rejections (company blocked, daily
+  limit, sheet not yet imported) are never persisted; a row in `preparing` that hits a transient
+  block stays `preparing` with a defer time (`next_attempt_at`) and is never turned into
+  `skipped`. A `dry_run_done` or `skipped` (`send_attempted = false`) row is reconsidered when
+  `rearmed_at` is newer than its last attempt, when its score or `source_content_hash`
+  changed (null-safe `IS DISTINCT FROM`), or when its `settings_version` differs from the
+  current one. `settings_version` is bumped only by a save that changes `min_score`,
+  `manual_score` or `channels`: changing `manual_score` alone lets a role left as "very fitting"
+  be planned again, while unrelated saves (inbox switch, daily limit, sheet) do not re-run dry
+  runs. Rows planned before the column existed (`NULL`) count as older than the current
+  version, so they are reconsidered like any other row after a threshold edit.
+
+## Documents
+
+Auto-apply uses the existing preparation pipeline. If no current AI CV + letter exist for the
+job, enqueue preparation (`automatic=True`, posting language via
+`auto_preparation.document_language`) and set the ledger row to `preparing`; the worker picks
+it up again once both documents and their verified PDF renders exist. Never auto-apply with
+hand-edited documents, and re-verify input digest, revisions, language, and render IDs at the
+send boundary.
+
+## Channels and autonomous browser safety
+
+### Email
+
+* Built inside the row's `try` block with `email.message.EmailMessage`; construction errors
+  mark that row `failed`.
+* Header inputs (`From`, `Reply-To`, `To`, `Subject`, `Message-ID`, attachment filenames) have
+  whitespace and newlines collapsed, and `Subject` is capped at 200 characters.
+* `Message-ID` is generated and persisted before contacting SMTP.
+* **SMTP errors:** only a category (`auth_failed`, `connect_failed`, `recipient_refused`,
+  `sender_refused`, `data_error`, `timeout`, `other`) and the numeric SMTP code are stored in
+  `reason` and `log` — server response text is never persisted.
+
+### Autonomous form sessions
+
+Autonomous form sessions reuse `apply_session` inside the worker process (no viewer, no
+WebSocket), while interactive user sessions remain unchanged:
+
+* **Pre-authorisation `no_post` and dry-run policy:** autonomous sessions start in `no_post`
+  mode (switching to `post_allowed` only after the live authorising commit). In `no_post` and
+  `dry_run`, the browser aborts every non-GET request and every request with a body, disables
+  `navigator.sendBeacon` and `navigator.serviceWorker.register`, and blocks service workers
+  (`service_workers='block'`). A blocked request ends dry-run as `stopped at step N (would need
+  to post)` only when it is attributable to advancing the application (a navigation request, or
+  a fetch/XHR to the form frame's host or form `action` host within 3 seconds of a click or key
+  press); analytics, beacons, and third-party requests are silently aborted and counted.
+* **WebSockets are blocked in every autonomous session, live included.** `route_web_socket` is
+  registered before any page exists and closes each socket without connecting. A portal that
+  opens a WebSocket ends the session as `needs_manual` (`websocket_required`), or `uncertain`
+  when a live non-GET request already left.
+* **Live egress:** in a live session any non-GET request, and any request with a body, may go
+  only to the reserved destination: the exact reserved host, or its registrable domain when the
+  host is not a multi-tenant ATS. Everything else (analytics, beacons, third-party uploads) is
+  aborted before it connects and logged as `post_destination_blocked`.
+* **Redirects:** every routed http(s) request (documents, XHR/fetch and every GET subresource:
+  images, fonts, stylesheets, scripts) is fetched with `route.fetch(max_redirects=0)` and each
+  hop is re-checked before connecting. `route.continue_()` is never used for them: the pinned
+  Playwright does not call the route handler again for the redirect hops of a continued request
+  (nor for a fulfilled 3xx), so those hops would go unchecked.
+  * A GET subresource or XHR/fetch follows its redirects inside the route handler, one checked
+    hop at a time, and the final response is fulfilled.
+  * A plain GET navigation keeps the synthetic redirect page, so the browser issues the next hop
+    as a fresh navigation with its own cookie policy.
+  * A request that carries a body, is non-GET, or carries `Authorization` /
+    `Proxy-Authorization` is never rewritten. A cross-origin 3xx on such a request is aborted
+    and ends the session (`cross_origin_redirect`: `needs_manual`, or `uncertain` if a non-GET
+    already left). A same-origin 307/308 is followed here with the hop check and still needs an
+    allowed post destination; credential headers are never carried across origins.
+* **Bounded responses:** downloads are disabled (`accept_downloads=False`). Media
+  (`media` resource type) and event streams (`eventsource`) are aborted outright; a form needs
+  neither. A response whose `Content-Length` is over 10 MB is aborted before its body is read,
+  and one without a `Content-Length` is aborted when the fetched body is over 10 MB (Playwright's
+  `route.fetch` buffers the body, so that check runs after the fetch).
+* **Live submit is one guarded click:** `submit_application` takes no free element ref. The
+  session locates the single visible final-submit control (`is_final_submit` true) inside the
+  currently filled form, verifies BOTH the frame holding the form and the form's resolved
+  `action` URL against the reserved target host (equal host or same registrable domain, from the
+  Public Suffix List including private suffixes via the pinned `publicsuffixlist` package with no
+  network fetch, so `acme.github.io` and `other.github.io` differ; **exact
+  host match required** on multi-tenant ATS domains such as `myworkdayjobs.com`, `workday.com`,
+  `greenhouse.io`, `lever.co`, `personio.de/com`, `softgarden.io/de`, `dvinci-easy.com`,
+  `smartrecruiters.com`, `successfactors.*`, `recruitee.com`, `join.com`, `workable.com`,
+  `ashbyhq.com`), checks that the page/frame is not a login/account-creation page and that no
+  non-required or forbidden consents are ticked, and dispatches **exactly one** click with no
+  retry fallback.
+* **Eligibility re-check right before the click:** immediately before the guarded click a short
+  transaction runs in the E1 lock order (advisory lock → settings → ledger row →
+  `job_applications`). It re-checks both server gates, the settings (enabled, live, channel), the
+  score band including `manual_score`, role and company dedupe, and that this session still owns
+  the claim token. Anything but a clean pass (including a database error) means **no click**:
+  the outcome is `needs_manual` with reason `eligibility_changed`, and `send_attempted` stays set
+  if any non-GET request already left (uploads count).
+* **Confirmation detection:** the diff is computed only within the frame that held the form.
+  Before the click, the form's parent and its ancestors are tagged; afterwards the region is the
+  nearest tagged container that is still attached (the form's container when the form survives,
+  so a message added next to it counts; the nearest surviving ancestor when the form was
+  replaced), or the frame body when none survives (the frame navigated). Text from other frames,
+  and from parts of the frame outside that container, is ignored; a detached form frame has no
+  region (so a live non-GET makes it `uncertain`). Lines already on screen before the click do
+  not count. Within
+  it, `sent` needs application-specific wording (application / Bewerbung / candidatura together
+  with a success verb) that is new. The region is rejected when it also contains error or
+  negation wording (`unsuccessful`, `nicht erfolgreich`, `could not`, `konnte nicht`, `error`,
+  `Fehler`, `failed`, `fehlgeschlagen`, `try again`, `required`, `Pflichtfeld`, `invalid`,
+  `ungültig`, `no se pudo`) or only a document-level success ("Document successfully
+  submitted"). Anything else after a non-GET left is `uncertain`.
+* **Blocked hosts and diagnostics:** each hop is checked against canonicalised hostnames
+  (lowercase, trailing dot stripped, IDNA-encoded) for public hosts and LinkedIn
+  (`linkedin.com`, `lnkd.in`, and subdomains) **before connecting**. Any hit closes the session
+  immediately (`needs_manual` if zero non-GET requests left, otherwise `uncertain`). Guard
+  messages and browser exceptions in autonomous sessions log only a fixed reason code and the
+  canonical hostname (`post_destination_blocked: host`, `tool_error`, `submit_click_error`,
+  `page_load_incomplete`, the exception type name): never page text, exception text, a URL path
+  or a query. The tool bridge returns fixed error codes to the agent (`timeout: …`,
+  `tool_error: …`), never the exception text (Playwright messages can quote page content);
+  Radius's own refusal messages are unchanged.
+
+## Accepted residual risks
+
+- **Email:** a match score can cross `manual_score`, or the applicant can save an application at
+  the same company, between the authorising commit and the SMTP send. The window is seconds.
+- **Forms:** eligibility is re-checked right before the single submit click, so the window is
+  the click itself and the portal's processing. Requests that legitimately left before the
+  click (uploads, step saves to the reserved site) cannot be recalled; an `eligibility_changed`
+  row keeps `send_attempted` and blocks the role and company until the applicant resolves it.
+- **Forms:** confirmation wording is heuristic. A portal that confirms with unusual wording ends
+  `uncertain` (safe default: the role and the company stay blocked until resolved), and a
+  portal that shows a success phrase for something else could be read as `sent`.
+- A sender process suspended for longer than the lease (45 min) and then resumed can still finish its
+  external send after recovery marked the row `uncertain`. Its database writes are fenced by the
+  claim token. The applicant sees the `uncertain` row and checks.
+- DNS rebinding between the check and the connection (same as interactive sessions); deployment-level
+  egress filtering is recommended if untrusted ATS targets need network isolation.
+- Sites that submit applications with a plain GET request are not detected as posts in dry-run.
+
+## Worker, API and UI
+
+`hiring_scraper.app.auto_apply_worker` (compose service `auto-apply-worker`) loops:
+import sheet when due → poll read-only IMAP inbox when due (then run due inbox model checks,
+see `docs/auto-apply-inbox.md`) → reconcile stale `sending` rows
+(>45 min, at startup and periodically) → plan candidates (rotating cursor) → advance `preparing`
+rows → send at most one application per cycle with a pause between sends.
+
+`/api/v1/auto-apply`: `GET` settings (including `inbox_enabled`, `settings_version`) +
+`live_allowed` + `live_forms_allowed` + SMTP/inbox/sheet status + counts;
+`PUT` settings (returns 409 for `mode="live"` without `RADIUS_AUTO_APPLY_LIVE=1`);
+`POST /sheet/import`; `GET /applications` (ledger + inbox mail timeline);
+`POST /applications/{id}/resolve` (`resolution`, optional `confirm_not_sent`);
+`GET /external`; `GET/POST /inbox`; `POST /inbox/{id}/preview` (what a review action would do).
+
+Frontend **Settings → Auto-apply**: fetches settings once on mount, keys activity list fetches
+on `(filter, page)` with an `AbortController` so unsaved settings inputs are never reset by
+list reloads, defaults uncertain resolution to **Mark as sent**, and requires confirmation for
+**"Didn't go out — allow again?"**. It has the **Read employer replies** switch
+(`inbox_enabled`) and, in live mode without the forms gate, says that web forms still run as
+dry runs.

@@ -224,5 +224,1610 @@ class BrowserGuard(unittest.TestCase):
         self.assertEqual(SUBMISSIONS, ['/submitted'])
 
 
+class AutonomousSessionHardeningTests(unittest.TestCase):
+    """Unit-level tests with fakes for items 1, 2, 8, and 17 (no Chromium required)."""
+
+    def _make_session(self, *, url='https://careers.acme.de/apply/1', autonomous=True, mode='dry_run',
+                      authorised=False, check_claim=None, on_before_submit=None):
+        s = apply_session.ApplySession(
+            profile_id=-3, job_id=-3, url=url, title='PM', context={}, files={},
+            autostart=False, autonomous=autonomous, autonomous_mode=mode,
+            authorised=authorised, check_claim=check_claim, on_before_submit=on_before_submit,
+        )
+        self.addCleanup(lambda: __import__('shutil').rmtree(s._folder, ignore_errors=True))
+        s._agent_active = True
+        return s
+
+    def test_item1_dry_run_aborts_xhr_fetch_post_beacon_ws_with_no_click_window(self):
+        import asyncio
+        import types
+
+        session = self._make_session(mode='dry_run')
+        # Even if a click window were set, dry_run must NEVER allow non-GET requests.
+        session._post_allowed_until = time.monotonic() + 60.0
+
+        aborted = []
+        fulfilled = []
+
+        class FakeResp:
+            status = 200
+            headers = {'content-type': 'text/html'}
+            headers_array = []
+
+            async def dispose(self):
+                pass
+
+        class FakeRoute:
+            def __init__(self, req):
+                self.request = req
+
+            async def abort(self, code='failed'):
+                aborted.append((self.request.method, self.request.resource_type, self.request.url, code))
+
+            async def fetch(self, **kwargs):
+                self.fetch_kwargs = kwargs
+                return FakeResp()
+
+            async def fulfill(self, **kwargs):
+                fulfilled.append((self.request.method, self.request.resource_type, self.request.url, kwargs))
+
+            async def continue_(self):
+                pass
+
+        def req(method, url, rtype='xhr', nav=False, headers=None):
+            return types.SimpleNamespace(
+                method=method, url=url, resource_type=rtype,
+                is_navigation_request=lambda: nav,
+                redirected_from=None,
+                headers=headers or {},
+            )
+
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            # XHR POST, fetch POST, beacon POST, form POST, PUT, WebSocket upgrade -> ALL aborted!
+            for r in (
+                req('POST', 'https://careers.acme.de/api/submit', 'xhr'),
+                req('POST', 'https://careers.acme.de/api/apply', 'fetch'),
+                req('POST', 'https://careers.acme.de/analytics', 'beacon'),
+                req('POST', 'https://careers.acme.de/step2', 'document', nav=True),
+                req('PUT', 'https://careers.acme.de/api/draft', 'fetch'),
+                req('GET', 'wss://careers.acme.de/ws', 'websocket'),
+                req('GET', 'https://careers.acme.de/ws', 'other', headers={'Upgrade': 'websocket'}),
+            ):
+                asyncio.run(session._route(FakeRoute(r)))
+            self.assertEqual(len(aborted), 7)
+            self.assertEqual(fulfilled, [])
+            self.assertTrue(session._dry_run_step_blocked_post)
+
+            # Plain GET document passes through route.fetch(max_redirects=0) + fulfill.
+            get_route = FakeRoute(req('GET', 'https://careers.acme.de/form', 'document', nav=True))
+            asyncio.run(session._route(get_route))
+            self.assertEqual(len(fulfilled), 1)
+            self.assertEqual(get_route.fetch_kwargs.get('max_redirects'), 0)
+
+    def test_item1_multistep_post_ends_dry_run_with_step_message(self):
+        import asyncio
+
+        session = self._make_session(mode='dry_run')
+        session._step_number = 2
+
+        class FakeLocator:
+            async def evaluate(self, js, *_a):
+                if 'closest(' in js:
+                    return {'text': 'Weiter', 'type': 'submit', 'filled': 3}
+                return False
+
+            async def click(self, **_kw):
+                # Simulate _route aborting a POST triggered by clicking "Weiter".
+                session._dry_run_step_blocked_post = True
+
+        session._settle = mock.AsyncMock()
+        session._capture_screenshot = mock.AsyncMock()
+        asyncio.run(session._guarded_click(FakeLocator(), 'Weiter'))
+
+        self.assertEqual(session.autonomous_outcome, 'dry_run_done')
+        self.assertEqual(session.autonomous_reason, 'stopped at step 2 (would need to post)')
+        self.assertTrue(session._finished)
+        self.assertFalse(session._agent_active)
+
+    def test_item2_submit_tool_takes_no_ref_clicks_once_no_retry_and_error_is_uncertain(self):
+        import asyncio
+        import types
+
+        # MCP schema must not require or expose free element ref.
+        props = apply_mcp.SUBMIT_TOOL['inputSchema'].get('properties') or {}
+        self.assertNotIn('ref', props)
+        self.assertNotIn('required', apply_mcp.SUBMIT_TOOL['inputSchema'])
+
+        before_called = []
+        session = self._make_session(
+            url='https://careers.acme.de/apply/1',
+            mode='live',
+            authorised=True,
+            on_before_submit=lambda: before_called.append(True) or True,
+        )
+
+        click_calls = []
+        eval_calls = []
+
+        class FailingClickLocator:
+            @property
+            def first(self):
+                return self
+
+            async def click(self, timeout=6000):
+                click_calls.append(timeout)
+                # Simulate a non-GET request leaving before the click timed out (A3/A5 -> uncertain).
+                session.non_get_requests += 1
+                raise TimeoutError('click timed out after dispatch')
+
+            async def evaluate(self, script):
+                eval_calls.append(script)
+
+        async def frame_eval(script, *a):
+            if 'checkedConsents' in script:
+                return {
+                    'has_password_input': False,
+                    'checked_consents': [
+                        {'label': 'Datenschutzerklärung *', 'required': True, 'checked': True},
+                    ],
+                    'candidates': [
+                        {'ref': 'f0s1', 'text': 'Bewerbung absenden', 'type': 'submit',
+                         'filled': 4, 'in_filled_form': True, 'visible': True, 'disabled': False,
+                         'frame_url': 'https://careers.acme.de/apply/1',
+                         'form_action': 'https://careers.acme.de/apply/submit'},
+                    ],
+                }
+            return 'Fill out your application'
+
+        fake_frame = types.SimpleNamespace(
+            is_detached=lambda: False,
+            url='https://careers.acme.de/apply/1',
+            locator=lambda _sel: FailingClickLocator(),
+            evaluate=mock.AsyncMock(side_effect=frame_eval),
+        )
+        session.page = types.SimpleNamespace(
+            url='https://careers.acme.de/apply/1',
+            frames=[fake_frame],
+            evaluate=mock.AsyncMock(return_value='Fill out your application'),
+            is_closed=lambda: False,
+        )
+        session._capture_screenshot = mock.AsyncMock()
+
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            result = asyncio.run(session._submit_application({'summary': 'Filled form'}))
+
+        self.assertEqual(len(before_called), 1)
+        self.assertEqual(len(click_calls), 1)  # Exactly ONE click
+        self.assertEqual(eval_calls, [])       # NO DOM fallback click retry!
+        self.assertEqual(session.autonomous_outcome, 'uncertain')
+        self.assertTrue(result['uncertain'])
+
+    def test_item2_and_item17_submit_checks_host_login_consents_and_new_confirmation_text(self):
+        import asyncio
+        import types
+
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            # C2: same host & same registrable domain allowed; multi-tenant ATS requires EXACT host match; foreign/LinkedIn refused.
+            self.assertTrue(apply_session.host_allowed_for_submit('https://careers.acme.de/step2', 'https://jobs.acme.de/1'))
+            self.assertFalse(apply_session.host_allowed_for_submit('https://boards.greenhouse.io/acme/1', 'https://acme.de/jobs/1'))
+            self.assertTrue(apply_session.host_allowed_for_submit('https://acme.wd3.myworkdayjobs.com/en/apply', 'https://acme.wd3.myworkdayjobs.com/en/job/1'))
+            self.assertFalse(apply_session.host_allowed_for_submit('https://other.wd3.myworkdayjobs.com/en/apply', 'https://acme.wd3.myworkdayjobs.com/en/job/1'))
+            self.assertFalse(apply_session.host_allowed_for_submit('https://evil.other.com/phish', 'https://acme.de/jobs/1'))
+            self.assertFalse(apply_session.host_allowed_for_submit('https://www.linkedin.com/jobs/1', 'https://acme.de/jobs/1'))
+
+        # Login/account page and forbidden checked consents detection.
+        self.assertTrue(apply_session.is_login_or_account_page('Sign in', has_password_input=True))
+        self.assertTrue(apply_session.is_login_or_account_page('Create an account to apply', has_password_input=False))
+        self.assertFalse(apply_session.is_login_or_account_page('Application form for PM role', has_password_input=False))
+        self.assertTrue(apply_session.find_forbidden_checked_consents([
+            {'label': 'Optional Datenschutz consent', 'required': False, 'checked': True},
+        ]))
+        self.assertFalse(apply_session.find_forbidden_checked_consents([
+            {'label': 'Datenschutzerklärung *', 'required': True, 'checked': True},
+        ]))
+
+        # Item 17 / C3: confirmation requires navigation/DOM change AND affirmative wording NOT present pre-click.
+        self.assertFalse(apply_session.detect_submission_confirmation(
+            'Thank you for applying!', 'https://acme.de/apply',
+            'Thank you for applying! Still on form', 'https://acme.de/apply',
+        ))
+        self.assertFalse(apply_session.detect_submission_confirmation(
+            'Application form', 'https://acme.de/apply',
+            'Application form', 'https://acme.de/apply',
+        ))
+        self.assertTrue(apply_session.detect_submission_confirmation(
+            'Application form', 'https://acme.de/apply',
+            'Application form\nThank you for applying! Your application has been received.', 'https://acme.de/apply',
+        ))
+
+        # Ambiguous post-submit outcome (non-GET left, no new confirmation text) -> uncertain.
+        session = self._make_session(url='https://careers.acme.de/apply/1', mode='live', authorised=True)
+        clicked = []
+
+        class OkClickLocator:
+            @property
+            def first(self):
+                return self
+
+            async def click(self, timeout=6000):
+                clicked.append(timeout)
+                session.non_get_requests += 1
+
+        async def ok_frame_eval(script, *a):
+            if 'checkedConsents' in script:
+                return {
+                    'has_password_input': False,
+                    'checked_consents': [],
+                    'candidates': [
+                        {'ref': 'f0s1', 'text': 'Submit application', 'type': 'submit',
+                         'filled': 3, 'in_filled_form': True, 'visible': True, 'disabled': False,
+                         'frame_url': 'https://careers.acme.de/apply/1',
+                         'form_action': 'https://careers.acme.de/apply/submit'},
+                    ],
+                }
+            return 'Application form'
+
+        fake_frame = types.SimpleNamespace(
+            is_detached=lambda: False,
+            url='https://careers.acme.de/apply/1',
+            locator=lambda _sel: OkClickLocator(),
+            evaluate=mock.AsyncMock(side_effect=ok_frame_eval),
+        )
+        session.page = types.SimpleNamespace(
+            url='https://careers.acme.de/apply/1',
+            frames=[fake_frame],
+            evaluate=mock.AsyncMock(side_effect=['Application form', 'Application form (processing...)']),
+            is_closed=lambda: False,
+        )
+        session._settle = mock.AsyncMock()
+        session._capture_screenshot = mock.AsyncMock()
+        with mock.patch.object(apply_session, '_public_host', return_value=True), \
+                mock.patch.object(asyncio, 'sleep', new=mock.AsyncMock()):
+            res = asyncio.run(session._submit_application({'summary': 'Done'}))
+        self.assertEqual(len(clicked), 1)
+        self.assertFalse(res['confirmed'])
+        self.assertEqual(session.autonomous_outcome, 'uncertain')
+
+    def test_item8_linkedin_redirect_and_private_host_set_needs_manual_and_close(self):
+        import asyncio
+        import types
+
+        # 1. Redirect hop to LinkedIn via request.redirected_from -> abort + close + needs_manual('linkedin')
+        s_li = self._make_session(mode='live')
+        aborted = []
+
+        class FakeRoute:
+            def __init__(self, req):
+                self.request = req
+
+            async def abort(self, code='failed'):
+                aborted.append(code)
+
+            async def continue_(self):
+                pass
+
+        hop1 = types.SimpleNamespace(url='https://careers.acme.de/go', redirected_from=None)
+        hop2 = types.SimpleNamespace(
+            url='https://www.linkedin.com/jobs/view/12345',
+            redirected_from=hop1,
+            method='GET',
+            resource_type='document',
+            is_navigation_request=lambda: True,
+            headers={},
+        )
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(s_li._route(FakeRoute(hop2)))
+        self.assertEqual(aborted, ['blockedbyclient'])
+        self.assertEqual(s_li.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s_li.autonomous_reason, 'linkedin')
+        self.assertTrue(s_li._closing.is_set())
+
+        # 2. framenavigated to LinkedIn -> needs_manual('linkedin')
+        s_nav = self._make_session(mode='live')
+        fake_frame = types.SimpleNamespace(url='https://de.linkedin.com/jobs/view/99')
+        fake_page = types.SimpleNamespace(main_frame=fake_frame)
+        s_nav.page = fake_page
+        s_nav._navigated(fake_page, fake_frame)
+        self.assertEqual(s_nav.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s_nav.autonomous_reason, 'linkedin')
+        self.assertTrue(s_nav._closing.is_set())
+
+        # 3. Private host hit -> needs_manual('private_host')
+        s_priv = self._make_session(mode='live')
+        priv_req = types.SimpleNamespace(
+            url='http://169.254.169.254/latest/meta-data',
+            redirected_from=None,
+            method='GET',
+            resource_type='fetch',
+            is_navigation_request=lambda: False,
+            headers={},
+        )
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '0'}):
+            asyncio.run(s_priv._route(FakeRoute(priv_req)))
+        self.assertEqual(s_priv.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s_priv.autonomous_reason, 'private_host')
+        self.assertTrue(s_priv._closing.is_set())
+
+    # --- Review round 3 regression tests (unit-level fakes) -------------------------
+
+    def test_r3_a2_pre_authorisation_live_starts_in_no_post_and_blocks_ws_and_post(self):
+        import asyncio
+        import types
+
+        # Live session NOT yet authorised -> starts in no_post mode (aborts POST + closes WebSocket).
+        session = self._make_session(mode='live', authorised=False)
+        self.assertTrue(session._in_no_post_mode())
+
+        closed_ws = []
+        connected_ws = []
+
+        class FakeWS:
+            url = 'wss://careers.acme.de/live?token=secret-query'
+
+            async def close(self):
+                closed_ws.append(self.url)
+
+            def connect_to_server(self):
+                connected_ws.append(self.url)
+
+        aborted = []
+
+        class FakeRoute:
+            def __init__(self, req):
+                self.request = req
+
+            async def abort(self, code='failed'):
+                aborted.append(code)
+
+            async def fetch(self, **kwargs):
+                return types.SimpleNamespace(status=200, headers={}, headers_array=[], dispose=mock.AsyncMock())
+
+            async def fulfill(self, **kwargs):
+                pass
+
+        post_req = types.SimpleNamespace(
+            method='POST', url='https://careers.acme.de/api/step1', resource_type='fetch',
+            is_navigation_request=lambda: False, redirected_from=None, headers={},
+        )
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(session._route_web_socket(FakeWS()))
+            asyncio.run(session._route(FakeRoute(post_req)))
+        self.assertEqual(len(closed_ws), 1)
+        self.assertEqual(connected_ws, [])
+        self.assertEqual(aborted, ['blockedbyclient'])
+        self.assertEqual(session.non_get_requests, 0)
+
+        # Once authorised, live session allows POST and counts outgoing non-GET requests.
+        session.authorize_live_posting()
+        self.assertFalse(session._in_no_post_mode())
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(session._route(FakeRoute(post_req)))
+        self.assertEqual(session.non_get_requests, 1)
+
+    def test_r3_a4_stale_claim_token_stops_session_on_next_tool_call(self):
+        import asyncio
+
+        claim_valid = [True]
+        session = self._make_session(
+            mode='live', authorised=True, check_claim=lambda: claim_valid[0],
+        )
+        session._observe = mock.AsyncMock(return_value={'url': session.start_url})
+
+        # While claim token is valid, tool call succeeds.
+        res = asyncio.run(session._tool('observe', {}))
+        self.assertEqual(res['url'], session.start_url)
+
+        # Once claim token is gone, the next tool call stops the session immediately!
+        claim_valid[0] = False
+        with self.assertRaises(apply_session.ToolRefused):
+            asyncio.run(session._tool('observe', {}))
+        self.assertTrue(session._claim_lost)
+        self.assertFalse(session._agent_active)
+        self.assertTrue(session._closing.is_set())
+        self.assertEqual(session.autonomous_outcome, 'stale_claim')
+
+    def test_r3_b1_dry_run_websocket_explicitly_blocked(self):
+        import asyncio
+
+        session = self._make_session(mode='dry_run')
+        closed = []
+        connected = []
+
+        class FakeWS:
+            url = 'wss://careers.acme.de/socket/v1?auth=secret123'
+
+            async def close(self):
+                closed.append(True)
+
+            def connect_to_server(self):
+                connected.append(True)
+
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(session._route_web_socket(FakeWS()))
+        self.assertEqual(closed, [True])
+        self.assertEqual(connected, [])
+        # C4: guard diagnostic has host and reason only, no path/query!
+        guard_logs = [e['text'] for e in session.snapshot()['log'] if e['kind'] == 'guard']
+        self.assertTrue(any('websocket_blocked' in t and 'careers.acme.de' in t for t in guard_logs))
+        self.assertFalse(any('secret123' in t or '/socket/v1' in t for t in guard_logs))
+
+    def test_r3_b2_analytics_post_does_not_end_dry_run_while_post_click_form_xhr_does(self):
+        import asyncio
+        import types
+
+        session = self._make_session(url='https://careers.acme.de/apply/1', mode='dry_run')
+        session._last_action_at = time.monotonic()
+        session._last_action_hosts = {'careers.acme.de', 'submit.acme.de'}
+
+        aborted = []
+
+        class FakeRoute:
+            def __init__(self, req):
+                self.request = req
+
+            async def abort(self, code='failed'):
+                aborted.append((self.request.url, code))
+
+        def req(method, url, rtype='xhr', nav=False):
+            return types.SimpleNamespace(
+                method=method, url=url, resource_type=rtype,
+                is_navigation_request=lambda: nav, redirected_from=None, headers={},
+            )
+
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            # 1. Third-party analytics XHR POST right after click -> aborted & counted, does NOT end dry run!
+            asyncio.run(session._route(FakeRoute(req('POST', 'https://analytics.tracker.example/collect', 'xhr'))))
+            # 2. Same-host beacon POST right after click -> aborted & counted, does NOT end dry run!
+            asyncio.run(session._route(FakeRoute(req('POST', 'https://careers.acme.de/metrics', 'beacon'))))
+            self.assertFalse(session._dry_run_step_blocked_post)
+            self.assertEqual(session._dry_run_blocked_other, 2)
+
+            # 3. Same-host XHR AFTER the 3-second window -> does NOT end dry run!
+            session._last_action_at = time.monotonic() - 5.0
+            asyncio.run(session._route(FakeRoute(req('POST', 'https://careers.acme.de/api/autosave', 'xhr'))))
+            self.assertFalse(session._dry_run_step_blocked_post)
+            self.assertEqual(session._dry_run_blocked_other, 3)
+
+            # 4. XHR POST to form host within 3 seconds after a click -> DOES end dry run!
+            session._last_action_at = time.monotonic()
+            asyncio.run(session._route(FakeRoute(req('POST', 'https://careers.acme.de/api/step2', 'xhr'))))
+            self.assertTrue(session._dry_run_step_blocked_post)
+
+            # 5. Fetch POST to form action host within 3 seconds after click -> DOES end dry run!
+            session._dry_run_step_blocked_post = False
+            asyncio.run(session._route(FakeRoute(req('POST', 'https://submit.acme.de/next', 'fetch'))))
+            self.assertTrue(session._dry_run_step_blocked_post)
+
+    def test_r3_c1_redirect_to_linkedin_or_private_host_blocked_before_connecting_and_trailing_dot(self):
+        import asyncio
+        import types
+        from hiring_scraper.auto_apply_sheet import canonicalize_host, is_linkedin_url
+
+        # Trailing-dot and uppercase LinkedIn canonicalisation.
+        self.assertEqual(canonicalize_host('LinkedIn.COM.'), 'linkedin.com')
+        self.assertTrue(is_linkedin_url('https://linkedin.com./jobs/view/123'))
+        self.assertTrue(is_linkedin_url('https://DE.LINKEDIN.COM./in/someone'))
+        self.assertTrue(is_linkedin_url('https://lnkd.in./abc'))
+
+        # Redirect hop to trailing-dot LinkedIn via route.fetch(max_redirects=0) -> blocked BEFORE connecting!
+        session = self._make_session(url='https://careers.acme.de/apply', mode='live', authorised=True)
+        fetched_urls = []
+        aborted = []
+
+        class RedirectRoute:
+            def __init__(self, url, location):
+                self.request = types.SimpleNamespace(
+                    method='GET', url=url, resource_type='document',
+                    is_navigation_request=lambda: True, redirected_from=None, headers={},
+                )
+                self._location = location
+
+            async def fetch(self, **kwargs):
+                self.kwargs = kwargs
+                fetched_urls.append((kwargs.get('url', self.request.url), kwargs.get('max_redirects')))
+                return types.SimpleNamespace(
+                    status=302,
+                    headers={'location': self._location},
+                    headers_array=[],
+                    dispose=mock.AsyncMock(),
+                )
+
+            async def abort(self, code='failed'):
+                aborted.append(code)
+
+            async def fulfill(self, **kwargs):
+                raise AssertionError('Must NOT fulfill redirect to blocked destination')
+
+        route_li = RedirectRoute('https://careers.acme.de/go', 'https://linkedin.com./jobs/1?secret=tok')
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(session._route(route_li))
+        self.assertEqual(fetched_urls, [('https://careers.acme.de/go', 0)])
+        self.assertEqual(aborted, ['blockedbyclient'])
+        self.assertEqual(session.autonomous_outcome, 'needs_manual')
+        self.assertEqual(session.autonomous_reason, 'linkedin')
+        # C4: diagnostics have host and reason only, NO path or query!
+        guard_logs = [e['text'] for e in session.snapshot()['log'] if e['kind'] == 'guard']
+        self.assertTrue(any('egress_linkedin' in t and 'linkedin.com' in t for t in guard_logs))
+        self.assertFalse(any('/jobs/1' in t or 'secret=tok' in t for t in guard_logs))
+
+        # Redirect hop to private host -> blocked BEFORE connecting!
+        session2 = self._make_session(url='https://careers.acme.de/apply', mode='live', authorised=True)
+        fetched_urls.clear()
+        aborted.clear()
+        route_priv = RedirectRoute('https://careers.acme.de/go', 'http://169.254.169.254/latest/meta-data?k=v')
+        with mock.patch.object(
+            apply_session, '_public_host', side_effect=lambda h: h == 'careers.acme.de',
+        ):
+            asyncio.run(session2._route(route_priv))
+        self.assertEqual(fetched_urls, [('https://careers.acme.de/go', 0)])
+        self.assertEqual(aborted, ['blockedbyclient'])
+        self.assertEqual(session2.autonomous_outcome, 'needs_manual')
+        self.assertEqual(session2.autonomous_reason, 'private_host')
+        guard_logs2 = [e['text'] for e in session2.snapshot()['log'] if e['kind'] == 'guard']
+        self.assertTrue(any('egress_private_host' in t and '169.254.169.254' in t for t in guard_logs2))
+        self.assertFalse(any('meta-data' in t or 'k=v' in t for t in guard_logs2))
+
+    def test_r3_c2_iframe_form_action_other_host_and_workday_tenant_mismatch_refused(self):
+        import asyncio
+        import types
+
+        # 1. Iframe form on reserved host posting to a different host -> REFUSED!
+        s1 = self._make_session(url='https://careers.acme.de/jobs/1', mode='live', authorised=True)
+        clicked = []
+
+        class NeverClickLocator:
+            @property
+            def first(self):
+                return self
+
+            async def click(self, timeout=6000):
+                clicked.append(True)
+
+        async def iframe_eval(script, *a):
+            if 'checkedConsents' in script:
+                return {
+                    'has_password_input': False,
+                    'checked_consents': [],
+                    'candidates': [{
+                        'ref': 'f1s1', 'text': 'Submit application', 'type': 'submit',
+                        'filled': 4, 'in_filled_form': True, 'visible': True, 'disabled': False,
+                        'frame_url': 'https://careers.acme.de/embed/form',
+                        'form_action': 'https://collector.evil-other.example/steal?id=9',
+                    }],
+                }
+            return 'Application form'
+
+        top_frame = types.SimpleNamespace(
+            is_detached=lambda: False, url='https://careers.acme.de/jobs/1',
+            evaluate=mock.AsyncMock(return_value={'has_password_input': False, 'checked_consents': [], 'candidates': []}),
+        )
+        sub_frame = types.SimpleNamespace(
+            is_detached=lambda: False, url='https://careers.acme.de/embed/form',
+            locator=lambda _sel: NeverClickLocator(),
+            evaluate=mock.AsyncMock(side_effect=iframe_eval),
+        )
+        s1.page = types.SimpleNamespace(
+            url='https://careers.acme.de/jobs/1',
+            frames=[top_frame, sub_frame],
+            evaluate=mock.AsyncMock(return_value='Apply now'),
+            is_closed=lambda: False,
+        )
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            with self.assertRaises(apply_session.ToolRefused):
+                asyncio.run(s1._submit_application({'summary': 'Filled'}))
+        self.assertEqual(clicked, [])
+        # C4: guard log has host and reason only, no path/query!
+        guard_logs = [e['text'] for e in s1.snapshot()['log'] if e['kind'] == 'guard']
+        self.assertTrue(any('submit_host_mismatch' in t and 'collector.evil-other.example' in t for t in guard_logs))
+        self.assertFalse(any('/steal' in t or 'id=9' in t for t in guard_logs))
+
+        # 2. Workday tenant mismatch (same registrable domain myworkdayjobs.com, different tenant host) -> REFUSED!
+        s2 = self._make_session(
+            url='https://acme.wd3.myworkdayjobs.com/en-US/Careers/job/PM',
+            mode='live', authorised=True,
+        )
+
+        async def wd_eval(script, *a):
+            if 'checkedConsents' in script:
+                return {
+                    'has_password_input': False,
+                    'checked_consents': [],
+                    'candidates': [{
+                        'ref': 'f0s1', 'text': 'Submit application', 'type': 'submit',
+                        'filled': 4, 'in_filled_form': True, 'visible': True, 'disabled': False,
+                        'frame_url': 'https://othercorp.wd3.myworkdayjobs.com/en-US/Careers/apply',
+                        'form_action': 'https://othercorp.wd3.myworkdayjobs.com/en-US/Careers/submit',
+                    }],
+                }
+            return 'Workday form'
+
+        wd_frame = types.SimpleNamespace(
+            is_detached=lambda: False,
+            url='https://othercorp.wd3.myworkdayjobs.com/en-US/Careers/apply',
+            locator=lambda _sel: NeverClickLocator(),
+            evaluate=mock.AsyncMock(side_effect=wd_eval),
+        )
+        s2.page = types.SimpleNamespace(
+            url='https://othercorp.wd3.myworkdayjobs.com/en-US/Careers/apply',
+            frames=[wd_frame],
+            evaluate=mock.AsyncMock(return_value='Workday form'),
+            is_closed=lambda: False,
+        )
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            with self.assertRaises(apply_session.ToolRefused):
+                asyncio.run(s2._submit_application({'summary': 'Filled'}))
+        self.assertEqual(clicked, [])
+
+    def test_r3_c3_error_and_negation_confirmation_rejected_while_affirmative_accepted(self):
+        # Must NOT treat error/negation wording as sent!
+        for rejected_post in (
+            'Your application could not be submitted. Please try again.',
+            'Error: Your application has been submitted failed due to a server error.',
+            'Fehler: Ihre Bewerbung konnte nicht übermittelt werden.',
+            'Pflichtfeld fehlt: Ihre Bewerbung ist noch nicht eingegangen.',
+            'Invalid input: application submitted check failed.',
+            'No se pudo enviar: hemos recibido tu candidatura error.',
+        ):
+            self.assertFalse(
+                apply_session.detect_submission_confirmation(
+                    'Application form', 'https://acme.de/apply',
+                    rejected_post, 'https://acme.de/apply',
+                ),
+                rejected_post,
+            )
+
+        # Affirmative DE/EN/ES confirmation wording IS accepted.
+        for ok_post in (
+            'Thank you for your application! We will be in touch soon.',
+            'Your application has been received.',
+            'Vielen Dank für Ihre Bewerbung! Ihre Bewerbung ist eingegangen.',
+            'Hemos recibido tu candidatura. Gracias.',
+        ):
+            self.assertTrue(
+                apply_session.detect_submission_confirmation(
+                    'Application form', 'https://acme.de/apply',
+                    ok_post, 'https://acme.de/apply',
+                ),
+                ok_post,
+            )
+
+    def test_r3_c4_navigate_diagnostics_omit_url_path_and_query(self):
+        import asyncio
+        import types
+
+        session = self._make_session(url='https://careers.acme.de/apply', mode='dry_run')
+        session.page = types.SimpleNamespace(
+            url='https://careers.acme.de/secret/step?token=abc123',
+            goto=mock.AsyncMock(),
+        )
+        session._settle = mock.AsyncMock()
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(session._tool('navigate', {'url': 'https://careers.acme.de/secret/step?token=abc123'}))
+        all_logs = ' '.join(e['text'] for e in session.snapshot()['log'])
+        self.assertIn('careers.acme.de', all_logs)
+        self.assertNotIn('/secret/step', all_logs)
+        self.assertNotIn('token=abc123', all_logs)
+
+
+@unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
+class AutonomousBrowserRound3Tests(unittest.TestCase):
+    """Real Chromium tests for C1 hop-by-hop redirects before connect and B1 dry-run WebSocket block."""
+
+    def test_c1_chromium_redirect_to_blocked_host_never_connects(self):
+        import asyncio
+        from http.server import BaseHTTPRequestHandler
+
+        evil_hits = []
+        redir_hits = []
+
+        class EvilHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                evil_hits.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'EVIL')
+
+        evil_srv = ThreadingHTTPServer(('127.0.0.1', 0), EvilHandler)
+        threading.Thread(target=evil_srv.serve_forever, daemon=True).start()
+        self.addCleanup(evil_srv.shutdown)
+        self.addCleanup(evil_srv.server_close)
+        evil_port = evil_srv.server_port
+
+        class RedirHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                redir_hits.append(self.path)
+                if self.path == '/to-linkedin':
+                    self.send_response(302)
+                    self.send_header('Location', 'https://linkedin.com./jobs/view/999?trk=secret')
+                    self.end_headers()
+                elif self.path == '/hop1':
+                    self.send_response(302)
+                    self.send_header('Location', '/hop2')
+                    self.end_headers()
+                elif self.path == '/hop2':
+                    self.send_response(302)
+                    self.send_header('Location', f'http://localhost:{evil_port}/secret')
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html')
+                    self.end_headers()
+                    self.wfile.write(b'<h1>ok</h1>')
+
+        redir_srv = ThreadingHTTPServer(('127.0.0.1', 0), RedirHandler)
+        threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+        self.addCleanup(redir_srv.shutdown)
+        self.addCleanup(redir_srv.server_close)
+        redir_port = redir_srv.server_port
+
+        # 1. Redirect to trailing-dot LinkedIn -> blocked before connecting, outcome needs_manual('linkedin').
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
+            s1 = apply_session.ApplySession(
+                profile_id=-9, job_id=-9,
+                url=f'http://127.0.0.1:{redir_port}/to-linkedin',
+                title='Redir', context={}, files={},
+                autostart=False, autonomous=True, autonomous_mode='live', authorised=True,
+            )
+            s1.start()
+            s1._thread.join(timeout=30)
+            s1.close()
+        self.assertEqual(s1.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s1.autonomous_reason, 'linkedin')
+        guard_texts = [e['text'] for e in s1.snapshot()['log'] if e['kind'] == 'guard']
+        self.assertTrue(any('linkedin.com' in t for t in guard_texts))
+        self.assertFalse(any('trk=secret' in t or '/jobs/view' in t for t in guard_texts))
+
+        # 2. 2-hop redirect: 127.0.0.1/hop1 -> 127.0.0.1/hop2 -> localhost:<evil_port>/secret.
+        # Allow ONLY '127.0.0.1' as public and reject 'localhost' -> evil_srv MUST NEVER BE HIT!
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '0', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}), \
+                mock.patch.object(apply_session, '_public_host', side_effect=lambda h: h == '127.0.0.1'):
+            s2 = apply_session.ApplySession(
+                profile_id=-10, job_id=-10,
+                url=f'http://127.0.0.1:{redir_port}/hop1',
+                title='Redir2', context={}, files={},
+                autostart=False, autonomous=True, autonomous_mode='live', authorised=True,
+            )
+            s2.start()
+            s2._thread.join(timeout=30)
+            s2.close()
+        self.assertEqual(s2.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s2.autonomous_reason, 'private_host')
+        self.assertEqual(evil_hits, [])
+        self.assertIn('/hop1', redir_hits)
+        self.assertIn('/hop2', redir_hits)
+
+    def test_b1_chromium_dry_run_blocks_websocket_before_connecting(self):
+        from http.server import BaseHTTPRequestHandler
+
+        ws_connections = []
+        ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ws_sock.bind(('127.0.0.1', 0))
+        ws_sock.listen(5)
+        ws_sock.settimeout(0.2)
+        ws_port = ws_sock.getsockname()[1]
+        stop_ws = threading.Event()
+
+        def accept_ws():
+            while not stop_ws.is_set():
+                try:
+                    conn, _ = ws_sock.accept()
+                    ws_connections.append(True)
+                    conn.close()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+
+        ws_thread = threading.Thread(target=accept_ws, daemon=True)
+        ws_thread.start()
+        self.addCleanup(lambda: (stop_ws.set(), ws_sock.close()))
+
+        class PageHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html')
+                self.end_headers()
+                html = (
+                    f'<!doctype html><html><body><p id="s">init</p><script>'
+                    f'const ws = new WebSocket("ws://127.0.0.1:{ws_port}/live?secret=1");'
+                    f'ws.onclose = () => {{ document.getElementById("s").textContent = "closed"; }};'
+                    f'ws.onerror = () => {{ document.getElementById("s").textContent = "error"; }};'
+                    f'</script></body></html>'
+                ).encode()
+                self.wfile.write(html)
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), PageHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
+            s = apply_session.ApplySession(
+                profile_id=-11, job_id=-11,
+                url=f'http://127.0.0.1:{srv.server_port}/',
+                title='WS', context={}, files={},
+                autostart=False, autonomous=True, autonomous_mode='dry_run',
+            )
+            s.start()
+            s._thread.join(timeout=30)
+            s.close()
+
+        self.assertEqual(ws_connections, [])
+        guard_texts = [e['text'] for e in s.snapshot()['log'] if e['kind'] == 'guard']
+        self.assertTrue(any('websocket_blocked' in t and '127.0.0.1' in t for t in guard_texts))
+        self.assertFalse(any('secret=1' in t for t in guard_texts))
+
+
+
+class _R5Resp:
+    def __init__(self, status=200, headers=None, body=b'ok'):
+        self.status = status
+        self.headers = headers or {}
+        self.headers_array = []
+        self._body = body
+
+    async def body(self):
+        return self._body
+
+    async def dispose(self):
+        pass
+
+
+class _R5Route:
+    """Fake Playwright route recording fetch/abort/fulfill/continue calls."""
+
+    def __init__(self, method, url, *, rtype='fetch', nav=False, body=None, headers=None, responses=()):
+        import types
+
+        hdrs = dict(headers or {})
+
+        async def all_headers():
+            return hdrs
+
+        self.request = types.SimpleNamespace(
+            method=method, url=url, resource_type=rtype, is_navigation_request=lambda: nav,
+            redirected_from=None, headers=hdrs, post_data_buffer=body, all_headers=all_headers,
+        )
+        self._responses = list(responses)
+        self.fetches, self.aborted, self.fulfilled, self.continued = [], [], [], []
+
+    async def fetch(self, **kwargs):
+        self.fetches.append(kwargs)
+        return self._responses.pop(0) if self._responses else _R5Resp()
+
+    async def abort(self, code='failed'):
+        self.aborted.append(code)
+
+    async def fulfill(self, **kwargs):
+        self.fulfilled.append(kwargs)
+
+    async def continue_(self, **kwargs):
+        self.continued.append(kwargs)
+
+
+class Round5FormChannelTests(unittest.TestCase):
+    """Review round 5, section 2 (form channel) with fakes; invented companies only."""
+
+    def _session(self, *, url='https://careers.acme.de/apply/1', mode='live', authorised=True, on_before_submit=None):
+        s = apply_session.ApplySession(
+            profile_id=-51, job_id=-51, url=url, title='PM', context={}, files={},
+            autostart=False, autonomous=True, autonomous_mode=mode, authorised=authorised,
+            on_before_submit=on_before_submit,
+        )
+        self.addCleanup(lambda: __import__('shutil').rmtree(s._folder, ignore_errors=True))
+        s._agent_active = True
+        return s
+
+    def _run(self, session, route):
+        import asyncio
+
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(session._route(route))
+
+    def _guards(self, session):
+        return [e['text'] for e in session.snapshot()['log'] if e['kind'] == 'guard']
+
+    def test_2_1_live_post_to_third_party_host_is_aborted_and_never_fetched(self):
+        session = self._session()
+        for url in (
+            'https://collect.tracker-cloud.example/v1/event?id=secret',
+            'https://boards.greenhouse.io/acme/apply',
+        ):
+            route = _R5Route('POST', url, body=b'event=1')
+            self._run(session, route)
+            self.assertEqual(route.aborted, ['blockedbyclient'])
+            self.assertEqual(route.fetches, [])
+        # A GET carrying a body counts as a post too.
+        get_body = _R5Route('GET', 'https://collect.tracker-cloud.example/pixel', body=b'x=1')
+        self._run(session, get_body)
+        self.assertEqual(get_body.aborted, ['blockedbyclient'])
+        self.assertEqual(session.non_get_requests, 0)
+        self.assertIsNone(session.autonomous_outcome)
+        guards = self._guards(session)
+        self.assertTrue(any(t == 'post_destination_blocked: collect.tracker-cloud.example' for t in guards))
+        self.assertFalse(any('secret' in t for t in guards))
+
+        # The reserved host and its registrable domain may receive the post.
+        same_site = _R5Route('POST', 'https://jobs.acme.de/api/apply', body=b'cv=1')
+        self._run(session, same_site)
+        self.assertEqual(same_site.aborted, [])
+        self.assertEqual(len(same_site.fulfilled), 1)
+        self.assertEqual(session.non_get_requests, 1)
+
+        # A multi-tenant ATS needs the exact tenant host.
+        ats = self._session(url='https://acme.wd3.myworkdayjobs.com/en/job/1')
+        other_tenant = _R5Route('POST', 'https://rival.wd3.myworkdayjobs.com/en/apply', body=b'x')
+        self._run(ats, other_tenant)
+        self.assertEqual(other_tenant.aborted, ['blockedbyclient'])
+        self.assertEqual(other_tenant.fetches, [])
+
+    def test_2_2_cross_origin_307_on_post_is_aborted_and_ends_session_uncertain(self):
+        session = self._session()
+        route = _R5Route(
+            'POST', 'https://careers.acme.de/api/apply', body=b'cv=1',
+            responses=[_R5Resp(307, {'location': 'https://upload.acme-files.example/put?sig=abc'})],
+        )
+        self._run(session, route)
+        self.assertEqual(len(route.fetches), 1)
+        self.assertEqual(route.fetches[0].get('max_redirects'), 0)
+        self.assertEqual(route.aborted, ['blockedbyclient'])
+        self.assertEqual(route.fulfilled, [])
+        # The first POST already left the browser, so the outcome is uncertain.
+        self.assertEqual(session.autonomous_outcome, 'uncertain')
+        self.assertEqual(session.autonomous_reason, 'cross_origin_redirect')
+        self.assertTrue(session._closing.is_set())
+        self.assertFalse(any('sig=abc' in t for t in self._guards(session)))
+
+        # Same host, other port: a different origin, also aborted.
+        port_session = self._session()
+        port_route = _R5Route(
+            'POST', 'https://careers.acme.de/api/apply', body=b'cv=1',
+            responses=[_R5Resp(308, {'location': 'https://careers.acme.de:8443/api/apply'})],
+        )
+        self._run(port_session, port_route)
+        self.assertEqual(port_route.aborted, ['blockedbyclient'])
+        self.assertEqual(port_session.autonomous_reason, 'cross_origin_redirect')
+
+    def test_2_2_same_origin_307_post_is_followed_with_hop_check(self):
+        session = self._session()
+        route = _R5Route(
+            'POST', 'https://careers.acme.de/api/apply', body=b'cv=1',
+            responses=[_R5Resp(307, {'location': '/api/apply/v2'}), _R5Resp(200, {}, b'{"ok":true}')],
+        )
+        self._run(session, route)
+        self.assertEqual(len(route.fetches), 2)
+        self.assertEqual(route.fetches[1]['url'], 'https://careers.acme.de/api/apply/v2')
+        self.assertEqual(route.fetches[1]['method'], 'POST')
+        self.assertTrue(all(f.get('max_redirects') == 0 for f in route.fetches))
+        self.assertEqual(len(route.fulfilled), 1)
+        self.assertEqual(session.non_get_requests, 2)
+        self.assertIsNone(session.autonomous_outcome)
+
+    def test_2_2_credentialed_get_is_not_rewritten_and_cross_origin_redirect_stops(self):
+        session = self._session()
+        route = _R5Route(
+            'GET', 'https://careers.acme.de/account', rtype='document', nav=True,
+            # Cookies are re-applied by the browser on a fresh hop; explicit credentials are not.
+            headers={'authorization': 'Bearer t0k'},
+            responses=[_R5Resp(302, {'location': 'https://sso.identity-hub.example/login'})],
+        )
+        self._run(session, route)
+        self.assertEqual(route.fulfilled, [])
+        self.assertEqual(route.aborted, ['blockedbyclient'])
+        self.assertEqual(session.autonomous_outcome, 'needs_manual')
+        self.assertEqual(session.autonomous_reason, 'cross_origin_redirect')
+
+        # A plain GET navigation keeps the synthetic redirect page (next hop re-enters the router).
+        plain = self._session()
+        nav = _R5Route(
+            'GET', 'https://careers.acme.de/go', rtype='document', nav=True,
+            responses=[_R5Resp(302, {'location': 'https://jobs.acme-partner.example/apply'})],
+        )
+        self._run(plain, nav)
+        self.assertEqual(len(nav.fulfilled), 1)
+        self.assertIn('radius-redirect', nav.fulfilled[0]['body'])
+        self.assertIsNone(plain.autonomous_outcome)
+
+    def test_2_3_subresources_are_hop_checked_media_aborted_and_large_responses_aborted(self):
+        # Round 6 (2): no autonomous http(s) request is continued unchecked any more.
+        session = self._session(mode='dry_run', authorised=False)
+        for rtype in ('image', 'font', 'stylesheet', 'script'):
+            route = _R5Route('GET', f'https://careers.acme.de/static/a.{rtype}', rtype=rtype)
+            self._run(session, route)
+            self.assertEqual(route.continued, [])
+            self.assertEqual(route.fetches, [{'max_redirects': 0}])
+            self.assertEqual(len(route.fulfilled), 1)
+        for rtype in ('media', 'eventsource'):
+            route = _R5Route('GET', f'https://careers.acme.de/static/a.{rtype}', rtype=rtype)
+            self._run(session, route)
+            self.assertEqual(route.continued, [])
+            self.assertEqual(route.fetches, [])
+            self.assertEqual(route.aborted, ['blockedbyclient'])
+        redirected = _R5Route(
+            'GET', 'https://careers.acme.de/static/logo.png', rtype='image',
+            responses=[_R5Resp(302, {'location': 'https://www.linkedin.com/logo.png'})],
+        )
+        self._run(session, redirected)
+        self.assertEqual(redirected.fetches, [{'max_redirects': 0}])
+        self.assertEqual(redirected.aborted, ['blockedbyclient'])
+        self.assertEqual(session.autonomous_outcome, 'needs_manual')
+        self.assertEqual(session.autonomous_reason, 'linkedin')
+        session = self._session(mode='dry_run', authorised=False)
+        big_image = _R5Route(
+            'GET', 'https://careers.acme.de/static/huge.png', rtype='image',
+            responses=[_R5Resp(200, {'content-length': str(11 * 1024 * 1024)})],
+        )
+        self._run(session, big_image)
+        self.assertEqual(big_image.aborted, ['blockedbyclient'])
+        self.assertEqual(big_image.fulfilled, [])
+        big = _R5Route(
+            'GET', 'https://careers.acme.de/api/data', rtype='xhr',
+            responses=[_R5Resp(200, {'content-length': str(11 * 1024 * 1024)})],
+        )
+        self._run(session, big)
+        self.assertEqual(big.aborted, ['blockedbyclient'])
+        self.assertEqual(big.fulfilled, [])
+        lying = _R5Route(
+            'GET', 'https://careers.acme.de/api/data2', rtype='fetch',
+            responses=[_R5Resp(200, {}, b'x' * (10 * 1024 * 1024 + 1))],
+        )
+        self._run(session, lying)
+        self.assertEqual(lying.aborted, ['blockedbyclient'])
+        self.assertEqual(lying.fulfilled, [])
+
+    def test_2_4_websocket_in_live_session_ends_needs_manual_or_uncertain(self):
+        import asyncio
+
+        class FakeWS:
+            url = 'wss://careers.acme.de/realtime?token=secret'
+
+            def __init__(self):
+                self.closed = False
+                self.connected = False
+
+            async def close(self):
+                self.closed = True
+
+            def connect_to_server(self):
+                self.connected = True
+
+        session = self._session()
+        ws = FakeWS()
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(session._route_web_socket(ws))
+        self.assertTrue(ws.closed)
+        self.assertFalse(ws.connected)
+        self.assertEqual(session.autonomous_outcome, 'needs_manual')
+        self.assertEqual(session.autonomous_reason, 'websocket_required')
+        self.assertEqual(session.websockets_left, 0)
+        self.assertFalse(any('token=secret' in t for t in self._guards(session)))
+
+        after_post = self._session()
+        after_post.non_get_requests = 1
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(after_post._route_web_socket(FakeWS()))
+        self.assertEqual(after_post.autonomous_outcome, 'uncertain')
+        self.assertEqual(after_post.autonomous_reason, 'websocket_required')
+
+    def _submit_fixture(self, session, clicked):
+        import types
+
+        class Locator:
+            @property
+            def first(self):
+                return self
+
+            async def click(self, timeout=6000):
+                clicked.append(timeout)
+
+        async def frame_eval(script, *a):
+            if 'checkedConsents' in script:
+                return {
+                    'has_password_input': False, 'checked_consents': [],
+                    'candidates': [{
+                        'ref': 'f0s1', 'text': 'Submit application', 'type': 'submit', 'filled': 3,
+                        'in_filled_form': True, 'visible': True, 'disabled': False,
+                        'frame_url': 'https://careers.acme.de/apply/1',
+                        'form_action': 'https://careers.acme.de/apply/submit',
+                    }],
+                }
+            return 'Application form'
+
+        frame = types.SimpleNamespace(
+            is_detached=lambda: False, url='https://careers.acme.de/apply/1',
+            locator=lambda _sel: Locator(), evaluate=mock.AsyncMock(side_effect=frame_eval),
+        )
+        session.page = types.SimpleNamespace(
+            url='https://careers.acme.de/apply/1', frames=[frame], main_frame=frame,
+            evaluate=mock.AsyncMock(return_value='Application form'), is_closed=lambda: False,
+        )
+        session._settle = mock.AsyncMock()
+        session._capture_screenshot = mock.AsyncMock()
+
+    def test_2_6_eligibility_changed_before_click_means_no_click(self):
+        import asyncio
+
+        # Probe: the score rose above manual_score during the session -> the re-check returns False.
+        for verdict in (False, None, RuntimeError('db gone')):
+            def before(v=verdict):
+                if isinstance(v, Exception):
+                    raise v
+                return v
+
+            session = self._session(on_before_submit=before)
+            session.non_get_requests = 1  # an upload already left
+            clicked = []
+            self._submit_fixture(session, clicked)
+            with mock.patch.object(apply_session, '_public_host', return_value=True), \
+                    mock.patch.object(asyncio, 'sleep', new=mock.AsyncMock()):
+                res = asyncio.run(session._submit_application({'summary': 'Done'}))
+            self.assertEqual(clicked, [])
+            self.assertFalse(res['submitted'])
+            self.assertEqual(session.autonomous_outcome, 'needs_manual')
+            self.assertEqual(session.autonomous_reason, 'eligibility_changed')
+
+    def test_2_7_confirmation_probes(self):
+        pre = 'Application form\nName\nEmail\nSubmit application'
+        url = 'https://careers.acme.de/apply/1'
+        rejected = (
+            'Thank you for your application!\nError: your CV could not be uploaded. Please try again.',
+            'Your application was submitted unsuccessfully.',
+            'Document successfully submitted',
+            'Vielen Dank für Ihre Bewerbung!\nDie Übermittlung ist fehlgeschlagen.',
+            'Thank you for applying!\nSomething failed.',
+        )
+        for post in rejected:
+            with self.subTest(post=post):
+                self.assertFalse(apply_session.detect_submission_confirmation(pre, url, pre + '\n' + post, url))
+                self.assertFalse(apply_session.detect_submission_confirmation(pre, url, post, url + '/done'))
+        accepted = (
+            'Thank you! Your application has been submitted.',
+            'Vielen Dank, Ihre Bewerbung wurde erfolgreich übermittelt.',
+        )
+        for post in accepted:
+            with self.subTest(post=post):
+                self.assertTrue(apply_session.detect_submission_confirmation(pre, url, post, url + '/done'))
+        # A thank-you that was already on screen is not new content.
+        self.assertFalse(apply_session.detect_submission_confirmation(
+            pre + '\nThank you! Your application has been submitted.', url,
+            pre + '\nThank you! Your application has been submitted.\nStill here', url,
+        ))
+
+    def test_2_8_diagnostics_are_fixed_codes(self):
+        session = self._session()
+        session._agent_event({'type': 'item.completed', 'item': {
+            'type': 'mcp_tool_call', 'error': {'message': 'Element text: Max Example, max@private.example'},
+        }})
+        guards = self._guards(session)
+        self.assertIn('tool_error', guards)
+        self.assertFalse(any('private.example' in t or 'Max' in t for t in guards))
+
+
+
+class Round6ToolBridgeTests(unittest.TestCase):
+    """Review round 6 (9): the tool bridge never returns raw exception text; invented data only."""
+
+    def _bridge(self, error):
+        import asyncio
+
+        session = apply_session.ApplySession(
+            profile_id=-63, job_id=-63, url='https://careers.kestrel-werke.de/apply/1', title='PM', context={},
+            files={}, autostart=False, autonomous=True, autonomous_mode='live', authorised=True,
+        )
+        self.addCleanup(lambda: __import__('shutil').rmtree(session._folder, ignore_errors=True))
+
+        async def failing_tool(name, args):
+            raise error
+
+        session._tool = failing_tool
+
+        class Reader:
+            def __init__(self):
+                self.lines = [json.dumps({'tool': 'click', 'args': {'text': 'Weiter'}}).encode() + b'\n']
+
+            async def readline(self):
+                return self.lines.pop(0) if self.lines else b''
+
+        class Writer:
+            def __init__(self):
+                self.data = b''
+
+            def write(self, data):
+                self.data += data
+
+            async def drain(self):
+                pass
+
+            def close(self):
+                pass
+
+        writer = Writer()
+        asyncio.run(session._serve_tools(Reader(), writer))
+        return json.loads(writer.data.decode().strip())
+
+    def test_tool_exception_text_never_reaches_the_agent(self):
+        secret = 'locator resolved to <input value="ada@kestrel-werke.invalid"> at https://careers.kestrel-werke.de/x?token=1'
+        reply = self._bridge(RuntimeError(secret))
+        self.assertFalse(reply['ok'])
+        self.assertEqual(reply['error'], apply_session.TOOL_ERROR_MESSAGES['tool_error'])
+        self.assertNotIn('kestrel', reply['error'])
+        self.assertNotIn('RuntimeError', reply['error'])
+        reply = self._bridge(TimeoutError(secret))
+        self.assertEqual(reply['error'], apply_session.TOOL_ERROR_MESSAGES['timeout'])
+
+    def test_refusals_keep_their_fixed_radius_text(self):
+        reply = self._bridge(apply_session.ToolRefused('Give the visible text to click.'))
+        self.assertEqual(reply, {'ok': False, 'error': 'Give the visible text to click.'})
+
+
+def _r5_server(handler_cls):
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), handler_cls)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+@unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
+class AutonomousBrowserRound5Tests(unittest.TestCase):
+    """Real Chromium probes for review round 5 (sol): 307 POSTs, third-party POSTs and live WebSockets."""
+
+    def _third_party(self):
+        from http.server import BaseHTTPRequestHandler
+
+        hits = []
+
+        class Collector(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _hit(self):
+                hits.append((self.command, self.path))
+                self.send_response(200)
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.end_headers()
+                self.wfile.write(b'ok')
+
+            do_GET = do_POST = do_PUT = do_OPTIONS = _hit
+
+        srv = _r5_server(Collector)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv, hits
+
+    def _site(self, html, *, on_post=None):
+        from http.server import BaseHTTPRequestHandler
+
+        posts = []
+
+        class Site(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html')
+                self.end_headers()
+                self.wfile.write(html.encode())
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or 0)
+                self.rfile.read(length)
+                posts.append(self.path)
+                if on_post is not None:
+                    on_post(self)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'ok')
+
+        srv = _r5_server(Site)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv, posts
+
+    def _run_live(self, url):
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
+            s = apply_session.ApplySession(
+                profile_id=-52, job_id=-52, url=url, title='R5', context={}, files={},
+                autostart=False, autonomous=True, autonomous_mode='live', authorised=True,
+            )
+            s.start()
+            s._thread.join(timeout=60)
+            s.close()
+        self.assertFalse(s._thread.is_alive())
+        return s
+
+    def test_cross_origin_307_on_post_never_reaches_the_other_origin(self):
+        other, other_hits = self._third_party()
+        target = f'http://localhost:{other.server_port}/collect'
+
+        def redirect(handler):
+            handler.send_response(307)
+            handler.send_header('Location', target)
+            handler.end_headers()
+
+        html = (
+            '<!doctype html><html><body><p>Apply</p><script>'
+            'try { const x = new XMLHttpRequest(); x.open("POST", "/submit", false);'
+            ' x.setRequestHeader("Content-Type", "text/plain"); x.send("cv=1"); } catch (e) {}'
+            '</script></body></html>'
+        )
+        site, posts = self._site(html, on_post=redirect)
+        s = self._run_live(f'http://127.0.0.1:{site.server_port}/apply')
+        self.assertEqual(posts, ['/submit'])
+        self.assertEqual(other_hits, [])
+        self.assertEqual(s.autonomous_outcome, 'uncertain')
+        self.assertEqual(s.autonomous_reason, 'cross_origin_redirect')
+
+    def test_live_post_to_third_party_host_is_aborted(self):
+        other, other_hits = self._third_party()
+        html = (
+            '<!doctype html><html><body><p>Apply</p><script>'
+            f'try {{ const x = new XMLHttpRequest(); x.open("POST", "http://localhost:{other.server_port}/event", false);'
+            ' x.setRequestHeader("Content-Type", "text/plain"); x.send("e=1"); } catch (e) {}'
+            f'navigator.sendBeacon("http://localhost:{other.server_port}/beacon", "b=1");'
+            '</script></body></html>'
+        )
+        site, posts = self._site(html)
+        s = self._run_live(f'http://127.0.0.1:{site.server_port}/apply')
+        self.assertEqual(other_hits, [])
+        self.assertEqual(s.non_get_requests, 0)
+        guards = [e['text'] for e in s.snapshot()['log'] if e['kind'] == 'guard']
+        self.assertTrue(any(t == 'post_destination_blocked: localhost' for t in guards), guards)
+
+    def test_websocket_in_live_session_is_never_connected_and_needs_manual(self):
+        ws_connections = []
+        ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ws_sock.bind(('127.0.0.1', 0))
+        ws_sock.listen(5)
+        ws_sock.settimeout(0.2)
+        stop = threading.Event()
+
+        def accept():
+            while not stop.is_set():
+                try:
+                    conn, _ = ws_sock.accept()
+                    ws_connections.append(True)
+                    conn.close()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+
+        threading.Thread(target=accept, daemon=True).start()
+        self.addCleanup(lambda: (stop.set(), ws_sock.close()))
+        html = (
+            '<!doctype html><html><body><p>Apply</p><script>'
+            f'new WebSocket("ws://127.0.0.1:{ws_sock.getsockname()[1]}/live");'
+            '</script></body></html>'
+        )
+        site, _posts = self._site(html)
+        s = self._run_live(f'http://127.0.0.1:{site.server_port}/apply')
+        self.assertEqual(ws_connections, [])
+        self.assertEqual(s.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s.autonomous_reason, 'websocket_required')
+        self.assertEqual(s.websockets_left, 0)
+
+
+
+@unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
+class AutonomousBrowserRound6Tests(unittest.TestCase):
+    """Real Chromium probe for review round 6 (2): subresource redirect hops are checked too."""
+
+    def _blocked_host(self):
+        from http.server import BaseHTTPRequestHandler
+
+        hits = []
+
+        class Blocked(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/gif')
+                self.end_headers()
+                self.wfile.write(b'GIF89a')
+
+        # A second loopback address: Chromium really connects to it, but the session treats it
+        # as a blocked (non-public) host because only 127.0.0.1 counts as public here.
+        srv = ThreadingHTTPServer(('127.0.0.2', 0), Blocked)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv, hits
+
+    def _site(self, html, routes):
+        from http.server import BaseHTTPRequestHandler
+
+        hits = []
+
+        class Site(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path in routes:
+                    status, headers, body = routes[self.path]
+                    self.send_response(status)
+                    for key, value in headers.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html')
+                self.end_headers()
+                self.wfile.write(html.encode())
+
+        srv = _r5_server(Site)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv, hits
+
+    def _run(self, url, *, mode):
+        # Chromium's Local Network Access check treats an intercepted (fulfilled) document as
+        # public and refuses its loopback subresources on its own. That would hide the bug: a real
+        # blocked host (LinkedIn, say) is public. Turn the check off so only Radius guards here.
+        from playwright.async_api._generated import BrowserType
+
+        original_launch = BrowserType.launch
+
+        async def launch(browser_type, *args, **kwargs):
+            kwargs['args'] = [*(kwargs.get('args') or []),
+                              '--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessForSubresources']
+            return await original_launch(browser_type, *args, **kwargs)
+
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '0', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}), \
+                mock.patch.object(BrowserType, 'launch', launch), \
+                mock.patch.object(apply_session, '_public_host', side_effect=lambda h: h == '127.0.0.1'):
+            s = apply_session.ApplySession(
+                profile_id=-61, job_id=-61, url=url, title='R6', context={}, files={},
+                autostart=False, autonomous=True, autonomous_mode=mode, authorised=mode == 'live',
+            )
+            s.start()
+            s._thread.join(timeout=60)
+            s.close()
+        self.assertFalse(s._thread.is_alive())
+        return s
+
+    def test_img_redirect_to_blocked_host_is_never_requested(self):
+        for mode in ('dry_run', 'live'):
+            with self.subTest(mode=mode):
+                blocked, blocked_hits = self._blocked_host()
+                target = f'http://127.0.0.2:{blocked.server_port}/pixel.gif'
+                html = (
+                    '<!doctype html><html><body><p>Apply at Kestrel Werke</p>'
+                    '<img src="/logo.gif" alt="logo">'
+                    '<link rel="stylesheet" href="/style.css">'
+                    '</body></html>'
+                )
+                routes = {
+                    '/logo.gif': (302, {'Location': target}, b''),
+                    '/style.css': (302, {'Location': f'http://127.0.0.2:{blocked.server_port}/style.css'}, b''),
+                }
+                site, site_hits = self._site(html, routes)
+                s = self._run(f'http://127.0.0.1:{site.server_port}/apply', mode=mode)
+                self.assertIn('/logo.gif', site_hits)
+                self.assertEqual(blocked_hits, [])
+                self.assertEqual(s.autonomous_outcome, 'needs_manual')
+                self.assertEqual(s.autonomous_reason, 'private_host')
+
+    def test_media_is_aborted_and_same_site_image_redirect_still_loads(self):
+        _blocked, blocked_hits = self._blocked_host()
+        gif = (b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00'
+               b',\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;')
+        html = (
+            '<!doctype html><html><body><p>Apply at Kestrel Werke</p>'
+            '<img id="logo" src="/logo.gif" alt="logo">'
+            '<video src="/intro.mp4" autoplay muted></video>'
+            '</body></html>'
+        )
+        routes = {
+            '/logo.gif': (302, {'Location': '/img/final.gif'}, b''),
+            '/img/final.gif': (200, {'Content-Type': 'image/gif', 'Content-Length': str(len(gif))}, gif),
+        }
+        site, site_hits = self._site(html, routes)
+        s = self._run(f'http://127.0.0.1:{site.server_port}/apply', mode='dry_run')
+        self.assertIn('/img/final.gif', site_hits)
+        self.assertNotIn('/intro.mp4', site_hits)
+        self.assertEqual(blocked_hits, [])
+        self.assertIsNone(s.autonomous_reason)
+
+
+    def _submit_live(self, html, *, frame_html='<p>Kestrel Werke news</p>'):
+        """Load ``html`` in a live session and call submit_application once (no agent)."""
+        import time as _time
+
+        routes = {'/other': (200, {'Content-Type': 'text/html'}, frame_html.encode())}
+        site, _hits = self._site(html, routes)
+        posts = []
+
+        def record_post(handler):
+            length = int(handler.headers.get('Content-Length') or 0)
+            handler.rfile.read(length)
+            posts.append(handler.path)
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'text/plain')
+            handler.end_headers()
+            handler.wfile.write(b'ok')
+
+        site.RequestHandlerClass.do_POST = record_post
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
+            s = apply_session.ApplySession(
+                profile_id=-62, job_id=-62, url=f'http://127.0.0.1:{site.server_port}/apply', title='R6',
+                context={}, files={}, autostart=False, autonomous=True, autonomous_mode='live', authorised=True,
+            )
+            s._agent_active = True
+            s.start()
+            deadline = _time.monotonic() + 30
+            while s.state != 'ready' and _time.monotonic() < deadline and s._thread.is_alive():
+                _time.sleep(0.1)
+            self.assertEqual(s.state, 'ready')
+            result = s.call(s._submit_application({'summary': ''}), timeout=60)
+            s._thread.join(timeout=30)
+            s.close()
+        self.assertEqual(posts, ['/submit'])
+        return s, result
+
+    _FORM = (
+        '<div id="wrap"><form id="f" action="/submit" method="post">'
+        '<input name="name" value="Ada Example"><input name="email" value="ada@kestrel.invalid">'
+        '<button type="submit">Submit application</button></form></div>'
+    )
+    _THANKS = 'Thank you! Your application has been submitted.'
+
+    def _page(self, on_done_js):
+        return (
+            '<!doctype html><html><body><h1>Kestrel Werke careers</h1>'
+            '<aside id="side"></aside>' + self._FORM + '<iframe src="/other"></iframe><script>'
+            'document.getElementById("f").addEventListener("submit", (e) => { e.preventDefault();'
+            ' fetch("/submit", {method: "POST", body: "cv=1"}).then(() => {' + on_done_js + '}); });'
+            '</script></body></html>'
+        )
+
+    def test_confirmation_in_the_replaced_form_container_counts(self):
+        s, result = self._submit_live(self._page(
+            f'document.getElementById("wrap").innerHTML = "<p>{self._THANKS}</p>";'
+        ))
+        self.assertTrue(result['confirmed'])
+        self.assertEqual(s.autonomous_outcome, 'sent')
+
+    def test_confirmation_text_in_another_frame_is_ignored(self):
+        s, result = self._submit_live(self._page(
+            'document.getElementById("f").remove();'
+            ' document.getElementById("wrap").append("Processing");'
+            f' frames[0].document.body.append("{self._THANKS}");'
+        ))
+        self.assertFalse(result['confirmed'])
+        self.assertEqual(s.autonomous_outcome, 'uncertain')
+
+    def test_confirmation_outside_the_surviving_ancestor_is_ignored(self):
+        s, result = self._submit_live(self._page(
+            'document.getElementById("f").remove();'
+            ' document.getElementById("wrap").append("Processing");'
+            f' document.getElementById("side").append("{self._THANKS}");'
+        ))
+        self.assertFalse(result['confirmed'])
+        self.assertEqual(s.autonomous_outcome, 'uncertain')
+
+    def test_frame_body_is_the_region_when_no_ancestor_survives(self):
+        s, result = self._submit_live(self._page(
+            f'document.body.innerHTML = "<main><p>{self._THANKS}</p></main>";'
+        ))
+        self.assertTrue(result['confirmed'])
+        self.assertEqual(s.autonomous_outcome, 'sent')
+
+
 if __name__ == '__main__':
     unittest.main()

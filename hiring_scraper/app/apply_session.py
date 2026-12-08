@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass
 import ipaddress
 import json
 import logging
@@ -34,7 +35,10 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
+
+from hiring_scraper.auto_apply_sheet import canonicalize_host, is_linkedin_url
+from hiring_scraper.auto_apply_sheet import registrable_domain as sheet_registrable_domain
 
 LOG = logging.getLogger(__name__)
 
@@ -72,11 +76,393 @@ _STEP_WORDS = re.compile(
 _CONSENT_WORDS = re.compile(
     r'(datenschutz|privacy|consent|einwillig|zustimm|stimme .* zu|agree|terms|agb|nutzungsbedingungen|'
     r'talent ?pool|talentpool|newsletter|marketing|job ?alert|kontaktier)', re.I)
+_FORBIDDEN_AUTONOMOUS_CONSENT = re.compile(
+    r'(talent ?pool|talentpool|bewerberpool|kandidatenpool|newsletter|marketing|job ?alert|'
+    r'werbung|werbe|weitere stellen|ähnliche stellen|aehnliche stellen|andere stellen|'
+    r'future opportunit|further opportunit|similar role|other position|stay in touch)', re.I)
+_DATA_PROCESSING_CONSENT = re.compile(
+    r'(datenschutz|privacy|data processing|datenverarbeitung|dsgvo|gdpr|'
+    r'einwillig|processing of .*data|bewerbungsprozess|application process)', re.I)
+# Round 5 (2.7): confirmation needs application-specific wording (application, Bewerbung or
+# candidatura) together with a success verb; a bare "successfully submitted" is not enough.
+_CONFIRMATION_RE = re.compile(
+    r'(?:'
+    r'\b(?:vielen\s+)?dank\s+f(?:ü|ue)r\s+(?:ihre|deine)\s+bewerbung\b'
+    r'|\bbewerbung\s+(?:ist\s+|wurde\s+)?(?:erfolgreich\s+)?(?:eingegangen|erhalten|(?:ü|ue)bermittelt|versendet|gesendet|abgeschickt|eingereicht)\b'
+    r'|\bwir\s+haben\s+(?:ihre|deine)\s+bewerbung\s+(?:erfolgreich\s+)?erhalten\b'
+    r'|\bthank\s+you\s+for\s+(?:your\s+application|applying)\b'
+    r'|\bthanks\s+for\s+(?:your\s+application|applying)\b'
+    r'|\bapplication\s+(?:has\s+been\s+|was\s+)?(?:successfully\s+)?(?:received|submitted|sent)\b'
+    r'|\bwe\s+have\s+(?:successfully\s+)?received\s+your\s+application\b'
+    r'|\bhemos\s+recibido\s+(?:tu|su)\s+candidatura\b'
+    r'|\b(?:tu|su)\s+candidatura\s+(?:ha\s+sido\s+)?(?:recibida|enviada|registrada)\b'
+    r'|\bgracias\s+por\s+(?:tu|su)\s+candidatura\b'
+    r')',
+    re.I,
+)
+_CONFIRMATION_NEGATION_RE = re.compile(
+    r"(?:\bunsuccessful\w*|\bnicht\s+erfolgreich\b|\bnot\s+(?:been\s+)?(?:successful|submitted|received|sent)\b|"
+    r"\bcould\s+not\b|\bcouldn'?t\b|\bcan\s*not\b|\bcan'?t\b|\bunable\s+to\b|\bkonnte\s+nicht\b|"
+    r"\bnicht\s+(?:gesendet|(?:ü|ue)bermittelt|abgeschickt|eingegangen|gespeichert)\b|"
+    r"\berrors?\b|\bfehler\w*|\bfailed\b|\bfailure\b|\bfehlgeschlagen\b|\brequired\b|\bpflichtfeld\w*|"
+    r"\binvalid\b|\bung(?:ü|ue)ltig\w*|\bno\s+se\s+pudo\b|\btry\s+again\b|\berneut\s+versuchen\b)",
+    re.I,
+)
+# A document or file upload succeeding is not an application confirmation.
+_DOCUMENT_ONLY_SUCCESS_RE = re.compile(
+    r'(?:'
+    r'\b(?:documents?|files?|attachments?|uploads?|cv|resume|r(?:é|e)sum(?:é|e)|lebenslauf|dokument(?:e)?|datei(?:en)?|'
+    r'anschreiben|anh(?:ä|ae)nge?|documentos?|archivos?)\b[^.!?\n]{0,40}'
+    r'\b(?:successfully\s+)?(?:submitted|uploaded|received|saved|attached|added|hochgeladen|gespeichert|'
+    r'(?:ü|ue)bermittelt|eingereicht|subidos?|cargados?|enviados?)\b'
+    r'|\b(?:successfully|erfolgreich)\s+(?:uploaded|hochgeladen)\b'
+    r'|\bupload\w*\s+(?:complete|erfolgreich|abgeschlossen)\b'
+    r')',
+    re.I,
+)
+
+_MULTI_TENANT_ATS_SUFFIXES = frozenset({
+    'myworkdayjobs.com',
+    'workday.com',
+    'greenhouse.io',
+    'lever.co',
+    'personio.de',
+    'personio.com',
+    'softgarden.io',
+    'softgarden.de',
+    'dvinci-easy.com',
+    'smartrecruiters.com',
+    'recruitee.com',
+    'join.com',
+    'workable.com',
+    'ashbyhq.com',
+})
+_SUCCESSFACTORS_HOST_RE = re.compile(r'(?:^|\.)successfactors\.[a-z0-9-]+$', re.I)
+_DRY_RUN_ACTION_ATTRIBUTION_SECONDS = 3.0
+_MAX_AUTONOMOUS_REDIRECT_HOPS = 10
+# Round 6 (2): in autonomous sessions every request goes through the hop-checked fetch path.
+# ``route.continue_()`` is never used for http(s): the pinned Playwright does not call the route
+# handler again for redirect hops after it (nor after fulfilling a 3xx), so those hops would go
+# unchecked. Media and event streams are aborted outright (a form needs neither, and buffering
+# them is unbounded). Responses over 10 MB are aborted.
+_ABORTED_AUTONOMOUS_RESOURCE_TYPES = frozenset({'media', 'eventsource'})
+_MAX_AUTONOMOUS_RESPONSE_BYTES = 10 * 1024 * 1024
+_CREDENTIAL_HEADERS = frozenset({'authorization', 'proxy-authorization'})
+_DEFAULT_PORTS = {'http': 80, 'https': 443, 'ws': 80, 'wss': 443}
+
+_LOGIN_PAGE_RE = re.compile(
+    r'\b(create\s+(?:an?\s+)?account|register\s+(?:an?\s+)?account|sign\s+up|sign\s+in|log\s+in|'
+    r'konto\s+erstellen|benutzerkonto\s+erstellen|registrieren|anmelden|passwort\s+erstellen|'
+    r'new\s+user\s+registration|already\s+have\s+an?\s+account|forgot\s+your\s+password)\b', re.I)
+
+
+_AUTONOMOUS_INIT_SCRIPT = r"""
+() => {
+  const noopBeacon = () => false;
+  try {
+    Object.defineProperty(Navigator.prototype, 'sendBeacon', {
+      value: noopBeacon, configurable: false, writable: false,
+    });
+  } catch {}
+  try {
+    Object.defineProperty(navigator, 'sendBeacon', {
+      value: noopBeacon, configurable: false, writable: false,
+    });
+  } catch {}
+  try {
+    if (navigator.serviceWorker) {
+      Object.defineProperty(navigator.serviceWorker, 'register', {
+        value: () => Promise.reject(new DOMException('Service workers are disabled', 'SecurityError')),
+        configurable: false, writable: false,
+      });
+    }
+  } catch {}
+}
+"""
 
 
 def is_consent(label: str) -> bool:
     """Checkboxes whose label asks for consent belong to the applicant alone."""
     return bool(_CONSENT_WORDS.search(' '.join(str(label or '').split())))
+
+
+def autonomous_consent_allowed(label: str, *, required: bool, checked: bool) -> bool:
+    """Autonomous sessions may tick only required employer data-processing consent."""
+    cleaned = ' '.join(str(label or '').split())
+    if not checked or not required:
+        return False
+    if _FORBIDDEN_AUTONOMOUS_CONSENT.search(cleaned):
+        return False
+    return bool(_DATA_PROCESSING_CONSENT.search(cleaned))
+
+
+TOOL_ERROR_MESSAGES = {
+    'timeout': 'timeout: the page or element did not respond in time. Call observe and try another way.',
+    'tool_error': 'tool_error: the browser action failed. Call observe and try another way.',
+}
+
+
+def tool_error_code(error: BaseException) -> str:
+    """Round 6 (9): the fixed message the tool bridge returns for an unexpected tool exception."""
+    is_timeout = isinstance(error, (TimeoutError, asyncio.TimeoutError)) or type(error).__name__ == 'TimeoutError'
+    return TOOL_ERROR_MESSAGES['timeout' if is_timeout else 'tool_error']
+
+
+_MARK_CONFIRMATION_REGION_JS = r"""
+({ref, attr}) => {
+  const control = document.querySelector(`[data-radius-submit-ref="${CSS.escape(ref)}"]`);
+  if (!control) return 0;
+  const form = control.form || control.closest('form') || control;
+  let node = form.parentElement;
+  let depth = 1;
+  while (node && node !== document.body && node !== document.documentElement) {
+    node.setAttribute(attr, String(depth));
+    node = node.parentElement;
+    depth += 1;
+  }
+  return depth;
+}
+"""
+
+_CONFIRMATION_REGION_TEXT_JS = r"""
+({attr}) => {
+  const body = document.body;
+  if (!body) return '';
+  if (attr) {
+    let best = null;
+    let bestDepth = Infinity;
+    for (const el of document.querySelectorAll(`[${attr}]`)) {
+      const depth = Number(el.getAttribute(attr));
+      if (el.isConnected && depth < bestDepth) { best = el; bestDepth = depth; }
+    }
+    if (best) return best.innerText || '';
+  }
+  return body.innerText || '';
+}
+"""
+
+
+def _norm_line(line: str) -> str:
+    return ' '.join(str(line or '').split()).casefold()
+
+
+def confirmation_region(pre_text: str, post_text: str) -> str:
+    """Round 5 (2.7): the content that is new after the click in the form's frame.
+
+    That is the element that replaced the form, a message added next to it, or the page that a
+    navigation opened. Lines that were already on screen before the click (navigation, footers, the
+    form itself) are not part of the region.
+    """
+    before = {_norm_line(line) for line in str(pre_text or '').splitlines() if line.strip()}
+    new_lines = [
+        ' '.join(line.split()) for line in str(post_text or '').splitlines()
+        if line.strip() and _norm_line(line) not in before
+    ]
+    return '\n'.join(new_lines)
+
+
+def region_confirms_application(region: str) -> bool:
+    """A region confirms only with application wording and no error, negation or document-only success."""
+    text = str(region or '')
+    if not text.strip():
+        return False
+    if _CONFIRMATION_NEGATION_RE.search(text) or _DOCUMENT_ONLY_SUCCESS_RE.search(text):
+        return False
+    return bool(_CONFIRMATION_RE.search(text))
+
+
+def has_submission_confirmation(text: str, url: str = '') -> bool:
+    """Return True when ``text`` as one region confirms the application (no error, negation or document-only success)."""
+    return region_confirms_application(text or '')
+
+
+def detect_submission_confirmation(
+    pre_text: str,
+    pre_url: str,
+    post_text: str,
+    post_url: str,
+) -> bool:
+    """Require a navigation or DOM change whose new content confirms the application (round 5, 2.7)."""
+    norm_pre = ' '.join(str(pre_text or '').split())
+    norm_post = ' '.join(str(post_text or '').split())
+    navigated = (post_url or '').strip() != (pre_url or '').strip()
+    dom_changed = norm_post != norm_pre
+    if not navigated and not dom_changed:
+        return False
+    region = confirmation_region(pre_text, post_text)
+    if not region_confirms_application(region):
+        return False
+    # The confirmation wording itself must be new, not text that was already on screen.
+    pre_lower = norm_pre.casefold()
+    return any(
+        ' '.join(match.group(0).split()).casefold() not in pre_lower
+        for match in _CONFIRMATION_RE.finditer(region)
+    )
+
+
+def is_multi_tenant_ats_host(host: str | None) -> bool:
+    """Return True for shared/multi-tenant ATS domains where different hosts mean different employers."""
+    canon = canonicalize_host(host)
+    if not canon:
+        return False
+    if canon in _MULTI_TENANT_ATS_SUFFIXES or any(canon.endswith('.' + s) for s in _MULTI_TENANT_ATS_SUFFIXES):
+        return True
+    return bool(_SUCCESSFACTORS_HOST_RE.search(canon))
+
+
+def registrable_domain(host: str | None) -> str:
+    """Registrable domain for same-site submit validation (Public Suffix List, private suffixes included)."""
+    return sheet_registrable_domain(host)
+
+
+def host_allowed_for_submit(candidate_url: str, target_url: str) -> bool:
+    """Verify submit destination (frame URL or form action URL) matches the reserved target host.
+
+    Both must be public, non-LinkedIn http(s) URLs. On multi-tenant ATS domains, the canonical host
+    must match the reserved host *exactly*; otherwise equal host or same registrable domain is required.
+    """
+    if not public_url(candidate_url) or is_linkedin_url(candidate_url):
+        return False
+    if not public_url(target_url) or is_linkedin_url(target_url):
+        return False
+    candidate_host = canonicalize_host(urlsplit(candidate_url).hostname)
+    target_host = canonicalize_host(urlsplit(target_url).hostname)
+    if not candidate_host or not target_host:
+        return False
+    if not _public_host(candidate_host):
+        return False
+    if is_multi_tenant_ats_host(candidate_host) or is_multi_tenant_ats_host(target_host):
+        return candidate_host == target_host
+    if candidate_host == target_host:
+        return True
+    candidate_site = registrable_domain(candidate_host)
+    return bool(candidate_site) and candidate_site == registrable_domain(target_host)
+
+
+def is_login_or_account_page(page_text: str, *, has_password_input: bool = False, url: str = '') -> bool:
+    """Return True when the current page appears to be an account-creation or login wall."""
+    if has_password_input:
+        return True
+    path = (urlsplit(url or '').path or '').casefold()
+    if re.search(r'/(?:login|signin|sign-in|signup|sign-up|register|create-account|anmelden|registrieren)(?:/|$)', path):
+        return True
+    text_sample = ' '.join(str(page_text or '').split())[:4000]
+    if _LOGIN_PAGE_RE.search(text_sample) and not _CONFIRMATION_RE.search(text_sample):
+        # Avoid false positives when a normal form merely has a header "Sign in" link:
+        # require account-creation / password phrasing when no password input is present.
+        if re.search(
+            r'\b(create\s+(?:an?\s+)?account|konto\s+erstellen|benutzerkonto\s+erstellen|'
+            r'new\s+user\s+registration|passwort\s+erstellen|please\s+(?:log|sign)\s+in\s+to\s+(?:apply|continue)|'
+            r'bitte\s+melde(?:n\s+sie)?\s+(?:sich|dich)\s+an)\b',
+            text_sample,
+            re.I,
+        ):
+            return True
+    return False
+
+
+def find_forbidden_checked_consents(checkboxes: list[dict]) -> list[str]:
+    """Return labels of checked checkboxes that are non-required or forbidden consents."""
+    bad: list[str] = []
+    for box in checkboxes or ():
+        if not box.get('checked'):
+            continue
+        label = ' '.join(str(box.get('label') or '').split())
+        if _FORBIDDEN_AUTONOMOUS_CONSENT.search(label):
+            bad.append(label or 'forbidden consent')
+            continue
+        if is_consent(label) and not autonomous_consent_allowed(
+            label, required=bool(box.get('required')), checked=True,
+        ):
+            bad.append(label or 'optional consent')
+    return bad
+
+
+def pick_final_submit_candidate(candidates: list[dict]) -> dict | None:
+    """Pick the single visible final-submit control in the currently filled form."""
+    matches = [
+        cand for cand in (candidates or ())
+        if cand.get('visible')
+        and not cand.get('disabled')
+        and cand.get('in_filled_form')
+        and is_final_submit(cand)
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        explicit_submits = [cand for cand in matches if cand.get('type') == 'submit']
+        if len(explicit_submits) == 1:
+            return explicit_submits[0]
+        return None
+    return None
+
+
+def _is_blocked_dry_run_request(request) -> bool:
+    """In autonomous dry_run, abort every non-GET request and every WebSocket upgrade."""
+    method = (getattr(request, 'method', None) or 'GET').upper()
+    if method != 'GET':
+        return True
+    resource_type = (getattr(request, 'resource_type', None) or '').casefold()
+    if resource_type == 'websocket':
+        return True
+    url = (getattr(request, 'url', None) or '').casefold()
+    if url.startswith(('ws://', 'wss://')):
+        return True
+    headers = getattr(request, 'headers', None) or {}
+    if isinstance(headers, dict):
+        for key, value in headers.items():
+            if str(key).casefold() == 'upgrade' and str(value).casefold() == 'websocket':
+                return True
+    return False
+
+
+def _origin(url: str | None) -> tuple[str, str, int | None]:
+    try:
+        parts = urlsplit(str(url or ''))
+        scheme = (parts.scheme or '').casefold()
+        port = parts.port or _DEFAULT_PORTS.get(scheme)
+        return scheme, canonicalize_host(parts.hostname), port
+    except ValueError:
+        return '', '', None
+
+
+def same_origin(url_a: str | None, url_b: str | None) -> bool:
+    """Scheme, canonical host and port are equal (default ports filled in)."""
+    a, b = _origin(url_a), _origin(url_b)
+    return bool(a[0] and a[1]) and a == b
+
+
+def post_destination_allowed(url: str | None, reserved_url: str | None) -> bool:
+    """Round 5 (2.1): a live non-GET request (or one with a body) may only go to the reserved destination:
+    the exact reserved host, or its registrable domain when it is not a multi-tenant ATS."""
+    return host_allowed_for_submit(str(url or ''), str(reserved_url or ''))
+
+
+def check_autonomous_egress_url(url: str | None) -> str | None:
+    """Return 'linkedin' or 'private_host' if ``url`` is forbidden for autonomous sessions."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    cleaned = url.strip()
+    if is_linkedin_url(cleaned):
+        return 'linkedin'
+    if cleaned.startswith(('http://', 'https://', 'ws://', 'wss://')):
+        host = canonicalize_host(urlsplit(cleaned).hostname)
+        if not host or not _public_host(host):
+            return 'private_host'
+    return None
+
+
+def _diagnostic_host(url_or_host: str | None) -> str:
+    """Extract canonical hostname only (never URL path or query) for guard/egress diagnostics."""
+    if not isinstance(url_or_host, str) or not url_or_host.strip():
+        return ''
+    raw = url_or_host.strip()
+    if '://' in raw:
+        try:
+            return canonicalize_host(urlsplit(raw).hostname)
+        except ValueError:
+            return ''
+    return canonicalize_host(raw.split('/', 1)[0].split('?', 1)[0].split('#', 1)[0])
 
 
 def is_final_submit(control: dict) -> bool:
@@ -106,20 +492,23 @@ def _public_host(host: str) -> bool:
     # Development and tests only: lets the browser reach fixture servers on localhost.
     if os.environ.get('RADIUS_APPLY_ALLOW_PRIVATE') == '1':
         return True
-    if host in _HOST_CACHE:
-        return _HOST_CACHE[host]
+    canon = canonicalize_host(host)
+    if not canon:
+        return False
+    if canon in _HOST_CACHE:
+        return _HOST_CACHE[canon]
     try:
         try:
-            addresses = [ipaddress.ip_address(host.strip('[]'))]
+            addresses = [ipaddress.ip_address(canon)]
         except ValueError:
             addresses = [ipaddress.ip_address(info[4][0].split('%', 1)[0])
-                         for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)]
+                         for info in socket.getaddrinfo(canon, None, type=socket.SOCK_STREAM)]
         allowed = bool(addresses) and all(address.is_global for address in addresses)
     except (OSError, ValueError):
         allowed = False
     if len(_HOST_CACHE) > 2000:
         _HOST_CACHE.clear()
-    _HOST_CACHE[host] = allowed
+    _HOST_CACHE[canon] = allowed
     return allowed
 
 
@@ -257,23 +646,155 @@ _OBSERVE_JS = r"""
 _CLICK_INFO_JS = r"""
 (el) => {
   el = el.closest('button,a,summary,[role=button],[role=link],[role=menuitem],input,[onclick]') || el;
-  const scope = el.form || el.closest('form') || document;
+  const form = el.form || el.closest('form');
+  const scope = form || document;
   const filled = [...scope.querySelectorAll('input,textarea,select')].filter((f) =>
     !/^(hidden|submit|button|search|checkbox|radio|file)$/i.test(f.type || '') && f.value && f.value.trim()).length;
   const tag = el.tagName.toLowerCase();
   const type = (el.getAttribute('type') || '').toLowerCase();
+  const rawAction = el.getAttribute('formaction') || (form ? HTMLFormElement.prototype.getAttribute.call(form, 'action') : null);
+  let formAction = window.location.href;
+  if (rawAction && rawAction.trim()) {
+    try { formAction = new URL(rawAction.trim(), document.baseURI).href; } catch { formAction = ''; }
+  }
   return {text: (el.innerText || el.value || el.getAttribute('aria-label') || el.title || '').trim(),
-          type: tag === 'button' ? (type || (el.form ? 'submit' : 'button')) : type, filled};
+          type: tag === 'button' ? (type || (el.form ? 'submit' : 'button')) : type,
+          filled,
+          frame_url: window.location.href,
+          form_action: formAction};
+}
+"""
+
+_INSPECT_AUTONOMOUS_SUBMIT_JS = r"""
+(prefix) => {
+  const clean = (t, n = 200) => (t || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const shown = (el) => {
+    if (!el || el.closest('[hidden],[aria-hidden="true"]')) return false;
+    const s = getComputedStyle(el);
+    if (s.visibility === 'hidden' || s.display === 'none') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const filledIn = (scope) => [...scope.querySelectorAll('input,textarea,select,[contenteditable=""],[contenteditable="true"]')].filter((f) => {
+    const t = (f.getAttribute('type') || '').toLowerCase();
+    if (/^(hidden|submit|button|search|checkbox|radio|file)$/i.test(t)) return false;
+    const val = f.isContentEditable ? f.innerText : f.value;
+    return !!(val && String(val).trim());
+  }).length;
+  const hasPassword = [...document.querySelectorAll('input[type="password"]')].some(shown);
+  const checkedConsents = [];
+  for (const el of document.querySelectorAll('input[type="checkbox"],[role="checkbox"],[role="switch"]')) {
+    const isNative = el.tagName.toLowerCase() === 'input';
+    const checked = isNative ? !!el.checked : el.getAttribute('aria-checked') === 'true';
+    if (!checked) continue;
+    const label = clean(
+      [...(el.labels || [])].map((l) => l.textContent).join(' ') + ' ' +
+      (el.getAttribute('aria-label') || '') + ' ' +
+      (el.closest('label')?.textContent || '') + ' ' +
+      (el.innerText || ''),
+      300,
+    );
+    const required = !!(
+      el.required ||
+      el.getAttribute('aria-required') === 'true' ||
+      el.closest('[aria-required="true"]') ||
+      /\*/.test(el.closest('label,div,li,p')?.textContent || '') ||
+      /\*/.test(label)
+    );
+    checkedConsents.push({label, required, checked: true});
+  }
+  let seq = 0;
+  const candidates = [];
+  const controls = document.querySelectorAll('button,input[type="submit"],input[type="button"],input[type="image"],[role="button"]');
+  for (const el of controls) {
+    const visible = shown(el);
+    if (!visible) continue;
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const form = el.form || el.closest('form');
+    const scope = form || document;
+    const filled = filledIn(scope);
+    const inFilledForm = filled >= 2;
+    const rawAction = el.getAttribute('formaction') || (form ? HTMLFormElement.prototype.getAttribute.call(form, 'action') : null);
+    let formAction = window.location.href;
+    if (rawAction && rawAction.trim()) {
+      try { formAction = new URL(rawAction.trim(), document.baseURI).href; } catch { formAction = ''; }
+    }
+    const ref = prefix + 's' + (++seq);
+    el.dataset.radiusSubmitRef = ref;
+    candidates.push({
+      ref,
+      text: clean(el.innerText || el.value || el.getAttribute('aria-label') || el.title || '', 160),
+      type: tag === 'button' ? (type || (el.form ? 'submit' : 'button')) : type,
+      filled,
+      in_filled_form: inFilledForm,
+      visible: true,
+      disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
+      frame_url: window.location.href,
+      form_action: formAction,
+    });
+  }
+  return {has_password_input: hasPassword, checked_consents: checkedConsents, candidates};
 }
 """
 
 
+def _extract_set_cookie_headers(resp) -> dict[str, str]:
+    """Extract Set-Cookie headers from a Playwright APIResponse (preserving multiple cookies)."""
+    cookies: list[str] = []
+    headers_array = getattr(resp, 'headers_array', None)
+    if isinstance(headers_array, list):
+        for item in headers_array:
+            if isinstance(item, dict) and str(item.get('name') or '').lower() == 'set-cookie':
+                val = str(item.get('value') or '')
+                if val:
+                    cookies.append(val)
+    else:
+        headers = getattr(resp, 'headers', None) or {}
+        if isinstance(headers, dict):
+            for key, value in headers.items():
+                if str(key).lower() == 'set-cookie' and value:
+                    cookies.append(str(value))
+    if not cookies:
+        return {}
+    return {'set-cookie': '\n'.join(cookies)}
+
+
 class ApplySession:
     def __init__(self, *, profile_id: int, job_id: int, url: str, title: str, context: dict,
-                 files: dict[str, tuple[str, bytes]], autostart: bool = True):
+                 files: dict[str, tuple[str, bytes]], autostart: bool = True,
+                 autonomous: bool = False, autonomous_mode: str = 'dry_run',
+                 authorised: bool = False, check_claim=None, on_before_submit=None):
         self.id = secrets.token_urlsafe(18)
         self.profile_id, self.job_id, self.start_url, self.job_title = profile_id, job_id, url, title
         self.context, self.files, self.autostart = context, files, autostart
+        self.autonomous = bool(autonomous)
+        self.autonomous_mode = autonomous_mode if autonomous_mode in {'dry_run', 'live'} else 'dry_run'
+        # A2: Autonomous sessions start in no_post mode; live sessions switch to post_allowed
+        # ONLY after the authorising commit has completed.
+        self._post_mode = 'no_post'
+        if self.autonomous and self.autonomous_mode == 'live' and authorised:
+            self.authorize_live_posting()
+        self._check_claim = check_claim
+        self._claim_lost = False
+        self._on_before_submit = on_before_submit
+        self.autonomous_outcome: str | None = None
+        self.autonomous_reason: str | None = None
+        self._submit_called = False
+        self._submit_committed = bool(self._post_mode == 'post_allowed')
+        self.non_get_requests = 0
+        # Round 5 (2.4): WebSockets are blocked in every autonomous session, so none ever leaves.
+        self.websocket_attempts = 0
+        self.websockets_left = 0
+        self._live_blocked_other = 0
+        self._step_number = 1
+        self._dry_run_step_blocked_post = False
+        self._dry_run_blocked_other = 0
+        self._last_action_at = 0.0
+        self._last_action_hosts: set[str] = set()
+        self._egress_blocked = False
+        self._browser_started = False
+        self._browser_error: str | None = None
         self.state = 'starting'
         self.message = 'Opening the application page.'
         self.summary = ''
@@ -299,6 +820,21 @@ class ApplySession:
         self._folder.chmod(0o700)
         self.socket_path = str(self._folder / 'tools.sock')
         self._thread = threading.Thread(target=self._run, name=f'apply-{self.id[:6]}', daemon=True)
+
+    def authorize_live_posting(self) -> None:
+        """Switch an autonomous live session from no_post to post_allowed after DB authorisation."""
+        if self.autonomous and self.autonomous_mode == 'live':
+            self._post_mode = 'post_allowed'
+            self._submit_committed = True
+
+    def _in_no_post_mode(self) -> bool:
+        return self.autonomous and (self.autonomous_mode != 'live' or self._post_mode != 'post_allowed')
+
+    def _log_guard(self, reason: str, url_or_host: str = '') -> None:
+        """C4: Guard/egress diagnostics store canonical hostname and fixed reason code only."""
+        host = _diagnostic_host(url_or_host)
+        text = f'{reason}: {host}' if host else reason
+        self.log('guard', text)
 
     # --- public, thread-safe --------------------------------------------------------
 
@@ -373,8 +909,10 @@ class ApplySession:
         try:
             self.loop.run_until_complete(self._main())
         except Exception as error:  # noqa: BLE001 - surface to the viewer, keep the API alive
-            LOG.warning('Apply session failed: %s', type(error).__name__, exc_info=True)
+            # Round 5 (2.8): autonomous sessions log the exception type only, never its text.
+            LOG.warning('Apply session failed: %s', type(error).__name__, exc_info=not self.autonomous)
             self.state = 'failed'
+            self._browser_error = type(error).__name__
             self.message = f'The browser stopped unexpectedly ({type(error).__name__}).'
         finally:
             self.loop.close()
@@ -388,19 +926,40 @@ class ApplySession:
             browser = await playwright.chromium.launch(
                 headless=True, chromium_sandbox=sandbox,
                 args=['--disable-dev-shm-usage', '--no-first-run', '--disable-extensions'])
+            self._browser_started = True
             try:
-                self.browser_context = await browser.new_context(
-                    viewport=VIEWPORT, locale=self.context.get('locale') or 'de-DE', accept_downloads=False)
+                context_kwargs = dict(
+                    viewport=VIEWPORT,
+                    locale=self.context.get('locale') or 'de-DE',
+                    accept_downloads=False,
+                )
+                if self.autonomous:
+                    context_kwargs['service_workers'] = 'block'
+                self.browser_context = await browser.new_context(**context_kwargs)
+                if self.autonomous:
+                    await self.browser_context.add_init_script(_AUTONOMOUS_INIT_SCRIPT)
+                    # B1: Register explicit WebSocket route before any page is created.
+                    await self.browser_context.route_web_socket(re.compile(r'.*'), self._route_web_socket)
                 await self.browser_context.route('**/*', self._route)
                 self.browser_context.on('page', lambda page: asyncio.ensure_future(self._attach_safely(page)))
                 server = await asyncio.start_unix_server(self._serve_tools, path=self.socket_path)
                 os.chmod(self.socket_path, 0o600)
                 page = await self.browser_context.new_page()
                 await self._attach(page)
+                if self.autonomous:
+                    initial_block = check_autonomous_egress_url(self.start_url)
+                    if initial_block is not None:
+                        self._trip_egress_block(initial_block, self.start_url)
+                        return
                 try:
                     await page.goto(self.start_url, wait_until='domcontentloaded', timeout=45_000)
                 except Exception as error:  # noqa: BLE001
-                    self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
+                    if self.autonomous:
+                        self._log_guard('page_load_incomplete')
+                    else:
+                        self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
+                if self._egress_blocked or self._closing.is_set():
+                    return
                 await self._settle()
                 self.log('system', 'Application page opened.')
                 self.state = 'ready'
@@ -409,27 +968,344 @@ class ApplySession:
                     self.start_agent()
                 async with server:
                     while not self._closing.is_set():
-                        await asyncio.sleep(1)
-                        if self.viewers == 0 and time.monotonic() - self.touched > IDLE_SECONDS:
+                        await asyncio.sleep(0.5 if self.autonomous else 1)
+                        if self.autonomous and not self._agent_active:
+                            await self._capture_screenshot()
+                            break
+                        if not self.autonomous and self.viewers == 0 and time.monotonic() - self.touched > IDLE_SECONDS:
                             self.log('system', 'Closed after inactivity.')
                             break
             finally:
                 self.stop_agent('Session closed.')
                 await browser.close()
 
+    async def _capture_screenshot(self):
+        page = getattr(self, 'page', None)
+        if page is None or page.is_closed():
+            return
+        try:
+            self.frame = await page.screenshot(type='jpeg', quality=72, timeout=5000)
+            self.frame_seq += 1
+        except Exception:  # noqa: BLE001 - best-effort screenshot
+            pass
+
+    def _trip_egress_block(self, reason: str, detail: str) -> None:
+        """Close an autonomous session immediately on a LinkedIn or private-host hit (C4 host+reason only)."""
+        self._stop_session(reason, detail, log_code=f'egress_{reason}')
+
+    def _stop_session(self, reason: str, detail: str = '', *, log_code: str | None = None) -> None:
+        """End an autonomous session with a fixed reason code: ``needs_manual``, or ``uncertain`` when a
+        non-GET request (or a WebSocket) already left the browser in a live session."""
+        if not self._egress_blocked:
+            self._egress_blocked = True
+            left = self.non_get_requests > 0 or self.websockets_left > 0
+            self.autonomous_outcome = (
+                'uncertain'
+                if (self.autonomous_mode == 'live' and left)
+                else 'needs_manual'
+            )
+            self.autonomous_reason = reason
+            self._finished = True
+            self._agent_active = False
+            self._log_guard(log_code or reason, detail)
+        self.close()
+
+    async def _check_autonomous_url(self, url: str) -> str | None:
+        """Async LinkedIn + public-host check on a single URL with canonicalised hostname."""
+        if not url:
+            return None
+        if is_linkedin_url(url):
+            return 'linkedin'
+        if url.startswith(('http://', 'https://', 'ws://', 'wss://')):
+            host = canonicalize_host(urlsplit(url).hostname)
+            loop = asyncio.get_running_loop()
+            allowed = bool(host) and await loop.run_in_executor(None, _public_host, host)
+            if not allowed:
+                return 'private_host'
+        return None
+
+    async def _check_autonomous_request_chain(self, request) -> tuple[str, str] | None:
+        """Check ``request`` and every ``redirected_from`` hop for LinkedIn or private hosts."""
+        seen: set[int] = set()
+        current = request
+        hops = 0
+        while current is not None and id(current) not in seen and hops < 25:
+            seen.add(id(current))
+            hops += 1
+            url = str(getattr(current, 'url', '') or '')
+            hit = await self._check_autonomous_url(url)
+            if hit is not None:
+                return (hit, url)
+            current = getattr(current, 'redirected_from', None)
+        return None
+
+    async def _route_web_socket(self, ws) -> None:
+        """Round 5 (2.4): WebSockets are blocked in every autonomous session, live included.
+
+        The socket is closed without ever connecting to the server. A portal that needs a WebSocket
+        ends the session as ``needs_manual`` (``websocket_required``), or ``uncertain`` when a live
+        non-GET request already left.
+        """
+        ws_url = str(getattr(ws, 'url', '') or '')
+        try:
+            await ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+        hit = await self._check_autonomous_url(ws_url)
+        if hit is not None:
+            self._trip_egress_block(hit, ws_url)
+            return
+        self.websocket_attempts += 1
+        self._dry_run_blocked_other += 1
+        self._log_guard('websocket_blocked', ws_url)
+        self._stop_session('websocket_required', ws_url)
+
+    def _effective_action_hosts(self, request) -> set[str]:
+        hosts = set(self._last_action_hosts)
+        if not hosts:
+            try:
+                frame = getattr(request, 'frame', None)
+                frame_url = getattr(frame, 'url', '') if frame is not None else ''
+            except Exception:  # noqa: BLE001
+                frame_url = ''
+            for candidate in (frame_url, self.page_url):
+                h = _diagnostic_host(candidate)
+                if h:
+                    hosts.add(h)
+        return hosts
+
+    def _is_attributable_dry_run_post(self, request) -> bool:
+        """B2: End dry run only for navigation POSTs or fetch/XHR to form/action host within 3s of click/key."""
+        if request.is_navigation_request():
+            return True
+        rtype = (getattr(request, 'resource_type', None) or '').casefold()
+        if rtype not in {'fetch', 'xhr'}:
+            return False
+        if self._last_action_at <= 0.0:
+            return False
+        if time.monotonic() - self._last_action_at > _DRY_RUN_ACTION_ATTRIBUTION_SECONDS:
+            return False
+        req_host = _diagnostic_host(getattr(request, 'url', ''))
+        if not req_host:
+            return False
+        return req_host in self._effective_action_hosts(request)
+
+    @staticmethod
+    def _request_has_body(request) -> bool:
+        try:
+            body = getattr(request, 'post_data_buffer', None)
+        except Exception:  # noqa: BLE001 - unreadable body: treat as present
+            return True
+        return bool(body)
+
+    @staticmethod
+    async def _request_has_credentials(request) -> bool:
+        headers: dict = {}
+        try:
+            all_headers = getattr(request, 'all_headers', None)
+            if callable(all_headers):
+                headers = await all_headers() or {}
+            else:
+                headers = getattr(request, 'headers', None) or {}
+        except Exception:  # noqa: BLE001
+            headers = getattr(request, 'headers', None) or {}
+        return any(str(key).casefold() in _CREDENTIAL_HEADERS for key in dict(headers))
+
+    def _response_too_large(self, headers: dict) -> bool:
+        raw = headers.get('content-length') or headers.get('Content-Length')
+        try:
+            return raw is not None and int(str(raw).strip()) > _MAX_AUTONOMOUS_RESPONSE_BYTES
+        except ValueError:
+            return False
+
+    async def _fetch_and_fulfill_autonomous(self, route, *, sensitive: bool = False) -> None:
+        """C1 + round 5 (2.2/2.3): fetch with max_redirects=0 and re-check every redirect hop before connecting.
+
+        ``sensitive`` requests (non-GET, a body, or credentials) are never rewritten into a synthetic
+        redirect page: a same-origin 3xx is followed here with the hop check, a cross-origin 3xx is
+        aborted and ends the session. Responses over 10 MB are aborted.
+        """
+        request = route.request
+        current_url = str(getattr(request, 'url', '') or '')
+        current_method = (getattr(request, 'method', None) or 'GET').upper()
+        is_nav = bool(request.is_navigation_request())
+
+        for hop in range(_MAX_AUTONOMOUS_REDIRECT_HOPS):
+            try:
+                if hop == 0:
+                    resp = await route.fetch(max_redirects=0)
+                else:
+                    fetch_kwargs: dict[str, object] = {
+                        'url': current_url,
+                        'max_redirects': 0,
+                        'method': current_method,
+                    }
+                    if current_method == 'GET':
+                        fetch_kwargs['post_data'] = b''
+                    if not same_origin(current_url, str(getattr(request, 'url', '') or '')):
+                        # Never forward the original origin's cookies or credentials to another origin.
+                        fetch_kwargs['headers'] = {
+                            key: value for key, value in dict(getattr(request, 'headers', None) or {}).items()
+                            if str(key).casefold() not in {'cookie', *_CREDENTIAL_HEADERS}
+                        }
+                    resp = await route.fetch(**fetch_kwargs)
+            except Exception:  # noqa: BLE001
+                try:
+                    await route.abort('failed')
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+
+            try:
+                status = int(getattr(resp, 'status', 200))
+                headers = getattr(resp, 'headers', None) or {}
+                if self._response_too_large(headers):
+                    self._log_guard('response_too_large', current_url)
+                    await route.abort('blockedbyclient')
+                    return
+                location = headers.get('location') or headers.get('Location')
+                if 300 <= status < 400 and location:
+                    next_url = urljoin(current_url, str(location).strip())
+                    if not public_url(next_url):
+                        reason = 'linkedin' if is_linkedin_url(next_url) else 'private_host'
+                        await route.abort('blockedbyclient')
+                        self._trip_egress_block(reason, next_url)
+                        return
+                    next_hit = await self._check_autonomous_url(next_url)
+                    if next_hit is not None:
+                        await route.abort('blockedbyclient')
+                        self._trip_egress_block(next_hit, next_url)
+                        return
+                    if sensitive and not same_origin(next_url, current_url):
+                        # Round 5 (2.2): never carry a body or credentials across origins.
+                        await route.abort('blockedbyclient')
+                        self._stop_session('cross_origin_redirect', next_url)
+                        return
+                    next_method = current_method if status in (307, 308) else 'GET'
+                    if self._in_no_post_mode() and next_method != 'GET':
+                        self._dry_run_step_blocked_post = True
+                        self._log_guard('dry_run_step_blocked_post', next_url)
+                        await route.abort('blockedbyclient')
+                        return
+                    if is_nav and next_method == 'GET' and not sensitive:
+                        # Fulfill as an HTML redirect preserving Set-Cookie so Chromium issues
+                        # the next hop as a fresh navigation that re-enters _route and updates page.url.
+                        fwd_headers = _extract_set_cookie_headers(resp)
+                        fwd_headers['content-type'] = 'text/html; charset=utf-8'
+                        safe_js_url = json.dumps(next_url).replace('<', '\\u003c')
+                        safe_meta_url = (
+                            next_url.replace('&', '&amp;').replace('"', '&quot;').replace('<', '&lt;')
+                        )
+                        body = (
+                            '<!doctype html><html><head>'
+                            '<meta name="radius-redirect" content="1">'
+                            f'<noscript><meta http-equiv="refresh" content="0;url={safe_meta_url}"></noscript>'
+                            '</head><body>'
+                            f'<script>window.location.replace({safe_js_url});</script>'
+                            '</body></html>'
+                        )
+                        await route.fulfill(status=200, headers=fwd_headers, body=body)
+                        return
+                    if next_method != 'GET':
+                        if not post_destination_allowed(next_url, self.start_url):
+                            await route.abort('blockedbyclient')
+                            self._stop_session('post_destination_blocked', next_url)
+                            return
+                        self.non_get_requests += 1
+                    current_url = next_url
+                    current_method = next_method
+                    continue
+
+                try:
+                    body = await resp.body()
+                except Exception:  # noqa: BLE001
+                    body = b''
+                if len(body or b'') > _MAX_AUTONOMOUS_RESPONSE_BYTES:
+                    self._log_guard('response_too_large', current_url)
+                    await route.abort('blockedbyclient')
+                    return
+                await route.fulfill(response=resp)
+                return
+            finally:
+                dispose = getattr(resp, 'dispose', None)
+                if callable(dispose):
+                    try:
+                        await dispose()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        self._log_guard('too_many_redirects', current_url)
+        await route.abort('blockedbyclient')
+
     async def _route(self, route):
         request = route.request
-        host = urlsplit(request.url).hostname or ''
+        if self.autonomous:
+            url = str(getattr(request, 'url', '') or '')
+            if url.startswith(('data:', 'blob:', 'about:')):
+                await route.continue_()
+                return
+            if not url.startswith(('http://', 'https://', 'ws://', 'wss://')):
+                await route.abort('blockedbyclient')
+                self._trip_egress_block('private_host', url)
+                return
+            egress_hit = await self._check_autonomous_request_chain(request)
+            if egress_hit is not None:
+                reason, blocked_url = egress_hit
+                await route.abort('blockedbyclient')
+                self._trip_egress_block(reason, blocked_url)
+                return
+            has_body = self._request_has_body(request)
+            if self._in_no_post_mode() and (_is_blocked_dry_run_request(request) or has_body):
+                if self._is_attributable_dry_run_post(request):
+                    self._dry_run_step_blocked_post = True
+                    self._log_guard('dry_run_step_blocked_post', url)
+                else:
+                    self._dry_run_blocked_other += 1
+                    self._log_guard('dry_run_blocked_other', url)
+                await route.abort('blockedbyclient')
+                return
+            if not url.startswith(('http://', 'https://')):
+                await route.abort('blockedbyclient')
+                return
+            method = (getattr(request, 'method', None) or 'GET').upper()
+            if method != 'GET' or has_body:
+                # Round 5 (2.1): live posts go only to the reserved destination; analytics included.
+                if not post_destination_allowed(url, self.start_url):
+                    self._live_blocked_other += 1
+                    self._log_guard('post_destination_blocked', url)
+                    await route.abort('blockedbyclient')
+                    return
+                if (self._agent_active and request.is_navigation_request()
+                        and time.monotonic() > self._post_allowed_until):
+                    self._log_guard('scripted_submit_blocked', url)
+                    await route.abort('blockedbyclient')
+                    return
+                self.non_get_requests += 1
+                await self._fetch_and_fulfill_autonomous(route, sensitive=True)
+                return
+            rtype = (getattr(request, 'resource_type', None) or '').casefold()
+            if rtype in _ABORTED_AUTONOMOUS_RESOURCE_TYPES and not request.is_navigation_request():
+                self._dry_run_blocked_other += 1
+                await route.abort('blockedbyclient')
+                return
+            # Round 6 (2): images, fonts, stylesheets and scripts too; each redirect hop is checked
+            # before it connects (followed inside the handler, see _fetch_and_fulfill_autonomous).
+            await self._fetch_and_fulfill_autonomous(
+                route, sensitive=await self._request_has_credentials(request),
+            )
+            return
+
+        host = canonicalize_host(urlsplit(request.url).hostname)
         if request.url.startswith(('http://', 'https://')):
             allowed = await asyncio.get_running_loop().run_in_executor(None, _public_host, host)
             if not allowed:
                 if request.is_navigation_request():
-                    self.log('guard', f'Blocked a non-public address: {host}')
+                    self._log_guard('non_public_host', host)
                 await route.abort('blockedbyclient')
                 return
         if (self._agent_active and request.is_navigation_request() and request.method != 'GET'
                 and time.monotonic() > self._post_allowed_until):
-            self.log('guard', 'Blocked a form submission while Codex was in control.')
+            self._log_guard('scripted_submit_blocked', request.url)
             await route.abort('blockedbyclient')
             return
         await route.continue_()
@@ -443,25 +1319,26 @@ class ApplySession:
     async def _attach(self, page):
         """Show ``page`` in the live view (new tabs replace the current one)."""
         self.page = page
-        try:
-            if getattr(self, '_cdp', None) is not None:
-                await self._cdp.send('Page.stopScreencast')
-                await self._cdp.detach()
-        except Exception:  # noqa: BLE001 - the old page may be gone
-            pass
-        self._cdp = cdp = await page.context.new_cdp_session(page)
+        if not self.autonomous:
+            try:
+                if getattr(self, '_cdp', None) is not None:
+                    await self._cdp.send('Page.stopScreencast')
+                    await self._cdp.detach()
+            except Exception:  # noqa: BLE001 - the old page may be gone
+                pass
+            self._cdp = cdp = await page.context.new_cdp_session(page)
 
-        def frame(event):
-            self.frame = base64.b64decode(event['data'])
-            meta = event.get('metadata') or {}
-            if meta.get('deviceWidth'):
-                self.frame_size = (int(meta['deviceWidth']), int(meta['deviceHeight']))
-            self.frame_seq += 1
-            asyncio.ensure_future(cdp.send('Page.screencastFrameAck', {'sessionId': event['sessionId']}))
+            def frame(event):
+                self.frame = base64.b64decode(event['data'])
+                meta = event.get('metadata') or {}
+                if meta.get('deviceWidth'):
+                    self.frame_size = (int(meta['deviceWidth']), int(meta['deviceHeight']))
+                self.frame_seq += 1
+                asyncio.ensure_future(cdp.send('Page.screencastFrameAck', {'sessionId': event['sessionId']}))
 
-        cdp.on('Page.screencastFrame', frame)
-        await cdp.send('Page.startScreencast', {'format': 'jpeg', 'quality': 72, 'everyNthFrame': 1,
-                                                'maxWidth': VIEWPORT['width'], 'maxHeight': VIEWPORT['height']})
+            cdp.on('Page.screencastFrame', frame)
+            await cdp.send('Page.startScreencast', {'format': 'jpeg', 'quality': 72, 'everyNthFrame': 1,
+                                                    'maxWidth': VIEWPORT['width'], 'maxHeight': VIEWPORT['height']})
         page.on('framenavigated', lambda f: self._navigated(page, f))
         page.on('close', lambda _: self._page_closed(page))
         if page is not self.browser_context.pages[0]:
@@ -470,6 +1347,10 @@ class ApplySession:
     def _navigated(self, page, frame):
         if frame == page.main_frame and page is getattr(self, 'page', None):
             self.page_url = frame.url
+        if self.autonomous:
+            hit = check_autonomous_egress_url(getattr(frame, 'url', ''))
+            if hit is not None:
+                self._trip_egress_block(hit, getattr(frame, 'url', ''))
 
     def _page_closed(self, page):
         remaining = [p for p in self.browser_context.pages if p is not page and not p.is_closed()]
@@ -477,6 +1358,21 @@ class ApplySession:
             asyncio.ensure_future(self._attach_safely(remaining[-1]))
 
     async def _settle(self, ms=6000):
+        # If our synthetic redirect page is currently executing location.replace(), let it settle.
+        if self.autonomous:
+            deadline = time.monotonic() + min(ms / 1000.0, 5.0)
+            while time.monotonic() < deadline:
+                if self._egress_blocked or self._closing.is_set():
+                    return
+                try:
+                    is_redir = await self.page.evaluate(
+                        '() => !!document.querySelector(\'meta[name="radius-redirect"]\')'
+                    )
+                except Exception:  # noqa: BLE001 - navigation in progress
+                    is_redir = True
+                if not is_redir:
+                    break
+                await asyncio.sleep(0.05)
         try:
             await self.page.wait_for_load_state('networkidle', timeout=ms)
         except Exception:  # noqa: BLE001 - long-polling pages never go idle
@@ -523,7 +1419,9 @@ class ApplySession:
                 except ToolRefused as error:
                     response = {'ok': False, 'error': str(error)}
                 except Exception as error:  # noqa: BLE001 - report to the model, keep serving
-                    response = {'ok': False, 'error': f'{type(error).__name__}: {str(error)[:300]}'}
+                    # Round 6 (9): a fixed error code only, never the exception text (Playwright
+                    # messages can quote page content, selectors and URLs).
+                    response = {'ok': False, 'error': tool_error_code(error)}
                 writer.write(json.dumps(response).encode() + b'\n')
                 await writer.drain()
         finally:
@@ -535,18 +1433,44 @@ class ApplySession:
             raise ToolRefused(f'Unknown ref {ref!r}. Call observe again to get current refs.')
         return frame.locator(f'[data-radius-ref="{ref}"]').first
 
+    async def _verify_live_claim(self) -> None:
+        """A4: Live autonomous sessions verify their claim token is still current before each tool call."""
+        if not self.autonomous or self.autonomous_mode != 'live' or self._check_claim is None:
+            return
+        loop = asyncio.get_running_loop()
+        valid = bool(await loop.run_in_executor(None, self._check_claim))
+        if not valid:
+            self._claim_lost = True
+            self._finished = True
+            self._agent_active = False
+            self.autonomous_outcome = 'uncertain' if self.non_get_requests > 0 else 'stale_claim'
+            self.autonomous_reason = 'Claim token is no longer current; session stopped.'
+            self._log_guard('claim_token_lost')
+            self.close()
+            raise ToolRefused(self.autonomous_reason)
+
     async def _tool(self, name: str, args: dict):
         self.touched = time.monotonic()
         # A post is only allowed as the direct result of the previous approved click or key.
         self._post_allowed_until = 0.0
         if not self._agent_active:
             raise ToolRefused('The applicant has taken over. Stop and call finish.')
+        await self._verify_live_claim()
         if name == 'observe':
             return await self._observe(int(args.get('text_offset') or 0))
+        if name == 'submit_application':
+            return await self._submit_application(args)
         if name == 'finish':
             self.summary = str(args.get('summary') or '')[:2000]
             self.needs_user = [str(item)[:1500] for item in (args.get('needs_user') or [])][:30]
             self._finished = True
+            if self.autonomous and self.autonomous_outcome is None:
+                self.autonomous_outcome = (
+                    'uncertain'
+                    if (self.autonomous_mode == 'live' and self.non_get_requests > 0)
+                    else 'needs_manual'
+                )
+                self.autonomous_reason = '; '.join(self.needs_user) or self.summary or 'Blocked before submission.'
             self.log('agent', 'Finished: ' + self.summary)
             return 'Recorded. The applicant will review and submit.'
         if name == 'wait':
@@ -559,20 +1483,36 @@ class ApplySession:
                 raise ToolRefused('Use a key name such as Enter, Tab, Escape, ArrowDown.')
             if key == 'Enter' and await self._focused_is_final():
                 raise ToolRefused('Enter here could submit the application. Radius never submits; call finish.')
-            self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
+            if not self._in_no_post_mode():
+                self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
+            self._last_action_hosts = await self._focused_action_hosts()
+            self._last_action_at = time.monotonic()
+            self._dry_run_step_blocked_post = False
             await self.page.keyboard.press(key)
             await self._settle(2500)
+            if self._in_no_post_mode() and self._dry_run_step_blocked_post:
+                return await self._end_dry_run_at_post_step()
             return 'ok'
         if name == 'navigate':
             url = str(args.get('url') or '').strip()
             if not public_url(url):
                 raise ToolRefused('Only public http(s) URLs can be opened.')
+            if self.autonomous:
+                hit = check_autonomous_egress_url(url)
+                if hit is not None:
+                    self._trip_egress_block(hit, url)
+                    raise ToolRefused(f'Blocked autonomous navigation ({hit}).')
             try:
                 await self.page.goto(url, wait_until='domcontentloaded', timeout=30_000)
             except Exception as error:  # noqa: BLE001 - report, the page may still be usable
                 self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
+            if self._egress_blocked:
+                raise ToolRefused(f'Blocked autonomous navigation ({self.autonomous_reason}).')
             await self._settle(4000)
-            self.log('click', f'Opened {_preview(url, 120)}')
+            if self.autonomous:
+                self.log('click', f'Opened {_diagnostic_host(url)}')
+            else:
+                self.log('click', f'Opened {_preview(url, 120)}')
             return {'url': self.page.url, 'title': self.page_title}
         if name == 'go_back':
             await self.page.go_back(wait_until='domcontentloaded', timeout=20_000)
@@ -630,9 +1570,8 @@ class ApplySession:
             self.log('fill', f'{label}: {option}')
         elif name == 'set_checked':
             checked = bool(args.get('checked', True))
-            if await self._is_choice(locator) and is_consent(await self._full_label(locator)):
-                raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it; '
-                                  'leave it as it is and list it in needs_user.')
+            if await self._is_choice(locator):
+                await self._guard_consent_choice(locator, checked=checked)
             try:
                 await locator.set_checked(checked, timeout=4000)
             except Exception:  # noqa: BLE001 - styled controls hide the native input
@@ -653,22 +1592,336 @@ class ApplySession:
             raise ToolRefused(f'Unknown tool {name!r}.')
         return await self._field_state(locator)
 
+    async def _guard_consent_choice(self, locator, *, checked: bool) -> None:
+        full_label = await self._full_label(locator)
+        if not self.autonomous:
+            if is_consent(full_label):
+                raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it; '
+                                  'leave it as it is and list it in needs_user.')
+            return
+        if _FORBIDDEN_AUTONOMOUS_CONSENT.search(' '.join(str(full_label or '').split())):
+            raise ToolRefused('Talent-pool, newsletter, marketing and job-alert checkboxes must stay unticked.')
+        if is_consent(full_label):
+            required = await self._is_required_choice(locator, full_label)
+            if not autonomous_consent_allowed(full_label, required=required, checked=checked):
+                raise ToolRefused('Only required employer data-processing consent may be ticked automatically; '
+                                  'leave optional or non-privacy consents unticked.')
+
+    async def _is_required_choice(self, locator, full_label: str) -> bool:
+        try:
+            flagged = bool(await locator.evaluate(
+                "el => !!(el.required || el.getAttribute('aria-required') === 'true' "
+                "|| el.querySelector?.('input[required]') "
+                "|| el.closest?.('[aria-required=true]') "
+                "|| /\\*/.test(el.closest?.('label,div,li,p')?.textContent || ''))"
+            ))
+        except Exception:  # noqa: BLE001
+            flagged = False
+        return flagged or ('*' in (full_label or ''))
+
+    async def _end_dry_run_at_post_step(self) -> dict:
+        reason = f'stopped at step {self._step_number} (would need to post)'
+        self._finished = True
+        self.autonomous_outcome = 'dry_run_done'
+        self.autonomous_reason = reason
+        self.summary = reason
+        self.log('agent', f'Dry run ended: {reason}')
+        await self._capture_screenshot()
+        self._agent_active = False
+        return {'mode': 'dry_run', 'dry_run_done': True, 'reason': reason}
+
+    async def _page_text(self) -> str:
+        try:
+            return str(await self.page.evaluate('() => document.body ? document.body.innerText : ""') or '')
+        except Exception:  # noqa: BLE001
+            return ''
+
+    async def _frame_text(self, frame) -> str:
+        if frame is None:
+            return ''
+        try:
+            if getattr(frame, 'is_detached', lambda: False)():
+                return ''
+            return str(await frame.evaluate('() => document.body ? document.body.innerText : ""') or '')
+        except Exception:  # noqa: BLE001
+            return ''
+
+    async def _mark_confirmation_region(self, frame, submit_ref: str) -> str:
+        """Round 6 (8): tag the submit control's form container and its ancestors before the click.
+
+        The form's parent gets depth 1, its parent depth 2, and so on up to (not including) the
+        body. The attribute name carries a per-call random token. Returns the token ('' on error).
+        """
+        token = secrets.token_hex(6)
+        try:
+            await frame.evaluate(_MARK_CONFIRMATION_REGION_JS, {'ref': str(submit_ref), 'attr': f'data-radius-r{token}'})
+        except Exception:  # noqa: BLE001 - no markers: the frame body is the region
+            return ''
+        return token
+
+    async def _confirmation_region_text(self, frame, token: str) -> str:
+        """Round 6 (8): text of the nearest surviving marked container in ``frame``, else its body."""
+        if frame is None:
+            return ''
+        try:
+            if getattr(frame, 'is_detached', lambda: False)():
+                return ''
+            return str(await frame.evaluate(
+                _CONFIRMATION_REGION_TEXT_JS, {'attr': f'data-radius-r{token}' if token else ''},
+            ) or '')
+        except Exception:  # noqa: BLE001
+            return ''
+
+    async def _focused_action_hosts(self) -> set[str]:
+        hosts: set[str] = set()
+        try:
+            info = await self.page.evaluate(
+                '() => { const el = document.activeElement; const form = el && (el.form || el.closest("form")); '
+                'const rawAction = form ? HTMLFormElement.prototype.getAttribute.call(form, "action") : null; '
+                'let action = window.location.href; '
+                'if (rawAction && rawAction.trim()) { try { action = new URL(rawAction.trim(), document.baseURI).href; } catch {} } '
+                'return {frame_url: window.location.href, form_action: action}; }'
+            )
+            if isinstance(info, dict):
+                for u in (info.get('frame_url'), info.get('form_action')):
+                    h = _diagnostic_host(u)
+                    if h:
+                        hosts.add(h)
+        except Exception:  # noqa: BLE001
+            pass
+        if not hosts:
+            h = _diagnostic_host(getattr(getattr(self, 'page', None), 'url', '') or self.page_url)
+            if h:
+                hosts.add(h)
+        return hosts
+
+    async def _inspect_autonomous_submit_state(self) -> tuple[bool, list[dict], list[tuple[object, dict]]]:
+        """Inspect all active frames for password inputs, checked consents, and submit candidates."""
+        has_password = False
+        checked_consents: list[dict] = []
+        candidates: list[tuple[object, dict]] = []
+        for index, frame in enumerate(self.page.frames):
+            if frame.is_detached() or (index and not frame.url.startswith('http')):
+                continue
+            try:
+                data = await frame.evaluate(_INSPECT_AUTONOMOUS_SUBMIT_JS, f'f{index}')
+            except Exception:  # noqa: BLE001
+                continue
+            if data.get('has_password_input'):
+                has_password = True
+            checked_consents.extend(data.get('checked_consents') or [])
+            for cand in data.get('candidates') or []:
+                candidates.append((frame, cand))
+        return has_password, checked_consents, candidates
+
+    async def _submit_application(self, args: dict):
+        if not self.autonomous:
+            raise ToolRefused('submit_application is only available in autonomous sessions. Radius never submits here.')
+        if self._submit_called:
+            raise ToolRefused('submit_application was already called in this session.')
+        summary = str(args.get('summary') or '')[:2000]
+
+        current_url = self.page.url
+        egress_hit = check_autonomous_egress_url(current_url)
+        if egress_hit is not None:
+            self._trip_egress_block(egress_hit, current_url)
+            raise ToolRefused(f'Blocked submit on disallowed host ({egress_hit}).')
+
+        pre_page_text = await self._page_text()
+        has_password, checked_consents, frame_candidates = await self._inspect_autonomous_submit_state()
+        if is_login_or_account_page(pre_page_text, has_password_input=has_password, url=current_url):
+            raise ToolRefused('Current page is a login or account-creation page; call finish instead of submitting.')
+
+        bad_consents = find_forbidden_checked_consents(checked_consents)
+        if bad_consents:
+            raise ToolRefused(
+                'Refused to submit because a non-required or forbidden consent box is ticked: '
+                + _preview('; '.join(bad_consents), 160)
+            )
+
+        chosen_meta = pick_final_submit_candidate([cand for _frame, cand in frame_candidates])
+        if chosen_meta is None:
+            raise ToolRefused(
+                'Could not unambiguously locate a visible final-submit control in the currently filled form.'
+            )
+        chosen_frame = next(frame for frame, cand in frame_candidates if cand['ref'] == chosen_meta['ref'])
+
+        # C2: Check BOTH the frame holding the filled form AND the form's resolved action URL.
+        frame_url = str(getattr(chosen_frame, 'url', '') or chosen_meta.get('frame_url') or current_url)
+        form_action_url = str(chosen_meta.get('form_action') or frame_url)
+        for dest_url in (frame_url, form_action_url):
+            dest_egress = check_autonomous_egress_url(dest_url)
+            if dest_egress is not None:
+                self._trip_egress_block(dest_egress, dest_url)
+                raise ToolRefused(f'Blocked submit on disallowed host ({dest_egress}).')
+            if not host_allowed_for_submit(dest_url, self.start_url):
+                self._log_guard('submit_host_mismatch', dest_url)
+                raise ToolRefused('Submission destination does not match the reserved application host.')
+
+        pre_frame_text = await self._frame_text(chosen_frame)
+        if is_login_or_account_page(pre_frame_text, has_password_input=has_password, url=frame_url):
+            raise ToolRefused('Form frame is a login or account-creation page; call finish instead of submitting.')
+
+        locator = chosen_frame.locator(f'[data-radius-submit-ref="{chosen_meta["ref"]}"]').first
+        label = _preview(chosen_meta.get('text') or 'submit', 60)
+
+        if self._in_no_post_mode():
+            self._submit_called = True
+            self._finished = True
+            self.autonomous_outcome = 'dry_run_done'
+            self.summary = summary or f'Dry run: would submit via "{label}".'
+            self.autonomous_reason = self.summary
+            self.log('agent', f'Dry run: would submit via "{label}".')
+            await self._capture_screenshot()
+            self._agent_active = False
+            return {'mode': 'dry_run', 'would_submit': True, 'control': label}
+
+        # Re-verify claim ownership right before clicking (A4).
+        await self._verify_live_claim()
+        # Round 5 (2.6): re-check eligibility immediately before the click; anything but True means no click.
+        if self._on_before_submit is not None:
+            loop = asyncio.get_running_loop()
+            try:
+                still_eligible = await loop.run_in_executor(None, self._on_before_submit)
+            except Exception:  # noqa: BLE001 - fail closed
+                still_eligible = False
+            if still_eligible is not True:
+                self._submit_called = True
+                self._finished = True
+                self.autonomous_outcome = 'needs_manual'
+                self.autonomous_reason = 'eligibility_changed'
+                self.summary = 'Eligibility changed before the submit click; nothing was submitted.'
+                self._log_guard('eligibility_changed')
+                await self._capture_screenshot()
+                self._agent_active = False
+                return {'mode': 'live', 'submitted': False, 'confirmed': False, 'eligibility_changed': True}
+
+        self._submit_called = True
+        self._submit_committed = True
+        # Round 6 (8): mark the form's ancestors so the confirmation region can be found again.
+        region_token = await self._mark_confirmation_region(chosen_frame, chosen_meta['ref'])
+        self._post_allowed_until = time.monotonic() + 20.0
+        pre_url = current_url
+        pre_frame_url = frame_url
+
+        # A5: Dispatch EXACTLY ONE click with NO retry fallback; on timeout/error evaluate outcome as in A3.
+        # Round 5 (2.8): browser exceptions are logged as fixed reason codes only.
+        try:
+            await locator.click(timeout=6000)
+        except Exception:  # noqa: BLE001
+            self._finished = True
+            if self.non_get_requests > 0:
+                self.autonomous_outcome = 'uncertain'
+                self.summary = summary or 'Submit click failed or timed out after a request left.'
+                self.autonomous_reason = 'submit_click_error_after_post'
+            else:
+                self.autonomous_outcome = 'transient_error'
+                self.summary = summary or 'Submit click failed before any request left.'
+                self.autonomous_reason = 'submit_click_error'
+            self._log_guard(self.autonomous_reason)
+            await self._capture_screenshot()
+            self._agent_active = False
+            return {
+                'mode': 'live',
+                'submitted': self.non_get_requests > 0,
+                'confirmed': False,
+                'uncertain': self.autonomous_outcome == 'uncertain',
+                'url': self.page.url,
+            }
+
+        self.log('click', f'Submitted via "{label}"')
+        try:
+            await self._settle(8000)
+            await asyncio.sleep(1.5)
+            await self._capture_screenshot()
+            post_url = self.page.url
+            # Round 6 (8): the diff is computed only within the frame that held the form: the
+            # form's container (the form and what sits next to it), or, when the form was
+            # detached, its nearest surviving ancestor, or the frame body when none survives (the
+            # frame navigated). Text from other frames is ignored; a detached frame has no region.
+            region_post = await self._confirmation_region_text(chosen_frame, region_token)
+            region_pre_url = pre_frame_url
+            region_post_url = str(getattr(chosen_frame, 'url', '') or post_url)
+            confirmed = detect_submission_confirmation(pre_frame_text, region_pre_url, region_post, region_post_url)
+        except Exception:  # noqa: BLE001
+            self._finished = True
+            if self.non_get_requests > 0:
+                self.autonomous_outcome = 'uncertain'
+                self.summary = summary or 'Error while checking for a confirmation after submitting.'
+                self.autonomous_reason = 'post_submit_check_error'
+            else:
+                self.autonomous_outcome = 'transient_error'
+                self.summary = summary or 'Error after the submit click with no outgoing request.'
+                self.autonomous_reason = 'post_submit_check_error_no_post'
+            self._log_guard(self.autonomous_reason)
+            self._agent_active = False
+            return {
+                'mode': 'live',
+                'submitted': self.non_get_requests > 0,
+                'confirmed': False,
+                'uncertain': self.autonomous_outcome == 'uncertain',
+                'url': self.page_url,
+            }
+
+        self._finished = True
+        if confirmed:
+            self.autonomous_outcome = 'sent'
+            self.summary = summary or 'Application submitted and confirmation page detected.'
+            self.autonomous_reason = None
+            self.log('system', 'Confirmation detected after submit.')
+        elif self.non_get_requests > 0:
+            self.autonomous_outcome = 'uncertain'
+            self.summary = summary or 'Submit clicked, but no new confirmation text was detected.'
+            self.autonomous_reason = 'Submitted form without a clear confirmation message; verify in employer portal.'
+            self.log('system', 'No new confirmation message detected after submit; marked uncertain.')
+        else:
+            self.autonomous_outcome = 'needs_manual'
+            self.summary = summary or 'Submit clicked, but no non-GET request left the browser.'
+            self.autonomous_reason = 'No submission request left the browser after clicking submit.'
+            self.log('system', 'No non-GET request left after submit click; marked needs_manual.')
+        self._agent_active = False
+        return {'mode': 'live', 'submitted': confirmed or self.non_get_requests > 0, 'confirmed': confirmed, 'url': self.page.url}
+
     async def _guarded_click(self, locator, label):
         info = await locator.evaluate(_CLICK_INFO_JS)
-        if await self._is_choice(locator) and is_consent(await self._full_label(locator)):
-            raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it.')
+        if await self._is_choice(locator):
+            await self._guard_consent_choice(locator, checked=True)
         if is_final_submit(info):
-            self.log('guard', f'Stopped before "{_preview(info.get("text") or "submit")}". You submit.')
+            if self.autonomous:
+                self._log_guard('final_submit_click_refused')
+            else:
+                self.log('guard', f'Stopped before "{_preview(info.get("text") or "submit")}".')
+            if self.autonomous:
+                raise ToolRefused('Do not use click on the final submit button. '
+                                  'Verify every field is complete, then call submit_application.')
             raise ToolRefused('This control would submit the application. Radius never submits. '
                               'Make sure everything is filled, then call finish.')
-        # An approved click may post the current step (multi-step forms, "Apply" forms).
-        self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
+        # Interactive and authorised live runs allow a brief post window for approved step clicks;
+        # dry_run and pre-authorisation no_post NEVER allow non-GET requests.
+        if not self._in_no_post_mode():
+            self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
+        action_hosts: set[str] = set()
+        for candidate_url in (info.get('frame_url'), info.get('form_action'),
+                              getattr(getattr(self, 'page', None), 'url', ''), self.page_url):
+            h = _diagnostic_host(candidate_url)
+            if h:
+                action_hosts.add(h)
+        self._last_action_hosts = action_hosts
+        self._last_action_at = time.monotonic()
+        self._dry_run_step_blocked_post = False
         try:
             await locator.click(timeout=6000)
         except Exception:  # noqa: BLE001 - overlays or zero-size wrappers; click via the DOM
             await locator.evaluate('el => el.click()')
-        self.log('click', _preview(info.get('text') or label))
+        clicked_text = _preview(info.get('text') or label)
+        self.log('click', clicked_text)
         await self._settle(4000)
+        if self._in_no_post_mode():
+            if self._dry_run_step_blocked_post:
+                await self._end_dry_run_at_post_step()
+                return
+            if _STEP_WORDS.search(str(info.get('text') or label or '')):
+                self._step_number += 1
 
     async def _by_text(self, text: str, exact: bool):
         """First visible element with ``text`` in any frame of the current page."""
@@ -769,9 +2022,15 @@ class ApplySession:
         from hiring_scraper.app import codex_runtime
         try:
             self.log('system', 'Codex started filling in the form.')
+            mcp_command = [sys.executable, '-m', 'hiring_scraper.app.apply_mcp', self.socket_path]
+            if self.autonomous:
+                mcp_command.append('--autonomous')
+            prompt = (build_autonomous_prompt(self.context, sorted(self.files), mode=self.autonomous_mode)
+                      if self.autonomous
+                      else build_prompt(self.context, sorted(self.files), instruction))
             codex_runtime.run_tool_agent(
-                build_prompt(self.context, sorted(self.files), instruction),
-                mcp_command=[sys.executable, '-m', 'hiring_scraper.app.apply_mcp', self.socket_path],
+                prompt,
+                mcp_command=mcp_command,
                 on_event=self._agent_event, timeout=AGENT_SECONDS, cancelled=self._closing.is_set,
                 started=lambda process: setattr(self, '_agent_process', process),
                 model=os.environ.get('RADIUS_APPLY_MODEL') or None)
@@ -781,6 +2040,12 @@ class ApplySession:
                 self.state = 'user'
                 self.message = 'Codex stopped before finishing. Check the form, continue by hand or let Codex continue.'
                 self.log('system', 'Codex ended without finishing the form.')
+                if self.autonomous and self.autonomous_outcome is None:
+                    if self.autonomous_mode == 'live':
+                        self.autonomous_outcome = 'uncertain' if self.non_get_requests > 0 else 'transient_error'
+                    else:
+                        self.autonomous_outcome = 'needs_manual'
+                    self.autonomous_reason = 'Codex ended without completing the application.'
             elif self.state == 'filling':
                 self.state = 'review'
                 self.message = ('Codex needs your help with a few fields.' if self.needs_user
@@ -790,7 +2055,16 @@ class ApplySession:
             if self.state == 'filling':
                 self.state = 'user'
                 self.message = f'Codex stopped: {detail} You can continue by hand.'
-            self.log('system', f'Codex stopped: {detail}')
+            if self.autonomous and self.autonomous_outcome is None:
+                if self.autonomous_mode == 'live':
+                    self.autonomous_outcome = 'uncertain' if self.non_get_requests > 0 else 'transient_error'
+                else:
+                    self.autonomous_outcome = 'needs_manual'
+                self.autonomous_reason = 'agent_stopped'
+            if self.autonomous:
+                self._log_guard('agent_stopped')
+            else:
+                self.log('system', f'Codex stopped: {detail}')
         finally:
             self._agent_active = False
             self._agent_process = None
@@ -800,7 +2074,10 @@ class ApplySession:
         if event.get('type') == 'item.completed' and item.get('type') == 'agent_message' and item.get('text'):
             self.log('agent', item['text'])
         elif event.get('type') == 'item.completed' and item.get('type') == 'mcp_tool_call' and item.get('error'):
-            self.log('system', 'Tool error: ' + str(item['error'].get('message', ''))[:200])
+            if self.autonomous:
+                self._log_guard('tool_error')
+            else:
+                self.log('system', 'Tool error: ' + str(item['error'].get('message', ''))[:200])
 
 
 class ToolRefused(Exception):
@@ -856,11 +2133,112 @@ Documents you can upload: {documents}
 {instruction}"""
 
 
+AUTONOMOUS_PROMPT = """You fill in and submit a job application form autonomously on the applicant's behalf using only the `radius` tools.
+Current mode: {mode}.
+
+How to work:
+1. Call `observe` to see the page: its text, open tabs and every field/button/link with a `ref`.
+2. Reach the real application form (click "Apply"/"Jetzt bewerben", navigate to the ATS, follow multi-step pages).
+3. Fill every required and relevant field using only the facts below: `fill`, `select_option`, `set_checked`, `type_text`, and `upload_file` with "cv" and "cover_letter".
+4. `observe` after filling to confirm every required field has a value and there are no validation errors.
+5. Once complete, call `submit_application` (no element ref — the session finds and validates the final submit control itself; in dry_run mode this records "would submit" without clicking).
+6. If blocked by anything below, call `finish` with the reason in `needs_user` and do NOT call `submit_application`.
+
+Hard rules:
+- Use `submit_application` as the ONLY way to submit. Never use `click` on the final submit button.
+- Use only the facts below. Never invent dates, numbers, employers, degrees or answers. If a required question has no supporting fact, stop and call `finish`.
+- You may tick a consent checkbox ONLY when it is required to submit AND is the employer's data-processing / privacy consent. Talent-pool, newsletter, marketing and job-alert checkboxes MUST stay unticked.
+- NEVER create accounts, enter passwords, or solve CAPTCHAs. If login, account creation, email verification code, CAPTCHA, or upload failure blocks you, call `finish` immediately with the explanation in `needs_user`.
+- Cookie banners: choose "only necessary"/"reject", else accept.
+- Write free-text answers in the form's language, short and grounded in the facts and the cover letter.
+
+Job and applicant (JSON):
+{context}
+
+Documents you can upload: {documents}"""
+
+
 def build_prompt(context: dict, documents: list[str], instruction: str = '') -> str:
     names = {'cv': '"cv" (tailored CV PDF)', 'cover_letter': '"cover_letter" (cover letter PDF)'}
     extra = f'\nThe applicant adds: {instruction.strip()[:1000]}' if instruction.strip() else ''
     return PROMPT.format(context=json.dumps(context, ensure_ascii=False, indent=1),
                          documents=', '.join(names[d] for d in documents if d in names) or 'none', instruction=extra)
+
+
+def build_autonomous_prompt(context: dict, documents: list[str], *, mode: str = 'dry_run') -> str:
+    names = {'cv': '"cv" (tailored CV PDF)', 'cover_letter': '"cover_letter" (cover letter PDF)'}
+    return AUTONOMOUS_PROMPT.format(
+        mode=mode,
+        context=json.dumps(context, ensure_ascii=False, indent=1),
+        documents=', '.join(names[d] for d in documents if d in names) or 'none',
+    )
+
+
+@dataclass
+class AutonomousFormResult:
+    outcome: str  # 'sent' | 'dry_run_done' | 'needs_manual' | 'uncertain' | 'transient_error' | 'stale_claim'
+    reason: str | None
+    summary: str
+    log: list[dict]
+    screenshot: bytes | None
+    submit_committed: bool
+    non_get_requests: int = 0
+    websockets_left: int = 0
+
+
+def run_autonomous(*, profile_id: int, job_id: int, url: str, title: str, context: dict,
+                   files: dict[str, tuple[str, bytes]], mode: str = 'dry_run',
+                   authorised: bool = False, check_claim=None, on_before_submit=None) -> AutonomousFormResult:
+    """Run one headless autonomous apply session inside the worker process (no viewer, no WebSocket)."""
+    session = ApplySession(
+        profile_id=profile_id,
+        job_id=job_id,
+        url=url,
+        title=title,
+        context=context,
+        files=files,
+        autostart=True,
+        autonomous=True,
+        autonomous_mode=mode,
+        authorised=authorised,
+        check_claim=check_claim,
+        on_before_submit=on_before_submit,
+    )
+    session.start()
+    session._thread.join(timeout=AGENT_SECONDS + 90)
+    if session._thread.is_alive():
+        session.close()
+        session._thread.join(timeout=15)
+    with session._lock:
+        entries = list(session._log[-80:])
+    if not session._browser_started and session._browser_error:
+        return AutonomousFormResult(
+            outcome='transient_error',
+            reason='browser_start_failed',
+            summary='',
+            log=entries,
+            screenshot=session.frame,
+            submit_committed=session._submit_committed,
+            non_get_requests=session.non_get_requests,
+            websockets_left=session.websockets_left,
+        )
+    if session.autonomous_outcome is not None:
+        outcome = session.autonomous_outcome
+    elif mode == 'live':
+        outcome = 'uncertain' if session.non_get_requests > 0 else 'transient_error'
+    else:
+        outcome = 'needs_manual'
+    reason = session.autonomous_reason or ('; '.join(session.needs_user) if session.needs_user else None)
+    return AutonomousFormResult(
+        outcome=outcome,
+        reason=reason,
+        summary=session.summary,
+        log=entries,
+        screenshot=session.frame,
+        submit_committed=session._submit_committed,
+        non_get_requests=session.non_get_requests,
+        websockets_left=session.websockets_left,
+    )
 
 
 # --- Registry ---------------------------------------------------------------------------

@@ -49,6 +49,7 @@ mise exec -- uv run python -m hiring_scraper.app.worker                  # feed 
 mise exec -- uv run python -m hiring_scraper.app.search_snapshot_worker  # browse results
 mise exec -- uv run python -m hiring_scraper.app.profile_match_worker    # Journey matching
 mise exec -- uv run python -m hiring_scraper.app.application_preparation_worker
+mise exec -- uv run python -m hiring_scraper.app.auto_apply_worker       # opt-in auto-apply, sheet import & IMAP inbox
 ```
 
 Requests never match or build search results synchronously. While the search worker
@@ -240,7 +241,9 @@ sudo install -m 0644 docker/chromium.apparmor /etc/apparmor.d/hiring-scraper-chr
 sudo apparmor_parser -r /etc/apparmor.d/hiring-scraper-chromium
 ```
 
-Set `HIRING_APPARMOR_PROFILE=hiring-scraper-chromium` in `.env` on that host. Replace both placeholder passwords with different random hex values, then protect the file before starting:
+Set `HIRING_APPARMOR_PROFILE=hiring-scraper-chromium` in `.env` on that host. Replace both placeholder passwords with different random hex values, then protect the file before starting.
+
+> **Security note (`APP_BIND`):** Radius has no built-in login, and Auto-apply exposes mailbox content and send controls. Compose keeps `APP_BIND=0.0.0.0` by default for deployments behind an authenticating proxy (such as an OIDC forward-auth proxy); set `APP_BIND=127.0.0.1` in `.env` unless the API sits behind an authenticating proxy.
 
 ```bash
 cp .env.example .env
@@ -349,6 +352,7 @@ website request budget is exhausted.
 ## Documentation
 
 - [Architecture](docs/architecture.md)
+- [Auto-apply](docs/auto-apply.md) and [Application inbox](docs/auto-apply-inbox.md) (server live gates: `RADIUS_AUTO_APPLY_LIVE=1` for live email, plus the experimental `RADIUS_AUTO_APPLY_LIVE_FORMS=1` for live web forms; roll out dry run → live email → live forms; the inbox is read only after switching on *Read employer replies*; set `APP_BIND=127.0.0.1` unless behind an authenticating proxy because Radius has no built-in login and auto-apply exposes mailbox content and send controls; `RADIUS_APPLY_SMTP_*` / `RADIUS_APPLY_IMAP_*` env vars)
 - [Saved CVs, structured application documents and PDF export](docs/application-preparation.md)
 - [Parallel application stages](docs/application-stages.md)
 - [CV formatting prompt](docs/cv-formatting-prompt.md)

@@ -38,8 +38,8 @@ from hiring_scraper.app.analysis_gate import FEEDBACK_STATUSES
 from hiring_scraper.app.application_deduplication import reserve_vacancy_identity_writer
 from hiring_scraper.app.database import SessionLocal, is_transient_database_error, log_worker_failure
 from hiring_scraper.app.models import (
-    ApplicationDocument, ApplicationDocumentRender, ApplicationPreparationTask, DiscoveryJobCompany, DiscoveryRun,
-    Job, JobAnalysisQueue, JobApplication, JobLocationScopeDirty, JobSearchResult, JobSearchSnapshot,
+    ApplicationDocument, ApplicationDocumentRender, ApplicationEmail, ApplicationPreparationTask, DiscoveryJobCompany,
+    DiscoveryRun, Job, JobAnalysisQueue, JobApplication, JobLocationScopeDirty, JobSearchResult, JobSearchSnapshot,
     MatchDirtyJob, MatchEvidenceQueue, ProfileJobMatch, ScanRun, utcnow,
 )
 from hiring_scraper.app.search_snapshots import SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS
@@ -65,6 +65,7 @@ DEFAULT_DOCUMENT_KEEP_VERSIONS = 3
 DEFAULT_TASK_DAYS = 7
 DEFAULT_CLOSED_JOB_VECTOR_DAYS = 7
 DEFAULT_SNAPSHOT_HOURS = 24
+DEFAULT_EMAIL_SNIPPET_DAYS = 180
 
 _CURSOR_LOCK = threading.Lock()
 _CURSORS: dict[str, tuple] = {}
@@ -158,6 +159,10 @@ def snapshot_hours() -> int:
     return _env_int('CLEANUP_SNAPSHOT_HOURS', DEFAULT_SNAPSHOT_HOURS, minimum=1)
 
 
+def email_snippet_days() -> int:
+    return _env_int('CLEANUP_EMAIL_SNIPPET_DAYS', DEFAULT_EMAIL_SNIPPET_DAYS, minimum=1)
+
+
 def reset_cursors() -> None:
     """Reset in-memory keyset sweep cursors (intended for tests)."""
     with _CURSOR_LOCK:
@@ -248,6 +253,10 @@ _JOB_PROTECTION_SQL = f"""
         SELECT 1 FROM job_vacancy_groups jvg
          WHERE jvg.vacancy_group_id = j.id
            AND jvg.job_id <> j.id
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM auto_applications aa
+         WHERE aa.job_id = j.id
     )
 """
 
@@ -624,6 +633,32 @@ def _cleanup_job_analysis_queue(limit: int) -> int | None:
                      ))
 
 
+def _cleanup_email_snippets(now: datetime, limit: int) -> int | None:
+    """Clear inbox email snippets and model evidence quotes older than 180 days; keep row metadata."""
+    cutoff = now - timedelta(days=email_snippet_days())
+
+    def prune(session, page):
+        ids = [row.id for row in page]
+        victims = select(ApplicationEmail.id).where(
+            ApplicationEmail.id.in_(ids),
+            ApplicationEmail.snippet != '',
+            ApplicationEmail.received_at < cutoff,
+        ).with_for_update(skip_locked=True)
+        return session.execute(
+            update(ApplicationEmail)
+            .where(ApplicationEmail.id.in_(victims))
+            .values(snippet='', evidence_quote=None, updated_at=now)
+        ).rowcount
+
+    return _run_page(
+        'application_email_snippets',
+        (ApplicationEmail.received_at, ApplicationEmail.id),
+        (ApplicationEmail.snippet != '', ApplicationEmail.received_at < cutoff),
+        limit,
+        prune,
+    )
+
+
 CATEGORIES: tuple[str, ...] = (
     'application_preparation_tasks',
     'application_render_tasks',
@@ -640,6 +675,7 @@ CATEGORIES: tuple[str, ...] = (
     'match_dirty_jobs',
     'match_evidence_queue',
     'job_analysis_queue',
+    'application_email_snippets',
 )
 
 
@@ -706,6 +742,7 @@ def cleanup_once(now: datetime | None = None, *, should_stop: Callable[[], bool]
         ('match_dirty_jobs', lambda: _cleanup_inactive_match_dirty(flat_limit)),
         ('match_evidence_queue', lambda: _cleanup_inactive_queue(MatchEvidenceQueue, flat_limit)),
         ('job_analysis_queue', lambda: _cleanup_job_analysis_queue(flat_limit)),
+        ('application_email_snippets', lambda: _cleanup_email_snippets(now, flat_limit)),
     )
     for category, run in steps:
         if should_stop and should_stop():

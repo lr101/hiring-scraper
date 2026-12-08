@@ -1,0 +1,288 @@
+# Auto-apply phase 2: application inbox (spec)
+
+The application mailbox also receives employer replies. Radius reads it and keeps
+application stages current without the applicant opening every email.
+
+**The inbox has its own switch.** `inbox_enabled` in the auto-apply settings (Settings →
+Auto-apply → *Read employer replies*) defaults to **off**. Only when it is on does the worker
+connect to IMAP and call the model. Configured `RADIUS_APPLY_IMAP_*` variables alone do
+nothing: `poll_inbox_once` returns `{enabled: false, fetched: 0}` without opening a connection,
+and no pending model check runs.
+
+**Switching it off takes effect immediately.** A running poll re-reads `inbox_enabled` from the
+database right before every model call and inside every transaction that may apply an effect
+(storing a mail, applying a model result). Once it is off, the batch stops: no further model
+call and no further effect. Mails already stored stay `pending_model`, and messages not yet stored
+are read again by a later poll (the cursor advances only past stored ones).
+
+## Mailbox access, cursor, bounds, and error safety
+
+IMAP over TLS, from environment variables only: `RADIUS_APPLY_IMAP_HOST`,
+`RADIUS_APPLY_IMAP_PORT` (default 993; 143 uses STARTTLS), `RADIUS_APPLY_IMAP_USER` and
+`RADIUS_APPLY_IMAP_PASSWORD` / `_PASSWORD_FILE` (each defaults to the SMTP value),
+`RADIUS_APPLY_IMAP_FOLDER` (default `INBOX`; control characters are removed),
+`RADIUS_APPLY_IMAP_AUTHSERV_ID` (your provider's authserv-id, e.g. `mx.google.com`; **required for
+automatic stage changes from mail that is not a reply**, see sender authentication).
+`RADIUS_APPLY_ADDRESS_ALIASES` (comma-separated)
+lists further addresses that deliver into the application mailbox; together with
+`RADIUS_APPLY_FROM` and the IMAP/SMTP users they count as the applicant's own addresses (own
+`From` detection and calendar attendees). Read-only: `EXAMINE`, `RFC822.SIZE`,
+`INTERNALDATE`, `BODY.PEEK[HEADER.FIELDS ...]`, and a partial `BODY.PEEK[]<0.5242880>` only,
+so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged, or answered.
+
+* **Error categories only:** IMAP failures are stored (`last_error`), logged, and returned
+  solely as closed categories: `connect_failed`, `tls_failed`, `auth_failed`,
+  `folder_missing`, `protocol_error`, `timeout`, `parse_error`, or `other`. Raw exception
+  text and server responses are never stored or returned; a literal credential scrubber
+  remains as a second layer.
+* **Cursor (`auto_apply_inbox_state`):** persists `(folder, uidvalidity, last_uid)` together.
+  A server that reports no `UIDVALIDITY` fails the poll (`protocol_error`) and leaves the
+  cursor alone. The poll reads the cursor at the start and writes it back only if it is still
+  that value, so an overlapping poll can never move it backwards; a failed poll only records
+  `last_attempt_at` and the error category. A different `folder` or `uidvalidity` starts a
+  fresh state (30-day `SINCE` rescan). `last_uid` advances only past committed rows,
+  quarantines and verified duplicates: polling stops at the first transient fetch or
+  persistence failure so that UID is retried on the next cycle.
+* **Bounds:** at most **50 messages** per cycle, and one **60 s** deadline for the whole poll.
+  The deadline is checked before every IMAP command and before each message is persisted, and
+  the socket timeout is set to the remaining budget (at least 5 s). `RFC822.SIZE` and
+  `INTERNALDATE` are fetched before the body. A message over **5 MiB** (5,242,880 bytes) is
+  quarantined as `too_large`, and one without a size as `size_unknown`, both with header
+  metadata only. The body is a partial fetch capped at 5 MiB; a complete literal of exactly
+  5 MiB is accepted, and a literal shorter than `RFC822.SIZE` is quarantined as `truncated`. MIME
+  parsing walks at most **200 parts** per message. Unparseable or overflowing `Date` headers
+  fall back to the IMAP `INTERNALDATE`, or to `now`. One bad message never aborts the batch.
+* **Persistence:** each message is stored in its own short transaction and savepoint. A
+  duplicate key is a verified duplicate; any other database error stores a content-free
+  `unparseable` quarantine row instead and logs only the error type, never SQL parameters.
+  NUL and other control characters (except newline and tab) are removed from every stored
+  string.
+
+## Stored message (`application_emails`), dedupe, and privacy
+
+Columns include `id, folder, uidvalidity, uid, fingerprint, message_id, in_reply_to,
+references (text[]), from_address, from_domain, subject, received_at, snippet, kind,
+confidence, match_strength, needs_review_reason, auto_application_id, job_id,
+external_application_id, applied, previous_stage, effect_record (jsonb), focus_suppressed,
+ignored, resolved_by, model_status, model_attempts, model_next_attempt_at, model_kind,
+model_confidence, evidence_quote, model_quote_invalid, dsn_original_message_id, dsn_failed_recipients, created_at,
+updated_at`.
+
+* **Delivery key vs dedupe:** unique partial index on `(folder, uidvalidity, uid)`
+  (`NULLS NOT DISTINCT`) for exact mailbox deliveries, and unique partial index on
+  `fingerprint` (SHA-256 of normalised From, UTC Date, Subject, the first 2 KB of body text,
+  and for DSNs the canonical DSN fields in full, so two reports with the same boilerplate stay
+  distinct) for rescans after a `UIDVALIDITY` change. Quarantine rows use a fingerprint over
+  `(folder, uidvalidity, uid)`, so a rescan never duplicates them. `message_id` has a plain (non-unique) index; a second message with the same
+  `Message-ID` but a different `fingerprint` is stored and flagged `needs_review`
+  (`needs_review_reason = 'duplicate_message_id'`, never auto-applied).
+* **No attachment or forwarded-message leakage:** the MIME walk skips the entire subtree of
+  any attachment, `message/rfc822`, `message/global`, `text/rfc822-headers`,
+  `message/global-headers`, `message/delivery-status`, and non-first parts of
+  `multipart/report`. For DSNs, only allowlisted fields (`Action`, `Status`,
+  `Final-Recipient`, and the original `Message-ID`) are extracted. The 600-character snippet
+  and the classification text come only from the top-level body: `text/plain` is preferred
+  inside `multipart/alternative`; otherwise the first body part is used, HTML included. A root
+  part that is an attachment has no text. HTML quote containers are removed before text
+  extraction: `blockquote`, `div.gmail_quote`, `div[type=cite]`, Yahoo and Thunderbird quote
+  wrappers, and an `<hr>` followed by a `From:`/`Von:`/`De:` header block. An **Outlook reply
+  boundary** (`OutlookMessageHeader`, `#divRplyFwdMsg`, or a `From:`/`Von:` + `Sent:`/`Gesendet:`
+  header block) ends extraction: it and everything after it, sibling nodes included, are
+  dropped. Snippets and evidence quotes come only from this authored, quote-stripped text.
+* **Privacy & snippet retention:** every API response carrying mailbox data (auto-apply
+  status, activity timelines, external sheet suggestions, inbox list/targets/updates, and
+  Today's focus alerts) sends `Cache-Control: no-store`. Bounded background cleanup in
+  `app/cleanup.py` clears `snippet` to `''` and `evidence_quote` after **180 days**
+  (`CLEANUP_EMAIL_SNIPPET_DAYS`) while keeping message metadata. The mail text is never stored
+  beyond the snippet; model retries re-read the mail from IMAP by UID. Because Radius has no built-in login and auto-apply exposes
+  mailbox content and send controls, set `APP_BIND=127.0.0.1` unless running behind an
+  authenticating proxy.
+
+## Matching tiers (automatic effects only on strong identity)
+
+* **Strong (eligible for automatic effects):**
+  1. **Exact bounce DSN:** `multipart/report; report-type=delivery-status`. Each
+     per-recipient block is judged on its own: exactly one `Action: failed`, exactly one
+     `Status` matching `5.x.x`, and exactly one `Final-Recipient: rfc822; <address>`. The
+     `Final-Recipient` must be `rfc822;` followed by one addr-spec (angle brackets, if any,
+     balanced) and `Original-Message-ID` exactly one `<…>` token. The fields are unfolded
+     first, so a folded second ID, a second `<…>`, any extra token or trailing text is part of
+     the field. Anything else is malformed: the whole report then has no effect, and the value
+     is fingerprinted as-is (sanitised). Two `Message-ID` headers in the returned original
+     headers are malformed too. The
+     report must name exactly one original `Message-ID`, and the tuple
+     `(original Message-ID, Final-Recipient)` must match one live email ledger row's
+     `(message_id, target)`: the Message-ID exactly (only angle brackets stripped, case kept),
+     the address case-insensitively. The tuple is checked again under the ledger lock when the
+     bounce is applied, including a manual assignment (`409` if it does not match).
+  2. **Reply chain:** `In-Reply-To` (preferred) or `References` equals **exactly one** live
+     ledger row's `Message-ID`, compared exactly (Message-IDs are case-sensitive; only
+     surrounding whitespace and angle brackets are normalised). If the references point at several different ledger rows, the
+     mail is flagged as a conflict (`reference_conflict`) and routed to review.
+  3. **Employer domain:** the sender's registrable domain (Public Suffix List with private
+     suffixes, from the pinned `publicsuffixlist` package and its bundled list; no network fetch,
+     so `acme.github.io` and `other.github.io` are different senders) equals the reservation target
+     address's domain or the job/application URL's registrable domain, **and** that domain is
+     neither generic (`gmail`, `googlemail`, `outlook`, `hotmail`, `live`, `yahoo`, `gmx`,
+     `web.de`, `t-online`, `icloud`, `proton`, `aol`, `mail.com`, etc.) nor a shared ATS,
+     **and** exactly one active application exists at that company, **and the sender is
+     authenticated**. Authentication needs `RADIUS_APPLY_IMAP_AUTHSERV_ID`, the authserv-id
+     your mail provider writes into the `Authentication-Results` header it adds (for Gmail
+     `mx.google.com`). The topmost `Authentication-Results` header (the one the receiving
+     provider adds; lower ones can be forged by the sender) must carry exactly that
+     authserv-id and show `dmarc=pass` with `header.from` equal to the From domain, or else
+     `dkim=pass` with `header.d` aligned to it (same registrable domain; `header.i` is never
+     used). **Without `RADIUS_APPLY_IMAP_AUTHSERV_ID`, every domain-only match is weak**
+     (`sender_domain_unauthenticated`, review only), so set it to get automatic stage changes
+     from mail that is not a reply. Reply-chain and exact-bounce matches do not depend on it.
+* **Weak (review only, never automatic effects):** shared ATS senders (Greenhouse, Lever,
+  Personio, Workday, SmartRecruiters, Softgarden, d.vinci, SuccessFactors, Recruitee,
+  Join, Workable, Ashby) with a company key in the subject/body, company-name-only matches,
+  and title tie-break matches across multiple applications. Stored as suggestions
+  (`match_strength = 'weak'`) for the user to confirm.
+* **No effects ever (`other`, confidence 0.3):**
+  * mail `From` the application/mailbox address itself;
+  * mail with `Auto-Submitted` present and other than `no` (except DSNs handled above);
+  * mail with `List-Id` or `List-Unsubscribe` present (even empty), `X-Autoreply` or
+    `X-Autorespond` present unless exactly `no`/`false`, or `Precedence: bulk|list|junk`;
+  * out-of-office subjects (`Abwesenheit`, `Out of office`, `Automatic reply`,
+    `Fuera de la oficina`, etc.);
+  * calendar cancellations (`METHOD:CANCEL`);
+  * job-board alert senders never match automatically.
+
+## Model check, then rules as a cross-check
+
+Every mail with a strong match that is not excluded (own `From`, auto-reply, bulk, calendar
+cancel, out-of-office) is stored with `model_status = 'pending'` and
+`needs_review_reason = 'pending_model'`, and has no effect yet. After the poll has saved its
+cursor, the worker asks the selected ChatGPT model through `codex_runtime.generate` (at most
+5 calls per poll, 90 s each, 240 s in total). The prompt holds only the authored,
+quote-stripped text (max 4000 characters), the subject, the matched job title and company, and
+any calendar summary; it is never stored. The model answers
+`{kind, addressed_to_applicant, decision_is_current, evidence_quote, confidence}`.
+
+* **Agreement:** the model's kind drives the mail only when its confidence is at least **0.8**,
+  its `evidence_quote` is found verbatim (whitespace-normalised only) in exactly the authored
+  slice that was sent to the model, a decision kind (`rejection`, `interview`, `offer`) is
+  `addressed_to_applicant` and `decision_is_current`, and the rules do not contradict it. A
+  contradiction means the rules found a different decision kind; rules finding only an
+  acknowledgement or nothing is not one. Then `model_status = 'confirmed'` and the effect is
+  applied.
+* **Guard veto:** the rules keep their guarded spans: sentences where a decision phrase matched
+  but conditional, process or negation wording downgraded it ("Im Fall einer Absage…", "how to
+  schedule an interview if your profile matches", "No nos gustaría invitarte…"). If the model's
+  decision quote overlaps such a span, the model cannot override the guard, however confident it
+  is: no automatic effect, review with `needs_review_reason = 'model_guarded'`.
+* **Disagreement:** `model_status = 'disagreed'` with `needs_review_reason` `model_contradicted`,
+  `model_unconfirmed` or `model_guarded`. The mail goes to review; when the rules and the model
+  name different kinds, the UI offers both as separate choices.
+* **Model unavailable** (not connected, quota, error, timeout, malformed answer): nothing is
+  applied. The mail stays `pending_model` and is retried at +1 h, +6 h and +23 h after it
+  arrived, by re-reading it from IMAP by UID (same folder and `UIDVALIDITY` only). After the
+  third retry or 24 h it becomes `model_unavailable` and stays in review. Polling never waits
+  on the model, and a model failure never fails the poll.
+* Only `model_kind`, `model_confidence` and `evidence_quote` (at most 300 characters) are
+  stored, and the quote only when it passed validation (found verbatim in the authored slice).
+  A quote that failed is never stored: `evidence_quote` stays empty and `model_quote_invalid`
+  is set (the inbox shows "its quote was not found in the mail"). An applicant action on the
+  mail clears a pending check.
+
+## Rule classification and guards (DE/EN/ES)
+
+Quoted reply history is stripped before classification: lines starting with `>`, and
+everything after `On … wrote:`, `Am … schrieb …:`, `El … escribió:`,
+`-----Original Message-----`, `----- Ursprüngliche Nachricht -----`, or a
+`Von:`/`From:` + `Gesendet:`/`Sent:` header block. Wrapped lines are joined and apostrophes
+and quote marks normalised before matching.
+
+| kind | rules & guards |
+| --- | --- |
+| `bounce` | Exact DSN only (see the matching tiers). Non-matching 5.x.x DSNs become `other` with no effect. |
+| `delivery_delay` | DSN with `Action: delayed`/`relayed`/`delivered` or `4.x.x` status. No effect. |
+| `interview` | Requires an affirmative invitation addressed to the applicant (e.g. "would like to invite you", "We'd like to invite you to a Teams video call", "möchten Sie … einladen/kennenlernen", "laden Sie … ein", "nos gustaría invitarte/invitarle", availability requests for an interview or call in EN/DE/ES) or qualifying calendar evidence. Booking links only corroborate affirmative wording. |
+| `offer` | Offer wording in DE/EN/ES. |
+| `rejection` | Clear rejection wording in DE/EN/ES, including "nicht weiter berücksichtigen" and softer English and Spanish forms. Outranks `acknowledgement` when both appear. |
+| `request` | Requests for documents, salary expectations, or assessments (HackerRank, Codility, aon, cut-e, etc.). |
+| `acknowledgement` | Receipt confirmations in DE/EN/ES. |
+| `unparseable` / `too_large` / `size_unknown` | Quarantine rows (metadata only, empty snippet, routed to review, no effects). |
+| `other` | No class matched, or a no-effect / `METHOD:CANCEL` mail (confidence 0.3). |
+
+* **Conditional and process wording** in the same sentence guards rejection, interview and
+  offer: "Im Fall(e) einer Absage", "falls", "sollten wir", "how to schedule", "next steps may
+  include", "if/should your profile", "selected candidates", "in the event", and similar.
+* **Negation** in the same clause guards interview and offer: "won't", "will not", "not",
+  "nicht", "kein", "no nos gustaría", "no podemos". It does not guard rejections, which are
+  negative by nature. A guarded match counts as `acknowledgement`.
+* **Calendar evidence:** an `.ics` counts as interview evidence only if it is
+  `METHOD:REQUEST`, and one `VEVENT` on its own has one of the applicant's own addresses as an
+  `ATTENDEE` **and** a `SUMMARY`/`DESCRIPTION` mentioning an interview or conversation word, or
+  the matched job title or company. Nested components (`VALARM`) do not count, and the
+  `METHOD` in the calendar body wins over the MIME `method=` parameter when they disagree.
+
+Confidence: `0.9` for one clear class (or substantive + acknowledgement), `0.6` when several
+substantive classes match (review), `0.3` for `other`, `0.0` for quarantine kinds.
+
+## Effects, Journey serialisation, exact undo, and sheet rank
+
+Automatic effects run **only** when `match_strength == 'strong'`, `confidence >= 0.8`,
+`needs_review_reason IS NULL`, and, for a stage change (rejection, interview), a confirmed
+model check.
+
+* **Lock order:** every inbox transaction that may touch ledger or Journey rows takes the shared
+  `auto_apply_authorise` advisory lock `(85793011, 12)` first, then locks and re-reads the email
+  row, the ledger rows and the Journey rows, in that order. This covers poll persistence,
+  model results, review and assign actions, undo, and the form-confirmation Message-ID write.
+  Journey writes then take the same sequence as `set_job_application` (`Job`
+  `FOR UPDATE KEY SHARE`, `hold_profiles`, `JobApplication` `FOR UPDATE`) and re-read the
+  canonical stage under it.
+* **Eligible stages:** automatic `interview` and automatic `rejection` apply **only** from
+  `waiting_for_reply` or `automated_application` (never from `open`, `in_gots_hand`, `new`,
+  `interview`, `accepted`, or terminal stages).
+* **Exact bounces:** flip the matched live ledger row to `needs_manual` (`reason = 'bounced'`)
+  and release only an auto-created `automated_application` back to `new` (explicit user
+  decisions stay untouched). **Daily-limit sends stay counted:** `live_sends_today` counts
+  rows with `send_attempted` by their send time regardless of current state.
+* **Form confirmations:** a strong acknowledgement, interview, request or offer stores its
+  `Message-ID` on a form-channel ledger row that has none, so later replies match by reply
+  chain. A weak or flagged mail writes it only after the applicant confirms.
+* **Exact undo:** each applied effect persists `effect_record` on the email row
+  (`job_application_id`, prior `status`/`previous_status`, written `updated_at`, inserted
+  `ApplicationMomentumEvent.id`, whether the effect created the Journey row, and any ledger
+  id/prior terminal state). Re-applying an applied effect keeps the original record. Undo
+  checks under the same locks that the current row still has the written `updated_at` and
+  status; if it changed since, undo refuses (`409` with `"changed since"`) and leaves
+  everything untouched. Undo deletes only its recorded momentum event id, deletes a Journey
+  row the effect created (instead of restoring a synthetic `new`), never restores ledger state
+  `sending` (restores the prior terminal state), and suppresses the focus alert
+  (`focus_suppressed`).
+* **Sheet sync rank:** sheet imports never move a stage backwards across
+  `new < open/in_gots_hand < waiting_for_reply/automated_application < interview < accepted`
+  (terminal states `rejected`/`closed`/`not_interested` are only set from terminal sheet
+  statuses, and Round-1's explicit-decision protection still applies). Sheet-only targets are
+  never changed by the inbox; a mail only records a suggestion for the sheet row.
+
+## API and UI
+
+* `GET /api/v1/auto-apply/inbox` (paged; filters `needs_review`, `action_needed`,
+  `unmatched`, `all`; `Cache-Control: no-store`). Each item carries `model_status`,
+  `model_kind`, `model_confidence`, `evidence_quote`, `model_quote_invalid`, and `effect_preview`
+  (`{action, text}`: what confirming it would actually do).
+* `GET /api/v1/auto-apply/inbox/targets` (assignable applications; `Cache-Control: no-store`).
+* `POST /api/v1/auto-apply/inbox/{id}` with
+  `{kind?, application?: {auto_application_id | job_id | external_application_id}, ignore?, undo?, confirm?}`:
+  * `application` must contain **exactly one** of `auto_application_id`, `job_id`, or
+    `external_application_id` (`422` otherwise); linked IDs are derived server-side.
+  * Applying a low-confidence (`< 0.8`), weak-matched, or flagged classification requires
+    `confirm: true` (`409` otherwise). The response includes the updated `effect_preview`.
+* `POST /api/v1/auto-apply/inbox/{id}/preview` with `{kind?, application?}` returns
+  `{effect_preview}` for a classification or assignment without changing anything. The UI's
+  confirmation prompt shows this server text (for example "This will move X to Interview", or
+  "Record as suggestion for the sheet row (…)" for sheet-only targets), never its own guess.
+* The inbox list keeps one abortable request per (tab, offset) and ignores stale responses;
+  after an action it re-fetches the tab and page shown **now** (not the ones the action started
+  on) and clamps the offset to the last page.
+* When the rules and the model disagree, the mail shows both kinds as separate choices
+  ("Rules: Received" / "Model: Rejection"); the chosen kind is sent to the preview and the
+  mutation.
+* In **Settings → Auto-apply**, live status and counts refresh separately from the editable
+  settings form so inbox actions never reset unsaved form fields.

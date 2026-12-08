@@ -1,0 +1,3589 @@
+"""Tests for auto-apply phase 2: read-only IMAP application inbox, matching, classification, effects, API & UI."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+import imaplib
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+from sqlalchemy.orm import sessionmaker
+
+from hiring_scraper.app import (
+    api,
+    auto_apply,
+    auto_apply_api,
+    auto_apply_inbox,
+    auto_apply_worker,
+    cleanup,
+    focus,
+    journey,
+)
+from hiring_scraper.app.applications import ApplicationRequest
+from hiring_scraper.app.database import get_session
+from hiring_scraper.app.models import (
+    ApplicationEmail,
+    ApplicationMomentumEvent,
+    AutoApplication,
+    AutoApplyInboxState,
+    Company,
+    ExternalApplication,
+    Job,
+    JobApplication,
+    JobFeed,
+    ProfileJobMatch,
+    UserProfile,
+    utcnow,
+)
+from hiring_scraper.auto_apply_inbox import (
+    IMAP_ERROR_CATEGORIES,
+    ImapConfig,
+    ImapPollError,
+    classify_email,
+    fetch_new_emails,
+    imap_config,
+    parse_email_bytes,
+    strip_quoted_history,
+)
+from hiring_scraper import auto_apply_inbox as auto_apply_inbox_core
+from hiring_scraper.auto_apply_sheet import company_keys
+from tests import pg
+
+
+# --- Invented .eml fixture builders (no real mail, no real names) -----------------
+
+def _build_eml(
+    *,
+    from_addr: str,
+    subject: str,
+    body_text: str | None = None,
+    body_html: str | None = None,
+    message_id: str = '<msg-1@fictional.invalid>',
+    in_reply_to: str | None = None,
+    references: str | None = None,
+    date_header: str = 'Tue, 08 Dec 2026 09:30:00 +0000',
+    calendar_ics: str | None = None,
+    calendar_method: str | None = None,
+    attachment: tuple[str, bytes] | None = None,
+    extra_headers: dict[str, str] | None = None,
+    authenticated: bool = True,
+) -> bytes:
+    msg = EmailMessage()
+    if authenticated:
+        # Round 5 (5.2): the receiving provider's (topmost) Authentication-Results header.
+        from_domain = from_addr.rsplit('@', 1)[-1].strip(' >').casefold()
+        msg['Authentication-Results'] = f'mx.fictional-mailbox.invalid; dmarc=pass header.from={from_domain}'
+    msg['From'] = from_addr
+    msg['To'] = 'applicant@fictional-mailbox.invalid'
+    msg['Subject'] = subject
+    msg['Message-ID'] = message_id
+    msg['Date'] = date_header
+    if in_reply_to:
+        msg['In-Reply-To'] = in_reply_to
+    if references:
+        msg['References'] = references
+    for key, val in (extra_headers or {}).items():
+        msg[key] = val
+
+    if body_text is not None and body_html is not None:
+        msg.set_content(body_text, charset='utf-8')
+        msg.add_alternative(body_html, subtype='html', charset='utf-8')
+    elif body_html is not None:
+        msg.set_content(body_html, subtype='html', charset='utf-8')
+    else:
+        msg.set_content(body_text or '', charset='utf-8')
+
+    if calendar_ics is not None:
+        params = {'method': calendar_method} if calendar_method else {}
+        msg.add_attachment(
+            calendar_ics.encode('utf-8'),
+            maintype='text',
+            subtype='calendar',
+            filename='invite.ics',
+            params=params,
+        )
+    if attachment is not None:
+        fname, payload = attachment
+        msg.add_attachment(payload, maintype='application', subtype='pdf', filename=fname)
+
+    return msg.as_bytes()
+
+
+def _build_dsn_bounce_eml(
+    *,
+    failed_recipient: str,
+    original_message_id: str,
+    message_id: str = '<dsn-bounce-1@mail.fictional.invalid>',
+    action: str = 'failed',
+    status: str = '5.1.1',
+) -> bytes:
+    boundary = '==DSN-BOUNDARY-12345=='
+    raw = (
+        f'From: Mail Delivery System <MAILER-DAEMON@mail.fictional.invalid>\r\n'
+        f'To: applicant@fictional-mailbox.invalid\r\n'
+        f'Subject: Undelivered Mail Returned to Sender\r\n'
+        f'Message-ID: {message_id}\r\n'
+        f'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+        f'Auto-Submitted: auto-replied\r\n'
+        f'MIME-Version: 1.0\r\n'
+        f'Content-Type: multipart/report; report-type=delivery-status; boundary="{boundary}"\r\n'
+        f'\r\n'
+        f'--{boundary}\r\n'
+        f'Content-Type: text/plain; charset="utf-8"\r\n'
+        f'\r\n'
+        f'This is the mail system. Your message to {failed_recipient} status {status} ({action}).\r\n'
+        f'--{boundary}\r\n'
+        f'Content-Type: message/delivery-status\r\n'
+        f'\r\n'
+        f'Reporting-MTA: dns; mail.fictional.invalid\r\n'
+        f'\r\n'
+        f'Final-Recipient: rfc822; {failed_recipient}\r\n'
+        f'Action: {action}\r\n'
+        f'Status: {status}\r\n'
+        f'--{boundary}\r\n'
+        f'Content-Type: text/rfc822-headers\r\n'
+        f'\r\n'
+        f'From: applicant@fictional-mailbox.invalid\r\n'
+        f'To: {failed_recipient}\r\n'
+        f'Subject: Bewerbung als Backend Developer\r\n'
+        f'Message-ID: {original_message_id}\r\n'
+        f'--{boundary}--\r\n'
+    )
+    return raw.encode('utf-8')
+
+
+class FakeReadOnlyImap:
+    """Strict mock IMAP client that fails immediately on any mutating command."""
+
+    FORBIDDEN_COMMANDS = frozenset({'STORE', 'EXPUNGE', 'MOVE', 'COPY', 'APPEND', 'CLOSE'})
+
+    def __init__(
+        self,
+        *,
+        uidvalidity: int,
+        messages_by_uid: dict[int, bytes],
+        sizes_by_uid: dict[int, int] | None = None,
+        internaldates_by_uid: dict[int, str] | None = None,
+        fail_fetch_uids: dict[int, Exception | str] | None = None,
+        headers_by_uid: dict[int, bytes] | None = None,
+    ) -> None:
+        self.uidvalidity = uidvalidity
+        self.messages_by_uid = dict(messages_by_uid)
+        self.sizes_by_uid = dict(sizes_by_uid or {})
+        self.internaldates_by_uid = dict(internaldates_by_uid or {})
+        self.fail_fetch_uids = dict(fail_fetch_uids or {})
+        self.headers_by_uid = dict(headers_by_uid or {})
+        self.commands: list[tuple] = []
+        self.logged_out = False
+
+    def login(self, user: str, password: str):
+        self.commands.append(('LOGIN', user))
+        return ('OK', [b'Logged in'])
+
+    def select(self, mailbox: str = 'INBOX', readonly: bool = False):
+        if not readonly:
+            raise AssertionError('IMAP select() MUST be called with readonly=True (EXAMINE)!')
+        self.commands.append(('EXAMINE', mailbox, readonly))
+        return ('OK', [str(len(self.messages_by_uid)).encode('ascii')])
+
+    def response(self, code: str):
+        if code == 'UIDVALIDITY':
+            return ('UIDVALIDITY', [str(self.uidvalidity).encode('ascii')])
+        return (code, [None])
+
+    def status(self, mailbox: str, names: str):
+        self.commands.append(('STATUS', mailbox, names))
+        return ('OK', [f'"{mailbox}" (UIDVALIDITY {self.uidvalidity})'.encode('ascii')])
+
+    def uid(self, command: str, *args):
+        cmd_upper = command.upper()
+        if cmd_upper in self.FORBIDDEN_COMMANDS:
+            raise AssertionError(f'Forbidden mutating IMAP UID command: {cmd_upper}')
+        self.commands.append(('UID', cmd_upper, *args))
+        if cmd_upper == 'SEARCH':
+            uids = sorted(set(self.messages_by_uid) | set(self.sizes_by_uid))
+            if len(args) >= 2 and isinstance(args[1], str) and args[1].startswith('UID '):
+                start = int(args[1].split()[1].split(':')[0])
+                filtered = [u for u in uids if u >= start]
+                if not filtered and uids:
+                    filtered = [uids[-1]]
+                uids = filtered
+            return ('OK', [' '.join(str(u) for u in uids).encode('ascii')])
+        if cmd_upper == 'FETCH':
+            uid_val = int(args[0])
+            spec = str(args[1])
+            spec_upper = spec.upper()
+            if uid_val in self.fail_fetch_uids:
+                err = self.fail_fetch_uids[uid_val]
+                if isinstance(err, Exception):
+                    raise err
+                return (str(err), [b'Transient failure'])
+            if 'RFC822.SIZE' in spec_upper:
+                size = self.sizes_by_uid.get(uid_val, len(self.messages_by_uid.get(uid_val, b'')))
+                idate = self.internaldates_by_uid.get(uid_val, '08-Dec-2026 09:30:00 +0000')
+                return ('OK', [f'{uid_val} (UID {uid_val} RFC822.SIZE {size} INTERNALDATE "{idate}")'.encode('ascii')])
+            if 'BODY.PEEK[HEADER.FIELDS' in spec_upper:
+                hdr = self.headers_by_uid.get(uid_val, b'From: huge@fictional.invalid\r\nSubject: Big Mail\r\n\r\n')
+                return ('OK', [(f'{uid_val} (UID {uid_val} BODY[HEADER.FIELDS] {{{len(hdr)}}})'.encode('ascii'), hdr), b')'])
+            if 'BODY.PEEK[]' not in spec_upper:
+                raise AssertionError(f'IMAP FETCH must use BODY.PEEK[], got {spec!r}')
+            raw = self.messages_by_uid[uid_val]
+            return ('OK', [(f'{uid_val} (UID {uid_val} BODY[] {{{len(raw)}}})'.encode('ascii'), raw), b')'])
+        raise AssertionError(f'Unexpected IMAP UID command: {command} {args}')
+
+    def store(self, *_args, **_kwargs):
+        raise AssertionError('Forbidden IMAP command: STORE')
+
+    def expunge(self, *_args, **_kwargs):
+        raise AssertionError('Forbidden IMAP command: EXPUNGE')
+
+    def copy(self, *_args, **_kwargs):
+        raise AssertionError('Forbidden IMAP command: COPY')
+
+    def append(self, *_args, **_kwargs):
+        raise AssertionError('Forbidden IMAP command: APPEND')
+
+    def close(self, *_args, **_kwargs):
+        raise AssertionError('Forbidden IMAP command: CLOSE')
+
+    def logout(self):
+        self.logged_out = True
+        self.commands.append(('LOGOUT',))
+        return ('BYE', [b'Logged out'])
+
+
+def _prompt_parts(prompt: str) -> tuple[str, str]:
+    """Return ``(subject, message text)`` from an inbox model prompt."""
+    subject = ''
+    for line in prompt.splitlines():
+        if line.startswith('Subject: '):
+            subject = line[len('Subject: '):]
+            break
+    body = prompt.split('\n<<<\n', 1)[1].rsplit('\n>>>', 1)[0] if '\n<<<\n' in prompt else ''
+    return subject, body
+
+
+def rule_echo_model(prompt: str, schema: dict) -> dict:
+    """Fake ``codex_runtime.generate`` that agrees with the rules and quotes the text verbatim."""
+    from hiring_scraper.auto_apply_inbox import ParsedEmail as _Parsed
+    subject, body = _prompt_parts(prompt)
+    probe = _Parsed(
+        uid=None, message_id='<probe@test.invalid>', in_reply_to=None, references=(), from_address='',
+        from_name='', from_domain='', subject=subject, received_at=datetime(2026, 12, 8, tzinfo=timezone.utc),
+        snippet='', match_body=body, classify_body=body, has_calendar_invite=False, is_dsn_report=False,
+        links=(), dsn_original_message_ids=(), dsn_failed_recipients=(),
+    )
+    kind, _conf = classify_email(probe, own_addresses=())
+    if kind not in ('acknowledgement', 'rejection', 'interview', 'offer', 'request'):
+        kind = 'other'
+    quote = ' '.join(body.split())[:200]
+    return {
+        'kind': kind,
+        'addressed_to_applicant': True,
+        'decision_is_current': True,
+        'evidence_quote': quote,
+        'confidence': 0.9,
+    }
+
+
+def scripted_model(kind: str, quote: str, *, confidence: float = 0.95, addressed: bool = True,
+                   current: bool = True):
+    def fake(prompt: str, schema: dict) -> dict:
+        return {
+            'kind': kind,
+            'addressed_to_applicant': addressed,
+            'decision_is_current': current,
+            'evidence_quote': quote,
+            'confidence': confidence,
+        }
+    return fake
+
+
+# --- Pure unit tests (no database required) ---------------------------------------
+
+class AutoApplyInboxPureTests(unittest.TestCase):
+    def test_imap_config_defaults_to_smtp_credentials_and_password_file(self):
+        with TemporaryDirectory() as tmp:
+            pw_file = Path(tmp) / 'pw.txt'
+            pw_file.write_text('secret-from-file\n', encoding='utf-8')
+            env = {
+                'RADIUS_APPLY_IMAP_HOST': 'imap.fictional.invalid',
+                'RADIUS_APPLY_SMTP_USER': 'apply@fictional.invalid',
+                'RADIUS_APPLY_SMTP_PASSWORD_FILE': str(pw_file),
+            }
+            with patch.dict(os.environ, env, clear=True):
+                cfg = imap_config()
+            self.assertIsNotNone(cfg)
+            assert cfg is not None
+            self.assertEqual(cfg.host, 'imap.fictional.invalid')
+            self.assertEqual(cfg.port, 993)
+            self.assertEqual(cfg.user, 'apply@fictional.invalid')
+            self.assertEqual(cfg.password, 'secret-from-file')
+            self.assertEqual(cfg.folder, 'INBOX')
+
+        # Missing IMAP host -> unconfigured even if SMTP is set.
+        with patch.dict(os.environ, {
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.fictional.invalid',
+            'RADIUS_APPLY_SMTP_USER': 'apply@fictional.invalid',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'secret',
+        }, clear=True):
+            self.assertIsNone(imap_config())
+
+    def test_parse_html_only_truncates_snippet_and_ignores_attachments(self):
+        long_para = 'Hello from Nordstern Energie! ' * 40
+        html = (
+            f'<html><head><style>.x{{color:red}}</style></head>'
+            f'<body><p>{long_para}</p>'
+            f'<a href="https://calendly.com/nordstern-hr/intro">Pick a slot</a></body></html>'
+        )
+        raw = _build_eml(
+            from_addr='Nordstern Recruiting <hr@nordstern-energie.invalid>',
+            subject='  Einladung   zum Gespräch  ',
+            body_html=html,
+            attachment=('brochure.pdf', b'%PDF-1.4 SECRET-BINARY-PAYLOAD'),
+        )
+        parsed = parse_email_bytes(raw, uid=7, uidvalidity=99)
+        self.assertEqual(parsed.from_address, 'hr@nordstern-energie.invalid')
+        self.assertEqual(parsed.from_domain, 'nordstern-energie.invalid')
+        self.assertEqual(parsed.subject, 'Einladung zum Gespräch')
+        self.assertEqual(len(parsed.snippet), 600)
+        self.assertNotIn('color:red', parsed.snippet)
+        self.assertNotIn('SECRET-BINARY-PAYLOAD', parsed.snippet)
+        self.assertIn('https://calendly.com/nordstern-hr/intro', parsed.links)
+
+    def test_classify_all_classes_in_de_en_es(self):
+        cases = [
+            # Acknowledgement (de / en / es)
+            ('acknowledgement', 0.9, _build_eml(
+                from_addr='hr@nordstern.invalid',
+                subject='Eingangsbestätigung Ihrer Bewerbung',
+                body_text='Vielen Dank für Ihre Bewerbung! Wir haben Ihre Bewerbung erhalten und prüfen Ihre Unterlagen.',
+            )),
+            ('acknowledgement', 0.9, _build_eml(
+                from_addr='jobs@kestrel.invalid',
+                subject='Thank you for applying',
+                body_text='We received your application for Backend Engineer and our team will review it shortly.',
+            )),
+            ('acknowledgement', 0.9, _build_eml(
+                from_addr='talento@valverde.invalid',
+                subject='Confirmación de recepción',
+                body_text='Hemos recibido tu candidatura para el puesto. Gracias por postularte.',
+            )),
+            # Rejection (de / en / es)
+            ('rejection', 0.9, _build_eml(
+                from_addr='hr@nordstern.invalid',
+                subject='Rückmeldung zu Ihrer Bewerbung',
+                body_text='Leider können wir Ihre Bewerbung nicht berücksichtigen und müssen Ihnen heute absagen.',
+            )),
+            ('rejection', 0.9, _build_eml(
+                from_addr='jobs@kestrel.invalid',
+                subject='Update on your application',
+                body_text='Unfortunately we are not moving forward with your application. We decided to pursue other candidates.',
+            )),
+            ('rejection', 0.9, _build_eml(
+                from_addr='talento@valverde.invalid',
+                subject='Proceso de selección',
+                body_text='Lamentablemente no continuaremos con tu candidatura porque la vacante ya ha sido cubierta.',
+            )),
+            # Interview (de / en / es + calendar invite + Calendly + MS Bookings)
+            ('interview', 0.9, _build_eml(
+                from_addr='hr@nordstern.invalid',
+                subject='Einladung zum Vorstellungsgespräch',
+                body_text='Wir möchten Sie gerne zu einem Kennenlerngespräch einladen. Lassen Sie uns einen Termin vereinbaren.',
+            )),
+            ('interview', 0.9, _build_eml(
+                from_addr='jobs@kestrel.invalid',
+                subject='Next steps: Technical interview',
+                body_text='We would like to invite you to an interview next week. Please share your availability.',
+            )),
+            ('interview', 0.9, _build_eml(
+                from_addr='talento@valverde.invalid',
+                subject='Invitación a una entrevista',
+                body_text='Nos gustaría agendar una entrevista técnica contigo la próxima semana.',
+            )),
+            ('interview', 0.9, _build_eml(
+                from_addr='hr@nordstern.invalid',
+                subject='Gespräch am Donnerstag',
+                body_text='Details anbei.',
+                calendar_ics=(
+                    'BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:REQUEST\nBEGIN:VEVENT\nSUMMARY:Intro Call\n'
+                    'ATTENDEE;CN=Applicant:mailto:applicant@fictional-mailbox.invalid\nEND:VEVENT\nEND:VCALENDAR'
+                ),
+                calendar_method='REQUEST',
+            )),
+            ('interview', 0.9, _build_eml(
+                from_addr='hr@kestrel.invalid',
+                subject='Quick chat',
+                body_html='<p>We would like to invite you to an intro call. Please pick a time: <a href="https://outlook.office365.com/owa/calendar/Kestrel@kestrel.invalid/bookings/">Bookings</a></p>',
+            )),
+            # Offer (de / en / es)
+            ('offer', 0.9, _build_eml(
+                from_addr='hr@nordstern.invalid',
+                subject='Vertragsangebot - Backend Engineer',
+                body_text='Wir freuen uns sehr, Ihnen die Stelle als Backend Engineer anzubieten. Ihr Vertragsangebot ist anbei.',
+            )),
+            ('offer', 0.9, _build_eml(
+                from_addr='jobs@kestrel.invalid',
+                subject='Offer letter - Systems Engineer',
+                body_text='We are pleased to offer you the Systems Engineer position. Please find the formal offer letter attached.',
+            )),
+            ('offer', 0.9, _build_eml(
+                from_addr='talento@valverde.invalid',
+                subject='Oferta laboral',
+                body_text='Nos complace ofrecerte el puesto de Ingeniero Backend. Adjuntamos la carta de oferta.',
+            )),
+            # Request (de / en / es + HackerRank/Codility/aon/cut-e)
+            ('request', 0.9, _build_eml(
+                from_addr='hr@nordstern.invalid',
+                subject='Rückfrage zu Ihren Unterlagen',
+                body_text='Könnten Sie uns bitte noch Ihre Gehaltsvorstellungen mitteilen und Ihre Zeugnisse nachreichen?',
+            )),
+            ('request', 0.9, _build_eml(
+                from_addr='jobs@kestrel.invalid',
+                subject='Online coding assessment',
+                body_text='Please complete the Codility coding challenge within 5 days to proceed.',
+            )),
+            ('request', 0.9, _build_eml(
+                from_addr='talento@valverde.invalid',
+                subject='Documentación adicional',
+                body_text='Por favor envíanos tus expectativas salariales y completa la prueba técnica online.',
+            )),
+            ('request', 0.9, _build_eml(
+                from_addr='assessments@kestrel.invalid',
+                subject='Your assessment link',
+                body_text='Access your cut-e / Aon assessment portal using the link below.',
+            )),
+            # Bounce
+            ('bounce', 0.9, _build_dsn_bounce_eml(
+                failed_recipient='jobs@nordstern.invalid',
+                original_message_id='<sent-1@fictional-mailbox.invalid>',
+            )),
+            # Other
+            ('other', 0.3, _build_eml(
+                from_addr='newsletter@somewhere.invalid',
+                subject='Quarterly company digest',
+                body_text='Read our latest engineering blog post about wind turbines.',
+            )),
+        ]
+        for expected_kind, expected_conf, raw in cases:
+            parsed = parse_email_bytes(raw)
+            kind, conf = classify_email(parsed, own_addresses=('applicant@fictional-mailbox.invalid',))
+            self.assertEqual((kind, conf), (expected_kind, expected_conf), f'Failed for subject={parsed.subject!r}')
+
+    def test_rejection_outranks_acknowledgement_and_ambiguous_classes_get_0_6(self):
+        # Rejection + acknowledgement -> rejection at 0.9
+        raw_rej = _build_eml(
+            from_addr='hr@kestrel.invalid',
+            subject='Your application at Kestrel',
+            body_text=(
+                'Thank you for applying and we received your application for Backend Engineer. '
+                'Unfortunately we are not moving forward at this time.'
+            ),
+        )
+        kind, conf = classify_email(parse_email_bytes(raw_rej))
+        self.assertEqual(kind, 'rejection')
+        self.assertEqual(conf, 0.9)
+
+        # Ambiguous: both interview AND request (HackerRank) -> confidence 0.6 (routes to review)
+        raw_ambig = _build_eml(
+            from_addr='hr@kestrel.invalid',
+            subject='Interview and HackerRank test',
+            body_text='We would like to invite you to an interview and also ask you to complete our HackerRank test.',
+        )
+        kind2, conf2 = classify_email(parse_email_bytes(raw_ambig))
+        self.assertEqual(kind2, 'interview')
+        self.assertEqual(conf2, 0.6)
+
+    def test_read_only_imap_commands_uid_resume_and_uidvalidity_reset(self):
+        cfg = ImapConfig(
+            host='imap.fictional.invalid', port=993, user='u@fictional.invalid',
+            password='pw', folder='INBOX',
+        )
+        msg1 = _build_eml(from_addr='hr@nordstern.invalid', subject='Msg 1', message_id='<m1@fictional.invalid>')
+        msg2 = _build_eml(from_addr='hr@nordstern.invalid', subject='Msg 2', message_id='<m2@fictional.invalid>')
+        msg3 = _build_eml(from_addr='hr@nordstern.invalid', subject='Msg 3', message_id='<m3@fictional.invalid>')
+
+        # 1. First poll (saved_uidvalidity=None) -> SINCE 30 days, EXAMINE + BODY.PEEK[]
+        fake1 = FakeReadOnlyImap(uidvalidity=1001, messages_by_uid={10: msg1, 11: msg2})
+        batch1 = fetch_new_emails(
+            cfg, saved_uidvalidity=None, saved_last_uid=0,
+            now=datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc),
+            imap_factory=lambda _c: fake1,
+        )
+        self.assertTrue(batch1.rescanned)
+        self.assertEqual(batch1.uidvalidity, 1001)
+        self.assertEqual(batch1.last_uid, 11)
+        self.assertEqual([m.uid for m in batch1.messages], [10, 11])
+        self.assertTrue(fake1.logged_out)
+        self.assertIn(('EXAMINE', 'INBOX', True), fake1.commands)
+        self.assertIn(('UID', 'SEARCH', None, 'SINCE', '08-Nov-2026'), fake1.commands)
+
+        # 2. Incremental poll with same UIDVALIDITY and no new messages -> fetches nothing!
+        fake2 = FakeReadOnlyImap(uidvalidity=1001, messages_by_uid={10: msg1, 11: msg2})
+        batch2 = fetch_new_emails(
+            cfg, saved_uidvalidity=1001, saved_last_uid=11,
+            imap_factory=lambda _c: fake2,
+        )
+        self.assertFalse(batch2.rescanned)
+        self.assertEqual(batch2.last_uid, 11)
+        self.assertEqual(batch2.messages, ())
+        self.assertIn(('UID', 'SEARCH', None, 'UID 12:*'), fake2.commands)
+
+        # 3. Incremental poll with new UID 12 -> fetches ONLY UID 12
+        fake3 = FakeReadOnlyImap(uidvalidity=1001, messages_by_uid={10: msg1, 11: msg2, 12: msg3})
+        batch3 = fetch_new_emails(
+            cfg, saved_uidvalidity=1001, saved_last_uid=11,
+            imap_factory=lambda _c: fake3,
+        )
+        self.assertFalse(batch3.rescanned)
+        self.assertEqual([m.uid for m in batch3.messages], [12])
+        self.assertEqual(batch3.last_uid, 12)
+
+        # 4. UIDVALIDITY changed (1001 -> 2002) -> rescans last 30 days via SINCE
+        fake4 = FakeReadOnlyImap(uidvalidity=2002, messages_by_uid={1: msg1, 2: msg3})
+        batch4 = fetch_new_emails(
+            cfg, saved_uidvalidity=1001, saved_last_uid=12,
+            now=datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc),
+            imap_factory=lambda _c: fake4,
+        )
+        self.assertTrue(batch4.rescanned)
+        self.assertEqual(batch4.uidvalidity, 2002)
+        self.assertEqual([m.uid for m in batch4.messages], [1, 2])
+        self.assertIn(('UID', 'SEARCH', None, 'SINCE', '08-Nov-2026'), fake4.commands)
+
+
+# --- PostgreSQL integration tests -------------------------------------------------
+
+
+# --- Review round 4: pure regression tests (invented mails and companies only) -----
+
+OWN = ('applicant@fictional-mailbox.invalid',)
+
+
+def _kind(raw: bytes, **kwargs) -> str:
+    kwargs.setdefault('own_addresses', OWN)
+    return classify_email(parse_email_bytes(raw, uid=1), **kwargs)[0]
+
+
+def _plain(body: str, *, subject: str = 'Ihre Bewerbung', **kwargs) -> bytes:
+    return _build_eml(from_addr='talent@lumen-werke.invalid', subject=subject, body_text=body, **kwargs)
+
+
+class AutoApplyInboxReview4PureTests(unittest.TestCase):
+    def test_a5_conditional_process_and_negated_wording_is_not_a_decision(self):
+        not_rejection = (
+            'Vielen Dank für Ihre Bewerbung. Im Fall einer Absage benachrichtigen wir Sie ebenfalls per E-Mail.',
+            'Danke! Falls wir Ihre Bewerbung nicht berücksichtigen können, erhalten Sie eine Absage.',
+            'Sollten wir uns gegen Sie entscheiden, erhalten Sie eine kurze Absage.',
+        )
+        for body in not_rejection:
+            with self.subTest(body=body):
+                self.assertNotEqual(_kind(_plain(body)), 'rejection')
+        not_interview = (
+            # Workday-style receipt that explains the process.
+            'Thank you for applying to Orbitline Systems. We have received your application.\n'
+            'Next steps may include a phone screen. Here is how to schedule an interview once a recruiter '
+            'reaches out: use the link in the invitation email.',
+            'No nos gustaría invitarte a una entrevista en este momento.',
+            # Wrapped prose: the guard sits on the line before the invitation wording.
+            'Thanks for your application. If your\nprofile matches the role, we would like to invite you\n'
+            'to an interview.',
+            "We won't schedule an interview for this position.",
+            'Only selected candidates will be invited to an interview.',
+            'Should your profile match, we will invite you to an interview.',
+        )
+        for body in not_interview:
+            with self.subTest(body=body):
+                self.assertNotEqual(_kind(_plain(body, subject='Your application')), 'interview')
+
+    def test_a5_missed_variants_are_caught(self):
+        cases = (
+            ('Leider können wir Ihre Bewerbung nicht weiter berücksichtigen.', 'rejection'),
+            ('We have decided to move forward with other candidates whose experience more closely matches '
+             'the role.', 'rejection'),
+            ('Lamentablemente hemos decidido continuar con otros candidatos.', 'rejection'),
+            ("We'd like to invite you to a Teams video call to talk about the role.", 'interview'),
+            ('¿Nos podrías indicar tu disponibilidad para una llamada por Teams la próxima semana?', 'interview'),
+        )
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(_kind(_plain(body)), expected)
+
+    def test_b1_html_quote_containers_are_removed(self):
+        html = (
+            '<html><body><p>Thanks for the update, we will get back to you.</p>'
+            '<blockquote><p>We would like to invite you to an interview next week.</p></blockquote>'
+            '</body></html>'
+        )
+        raw = _build_eml(from_addr='talent@lumen-werke.invalid', subject='Re: Interview', body_html=html)
+        parsed = parse_email_bytes(raw, uid=1)
+        self.assertNotIn('invite you', parsed.classify_body)
+        self.assertNotEqual(classify_email(parsed, own_addresses=OWN)[0], 'interview')
+        for container in (
+            '<div class="gmail_quote">We would like to invite you to an interview.</div>',
+            '<div type="cite">We would like to invite you to an interview.</div>',
+            '<div id="divRplyFwdMsg">From: x</div><p>We would like to invite you to an interview.</p>',
+            '<hr><p>From: Old Sender</p><p>We would like to invite you to an interview.</p>',
+        ):
+            with self.subTest(container=container):
+                raw = _build_eml(
+                    from_addr='talent@lumen-werke.invalid', subject='Re: Update',
+                    body_html=f'<p>Short note, nothing new yet.</p>{container}',
+                )
+                parsed = parse_email_bytes(raw, uid=1)
+                self.assertNotIn('invite you', parsed.classify_body)
+                self.assertIn('nothing new', parsed.classify_body)
+
+    def test_b2_root_attachment_has_no_text(self):
+        msg = EmailMessage()
+        msg['From'] = 'talent@lumen-werke.invalid'
+        msg['To'] = 'applicant@fictional-mailbox.invalid'
+        msg['Subject'] = 'Document'
+        msg['Message-ID'] = '<root-att@lumen-werke.invalid>'
+        msg['Date'] = 'Tue, 08 Dec 2026 09:30:00 +0000'
+        msg.set_content('We would like to invite you to an interview.', charset='utf-8')
+        msg['Content-Disposition'] = 'attachment; filename="notes.txt"'
+        parsed = parse_email_bytes(msg.as_bytes(), uid=1)
+        self.assertEqual(parsed.snippet, '')
+        self.assertEqual(parsed.classify_body, '')
+        self.assertNotEqual(classify_email(parsed, own_addresses=OWN)[0], 'interview')
+
+    def test_b4_calendar_needs_request_attendee_and_interview_wording(self):
+        def ics(summary: str, attendee: str = 'applicant@fictional-mailbox.invalid', method: str = 'REQUEST') -> str:
+            return (
+                'BEGIN:VCALENDAR\r\nVERSION:2.0\r\n'
+                f'METHOD:{method}\r\nBEGIN:VEVENT\r\nUID:evt-1@lumen-werke.invalid\r\n'
+                f'SUMMARY:{summary}\r\nATTENDEE;CN=Someone:mailto:{attendee}\r\n'
+                'DTSTART:20261210T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n'
+            )
+        body = 'Please find the meeting attached.'
+        unrelated = _plain(body, subject='Invitation', calendar_ics=ics('Quarterly all-hands'), calendar_method='REQUEST')
+        self.assertNotEqual(_kind(unrelated), 'interview')
+        not_attendee = _plain(
+            body, subject='Invitation', calendar_ics=ics('Interview', attendee='someone@else.invalid'),
+            calendar_method='REQUEST',
+        )
+        self.assertNotEqual(_kind(not_attendee), 'interview')
+        interview = _plain(body, subject='Invitation', calendar_ics=ics('Interview – Backend'), calendar_method='REQUEST')
+        self.assertEqual(_kind(interview), 'interview')
+        by_title = _plain(body, subject='Invitation', calendar_ics=ics('Platform Engineer chat with Lumen'),
+                          calendar_method='REQUEST')
+        self.assertEqual(_kind(by_title, calendar_terms=('Platform Engineer',)), 'interview')
+        # The applicant reached through a configured alias counts as an attendee.
+        alias_invite = _plain(
+            body, subject='Invitation', calendar_ics=ics('Interview', attendee='jobs-alias@fictional-mailbox.invalid'),
+            calendar_method='REQUEST',
+        )
+        with patch.dict(os.environ, {'RADIUS_APPLY_ADDRESS_ALIASES': ' jobs-alias@fictional-mailbox.invalid , '},
+                        clear=True):
+            self.assertIn('jobs-alias@fictional-mailbox.invalid', auto_apply_inbox_core.own_application_addresses())
+            self.assertEqual(classify_email(parse_email_bytes(alias_invite, uid=1))[0], 'interview')
+        self.assertNotEqual(_kind(alias_invite), 'interview')
+
+    def test_b5_control_characters_are_stripped_from_persisted_strings(self):
+        raw = _plain('Hallo\x00 Welt\x07, wir laden Sie\x1b gerne ein.\n\tDanke', subject='Betreff\x00 mit NUL')
+        parsed = parse_email_bytes(raw, uid=1)
+        for value in (parsed.snippet, parsed.subject, parsed.classify_body, parsed.match_body):
+            self.assertNotIn('\x00', value)
+            self.assertNotIn('\x07', value)
+            self.assertNotIn('\x1b', value)
+        self.assertIn('\t', parsed.classify_body)
+        self.assertEqual(auto_apply_inbox_core.clean_persisted_text('a\x00b\nc\td\x7f'), 'ab\nc\td')
+
+    def test_c1_public_suffix_list_includes_private_suffixes(self):
+        from hiring_scraper.auto_apply_inbox import normalize_domain_root
+        from hiring_scraper.app.apply_session import host_allowed_for_submit, registrable_domain
+        self.assertEqual(normalize_domain_root('acme.github.io'), 'acme.github.io')
+        self.assertNotEqual(normalize_domain_root('acme.github.io'), normalize_domain_root('other.github.io'))
+        self.assertEqual(normalize_domain_root('jobs.mail.lumen-werke.co.uk'), 'lumen-werke.co.uk')
+        self.assertIsNone(normalize_domain_root('github.io'))
+        self.assertEqual(registrable_domain('apply.acme.github.io'), 'acme.github.io')
+        self.assertEqual(registrable_domain('127.0.0.1'), '')
+        self.assertTrue(host_allowed_for_submit('https://apply.acme.github.io/form', 'https://acme.github.io/careers'))
+        self.assertFalse(host_allowed_for_submit('https://other.github.io/form', 'https://acme.github.io/careers'))
+
+    def test_c2_no_effect_headers_count_by_presence(self):
+        body = 'We would like to invite you to an interview.'
+        self.assertEqual(_kind(_plain(body, subject='Interview')), 'interview')
+        excluded = (
+            {'List-Id': ''},
+            {'List-Unsubscribe': ''},
+            {'X-Autoreply': 'yes'},
+            {'X-Autorespond': ''},
+            {'Auto-Submitted': 'auto-generated'},
+        )
+        for headers in excluded:
+            with self.subTest(headers=headers):
+                parsed = parse_email_bytes(_plain(body, subject='Interview', extra_headers=headers), uid=1)
+                self.assertIsNotNone(auto_apply_inbox_core.no_effect_reason(parsed, own_addresses=OWN))
+                self.assertEqual(classify_email(parsed, own_addresses=OWN), ('other', 0.3))
+        allowed = ({'X-Autoreply': 'no'}, {'X-Autorespond': 'false'}, {'Auto-Submitted': 'no'})
+        for headers in allowed:
+            with self.subTest(headers=headers):
+                parsed = parse_email_bytes(_plain(body, subject='Interview', extra_headers=headers), uid=1)
+                self.assertIsNone(auto_apply_inbox_core.no_effect_reason(parsed, own_addresses=OWN))
+                self.assertEqual(classify_email(parsed, own_addresses=OWN)[0], 'interview')
+
+    def test_c3_address_alias_is_own_from(self):
+        raw = _build_eml(from_addr='jobs-alias@fictional-mailbox.invalid', subject='Interview',
+                         body_text='We would like to invite you to an interview.')
+        parsed = parse_email_bytes(raw, uid=1)
+        with patch.dict(os.environ, {'RADIUS_APPLY_ADDRESS_ALIASES': 'jobs-alias@fictional-mailbox.invalid'},
+                        clear=True):
+            self.assertEqual(auto_apply_inbox_core.no_effect_reason(parsed), 'own_from')
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(auto_apply_inbox_core.no_effect_reason(parsed))
+
+    def test_d1_d4_dsn_blocks_judged_alone_and_fingerprints_stay_distinct(self):
+        one = parse_email_bytes(_build_dsn_bounce_eml(
+            failed_recipient='jobs@lumen-werke.invalid', original_message_id='<sent-1@fictional-mailbox.invalid>',
+        ), uid=1)
+        two = parse_email_bytes(_build_dsn_bounce_eml(
+            failed_recipient='hr@orbitline.invalid', original_message_id='<sent-2@fictional-mailbox.invalid>',
+        ), uid=2)
+        self.assertEqual(classify_email(one, own_addresses=OWN)[0], 'bounce')
+        self.assertNotEqual(one.fingerprint, two.fingerprint)
+        # Same boilerplate, same date and subject: only the canonical DSN fields differ.
+        fp = auto_apply_inbox_core.compute_email_fingerprint
+        when = datetime(2026, 12, 8, tzinfo=timezone.utc)
+        boiler = 'x' * 5000
+        self.assertNotEqual(
+            fp('mailer-daemon@mx.invalid', when, 'Undelivered', boiler, extra='a@x.invalid|<1@x>'),
+            fp('mailer-daemon@mx.invalid', when, 'Undelivered', boiler, extra='b@x.invalid|<1@x>'),
+        )
+        for bad_status, bad_action in (('5.1.1, 4.0.0', 'failed'), ('5.1.1', 'failed, delayed'), ('5.1', 'failed')):
+            with self.subTest(status=bad_status, action=bad_action):
+                parsed = parse_email_bytes(_build_dsn_bounce_eml(
+                    failed_recipient='jobs@lumen-werke.invalid', original_message_id='<sent-1@fictional-mailbox.invalid>',
+                    status=bad_status, action=bad_action,
+                ), uid=3)
+                self.assertFalse(any(r.permanent_failure for r in parsed.dsn_recipients))
+                self.assertNotEqual(classify_email(parsed, own_addresses=OWN)[0], 'bounce')
+        two_recipients = parse_email_bytes(_build_dsn_bounce_eml(
+            failed_recipient='a@lumen-werke.invalid, b@lumen-werke.invalid',
+            original_message_id='<sent-1@fictional-mailbox.invalid>',
+        ), uid=4)
+        self.assertNotEqual(classify_email(two_recipients, own_addresses=OWN)[0], 'bounce')
+
+    def test_g1_g2_g3_uidvalidity_size_and_deadline(self):
+        cfg = ImapConfig(host='imap.fictional.invalid', port=993, user='u@fictional.invalid',
+                         password='pw-not-real', folder='INBOX')
+        raw = _plain('Danke für Ihre Bewerbung.')
+
+        class NoUidValidity(FakeReadOnlyImap):
+            def response(self, code):
+                return (code, [None])
+
+            def status(self, mailbox, names):
+                return ('OK', [f'"{mailbox}" (MESSAGES 1)'.encode('ascii')])
+
+        imap = NoUidValidity(uidvalidity=7, messages_by_uid={1: raw})
+        with self.assertRaises(ImapPollError) as ctx:
+            fetch_new_emails(cfg, saved_uidvalidity=7, saved_last_uid=0, imap_factory=lambda _c: imap)
+        self.assertEqual(ctx.exception.category, 'protocol_error')
+        self.assertFalse(any(c[:2] == ('UID', 'SEARCH') for c in imap.commands))
+
+        class NoSize(FakeReadOnlyImap):
+            def uid(self, command, *args):
+                if command.upper() == 'FETCH' and 'RFC822.SIZE' in str(args[1]).upper():
+                    self.commands.append(('UID', 'FETCH', *args))
+                    return ('OK', [f'{args[0]} (UID {args[0]} INTERNALDATE "08-Dec-2026 09:30:00 +0000")'.encode()])
+                return super().uid(command, *args)
+
+        imap = NoSize(uidvalidity=7, messages_by_uid={1: raw})
+        batch = fetch_new_emails(cfg, saved_uidvalidity=None, saved_last_uid=0, imap_factory=lambda _c: imap)
+        self.assertEqual(len(batch.messages), 1)
+        self.assertEqual(batch.messages[0].quarantine, 'size_unknown')
+        self.assertIsNone(batch.messages[0].raw_bytes)
+        self.assertFalse(any('BODY.PEEK[]' in str(c) and 'HEADER' not in str(c) for c in imap.commands))
+
+        imap = FakeReadOnlyImap(uidvalidity=7, messages_by_uid={1: raw})
+        fetch_new_emails(cfg, saved_uidvalidity=None, saved_last_uid=0, imap_factory=lambda _c: imap)
+        body_fetches = [c for c in imap.commands if c[:2] == ('UID', 'FETCH') and 'BODY.PEEK[]' in str(c[3])]
+        self.assertEqual(body_fetches[0][3], f'(BODY.PEEK[]<0.{5 * 1024 * 1024}>)')
+
+        # A literal shorter than RFC822.SIZE is truncated -> quarantined, never parsed.
+        imap = FakeReadOnlyImap(uidvalidity=7, messages_by_uid={1: raw}, sizes_by_uid={1: len(raw) + 500})
+        batch = fetch_new_emails(cfg, saved_uidvalidity=None, saved_last_uid=0, imap_factory=lambda _c: imap)
+        self.assertEqual(batch.messages[0].quarantine, 'truncated')
+
+        # The deadline is checked before each IMAP command: time runs out after LOGIN, before EXAMINE.
+        clock = iter([0.0, 0.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0])
+        imap = FakeReadOnlyImap(uidvalidity=7, messages_by_uid={1: raw})
+        with self.assertRaises(ImapPollError) as ctx:
+            fetch_new_emails(cfg, saved_uidvalidity=7, saved_last_uid=0, imap_factory=lambda _c: imap,
+                             deadline=10.0, monotonic_fn=lambda: next(clock))
+        self.assertEqual(ctx.exception.category, 'timeout')
+        self.assertFalse(any(c[0] == 'EXAMINE' for c in imap.commands))
+        self.assertTrue(imap.logged_out)
+        with self.assertRaises(ImapPollError):
+            fetch_new_emails(cfg, saved_uidvalidity=7, saved_last_uid=0,
+                             imap_factory=lambda _c: FakeReadOnlyImap(uidvalidity=7, messages_by_uid={}),
+                             deadline=5.0, monotonic_fn=lambda: 6.0)
+
+
+
+def _with_top_auth(raw: bytes, header_value: str) -> bytes:
+    """Prepend an ``Authentication-Results`` header above everything (as a receiving MX would)."""
+    return f'Authentication-Results: {header_value}\n'.encode() + raw
+
+
+def _dsn_with_fields(extra_fields: str, *, final_recipient: str = 'jobs@lumen-werke.invalid') -> bytes:
+    raw = _build_dsn_bounce_eml(
+        failed_recipient=final_recipient, original_message_id='<sent-1@fictional-mailbox.invalid>',
+    ).decode()
+    # Drop the rfc822-headers copy so only the DSN field carries the original id (before inserting
+    # the fields, so an inserted ``Original-Message-ID`` line is never the one removed).
+    subject_line = 'Subject: Bewerbung als Backend Developer\r\n'
+    raw = raw.replace(f'{subject_line}Message-ID: <sent-1@fictional-mailbox.invalid>\r\n', subject_line, 1)
+    raw = raw.replace('Reporting-MTA: dns; mail.fictional.invalid\r\n',
+                      f'Reporting-MTA: dns; mail.fictional.invalid\r\n{extra_fields}', 1)
+    return raw.encode()
+
+
+class AutoApplyInboxReview5PureTests(unittest.TestCase):
+    """Review round 5, section 5 (inbox) without a database; invented companies and mails only."""
+
+    def test_5_1_guarded_sentences_veto_a_confident_model(self):
+        probes = (
+            ('Vielen Dank für Ihre Bewerbung. Im Fall einer Absage benachrichtigen wir Sie ebenfalls per E-Mail.',
+             'rejection', 'Im Fall einer Absage benachrichtigen wir Sie'),
+            ('Thanks for applying. Here is how to schedule an interview if your profile matches the role.',
+             'interview', 'how to schedule an interview if your profile matches'),
+            ('Gracias por tu candidatura. No nos gustaría invitarte a una entrevista en este momento.',
+             'interview', 'nos gustaría invitarte a una entrevista'),
+        )
+        for body, kind, quote in probes:
+            with self.subTest(body=body):
+                parsed = parse_email_bytes(_plain(body, subject='Your application'), uid=1)
+                rules = {_kind(_plain(body, subject='Your application'))}
+                self.assertNotIn(kind, rules)
+                verdict = auto_apply_inbox.ModelVerdict(kind, True, True, quote, 0.99)
+                authored = auto_apply_inbox.model_authored_slice(parsed)
+                self.assertTrue(auto_apply_inbox_core.quote_overlaps_guarded_span(parsed, quote))
+                self.assertEqual(
+                    auto_apply_inbox.model_review_reason(verdict, rules, authored, parsed), 'model_guarded',
+                )
+        # An unguarded decision sentence still passes.
+        body = 'Leider können wir Ihre Bewerbung nicht weiter berücksichtigen.'
+        parsed = parse_email_bytes(_plain(body), uid=2)
+        verdict = auto_apply_inbox.ModelVerdict('rejection', True, True, 'nicht weiter berücksichtigen', 0.95)
+        self.assertIsNone(auto_apply_inbox.model_review_reason(
+            verdict, {'rejection'}, auto_apply_inbox.model_authored_slice(parsed), parsed,
+        ))
+
+    def test_5_2_sender_authentication_uses_only_the_topmost_header(self):
+        with patch.dict(os.environ, {'RADIUS_APPLY_IMAP_AUTHSERV_ID': 'mx.fictional-mailbox.invalid'}):
+            self._sender_authentication_probes()
+
+    def _sender_authentication_probes(self):
+        def parsed(raw):
+            return parse_email_bytes(raw, uid=1)
+
+        mail = dict(from_addr='talent@lumen-werke.invalid', subject='Einladung', body_text='Hallo')
+        self.assertTrue(parsed(_build_eml(**mail)).sender_authenticated)
+        self.assertFalse(parsed(_build_eml(**mail, authenticated=False)).sender_authenticated)
+        # Spoofed: the sender added a "pass" header lower down; the receiver's topmost header failed.
+        spoofed = _with_top_auth(
+            _build_eml(**mail, authenticated=False, extra_headers={
+                'Authentication-Results': 'mx.fictional-mailbox.invalid; dmarc=pass header.from=lumen-werke.invalid',
+            }),
+            'mx.fictional-mailbox.invalid; dmarc=fail header.from=lumen-werke.invalid',
+        )
+        self.assertFalse(parsed(spoofed).sender_authenticated)
+        for header, expected in (
+            ('mx.fictional-mailbox.invalid; dmarc=pass header.from=other-werke.invalid', False),
+            ('mx.fictional-mailbox.invalid; dkim=pass header.d=mail.lumen-werke.invalid', True),
+            ('mx.fictional-mailbox.invalid; dkim=pass header.d=bulk-sender.invalid', False),
+            ('mx.fictional-mailbox.invalid; spf=pass smtp.mailfrom=lumen-werke.invalid', False),
+            ('mx.fictional-mailbox.invalid; dmarc=fail header.from=lumen-werke.invalid; '
+             'dkim=pass header.d=lumen-werke.invalid', True),
+            # Round 6 (5): no header.i fallback.
+            ('mx.fictional-mailbox.invalid; dkim=pass header.i=@lumen-werke.invalid', False),
+        ):
+            with self.subTest(header=header):
+                raw = _with_top_auth(_build_eml(**mail, authenticated=False), header)
+                self.assertEqual(parsed(raw).sender_authenticated, expected)
+        pinned = _with_top_auth(_build_eml(**mail, authenticated=False),
+                                'attacker.invalid; dmarc=pass header.from=lumen-werke.invalid')
+        self.assertFalse(parsed(pinned).sender_authenticated)
+        self.assertTrue(parsed(_build_eml(**mail)).sender_authenticated)
+
+    def test_5_3_outlook_reply_boundary_drops_everything_after_it(self):
+        old_rejection = 'Leider müssen wir Ihnen mitteilen, dass wir uns für andere Kandidaten entschieden haben.'
+        variants = {
+            'divRplyFwdMsg': (
+                '<html><body><div>Danke, wir melden uns bald.</div>'
+                '<div id="divRplyFwdMsg"><b>From:</b> HR Lumen<br><b>Sent:</b> Monday</div>'
+                f'<div>{old_rejection}</div></body></html>'
+            ),
+            'OutlookMessageHeader': (
+                '<html><body><p>Danke, wir melden uns bald.</p>'
+                '<div class="OutlookMessageHeader"><b>Von:</b> HR Lumen</div>'
+                f'<p>{old_rejection}</p></body></html>'
+            ),
+            'header-block': (
+                '<html><body><p>Danke, wir melden uns bald.</p>'
+                '<p>From: HR Lumen &lt;hr@lumen-werke.invalid&gt;<br>Sent: Monday, 1 December 2026<br>'
+                'Subject: Ihre Bewerbung</p>'
+                f'<p>{old_rejection}</p></body></html>'
+            ),
+        }
+        for name, html in variants.items():
+            with self.subTest(variant=name):
+                raw = _build_eml(from_addr='talent@lumen-werke.invalid', subject='Re: Ihre Bewerbung', body_html=html)
+                p = parse_email_bytes(raw, uid=1)
+                self.assertNotEqual(classify_email(p, own_addresses=OWN)[0], 'rejection')
+                self.assertNotIn('Kandidaten', p.snippet)
+                self.assertNotIn('Kandidaten', p.classify_body)
+                self.assertIn('melden uns', p.snippet)
+        text = ('Danke, wir melden uns bald.\n\nFrom: HR Lumen <hr@lumen-werke.invalid>\n'
+                f'Sent: Monday, 1 December 2026\nSubject: Ihre Bewerbung\n\n{old_rejection}\n')
+        p = parse_email_bytes(_plain(text, subject='Re: Ihre Bewerbung'), uid=2)
+        self.assertNotEqual(classify_email(p, own_addresses=OWN)[0], 'rejection')
+        self.assertNotIn('Kandidaten', p.snippet)
+
+    def test_5_4_dsn_fields_must_be_exact(self):
+        good = parse_email_bytes(_dsn_with_fields('Original-Message-ID: <sent-1@fictional-mailbox.invalid>\r\n'), uid=1)
+        self.assertEqual(good.dsn_original_message_ids, ('<sent-1@fictional-mailbox.invalid>',))
+        two_tokens = parse_email_bytes(_dsn_with_fields(
+            'Original-Message-ID: <sent-1@fictional-mailbox.invalid> <sent-2@fictional-mailbox.invalid>\r\n',
+        ), uid=2)
+        self.assertEqual(two_tokens.dsn_original_message_ids, ())
+        self.assertNotEqual(good.fingerprint, two_tokens.fingerprint)
+        for recipient in ('<jobs@lumen-werke.invalid', 'jobs@lumen-werke.invalid trailing',
+                          'jobs@lumen-werke.invalid>', 'a@lumen-werke.invalid b@lumen-werke.invalid'):
+            with self.subTest(recipient=recipient):
+                p = parse_email_bytes(_dsn_with_fields(
+                    'Original-Message-ID: <sent-1@fictional-mailbox.invalid>\r\n', final_recipient=recipient,
+                ), uid=3)
+                self.assertFalse(any(r.permanent_failure for r in p.dsn_recipients))
+                self.assertNotEqual(classify_email(p, own_addresses=OWN)[0], 'bounce')
+        bracketed = parse_email_bytes(_dsn_with_fields(
+            'Original-Message-ID: <sent-1@fictional-mailbox.invalid>\r\n', final_recipient='<jobs@lumen-werke.invalid>',
+        ), uid=4)
+        self.assertTrue(any(r.permanent_failure for r in bracketed.dsn_recipients))
+
+    def test_5_5_exact_5_mib_literal_is_accepted(self):
+        cfg = ImapConfig(host='imap.fictional.invalid', port=993, user='u@fictional.invalid',
+                         password='pw-not-real', folder='INBOX')
+        limit = 5 * 1024 * 1024
+        base = _plain('Danke für Ihre Bewerbung.\n')
+        raw = base + b'x' * (limit - len(base))
+        self.assertEqual(len(raw), limit)
+        imap = FakeReadOnlyImap(uidvalidity=7, messages_by_uid={1: raw})
+        batch = fetch_new_emails(cfg, saved_uidvalidity=None, saved_last_uid=0, imap_factory=lambda _c: imap)
+        self.assertIsNone(batch.messages[0].quarantine)
+        self.assertEqual(len(batch.messages[0].raw_bytes), limit)
+        # One byte over the limit is never read.
+        imap = FakeReadOnlyImap(uidvalidity=7, messages_by_uid={1: raw}, sizes_by_uid={1: limit + 1})
+        batch = fetch_new_emails(cfg, saved_uidvalidity=None, saved_last_uid=0, imap_factory=lambda _c: imap)
+        self.assertEqual(batch.messages[0].quarantine, 'too_large')
+
+    def test_5_6_calendar_events_are_judged_alone_and_body_method_wins(self):
+        def ics(method, events):
+            return ('BEGIN:VCALENDAR\r\nVERSION:2.0\r\n' + (f'METHOD:{method}\r\n' if method else '')
+                    + ''.join(events) + 'END:VCALENDAR\r\n')
+
+        def event(attendee, summary, alarm=''):
+            return (f'BEGIN:VEVENT\r\nUID:{summary}@fictional.invalid\r\nSUMMARY:{summary}\r\n'
+                    f'ATTENDEE:mailto:{attendee}\r\n{alarm}END:VEVENT\r\n')
+
+        def parsed(calendar, param=None):
+            return parse_email_bytes(_build_eml(
+                from_addr='talent@lumen-werke.invalid', subject='Termin', body_text='Siehe Anhang.',
+                calendar_ics=calendar, calendar_method=param,
+            ), uid=1)
+
+        me = OWN[0]
+        split = parsed(ics('REQUEST', [event(me, 'Team lunch'), event('other@fictional.invalid', 'Interview')]))
+        self.assertEqual(len(split.calendar_events), 2)
+        self.assertFalse(auto_apply_inbox_core.calendar_is_interview_evidence(split, own_addresses=OWN))
+        alarm = 'BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Interview reminder\r\nEND:VALARM\r\n'
+        nested = parsed(ics('REQUEST', [event(me, 'Team lunch', alarm)]))
+        self.assertFalse(auto_apply_inbox_core.calendar_is_interview_evidence(nested, own_addresses=OWN))
+        good = parsed(ics('REQUEST', [event(me, 'Interview Backend Engineer')]))
+        self.assertTrue(auto_apply_inbox_core.calendar_is_interview_evidence(good, own_addresses=OWN))
+        cancel = parsed(ics('CANCEL', [event(me, 'Interview Backend Engineer')]), param='REQUEST')
+        self.assertEqual(cancel.calendar_method, 'CANCEL')
+        self.assertFalse(auto_apply_inbox_core.calendar_is_interview_evidence(cancel, own_addresses=OWN))
+
+    def test_5_7_folder_name_is_sanitised(self):
+        env = {
+            'RADIUS_APPLY_IMAP_HOST': 'imap.fictional.invalid', 'RADIUS_APPLY_IMAP_USER': 'u@fictional.invalid',
+            'RADIUS_APPLY_IMAP_PASSWORD': 'pw-not-real', 'RADIUS_APPLY_IMAP_FOLDER': 'Bewerbungen\x07\x1b[31m\x7f',
+        }
+        with patch.dict(os.environ, env, clear=True):
+            cfg = imap_config()
+        self.assertIsNotNone(cfg)
+        self.assertFalse(any(ord(ch) < 32 or ord(ch) == 127 for ch in cfg.folder))
+        self.assertTrue(cfg.folder.startswith('Bewerbungen'))
+
+
+class AutoApplyInboxReview6PureTests(unittest.TestCase):
+    """Review round 6 (inbox) without a database; invented companies and mails only."""
+
+    _GOOD_ID = 'Original-Message-ID: <sent-1@fictional-mailbox.invalid>\r\n'
+
+    def test_5_domain_authentication_needs_the_configured_authserv_id(self):
+        mail = dict(from_addr='talent@kestrel-werke.invalid', subject='Einladung', body_text='Hallo')
+        with patch.dict(os.environ):
+            os.environ.pop('RADIUS_APPLY_IMAP_AUTHSERV_ID', None)
+            # No provenance without the provider's authserv-id: never authenticated.
+            self.assertFalse(parse_email_bytes(_build_eml(**mail), uid=1).sender_authenticated)
+        with patch.dict(os.environ, {'RADIUS_APPLY_IMAP_AUTHSERV_ID': 'mx.fictional-mailbox.invalid'}):
+            self.assertTrue(parse_email_bytes(_build_eml(**mail), uid=1).sender_authenticated)
+            for header in (
+                'mx.other-provider.invalid; dmarc=pass header.from=kestrel-werke.invalid',
+                'mx.fictional-mailbox.invalid.evil.invalid; dmarc=pass header.from=kestrel-werke.invalid',
+                'mx.fictional-mailbox.invalid; dkim=pass header.i=talent@kestrel-werke.invalid',
+            ):
+                with self.subTest(header=header):
+                    raw = _with_top_auth(_build_eml(**mail, authenticated=False), header)
+                    self.assertFalse(parse_email_bytes(raw, uid=1).sender_authenticated)
+            raw = _with_top_auth(_build_eml(**mail, authenticated=False),
+                                 'mx.fictional-mailbox.invalid; dkim=pass header.d=kestrel-werke.invalid')
+            self.assertTrue(parse_email_bytes(raw, uid=1).sender_authenticated)
+
+    def test_6_folded_or_extra_dsn_values_are_malformed(self):
+        good = parse_email_bytes(_dsn_with_fields(self._GOOD_ID), uid=1)
+        self.assertEqual(good.dsn_original_message_ids, ('<sent-1@fictional-mailbox.invalid>',))
+        # A folded second ID (continuation line) is part of the field, so the field is malformed.
+        folded = parse_email_bytes(_dsn_with_fields(
+            'Original-Message-ID: <sent-1@fictional-mailbox.invalid>\r\n <sent-2@fictional-mailbox.invalid>\r\n',
+        ), uid=2)
+        self.assertEqual(folded.dsn_original_message_ids, ())
+        self.assertIsNone(auto_apply_inbox.dsn_original_message_id(folded))  # nothing to match: no effect
+        self.assertNotEqual(good.fingerprint, folded.fingerprint)
+        trailing = parse_email_bytes(_dsn_with_fields(
+            'Original-Message-ID: <sent-1@fictional-mailbox.invalid>\r\n trailing-text\r\n',
+        ), uid=3)
+        self.assertEqual(trailing.dsn_original_message_ids, ())
+        for recipient in ('jobs@kestrel-werke.invalid\r\n <second@kestrel-werke.invalid>',
+                          'jobs@kestrel-werke.invalid\r\n trailing'):
+            with self.subTest(recipient=recipient):
+                p = parse_email_bytes(_dsn_with_fields(self._GOOD_ID, final_recipient=recipient), uid=4)
+                self.assertFalse(any(r.permanent_failure for r in p.dsn_recipients))
+                self.assertEqual(p.dsn_original_message_ids, ())
+                self.assertNotEqual(classify_email(p, own_addresses=OWN)[0], 'bounce')
+        # Two Message-ID headers in the returned original headers are ambiguous.
+        raw = _build_dsn_bounce_eml(
+            failed_recipient='jobs@kestrel-werke.invalid', original_message_id='<sent-1@fictional-mailbox.invalid>',
+        ).decode().replace(
+            'Message-ID: <sent-1@fictional-mailbox.invalid>\r\n',
+            'Message-ID: <sent-1@fictional-mailbox.invalid>\r\nMessage-ID: <sent-2@fictional-mailbox.invalid>\r\n',
+        ).encode()
+        self.assertEqual(parse_email_bytes(raw, uid=5).dsn_original_message_ids, ())
+
+
+class AutoApplyInboxPostgresTests(unittest.TestCase):
+    def setUp(self):
+        # Round 6 (5): domain-only strong matches need the provider's authserv-id configured; the
+        # invented mailbox provider here stamps ``mx.fictional-mailbox.invalid``.
+        env_patch = patch.dict(os.environ, {'RADIUS_APPLY_IMAP_AUTHSERV_ID': 'mx.fictional-mailbox.invalid'})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        # Every model check in these tests is mocked; by default the model agrees with the rules.
+        self.model_calls: list[str] = []
+        self.model_impl = rule_echo_model
+
+        def fake_generate(prompt, schema, **_kwargs):
+            self.model_calls.append(prompt)
+            return self.model_impl(prompt, schema)
+
+        generate_patch = patch('hiring_scraper.app.codex_runtime.generate', side_effect=fake_generate)
+        generate_patch.start()
+        self.addCleanup(generate_patch.stop)
+        model_patch = patch('hiring_scraper.app.codex_runtime.selected_model', return_value='test-model')
+        model_patch.start()
+        self.addCleanup(model_patch.stop)
+        self.engine = pg.engine(self)
+        self.factory = sessionmaker(self.engine, autoflush=False, expire_on_commit=False)
+        with self.factory.begin() as session:
+            self.profile = UserProfile(name='Fictional Applicant', preferences={})
+            session.add(self.profile)
+            session.flush()
+            self.profile_id = self.profile.id
+            # Round 5 (1.2): the inbox is off by default; these tests exercise it switched on.
+            auto_apply.get_or_create_settings(session).inbox_enabled = True
+
+    def tearDown(self):
+        self.engine.dispose()
+
+    def _ingest(self, session, parsed_emails, **kwargs):
+        """Ingest like a poll does: store, then run the (mocked) model check for pending mails.
+
+        Production runs the model after the poll's transaction; here it runs in the same session so
+        tests can assert on one transaction.
+        """
+        rows = auto_apply_inbox.ingest_parsed_emails(session, parsed_emails, **kwargs)
+        by_uid = {(p.folder, p.uidvalidity, p.uid, p.message_id): p for p in parsed_emails}
+        profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
+        for row in rows:
+            if row.model_status != 'pending':
+                continue
+            parsed = by_uid.get((row.folder, row.uidvalidity, row.uid, row.message_id))
+            if parsed is None:
+                continue
+            title, company = auto_apply_inbox._application_context(session, row)
+            inp = auto_apply_inbox.ModelInput(row.id, parsed, title, company)
+            try:
+                verdict = auto_apply_inbox.call_model(inp)
+            except auto_apply_inbox.ModelUnavailable:
+                verdict = None
+            auto_apply_inbox.apply_model_verdict(
+                session, profile, row, inp, verdict, kwargs.get('now') or utcnow(),
+                own_addresses=kwargs.get('own_addresses'),
+            )
+        session.flush()
+        return rows
+
+    def _create_company_and_job(
+        self,
+        session,
+        *,
+        company_name: str,
+        title: str,
+        url: str,
+        domain: str | None = None,
+        app_email: str | None = None,
+        stage: str | None = None,
+        auto_created: bool = True,
+    ) -> tuple[Company, Job]:
+        company = Company(
+            source='test',
+            source_id=f'{company_name}-{title}-{url}',
+            name=company_name,
+            domain=domain,
+            website_url=f'https://{domain}' if domain else None,
+        )
+        feed = JobFeed(
+            company=company,
+            provider='html_jobs',
+            feed_url=f'https://{domain or "jobs.fictional.invalid"}/feed/{title.replace(" ", "-")}',
+            status='parsed',
+        )
+        raw_meta = {'application_email': app_email} if app_email else {}
+        job = Job(
+            feed=feed,
+            employer_company=company,
+            external_id=f'ext-{title}-{url}',
+            title=title,
+            url=url,
+            is_active=True,
+            raw_metadata=raw_meta,
+        )
+        session.add_all([company, feed, job])
+        session.flush()
+        if stage is not None:
+            session.add(JobApplication(
+                profile_id=self.profile_id,
+                job_id=job.id,
+                status=stage,
+                auto_created=auto_created,
+            ))
+            session.flush()
+        return company, job
+
+    def _create_sent_ledger(
+        self,
+        session,
+        job: Job,
+        *,
+        company_name: str,
+        target: str,
+        message_id: str,
+    ) -> AutoApplication:
+        now = utcnow()
+        ledger = AutoApplication(
+            profile_id=self.profile_id,
+            job_id=job.id,
+            vacancy_key=f'job:{job.id}',
+            company_keys=company_keys(company_name),
+            channel='email',
+            target=target,
+            mode='live',
+            state='sent',
+            send_attempted=True,
+            message_id=message_id,
+            sent_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(ledger)
+        session.flush()
+        return ledger
+
+    def test_reply_chain_match_interview_stage_momentum_and_undo(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='Nordstern Energie GmbH',
+                title='Backend Engineer (m/w/d)',
+                url='https://careers.nordstern-energie.invalid/jobs/1',
+                domain='nordstern-energie.invalid',
+                app_email='jobs@nordstern-energie.invalid',
+                stage='automated_application',
+            )
+            ledger = self._create_sent_ledger(
+                session, job,
+                company_name='Nordstern Energie GmbH',
+                target='jobs@nordstern-energie.invalid',
+                message_id='<sent-nordstern-1@fictional-mailbox.invalid>',
+            )
+            job_id, ledger_id = job.id, ledger.id
+
+        # Reply comes from an unrelated domain, matched solely by In-Reply-To!
+        raw = _build_eml(
+            from_addr='recruiter@external-agency.invalid',
+            subject='Re: Bewerbung als Backend Engineer',
+            body_text='Hallo, wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.',
+            message_id='<reply-1@external-agency.invalid>',
+            in_reply_to='<sent-nordstern-1@fictional-mailbox.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [parse_email_bytes(raw, uid=1)])
+            self.assertEqual(len(stored), 1)
+            email_id = stored[0].id
+            self.assertEqual(stored[0].auto_application_id, ledger_id)
+            self.assertEqual(stored[0].job_id, job_id)
+            self.assertEqual(stored[0].kind, 'interview')
+            self.assertEqual(stored[0].confidence, 0.9)
+            self.assertTrue(stored[0].applied)
+            self.assertEqual(stored[0].previous_stage, 'automated_application')
+
+            app = session.scalar(select(JobApplication).where(JobApplication.job_id == job_id))
+            self.assertEqual(app.status, 'interview')
+            events = session.scalars(select(ApplicationMomentumEvent).where(
+                ApplicationMomentumEvent.job_id == job_id,
+                ApplicationMomentumEvent.event_type == 'interview',
+            )).all()
+            self.assertEqual(len(events), 1)
+
+            # Highlighted on Today's focus!
+            focus_data = focus.todays_focus(session, self.profile_id)
+            self.assertEqual(len(focus_data['inbox_alerts']), 1)
+            self.assertEqual(focus_data['inbox_alerts'][0]['kind'], 'interview')
+            self.assertEqual(focus_data['inbox_alerts'][0]['job_id'], job_id)
+
+        # Undo ("Not right?") restores automated_application and removes the interview momentum event.
+        with self.factory.begin() as session:
+            updated = auto_apply_inbox.update_inbox_email(session, email_id, undo=True)
+            self.assertFalse(updated.applied)
+            self.assertIsNone(updated.previous_stage)
+            self.assertEqual(updated.resolved_by, 'user')
+            app = session.scalar(select(JobApplication).where(JobApplication.job_id == job_id))
+            self.assertEqual(app.status, 'automated_application')
+            events = session.scalars(select(ApplicationMomentumEvent).where(
+                ApplicationMomentumEvent.job_id == job_id,
+                ApplicationMomentumEvent.event_type == 'interview',
+            )).all()
+            self.assertEqual(len(events), 0)
+
+    def test_ats_sender_requires_company_key_and_rejects_without_it(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='Kestrel Robotics Ltd',
+                title='Embedded Software Engineer',
+                url='https://boards.greenhouse.io/kestrel/jobs/42',
+                stage='waiting_for_reply',
+            )
+            job_id = job.id
+
+        # ATS mail mentioning company key "Kestrel Robotics" -> weak suggestion (review only, NO automatic stage change).
+        raw_match = _build_eml(
+            from_addr='no-reply@us.greenhouse-mail.io',
+            subject='Your application to Kestrel Robotics',
+            body_text='Thank you for applying to Kestrel Robotics. Unfortunately we are not moving forward.',
+            message_id='<gh-match@greenhouse-mail.io>',
+        )
+        # ATS mail NOT mentioning Kestrel -> stays unmatched!
+        raw_other = _build_eml(
+            from_addr='no-reply@us.greenhouse-mail.io',
+            subject='Your application to Unrelated Corp',
+            body_text='Unfortunately we decided to pursue other candidates at Unrelated Corp.',
+            message_id='<gh-other@greenhouse-mail.io>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(
+                session,
+                [parse_email_bytes(raw_match, uid=1), parse_email_bytes(raw_other, uid=2)],
+            )
+            self.assertEqual(stored[0].job_id, job_id)
+            self.assertEqual(stored[0].kind, 'rejection')
+            self.assertEqual(stored[0].match_strength, 'weak')
+            self.assertEqual(stored[0].needs_review_reason, 'weak_match')
+            self.assertFalse(stored[0].applied)
+            self.assertIsNone(stored[1].job_id)
+            self.assertFalse(stored[1].applied)
+
+            # Stage stays waiting_for_reply until the user confirms!
+            app = session.scalar(select(JobApplication).where(JobApplication.job_id == job_id))
+            self.assertEqual(app.status, 'waiting_for_reply')
+
+    def test_ambiguous_company_title_tie_break_and_unresolved_stays_unmatched(self):
+        with self.factory.begin() as session:
+            _co1, job_be = self._create_company_and_job(
+                session,
+                company_name='Valverde Sistemas S.L.',
+                title='Senior Backend Engineer',
+                url='https://valverde.invalid/jobs/backend',
+                domain='valverde.invalid',
+                stage='waiting_for_reply',
+            )
+            _co2, job_ds = self._create_company_and_job(
+                session,
+                company_name='Valverde Sistemas S.L.',
+                title='Lead Data Scientist',
+                url='https://valverde.invalid/jobs/datascience',
+                domain='valverde.invalid',
+                stage='waiting_for_reply',
+            )
+            be_id, ds_id = job_be.id, job_ds.id
+
+        # Mentions "Lead Data Scientist" -> breaks tie to job_ds as a WEAK suggestion (review only, no auto effect).
+        raw_tied_resolved = _build_eml(
+            from_addr='Valverde Sistemas <talento@external-mail.invalid>',
+            subject='Entrevista - Lead Data Scientist',
+            body_text='Nos gustaría agendar una entrevista para el puesto de Lead Data Scientist en Valverde Sistemas.',
+            message_id='<valverde-ds@external-mail.invalid>',
+        )
+        # Mentions company only, no title -> stays unmatched (does not guess!)
+        raw_tied_ambig = _build_eml(
+            from_addr='Valverde Sistemas <talento@external-mail.invalid>',
+            subject='Actualización sobre tu candidatura',
+            body_text='Lamentablemente no continuaremos con tu candidatura en Valverde Sistemas.',
+            message_id='<valverde-ambig@external-mail.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(
+                session,
+                [parse_email_bytes(raw_tied_resolved, uid=1), parse_email_bytes(raw_tied_ambig, uid=2)],
+            )
+            self.assertEqual(stored[0].job_id, ds_id)
+            self.assertEqual(stored[0].match_strength, 'weak')
+            self.assertFalse(stored[0].applied)
+            self.assertIsNone(stored[1].job_id)
+            self.assertFalse(stored[1].applied)
+
+            app_be = session.scalar(select(JobApplication).where(JobApplication.job_id == be_id))
+            app_ds = session.scalar(select(JobApplication).where(JobApplication.job_id == ds_id))
+            self.assertEqual(app_be.status, 'waiting_for_reply')
+            self.assertEqual(app_ds.status, 'waiting_for_reply')
+
+    def test_no_downgrade_rule_protects_interview_and_accepted(self):
+        with self.factory.begin() as session:
+            _c1, job_interview = self._create_company_and_job(
+                session,
+                company_name='Helios Wind GmbH',
+                title='Controls Engineer',
+                url='https://helios-wind.invalid/jobs/1',
+                domain='helios-wind.invalid',
+                stage='interview',
+            )
+            _c2, job_accepted = self._create_company_and_job(
+                session,
+                company_name='Solara Grid AG',
+                title='Platform Architect',
+                url='https://solara-grid.invalid/jobs/2',
+                domain='solara-grid.invalid',
+                stage='accepted',
+            )
+            int_id, acc_id = job_interview.id, job_accepted.id
+
+        raw_rej_int = _build_eml(
+            from_addr='hr@helios-wind.invalid',
+            subject='Absage',
+            body_text='Leider können wir Sie nicht berücksichtigen.',
+            message_id='<no-downgrade-1@helios-wind.invalid>',
+        )
+        raw_rej_acc = _build_eml(
+            from_addr='hr@solara-grid.invalid',
+            subject='Position has been filled',
+            body_text='Unfortunately we are not moving forward.',
+            message_id='<no-downgrade-2@solara-grid.invalid>',
+        )
+        raw_int_acc = _build_eml(
+            from_addr='hr@solara-grid.invalid',
+            subject='Interview invitation',
+            body_text='We would like to invite you to an interview.',
+            message_id='<no-downgrade-3@solara-grid.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [
+                parse_email_bytes(raw_rej_int, uid=1),
+                parse_email_bytes(raw_rej_acc, uid=2),
+                parse_email_bytes(raw_int_acc, uid=3),
+            ])
+            for row in stored:
+                self.assertFalse(row.applied)
+                self.assertIsNone(row.previous_stage)
+
+            app_int = session.scalar(select(JobApplication).where(JobApplication.job_id == int_id))
+            app_acc = session.scalar(select(JobApplication).where(JobApplication.job_id == acc_id))
+            self.assertEqual(app_int.status, 'interview')
+            self.assertEqual(app_acc.status, 'accepted')
+
+    def test_bounce_marks_ledger_needs_manual_and_releases_company_dedupe(self):
+        with self.factory.begin() as session:
+            settings = auto_apply.get_or_create_settings(session)
+            settings.enabled = True
+            settings.mode = 'live'
+            _c1, job1 = self._create_company_and_job(
+                session,
+                company_name='Boreal Photonics GmbH',
+                title='Optics Engineer',
+                url='https://boreal-photonics.invalid/jobs/1',
+                domain='boreal-photonics.invalid',
+                app_email='bad-address@boreal-photonics.invalid',
+                stage='automated_application',
+                auto_created=True,
+            )
+            ledger = self._create_sent_ledger(
+                session, job1,
+                company_name='Boreal Photonics GmbH',
+                target='bad-address@boreal-photonics.invalid',
+                message_id='<sent-boreal-1@fictional-mailbox.invalid>',
+            )
+            # Second role at same company; initially blocked by company dedupe!
+            _c2, job2 = self._create_company_and_job(
+                session,
+                company_name='Boreal Photonics GmbH',
+                title='Software Engineer',
+                url='https://boreal-photonics.invalid/jobs/2',
+                domain='boreal-photonics.invalid',
+                app_email='careers@boreal-photonics.invalid',
+            )
+            profile = session.get(UserProfile, self.profile_id)
+            from hiring_scraper.app.job_search import _profile_index_version
+            from hiring_scraper.app.match_compute import current_score_version
+            profile.match_index_version = _profile_index_version(profile)
+            session.add(ProfileJobMatch(
+                profile_id=self.profile_id,
+                job_id=job2.id,
+                match_score=75,
+                match_tier='recommended',
+                match_uncertain=False,
+                score_version=current_score_version(),
+            ))
+            session.flush()
+            before = auto_apply.check_eligibility(session, profile, job2, settings, mode='live')
+            self.assertFalse(before.eligible)
+            self.assertIn(before.reason, ('company_active_radius', 'company_active_ledger'))
+            ledger_id, job2_id = ledger.id, job2.id
+
+        # Bounce arrives via DSN multipart/report!
+        dsn_raw = _build_dsn_bounce_eml(
+            failed_recipient='bad-address@boreal-photonics.invalid',
+            original_message_id='<sent-boreal-1@fictional-mailbox.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [parse_email_bytes(dsn_raw, uid=1)])
+            self.assertEqual(len(stored), 1)
+            self.assertEqual(stored[0].kind, 'bounce')
+            self.assertEqual(stored[0].auto_application_id, ledger_id)
+            self.assertTrue(stored[0].applied)
+
+            ledger = session.get(AutoApplication, ledger_id)
+            self.assertEqual(ledger.state, 'needs_manual')
+            self.assertEqual(ledger.reason, 'bounced')
+
+            # Company no longer counts as active -> second role is now eligible!
+            profile = session.get(UserProfile, self.profile_id)
+            settings = auto_apply.get_or_create_settings(session)
+            job2 = session.get(Job, job2_id)
+            after = auto_apply.check_eligibility(session, profile, job2, settings, mode='live')
+            self.assertTrue(after.eligible, f'Expected eligible after bounce, got {after.reason}')
+
+    def test_sheet_only_row_records_suggestion_without_changing_sheet(self):
+        with self.factory.begin() as session:
+            ext = ExternalApplication(
+                row_key='sheet-row-key-1',
+                title='Robotics Systems Engineer',
+                company='Alba Dynamics GmbH',
+                company_keys=company_keys('Alba Dynamics GmbH'),
+                status='applied',
+                link='https://alba-dynamics.invalid/careers/robotics',
+                normalized_url='https://alba-dynamics.invalid/careers/robotics',
+                matched_job_id=None,
+            )
+            session.add(ext)
+            session.flush()
+            ext_id = ext.id
+
+        raw = _build_eml(
+            from_addr='hr@alba-dynamics.invalid',
+            subject='Einladung zum Vorstellungsgespräch',
+            body_text='Wir laden Sie herzlich zum Kennenlerngespräch bei Alba Dynamics ein.',
+            message_id='<alba-int@alba-dynamics.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [parse_email_bytes(raw, uid=1)])
+            self.assertEqual(len(stored), 1)
+            self.assertEqual(stored[0].external_application_id, ext_id)
+            self.assertIsNone(stored[0].job_id)
+            self.assertFalse(stored[0].applied)
+            self.assertEqual(auto_apply_inbox.suggested_status_for_email(stored[0]), 'interview')
+
+            # External sheet row stays read-only ('applied').
+            ext_after = session.get(ExternalApplication, ext_id)
+            self.assertEqual(ext_after.status, 'applied')
+
+    def test_worker_poll_uid_resume_uidvalidity_reset_and_error_handling(self):
+        env = {
+            'RADIUS_APPLY_IMAP_HOST': 'imap.fictional.invalid',
+            'RADIUS_APPLY_IMAP_USER': 'apply@fictional.invalid',
+            'RADIUS_APPLY_IMAP_PASSWORD': 'top-secret-password-999',
+        }
+        msg1 = _build_eml(
+            from_addr='hr@nordstern.invalid',
+            subject='Eingangsbestätigung',
+            body_text='Wir haben Ihre Bewerbung erhalten.',
+            message_id='<worker-msg-1@nordstern.invalid>',
+        )
+        msg2 = _build_eml(
+            from_addr='hr@nordstern.invalid',
+            subject='Einladung zum Vorstellungsgespräch',
+            body_text='Wir möchten einen Termin vereinbaren.',
+            message_id='<worker-msg-2@nordstern.invalid>',
+        )
+
+        # 1. Auth error records scrubbed last_error and never crashes worker loop.
+        def failing_imap(_cfg):
+            raise RuntimeError('LOGIN failed for apply@fictional.invalid password=top-secret-password-999')
+
+        with patch.dict(os.environ, env, clear=True):
+            auto_apply_worker.run_cycle({'reconciled': True}, session_factory=self.factory, imap_factory=failing_imap)
+
+        with self.factory() as session:
+            st = session.get(AutoApplyInboxState, 1)
+            self.assertIsNotNone(st)
+            self.assertIn(st.last_error, IMAP_ERROR_CATEGORIES)
+            self.assertNotIn('top-secret-password-999', st.last_error)
+            self.assertIsNone(st.last_poll_at)
+
+        # 2. Retry when due (rewind last_attempt_at > 5 min) succeeds, advances UID.
+        with self.factory.begin() as session:
+            st = session.get(AutoApplyInboxState, 1)
+            st.last_attempt_at = utcnow() - timedelta(minutes=6)
+
+        fake1 = FakeReadOnlyImap(uidvalidity=500, messages_by_uid={10: msg1})
+        with patch.dict(os.environ, env, clear=True):
+            auto_apply_worker.run_cycle({'reconciled': True}, session_factory=self.factory, imap_factory=lambda _c: fake1)
+
+        with self.factory() as session:
+            st = session.get(AutoApplyInboxState, 1)
+            self.assertIsNone(st.last_error)
+            self.assertIsNotNone(st.last_poll_at)
+            self.assertEqual(st.uidvalidity, 500)
+            self.assertEqual(st.last_uid, 10)
+            self.assertEqual(session.query(ApplicationEmail).count(), 1)
+
+        # 3. Within 5 minutes -> poll_inbox_if_due skips without connecting!
+        called = []
+        with patch.dict(os.environ, env, clear=True):
+            auto_apply_worker.run_cycle(
+                {'reconciled': True},
+                session_factory=self.factory,
+                imap_factory=lambda _c: called.append(1),
+            )
+        self.assertEqual(called, [])
+
+        # 4. UIDVALIDITY reset (500 -> 600) rescans 30 days, deduplicates msg1, ingests msg2.
+        with self.factory.begin() as session:
+            st = session.get(AutoApplyInboxState, 1)
+            st.last_attempt_at = utcnow() - timedelta(minutes=6)
+
+        fake2 = FakeReadOnlyImap(uidvalidity=600, messages_by_uid={1: msg1, 2: msg2})
+        with patch.dict(os.environ, env, clear=True):
+            auto_apply_worker.run_cycle({'reconciled': True}, session_factory=self.factory, imap_factory=lambda _c: fake2)
+
+        with self.factory() as session:
+            st = session.get(AutoApplyInboxState, 1)
+            self.assertEqual(st.uidvalidity, 600)
+            self.assertEqual(st.last_uid, 2)
+            # msg1 was not duplicated; msg2 was added -> total 2.
+            self.assertEqual(session.query(ApplicationEmail).count(), 2)
+
+    def test_api_inbox_filters_review_assign_reclassify_ignore_timeline_and_focus(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='Vega Mobility GmbH',
+                title='Python Backend Developer',
+                url='https://vega-mobility.invalid/jobs/1',
+                domain='vega-mobility.invalid',
+                app_email='jobs@vega-mobility.invalid',
+                stage='automated_application',
+            )
+            ledger = self._create_sent_ledger(
+                session, job,
+                company_name='Vega Mobility GmbH',
+                target='jobs@vega-mobility.invalid',
+                message_id='<sent-vega-1@fictional-mailbox.invalid>',
+            )
+            job_id, ledger_id = job.id, ledger.id
+
+        # Ingest 3 emails:
+        # 1) matched ack (timeline)
+        # 2) matched offer (action_needed, Today's focus)
+        # 3) unmatched ambiguous email (unmatched + needs_review)
+        raw_ack = _build_eml(
+            from_addr='jobs@vega-mobility.invalid',
+            subject='Eingangsbestätigung',
+            body_text='Vielen Dank für Ihre Bewerbung.',
+            message_id='<vega-ack@vega-mobility.invalid>',
+            in_reply_to='<sent-vega-1@fictional-mailbox.invalid>',
+        )
+        raw_offer = _build_eml(
+            from_addr='jobs@vega-mobility.invalid',
+            subject='Vertragsangebot',
+            body_text='Wir freuen uns sehr, Ihnen das Vertragsangebot für Python Backend Developer zu senden.',
+            message_id='<vega-offer@vega-mobility.invalid>',
+            in_reply_to='<sent-vega-1@fictional-mailbox.invalid>',
+        )
+        raw_unmatched = _build_eml(
+            from_addr='someone@unknown-sender.invalid',
+            subject='Quick question',
+            body_text='Could you please send your salary expectations?',
+            message_id='<unknown-req@unknown-sender.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [
+                parse_email_bytes(raw_ack, uid=1),
+                parse_email_bytes(raw_offer, uid=2),
+                parse_email_bytes(raw_unmatched, uid=3),
+            ])
+            offer_email_id = stored[1].id
+            unmatched_email_id = stored[2].id
+
+        def override_session():
+            with self.factory() as session:
+                yield session
+
+        api.app.dependency_overrides[get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+
+        env = {
+            'RADIUS_APPLY_IMAP_HOST': 'imap.fictional.invalid',
+            'RADIUS_APPLY_IMAP_USER': 'secret-user@fictional.invalid',
+            'RADIUS_APPLY_IMAP_PASSWORD': 'secret-password-xyz',
+        }
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(auto_apply_api, 'SessionLocal', self.factory):
+            client = TestClient(api.app)
+
+            # 1. Status endpoint reports inbox status without leaking credentials.
+            res = client.get('/api/v1/auto-apply')
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertTrue(body['inbox']['configured'])
+            self.assertEqual(body['inbox']['folder'], 'INBOX')
+            self.assertEqual(body['inbox']['counts']['unmatched'], 1)
+            self.assertEqual(body['inbox']['counts']['action_needed'], 1)
+            self.assertNotIn('secret-user', res.text)
+            self.assertNotIn('secret-password-xyz', res.text)
+            self.assertNotIn('imap.fictional.invalid', res.text)
+
+            # 2. Filters on GET /api/v1/auto-apply/inbox
+            self.assertEqual(client.get('/api/v1/auto-apply/inbox?filter=unmatched').json()['total'], 1)
+            self.assertEqual(client.get('/api/v1/auto-apply/inbox?filter=needs_review').json()['total'], 1)
+            act = client.get('/api/v1/auto-apply/inbox?filter=action_needed').json()
+            self.assertEqual(act['total'], 1)
+            self.assertEqual(act['items'][0]['id'], offer_email_id)
+
+            # 3. Activity list includes application mail timeline!
+            apps = client.get('/api/v1/auto-apply/applications').json()
+            self.assertEqual(len(apps['items']), 1)
+            self.assertEqual(len(apps['items'][0]['emails']), 2)
+            self.assertEqual([e['kind'] for e in apps['items'][0]['emails']], ['acknowledgement', 'offer'])
+
+            # 4. Today's focus surfaces the offer as Action needed.
+            foc = client.get(f'/api/v1/profiles/{self.profile_id}/focus').json()
+            self.assertEqual(len(foc['inbox_alerts']), 1)
+            self.assertEqual(foc['inbox_alerts'][0]['badge'], 'Action needed')
+            self.assertEqual(foc['inbox_alerts'][0]['kind'], 'offer')
+
+            # 5. Targets endpoint returns assignable applications.
+            targets = client.get('/api/v1/auto-apply/inbox/targets').json()['items']
+            self.assertTrue(any(t['auto_application_id'] == ledger_id for t in targets))
+
+            # 6. Assign + reclassify unmatched email as interview -> updates stage!
+            upd = client.post(f'/api/v1/auto-apply/inbox/{unmatched_email_id}', json={
+                'kind': 'interview',
+                'application': {'auto_application_id': ledger_id},
+            })
+            self.assertEqual(upd.status_code, 200)
+            upd_body = upd.json()
+            self.assertEqual(upd_body['kind'], 'interview')
+            self.assertEqual(upd_body['job_id'], job_id)
+            self.assertEqual(upd_body['resolved_by'], 'user')
+            self.assertEqual(upd_body['application_stage'], 'interview')
+            self.assertTrue(upd_body['can_undo'])
+
+            # 7. Undo reverts back to automated_application.
+            undone = client.post(f'/api/v1/auto-apply/inbox/{unmatched_email_id}', json={'undo': True})
+            self.assertEqual(undone.status_code, 200)
+            self.assertEqual(undone.json()['application_stage'], 'automated_application')
+            self.assertFalse(undone.json()['can_undo'])
+
+            # 8. Ignore removes offer from action_needed & Today's focus.
+            # Note: undo already suppressed unmatched_email_id's focus/action_needed alert!
+            ign = client.post(f'/api/v1/auto-apply/inbox/{offer_email_id}', json={'ignore': True})
+            self.assertEqual(ign.status_code, 200)
+            self.assertTrue(ign.json()['ignored'])
+            self.assertEqual(client.get('/api/v1/auto-apply/inbox?filter=action_needed').json()['total'], 0)
+            self.assertEqual(client.get(f'/api/v1/profiles/{self.profile_id}/focus').json()['inbox_alerts'], [])
+
+    def test_form_channel_confirmation_stores_message_id_for_later_reply_chain(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='FormConfirm AG',
+                title='Platform Engineer',
+                url='https://careers.formconfirm.invalid/jobs/42',
+                domain='formconfirm.invalid',
+                stage='automated_application',
+                auto_created=True,
+            )
+            now = utcnow()
+            ledger = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job.id,
+                vacancy_key=f'job:{job.id}',
+                company_keys=company_keys('FormConfirm AG'),
+                channel='form',
+                target='https://careers.formconfirm.invalid/jobs/42',
+                mode='live',
+                state='sent',
+                send_attempted=True,
+                message_id=None,
+                sent_at=now,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(ledger)
+            session.flush()
+            ledger_id, job_id = ledger.id, job.id
+
+        # 1. Confirmation email arrives from employer domain -> matched to form ledger & stores Message-ID!
+        ack_raw = _build_eml(
+            from_addr='no-reply@formconfirm.invalid',
+            subject='Thank you for applying - Platform Engineer',
+            body_text='Thank you for applying to FormConfirm AG. We received your application.',
+            message_id='<form-ack-42@formconfirm.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [parse_email_bytes(ack_raw, uid=1)])
+            self.assertEqual(len(stored), 1)
+            self.assertEqual(stored[0].kind, 'acknowledgement')
+            self.assertEqual(stored[0].auto_application_id, ledger_id)
+            ledger = session.get(AutoApplication, ledger_id)
+            self.assertEqual(ledger.message_id, '<form-ack-42@formconfirm.invalid>')
+
+        # 2. Later interview reply from an unrelated recruiter domain referencing the confirmation Message-ID
+        #    matches via Step 1 reply chain!
+        followup_raw = _build_eml(
+            from_addr='hiring@external-recruiter.invalid',
+            subject='Re: Thank you for applying',
+            body_text='We would like to invite you to an interview next week.',
+            message_id='<followup-42@external-recruiter.invalid>',
+            in_reply_to='<form-ack-42@formconfirm.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [parse_email_bytes(followup_raw, uid=2)])
+            self.assertEqual(len(stored), 1)
+            self.assertEqual(stored[0].auto_application_id, ledger_id)
+            self.assertEqual(stored[0].job_id, job_id)
+            self.assertEqual(stored[0].kind, 'interview')
+            app = session.scalar(select(JobApplication).where(JobApplication.job_id == job_id))
+            self.assertEqual(app.status, 'interview')
+
+    def test_rejection_unblocks_company_while_bounce_preserves_send_attempted_and_explicit_decisions(self):
+        from hiring_scraper.app.job_search import _profile_index_version
+        from hiring_scraper.app.match_compute import current_score_version
+
+        with self.factory.begin() as session:
+            settings = auto_apply.get_or_create_settings(session)
+            settings.enabled = True
+            settings.mode = 'live'
+            profile = session.get(UserProfile, self.profile_id)
+            profile.match_index_version = _profile_index_version(profile)
+
+            _c1, job1 = self._create_company_and_job(
+                session,
+                company_name='Helios Systems GmbH',
+                title='Systems Engineer',
+                url='https://helios-systems.invalid/jobs/1',
+                domain='helios-systems.invalid',
+                stage='automated_application',
+                auto_created=True,
+            )
+            ledger1 = self._create_sent_ledger(
+                session, job1,
+                company_name='Helios Systems GmbH',
+                target='jobs@helios-systems.invalid',
+                message_id='<sent-helios-1@fictional-mailbox.invalid>',
+            )
+            ledger1.send_attempted = True
+
+            _c2, job2 = self._create_company_and_job(
+                session,
+                company_name='Helios Systems GmbH',
+                title='Product Manager',
+                url='https://helios-systems.invalid/jobs/2',
+                domain='helios-systems.invalid',
+            )
+            session.add(ProfileJobMatch(
+                profile_id=self.profile_id, job_id=job2.id,
+                match_score=75, match_tier='recommended', match_uncertain=False,
+                score_version=current_score_version(),
+            ))
+
+            # Explicit user-set automated_application for bounce protection test
+            _c3, job3 = self._create_company_and_job(
+                session,
+                company_name='ExplicitBounce GmbH',
+                title='Engineer',
+                url='https://explicitbounce.invalid/jobs/1',
+                domain='explicitbounce.invalid',
+                stage='automated_application',
+                auto_created=False,
+            )
+            ledger3 = self._create_sent_ledger(
+                session, job3,
+                company_name='ExplicitBounce GmbH',
+                target='bad@explicitbounce.invalid',
+                message_id='<sent-explicit-3@fictional-mailbox.invalid>',
+            )
+            ledger3.send_attempted = True
+            session.flush()
+            job1_id, job2_id, job3_id, ledger3_id = job1.id, job2.id, job3.id, ledger3.id
+
+        # Rejection arrives for job1 -> stage becomes rejected -> job2 at Helios is now UNBLOCKED (Item 14)!
+        rej_raw = _build_eml(
+            from_addr='recruiting@helios-systems.invalid',
+            subject='Ihre Bewerbung als Systems Engineer',
+            body_text='Leider können wir Ihre Bewerbung nicht berücksichtigen.',
+            message_id='<rej-helios-1@helios-systems.invalid>',
+            in_reply_to='<sent-helios-1@fictional-mailbox.invalid>',
+        )
+        # Bounce arrives for job3 -> ledger3 becomes needs_manual with send_attempted=True,
+        # and explicit user JobApplication (auto_created=False) is NOT overwritten back to 'new'!
+        dsn_raw = _build_dsn_bounce_eml(
+            failed_recipient='bad@explicitbounce.invalid',
+            original_message_id='<sent-explicit-3@fictional-mailbox.invalid>',
+        )
+        with self.factory.begin() as session:
+            self._ingest(session, [
+                parse_email_bytes(rej_raw, uid=1),
+                parse_email_bytes(dsn_raw, uid=2),
+            ])
+            profile = session.get(UserProfile, self.profile_id)
+            settings = auto_apply.get_or_create_settings(session)
+            j2 = session.get(Job, job2_id)
+            self.assertTrue(auto_apply.check_eligibility(session, profile, j2, settings, mode='live').eligible)
+
+            # Bounce preserved send_attempted=True and did NOT clobber explicit user stage!
+            l3 = session.get(AutoApplication, ledger3_id)
+            self.assertEqual(l3.state, 'needs_manual')
+            self.assertTrue(l3.send_attempted)
+            app3 = session.scalar(select(JobApplication).where(JobApplication.job_id == job3_id))
+            self.assertEqual(app3.status, 'automated_application')
+            self.assertFalse(app3.auto_created)
+
+    # --- Review round-2 regression tests (Items 1–14) -----------------------------
+
+    def test_item1_imap_error_with_escaped_password_stored_and_returned_as_category_only(self):
+        env = {
+            'RADIUS_APPLY_IMAP_HOST': 'imap.fictional.invalid',
+            'RADIUS_APPLY_IMAP_USER': 'apply@fictional.invalid',
+            'RADIUS_APPLY_IMAP_PASSWORD': 'my"secret\\pass',
+        }
+
+        class AuthFailImap(FakeReadOnlyImap):
+            def login(self, _user, _password):
+                raise imaplib.IMAP4.error(b'NO [AUTHENTICATIONFAILED] Bad credentials for "my\\"secret\\\\pass"')
+
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(ImapPollError) as ctx:
+                auto_apply_inbox.poll_inbox_once(
+                    session_factory=self.factory,
+                    imap_factory=lambda _c: AuthFailImap(uidvalidity=1, messages_by_uid={}),
+                )
+            self.assertEqual(ctx.exception.category, 'auth_failed')
+            self.assertEqual(str(ctx.exception), 'auth_failed')
+
+        with self.factory() as session:
+            st = session.get(AutoApplyInboxState, 1)
+            self.assertIsNotNone(st)
+            self.assertEqual(st.last_error, 'auth_failed')
+            self.assertNotIn('secret', st.last_error)
+
+        def override_session():
+            with self.factory() as session:
+                yield session
+
+        api.app.dependency_overrides[get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(auto_apply_api, 'SessionLocal', self.factory):
+            client = TestClient(api.app)
+            res = client.get('/api/v1/auto-apply')
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()['inbox']['last_error'], 'auth_failed')
+            self.assertNotIn('secret', res.text)
+            self.assertNotIn('AUTHENTICATIONFAILED', res.text)
+
+    def test_item2_delay_dsn_mismatched_5xx_dsn_and_exact_bounce_preserves_daily_limit(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='DsnExact GmbH',
+                title='Backend Engineer',
+                url='https://dsnexact.invalid/jobs/1',
+                domain='dsnexact.invalid',
+                app_email='jobs@dsnexact.invalid',
+                stage='automated_application',
+                auto_created=True,
+            )
+            ledger = self._create_sent_ledger(
+                session, job,
+                company_name='DsnExact GmbH',
+                target='jobs@dsnexact.invalid',
+                message_id='<sent-dsn-1@fictional-mailbox.invalid>',
+            )
+            ledger_id = ledger.id
+            before_count = auto_apply.live_sends_today(session, self.profile_id)
+            self.assertEqual(before_count, 1)
+
+        # 1. Delay DSN (4.4.1 / Action: delayed) -> delivery_delay, NO effect!
+        delay_dsn = _build_dsn_bounce_eml(
+            failed_recipient='jobs@dsnexact.invalid',
+            original_message_id='<sent-dsn-1@fictional-mailbox.invalid>',
+            message_id='<dsn-delay-1@mail.fictional.invalid>',
+            action='delayed',
+            status='4.4.1',
+        )
+        # 2. 5.x.x DSN for a DIFFERENT Message-ID -> NO effect!
+        wrong_mid_dsn = _build_dsn_bounce_eml(
+            failed_recipient='jobs@dsnexact.invalid',
+            original_message_id='<sent-other-999@fictional-mailbox.invalid>',
+            message_id='<dsn-wrong-mid@mail.fictional.invalid>',
+            action='failed',
+            status='5.1.1',
+        )
+        # 3. 5.x.x DSN for a DIFFERENT recipient -> NO effect!
+        wrong_rcpt_dsn = _build_dsn_bounce_eml(
+            failed_recipient='someone-else@dsnexact.invalid',
+            original_message_id='<sent-dsn-1@fictional-mailbox.invalid>',
+            message_id='<dsn-wrong-rcpt@mail.fictional.invalid>',
+            action='failed',
+            status='5.1.1',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [
+                parse_email_bytes(delay_dsn, uid=1),
+                parse_email_bytes(wrong_mid_dsn, uid=2),
+                parse_email_bytes(wrong_rcpt_dsn, uid=3),
+            ])
+            self.assertEqual(stored[0].kind, 'delivery_delay')
+            self.assertFalse(stored[0].applied)
+            self.assertEqual(stored[1].kind, 'other')
+            self.assertFalse(stored[1].applied)
+            self.assertEqual(stored[2].kind, 'other')
+            self.assertFalse(stored[2].applied)
+
+            l_mid = session.get(AutoApplication, ledger_id)
+            self.assertEqual(l_mid.state, 'sent')
+
+        # 4. Exact 5.x.x bounce (case-insensitive Final-Recipient + matching Message-ID) -> needs_manual, daily limit UNCHANGED!
+        exact_dsn = _build_dsn_bounce_eml(
+            failed_recipient='JOBS@DsnExact.Invalid',
+            original_message_id='<sent-dsn-1@fictional-mailbox.invalid>',
+            message_id='<dsn-exact-1@mail.fictional.invalid>',
+            action='failed',
+            status='5.1.1',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [parse_email_bytes(exact_dsn, uid=4)])
+            self.assertEqual(stored[0].kind, 'bounce')
+            self.assertTrue(stored[0].applied)
+            l_after = session.get(AutoApplication, ledger_id)
+            self.assertEqual(l_after.state, 'needs_manual')
+            self.assertEqual(l_after.reason, 'bounced')
+            self.assertTrue(l_after.send_attempted)
+            after_count = auto_apply.live_sends_today(session, self.profile_id)
+            self.assertEqual(after_count, before_count)
+
+    def test_item3_no_store_headers_and_snippet_expiry_in_cleanup(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='NoStore GmbH',
+                title='Backend Engineer',
+                url='https://nostore.invalid/jobs/1',
+                domain='nostore.invalid',
+                stage='automated_application',
+            )
+            now = utcnow()
+            old_mail = ApplicationEmail(
+                message_id='<old-snippet@nostore.invalid>',
+                from_address='hr@nostore.invalid',
+                from_domain='nostore.invalid',
+                subject='Old acknowledgement',
+                received_at=now - timedelta(days=181),
+                snippet='Private mailbox text older than 180 days.',
+                kind='acknowledgement',
+                confidence=0.9,
+                match_strength='strong',
+                job_id=job.id,
+            )
+            recent_mail = ApplicationEmail(
+                message_id='<recent-snippet@nostore.invalid>',
+                from_address='hr@nostore.invalid',
+                from_domain='nostore.invalid',
+                subject='Recent acknowledgement',
+                received_at=now - timedelta(days=30),
+                snippet='Recent snippet still retained.',
+                kind='acknowledgement',
+                confidence=0.9,
+                match_strength='strong',
+                job_id=job.id,
+            )
+            session.add_all([old_mail, recent_mail])
+            session.flush()
+            old_id, recent_id = old_mail.id, recent_mail.id
+
+        # 1. Verify Cache-Control: no-store on all endpoints carrying mailbox data.
+        def override_session():
+            with self.factory() as session:
+                yield session
+
+        api.app.dependency_overrides[get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+        with patch.object(auto_apply_api, 'SessionLocal', self.factory):
+            client = TestClient(api.app)
+            for path in (
+                '/api/v1/auto-apply',
+                '/api/v1/auto-apply/applications',
+                '/api/v1/auto-apply/external',
+                '/api/v1/auto-apply/inbox',
+                '/api/v1/auto-apply/inbox/targets',
+                f'/api/v1/profiles/{self.profile_id}/focus',
+            ):
+                resp = client.get(path)
+                self.assertEqual(resp.status_code, 200, path)
+                self.assertEqual(resp.headers.get('cache-control'), 'no-store', f'Missing no-store on {path}')
+            post_resp = client.post(f'/api/v1/auto-apply/inbox/{recent_id}', json={'ignore': False})
+            self.assertEqual(post_resp.status_code, 200)
+            self.assertEqual(post_resp.headers.get('cache-control'), 'no-store')
+
+        # 2. Verify cleanup clears >180-day snippets while keeping metadata and recent snippets.
+        cleanup.reset_cursors()
+        with patch.object(cleanup, 'SessionLocal', self.factory):
+            counts = cleanup.cleanup_once(now=now)
+        self.assertEqual(counts['application_email_snippets'], 1)
+        with self.factory() as session:
+            old_row = session.get(ApplicationEmail, old_id)
+            recent_row = session.get(ApplicationEmail, recent_id)
+            self.assertEqual(old_row.snippet, '')
+            self.assertEqual(old_row.subject, 'Old acknowledgement')
+            self.assertEqual(old_row.from_address, 'hr@nostore.invalid')
+            self.assertEqual(recent_row.snippet, 'Recent snippet still retained.')
+
+    def test_item4_forwarded_rfc822_attachment_with_no_inline_text_yields_empty_snippet(self):
+        boundary = '==FWD-BOUNDARY=='
+        raw = (
+            'From: colleague@fictional.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Fwd: Message\r\n'
+            'Message-ID: <fwd-only-1@fictional.invalid>\r\n'
+            'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+            'MIME-Version: 1.0\r\n'
+            f'Content-Type: multipart/mixed; boundary="{boundary}"\r\n'
+            '\r\n'
+            f'--{boundary}\r\n'
+            'Content-Type: message/rfc822\r\n'
+            'Content-Disposition: attachment; filename="forwarded.eml"\r\n'
+            '\r\n'
+            'From: hr@nordstern.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Interview invitation\r\n'
+            'Content-Type: text/plain; charset="utf-8"\r\n'
+            '\r\n'
+            'We would like to invite you to an interview! SECRET_FORWARDED_BODY\r\n'
+            f'--{boundary}--\r\n'
+        ).encode('utf-8')
+
+        parsed = parse_email_bytes(raw)
+        self.assertEqual(parsed.snippet, '')
+        self.assertNotIn('SECRET_FORWARDED_BODY', parsed.snippet)
+        self.assertNotIn('SECRET_FORWARDED_BODY', parsed.classify_body)
+        self.assertNotIn('SECRET_FORWARDED_BODY', parsed.match_body)
+        kind, conf = classify_email(parsed)
+        self.assertEqual((kind, conf), ('other', 0.3))
+
+    def test_item5_no_effect_mails_ats_review_only_and_conflicting_references(self):
+        with self.factory.begin() as session:
+            _c1, job1 = self._create_company_and_job(
+                session,
+                company_name='AlphaGrid GmbH',
+                title='Systems Engineer',
+                url='https://alphagrid.invalid/jobs/1',
+                domain='alphagrid.invalid',
+                stage='automated_application',
+            )
+            ledger1 = self._create_sent_ledger(
+                session, job1,
+                company_name='AlphaGrid GmbH',
+                target='jobs@alphagrid.invalid',
+                message_id='<sent-alpha-1@fictional-mailbox.invalid>',
+            )
+            _c2, job2 = self._create_company_and_job(
+                session,
+                company_name='BetaGrid GmbH',
+                title='Platform Engineer',
+                url='https://betagrid.invalid/jobs/2',
+                domain='betagrid.invalid',
+                stage='automated_application',
+            )
+            self._create_sent_ledger(
+                session, job2,
+                company_name='BetaGrid GmbH',
+                target='jobs@betagrid.invalid',
+                message_id='<sent-beta-2@fictional-mailbox.invalid>',
+            )
+            job1_id, job2_id = job1.id, job2.id
+
+        mails = [
+            # 1. Job-board alert -> no effect
+            _build_eml(
+                from_addr='alerts@stepstone.de',
+                subject='New jobs at AlphaGrid',
+                body_text='We would like to invite you to an interview at AlphaGrid.',
+                message_id='<item5-board@stepstone.de>',
+            ),
+            # 2. Generic Gmail sender -> no automatic effect (weak review only)
+            _build_eml(
+                from_addr='recruiter@gmail.com',
+                subject='AlphaGrid interview',
+                body_text='We would like to invite you to an interview at AlphaGrid.',
+                message_id='<item5-gmail@gmail.com>',
+            ),
+            # 3. List-Id header -> classified other (0.3), no effect
+            _build_eml(
+                from_addr='hr@alphagrid.invalid',
+                subject='Interview invitation',
+                body_text='We would like to invite you to an interview.',
+                message_id='<item5-list@alphagrid.invalid>',
+                extra_headers={'List-Id': '<careers.alphagrid.invalid>'},
+            ),
+            # 4. Out-of-office subject -> classified other (0.3), no effect
+            _build_eml(
+                from_addr='hr@alphagrid.invalid',
+                subject='Abwesenheitsnotiz: Re: Bewerbung',
+                body_text='Ich bin im Urlaub. Wir möchten Sie gerne einladen sobald ich zurück bin.',
+                message_id='<item5-ooo@alphagrid.invalid>',
+            ),
+            # 5. Own-From mail -> classified other (0.3), no effect
+            _build_eml(
+                from_addr='applicant@fictional-mailbox.invalid',
+                subject='Re: Interview at AlphaGrid',
+                body_text='We would like to invite you to an interview.',
+                message_id='<item5-own@fictional-mailbox.invalid>',
+                in_reply_to='<sent-alpha-1@fictional-mailbox.invalid>',
+            ),
+            # 6. References pointing at TWO ledger rows -> conflict, review only, no effect
+            _build_eml(
+                from_addr='recruiter@external.invalid',
+                subject='Re: Applications',
+                body_text='We would like to invite you to an interview.',
+                message_id='<item5-conflict@external.invalid>',
+                references='<sent-alpha-1@fictional-mailbox.invalid> <sent-beta-2@fictional-mailbox.invalid>',
+            ),
+        ]
+
+        with patch.dict(os.environ, {'RADIUS_APPLY_FROM': 'applicant@fictional-mailbox.invalid'}):
+            with self.factory.begin() as session:
+                stored = self._ingest(
+                    session,
+                    [parse_email_bytes(m, uid=idx + 1) for idx, m in enumerate(mails)],
+                )
+                self.assertEqual(len(stored), 6)
+                for row in stored:
+                    self.assertFalse(row.applied, f'Expected no automatic effect for {row.message_id}')
+
+                # List-Id, OOO, Own-From are all classified ('other', 0.3)
+                self.assertEqual((stored[2].kind, stored[2].confidence), ('other', 0.3))
+                self.assertEqual((stored[3].kind, stored[3].confidence), ('other', 0.3))
+                self.assertEqual((stored[4].kind, stored[4].confidence), ('other', 0.3))
+                # Gmail sender is weak (review only)
+                self.assertEqual(stored[1].match_strength, 'weak')
+                # References conflict is flagged for review and unmatched
+                self.assertEqual(stored[5].needs_review_reason, 'reference_conflict')
+                self.assertIsNone(stored[5].auto_application_id)
+
+                # Neither job's stage changed!
+                self.assertEqual(
+                    session.scalar(select(JobApplication.status).where(JobApplication.job_id == job1_id)),
+                    'automated_application',
+                )
+                self.assertEqual(
+                    session.scalar(select(JobApplication.status).where(JobApplication.job_id == job2_id)),
+                    'automated_application',
+                )
+
+    def test_item6_classification_guards_quote_stripping_and_method_cancel(self):
+        # 1. "selected candidates will be invited" -> NOT interview/rejection
+        raw_selected = _build_eml(
+            from_addr='hr@nordstern.invalid',
+            subject='Your application',
+            body_text='Thank you for applying. Selected candidates will be invited to an interview next month.',
+            message_id='<guard-1@nordstern.invalid>',
+        )
+        kind1, _ = classify_email(parse_email_bytes(raw_selected))
+        self.assertNotIn(kind1, ('interview', 'rejection'))
+
+        # 2. "we are unable to schedule an interview" -> NOT interview/rejection
+        raw_unable = _build_eml(
+            from_addr='hr@nordstern.invalid',
+            subject='Update on your application',
+            body_text='We are unable to schedule an interview at this time.',
+            message_id='<guard-2@nordstern.invalid>',
+        )
+        kind2, _ = classify_email(parse_email_bytes(raw_unable))
+        self.assertNotIn(kind2, ('interview', 'rejection'))
+
+        # 3. Quoted old rejection under a new acknowledgement -> acknowledgement (NOT rejection)
+        raw_quoted = _build_eml(
+            from_addr='hr@nordstern.invalid',
+            subject='Re: Your new application',
+            body_text=(
+                'Thank you for applying! We received your application for the new role.\n\n'
+                'On Mon, 01 Dec 2026 at 10:00 HR <hr@nordstern.invalid> wrote:\n'
+                '> Unfortunately we are not moving forward with your previous application.\n'
+                '> We decided to pursue other candidates.\n'
+            ),
+            message_id='<guard-3@nordstern.invalid>',
+        )
+        parsed_quoted = parse_email_bytes(raw_quoted)
+        self.assertNotIn('other candidates', parsed_quoted.classify_body)
+        kind3, conf3 = classify_email(parsed_quoted)
+        self.assertEqual((kind3, conf3), ('acknowledgement', 0.9))
+
+        # 4. METHOD:CANCEL -> other (0.3)
+        raw_cancel = _build_eml(
+            from_addr='hr@nordstern.invalid',
+            subject='Canceled: Interview invitation',
+            body_text='We would like to invite you to an interview (canceled).',
+            calendar_ics='BEGIN:VCALENDAR\nVERSION:2.0\nMETHOD:CANCEL\nBEGIN:VEVENT\nSUMMARY:Interview\nEND:VEVENT\nEND:VCALENDAR',
+            calendar_method='CANCEL',
+            message_id='<guard-4@nordstern.invalid>',
+        )
+        kind4, conf4 = classify_email(parse_email_bytes(raw_cancel))
+        self.assertEqual((kind4, conf4), ('other', 0.3))
+
+        # 5. Conditional offer guard -> NOT offer
+        raw_cond_offer = _build_eml(
+            from_addr='hr@nordstern.invalid',
+            subject='Next steps',
+            body_text='If your profile matches our needs, we would be pleased to extend an offer letter.',
+            message_id='<guard-5@nordstern.invalid>',
+        )
+        kind5, _ = classify_email(parse_email_bytes(raw_cond_offer))
+        self.assertNotEqual(kind5, 'offer')
+
+        # 6. German header-block quote stripping
+        stripped = strip_quoted_history(
+            'Vielen Dank für Ihre Bewerbung.\n\n'
+            'Von: HR <hr@example.invalid>\n'
+            'Gesendet: Montag, 7. Dezember 2026 09:00\n'
+            'Leider müssen wir Ihnen absagen.'
+        )
+        self.assertIn('Vielen Dank', stripped)
+        self.assertNotIn('absagen', stripped)
+
+    def test_item7_stage_reread_under_lock_and_refuse_auto_interview_from_open(self):
+        with self.factory.begin() as session:
+            _c1, job_open = self._create_company_and_job(
+                session,
+                company_name='OpenOnly GmbH',
+                title='Backend Engineer',
+                url='https://openonly.invalid/jobs/1',
+                domain='openonly.invalid',
+                stage='open',
+            )
+            _c2, job_race = self._create_company_and_job(
+                session,
+                company_name='RaceSafe GmbH',
+                title='Systems Engineer',
+                url='https://racesafe.invalid/jobs/1',
+                domain='racesafe.invalid',
+                stage='automated_application',
+            )
+            self._create_sent_ledger(
+                session, job_race,
+                company_name='RaceSafe GmbH',
+                target='jobs@racesafe.invalid',
+                message_id='<sent-race-1@fictional-mailbox.invalid>',
+            )
+            job_open_id, job_race_id = job_open.id, job_race.id
+
+        # 1. Automatic interview from 'open' -> REFUSED!
+        raw_open = _build_eml(
+            from_addr='hr@openonly.invalid',
+            subject='Interview invitation',
+            body_text='We would like to invite you to an interview next week.',
+            message_id='<open-int@openonly.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [parse_email_bytes(raw_open, uid=1)])
+            self.assertEqual(stored[0].kind, 'interview')
+            self.assertEqual(stored[0].match_strength, 'strong')
+            self.assertFalse(stored[0].applied)
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == job_open_id)),
+                'open',
+            )
+
+        # 2. User saves 'accepted' between initial read and apply_email_effect -> inbox re-reads under lock and does NOT overwrite!
+        raw_race = _build_eml(
+            from_addr='hr@racesafe.invalid',
+            subject='Interview invitation',
+            body_text='We would like to invite you to an interview next week.',
+            message_id='<race-int@racesafe.invalid>',
+            in_reply_to='<sent-race-1@fictional-mailbox.invalid>',
+        )
+        with self.factory.begin() as s_inbox:
+            # Inbox session reads JobApplication early (cached in identity map as 'automated_application').
+            cached = s_inbox.scalar(select(JobApplication).where(JobApplication.job_id == job_race_id))
+            self.assertEqual(cached.status, 'automated_application')
+
+            # Concurrent user saves 'accepted' via Journey in a separate committed session!
+            with self.factory() as s_user:
+                journey.set_job_application(
+                    self.profile_id, job_race_id, ApplicationRequest(status='accepted', action='stage'), s_user,
+                )
+
+            # Now inbox ingests the interview email in s_inbox; under lock + populate_existing it MUST see 'accepted'!
+            stored_race = self._ingest(s_inbox, [parse_email_bytes(raw_race, uid=2)])
+            self.assertFalse(stored_race[0].applied)
+
+        with self.factory() as session:
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == job_race_id)),
+                'accepted',
+            )
+
+    def test_item8_exact_undo_refuses_changed_since_deletes_only_own_momentum_id_and_never_restores_sending(self):
+        with self.factory.begin() as session:
+            _c1, job1 = self._create_company_and_job(
+                session,
+                company_name='UndoExact GmbH',
+                title='Backend Engineer',
+                url='https://undoexact.invalid/jobs/1',
+                domain='undoexact.invalid',
+                stage='automated_application',
+            )
+            self._create_sent_ledger(
+                session, job1,
+                company_name='UndoExact GmbH',
+                target='jobs@undoexact.invalid',
+                message_id='<sent-undo-1@fictional-mailbox.invalid>',
+            )
+            # Pre-existing applied momentum event on the same job (must survive undo!).
+            applied_evt = ApplicationMomentumEvent(
+                profile_id=self.profile_id,
+                job_id=job1.id,
+                event_type='applied',
+                source='radius',
+                occurred_at=utcnow(),
+                is_legacy=False,
+            )
+            session.add(applied_evt)
+            session.flush()
+            job1_id, applied_evt_id = job1.id, applied_evt.id
+
+            # Second job for user-changed-since refusal test
+            _c2, job2 = self._create_company_and_job(
+                session,
+                company_name='UndoChanged GmbH',
+                title='Systems Engineer',
+                url='https://undochanged.invalid/jobs/2',
+                domain='undochanged.invalid',
+                stage='waiting_for_reply',
+            )
+            self._create_sent_ledger(
+                session, job2,
+                company_name='UndoChanged GmbH',
+                target='jobs@undochanged.invalid',
+                message_id='<sent-undo-2@fictional-mailbox.invalid>',
+            )
+            job2_id = job2.id
+
+        # 1. Interview arrives for job1 -> applied, momentum inserted, visible in focus alerts.
+        raw1 = _build_eml(
+            from_addr='hr@undoexact.invalid',
+            subject='Interview invitation',
+            body_text='We would like to invite you to an interview next week.',
+            message_id='<undo-int-1@undoexact.invalid>',
+            in_reply_to='<sent-undo-1@fictional-mailbox.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored1 = self._ingest(session, [parse_email_bytes(raw1, uid=1)])
+            email1_id = stored1[0].id
+            self.assertTrue(stored1[0].applied)
+            self.assertIsNotNone(stored1[0].effect_record)
+            int_evt_id = stored1[0].effect_record['inserted_momentum_event_id']
+            self.assertIsNotNone(int_evt_id)
+            self.assertEqual(len(focus.todays_focus(session, self.profile_id)['inbox_alerts']), 1)
+
+        # Undo deletes ONLY int_evt_id (keeps applied_evt_id), restores stage, and suppresses focus alert!
+        with self.factory.begin() as session:
+            auto_apply_inbox.update_inbox_email(session, email1_id, undo=True)
+            self.assertIsNone(session.get(ApplicationMomentumEvent, int_evt_id))
+            self.assertIsNotNone(session.get(ApplicationMomentumEvent, applied_evt_id))
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == job1_id)),
+                'automated_application',
+            )
+            self.assertEqual(focus.todays_focus(session, self.profile_id)['inbox_alerts'], [])
+
+        # 2. Interview arrives for job2, then user manually changes job2 stage -> undo REFUSED with "changed since"!
+        raw2 = _build_eml(
+            from_addr='hr@undochanged.invalid',
+            subject='Interview invitation',
+            body_text='We would like to invite you to an interview next week.',
+            message_id='<undo-int-2@undochanged.invalid>',
+            in_reply_to='<sent-undo-2@fictional-mailbox.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored2 = self._ingest(session, [parse_email_bytes(raw2, uid=2)])
+            email2_id = stored2[0].id
+            int2_evt_id = stored2[0].effect_record['inserted_momentum_event_id']
+
+        with self.factory() as session:
+            journey.set_job_application(
+                self.profile_id, job2_id, ApplicationRequest(status='accepted', action='stage'), session,
+            )
+
+        with self.factory.begin() as session:
+            from fastapi import HTTPException
+            with self.assertRaises(HTTPException) as ctx:
+                auto_apply_inbox.update_inbox_email(session, email2_id, undo=True)
+            self.assertEqual(ctx.exception.status_code, 409)
+            self.assertIn('changed since', ctx.exception.detail.lower())
+
+        with self.factory() as session:
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == job2_id)),
+                'accepted',
+            )
+            self.assertIsNotNone(session.get(ApplicationMomentumEvent, int2_evt_id))
+
+        # 3. Bounce undo NEVER restores ledger state 'sending' (restores prior terminal state).
+        with self.factory.begin() as session:
+            _c3, job3 = self._create_company_and_job(
+                session,
+                company_name='BounceSending GmbH',
+                title='Engineer',
+                url='https://bouncesending.invalid/jobs/3',
+                domain='bouncesending.invalid',
+                stage='automated_application',
+            )
+            now = utcnow()
+            l_sending = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job3.id,
+                vacancy_key=f'job:{job3.id}',
+                company_keys=company_keys('BounceSending GmbH'),
+                channel='email',
+                target='bad@bouncesending.invalid',
+                mode='live',
+                state='sending',
+                send_attempted=True,
+                sending_started_at=now,
+                message_id='<sent-sending-3@fictional-mailbox.invalid>',
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(l_sending)
+            session.flush()
+            l_sending_id = l_sending.id
+
+        dsn3 = _build_dsn_bounce_eml(
+            failed_recipient='bad@bouncesending.invalid',
+            original_message_id='<sent-sending-3@fictional-mailbox.invalid>',
+            message_id='<dsn-sending-3@mail.fictional.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored3 = self._ingest(session, [parse_email_bytes(dsn3, uid=3)])
+            email3_id = stored3[0].id
+            self.assertEqual(session.get(AutoApplication, l_sending_id).state, 'needs_manual')
+
+        with self.factory.begin() as session:
+            auto_apply_inbox.update_inbox_email(session, email3_id, undo=True)
+            restored = session.get(AutoApplication, l_sending_id)
+            self.assertNotEqual(restored.state, 'sending')
+            self.assertEqual(restored.state, 'uncertain')
+
+    def test_item9_sheet_import_still_applied_after_inbox_interview_stays_interview(self):
+        today = utcnow().date()
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='SheetRank GmbH',
+                title='Backend Engineer',
+                url='https://sheetrank.invalid/jobs/1',
+                domain='sheetrank.invalid',
+                stage='new',
+                auto_created=True,
+            )
+            job_id = job.id
+            settings = auto_apply.get_or_create_settings(session)
+            settings.sheet_url = 'https://docs.google.com/spreadsheets/d/1RankSheet/edit#gid=0'
+
+        csv_applied = (
+            'Puesto,Empresa,Location,Estatus,Último movimiento,Link\n'
+            f'Backend Engineer,SheetRank GmbH,Berlin,TBD,{today.isoformat()},https://sheetrank.invalid/jobs/1\n'
+        ).encode('utf-8')
+
+        # 1. Initial sheet import moves untouched 'new' -> 'waiting_for_reply'.
+        auto_apply.import_sheet_now(session_factory=self.factory, fetch_fn=lambda _u: csv_applied)
+        with self.factory() as session:
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == job_id)),
+                'waiting_for_reply',
+            )
+
+        # 2. Inbox interview invitation moves 'waiting_for_reply' -> 'interview'.
+        raw_int = _build_eml(
+            from_addr='hr@sheetrank.invalid',
+            subject='Interview invitation',
+            body_text='We would like to invite you to an interview next week.',
+            message_id='<sheetrank-int@sheetrank.invalid>',
+        )
+        with self.factory.begin() as session:
+            self._ingest(session, [parse_email_bytes(raw_int, uid=1)])
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == job_id)),
+                'interview',
+            )
+
+        # 3. Sheet re-imports still saying 'applied' -> MUST stay 'interview' (never moves backwards)!
+        auto_apply.import_sheet_now(session_factory=self.factory, fetch_fn=lambda _u: csv_applied)
+        with self.factory() as session:
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == job_id)),
+                'interview',
+            )
+
+    def test_item10_assignment_single_target_422_and_low_confidence_or_weak_requires_confirm(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='ConfirmGate GmbH',
+                title='Platform Engineer',
+                url='https://boards.greenhouse.io/confirmgate/jobs/1',
+                stage='waiting_for_reply',
+            )
+            ledger = self._create_sent_ledger(
+                session, job,
+                company_name='ConfirmGate GmbH',
+                target='jobs@confirmgate.invalid',
+                message_id='<sent-confirm-1@fictional-mailbox.invalid>',
+            )
+            job_id, ledger_id = job.id, ledger.id
+
+        # 1. Low-confidence email (0.6: both interview + HackerRank request) matched strongly by In-Reply-To.
+        raw_low = _build_eml(
+            from_addr='jobs@confirmgate.invalid',
+            subject='Interview and HackerRank',
+            body_text='We would like to invite you to an interview and please complete HackerRank.',
+            message_id='<low-conf-1@confirmgate.invalid>',
+            in_reply_to='<sent-confirm-1@fictional-mailbox.invalid>',
+        )
+        # 2. Weak-matched email (ATS sender) with high classification confidence (0.9).
+        raw_weak = _build_eml(
+            from_addr='no-reply@us.greenhouse-mail.io',
+            subject='ConfirmGate interview',
+            body_text='We would like to invite you to an interview at ConfirmGate.',
+            message_id='<weak-ats-1@greenhouse-mail.io>',
+        )
+        # The model is unavailable, so the strong but ambiguous mail stays in review with the rule suggestion.
+        def model_down(_prompt, _schema):
+            raise HTTPException(429, 'quota')
+
+        self.model_impl = model_down
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [
+                parse_email_bytes(raw_low, uid=1),
+                parse_email_bytes(raw_weak, uid=2),
+            ])
+            low_id, weak_id = stored[0].id, stored[1].id
+            self.assertEqual(stored[0].confidence, 0.6)
+            self.assertEqual(stored[0].model_status, 'pending')
+            self.assertEqual(stored[0].needs_review_reason, 'pending_model')
+            self.assertFalse(stored[0].applied)
+            self.assertEqual(stored[1].match_strength, 'weak')
+            self.assertFalse(stored[1].applied)
+
+        def override_session():
+            with self.factory() as session:
+                yield session
+
+        api.app.dependency_overrides[get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+        with patch.object(auto_apply_api, 'SessionLocal', self.factory):
+            client = TestClient(api.app)
+
+            # Assignment with TWO target ids -> 422!
+            r_two = client.post(f'/api/v1/auto-apply/inbox/{low_id}', json={
+                'application': {'auto_application_id': ledger_id, 'job_id': job_id},
+                'confirm': True,
+            })
+            self.assertEqual(r_two.status_code, 422)
+
+            # Assignment with ZERO target ids -> 422!
+            r_zero = client.post(f'/api/v1/auto-apply/inbox/{low_id}', json={
+                'application': {},
+                'confirm': True,
+            })
+            self.assertEqual(r_zero.status_code, 422)
+
+            # Low-confidence apply WITHOUT confirm -> REFUSED (409), stage untouched!
+            r_low_no = client.post(f'/api/v1/auto-apply/inbox/{low_id}', json={'kind': 'interview'})
+            self.assertEqual(r_low_no.status_code, 409)
+
+            # Weak-match apply WITHOUT confirm -> REFUSED (409), stage untouched!
+            r_weak_no = client.post(f'/api/v1/auto-apply/inbox/{weak_id}', json={'kind': 'interview'})
+            self.assertEqual(r_weak_no.status_code, 409)
+
+            with self.factory() as session:
+                self.assertEqual(
+                    session.scalar(select(JobApplication.status).where(JobApplication.job_id == job_id)),
+                    'waiting_for_reply',
+                )
+
+            # With confirm=true -> SUCCEEDS and derives linked job_id server-side!
+            r_ok = client.post(f'/api/v1/auto-apply/inbox/{low_id}', json={
+                'kind': 'interview',
+                'application': {'auto_application_id': ledger_id},
+                'confirm': True,
+            })
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertEqual(r_ok.json()['job_id'], job_id)
+            self.assertEqual(r_ok.json()['application_stage'], 'interview')
+
+    def test_items12_13_cursor_transient_stop_quarantine_unparseable_too_large_and_bad_date(self):
+        env = {
+            'RADIUS_APPLY_IMAP_HOST': 'imap.fictional.invalid',
+            'RADIUS_APPLY_IMAP_USER': 'apply@fictional.invalid',
+            'RADIUS_APPLY_IMAP_PASSWORD': 'pw',
+        }
+        good_1 = _build_eml(
+            from_addr='hr@nordstern.invalid',
+            subject='Good 1',
+            body_text='Vielen Dank für Ihre Bewerbung.',
+            message_id='<cursor-good-1@nordstern.invalid>',
+        )
+        good_bad_date = _build_eml(
+            from_addr='hr@nordstern.invalid',
+            subject='Bad date mail',
+            body_text='Vielen Dank für Ihre Bewerbung.',
+            message_id='<cursor-baddate@nordstern.invalid>',
+            date_header='Not A Real Date 99999 +9999',
+        )
+        good_after = _build_eml(
+            from_addr='hr@nordstern.invalid',
+            subject='Good after unparseable',
+            body_text='Vielen Dank für Ihre Bewerbung.',
+            message_id='<cursor-good-after@nordstern.invalid>',
+        )
+
+        # 1. Transient fetch failure on UID 12 after UID 11 succeeded -> cursor stops at 11!
+        fake_transient = FakeReadOnlyImap(
+            uidvalidity=700,
+            messages_by_uid={11: good_1, 12: good_after, 13: good_bad_date},
+            fail_fetch_uids={12: TimeoutError('simulated timeout')},
+        )
+        with patch.dict(os.environ, env, clear=True):
+            res1 = auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory,
+                imap_factory=lambda _c: fake_transient,
+            )
+        self.assertEqual(res1['last_uid'], 11)
+        self.assertEqual(res1['partial_error'], 'timeout')
+        with self.factory() as session:
+            st = session.get(AutoApplyInboxState, 1)
+            self.assertEqual(st.uidvalidity, 700)
+            self.assertEqual(st.last_uid, 11)
+            self.assertEqual(st.last_error, 'timeout')
+
+        # 2. Next poll: UID 12 permanent parse failure -> quarantined as 'unparseable' (no content),
+        #    UID 13 >5 MB -> quarantined as 'too_large' (BODY.PEEK[] NEVER called on UID 13!),
+        #    UID 14 bad Date header -> falls back to INTERNALDATE without aborting batch!
+        fake_quarantine = FakeReadOnlyImap(
+            uidvalidity=700,
+            messages_by_uid={11: good_1, 12: b'CORRUPT-BYTES', 14: good_bad_date, 15: good_after},
+            sizes_by_uid={13: 6 * 1024 * 1024},
+            headers_by_uid={13: b'From: big@nordstern.invalid\r\nSubject: Huge Portfolio\r\nMessage-ID: <huge-13@nordstern.invalid>\r\n\r\n'},
+            internaldates_by_uid={14: '05-Dec-2026 14:15:00 +0000'},
+        )
+
+        def flaky_parser(raw_bytes, **kwargs):
+            if raw_bytes == b'CORRUPT-BYTES':
+                raise ValueError('permanent malformed MIME failure')
+            return parse_email_bytes(raw_bytes, **kwargs)
+
+        with patch.dict(os.environ, env, clear=True):
+            res2 = auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory,
+                imap_factory=lambda _c: fake_quarantine,
+                parse_fn=flaky_parser,
+            )
+        self.assertIsNone(res2['partial_error'])
+        self.assertEqual(res2['last_uid'], 15)
+        # Ensure BODY.PEEK[] was NEVER called for >5 MB UID 13!
+        body_fetches_uid13 = [
+            cmd for cmd in fake_quarantine.commands
+            if cmd[:3] == ('UID', 'FETCH', '13') and 'BODY.PEEK[]' in str(cmd[3]).upper()
+        ]
+        self.assertEqual(body_fetches_uid13, [])
+
+        with self.factory() as session:
+            st = session.get(AutoApplyInboxState, 1)
+            self.assertEqual(st.last_uid, 15)
+            self.assertIsNone(st.last_error)
+
+            rows_by_uid = {
+                row.uid: row
+                for row in session.scalars(select(ApplicationEmail)).all()
+            }
+            self.assertEqual(rows_by_uid[12].kind, 'unparseable')
+            self.assertEqual(rows_by_uid[12].snippet, '')
+            self.assertEqual(rows_by_uid[12].needs_review_reason, 'unparseable')
+
+            self.assertEqual(rows_by_uid[13].kind, 'too_large')
+            self.assertEqual(rows_by_uid[13].snippet, '')
+            self.assertEqual(rows_by_uid[13].subject, 'Huge Portfolio')
+            self.assertEqual(rows_by_uid[13].needs_review_reason, 'too_large')
+
+            # Bad Date header fell back cleanly to INTERNALDATE (2026-12-05 14:15 UTC)
+            self.assertEqual(rows_by_uid[14].received_at.year, 2026)
+            self.assertEqual(rows_by_uid[14].received_at.month, 12)
+            self.assertEqual(rows_by_uid[14].received_at.day, 5)
+            self.assertEqual(rows_by_uid[15].subject, 'Good after unparseable')
+
+    def test_item14_same_message_id_with_different_fingerprint_stored_and_flagged(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='DupMid GmbH',
+                title='Backend Engineer',
+                url='https://dupmid.invalid/jobs/1',
+                domain='dupmid.invalid',
+                stage='automated_application',
+            )
+            job_id = job.id
+
+        msg_a = _build_eml(
+            from_addr='hr@dupmid.invalid',
+            subject='Eingangsbestätigung',
+            body_text='Vielen Dank für Ihre Bewerbung bei DupMid.',
+            message_id='<shared-mid@dupmid.invalid>',
+        )
+        msg_b = _build_eml(
+            from_addr='hr@dupmid.invalid',
+            subject='Einladung zum Vorstellungsgespräch',
+            body_text='Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.',
+            message_id='<shared-mid@dupmid.invalid>',
+        )
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [
+                parse_email_bytes(msg_a, uid=1, uidvalidity=900, folder='INBOX'),
+                parse_email_bytes(msg_b, uid=2, uidvalidity=900, folder='INBOX'),
+            ])
+            self.assertEqual(len(stored), 2)
+            self.assertNotEqual(stored[0].fingerprint, stored[1].fingerprint)
+            self.assertEqual(stored[0].message_id, stored[1].message_id)
+            self.assertIsNone(stored[0].needs_review_reason)
+            # Second message with same Message-ID + different fingerprint is stored and flagged needs_review, NOT auto-applied!
+            self.assertEqual(stored[1].needs_review_reason, 'duplicate_message_id')
+            self.assertFalse(stored[1].applied)
+            self.assertTrue(auto_apply_inbox.application_email_json(stored[1])['needs_review'])
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == job_id)),
+                'automated_application',
+            )
+
+    def test_r3_e1_inbox_takes_authorise_lock_before_message_id_and_ledger_before_journey(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session,
+                company_name='LockOrder GmbH',
+                title='Engineer',
+                url='https://lockorder.invalid/jobs/1',
+                domain='lockorder.invalid',
+                stage='automated_application',
+            )
+            ledger = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job.id,
+                vacancy_key=f'job:{job.id}',
+                company_keys=['lockorder'],
+                channel='form',
+                target='https://lockorder.invalid/jobs/1',
+                mode='live',
+                state='sent',
+                send_attempted=True,
+                sent_at=utcnow(),
+                message_id=None,
+            )
+            session.add(ledger)
+            session.flush()
+            ledger_id = ledger.id
+
+        events: list[str] = []
+        orig_acquire = auto_apply.acquire_authorise_lock
+        orig_store_mid = auto_apply_inbox._store_form_confirmation_message_id
+
+        def tracked_acquire(sess):
+            events.append('acquire_authorise_lock')
+            return orig_acquire(sess)
+
+        def tracked_store_mid(sess, row, now):
+            events.append('store_form_confirmation_message_id')
+            return orig_store_mid(sess, row, now)
+
+        msg = _build_eml(
+            from_addr='recruiting@lockorder.invalid',
+            subject='Eingangsbestätigung',
+            body_text='Vielen Dank für Ihre Bewerbung bei LockOrder.',
+            message_id='<confirm-lockorder@lockorder.invalid>',
+        )
+        with patch.object(auto_apply, 'acquire_authorise_lock', side_effect=tracked_acquire), \
+                patch.object(auto_apply_inbox, '_store_form_confirmation_message_id', side_effect=tracked_store_mid), \
+                self.factory.begin() as session:
+            stored = self._ingest(
+                session, [parse_email_bytes(msg, uid=1, uidvalidity=901, folder='INBOX')],
+            )
+            self.assertEqual(len(stored), 1)
+            self.assertEqual(session.get(AutoApplication, ledger_id).message_id, '<confirm-lockorder@lockorder.invalid>')
+
+        # E1: acquire_authorise_lock MUST happen BEFORE _store_form_confirmation_message_id!
+        self.assertIn('acquire_authorise_lock', events)
+        self.assertIn('store_form_confirmation_message_id', events)
+        self.assertLess(events.index('acquire_authorise_lock'), events.index('store_form_confirmation_message_id'))
+
+
+    # --- Review round 4 (invented mails and companies only) ---------------------------
+
+    _R4_ENV = {
+        'RADIUS_APPLY_IMAP_HOST': 'imap.fictional.invalid',
+        'RADIUS_APPLY_IMAP_USER': 'apply@fictional-mailbox.invalid',
+        'RADIUS_APPLY_IMAP_PASSWORD': 'not-a-real-password-r4',
+    }
+
+    def _r4_sent_job(self, session, slug: str, *, stage: str | None = 'automated_application'):
+        company_name = f'{slug.title()} Werke GmbH'
+        _co, job = self._create_company_and_job(
+            session,
+            company_name=company_name,
+            title=f'{slug.title()} Backend Engineer',
+            url=f'https://careers.{slug}.invalid/jobs/1',
+            domain=f'{slug}.invalid',
+            app_email=f'jobs@{slug}.invalid',
+            stage=stage,
+        )
+        ledger = self._create_sent_ledger(
+            session, job, company_name=company_name, target=f'jobs@{slug}.invalid',
+            message_id=f'<sent-{slug}@fictional-mailbox.invalid>',
+        )
+        return job.id, ledger.id
+
+    def _r4_reply(self, slug: str, body: str, *, uid: int, subject: str = 'Re: Ihre Bewerbung', **kwargs):
+        raw = _build_eml(
+            from_addr=f'talent@{slug}.invalid', subject=subject, body_text=body,
+            message_id=f'<reply-{slug}-{uid}@{slug}.invalid>',
+            in_reply_to=f'<sent-{slug}@fictional-mailbox.invalid>', **kwargs,
+        )
+        return parse_email_bytes(raw, uid=uid, uidvalidity=4040, folder='INBOX')
+
+    def _stage(self, session, job_id: int) -> str | None:
+        app = session.scalar(select(JobApplication).where(JobApplication.job_id == job_id))
+        return app.status if app is not None else None
+
+    def test_r4_a_model_and_rules_must_agree_before_a_stage_change(self):
+        rejection = 'Leider können wir Ihre Bewerbung nicht weiter berücksichtigen.'
+        cases = {
+            # slug: (model, expected review reason, expected stage)
+            'agree': (scripted_model('rejection', 'Ihre Bewerbung nicht weiter berücksichtigen'), None, 'rejected'),
+            'contra': (scripted_model('interview', 'Ihre Bewerbung nicht weiter berücksichtigen'),
+                       'model_contradicted', 'automated_application'),
+            'notverbatim': (scripted_model('rejection', 'Wir haben uns für andere Kandidaten entschieden'),
+                            'model_unconfirmed', 'automated_application'),
+            'lowconf': (scripted_model('rejection', 'nicht weiter berücksichtigen', confidence=0.7),
+                        'model_unconfirmed', 'automated_application'),
+            'notcurrent': (scripted_model('rejection', 'nicht weiter berücksichtigen', current=False),
+                           'model_unconfirmed', 'automated_application'),
+            'notaddressed': (scripted_model('rejection', 'nicht weiter berücksichtigen', addressed=False),
+                             'model_unconfirmed', 'automated_application'),
+        }
+        for uid, (slug, (model, reason, stage)) in enumerate(cases.items(), start=1):
+            with self.subTest(case=slug):
+                with self.factory.begin() as session:
+                    job_id, _ledger_id = self._r4_sent_job(session, slug)
+                self.model_impl = model
+                self.model_calls.clear()
+                body = (f'{rejection}\n\nAm 01.12.2026 schrieb Bewerber:\n'
+                        '> Ich freue mich auf ein Vorstellungsgespräch.')
+                with self.factory.begin() as session:
+                    row = self._ingest(session, [self._r4_reply(slug, body, uid=uid)])[0]
+                    self.assertEqual(len(self.model_calls), 1)
+                    prompt = self.model_calls[0]
+                    self.assertIn(f'{slug.title()} Backend Engineer at {slug.title()} Werke GmbH', prompt)
+                    self.assertIn('nicht weiter berücksichtigen', prompt)
+                    self.assertNotIn('Vorstellungsgespräch', prompt.split('Message text:', 1)[1])
+                    self.assertEqual(row.needs_review_reason, reason)
+                    self.assertEqual(row.model_status, 'confirmed' if reason is None else 'disagreed')
+                    self.assertEqual(self._stage(session, job_id), stage)
+                    self.assertEqual(row.applied, reason is None)
+                    self.assertEqual(row.model_kind, 'interview' if slug == 'contra' else 'rejection')
+                    if slug == 'notverbatim':
+                        # Round 6 (7): a quote that failed validation is never stored.
+                        self.assertIsNone(row.evidence_quote)
+                        self.assertTrue(row.model_quote_invalid)
+                    else:
+                        self.assertIsNotNone(row.evidence_quote)
+                        self.assertLessEqual(len(row.evidence_quote), 300)
+                        self.assertFalse(row.model_quote_invalid)
+                    payload = auto_apply_inbox.application_email_json(row)
+                    self.assertEqual(payload['model_kind'], row.model_kind)
+                    self.assertEqual(payload['evidence_quote'], row.evidence_quote)
+
+        # A2: rules finding only an acknowledgement do not contradict a model decision.
+        verdict = auto_apply_inbox.ModelVerdict('rejection', True, True, 'nicht weiter berücksichtigen', 0.9)
+        self.assertIsNone(auto_apply_inbox.model_review_reason(verdict, {'acknowledgement'}, rejection))
+        self.assertEqual(
+            auto_apply_inbox.model_review_reason(verdict, {'interview'}, rejection), 'model_contradicted',
+        )
+
+    def test_r4_a_only_strong_unexcluded_mails_reach_the_model(self):
+        with self.factory.begin() as session:
+            job_id, _ = self._r4_sent_job(session, 'listmail')
+            job2_id, _ = self._r4_sent_job(session, 'noauto')
+        body = 'We would like to invite you to an interview next week.'
+        with self.factory.begin() as session:
+            # C2: an empty List-Id still marks the mail as bulk -> no model call and no effect.
+            row = self._ingest(session, [self._r4_reply('listmail', body, uid=1, extra_headers={'List-Id': ''})])[0]
+            self.assertIsNone(row.model_status)
+            self.assertEqual(self.model_calls, [])
+            self.assertFalse(row.applied)
+            self.assertEqual(self._stage(session, job_id), 'automated_application')
+            # C2: "X-Autoreply: no" is not an auto-reply -> model check -> interview.
+            row = self._ingest(session, [self._r4_reply('noauto', body, uid=2, extra_headers={'X-Autoreply': 'no'})])[0]
+            self.assertEqual(len(self.model_calls), 1)
+            self.assertEqual(row.model_status, 'confirmed')
+            self.assertEqual(self._stage(session, job2_id), 'interview')
+        # A weak (company-name-only) match never calls the model.
+        weak = _build_eml(from_addr='someone@gmail.com', subject='Listmail Werke GmbH: interview',
+                          body_text=body, message_id='<weak-1@gmail.com>')
+        with self.factory.begin() as session:
+            row = self._ingest(session, [parse_email_bytes(weak, uid=3, uidvalidity=4040, folder='INBOX')])[0]
+            self.assertEqual(row.match_strength, 'weak')
+            self.assertIsNone(row.model_status)
+            self.assertEqual(len(self.model_calls), 1)
+
+    def test_r4_a3_model_unavailable_keeps_mail_pending_retries_then_review_and_never_blocks_poll(self):
+        with self.factory.begin() as session:
+            job_id, _ = self._r4_sent_job(session, 'offline')
+            job2_id, _ = self._r4_sent_job(session, 'stale')
+        mail1 = _build_eml(from_addr='talent@offline.invalid', subject='Re: Bewerbung',
+                           body_text='We would like to invite you to an interview next week.',
+                           message_id='<r4-offline@offline.invalid>',
+                           in_reply_to='<sent-offline@fictional-mailbox.invalid>')
+        mail2 = _build_eml(from_addr='talent@stale.invalid', subject='Re: Bewerbung',
+                           body_text='We would like to invite you to an interview on Monday.',
+                           message_id='<r4-stale@stale.invalid>',
+                           in_reply_to='<sent-stale@fictional-mailbox.invalid>')
+        imap = FakeReadOnlyImap(uidvalidity=4040, messages_by_uid={1: mail1, 2: mail2})
+        t0 = datetime(2026, 12, 8, 9, 0, tzinfo=timezone.utc)
+
+        def unavailable(_prompt, _schema):
+            raise HTTPException(429, 'quota')
+
+        self.model_impl = unavailable
+        with patch.dict(os.environ, self._R4_ENV, clear=True):
+            result = auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap, now=t0)
+        self.assertEqual(result['ingested'], 2)
+        self.assertEqual(result['model_checked'], 2)
+        self.assertIsNone(result['partial_error'])
+        with self.factory() as session:
+            state = session.get(AutoApplyInboxState, 1)
+            self.assertEqual((state.uidvalidity, state.last_uid, state.last_error), (4040, 2, None))
+            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
+            for row in rows:
+                self.assertEqual(row.model_status, 'pending')
+                self.assertEqual(row.needs_review_reason, 'pending_model')
+                self.assertEqual(row.model_attempts, 1)
+                self.assertEqual(row.model_next_attempt_at, t0 + timedelta(hours=1))
+                self.assertFalse(row.applied)
+            self.assertEqual(self._stage(session, job_id), 'automated_application')
+            stale_id = rows[1].id
+
+        # Make the second mail older than the 24 h window: it goes to review without another model call.
+        with self.factory.begin() as session:
+            session.get(ApplicationEmail, stale_id).created_at = t0 - timedelta(hours=25)
+
+        # Two hours later the model answers: the first mail is re-read by UID and confirmed.
+        self.model_impl = rule_echo_model
+        self.model_calls.clear()
+        with patch.dict(os.environ, self._R4_ENV, clear=True):
+            result = auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory, imap_factory=lambda _c: imap, now=t0 + timedelta(hours=2),
+            )
+        self.assertEqual(result['fetched'], 0)
+        self.assertEqual(len(self.model_calls), 1)
+        self.assertIn('invite you to an interview next week', self.model_calls[0])
+        with self.factory() as session:
+            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
+            self.assertEqual(rows[0].model_status, 'confirmed')
+            self.assertTrue(rows[0].applied)
+            self.assertEqual(self._stage(session, job_id), 'interview')
+            self.assertEqual(rows[1].model_status, 'unavailable')
+            self.assertEqual(rows[1].needs_review_reason, 'model_unavailable')
+            self.assertFalse(rows[1].applied)
+            self.assertEqual(self._stage(session, job2_id), 'automated_application')
+            # A3: never more than three retries after the first attempt.
+            probe = ApplicationEmail(created_at=t0, model_attempts=0)
+            for _ in range(4):
+                auto_apply_inbox._record_model_failure(probe, t0 + timedelta(hours=1))
+            self.assertEqual(probe.model_status, 'unavailable')
+            # The mail text was never stored, only the model's short quote.
+            self.assertNotIn('Monday', rows[1].evidence_quote or '')
+
+    def test_r4_d_dsn_tuple_must_match_one_ledger_row(self):
+        with self.factory.begin() as session:
+            job_a, ledger_a = self._r4_sent_job(session, 'alpha')
+            _job_b, ledger_b = self._r4_sent_job(session, 'beta')
+        # The original Message-ID belongs to ledger A, the failed recipient to ledger B.
+        mixed = parse_email_bytes(_build_dsn_bounce_eml(
+            failed_recipient='jobs@beta.invalid', original_message_id='<sent-alpha@fictional-mailbox.invalid>',
+            message_id='<dsn-mixed@mx.invalid>',
+        ), uid=1, uidvalidity=4040, folder='INBOX')
+        # Case differs in the Message-ID: not exact.
+        wrong_case = parse_email_bytes(_build_dsn_bounce_eml(
+            failed_recipient='jobs@alpha.invalid', original_message_id='<SENT-alpha@fictional-mailbox.invalid>',
+            message_id='<dsn-case@mx.invalid>',
+        ), uid=2, uidvalidity=4040, folder='INBOX')
+        exact = parse_email_bytes(_build_dsn_bounce_eml(
+            failed_recipient='JOBS@alpha.invalid', original_message_id='<sent-alpha@fictional-mailbox.invalid>',
+            message_id='<dsn-exact@mx.invalid>',
+        ), uid=3, uidvalidity=4040, folder='INBOX')
+        with self.factory.begin() as session:
+            rows = self._ingest(session, [mixed, wrong_case])
+            self.assertEqual([r.kind for r in rows], ['other', 'other'])
+            self.assertFalse(any(r.applied for r in rows))
+            for ledger_id in (ledger_a, ledger_b):
+                self.assertEqual(session.get(AutoApplication, ledger_id).state, 'sent')
+            mixed_id = rows[0].id
+        # D3: a manual "bounce" for the wrong tuple is refused.
+        with self.factory.begin() as session:
+            with self.assertRaises(HTTPException) as ctx:
+                auto_apply_inbox.update_inbox_email(
+                    session, mixed_id, kind='bounce', application={'auto_application_id': ledger_a}, confirm=True,
+                )
+            self.assertEqual(ctx.exception.status_code, 409)
+        with self.factory.begin() as session:
+            row = self._ingest(session, [exact])[0]
+            self.assertEqual(row.kind, 'bounce')
+            self.assertTrue(row.applied)
+            self.assertEqual(session.get(AutoApplication, ledger_a).state, 'needs_manual')
+            self.assertEqual(session.get(AutoApplication, ledger_b).state, 'sent')
+            self.assertEqual(self._stage(session, job_a), 'new')
+            # D3: revalidated under the ledger lock: a changed ledger Message-ID stops a re-apply.
+            row.applied, row.effect_record = False, None
+            session.get(AutoApplication, ledger_a).message_id = '<other@fictional-mailbox.invalid>'
+            session.flush()
+            self.assertFalse(auto_apply_inbox.apply_email_effect(session, None, row, utcnow(), force=True))
+
+    def test_r4_e1_e2_reapply_keeps_record_and_undo_deletes_created_journey_row(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session, company_name='Quillon Labs', title='Data Engineer',
+                url='https://quillon.invalid/jobs/9', domain='quillon.invalid', stage=None,
+            )
+            job_id = job.id
+        raw = _build_eml(from_addr='people@unrelated-agency.invalid', subject='Interview',
+                         body_text='We would like to invite you to an interview.', message_id='<r4-created@x.invalid>')
+        with self.factory.begin() as session:
+            email_id = self._ingest(session, [parse_email_bytes(raw, uid=1, uidvalidity=4040, folder='INBOX')])[0].id
+        with self.factory.begin() as session:
+            row = auto_apply_inbox.update_inbox_email(
+                session, email_id, kind='interview', application={'job_id': job_id}, confirm=True,
+            )
+            self.assertTrue(row.applied)
+            self.assertTrue(row.effect_record['created_job_application'])
+            self.assertIsNone(row.effect_record['prior_status'])
+            record = dict(row.effect_record)
+            self.assertEqual(self._stage(session, job_id), 'interview')
+            # E1: re-applying is idempotent and keeps the original undo record.
+            profile = session.get(UserProfile, self.profile_id)
+            self.assertTrue(auto_apply_inbox.apply_email_effect(session, profile, row, utcnow(), force=True))
+            self.assertEqual(row.effect_record, record)
+            auto_apply_inbox.update_inbox_email(session, email_id, confirm=True)
+            self.assertEqual(session.get(ApplicationEmail, email_id).effect_record, record)
+        with self.factory.begin() as session:
+            row = auto_apply_inbox.update_inbox_email(session, email_id, undo=True)
+            self.assertFalse(row.applied)
+            # E2: the created Journey row is deleted, not set to a synthetic 'new'.
+            self.assertIsNone(self._stage(session, job_id))
+            self.assertEqual(session.scalars(select(ApplicationMomentumEvent).where(
+                ApplicationMomentumEvent.job_id == job_id)).all(), [])
+
+    def test_r4_e3_e4_sheet_preview_and_weak_ack_message_id_needs_confirm(self):
+        with self.factory.begin() as session:
+            ext = ExternalApplication(
+                row_key='r4-sheet-row', title='Field Robotics Engineer', company='Vantor Fieldworks',
+                company_keys=company_keys('Vantor Fieldworks'), status='applied',
+                link='https://vantor-fieldworks.invalid/careers/1',
+                normalized_url='https://vantor-fieldworks.invalid/careers/1', matched_job_id=None,
+            )
+            session.add(ext)
+            _co, job = self._create_company_and_job(
+                session, company_name='Corvel Systems AG', title='Platform Engineer',
+                url='https://careers.corvel.invalid/jobs/7', domain='corvel.invalid', stage='automated_application',
+            )
+            now = utcnow()
+            ledger = AutoApplication(
+                profile_id=self.profile_id, job_id=job.id, vacancy_key=f'job:{job.id}',
+                company_keys=company_keys('Corvel Systems AG'), channel='form',
+                target='https://careers.corvel.invalid/jobs/7', mode='live', state='sent', send_attempted=True,
+                message_id=None, sent_at=now, created_at=now, updated_at=now,
+            )
+            session.add(ledger)
+            session.flush()
+            ext_id, ledger_id = ext.id, ledger.id
+
+        sheet_mail = _build_eml(from_addr='hr@vantor-fieldworks.invalid', subject='Einladung',
+                                body_text='Wir laden Sie herzlich zu einem Vorstellungsgespräch ein.',
+                                message_id='<r4-sheet@vantor-fieldworks.invalid>')
+        with self.factory.begin() as session:
+            row = self._ingest(session, [parse_email_bytes(sheet_mail, uid=1, uidvalidity=4040, folder='INBOX')])[0]
+            self.assertEqual(row.external_application_id, ext_id)
+            preview = auto_apply_inbox.effect_preview(session, row)
+            self.assertEqual(preview['action'], 'sheet_suggestion')
+            self.assertTrue(preview['text'].startswith('Record as suggestion for the sheet row'))
+            self.assertNotIn('move', preview['text'].lower())
+            listed = auto_apply_inbox.list_inbox_emails(session, filter_name='all')
+            item = next(i for i in listed['items'] if i['id'] == row.id)
+            self.assertEqual(item['effect_preview'], preview)
+
+        # E4: a weak acknowledgement (company name only, generic sender) never writes the ledger Message-ID.
+        weak_ack = _build_eml(from_addr='corvel.recruiting@gmail.com', subject='Corvel Systems AG: Eingangsbestätigung',
+                              body_text='Vielen Dank für Ihre Bewerbung bei Corvel Systems AG.',
+                              message_id='<r4-weak-ack@gmail.com>')
+        with self.factory.begin() as session:
+            row = self._ingest(session, [parse_email_bytes(weak_ack, uid=2, uidvalidity=4040, folder='INBOX')])[0]
+            self.assertEqual((row.match_strength, row.auto_application_id), ('weak', ledger_id))
+            self.assertIsNone(session.get(AutoApplication, ledger_id).message_id)
+            weak_id = row.id
+        with self.factory.begin() as session:
+            auto_apply_inbox.update_inbox_email(session, weak_id, kind='acknowledgement')
+            self.assertIsNone(session.get(AutoApplication, ledger_id).message_id)
+        with self.factory.begin() as session:
+            auto_apply_inbox.update_inbox_email(session, weak_id, confirm=True)
+            self.assertEqual(session.get(AutoApplication, ledger_id).message_id, '<r4-weak-ack@gmail.com>')
+
+        # E3: the preview endpoint answers what a confirmation would do, without changing anything.
+        def override_session():
+            with self.factory() as session:
+                yield session
+
+        api.app.dependency_overrides[get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+        with self.factory() as session:
+            before = session.get(ApplicationEmail, weak_id).updated_at
+        resp = TestClient(api.app).post(f'/api/v1/auto-apply/inbox/{weak_id}/preview', json={'kind': 'rejection'})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertEqual(resp.headers.get('cache-control'), 'no-store')
+        self.assertEqual(resp.json()['effect_preview']['action'], 'stage_change')
+        self.assertIn('Rejected', resp.json()['effect_preview']['text'])
+        with self.factory() as session:
+            self.assertEqual(session.get(ApplicationEmail, weak_id).updated_at, before)
+            self.assertEqual(self._stage(session, job.id), 'automated_application')
+
+    def test_r4_f_review_action_waits_on_the_advisory_lock_before_any_row_lock(self):
+        import threading
+        from sqlalchemy import text as sql_text
+        with self.factory.begin() as session:
+            job_id, _ = self._r4_sent_job(session, 'lockwait')
+        with self.factory.begin() as session:
+            row = self._ingest(session, [self._r4_reply(
+                'lockwait', 'We would like to invite you to an interview.', uid=1)])[0]
+            email_id = row.id
+            self.assertEqual(self._stage(session, job_id), 'interview')
+
+        holder = self.factory()
+        holder.begin()
+        auto_apply.acquire_authorise_lock(holder)
+        done: list[object] = []
+
+        def undo():
+            try:
+                with self.factory.begin() as session:
+                    auto_apply_inbox.update_inbox_email(session, email_id, undo=True)
+                done.append('ok')
+            except Exception as error:  # noqa: BLE001
+                done.append(error)
+
+        worker = threading.Thread(target=undo)
+        worker.start()
+        try:
+            waiting = None
+            for _ in range(100):
+                with self.engine.connect() as conn:
+                    waiting = conn.execute(sql_text(
+                        "SELECT wait_event FROM pg_stat_activity WHERE datname = current_database() "
+                        "AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()"
+                    )).scalars().all()
+                if waiting:
+                    break
+                threading.Event().wait(0.05)
+            self.assertEqual(waiting, ['advisory'])
+            # While it waits, neither the email row nor the Journey row is locked by it.
+            with self.engine.connect() as conn:
+                conn.execute(sql_text('SET lock_timeout = 200'))
+                conn.execute(sql_text('SELECT id FROM application_emails WHERE id = :i FOR UPDATE NOWAIT'),
+                             {'i': email_id})
+                conn.execute(sql_text('SELECT id FROM job_applications WHERE job_id = :j FOR UPDATE NOWAIT'),
+                             {'j': job_id})
+                conn.rollback()
+        finally:
+            holder.rollback()
+            holder.close()
+            worker.join(10)
+        self.assertEqual(done, ['ok'])
+        with self.factory() as session:
+            self.assertEqual(self._stage(session, job_id), 'automated_application')
+
+    def test_r4_g_nul_cleaned_db_error_quarantined_and_quarantine_deduplicated(self):
+        from sqlalchemy.exc import DataError
+        nul = _build_eml(from_addr='hr@nulmail.invalid', subject='Danke\x00 für\x07 Ihre Bewerbung',
+                         body_text='Wir haben\x00 Ihre Bewerbung erhalten.', message_id='<r4-nul@nulmail.invalid>')
+        with self.factory.begin() as session:
+            row = self._ingest(session, [parse_email_bytes(nul, uid=1, uidvalidity=4040, folder='INBOX')])[0]
+            self.assertNotEqual(row.kind, 'unparseable')
+            self.assertNotIn('\x00', row.subject + row.snippet)
+            self.assertIn('Ihre Bewerbung erhalten', row.snippet)
+
+        bad = parse_email_bytes(_build_eml(from_addr='hr@dberror.invalid', subject='Secret subject 4711',
+                                           body_text='Body that must not be logged', message_id='<r4-db@x.invalid>'),
+                                uid=2, uidvalidity=4040, folder='INBOX')
+        orig = auto_apply_inbox._ingest_one
+
+        def failing(session, parsed, **kwargs):
+            if parsed.uid == 2:
+                raise DataError('INSERT ... Secret subject 4711', {'subject': 'Secret subject 4711'}, Exception('x'))
+            return orig(session, parsed, **kwargs)
+
+        with patch.object(auto_apply_inbox, '_ingest_one', side_effect=failing), \
+                self.assertLogs('hiring_scraper.app.auto_apply_inbox', level='WARNING') as logs, \
+                self.factory.begin() as session:
+            rows = auto_apply_inbox.ingest_parsed_emails(session, [bad])
+        self.assertEqual([r.kind for r in rows], ['unparseable'])
+        self.assertEqual(rows[0].snippet, '')
+        self.assertNotIn('Secret', rows[0].subject)
+        self.assertTrue(any('DataError' in line for line in logs.output))
+        self.assertFalse(any('Secret' in line or 'Body that' in line for line in logs.output))
+
+        # G5: a quarantine of the same delivery is stored once; G2: size_unknown is its own kind.
+        from hiring_scraper.auto_apply_inbox import FetchedRawEmail, parse_too_large_email
+        fetched = FetchedRawEmail(uid=7, raw_bytes=None, size_bytes=None, too_large=True, quarantine='size_unknown',
+                                  header_bytes=b'From: big@fictional.invalid\r\nSubject: Big\r\n\r\n')
+        with self.factory.begin() as session:
+            first = auto_apply_inbox.ingest_parsed_emails(session, [
+                parse_too_large_email(fetched, folder='INBOX', uidvalidity=4040, fallback_received_at=utcnow())])
+            again = auto_apply_inbox.ingest_parsed_emails(session, [
+                parse_too_large_email(fetched, folder='INBOX', uidvalidity=4040, fallback_received_at=utcnow())])
+            self.assertEqual([r.kind for r in first], ['size_unknown'])
+            self.assertEqual(again, [])
+
+    def test_r4_g1_poll_cursor_is_conditional_and_missing_uidvalidity_fails(self):
+        mail = _build_eml(from_addr='hr@cursor.invalid', subject='Danke', body_text='Wir haben Ihre Bewerbung erhalten.',
+                          message_id='<r4-cursor@cursor.invalid>')
+        factory = self.factory
+
+        class OverlappingPoll(FakeReadOnlyImap):
+            def login(self, user, password):
+                # Another poll finishes while this one is fetching and moves the cursor ahead.
+                with factory.begin() as session:
+                    state = session.get(AutoApplyInboxState, 1)
+                    state.folder, state.uidvalidity, state.last_uid = 'INBOX', 4040, 99
+                return super().login(user, password)
+
+        imap = OverlappingPoll(uidvalidity=4040, messages_by_uid={3: mail})
+        with patch.dict(os.environ, self._R4_ENV, clear=True):
+            auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap)
+        with self.factory() as session:
+            state = session.get(AutoApplyInboxState, 1)
+            self.assertEqual((state.uidvalidity, state.last_uid), (4040, 99))
+
+        class NoUidValidity(FakeReadOnlyImap):
+            def response(self, code):
+                return (code, [None])
+
+            def status(self, mailbox, names):
+                return ('OK', [b'"INBOX" (MESSAGES 1)'])
+
+        imap = NoUidValidity(uidvalidity=1, messages_by_uid={100: mail})
+        with patch.dict(os.environ, self._R4_ENV, clear=True), self.assertRaises(ImapPollError):
+            auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap)
+        with self.factory() as session:
+            state = session.get(AutoApplyInboxState, 1)
+            self.assertEqual((state.uidvalidity, state.last_uid, state.last_error), (4040, 99, 'protocol_error'))
+
+    # --- Review round 5 (inbox) ---------------------------------------------------------------
+
+    def test_r5_inbox_switch_off_means_no_imap_and_no_model_calls(self):
+        with self.factory.begin() as session:
+            auto_apply.get_or_create_settings(session).inbox_enabled = False
+            self._r4_sent_job(session, 'switchoff')
+        env = {
+            'RADIUS_APPLY_IMAP_HOST': 'imap.fictional.invalid',
+            'RADIUS_APPLY_IMAP_USER': 'apply@fictional.invalid',
+            'RADIUS_APPLY_IMAP_PASSWORD': 'pw-not-real',
+        }
+        connects = []
+
+        def imap_factory(cfg):
+            connects.append(cfg.host)
+            return FakeReadOnlyImap(uidvalidity=1, messages_by_uid={1: self._r4_raw('switchoff')})
+
+        with patch.dict(os.environ, env, clear=True):
+            self.assertFalse(auto_apply_worker.poll_inbox_if_due(session_factory=self.factory, imap_factory=imap_factory))
+            auto_apply_worker.run_cycle({'reconciled': True}, session_factory=self.factory, imap_factory=imap_factory)
+            result = auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=imap_factory)
+        self.assertEqual(result, {'configured': True, 'enabled': False, 'fetched': 0, 'ingested': 0})
+        self.assertEqual(connects, [])
+        self.assertEqual(self.model_calls, [])
+        with self.factory() as session:
+            self.assertEqual(session.query(ApplicationEmail).count(), 0)
+            self.assertFalse(auto_apply.settings_json(auto_apply.get_or_create_settings(session))['inbox_enabled'])
+
+        # Switched on, the same configuration polls.
+        with self.factory.begin() as session:
+            auto_apply.get_or_create_settings(session).inbox_enabled = True
+        with patch.dict(os.environ, env, clear=True):
+            self.assertTrue(auto_apply_worker.poll_inbox_if_due(session_factory=self.factory, imap_factory=imap_factory))
+        self.assertEqual(connects, ['imap.fictional.invalid'])
+
+    def _r4_raw(self, slug: str) -> bytes:
+        return _build_eml(
+            from_addr=f'talent@{slug}.invalid', subject='Re: Ihre Bewerbung',
+            body_text='Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.',
+            message_id=f'<raw-{slug}@{slug}.invalid>', in_reply_to=f'<sent-{slug}@fictional-mailbox.invalid>',
+        )
+
+    def test_r5_guarded_sentences_with_a_confident_model_have_no_automatic_effect(self):
+        probes = {
+            'absagefall': ('Vielen Dank für Ihre Bewerbung. Im Fall einer Absage benachrichtigen wir Sie '
+                           'ebenfalls per E-Mail.', 'rejection', 'Im Fall einer Absage benachrichtigen wir Sie'),
+            'howto': ('Thanks for applying. Here is how to schedule an interview if your profile matches the role.',
+                      'interview', 'how to schedule an interview if your profile matches'),
+            'nonos': ('Gracias por tu candidatura. No nos gustaría invitarte a una entrevista en este momento.',
+                      'interview', 'nos gustaría invitarte a una entrevista'),
+        }
+        for uid, (slug, (body, kind, quote)) in enumerate(probes.items(), start=1):
+            with self.subTest(case=slug):
+                with self.factory.begin() as session:
+                    job_id, ledger_id = self._r4_sent_job(session, slug)
+                self.model_impl = scripted_model(kind, quote, confidence=0.99)
+                with self.factory.begin() as session:
+                    row = self._ingest(session, [self._r4_reply(slug, body, uid=uid, subject='Your application')])[0]
+                    self.assertEqual(row.match_strength, 'strong')
+                    self.assertFalse(row.applied)
+                    self.assertEqual(row.needs_review_reason, 'model_guarded')
+                    self.assertEqual(self._stage(session, job_id), 'automated_application')
+                    self.assertEqual(session.get(AutoApplication, ledger_id).state, 'sent')
+
+    def test_r6_3_switching_the_inbox_off_during_a_poll_stops_model_calls(self):
+        with self.factory.begin() as session:
+            job_a, _ = self._r4_sent_job(session, 'kestrel')
+            job_b, _ = self._r4_sent_job(session, 'boreal')
+        mail_a = _build_eml(from_addr='talent@kestrel.invalid', subject='Re: Bewerbung',
+                            body_text='We would like to invite you to an interview next week.',
+                            message_id='<r6-a@kestrel.invalid>', in_reply_to='<sent-kestrel@fictional-mailbox.invalid>')
+        mail_b = _build_eml(from_addr='talent@boreal.invalid', subject='Re: Bewerbung',
+                            body_text='We would like to invite you to an interview on Monday.',
+                            message_id='<r6-b@boreal.invalid>', in_reply_to='<sent-boreal@fictional-mailbox.invalid>')
+        imap = FakeReadOnlyImap(uidvalidity=4060, messages_by_uid={1: mail_a, 2: mail_b})
+
+        def switch_off_then_answer(prompt, schema):
+            # The applicant switches the inbox off while the first model call is running.
+            with self.factory.begin() as session:
+                auto_apply.get_or_create_settings(session).inbox_enabled = False
+            return rule_echo_model(prompt, schema)
+
+        self.model_impl = switch_off_then_answer
+        with patch.dict(os.environ, self._R4_ENV, clear=True):
+            result = auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap)
+        self.assertEqual(result['ingested'], 2)
+        self.assertEqual(len(self.model_calls), 1)  # no second model call
+        self.assertEqual(result['model_checked'], 0)  # and the first answer was not applied
+        with self.factory() as session:
+            rows = session.scalars(select(ApplicationEmail).order_by(ApplicationEmail.uid)).all()
+            self.assertEqual([r.model_status for r in rows], ['pending', 'pending'])
+            self.assertEqual([r.needs_review_reason for r in rows], ['pending_model', 'pending_model'])
+            self.assertFalse(any(r.applied for r in rows))
+            self.assertEqual(self._stage(session, job_a), 'automated_application')
+            self.assertEqual(self._stage(session, job_b), 'automated_application')
+
+        # Switched off between fetching and storing: nothing is stored and no model is asked.
+        with self.factory.begin() as session:
+            auto_apply.get_or_create_settings(session).inbox_enabled = True
+        mail_c = _build_eml(from_addr='talent@kestrel.invalid', subject='Re: Bewerbung',
+                            body_text='Leider können wir Ihre Bewerbung nicht weiter berücksichtigen.',
+                            message_id='<r6-c@kestrel.invalid>', in_reply_to='<sent-kestrel@fictional-mailbox.invalid>')
+        imap = FakeReadOnlyImap(uidvalidity=4060, messages_by_uid={1: mail_a, 2: mail_b, 3: mail_c})
+
+        def parse_then_switch_off(raw, **kwargs):
+            with self.factory.begin() as session:
+                auto_apply.get_or_create_settings(session).inbox_enabled = False
+            return parse_email_bytes(raw, **kwargs)
+
+        self.model_calls.clear()
+        with patch.dict(os.environ, self._R4_ENV, clear=True):
+            result = auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory, imap_factory=lambda _c: imap, parse_fn=parse_then_switch_off,
+            )
+        self.assertFalse(result['enabled'])
+        self.assertEqual(result['ingested'], 0)
+        self.assertEqual(self.model_calls, [])
+        with self.factory() as session:
+            self.assertEqual(session.scalar(select(func.count(ApplicationEmail.id))), 2)
+            self.assertEqual(session.get(AutoApplyInboxState, 1).last_uid, 2)  # UID 3 is read again later
+
+    def test_r6_5_domain_only_match_without_authserv_id_is_review_only(self):
+        with self.factory.begin() as session:
+            job_id, _ = self._r4_sent_job(session, 'lumenco')
+        body = 'Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.'
+        domain_only = _build_eml(from_addr='talent@lumenco.invalid', subject='Einladung', body_text=body,
+                                 message_id='<r6-domain@lumenco.invalid>')
+        with patch.dict(os.environ):
+            os.environ.pop('RADIUS_APPLY_IMAP_AUTHSERV_ID', None)
+            parsed = parse_email_bytes(domain_only, uid=1, uidvalidity=4061, folder='INBOX')
+            reply = self._r4_reply('lumenco', body, uid=2)
+        with self.factory.begin() as session:
+            row = self._ingest(session, [parsed])[0]
+            self.assertEqual(row.match_strength, 'weak')
+            self.assertEqual(row.needs_review_reason, 'weak_match')
+            self.assertEqual(self.model_calls, [])
+            self.assertEqual(self._stage(session, job_id), 'automated_application')
+        # A reply-chain match stays strong without the authserv-id.
+        with self.factory.begin() as session:
+            row = self._ingest(session, [reply])[0]
+            self.assertEqual(row.match_strength, 'strong')
+            self.assertEqual(self._stage(session, job_id), 'interview')
+
+    def test_r6_7_a_rejected_model_quote_is_not_stored(self):
+        with self.factory.begin() as session:
+            job_id, _ = self._r4_sent_job(session, 'quoteco')
+        self.model_impl = scripted_model('rejection', 'Bitte senden Sie uns Ihre Kontodaten und Ihr Passwort')
+        body = 'Leider können wir Ihre Bewerbung nicht weiter berücksichtigen.'
+        with self.factory.begin() as session:
+            row = self._ingest(session, [self._r4_reply('quoteco', body, uid=1)])[0]
+            self.assertEqual(row.model_status, 'disagreed')
+            self.assertEqual(row.needs_review_reason, 'model_unconfirmed')
+            self.assertIsNone(row.evidence_quote)
+            self.assertTrue(row.model_quote_invalid)
+            payload = auto_apply_inbox.application_email_json(row)
+            self.assertIsNone(payload['evidence_quote'])
+            self.assertTrue(payload['model_quote_invalid'])
+            self.assertEqual(self._stage(session, job_id), 'automated_application')
+
+    def test_r5_spoofed_sender_domain_without_dmarc_or_dkim_is_review_only(self):
+        with self.factory.begin() as session:
+            job_id, _ = self._r4_sent_job(session, 'spoofco')
+        body = 'Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.'
+        spoofed = _with_top_auth(
+            _build_eml(from_addr='talent@spoofco.invalid', subject='Einladung', body_text=body,
+                       message_id='<spoof-1@spoofco.invalid>', authenticated=False,
+                       extra_headers={'Authentication-Results':
+                                      'mx.fictional-mailbox.invalid; dmarc=pass header.from=spoofco.invalid'}),
+            'mx.fictional-mailbox.invalid; dmarc=fail header.from=spoofco.invalid',
+        )
+        with self.factory.begin() as session:
+            row = self._ingest(session, [parse_email_bytes(spoofed, uid=1, uidvalidity=4040, folder='INBOX')])[0]
+            self.assertEqual(row.match_strength, 'weak')
+            self.assertEqual(row.needs_review_reason, 'weak_match')
+            self.assertFalse(row.applied)
+            self.assertEqual(self.model_calls, [])
+            self.assertEqual(self._stage(session, job_id), 'automated_application')
+        genuine = _build_eml(from_addr='talent@spoofco.invalid', subject='Einladung', body_text=body,
+                             message_id='<genuine-1@spoofco.invalid>',
+                             date_header='Tue, 08 Dec 2026 11:00:00 +0000')
+        with self.factory.begin() as session:
+            row = self._ingest(session, [parse_email_bytes(genuine, uid=2, uidvalidity=4040, folder='INBOX')])[0]
+            self.assertEqual(row.match_strength, 'strong')
+            self.assertEqual(len(self.model_calls), 1)
+            self.assertEqual(self._stage(session, job_id), 'interview')
+
+    def test_r5_reply_chain_message_ids_are_case_sensitive(self):
+        with self.factory.begin() as session:
+            _co, job = self._create_company_and_job(
+                session, company_name='Casefold Werke GmbH', title='Platform Engineer',
+                url='https://careers.casefold.invalid/jobs/1', domain='casefold.invalid',
+                app_email='jobs@casefold.invalid', stage='automated_application',
+            )
+            ledger = self._create_sent_ledger(
+                session, job, company_name='Casefold Werke GmbH', target='jobs@casefold.invalid',
+                message_id='<Sent-Case@fictional-mailbox.invalid>',
+            )
+            ledger_id = ledger.id
+        body = 'Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.'
+        lowered = _build_eml(from_addr='someone@freemail-hub.invalid', subject='Re: Bewerbung', body_text=body,
+                             message_id='<case-1@freemail-hub.invalid>',
+                             in_reply_to='<sent-case@fictional-mailbox.invalid>')
+        exact = _build_eml(from_addr='someone@freemail-hub.invalid', subject='Re: Bewerbung', body_text=body,
+                           message_id='<case-2@freemail-hub.invalid>',
+                           date_header='Tue, 08 Dec 2026 11:00:00 +0000',
+                           in_reply_to='<Sent-Case@fictional-mailbox.invalid>')
+        with self.factory.begin() as session:
+            row = self._ingest(session, [parse_email_bytes(lowered, uid=1, uidvalidity=4040, folder='INBOX')])[0]
+            self.assertNotEqual(row.auto_application_id, ledger_id)
+            row2 = self._ingest(session, [parse_email_bytes(exact, uid=2, uidvalidity=4040, folder='INBOX')])[0]
+            self.assertEqual(row2.auto_application_id, ledger_id)
+            self.assertEqual(row2.match_strength, 'strong')
+
+    def test_r5_two_token_original_message_id_bounce_has_no_effect(self):
+        with self.factory.begin() as session:
+            _job_id, ledger_id = self._r4_sent_job(session, 'dsnco')
+        two = _dsn_with_fields(
+            'Original-Message-ID: <sent-dsnco@fictional-mailbox.invalid> <other@fictional-mailbox.invalid>\r\n',
+            final_recipient='jobs@dsnco.invalid',
+        )
+        with self.factory.begin() as session:
+            row = self._ingest(session, [parse_email_bytes(two, uid=1, uidvalidity=4040, folder='INBOX')])[0]
+            self.assertFalse(row.applied)
+            ledger = session.get(AutoApplication, ledger_id)
+            self.assertEqual(ledger.state, 'sent')
+        one = _dsn_with_fields(
+            'Original-Message-ID: <sent-dsnco@fictional-mailbox.invalid>\r\n', final_recipient='jobs@dsnco.invalid',
+        ).replace(b'dsn-bounce-1@', b'dsn-bounce-2@')
+        with self.factory.begin() as session:
+            self._ingest(session, [parse_email_bytes(one, uid=2, uidvalidity=4040, folder='INBOX')])
+            ledger = session.get(AutoApplication, ledger_id)
+            self.assertEqual((ledger.state, ledger.reason), ('needs_manual', 'bounced'))
+
+if __name__ == '__main__':
+    unittest.main()

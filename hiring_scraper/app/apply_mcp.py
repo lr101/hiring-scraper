@@ -71,8 +71,27 @@ TOOLS = [
                         'description': 'Each question, consent or blocker the applicant must handle.'}}}},
 ]
 
+SUBMIT_TOOL = {
+    'name': 'submit_application',
+    'description': (
+        'Submit the completed application form. The session itself locates and validates the final '
+        'submit control inside the filled form — do not pass an element ref. '
+        'Only available in autonomous sessions after every required field is filled, files are uploaded, '
+        'and validation errors are resolved. In dry-run mode this records what would be submitted without clicking.'
+    ),
+    'inputSchema': {
+        'type': 'object',
+        'properties': {
+            'summary': {'type': 'string', 'description': 'Brief summary of what was filled.'},
+        },
+    },
+}
 
-def main(path: str) -> None:
+AUTONOMOUS_TOOLS = [*TOOLS, SUBMIT_TOOL]
+
+
+def main(path: str, *, autonomous: bool = False) -> None:
+    tools = AUTONOMOUS_TOOLS if autonomous else TOOLS
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connection.connect(path)
     stream = connection.makefile('rwb')
@@ -92,7 +111,7 @@ def main(path: str) -> None:
                 'protocolVersion': (message.get('params') or {}).get('protocolVersion', '2025-06-18'),
                 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'radius-apply', 'version': '1'}}})
         elif method == 'tools/list':
-            send({'jsonrpc': '2.0', 'id': identifier, 'result': {'tools': TOOLS}})
+            send({'jsonrpc': '2.0', 'id': identifier, 'result': {'tools': tools}})
         elif method == 'tools/call':
             params = message.get('params') or {}
             stream.write(json.dumps({'tool': params.get('name'), 'args': params.get('arguments') or {}}).encode() + b'\n')
@@ -108,4 +127,4 @@ def main(path: str) -> None:
 
 
 if __name__ == '__main__':
-    main(sys.argv[1])
+    main(sys.argv[1], autonomous='--autonomous' in sys.argv[2:])

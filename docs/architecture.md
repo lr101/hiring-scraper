@@ -24,6 +24,7 @@ development, run the same modules with `python -m hiring_scraper.app.<module>`.
 | Model containers | `llm`, `llm-reranker` | llama.cpp servers for the pinned Qwen3.5-4B (posting analysis) and Qwen3-Reranker-0.6B (CV evidence checks). CPU only. Optional `local-models` compose profile. |
 | Profile match worker | `app.profile_match_worker` | Scores profiles against jobs from stored analyses and evidence (no inference), rebuilds stale matches, re-checks the scrape-time filter after profile edits (`app.scrape_filter`), and runs bounded background cleanup (`app.cleanup`). |
 | Application preparation worker | `app.application_preparation_worker` | Runs inference and PDF rendering on separate threads with independent PostgreSQL queues. |
+| Auto-apply worker | `app.auto_apply_worker` | Imports the optional manual-application Google Sheet, polls the optional read-only IMAP application inbox every 5 minutes, plans eligible non-LinkedIn candidates, prepares AI documents/PDFs, and sends at most one application per cycle (opt-in, dry-run by default, synchronous commit before send). |
 
 PostgreSQL (with PostGIS and pgvector) is the only database. Development and tests use
 the same migrated schema and the same workers as production; requests never match,
@@ -75,7 +76,7 @@ flowchart LR
   which `scripts/dev/migrate.py` and the test harness apply too). Write sites declare source changes through
   `source_changes.py`, which invalidates caches, queues rematching and publishes search generations. Routers live beside their domain: `journey.py`
   (stages, Journey list, momentum), `focus.py` (Today's focus), `profiles.py`,
-  `companion.py`, `application_documents_v2.py`, `apply_sessions.py` (live Codex form filling); `api.py` keeps search, companies,
+  `companion.py`, `application_documents_v2.py`, `apply_sessions.py` (live Codex form filling), `auto_apply_api.py` (auto-apply settings, sheet import and ledger); `api.py` keeps search, companies,
   feeds and discovery.
 - `frontend/` — React + TypeScript + Vite single-page app.
 - `extensions/application-companion/` — Chrome extension that fills application
@@ -136,6 +137,63 @@ drives, non-GET navigations are aborted unless they directly follow a click or
 key the guard approved (the next tool call closes that window). Requests to non-public addresses are always aborted.
 The request handler reads the profile, documents and cached verified PDFs once;
 the session never touches the database.
+
+## Auto-apply
+
+`app.auto_apply_worker` (service `auto-apply-worker`, migration `0054_auto_apply`) automates
+well-matching non-LinkedIn applications by email or autonomous Codex form filling while leaving
+very-fitting roles (`match_score >= manual_score`) to the applicant (see [auto-apply spec](auto-apply.md)).
+It is disabled and in `dry_run` mode by default.
+
+- **Manual-application sheet:** `auto_apply_sheet.py` converts public `docs.google.com` Google Sheets
+  links to CSV exports, fetches them through the SSRF-checked HTTP client, and discards every
+  unrecognised column (notably `Notes / Salary`) at parse time. Rows replace `external_applications`
+  atomically, match Radius jobs by normalized URL or company key + title, update untouched Radius
+  stages without overwriting explicit decisions, and contribute unmatched dated applications to
+  Journey momentum without double counting.
+- **Never apply twice:** `auto_applications` enforces a unique partial index on
+  `(profile_id, vacancy_key)` where `mode = 'live' AND (state <> 'skipped' OR send_attempted)`
+  (squashed migration `0054_auto_apply`). Live mode requires the server env gate
+  `RADIUS_AUTO_APPLY_LIVE=1` (otherwise `PUT mode='live'` returns 409 and the worker leaves live
+  rows untouched). Before every live SMTP send and before the browser opens any page for a live
+  form session, the worker follows the lock order (`auto_apply_authorise` advisory lock
+  `(85793011, 12)` → settings → ledger rows → `job_applications` rows), re-verifies settings,
+  eligibility via the unified `resolve_channel`, reservation target/channel/company, and
+  fail-closed document freshness, and commits `state = 'sending'`, `send_attempted = true`,
+  `claim_token`, and `sending_started_at` synchronously. All final writes fence on `claim_token`;
+  live form sessions check their claim token before each tool call and count outgoing non-GET
+  requests (`sent` on confirmation, return to `ready`/`needs_manual` clearing `send_attempted`
+  only when zero non-GETs left, `uncertain` otherwise); startup and periodic recovery mark only
+  `sending` rows older than 45 minutes as `uncertain` and never auto-retry.
+- **Channels and credentials:** SMTP credentials come solely from `RADIUS_APPLY_SMTP_*` /
+  `RADIUS_APPLY_FROM` environment variables and are never stored, logged or returned. Autonomous form
+  sessions reuse `apply_session.py` inside the worker without a viewer, checking every redirect hop
+  via `route.fetch(max_redirects=0)` before connecting, blocking WebSockets in `no_post`/dry-run
+  via `route_web_socket`, verifying form frame + action host (exact host on multi-tenant ATS
+  domains), and exposing `submit_application` only to autonomous sessions while keeping interactive
+  sessions' never-submit guard unchanged.
+- **Application inbox (phase 2, in migration `0054_auto_apply`):**
+  `auto_apply_inbox.py` and `app/auto_apply_inbox.py` poll the dedicated mailbox every 5 minutes over
+  TLS using strictly read-only IMAP (`EXAMINE`, `RFC822.SIZE`, `INTERNALDATE`, `BODY.PEEK[]` only;
+  never `STORE`, `EXPUNGE`, `MOVE`, `COPY`, or `APPEND`) with env-only credentials
+  (`RADIUS_APPLY_IMAP_*`, user/password defaulting to SMTP) and category-only IMAP errors. Polling is
+  bounded (50 messages/cycle, 60 s budget, 5 MB `too_large` header-only quarantine, 200 MIME parts,
+  `unparseable` quarantine so cursors pass permanent parse failures while stopping at transient fetch
+  failures), persists `(folder, uidvalidity, last_uid)` together only on success, and deduplicates by
+  `(folder, uidvalidity, uid)` and SHA-256 `fingerprint` while flagging same-`Message-ID`/different-fingerprint
+  messages for review. Attachments, forwarded `message/rfc822`/`message/global`, `text/rfc822-headers`,
+  and non-first `multipart/report` subtrees are never read into text; snippets come only from the first
+  top-level text part and are cleared after 180 days by `app/cleanup.py`. Automatic effects run only on
+  strong identity (exact 5.x.x failed DSN matching original `Message-ID` + `Final-Recipient`, unique
+  live-ledger reply chain, or non-generic/non-ATS registrable domain with one active application at that
+  company); ATS, company-name, and title tie-break matches stay weak/review-only, and auto-submitted,
+  list/bulk, out-of-office, own-`From`, `METHOD:CANCEL`, and delay DSNs have no effect. Quote-stripped
+  DE/EN/ES rules require affirmative interview/offer wording (guarded against conditionals and negations).
+  Stage writes take Journey's lock sequence and re-read under it (automatic `interview`/`rejected` only
+  from `waiting_for_reply`/`automated_application`), sheet sync never lowers stage rank, bounces preserve
+  `send_attempted` daily-limit counts, undo verifies `effect_record` timestamps, deletes only its own
+  momentum event id, never restores `sending`, and suppresses focus alerts; all mailbox-data API
+  responses send `Cache-Control: no-store` (see [application inbox spec](auto-apply-inbox.md)).
 
 ## Invariants
 
@@ -335,6 +393,7 @@ a later tick. Shutdown stops the worker from starting another cleanup batch.
 | Search snapshots | Two freshness buckets (30 minutes) for prewarmed snapshots, `CLEANUP_SNAPSHOT_HOURS` (24 hours) for interactive snapshots | 20 snapshots and 500 results | Expire old snapshots for paging and remove their results in batches. Delete the snapshot row once its results are gone. |
 | Closed-job vectors | `CLEANUP_CLOSED_JOB_VECTOR_DAYS` (7 days) | 500 | Vectors for jobs that are still closed and have no current or archived feedback status. Reopening queues the vector again when it is missing. |
 | Queue rows | Immediate | 500 each | Orphaned `job_location_scope_dirty` marks, inactive `match_evidence_queue` entries, inactive `match_dirty_jobs` entries with no stored match or automatic New application, and analysis queue entries that are inactive, already analysed or past their freshness window and have no priority or user intent. |
+| Email snippets | `CLEANUP_EMAIL_SNIPPET_DAYS` (180 days) | 500 | Clears `application_emails.snippet` to `''` for messages received over 180 days ago while preserving metadata. |
 
 `CLEANUP_BATCH_SIZE` sets the flat batch limit and also supplies the job limit
 when `CLEANUP_JOB_BATCH_SIZE` is unset. `CLEANUP_SNAPSHOT_BATCH_SIZE` is capped
