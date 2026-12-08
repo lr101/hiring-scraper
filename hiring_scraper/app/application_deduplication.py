@@ -48,8 +48,8 @@ def reserve_vacancy_identity_writer(session, *, wait=True):
     return bool(session.scalar(text('SELECT pg_try_advisory_xact_lock(85793011, 6)')))
 
 
-def index_vacancy_identities(session, job_ids):
-    """Union retained vacancy keys for changed jobs; return affected group IDs."""
+def index_vacancy_identities(session, job_ids, *, changed_memberships: set[int] | None = None):
+    """Union retained vacancy keys and report affected groups and changed memberships."""
     ids = sorted(set(job_ids))
     if not ids:
         return set()
@@ -99,9 +99,8 @@ def index_vacancy_identities(session, job_ids):
                     {'key_hash': key_hash, 'vacancy_group_id': group_id} for key_hash in missing])
             if job_group_id is None:
                 session.execute(insert(JobVacancyGroup).values(job_id=job.id, vacancy_group_id=group_id))
-            elif job_group_id != group_id:
-                session.execute(update(JobVacancyGroup).where(JobVacancyGroup.job_id == job.id)
-                                .values(vacancy_group_id=group_id))
+            if changed_memberships is not None and (merged or job_group_id is None):
+                changed_memberships.add(job.id)
             session.expire(job, ['vacancy_group'])
     affected = set()
     for start in range(0, len(ids), 200):

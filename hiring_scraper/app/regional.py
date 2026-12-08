@@ -13,10 +13,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, selectinload, undefer
 
 from hiring_scraper.app import source_changes
-from hiring_scraper.app.models import Company, Job, JobFeed, UserProfile
+from hiring_scraper.app.job_ingestion import job_source_content_hash, needs_last_seen_refresh
+from hiring_scraper.app.models import Company, Job, JobFeed, UserProfile, reserve_job_source_rows
 from hiring_scraper.app.job_search import (
     job_search_signature, refresh_application_matches_for_jobs, replace_job_locations,
 )
@@ -65,7 +66,8 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
     feeds with a saved location and radius in ``source_config``.
     """
     counts = {'companies_created': 0, 'feeds_created': 0, 'jobs_created': 0, 'jobs_updated': 0, 'skipped': 0}
-    feed_ids = set()
+    seen_feed_ids: set[int] = set()
+    changed_feed_ids: set[int] = set()
     touched_job_ids: set[int] = set()
     written_companies: set[int] = set()
     for row in _rows(snapshot):
@@ -107,10 +109,15 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
             session.add(company)
             session.flush()
             counts['companies_created'] += 1
+            written_companies.add(company.id)
         else:
-            company.name = job_data['company_name']
-            if job_data['raw_metadata'].get('employer_type') == 'agency':
+            before_company = source_changes.tracked_values(company)
+            if company.name != job_data['company_name']:
+                company.name = job_data['company_name']
+            if job_data['raw_metadata'].get('employer_type') == 'agency' and company.category != 'agency':
                 company.category = 'agency'
+            if source_changes.tracked_values(company) != before_company:
+                written_companies.add(company.id)
         feed = session.scalar(select(JobFeed).where(JobFeed.company_id == company.id, JobFeed.provider == 'arbeitsagentur'))
         if feed is None:
             feed = JobFeed(company_id=company.id, provider='arbeitsagentur', tenant=company.source_id,
@@ -119,36 +126,36 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
             session.add(feed)
             session.flush()
             counts['feeds_created'] += 1
-        written_companies.add(company.id)
-        feed.next_scan_at = None
-        feed.status = 'selected_search'
-        feed.last_checked_at = _timestamp(observed_at or job_data['raw_metadata'].get('source_observed_at'))
-        feed_ids.add(feed.id)
+            changed_feed_ids.add(feed.id)
+        else:
+            before_feed = source_changes.tracked_values(feed)
+            if feed.next_scan_at is not None:
+                feed.next_scan_at = None
+            if feed.status != 'selected_search':
+                feed.status = 'selected_search'
+            if source_changes.tracked_values(feed) != before_feed:
+                changed_feed_ids.add(feed.id)
+        seen = _timestamp(observed_at or job_data['raw_metadata'].get('source_observed_at'))
+        feed.last_checked_at = seen
+        seen_feed_ids.add(feed.id)
         job = session.scalar(select(Job).where(
             Job.feed_id == feed.id, Job.external_id == job_data['external_id']
-        ).options(selectinload(Job.locations)))
+        ).options(selectinload(Job.locations), undefer(Job.source_content_hash)))
         created = job is None
-        if created:
-            job = Job(feed_id=feed.id, external_id=job_data['external_id'], title=job_data['title'], url=job_data['url'])
-            session.add(job)
-            counts['jobs_created'] += 1
-        else:
-            counts['jobs_updated'] += 1
-        before_signature = None if created else job_search_signature(job)
         metadata = job_data['raw_metadata']
-        prior = dict(job.raw_metadata or {})
+        prior = dict(job.raw_metadata or {}) if job is not None else {}
+        existing_description = job.description if job is not None else None
         description = job_data.get('description')
         detail_ok = metadata.get('detail_state') == 'ok'
-        keep_description = bool(job.description) and (not description or (not detail_ok and len(description) < len(job.description)))
-        if not keep_description:
-            job.description = description
+        keep_description = bool(existing_description) and (not description or (not detail_ok and len(description) < len(existing_description)))
+        final_description = existing_description if keep_description else description
         raw_old = prior.get('source_record', {})
         raw_new = metadata.get('source_record', {})
         source_record = dict(raw_old) if isinstance(raw_old, dict) else {}
         if isinstance(raw_new, dict):
             source_record.update({key: value for key, value in raw_new.items() if value is not None and value != '' and value != []})
         if keep_description:
-            source_record['stellenangebotsBeschreibung'] = job.description
+            source_record['stellenangebotsBeschreibung'] = final_description
         # Preserve earlier detailed evidence when summary-only refreshes omit it.
         merged = {**prior, **{key: value for key, value in metadata.items() if value is not None and value != [] and value != {}}}
         merged.setdefault('remote_country_codes', [])
@@ -161,11 +168,12 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
             merged['description_preserved_from_previous_capture'] = True
         prior_evidence = prior.get('field_evidence') or {}
         evidence = dict(prior_evidence)
-        job.title = job_data['title']
-        job.url = job_data['url']
-        for key in ('location_text', 'employment_type', 'date_posted', 'salary'):
-            if job_data.get(key):
-                setattr(job, key, job_data[key])
+        final_title = job_data['title']
+        final_url = job_data['url']
+        final_location_text = job_data.get('location_text') or (job.location_text if job is not None else None)
+        final_employment_type = job_data.get('employment_type') or (job.employment_type if job is not None else None)
+        final_date_posted = job_data.get('date_posted') or (job.date_posted if job is not None else None)
+        final_salary = job_data.get('salary') or (job.salary if job is not None else None)
         # "Home office possible" cannot revoke an earlier explicit percentage.
         # A new explicit negative, percentage or negotiated type supplies the
         # evidence needed to replace the previously observed arrangement.
@@ -177,11 +185,8 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
                                or (prior.get('homeoffice_percentage') is None and prior.get('homeoffice_type') is None
                                    and 'homeofficemoeglich' in raw_new))
         if replace_arrangement:
-            job.is_remote = bool(job_data.get('is_remote'))
-            job.work_arrangement = job_data.get('work_arrangement')
-            if explicit_negative:
-                job.is_remote = False
-                job.work_arrangement = None
+            final_is_remote = False if explicit_negative else bool(job_data.get('is_remote'))
+            final_work_arrangement = None if explicit_negative else job_data.get('work_arrangement')
             for key in ('homeoffice_possible', 'homeoffice_type', 'homeoffice_percentage'):
                 merged[key] = metadata.get(key)
             if explicit_negative or explicit_negotiated:
@@ -190,28 +195,25 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
             if explicit_negative:
                 merged['homeoffice_type'] = None
                 source_record.pop('homeofficetyp', None)
-            evidence['work_arrangement'] = {**_provenance(metadata), 'is_remote': job.is_remote,
-                                            'work_arrangement': job.work_arrangement,
+            evidence['work_arrangement'] = {**_provenance(metadata), 'is_remote': final_is_remote,
+                                            'work_arrangement': final_work_arrangement,
                                             **{key: merged.get(key) for key in
                                                ('homeoffice_possible', 'homeoffice_type', 'homeoffice_percentage')}}
         else:
+            final_is_remote = bool(job.is_remote) if job is not None else False
+            final_work_arrangement = job.work_arrangement if job is not None else None
             for key in ('homeoffice_possible', 'homeoffice_type', 'homeoffice_percentage'):
                 merged[key] = prior.get(key)
             if 'work_arrangement' not in evidence:
-                evidence['work_arrangement'] = {**_provenance(prior), 'is_remote': job.is_remote,
-                                                'work_arrangement': job.work_arrangement}
-        seen = _timestamp(observed_at or metadata.get('source_observed_at'))
-        if created:
-            job.first_seen_at = seen
-        job.last_seen_at = seen
-        # Seeing a job explicitly can reopen it; selected-search absence never closes.
-        job.is_active = True
-        job.closed_at = None
+                evidence['work_arrangement'] = {**_provenance(prior), 'is_remote': final_is_remote,
+                                                'work_arrangement': final_work_arrangement}
+        old_locations = [{'label': location.label, 'latitude': location.latitude,
+                          'longitude': location.longitude, 'precision': location.precision,
+                          'country_code': location.country_code}
+                         for location in (job.locations if job is not None else [])]
         locations = job_data.get('locations')
+        merged_locations: list[dict] | None = None
         if isinstance(locations, list) and locations:
-            old_locations = [{'label': location.label, 'latitude': location.latitude,
-                              'longitude': location.longitude, 'precision': location.precision,
-                              'country_code': location.country_code} for location in job.locations]
             merged_locations, location_evidence = [], []
             for location in locations:
                 if not isinstance(location, dict) or not location.get('label'):
@@ -233,19 +235,81 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
                     origin = _provenance(previous[0]) if len(previous) == 1 else _provenance(prior)
                 merged_locations.append(current)
                 location_evidence.append({**origin, **current})
-            replace_job_locations(job, merged_locations)
             evidence['locations'] = location_evidence
         merged['field_evidence'] = evidence
-        job.raw_metadata = merged
+        candidate_locations = merged_locations if merged_locations is not None else old_locations
+        candidate_fields = {
+            'title': final_title,
+            'url': final_url,
+            'description': final_description,
+            'location_text': final_location_text,
+            'is_remote': final_is_remote,
+            'work_arrangement': final_work_arrangement,
+            'employment_type': final_employment_type,
+            'schedule': job.schedule if job is not None else None,
+            'department': job.department if job is not None else None,
+            'seniority': job.seniority if job is not None else None,
+            'date_posted': final_date_posted,
+            'salary': final_salary,
+            'raw_metadata': merged,
+        }
+        content_hash = job_source_content_hash(candidate_fields, candidate_locations)
+        if not created and job.is_active and job.source_content_hash == content_hash:
+            if needs_last_seen_refresh(job.last_seen_at, seen):
+                reserve_job_source_rows(session, [job.id])
+                job.last_seen_at = seen
+            continue
+
+        was_closed = False
+        if created:
+            job = Job(feed_id=feed.id, external_id=job_data['external_id'], title=final_title, url=final_url,
+                      first_seen_at=seen, last_seen_at=seen)
+            session.add(job)
+            counts['jobs_created'] += 1
+            before_signature = None
+        else:
+            reserve_job_source_rows(session, [job.id])
+            was_closed = not job.is_active
+            before_signature = job_search_signature(job)
+            counts['jobs_updated'] += 1
+        for key, value in (
+            ('title', final_title),
+            ('url', final_url),
+            ('description', final_description),
+            ('location_text', final_location_text),
+            ('employment_type', final_employment_type),
+            ('date_posted', final_date_posted),
+            ('salary', final_salary),
+            ('is_remote', final_is_remote),
+            ('work_arrangement', final_work_arrangement),
+            ('raw_metadata', merged),
+        ):
+            if getattr(job, key) != value:
+                setattr(job, key, value)
+        if merged_locations is not None:
+            replace_job_locations(job, merged_locations)
+        if job.source_content_hash != content_hash:
+            job.source_content_hash = content_hash
+        # Seeing a job explicitly can reopen it; selected-search absence never closes.
+        if not job.is_active:
+            job.is_active = True
+        if job.closed_at is not None:
+            job.closed_at = None
+        if created or was_closed or needs_last_seen_refresh(job.last_seen_at, seen):
+            job.last_seen_at = seen
         session.flush()
-        if created or job_search_signature(job) != before_signature:
+        if created or was_closed or job_search_signature(job) != before_signature:
             touched_job_ids.add(job.id)
-    for feed_id in feed_ids:
+    for feed_id in seen_feed_ids:
         feed = session.get(JobFeed, feed_id)
-        feed.job_count = session.scalar(select(func.count(Job.id)).where(Job.feed_id == feed_id, Job.is_active.is_(True)))
+        count = session.scalar(select(func.count(Job.id)).where(Job.feed_id == feed_id, Job.is_active.is_(True)))
+        if feed.job_count != count:
+            feed.job_count = count
     session.flush()
-    source_changes.companies_changed(session, written_companies)
-    source_changes.feeds_changed(session, feed_ids)
+    if written_companies:
+        source_changes.companies_changed(session, written_companies)
+    if changed_feed_ids:
+        source_changes.feeds_changed(session, changed_feed_ids)
     if touched_job_ids:
         refresh_application_matches_for_jobs(session, touched_job_ids)
     return counts

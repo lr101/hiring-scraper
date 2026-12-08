@@ -150,3 +150,26 @@ class RegionalVerifiedFieldRefreshTests(unittest.TestCase):
         self.assertEqual(job.locations[0].label, 'Mannheim')
         self.assertIsNone(job.locations[0].latitude)
         self.assertIsNone(job.locations[0].longitude)
+
+    def test_unchanged_regional_reimport_skips_job_update_and_rematch(self):
+        from sqlalchemy import delete, event
+        from hiring_scraper.app.models import MatchDirtyJob
+        self.session.commit()
+        self.session.execute(delete(MatchDirtyJob))
+        self.session.commit()
+
+        job_updates = []
+
+        def record(_conn, _cursor, statement, *_args):
+            if statement.lstrip().upper().startswith('UPDATE JOBS'):
+                job_updates.append(statement)
+
+        event.listen(self.engine, 'before_cursor_execute', record)
+        try:
+            counts = import_snapshot(self.session, [self.full])
+            self.session.commit()
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', record)
+        self.assertEqual(counts['jobs_updated'], 0)
+        self.assertEqual(job_updates, [])
+        self.assertEqual(self.session.scalars(select(MatchDirtyJob.job_id)).all(), [])

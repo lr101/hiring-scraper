@@ -355,13 +355,75 @@ def process_once(run):
     return True
 
 
-def prune_finished():
-    with SessionLocal.begin() as session:
-        session.execute(delete(Task).where(
-            Task.state.not_in(ACTIVE), Task.updated_at < utcnow() - RETENTION,
-        ))
-        session.execute(delete(RenderTask).where(
-            RenderTask.state == 'failed', RenderTask.updated_at < utcnow() - RETENTION))
+HELD_DRAFT_SQL = """
+    COALESCE(jsonb_typeof(t.record::jsonb->'held') = 'object'
+             AND t.record::jsonb->'held' <> '{}'::jsonb, false)
+"""
+
+_PRUNE_PREP_TASKS_SQL = text(f"""
+    WITH victims AS (
+        SELECT profile_id, job_id
+          FROM application_document_preparation_tasks t
+         WHERE state NOT IN ('running', 'cancelling')
+           AND updated_at < :cutoff
+           AND NOT ({HELD_DRAFT_SQL})
+         ORDER BY updated_at ASC, profile_id ASC, job_id ASC
+         LIMIT :limit
+         FOR UPDATE SKIP LOCKED
+    )
+    DELETE FROM application_document_preparation_tasks t
+     USING victims v
+     WHERE t.profile_id = v.profile_id
+       AND t.job_id = v.job_id
+""")
+
+_PRUNE_RENDER_TASKS_SQL = text("""
+    WITH victims AS (
+        SELECT profile_id, job_id, kind, version, template
+          FROM application_render_tasks
+         WHERE state = 'failed'
+           AND updated_at < :cutoff
+         ORDER BY updated_at ASC, profile_id ASC, job_id ASC, kind ASC, version ASC, template ASC
+         LIMIT :limit
+         FOR UPDATE SKIP LOCKED
+    )
+    DELETE FROM application_render_tasks rt
+     USING victims v
+     WHERE rt.profile_id = v.profile_id
+       AND rt.job_id = v.job_id
+       AND rt.kind = v.kind
+       AND rt.version = v.version
+       AND rt.template = v.template
+""")
+
+
+def prune_finished(
+    *,
+    now=None,
+    retention: timedelta | None = None,
+    batch_size: int = 500,
+    session=None,
+) -> tuple[int, int]:
+    """Delete up to ``batch_size`` expired finished preparation and failed render tasks."""
+    if session is None:
+        # The preparation worker also runs its legacy hourly housekeeping.
+        # Use the same retention and non-blocking lock as the match worker.
+        from hiring_scraper.app.cleanup import _try_cleanup_lock, flat_batch_size, task_days
+
+        with SessionLocal.begin() as owned_session:
+            if not _try_cleanup_lock(owned_session):
+                return 0, 0
+            return prune_finished(
+                now=now, retention=retention if retention is not None else timedelta(days=task_days()),
+                batch_size=min(batch_size, flat_batch_size()), session=owned_session,
+            )
+
+    cutoff = (now or utcnow()) - (RETENTION if retention is None else retention)
+    limit = max(1, int(batch_size))
+    params = {'cutoff': cutoff, 'limit': limit}
+    prep = session.execute(_PRUNE_PREP_TASKS_SQL, params)
+    renders = session.execute(_PRUNE_RENDER_TASKS_SQL, params)
+    return int(prep.rowcount or 0), int(renders.rowcount or 0)
 
 
 # --- Render lane -----------------------------------------------------------------

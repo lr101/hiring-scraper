@@ -195,17 +195,21 @@ class DiscoveryJobsApiTests(unittest.TestCase):
             session.add(feed)
             session.flush()
             feed_id = feed.id
-            job = Job(feed_id=feed.id, external_id="role-1", title="Old source role",
-                      url="https://acme.example/jobs/role-1", is_active=True,
-                      locations=[JobLocation(label='Karlsruhe', country_code='DE')])
-            session.add(job)
+            profile = UserProfile(name="Developer", preferences={})
+            session.add(profile)
             session.flush()
-            job_id = job.id
-            for stage in ('open', 'waiting_for_reply', 'automated_application', 'accepted', 'rejected'):
-                profile = UserProfile(name=stage, preferences={})
-                session.add(profile)
+            # Radius keeps one profile; each stage is tracked on its own posting from the old source.
+            stage_jobs = {}
+            for index, stage in enumerate(('open', 'waiting_for_reply', 'automated_application',
+                                           'accepted', 'rejected'), 1):
+                job = Job(feed_id=feed.id, external_id=f"role-{index}", title="Old source role",
+                          url=f"https://acme.example/jobs/role-{index}", is_active=True,
+                          locations=[JobLocation(label='Karlsruhe', country_code='DE')])
+                session.add(job)
                 session.flush()
-                session.add(JobApplication(profile_id=profile.id, job_id=job_id, status=stage))
+                stage_jobs[job.id] = stage
+                session.add(JobApplication(profile_id=profile.id, job_id=job.id, status=stage))
+            job_id = next(iter(stage_jobs))
 
         session = self.factory()
         try:
@@ -238,7 +242,9 @@ class DiscoveryJobsApiTests(unittest.TestCase):
             self.assertEqual(replacement.status, "pending")
             self.assertIsNotNone(replacement.next_scan_at)
             self.assertEqual(session.scalars(select(Job).where(Job.feed_id == replacement.id)).all(), [])
-            states = {row.profile.name: (row.status, row.previous_status)
+            self.assertEqual(session.scalars(select(Job.id).where(
+                Job.feed_id == feed_id, Job.is_active.is_(True))).all(), [])
+            states = {stage_jobs[row.job_id]: (row.status, row.previous_status)
                       for row in session.scalars(select(JobApplication))}
             self.assertEqual(states, {
                 'open': ('closed', 'open'),
@@ -248,7 +254,7 @@ class DiscoveryJobsApiTests(unittest.TestCase):
             })
             closed = pg.list_jobs(self.engine, 49.0068705, 8.4034195, 15, None, None, 'Karlsruhe', 0, 20,
                                    posting_status='closed', session=session)
-            self.assertEqual([item['id'] for item in closed['items']], [job_id])
+            self.assertEqual(sorted(item['id'] for item in closed['items']), sorted(stage_jobs))
 
     def test_managed_feed_source_replacement_retracts_retired_job_matches(self):
         with self.factory.begin() as session:

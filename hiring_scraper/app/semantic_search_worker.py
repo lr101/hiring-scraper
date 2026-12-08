@@ -341,71 +341,83 @@ def _mark_backfill_complete(entity_type: str) -> None:
         ))
 
 
-def _source_payloads(rows: list[tuple[str, int]]) -> dict[tuple[str, int], tuple[str, str]]:
+def _existing_document_versions(
+    session,
+    keys: list[tuple[str, int]],
+) -> dict[tuple[str, int], tuple[str, str]]:
+    if not keys:
+        return {}
+    rows = session.execute(
+        select(
+            SemanticSearchDocument.entity_type,
+            SemanticSearchDocument.entity_id,
+            SemanticSearchDocument.content_hash,
+            SemanticSearchDocument.model_revision,
+        ).where(tuple_(SemanticSearchDocument.entity_type, SemanticSearchDocument.entity_id).in_(keys))
+    ).all()
+    return {(row[0], int(row[1])): (row[2], row[3]) for row in rows}
+
+
+def _source_payloads(
+    session, rows: list[tuple[str, int]], *, lock: bool = False,
+) -> dict[tuple[str, int], tuple[str, str]]:
     result: dict[tuple[str, int], tuple[str, str]] = {}
-    by_type: dict[str, list[int]] = {"company": [], "job": []}
-    for entity_type, entity_id in rows:
-        by_type.setdefault(entity_type, []).append(entity_id)
-    with SessionLocal() as session:
-        for company in session.scalars(select(Company).where(Company.id.in_(by_type["company"]))):
-            value = _company_text(company)
-            result[("company", company.id)] = value, _content_hash(value)
-        for job in session.scalars(select(Job).where(Job.id.in_(by_type["job"]))):
-            value = _job_text(job)
-            result[("job", job.id)] = value, _content_hash(value)
+    for kind, model, passage in (("company", Company, _company_text), ("job", Job, _job_text)):
+        ids = [entity_id for entity_type, entity_id in rows if entity_type == kind]
+        if ids:
+            statement = select(model).where(model.id.in_(ids))
+            if lock:
+                statement = statement.order_by(model.id).with_for_update(read=True, of=model)
+            for entity in session.scalars(statement):
+                value = passage(entity)
+                result[(kind, entity.id)] = value, _content_hash(value)
     return result
 
 
 def _save_vectors(rows: list[tuple[str, int]], token: str | None,
                   vectors: list[list[float]], payloads: dict[tuple[str, int], tuple[str, str]]) -> None:
     now = utcnow()
-    values = [{
-        "entity_type": entity_type,
-        "entity_id": entity_id,
-        "content_hash": payloads[(entity_type, entity_id)][1],
-        "model_revision": MODEL_KEY,
-        "embedding": embedding,
-        "indexed_at": now,
-    } for (entity_type, entity_id), embedding in zip(rows, vectors)
-      if (entity_type, entity_id) in payloads]
-    if not values:
-        return
-    with SessionLocal.begin() as session:
-        company_ids = [value["entity_id"] for value in values if value["entity_type"] == "company"]
-        job_ids = [value["entity_id"] for value in values if value["entity_type"] == "job"]
-        # Hold key-share locks through the vector upsert. If a source delete
-        # races this batch, it either becomes visible here or its purge trigger
-        # runs after this transaction and removes the just-written vector.
-        live_companies = set(session.scalars(select(Company.id).where(
-            Company.id.in_(company_ids)).with_for_update(read=True, key_share=True))) if company_ids else set()
-        live_jobs = set(session.scalars(select(Job.id).where(
-            Job.id.in_(job_ids)).with_for_update(read=True, key_share=True))) if job_ids else set()
-        values = [value for value in values if
-                  (value["entity_type"] == "company" and value["entity_id"] in live_companies) or
-                  (value["entity_type"] == "job" and value["entity_id"] in live_jobs)]
-        if not values:
+    embeddings = dict(zip(rows, vectors))
+    for kind in ("company", "job"):
+        # Publish one source type per transaction. Holding company and job row
+        # locks together would compete with ingestion's employer resolution.
+        keys = sorted(key for key in embeddings if key[0] == kind and key in payloads)
+        if not keys:
+            continue
+        with SessionLocal.begin() as session:
+            current_payloads = _source_payloads(session, keys, lock=True)
+            existing = _existing_document_versions(session, keys)
+            values = []
+            for key, (_, digest) in current_payloads.items():
+                # An edit during embedding has already queued the new source.
+                if digest != payloads[key][1] or existing.get(key) == (digest, MODEL_KEY):
+                    continue
+                values.append({
+                    "entity_type": key[0], "entity_id": key[1],
+                    "content_hash": digest, "model_revision": MODEL_KEY,
+                    "embedding": embeddings[key], "indexed_at": now,
+                })
+            if values:
+                statement = insert(SemanticSearchDocument).values(values)
+                session.execute(statement.on_conflict_do_update(
+                    index_elements=["entity_type", "entity_id"],
+                    set_={
+                        "content_hash": statement.excluded.content_hash,
+                        "model_revision": statement.excluded.model_revision,
+                        "embedding": statement.excluded.embedding,
+                        "indexed_at": statement.excluded.indexed_at,
+                    },
+                ))
+                if kind == "job":
+                    from hiring_scraper.app.models import JobAnalysisQueue
+                    changed_jobs = [value["entity_id"] for value in values]
+                    session.execute(
+                        update(JobAnalysisQueue)
+                        .where(JobAnalysisQueue.job_id.in_(changed_jobs), JobAnalysisQueue.profile_set_hash.is_not(None))
+                        .values(similarity=None, raw_similarity=None, profile_set_hash=None)
+                    )
             if token:
-                _delete_refreshes(session, rows, token)
-            return
-        statement = insert(SemanticSearchDocument).values(values)
-        session.execute(statement.on_conflict_do_update(
-            index_elements=["entity_type", "entity_id"],
-            set_={
-                "content_hash": statement.excluded.content_hash,
-                "model_revision": statement.excluded.model_revision,
-                "embedding": statement.excluded.embedding,
-                "indexed_at": statement.excluded.indexed_at,
-            },
-        ))
-        if live_jobs:
-            from hiring_scraper.app.models import JobAnalysisQueue
-            session.execute(
-                update(JobAnalysisQueue)
-                .where(JobAnalysisQueue.job_id.in_(live_jobs), JobAnalysisQueue.profile_set_hash.is_not(None))
-                .values(similarity=None, raw_similarity=None, profile_set_hash=None)
-            )
-        if token:
-            _delete_refreshes(session, rows, token)
+                _delete_refreshes(session, keys, token)
 
 
 def process_index_batch() -> bool:
@@ -419,7 +431,8 @@ def process_index_batch() -> bool:
         if not rows:
             _commit_backfill_progress(rows, progress)
             return any(not finished for _cursor, finished in progress.values())
-    payloads = _source_payloads(rows)
+    with SessionLocal() as session:
+        payloads = _source_payloads(session, rows)
     if not payloads:
         if progress:
             _commit_backfill_progress(rows, progress)
@@ -427,12 +440,24 @@ def process_index_batch() -> bool:
             with SessionLocal.begin() as session:
                 _delete_refreshes(session, rows, token)
         return True
-    missing = [item for item in rows if item not in payloads]
-    if token and missing:
+    candidates = [(entity_type, entity_id) for entity_type, entity_id in rows
+                  if (entity_type, entity_id) in payloads]
+    with SessionLocal() as session:
+        existing = _existing_document_versions(session, candidates)
+    unchanged = [
+        key for key in candidates
+        if existing.get(key) == (payloads[key][1], MODEL_KEY)
+    ]
+    unchanged_set = set(unchanged)
+    work = [key for key in candidates if key not in unchanged_set]
+    skip_refreshes = [item for item in rows if item not in payloads or item in unchanged_set]
+    if token and skip_refreshes:
         with SessionLocal.begin() as session:
-            _delete_refreshes(session, missing, token)
-    work = [(entity_type, entity_id) for entity_type, entity_id in rows
-            if (entity_type, entity_id) in payloads]
+            _delete_refreshes(session, skip_refreshes, token)
+    if not work:
+        if progress:
+            _commit_backfill_progress(rows, progress)
+        return True
     embedder = _embedder
     if embedder is None:
         raise RuntimeError("Local embedding model is not ready")

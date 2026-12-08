@@ -218,3 +218,24 @@ class CrawlRankingTests(unittest.TestCase):
         home='https://example.org/'
         result=discover({'name':'Example','website':home}, FixtureClient({home:'<h1>Under construction</h1>'}), max_pages=1)
         self.assertFalse(result.get('irrelevant', False))
+
+    def test_unchanged_company_rank_skips_company_update(self):
+        from sqlalchemy import event
+        from hiring_scraper.app.crawl_ranking import refresh_company_rank
+        self.job('2026-10-01')
+        self.rank()
+        self.session.commit()
+
+        company_updates = []
+
+        def record(_conn, _cursor, statement, *_args):
+            if statement.lstrip().upper().startswith('UPDATE COMPANIES'):
+                company_updates.append(statement)
+
+        event.listen(self.engine, 'before_cursor_execute', record)
+        try:
+            refresh_company_rank(self.session, self.company, NOW + timedelta(hours=6))
+            self.session.commit()
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', record)
+        self.assertEqual(company_updates, [])

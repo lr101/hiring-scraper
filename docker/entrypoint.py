@@ -317,6 +317,16 @@ def _worker_pool(module: str) -> dict[str, str]:
     return WORKER_POOL
 
 
+def _process_environment(module: str | None) -> dict[str, str]:
+    """Per-process database identity and commit mode (see app/database.py)."""
+    if module is None:
+        return {"DB_APPLICATION_NAME": "radius-api"}
+    return {
+        "DB_APPLICATION_NAME": f"radius-{module}",
+        "DB_SYNCHRONOUS_COMMIT": os.getenv("WORKER_SYNCHRONOUS_COMMIT", "off"),
+    }
+
+
 def _worker_command(module: str) -> list[str]:
     return ["python", "-m", f"hiring_scraper.app.{module}"]
 
@@ -328,8 +338,9 @@ def _exec_runtime(command: list[str], pool: dict[str, str]) -> None:
 
 
 def _serve() -> int:
-    commands = [(_worker_command(module), _worker_pool(module)) for module in WORKER_MODULES] if _workers_enabled() else []
-    commands.append((API_COMMAND, API_POOL))
+    commands = [(_worker_command(module), _worker_pool(module) | _process_environment(module))
+                for module in WORKER_MODULES] if _workers_enabled() else []
+    commands.append((API_COMMAND, API_POOL | _process_environment(None)))
 
     environment = _runtime_environment()
     children: list[subprocess.Popen[bytes]] = []
@@ -373,12 +384,13 @@ def main() -> int:
         _bootstrap()
         return 0
     if arguments == ["--api"]:
-        _exec_runtime(API_COMMAND, API_POOL)
+        _exec_runtime(API_COMMAND, API_POOL | _process_environment(None))
         return 1
     if len(arguments) == 2 and arguments[0] == "--worker" and arguments[1] in WORKER_MODULES:
         if not _workers_enabled():
             return 0
-        _exec_runtime(_worker_command(arguments[1]), _worker_pool(arguments[1]))
+        _exec_runtime(_worker_command(arguments[1]),
+                      _worker_pool(arguments[1]) | _process_environment(arguments[1]))
         return 1
     _prepare_codex_state()
     if arguments and arguments[0] == "--runtime-entrypoint":

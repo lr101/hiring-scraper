@@ -67,7 +67,7 @@ def _make_job(
     )
     feed = SimpleNamespace(
         id=1, company=company, provider='html_jobs', board_url='https://example.de/jobs',
-        status='parsed', tenant=None, source_revision=None,
+        status='parsed', tenant=None, source_revision=None, last_checked_at=None,
     )
     return SimpleNamespace(
         id=job_id,

@@ -254,8 +254,9 @@ class HomepageSlotTests(unittest.TestCase):
         homepages = iter(homepage_claims)
         with patch.object(discovery_worker, 'HOMEPAGE_RESOLUTION_SLOTS', slots), \
                 patch.object(discovery_worker, '_prepare_cycle', return_value=None), \
-                patch.object(discovery_worker, '_claim_campaign_company', return_value=None), \
-                patch.object(discovery_worker, '_claim_due_company', side_effect=lambda: (next(companies), 1)), \
+                patch.object(discovery_worker, '_claim_campaign_companies', return_value=[]), \
+                patch.object(discovery_worker, '_claim_due_companies',
+                             side_effect=lambda limit: [(next(companies), 1) for _ in range(limit)]), \
                 patch.object(discovery_worker, '_claim_due_homepage_resolution',
                              side_effect=lambda: next(homepages, None)), \
                 patch.object(discovery_worker, '_process_claimed_company',
@@ -293,7 +294,9 @@ class ProfileMatchPacingTests(unittest.TestCase):
                 patch.object(profile_match_worker, 'refresh_profile_match_indexes_once',
                              side_effect=[*index_results, KeyboardInterrupt]), \
                 patch.object(profile_match_worker, 'refresh_dirty_job_matches_once', side_effect=dirty_results), \
-                patch.object(profile_match_worker, 'prepare_once'):
+                patch.object(profile_match_worker, 'prepare_once'), \
+                patch.object(profile_match_worker.scrape_filter, 'reconcile_once', return_value=False), \
+                patch.object(profile_match_worker.cleanup, 'cleanup_once', return_value={}):
             with self.assertRaises(KeyboardInterrupt):
                 profile_match_worker.main()
         return sleeps

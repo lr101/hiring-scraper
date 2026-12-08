@@ -80,11 +80,10 @@ class ProfileCVTests(unittest.TestCase):
             self.assertIn(raised.exception.status_code, [413, 422])
         self.assertEqual(self.session.get(models.ProfileCV, self.profile['id']).filename, 'cv.tex')
 
-    def test_cv_is_profile_scoped_and_removed_with_profile(self):
+    def test_cv_is_removed_with_profile(self):
         from test_tex_cv import source
         self.save()
-        other = profiles.create_profile(profiles.ProfileRequest(name='Other'), self.session)
-        self.assertIsNone(self.session.get(models.ProfileCV, other['id']))
+        self.assertIsNotNone(self.session.get(models.ProfileCV, self.profile['id']))
         profiles.delete_profile(self.profile['id'], self.session)
         self.assertIsNone(self.session.get(models.ProfileCV, self.profile['id']))
         with self.assertRaises(HTTPException) as raised:

@@ -61,7 +61,24 @@ def cv_language_fallback(cv, declared_levels):
     canonical = variants.get('en') or variants.get('de')
     source = canonical.get('text', '') if canonical else cv.extracted_text
     declared = {name.casefold() for name in (declared_levels or {})}
-    return {name: level for name, level in parse_tex_languages(source).items() if name.casefold() not in declared}
+    return {name: level for name, level in _parsed_languages(source or '').items() if name.casefold() not in declared}
+
+
+# ``UserProfile.matching_preferences`` reads the CV facts on every access (each match
+# batch, pre-rank pass and filter check). The single profile's CV changes rarely, so
+# parse each CV text once; callers get their own copy.
+@lru_cache(maxsize=8)
+def _parsed_languages_cached(source: str) -> tuple:
+    return tuple(parse_tex_languages(source).items())
+
+
+def _parsed_languages(source: str) -> dict:
+    return dict(_parsed_languages_cached(source))
+
+
+@lru_cache(maxsize=8)
+def _career_facts_cached(source: str) -> str:
+    return json.dumps(career_facts_from_tex(source))
 
 
 def _description(text):
@@ -173,4 +190,4 @@ def cv_career_fallback(cv):
     variants = cv.variants or {}
     canonical = variants.get('en') or variants.get('de')
     source = canonical.get('text', '') if canonical else cv.extracted_text
-    return career_facts_from_tex(source)
+    return json.loads(_career_facts_cached(source or ''))

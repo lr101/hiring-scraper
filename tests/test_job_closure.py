@@ -114,31 +114,43 @@ class JobClosureTests(unittest.TestCase):
         stages = {'waiting_for_reply': 'rejected', 'automated_application': 'rejected',
                   'new': 'closed', 'open': 'closed', 'in_gots_hand': 'closed', 'interview': 'closed',
                   'accepted': 'accepted', 'rejected': 'rejected', 'not_interested': 'closed', 'closed': 'closed'}
+        # Radius keeps one profile; each stage is tracked on its own posting from the same source.
+        listing = [{'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}]
+        stage_by_job = {}
         with self.factory.begin() as session:
+            profile = UserProfile(name='Applicant', preferences={})
+            session.add(profile)
+            session.flush()
             for stage in stages:
-                profile = UserProfile(name=stage, preferences={})
-                session.add(profile)
+                job = Job(feed_id=self.feed_id, external_id=stage, title=f'Engineer {stage}',
+                          url=f'https://example.test/jobs/{stage}', last_seen_at=self.now)
+                session.add(job)
                 session.flush()
-                session.add(JobApplication(profile_id=profile.id, job_id=self.job_id,
+                stage_by_job[job.id] = stage
+                listing.append({'id': stage, 'title': job.title, 'url': job.url})
+                session.add(JobApplication(profile_id=profile.id, job_id=job.id,
                                            status=stage, auto_created=stage == 'new'))
         self.scan(path, [], complete=False)
         with self.factory() as session:
-            for application in session.scalars(select(JobApplication)):
-                self.assertEqual(application.status, application.profile.name)
+            applications = session.scalars(select(JobApplication)).all()
+            self.assertEqual(len(applications), len(stages))
+            for application in applications:
+                self.assertEqual(application.status, stage_by_job[application.job_id])
                 self.assertIsNone(application.previous_status)
         # First complete miss does not close applications yet.
         self.scan(path, [])
         with self.factory() as session:
             for application in session.scalars(select(JobApplication)):
-                self.assertEqual(application.status, application.profile.name)
+                self.assertEqual(application.status, stage_by_job[application.job_id])
                 self.assertIsNone(application.previous_status)
         # Second consecutive complete miss closes applications.
         self.now += timedelta(hours=6)
         self.scan(path, [])
         with self.factory() as session:
             applications = session.scalars(select(JobApplication)).all()
+            self.assertEqual(len(applications), len(stages))
             for application in applications:
-                old_stage = application.profile.name
+                old_stage = stage_by_job[application.job_id]
                 self.assertEqual(application.status, stages[old_stage])
                 self.assertEqual(application.previous_status, old_stage if stages[old_stage] != old_stage else None)
             timestamps = {row.id: row.updated_at for row in applications}
@@ -149,15 +161,17 @@ class JobClosureTests(unittest.TestCase):
                 self.assertEqual(application.updated_at, timestamps[application.id])
         # Reopening restores auto-closed/auto-rejected applications to their pre-closure stage.
         self.now += timedelta(hours=6)
-        self.scan(path, [{'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}])
+        self.scan(path, listing)
         with self.factory() as session:
-            for application in session.scalars(select(JobApplication)):
-                self.assertEqual(application.status, application.profile.name)
+            applications = session.scalars(select(JobApplication)).all()
+            self.assertEqual(len(applications), len(stages))
+            for application in applications:
+                self.assertEqual(application.status, stage_by_job[application.job_id])
 
-    def test_feed_closure_updates_each_profiles_journey(self):
+    def test_feed_closure_updates_journey_stages(self):
         self.assert_journey_closure('feed')
 
-    def test_discovery_closure_updates_each_profiles_journey(self):
+    def test_discovery_closure_updates_journey_stages(self):
         self.assert_journey_closure('discovery')
 
     def test_unrecognized_empty_html_pages_do_not_close_jobs(self):
@@ -201,6 +215,128 @@ class JobClosureTests(unittest.TestCase):
                     self.assertTrue(job.is_active)
                     self.assertIsNone(job.closed_at)
                     self.assertEqual(job.missing_complete_scans, 0)
+
+    def test_unchanged_feed_scan_issues_no_job_update_and_changed_field_still_queues(self):
+        from sqlalchemy import delete, event
+        from hiring_scraper.app.models import MatchDirtyJob, SemanticSearchRefresh
+
+        item = {
+            'id': 'old',
+            'title': 'Engineer',
+            'url': 'https://example.test/jobs/old',
+            'description': 'Build reliable services.',
+            'location': 'Heidelberg',
+        }
+        # First scan populates source_content_hash lazily.
+        self.scan('feed', [item])
+        with self.factory.begin() as session:
+            job = session.get(Job, self.job_id)
+            self.assertIsNotNone(job.source_content_hash)
+            session.execute(delete(MatchDirtyJob))
+            session.execute(delete(SemanticSearchRefresh))
+
+        # Second identical scan within 24 hours must issue zero UPDATE jobs and leave queues empty.
+        self.now += timedelta(hours=6)
+        job_updates = []
+        job_locks = []
+
+        def record(_conn, _cursor, statement, *_args):
+            sql = statement.lstrip().upper()
+            if sql.startswith('UPDATE JOBS'):
+                job_updates.append(statement)
+            if 'FROM JOBS' in sql and 'FOR UPDATE' in sql:
+                job_locks.append(statement)
+
+        event.listen(self.engine, 'before_cursor_execute', record)
+        try:
+            self.scan('feed', [item])
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', record)
+        self.assertEqual(job_updates, [])
+        self.assertEqual(job_locks, [])
+        with self.factory() as session:
+            self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [])
+            self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id)).all(), [])
+
+        # After 24+ hours, last_seen_at refreshes once without queueing rematch or semantic refresh.
+        self.now += timedelta(hours=25)
+        refreshed_at = self.now
+        self.scan('feed', [item])
+        with self.factory() as session:
+            self.assertEqual(session.get(Job, self.job_id).last_seen_at.replace(tzinfo=timezone.utc), refreshed_at)
+            self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [])
+            self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id)).all(), [])
+
+        # A real content edit updates the row and queues rematch + semantic refresh.
+        self.now += timedelta(hours=1)
+        self.scan('feed', [{**item, 'title': 'Senior Engineer'}])
+        with self.factory() as session:
+            self.assertEqual(session.get(Job, self.job_id).title, 'Senior Engineer')
+            self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [self.job_id])
+            self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id).where(
+                SemanticSearchRefresh.entity_type == 'job')).all(), [self.job_id])
+
+
+    def test_employer_change_removes_the_feed_company_address(self):
+        with self.factory.begin() as session:
+            company = session.get(JobFeed, self.feed_id).company
+            company.domain = 'example.test'
+            company.latitude = 49.0
+            company.longitude = 8.4
+            company.country_code = 'DE'
+            company.location_precision = 'point'
+        item = {'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}
+        self.scan('feed', [item])
+        with self.factory() as session:
+            self.assertEqual(session.get(Job, self.job_id).location_text, 'Company address')
+        revised = {**item, 'raw_metadata': {'hiring_organization': {'name': 'Different Employer'}}}
+        self.scan('feed', [revised])
+        with self.factory() as session:
+            job = session.get(Job, self.job_id)
+            self.assertNotEqual(job.employer_company_id, job.feed.company_id)
+            self.assertIsNotNone(job.employer_company_id)
+            self.assertIsNone(job.location_text)
+            self.assertEqual(job.locations, [])
+            content_hash = job.source_content_hash
+        self.scan('feed', [revised])
+        with self.factory() as session:
+            self.assertEqual(session.get(Job, self.job_id).source_content_hash, content_hash)
+
+    def test_feed_reapplies_source_values_after_another_writer_edits_the_row(self):
+        item = {'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}
+        self.scan('feed', [item])
+        with self.factory.begin() as session:
+            session.get(Job, self.job_id).title = 'Edited elsewhere'
+        self.scan('feed', [item])
+        with self.factory() as session:
+            self.assertEqual(session.get(Job, self.job_id).title, 'Engineer')
+
+    def test_location_only_edit_invalidates_ingestion_hash(self):
+        item = {'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old',
+                'location': 'Heidelberg'}
+        self.scan('feed', [item])
+        with self.factory.begin() as session:
+            job = session.get(Job, self.job_id)
+            self.assertIsNotNone(job.source_content_hash)
+            job.locations[0].precision = 'changed'
+        with self.factory() as session:
+            self.assertIsNone(session.get(Job, self.job_id).source_content_hash)
+
+    def test_job_json_uses_scan_time_for_active_jobs_only(self):
+        from hiring_scraper.app.search_snapshots import job_json
+
+        item = {'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}
+        self.scan('feed', [item])
+        with self.factory() as session:
+            first_seen = session.get(Job, self.job_id).last_seen_at
+        self.now += timedelta(hours=2)
+        self.scan('feed', [item])
+        with self.factory.begin() as session:
+            job = session.get(Job, self.job_id)
+            self.assertEqual(job.last_seen_at, first_seen)
+            self.assertEqual(job_json(job)['last_seen_at'], self.now.isoformat())
+            job.is_active = False
+            self.assertEqual(job_json(job)['last_seen_at'], first_seen.isoformat())
 
 
 if __name__ == '__main__':

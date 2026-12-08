@@ -27,6 +27,14 @@ def create_runtime_engine(database_url: str):
         'statement_timeout': max(1, int(os.getenv('DB_STATEMENT_TIMEOUT_MS', '120000'))),
         'idle_in_transaction_session_timeout': max(1, int(os.getenv('DB_IDLE_TRANSACTION_TIMEOUT_MS', '120000'))),
     }
+    # Background workers commit asynchronously (set by the container
+    # entrypoint): a database crash can lose their last few hundred
+    # milliseconds of transactions, each wholly or not at all, and the leased
+    # work is redone. This saves an fsync per commit on slow disks. The API
+    # keeps synchronous commits for everything a person saves.
+    synchronous_commit = os.getenv('DB_SYNCHRONOUS_COMMIT', '').strip().lower()
+    if synchronous_commit in {'on', 'off', 'local', 'remote_write', 'remote_apply'}:
+        postgres_settings['synchronous_commit'] = synchronous_commit
     return create_engine(
         database_url,
         pool_pre_ping=True,
@@ -36,7 +44,9 @@ def create_runtime_engine(database_url: str):
         pool_recycle=1800,
         connect_args={
             'connect_timeout': max(1, int(os.getenv('DB_CONNECT_TIMEOUT_SECONDS', '5'))),
-            'application_name': 'radius',
+            # One name per process so pg_stat_activity and server logs show
+            # which worker a backend belongs to.
+            'application_name': (os.getenv('DB_APPLICATION_NAME') or 'radius')[:63],
             'options': ' '.join(f'-c {name}={value}' for name, value in postgres_settings.items()),
         },
     )

@@ -27,7 +27,6 @@ class JobApplicationTests(unittest.TestCase):
         pg.create_isolated_schema(self.engine)  # no-op on the shared migrated schema
         self.session = Session(self.engine)
         self.profile = profiles.create_profile(profiles.ProfileRequest(name='Developer'), self.session)
-        self.other = profiles.create_profile(profiles.ProfileRequest(name='Designer'), self.session)
         company = models.Company(source='test', source_id='employer', name='Employer')
         feed = models.JobFeed(company=company, provider='html_jobs', feed_url='https://example.test/jobs', status='parsed')
         # A short duty line: title-only postings are unscorable and never reach Journey.
@@ -306,20 +305,18 @@ class JobApplicationTests(unittest.TestCase):
         self.assertEqual(page['items'][0]['application']['status'], 'new')
         self.assertEqual(page['counts']['open'], 0)
 
-    def test_requisition_language_variants_stay_separate_for_each_profile(self):
+    def test_requisition_language_variants_share_one_application(self):
         self.jobs[0].feed.provider = 'greenhouse'
         self.jobs[0].raw_metadata = {'requisition_id': 'req-123'}
         duplicate = self.duplicate_job(self.jobs[0], url='https://example.test/en/jobs/translated',
                                        metadata={'requisition_id': 'req-123'})
         self.save(self.jobs[0], 'interview')
         self.save(duplicate, 'new')
-        self.save(self.jobs[0], 'not_interested', self.other)
-        self.save(duplicate, 'new', self.other)
-        page = api.list_applications(profile_ids=f"{self.profile['id']},{self.other['id']}",
+        page = api.list_applications(profile_ids=str(self.profile['id']),
                                      statuses='all', session=self.session)
-        self.assertEqual(page['total'], 2)
+        self.assertEqual(page['total'], 1)
         self.assertEqual({(item['profile_id'], item['application']['status']) for item in page['items']},
-                         {(self.profile['id'], 'interview'), (self.other['id'], 'not_interested')})
+                         {(self.profile['id'], 'interview')})
 
     def test_same_title_without_vacancy_identity_remains_separate(self):
         self.jobs[0].title = self.jobs[1].title = 'Software engineer'
@@ -361,8 +358,6 @@ class JobApplicationTests(unittest.TestCase):
         self.session.commit()
         analyse_all(self.engine, drain_rematch=False)
         with patch.object(job_search, 'SessionLocal', sessionmaker(bind=self.engine)):
-            self.assertTrue(refresh())
-            # The other saved profile is also stale and is processed next.
             self.assertTrue(refresh())
             self.assertFalse(refresh())
             self.assertTrue(job_search.refresh_dirty_job_matches_once())
@@ -420,7 +415,7 @@ class JobApplicationTests(unittest.TestCase):
                     models.JobApplication.profile_id == self.profile['id'],
                     models.JobApplication.job_id == saved_job_id))
                 self.assertEqual(saved.status, 'interview')
-                self.assertEqual(len(session.scalars(select(models.ProfileJobMatch)).all()), 16)
+                self.assertEqual(len(session.scalars(select(models.ProfileJobMatch)).all()), 8)
         finally:
             event.remove(self.engine, 'before_cursor_execute', advisory_result)
 
@@ -456,14 +451,6 @@ class JobApplicationTests(unittest.TestCase):
                 self.assertEqual(page['items'][0]['application']['status'], status)
                 self.assertEqual(page['counts'][status], 1)
         self.assertEqual(self.session.scalar(select(func.count()).select_from(models.JobApplication)), 1)
-
-    def test_profiles_track_the_same_job_independently(self):
-        self.save(self.jobs[0], 'interview')
-        self.save(self.jobs[0], 'not_interested', self.other)
-        self.assertEqual(self.overview()['items'][0]['application']['status'], 'interview')
-        self.assertEqual(self.overview(self.other)['items'][0]['application']['status'], 'not_interested')
-        self.save(self.jobs[1], 'open', self.other)
-        self.assertEqual(self.overview()['total'], 1)
 
     def test_filtering_precedes_pagination_and_counts_include_all_statuses(self):
         self.save(self.jobs[0], 'new')
@@ -543,7 +530,6 @@ class JobApplicationTests(unittest.TestCase):
         self.assertEqual(detail['application'], item['application'])
         self.assertEqual(detail['application']['status'], 'rejected')
         self.assertTrue(detail['is_active'])
-        self.assertIsNone(api.get_job(self.jobs[0].id, self.session, profile_id=self.other['id']).get('application'))
 
     def test_untracked_jobs_are_not_silently_added_to_overview(self):
         page = self.overview()

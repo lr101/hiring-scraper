@@ -48,7 +48,12 @@ def canonical_company_map(session: Session, company_ids: list[int]) -> dict[int,
     roots: dict[str, int] = {}
     if keys:
         key = _domain_key_expression()
+        # The www-stripping key has no index; prefilter on lower(domain), which
+        # ix_companies_lower_domain serves, so this is a few index probes
+        # instead of a scan of every company.
+        raw_domains = sorted(keys | {f"www.{value}" for value in keys})
         matches = session.execute(select(Company.id, key).where(
+            func.lower(Company.domain).in_(raw_domains),
             Company.website_url.is_not(None), Company.website_url != "",
             Company.domain.is_not(None), Company.domain != "",
             or_(Company.category.is_(None), Company.category != "job_board_source"),

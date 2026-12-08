@@ -62,11 +62,11 @@ function ProfileOverviewPage() {
 
   return <div className="app-shell"><SiteHeader active="settings" /><main id="main-content" className="content profile-overview-page">
     <a className="back-link" href="/settings#matching">← Back to Settings</a>
-    <section className="profile-overview-heading"><div><h1>Your job profiles</h1>
+    <section className="profile-overview-heading"><div><h1>Your job profile</h1>
       <p className="intro-copy">Your skills, your search and the details you reuse in every application. Set up once, refine as you go.</p></div>
-      {(loading || profiles.length > 0) && <a className="profile-create-button" href="/profile/new">Create a profile</a>}</section>
+      </section>
     {error && <div className="error-banner" role="alert">{error}</div>}
-    {loading ? <ProfileCardsSkeleton count={2} /> : error ? null : profiles.length === 0 ? <section className="profile-welcome">
+    {loading ? <ProfileCardsSkeleton count={1} /> : error ? null : profiles.length === 0 ? <section className="profile-welcome">
       <div className="profile-welcome-copy"><h2>Start with where you want to go.</h2><p>A profile brings your job goals and application details together. Add what you know now; you can fill in the rest later.</p><a className="profile-create-button" href="/profile/new">Set up my profile</a><small>No CV needed to get started.</small></div>
       <ol><li><strong>Shape your search</strong><span>Roles, skills and a place to work.</span></li><li><strong>Save the details once</strong><span>Contact details and practical preferences.</span></li><li><strong>Make applications your own</strong><span>Your CV, real examples and your voice.</span></li></ol>
     </section> : <div className="profile-overview-grid">
@@ -160,6 +160,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
   const [removePhoto, setRemovePhoto] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [existingProfileId, setExistingProfileId] = useState<number | null>(null)
   const [notice, setNotice] = useState('')
   const [loading, setLoading] = useState(Boolean(profileId))
   const feedback = useRef<HTMLDivElement>(null)
@@ -180,6 +181,11 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
   async function request(path: string, options?: RequestInit) {
     const response = await fetch(`${API}/api/v1/profiles${path}`, options)
     const data = await response.json()
+    if (response.status === 409 && typeof data.detail?.profile_id === 'number') {
+      // Radius keeps one profile: keep this draft and point to the saved profile.
+      setExistingProfileId(data.detail.profile_id)
+      throw new Error(String(data.detail.message ?? 'Radius keeps one profile.'))
+    }
     if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Check the profile fields and try again.')
     return data
   }
@@ -300,7 +306,15 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
     finally { setBusy(false) }
   }
   useEffect(() => {
-    if (!profileId) { setLoading(false); return }
+    if (!profileId) {
+      // Radius keeps one profile: "new" opens the existing one when there is one.
+      request('').then(data => {
+        const existing = (data.items as Profile[])[0]
+        if (existing?.id) window.location.replace(`/profile/${existing.id}/edit${window.location.search}${window.location.hash}`)
+      }).catch(reason => setError(`Could not check for your saved profile: ${String(reason.message)}`))
+        .finally(() => setLoading(false))
+      return
+    }
     request('').then(data => {
       const profile = (data.items as Profile[]).find(item => item.id === profileId)
       if (!profile) throw new Error('That profile could not be found.')
@@ -343,7 +357,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
     <section className="profile-setup-hero"><div><h1>{isEditing ? 'Edit your job profile.' : 'Set up your job profile.'}</h1>
       <p>{isEditing ? 'Update your search and the details you reuse in every application.' : 'Start with your goals. Add your skills and application details at your own pace.'}</p></div>
     </section>
-    <div ref={feedback}>{error && <div className="error-banner" role="alert">{error}</div>}
+    <div ref={feedback}>{error && <div className="error-banner" role="alert">{error}{existingProfileId !== null && <> <a href={`/profile/${existingProfileId}/edit`}>Open your profile</a></>}</div>}
     {notice && <div className="profile-save-notice" role="status"><strong>{notice}</strong>{form.id && !returnTo && <a className="page-link" href={profileBoardLink(form)}>Explore jobs with this profile</a>}</div>}</div>
     {loading ? <ProfileEditorSkeleton /> : loadFailed ? <div className="detail-panel"><p>This profile could not be loaded. Your saved details have not been changed.</p><a href="/profile" className="page-link">Back to profiles</a></div> : <div className="profile-workspace">
       <aside className="profile-setup-sidebar"><nav aria-label="Profile setup"><ol>{[...setup, { id: 'review' as const, title: 'Review', ready: false, hint: '' }].map((section, index) => <li key={section.id}>

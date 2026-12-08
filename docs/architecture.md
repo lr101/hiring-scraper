@@ -22,7 +22,7 @@ development, run the same modules with `python -m hiring_scraper.app.<module>`.
 | Semantic search worker | `app.semantic_search_worker` | Hosts the pinned local multilingual E5 embedding model and indexes companies and jobs. |
 | Job analysis worker | `app.job_analysis_worker` | Drains the job analysis and pair evidence queues with the model selected in Settings: GPT-6 Luna through the ChatGPT subscription, or the local `llm` and `llm-reranker` containers, or the same models on a laptop GPU in the VPN while it is enabled and online (parallel calls plus a second evidence thread; see `docs/local-models.md`). No automatic fallback between Luna and local. |
 | Model containers | `llm`, `llm-reranker` | llama.cpp servers for the pinned Qwen3.5-4B (posting analysis) and Qwen3-Reranker-0.6B (CV evidence checks). CPU only. Optional `local-models` compose profile. |
-| Profile match worker | `app.profile_match_worker` | Scores profiles against jobs from stored analyses and evidence (no inference) and rebuilds stale matches. |
+| Profile match worker | `app.profile_match_worker` | Scores profiles against jobs from stored analyses and evidence (no inference), rebuilds stale matches, re-checks the scrape-time filter after profile edits (`app.scrape_filter`), and runs bounded background cleanup (`app.cleanup`). |
 | Application preparation worker | `app.application_preparation_worker` | Runs inference and PDF rendering on separate threads with independent PostgreSQL queues. |
 
 PostgreSQL (with PostGIS and pgvector) is the only database. Development and tests use
@@ -155,6 +155,10 @@ the session never touches the database.
   evidence checks, embeddings) and application drafting run in workers, outside database
   transactions, and publish only if inputs are unchanged. The job detail API reads the
   posting analysis and its queue state independently of the profile match.
+- **One profile.** Radius serves one person. A unique index on a constant
+  (`uq_user_profiles_single`, migration `0053`) allows one `user_profiles` row, and
+  `POST /api/v1/profiles` returns 409 once it exists. Per-profile tables keep their
+  `profile_id` columns, so existing data and queries stay valid.
 - **Profile data stays private.** Application prompts use saved career facts, not inferred
   abilities; profile photos are never sent to the model.
 
@@ -239,6 +243,109 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
   own queues, so an idle cycle costs O(1).
   `tests/test_postgres_idle_cost.py` measures every worker's idle cycle at two inventory
   sizes and fails if its cost grows; add new poll loops to it.
+- **Claims read a bounded window, never the inventory.** Discovery claims take up to
+  `CLAIM_WINDOW` of the oldest due companies from `ix_companies_discovery_due` (the
+  `IS NULL` and `<= now` halves as separate index ranges), then rank and lock inside
+  that window with `FOR UPDATE SKIP LOCKED`, claiming a whole batch per transaction.
+  Office aliases are canonicalized on the claim path and moved strictly past `now`;
+  parked companies' national tasks are skipped by a rate-limited keyset sweep.
+  `tests/test_postgres_discovery_claim_cost.py` fails if a claim's cost grows with the
+  company inventory or the campaign queue.
+- **One bounded browser pool per process.** `browser.py` runs at most
+  `BROWSER_RENDER_SLOTS` long-lived threads, each owning one Playwright driver and
+  Chromium (the sync API is thread-bound). Crawl threads hand renders to it and wait,
+  so the number of Chromium processes does not depend on crawl threads or batches.
+  Idle browsers close; a timed-out render stops using the caller's client.
+- **Only markup reaches the HTML readers, and they stay linear.** Discovery records
+  PDFs, images and archives as `document` pages without parsing them. The tree
+  parser nests at most 512 deep, and per-element text caches are capped.
+  Whole-subtree copies grow with depth × page size, and one broken page can
+  exceed a worker's memory (`tests/test_discovery_memory.py`).
+- **Workers back off and stop on time.** Empty polls stretch towards
+  `*_IDLE_POLL_MAX_SECONDS`; database failures (restart, recovery mode) back off
+  exponentially with jitter up to two minutes. After SIGTERM a worker stops claiming
+  and exits within `WORKER_STOP_GRACE_SECONDS`; leases recover abandoned work. Stale
+  campaign tasks are requeued only after their company lease expired, and a task whose
+  run was already saved is finished from that run. See `docs/operations-slow-disk.md`.
+
+## Scrape-time filter
+
+`app.scrape_filter` applies the profile's deterministic filters while postings are
+saved, so postings the profile can never see do not reach the expensive stages
+(LLM analysis, CV evidence, match rows). Only rules that already hide a posting from
+Journey are used, so nothing visible changes:
+
+| Verdict | Rule |
+| --- | --- |
+| not stored | A **new** posting whose every stated workplace is outside `RADIUS_ANALYSIS_COUNTRY` (default `DE`) and that is not open to remote work from it. It still counts as seen, so the closure rule is unchanged; stored postings are never dropped. `INGEST_SKIP_FOREIGN_ONLY=0` keeps them. |
+| `foreign_only` | The same rule for a posting already stored. |
+| `expired` | Its stated deadline (`validThrough`) has passed. |
+| `gated_out` | The eligibility gates (excluded title terms, explicit language, location or work-permit conflicts) hide it. |
+| `outside_area` | The profile set a local search area (not a country- or state-wide one) and the posting is outside it after the unknown-location fallback Journey uses. |
+
+Verdicts live in `job_filters` (one row per filtered posting, written in
+`source_changes.jobs_changed`), never on the wide `jobs` row. A filtered posting is
+not queued for analysis or evidence (every queue writer, including the analysis
+worker's startup reconcile, uses `scrape_filter.visible_clause`), leaves the analysis queue, and is retired from
+`profile_job_matches` like a closed one, unless the user saved or progressed it
+(or asked for its analysis). The job page still scores it live when opened. Browse
+search and semantic vectors are unaffected.
+
+When the profile's filter inputs change (area, excluded terms, gate inputs),
+`scrape_filter.reconcile_once` re-checks active postings in 500-row keyset pages in
+the profile match worker. It locks and rewrites only postings whose verdict moves.
+Widened postings are rematched within minutes and queued for analysis like any
+other posting: only while fresh (14 days) or once the user saves one. A posting
+un-hidden after its freshness window therefore shows without an analysis until saved.
+Idle, it costs two single-row queries; edits that leave the filter inputs alone
+finish without a sweep. A feed or company edit that affects matching marks the
+location verdicts (`foreign_only`, `outside_area`) of its postings for a re-check
+(`job_filters.spec_hash = ''`, found through a partial index), because the area
+check falls back to the company's country and state; the sweep re-evaluates them
+in pages. Each verdict records the spec hash it was computed under. For 15 minutes
+after a sweep completes, verdicts with an older hash are re-checked, which catches
+an ingestion that loaded the profile before an edit and committed after the sweep.
+The `foreign_only` reason (and tier 1) is stricter than the board's country search:
+a remote posting counts as abroad only when every stated restriction resolves to
+other countries, so "Europe" or "EMEA" keeps it. `SCRAPE_FILTER=0` ignores stored verdicts at once, and the next sweep
+removes them; switching it back on sweeps again.
+
+## Cleanup
+
+`app.cleanup.cleanup_once` runs in the profile match worker every
+`CLEANUP_INTERVAL_SECONDS` (900 seconds). A full deletion batch shortens the
+next interval to `CLEANUP_BUSY_SECONDS` (30 seconds), as does a sweep with more
+pages left to read, so whole-table queue sweeps finish in hours rather than days. Short transactions use
+`pg_try_advisory_xact_lock(85793011, 10)` and skip rows held by other writers.
+Migration `0051_cleanup_indexes` supplies the retention and foreign-key indexes.
+Where eligibility depends on other tables, an indexed keyset window bounds the
+rows examined before those checks. Each window wraps at the end to revisit
+contended rows and newly eligible data. The worker logs failures and retries on
+a later tick. Shutdown stops the worker from starting another cleanup batch.
+
+| Category | Default retention | Batch limit | Eligibility |
+| --- | --- | --- | --- |
+| Closed jobs | `CLEANUP_CLOSED_JOB_DAYS` (30 days) | 200 | Only untouched inactive postings with a closure timestamp. Cleanup locks candidates and rechecks their applications, momentum events, documents, tasks and vacancy links before deleting. It clears scope marks and declares the deletion through `source_changes.jobs_changed` to invalidate search snapshots. |
+| Feed scan runs | `CLEANUP_SCAN_RUN_DAYS` (14 days) | 500 | Finished runs. The newest `GONE_FEED_CONSECUTIVE_SCANS - 1` HTTP responses per enabled feed are retained for 404/410 detection. |
+| Discovery campaign tasks | `CLEANUP_DISCOVERY_CAMPAIGN_DAYS` (14 days) | 500 | Per-company rows from terminal campaigns. Resumable failed Germany maps, rows with running discovery runs, and the campaign summaries used by the UI are retained. |
+| Discovery runs | `CLEANUP_DISCOVERY_RUN_DAYS` (14 days) | 500 | Finished runs with no remaining campaign task reference. |
+| PDF renders | `CLEANUP_RENDER_DAYS` (7 days) | 500 | Superseded cached PDFs. The newest available PDF per profile, job and document kind survives even when a newer version has no PDF. Requesting a pruned PDF queues regeneration if its document version is still stored. |
+| Document versions | `CLEANUP_DOCUMENT_VERSION_DAYS` (14 days) | 500 | Superseded AI versions outside the newest `CLEANUP_DOCUMENT_KEEP_VERSIONS` (3). Versions with render tasks, preparation references, or the newest available PDF are retained, as are user-edited and accepted versions. |
+| Preparation and render tasks | `CLEANUP_TASK_DAYS` (7 days) | 500 each | Finished preparation tasks without held drafts and failed render tasks. |
+| Search snapshots | Two freshness buckets (30 minutes) for prewarmed snapshots, `CLEANUP_SNAPSHOT_HOURS` (24 hours) for interactive snapshots | 20 snapshots and 500 results | Expire old snapshots for paging and remove their results in batches. Delete the snapshot row once its results are gone. |
+| Closed-job vectors | `CLEANUP_CLOSED_JOB_VECTOR_DAYS` (7 days) | 500 | Vectors for jobs that are still closed and have no current or archived feedback status. Reopening queues the vector again when it is missing. |
+| Queue rows | Immediate | 500 each | Orphaned `job_location_scope_dirty` marks, inactive `match_evidence_queue` entries, inactive `match_dirty_jobs` entries with no stored match or automatic New application, and analysis queue entries that are inactive, already analysed or past their freshness window and have no priority or user intent. |
+
+`CLEANUP_BATCH_SIZE` sets the flat batch limit and also supplies the job limit
+when `CLEANUP_JOB_BATCH_SIZE` is unset. `CLEANUP_SNAPSHOT_BATCH_SIZE` is capped
+by the flat limit.
+
+Job deletion leaves all active jobs, momentum events and the jobs they refer
+to, jobs with manual or progressed application states (including archived
+states), and jobs with edited or accepted documents, active/held preparation
+tasks, legacy preparation records, or queued/running render tasks. A vacancy
+group anchor survives while another job still belongs to the group. Company
+vectors stay indexed.
 
 ## Matcher v3
 

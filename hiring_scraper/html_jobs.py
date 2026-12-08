@@ -306,12 +306,13 @@ def _stabilize_ids(jobs: list[dict], page_url: str) -> None:
         job.setdefault("raw_metadata", {})["legacy_external_id"] = legacy
 
 
-def adopt_legacy_external_ids(current: dict, rows: list[dict]) -> list[tuple[str, str]]:
+def adopt_legacy_external_ids(current: dict, rows: list[dict], *, assign: bool = True) -> list[tuple[str, str]]:
     """Re-key stored jobs whose id moved from title-based to URL-based identity.
 
     ``current`` maps external ids to stored rows (objects with ``external_id``).
     A row is re-keyed only when its new id is unused, its old id is stored, and
-    no incoming posting still claims the old id. Returns the (old, new) pairs.
+    no incoming posting still claims the old id. With assign=False only the map
+    is rekeyed, so ingestion can reserve the row before writing.
     """
     incoming = {str(row.get("id")) for row in rows if row.get("id") not in (None, "")}
     moved = []
@@ -322,7 +323,8 @@ def adopt_legacy_external_ids(current: dict, rows: list[dict]) -> list[tuple[str
                 legacy not in current or legacy in incoming):
             continue
         job = current.pop(legacy)
-        job.external_id = new_id
+        if assign:
+            job.external_id = new_id
         current[new_id] = job
         moved.append((legacy, new_id))
     return moved
@@ -535,8 +537,10 @@ def _card(node: _Element, title: str) -> _Element | None:
     """The nearest ancestor that describes this vacancy and no other one."""
     title_key = title.casefold()
     for parent in _ancestors(node):
-        text = parent.text()
-        if title_key not in text.casefold() or len(text) <= len(title) + 16 or len(text) > 2200:
+        text = parent.text(limit=2201)
+        if len(text) > 2200:
+            break  # every further ancestor holds this text too
+        if title_key not in text.casefold() or len(text) <= len(title) + 16:
             continue
         other_job_links = [child for child in parent.walk()
                            if child is not node and child.tag == "a" and child.attrs.get("href")
@@ -571,7 +575,8 @@ def _node_location(node: _Element, *, exclude: str | None = None) -> str | None:
                            child.attrs.get("data-automation-id", ""), child.attrs.get("data-id", ""))).casefold()
         if not _LOCATION_MARKER.search(marker):
             continue
-        text = _visible_text(child)
+        # A value over 100 characters is rejected below; 300 covers any label.
+        text = _visible_text(child, limit=300)
         if exclude and exclude.casefold() in text.casefold():
             continue
         value = _LOCATION_LABEL.sub("", text)
@@ -594,7 +599,7 @@ def _labeled_locations(nodes: list[_Element]) -> list[str]:
     for node in nodes:
         if node.hidden or node.tag not in {"p", "li", "dd", "dt", "div", "span", "td", "th"}:
             continue
-        text = node.text()
+        text = node.text(limit=141)
         if not text or len(text) > 140:
             continue
         match = _LOCATION_LABEL.match(text)
@@ -831,20 +836,23 @@ _CONTACT_HEADING = re.compile(
 def _detail_scope(heading: _Element) -> _Element | None:
     # The nearest substantive ancestor bounds the role, keeping earlier biographies
     # and neighboring columns out.
+    length = len(heading.text())
     return next((parent for parent in _ancestors(heading)
                  if parent.tag not in {"body", "html", "document"} and
-                 len(parent.text()) > len(heading.text()) + (16 if parent.tag in {"main", "article"} else 80)), None)
+                 len(parent.text(limit=length + 81)) > length + (16 if parent.tag in {"main", "article"} else 80)),
+                None)
 
 
 def _fact_label(node: _Element) -> str | None:
     """A short leaf label ("Vollzeit") in an overview made of icons and spans."""
     if node.hidden or node.tag not in {"span", "div", "dd"}:
         return None
-    if any(isinstance(child, _Element) and child.text() for child in node.children):
+    if any(isinstance(child, _Element) and child.text(limit=1) for child in node.children):
         return None
     if any(parent.tag in {"a", "button", "label", "p", "li"} for parent in _ancestors(node)):
         return None
-    text = node.text().strip(" ·|,–—-")
+    # Only a short label is kept; 4 096 characters leave room for any separators.
+    text = node.text(limit=4096).strip(" ·|,–—-")
     return text if text and len(text) <= 60 else None
 
 
@@ -985,18 +993,30 @@ _NOT_POSTING_HOSTS = re.compile(r"(?:^|\.)(?:facebook|instagram|linkedin|xing|tw
                                 r"whatsapp|tiktok)\.", re.I)
 
 
+_TEXT_CAP = 2200
+# Stands for every text longer than _TEXT_CAP: one shared string, not a copy per element.
+_OVER_CAP = "\u2026" * (_TEXT_CAP + 1)
+
+
 def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, detail_page: bool,
                        vacancy_page: bool = False) -> list[dict]:
     texts: dict[int, str] = {}
 
     def text_of(node: _Element) -> str:
         # Bottom-up once: _Element.text() recomputes its subtree on every call.
+        # Every reader below wants short text (a title up to 400 characters, a
+        # card up to 2200) or only that it is longer, so an element's text is
+        # exact up to _TEXT_CAP and the shared _OVER_CAP beyond (an ancestor of
+        # a long text is long too). Whole-subtree copies grow with depth x page
+        # size: gigabytes for broken markup nested hundreds deep, ~100 MB for
+        # a large well-formed page.
         if id(node) not in texts:
             if node.hidden or node.tag in _FORM_CONTROLS:
                 texts[id(node)] = ""
             else:
                 parts = [text_of(child) if isinstance(child, _Element) else child for child in node.children]
-                texts[id(node)] = _clean_text(" ".join(part for part in parts if part and part.strip()))
+                text = _clean_text(" ".join(part for part in parts if part and part.strip()))
+                texts[id(node)] = text if len(text) <= _TEXT_CAP else _OVER_CAP
         return texts[id(node)]
 
     page = _destination_key(page_url)
@@ -1510,7 +1530,8 @@ def _next_page_link(node: _Element) -> bool:
         return True
     if node.tag != "a":
         return False
-    text = node.text()
+    # Every rule below matches within the first ~60 characters.
+    text = node.text(limit=200)
     if re.search(r"^(?:next|weiter|nächste|ältere)", text, re.I):
         return True
     labels = (_clean_text(text), node.attrs.get("aria-label", "").strip(), node.attrs.get("title", "").strip())
@@ -1808,5 +1829,5 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
     has_next = any(_next_page_link(node) for node in nodes)
     softgarden_partial = bool(re.fullmatch(r'[a-z0-9-]+\.softgarden\.(io|de)', urlsplit(page_url).hostname or '', re.I))
     return {"jobs": jobs, "role_candidates": role_candidates, "strategy_errors": failures,
-            "complete": not failures and not has_next and not vacancy_page and not phenom_partial and not softgarden_partial and not microdata_partial and not bool(_DETAIL_ROUTE.search(urlsplit(page_url).path)),
+            "complete": not failures and not has_next and not parser.truncated and not vacancy_page and not phenom_partial and not softgarden_partial and not microdata_partial and not bool(_DETAIL_ROUTE.search(urlsplit(page_url).path)),
             "page_title": title, "has_open_vacancy_signal": bool(re.search(r"open position|offene stellen|aktuelle jobs|current opportunities|job posting", lower_text))}

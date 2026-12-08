@@ -699,13 +699,21 @@ def fully_remote(job):
     return job.work_arrangement in {None, 'remote'} and (job.is_remote or job.work_arrangement == 'remote')
 
 
+_REMOTE_COUNTRY_REQUIREMENT_FIELDS = (
+    'remote_country_codes', 'applicantLocationRequirements', 'applicant_location_requirements', 'remote_country',
+)
+REMOTE_SCOPE_METADATA_FIELDS = (
+    *_REMOTE_COUNTRY_REQUIREMENT_FIELDS, 'remote_scope_source', 'country_code', 'country',
+    'office_country_code', 'office',
+)
+
+
 def _remote_scope(job):
     """Office addresses do not establish applicant permission to work remotely."""
     if not fully_remote(job):
         return set(), False
     raw = job.raw_metadata or {}
-    for key in ('remote_country_codes', 'applicantLocationRequirements',
-                'applicant_location_requirements', 'remote_country'):
+    for key in _REMOTE_COUNTRY_REQUIREMENT_FIELDS:
         values = raw.get(key)
         # Producers use missing/null fields and empty country lists for absent scope.
         # Other present values must parse, including falsey malformed objects/scalars.

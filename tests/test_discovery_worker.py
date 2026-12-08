@@ -24,6 +24,9 @@ class DiscoveryWorkerTests(unittest.TestCase):
         self.patches = [
             patch.object(worker, "SessionLocal", self.factory),
             patch.object(feed_worker, "SessionLocal", self.factory),
+            # Process-wide sweep cursors: start each test as a fresh worker.
+            patch.dict(worker._KNOWN_CAREER_CURSOR, {"id": 0, "next_at": 0.0}),
+            patch.dict(worker._COUNTRY_QUEUE_CURSOR, {}, clear=True),
         ]
         for item in self.patches:
             item.start()
@@ -364,6 +367,35 @@ class DiscoveryWorkerTests(unittest.TestCase):
             self.assertEqual(len(runs), 1)
             self.assertEqual(runs[0].status, "career_content_found")
             self.assertEqual(runs[0].pages_checked, 1)
+
+
+    def test_discovery_reserves_updated_and_omitted_jobs_across_all_boards(self):
+        company_id = self._company()
+        _, run_id = worker._claim_due_company()
+        with self.factory.begin() as session:
+            feeds = [JobFeed(company_id=company_id, provider='greenhouse', status='parsed',
+                             feed_url=f'https://acme.example/feed/{index}') for index in (1, 2)]
+            old = [Job(feed=feed, external_id='1', title='Old', url=f'https://acme.example/job/{index}')
+                   for index, feed in enumerate(feeds)]
+            session.add_all(old)
+            session.flush()
+            ids = sorted(job.id for job in old)
+            boards = [
+                {'provider': 'greenhouse', 'feed_url': feeds[1].feed_url, 'feed_state': 'parsed',
+                 'complete': True, 'jobs': [{'id': '1', 'title': 'Changed', 'url': old[1].url}]},
+                {'provider': 'greenhouse', 'feed_url': feeds[0].feed_url, 'feed_state': 'parsed',
+                 'complete': True, 'jobs': []},
+            ]
+        reservations = []
+        reserve = worker.reserve_job_source_rows
+
+        def record(session, job_ids):
+            reservations.append(list(job_ids))
+            return reserve(session, job_ids)
+
+        with patch.object(worker, 'reserve_job_source_rows', side_effect=record):
+            worker._persist_discovery(company_id, run_id, {'status': 'jobs_feed_found', 'boards': boards})
+        self.assertEqual(reservations, [ids])
 
 
 class FeedWorkerSafetyTests(unittest.TestCase):

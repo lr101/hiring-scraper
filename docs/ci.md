@@ -43,6 +43,26 @@ The script creates a fresh randomly named `hiring_test_ci_*` database from `temp
 
 The PostgreSQL suites include `tests/test_postgres_idle_cost.py`, which seeds 3,000 and then 40,000 jobs and measures the buffers each background worker's idle cycle touches. It fails when that cost grows with the inventory, which is what caused the production statement timeouts. Set `RADIUS_IDLE_COST_REPORT=1` to print the per-worker numbers.
 
+### Performance and memory baselines
+
+[`tests/perf_baselines.json`](../tests/perf_baselines.json) holds committed values for the discovery worker's performance and memory checks. A measurement may not move more than **±15 %** from its baseline in either direction. A regression fails. So does an unexplained improvement, because the baseline would then no longer describe the code. The checks count work rather than time, since wall-clock time varies by far more than 15 % between machines:
+
+| Group | Test | Metrics |
+| --- | --- | --- |
+| `memory` | `tests/test_discovery_memory.py` | `tracemalloc` peak of reading broken markup (a PDF-shaped 1.5 MB page), a 300-card listing, a page with 300 000 elements, and one company's whole crawl. The values were identical on CPython 3.13 and 3.14. |
+| `postgres` | `tests/test_postgres_discovery_claim_cost.py` | Buffers touched by the due window, the national-campaign window and a full claim batch at 3 000 and 40 000 companies. The data, statistics, vacuum and planner settings are fixed, so the counts repeat exactly. |
+| `browser` | `tests/test_browser.py` (`RealChromiumLifecycleTests`) | Browser launches over six batches, the idle Chromium process count, and peak Chromium PSS. |
+
+The quality job runs the memory and PostgreSQL groups as part of the suite and prints every metric against its baseline. Browser shard 1 runs the browser group with full Chromium and fails if Chromium cannot start. Locally:
+
+```bash
+mise exec -- scripts/dev/postgres-sandbox.sh uv run python scripts/ci/perf.py            # all groups, exit 1 on drift
+uv run python scripts/ci/perf.py --only memory                                        # memory | postgres | browser
+mise exec -- scripts/dev/postgres-sandbox.sh uv run python scripts/ci/perf.py --update   # rewrite the baselines
+```
+
+When a change moves a metric on purpose, run `--update` and commit `tests/perf_baselines.json` with the reason in the commit message. A new metric fails until it has a baseline. The browser values come from the Playwright Chromium build pinned in `uv.lock`; a Playwright update can move them and needs a deliberate `--update` from the browser job's environment.
+
 Without a configured server, `scripts/dev/postgres-sandbox.sh` creates a throwaway cluster in a private temporary directory, listening only on `127.0.0.1` with a random password, runs the same checks, and deletes the cluster on exit. It needs PostgreSQL server binaries with PostGIS and pgvector, but no root, Docker or `.env`. Set `PG_BINDIR` if `initdb` is not under `/usr/lib/postgresql/*/bin`. Pass a command to run something else with the `PG*` variables set, for example `mise exec -- scripts/dev/postgres-sandbox.sh bash`.
 
 On Debian, if pgvector is unavailable as a package, install the matching `postgresql-server-dev-<major>` and build the pinned pgvector release following the commands in `docker/Dockerfile.postgres`. Confirm availability with `psql -d postgres -c "SELECT name, default_version FROM pg_available_extensions WHERE name IN ('postgis', 'vector');"`. The `PGUSER` must authenticate as a PostgreSQL role; having a running server alone does not grant access.

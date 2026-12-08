@@ -33,7 +33,7 @@ from sqlalchemy import and_, delete, exists, func, not_, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import lazyload, selectinload
 
-from hiring_scraper.app import laptop_gpu, source_changes
+from hiring_scraper.app import laptop_gpu, scrape_filter, source_changes
 from hiring_scraper.app.analysis_gate import (
     RULED_OUT_SIMILARITY,
     analysis_rule_out,
@@ -335,7 +335,8 @@ def queue_evidence(session, *, job_ids=None, profile_id: int | None = None) -> N
     """Queue pair evidence for analysed active jobs (all profiles, or one profile)."""
     pairs = (select(UserProfile.id, JobAnalysis.job_id, func.clock_timestamp())
              .select_from(JobAnalysis).join(Job, Job.id == JobAnalysis.job_id).join(UserProfile, true())
-             .where(JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES), Job.is_active.is_(True))
+             .where(JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES), Job.is_active.is_(True),
+                    scrape_filter.visible_clause(JobAnalysis.job_id))
              .order_by(UserProfile.id, JobAnalysis.job_id))
     if job_ids is not None:
         pairs = pairs.where(JobAnalysis.job_id.in_(list(job_ids)))
@@ -345,9 +346,9 @@ def queue_evidence(session, *, job_ids=None, profile_id: int | None = None) -> N
         pg_insert(MatchEvidenceQueue).from_select(['profile_id', 'job_id', 'queued_at'], pairs)))
 
 
-def prune_expired_queue_rows(*, batch_size: int = 5000) -> int:
+def prune_expired_queue_rows(*, batch_size: int = 5000, session=None, job_ids=None) -> int:
     """Remove inactive, already-analysed, or age-expired non-priority rows from the queue."""
-    with SessionLocal() as session:
+    def _run(active_session) -> int:
         current = exists(select(1).where(
             JobAnalysis.job_id == Job.id,
             JobAnalysis.version == ANALYSIS_VERSION,
@@ -361,16 +362,37 @@ def prune_expired_queue_rows(*, batch_size: int = 5000) -> int:
                 ~user_intent_job_exists(Job.id),
                 ~fresh_job_clause(),
             ),
+            # Hidden by the profile filter (scrape_filter) and not saved by the user.
+            and_(JobAnalysisQueue.priority.is_(False), ~scrape_filter.visible_clause(Job.id)),
         )
         victims = (
             select(JobAnalysisQueue.job_id)
             .join(Job, Job.id == JobAnalysisQueue.job_id)
             .where(stale_row)
+            .order_by(JobAnalysisQueue.job_id)
             .limit(batch_size)
+            .with_for_update(of=JobAnalysisQueue, skip_locked=True)
         )
-        result = session.execute(delete(JobAnalysisQueue).where(JobAnalysisQueue.job_id.in_(victims)))
-        session.commit()
+        if job_ids is not None:
+            # Cleanup supplies a bounded queue page. Fence concurrent source
+            # edits on candidate victims before retesting in a fresh snapshot.
+            locked_ids = list(active_session.scalars(
+                select(Job.id).join(JobAnalysisQueue, JobAnalysisQueue.job_id == Job.id)
+                .where(Job.id.in_(job_ids), stale_row).order_by(Job.id)
+                .with_for_update(of=Job, read=True, skip_locked=True),
+            ))
+            if not locked_ids:
+                return 0
+            victims = victims.where(JobAnalysisQueue.job_id.in_(locked_ids))
+        result = active_session.execute(delete(JobAnalysisQueue).where(JobAnalysisQueue.job_id.in_(victims)))
         return int(result.rowcount or 0)
+
+    if session is not None:
+        return _run(session)
+    with SessionLocal() as owned_session:
+        count = _run(owned_session)
+        owned_session.commit()
+        return count
 
 
 def reconcile_queues() -> None:
@@ -399,17 +421,12 @@ def reconcile_queues() -> None:
         session.execute(pg_insert(JobAnalysisQueue).from_select(
             ['job_id', 'queued_at', 'priority'],
             select(Job.id, func.clock_timestamp(), intent).where(
-                Job.is_active.is_(True), ~current, eligible_source,
+                Job.is_active.is_(True), ~current, eligible_source, scrape_filter.visible_clause(Job.id),
             ),
         ).on_conflict_do_nothing())
-        matching = exists(select(1).where(
-            MatchEvidence.profile_id == UserProfile.id, MatchEvidence.job_id == JobAnalysis.job_id,
-            MatchEvidence.version == EVIDENCE_VERSION, MatchEvidence.analysis_hash == JobAnalysis.result_hash))
-        missing = (select(UserProfile.id, JobAnalysis.job_id, func.clock_timestamp())
-                   .select_from(JobAnalysis).join(Job, Job.id == JobAnalysis.job_id).join(UserProfile, true())
-                   .where(JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES), Job.is_active.is_(True), ~matching))
-        session.execute(pg_insert(MatchEvidenceQueue).from_select(
-            ['profile_id', 'job_id', 'queued_at'], missing).on_conflict_do_nothing())
+        source_changes.queue_missing_evidence(session, extra_where=(
+            exists(select(1).where(Job.id == JobAnalysis.job_id, Job.is_active.is_(True))),
+            scrape_filter.visible_clause(JobAnalysis.job_id)))
         session.commit()
 
 
@@ -500,7 +517,7 @@ def refresh_prerank_scores_once(*, batch_size: int = PRERANK_BATCH_SIZE) -> int:
             return 0
         rows = session.execute(
             text("""
-                SELECT q.job_id, q.queued_at,
+                SELECT q.job_id, q.queued_at, jd.indexed_at AS vector_indexed_at, jd.content_hash AS vector_hash,
                        (
                            SELECT MAX(COALESCE(
                                NULLIF(1.0 - (jd.embedding <=> pd.embedding), 'NaN'::double precision),
@@ -533,20 +550,32 @@ def refresh_prerank_scores_once(*, batch_size: int = PRERANK_BATCH_SIZE) -> int:
 
 def _store_prerank_scores(session, rows, scores: dict[int, float], profile_hash: str) -> None:
     """One ``UPDATE ... FROM (VALUES ...)`` per batch instead of one statement per posting.
-    A posting re-queued meanwhile (new ``queued_at``) keeps its reset score for the next batch."""
+    A re-queued posting or one whose vector was replaced keeps its reset score for the next batch."""
     if not rows:
         return
-    params: dict[str, object] = {'profile_hash': profile_hash}
+    params: dict[str, object] = {'profile_hash': profile_hash, 'model': EMBEDDING_MODEL_KEY}
     values = []
     for index, row in enumerate(rows):
         values.append(f'(CAST(:j{index} AS bigint), CAST(:q{index} AS timestamptz), '
-                      f'CAST(:s{index} AS double precision), CAST(:r{index} AS double precision))')
-        params.update({f'j{index}': row.job_id, f'q{index}': row.queued_at,
-                       f's{index}': float(scores[row.job_id]), f'r{index}': float(row.max_sim)})
+                      f'CAST(:t{index} AS timestamptz), CAST(:h{index} AS text), CAST(:s{index} AS double precision), '
+                      f'CAST(:r{index} AS double precision))')
+        params.update({f'j{index}': row.job_id, f'q{index}': row.queued_at, f't{index}': row.vector_indexed_at,
+                       f'h{index}': row.vector_hash, f's{index}': float(scores[row.job_id]), f'r{index}': float(row.max_sim)})
+    # Lock the vector revision before writing its score. Vector publishers take
+    # the same vector-before-queue order and clear a score published ahead of them.
     session.execute(text(f"""
+        WITH current_vectors AS MATERIALIZED (
+            SELECT v.*
+              FROM (VALUES {', '.join(values)}) AS v(job_id, queued_at, indexed_at, content_hash, similarity, raw_similarity)
+              JOIN semantic_search_documents AS d
+                ON d.entity_type = 'job' AND d.entity_id = v.job_id AND d.model_revision = :model
+               AND d.indexed_at = v.indexed_at AND d.content_hash = v.content_hash
+             ORDER BY d.entity_id
+             FOR SHARE OF d
+        )
         UPDATE job_analysis_queue AS q
            SET similarity = v.similarity, raw_similarity = v.raw_similarity, profile_set_hash = :profile_hash
-          FROM (VALUES {', '.join(values)}) AS v(job_id, queued_at, similarity, raw_similarity)
+          FROM current_vectors AS v
          WHERE q.job_id = v.job_id AND q.queued_at = v.queued_at
     """), params)
 
@@ -848,7 +877,9 @@ def _queued_pairs(session, limit: int, job_ids: list[int] | None = None) -> list
         query = (select(Job, MatchEvidenceQueue.queued_at)
                  .join(MatchEvidenceQueue, MatchEvidenceQueue.job_id == Job.id)
                  .where(MatchEvidenceQueue.profile_id == profile.id,
-                        or_(MatchEvidenceQueue.retry_at.is_(None), MatchEvidenceQueue.retry_at <= now))
+                        or_(MatchEvidenceQueue.retry_at.is_(None), MatchEvidenceQueue.retry_at <= now),
+                        # Postings the profile filter hides wait (and are pruned) unless saved.
+                        scrape_filter.visible_clause(Job.id))
                  .options(selectinload(Job.locations)).order_by(Job.id.desc()))
         if job_ids is not None:
             query = query.where(Job.id.in_(job_ids))

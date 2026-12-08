@@ -25,9 +25,11 @@ from hiring_scraper.app.models import (
 from hiring_scraper.app.match_documents import (
     USABLE_ANALYSIS_STATUSES,
     documents_stamp,
+    evidence_output_digest,
     evidence_stamp,
     load_match_documents,
     pair_inputs,
+    pair_rows,
 )
 from hiring_scraper.matching_v3 import VERSION as MATCHING_VERSION, match_job_v3
 
@@ -204,6 +206,62 @@ def provenance_stamp(
         'job': job_revision(job, source=source),
         'sem': documents_evidence_stamp(documents, getattr(job, 'id', None), profile_id),
     }
+
+
+def match_input_hash(
+    job,
+    profile: UserProfile,
+    documents,
+    *,
+    profile_index_version: str,
+    score_version: str,
+    source: dict | None = None,
+    job_rev: str | None = None,
+) -> str:
+    """Stable SHA-256 digest of all inputs that determine a (profile, job) match and New status."""
+    resolved_job_rev = job_revision(job, source=source) if job_rev is None else job_rev
+    feed_company = getattr(getattr(job, 'feed', None), 'company', None)
+    employer_company = getattr(job, 'employer_company', None)
+    locations = sorted(
+        [
+            [loc.label, loc.latitude, loc.longitude, loc.precision, loc.country_code]
+            for loc in (getattr(job, 'locations', None) or ())
+        ],
+        key=lambda row: json.dumps(row, ensure_ascii=False, separators=(',', ':'), default=str),
+    )
+    defaults = (profile.matching_preferences or {}).get('matching_defaults') or {}
+    try:
+        min_score = int(defaults.get('min_match_score', 0))
+    except (TypeError, ValueError):
+        min_score = 0
+    include_unknown = defaults.get('include_unknown', True) is not False
+    analysis, evidence = pair_rows(documents, getattr(job, 'id', None), getattr(profile, 'id', None))
+    payload = {
+        'job_rev': resolved_job_rev,
+        'locations': locations,
+        'feed_company': [
+            getattr(feed_company, 'state', None),
+            getattr(feed_company, 'country_code', None),
+            getattr(feed_company, 'source', None),
+        ] if feed_company is not None else None,
+        'employer_company': [
+            getattr(employer_company, 'state', None),
+            getattr(employer_company, 'country_code', None),
+        ] if employer_company is not None else None,
+        'analysis_hash': getattr(analysis, 'result_hash', None) if analysis is not None else None,
+        'evidence': [
+            getattr(evidence, 'analysis_hash', None),
+            getattr(evidence, 'units_hash', None),
+            getattr(evidence, 'version', None),
+            evidence_output_digest(evidence.payload),
+        ] if evidence is not None else None,
+        'profile_index_version': profile_index_version,
+        'min_match_score': min_score,
+        'include_unknown': include_unknown,
+        'score_version': score_version,
+    }
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 
 def compute_match(
@@ -674,6 +732,7 @@ def match_row_payload(
     documents=None,
     source: dict | None = None,
     stamp: dict[str, Any] | None = None,
+    input_hash: str | None = None,
 ) -> dict[str, Any]:
     """Build a ProfileJobMatch upsert row with guaranteed explanation.score == match_score."""
     resolved_stamp = stamp
@@ -688,6 +747,7 @@ def match_row_payload(
         'match_uncertain': bool(result.get('uncertain')),
         'explanation': explanation,
         'score_version': score_version,
+        'match_input_hash': input_hash,
     }
 
 

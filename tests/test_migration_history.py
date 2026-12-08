@@ -13,7 +13,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from tests import pg
@@ -223,8 +223,11 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 for file in (migrations / 'versions').glob('*.py'):
                     # The previous image shipped none of 0044 (application documents v2),
                     # 0045 (local job analysis), 0046 (precomputed job location scopes),
-                    # 0047 (analysis pre-ranking gate) or 0048 (plain pre-rank similarity).
-                    if not file.name.startswith(('0044_', '0045_', '0046_', '0047_', '0048_')):
+                    # 0047 (analysis pre-ranking gate), 0048 (plain pre-rank similarity),
+                    # 0049 (discovery claim indexes), 0050 (skip repeated writes), 0051 (cleanup indexes),
+                    # 0052 (scrape filter), or 0053 (single profile).
+                    if not file.name.startswith(('0044_', '0045_', '0046_', '0047_', '0048_', '0049_', '0050_', '0051_',
+                                                 '0052_', '0053_')):
                         (Path(folder) / file.name).symlink_to(file)
                 old_config.set_main_option('version_locations', folder)
                 command.upgrade(old_config, 'head')
@@ -539,6 +542,221 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertIn('similarity', columns())
             command.upgrade(self.config, 'head')
             self.assertIn('raw_similarity', columns())
+
+    def test_0050_skip_repeated_writes_up_down_up(self):
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0049_discovery_claim_indexes')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+
+            def table_columns(table_name):
+                with engine.connect() as connection:
+                    return set(connection.scalars(text(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = :table"
+                    ), {'table': table_name}).all())
+
+            def job_indexes():
+                with engine.connect() as connection:
+                    return set(connection.scalars(text(
+                        "SELECT indexname FROM pg_indexes "
+                        "WHERE schemaname = 'public' AND tablename = 'jobs'"
+                    )).all())
+
+            def jobs_reloptions():
+                with engine.connect() as connection:
+                    return connection.scalar(text(
+                        "SELECT reloptions FROM pg_class WHERE relname = 'jobs'"
+                    )) or []
+
+            self.assertIn('ix_jobs_title', job_indexes())
+            command.upgrade(self.config, '0050_skip_repeated_writes')
+            self.assertIn('source_content_hash', table_columns('jobs'))
+            self.assertIn('match_input_hash', table_columns('profile_job_matches'))
+            self.assertNotIn('ix_jobs_title', job_indexes())
+            self.assertIn('fillfactor=85', jobs_reloptions())
+
+            # A failed unique concurrent build leaves its catalog entry invalid.
+            with engine.begin() as connection:
+                company = connection.scalar(text(
+                    "INSERT INTO companies (source, source_id, name, career_status, discovery_attempt_count) "
+                    "VALUES ('test', 'invalid', 'Example', 'not_checked', 0) RETURNING id"
+                ))
+                feed = connection.scalar(text(
+                    "INSERT INTO job_feeds (company_id, provider, feed_url, status, enabled, attempt_count) "
+                    "VALUES (:company, 'rss', 'https://example.test', 'parsed', true, 0) RETURNING id"
+                ), {'company': company})
+                connection.execute(text(
+                    "INSERT INTO jobs (feed_id, external_id, title, url, is_remote, raw_metadata, enrichment, "
+                    "first_seen_at, last_seen_at, is_active, missing_complete_scans) "
+                    "SELECT :feed, n, 'Engineer', 'https://example.test', "
+                    "false, '{}', '{}', now(), now(), true, 0 FROM generate_series(1, 2) AS n"
+                ), {'feed': feed})
+            with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as connection:
+                with self.assertRaises(IntegrityError):
+                    connection.execute(text("CREATE UNIQUE INDEX CONCURRENTLY ix_jobs_title ON jobs (title)"))
+                self.assertFalse(connection.scalar(text(
+                    "SELECT indisvalid FROM pg_index WHERE indexrelid = 'ix_jobs_title'::regclass"
+                )))
+            command.downgrade(self.config, '0049_discovery_claim_indexes')
+            with engine.connect() as connection:
+                self.assertTrue(connection.scalar(text(
+                    "SELECT indisvalid FROM pg_index WHERE indexrelid = 'ix_jobs_title'::regclass"
+                )))
+            self.assertNotIn('source_content_hash', table_columns('jobs'))
+            self.assertNotIn('match_input_hash', table_columns('profile_job_matches'))
+            self.assertIn('ix_jobs_title', job_indexes())
+            self.assertNotIn('fillfactor=85', jobs_reloptions())
+
+            command.upgrade(self.config, 'head')
+            self.assertIn('source_content_hash', table_columns('jobs'))
+            self.assertIn('match_input_hash', table_columns('profile_job_matches'))
+            self.assertNotIn('ix_jobs_title', job_indexes())
+            self.assertIn('fillfactor=85', jobs_reloptions())
+
+    def test_0051_cleanup_indexes_up_down_up(self):
+        from hiring_scraper.app.models import Base
+
+        expected_indexes = {
+            'jobs': {'ix_jobs_closed_cleanup'},
+            'job_application_deduplication_archive': {'ix_job_application_deduplication_archive_job_id'},
+            'job_search_results': {'ix_job_search_results_job_id'},
+            'job_search_snapshots': {'ix_job_search_snapshots_cleanup'},
+            'scan_runs': {'ix_scan_runs_finished_cleanup', 'ix_scan_runs_feed_http_id'},
+            'discovery_runs': {'ix_discovery_runs_finished_cleanup'},
+            'application_document_renders': {'ix_application_document_renders_created_at'},
+            'application_documents': {'ix_application_documents_ai_created_at'},
+            'application_preparation_tasks': {'ix_application_preparation_tasks_job_id'},
+            'application_document_preparation_tasks': {
+                'ix_app_prep_tasks_finished_cleanup', 'ix_application_document_preparation_tasks_job_id',
+            },
+            'application_render_tasks': {'ix_app_render_tasks_failed_cleanup'},
+        }
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0050_skip_repeated_writes')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+
+            def table_indexes(table_name):
+                with engine.connect() as connection:
+                    return dict(connection.execute(text(
+                        "SELECT c.relname, i.indisvalid "
+                        "FROM pg_index i "
+                        "JOIN pg_class c ON c.oid = i.indexrelid "
+                        "JOIN pg_class t ON t.oid = i.indrelid "
+                        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                        "WHERE n.nspname = 'public' AND t.relname = :table"
+                    ), {'table': table_name}).all())
+
+            for table_name, names in expected_indexes.items():
+                self.assertTrue(names.issubset({index.name for index in Base.metadata.tables[table_name].indexes}))
+                # 0033 creates the archive using current model metadata.
+                if table_name != 'job_application_deduplication_archive':
+                    self.assertTrue(names.isdisjoint(table_indexes(table_name)))
+
+            with engine.begin() as connection:
+                connection.execute(text("""
+                    INSERT INTO job_search_snapshots (key, generation, criteria_hash, payload, created_at)
+                    VALUES ('test1', 42, '', '{}', now()), ('test2', 42, '', '{}', now())
+                """))
+            # The duplicate generations leave an invalid index with the
+            # expected name, as a failed concurrent build can in deployment.
+            with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as connection:
+                with self.assertRaises(IntegrityError):
+                    connection.execute(text(
+                        'CREATE UNIQUE INDEX CONCURRENTLY ix_job_search_snapshots_cleanup '
+                        'ON job_search_snapshots (generation)'
+                    ))
+            self.assertIs(table_indexes('job_search_snapshots').get('ix_job_search_snapshots_cleanup'), False)
+
+            command.upgrade(self.config, '0051_cleanup_indexes')
+            for table_name, names in expected_indexes.items():
+                indexes = table_indexes(table_name)
+                for name in names:
+                    self.assertTrue(indexes.get(name), f'{table_name}.{name} missing or invalid')
+
+            command.downgrade(self.config, '0050_skip_repeated_writes')
+            for table_name, names in expected_indexes.items():
+                self.assertTrue(names.isdisjoint(table_indexes(table_name)))
+
+            command.upgrade(self.config, 'head')
+            for table_name, names in expected_indexes.items():
+                indexes = table_indexes(table_name)
+                for name in names:
+                    self.assertTrue(indexes.get(name), f'{table_name}.{name} missing or invalid after re-upgrade')
+
+    def test_0052_scrape_filter_up_down_up(self):
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0051_cleanup_indexes')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+
+            def tables():
+                with engine.connect() as connection:
+                    return set(connection.execute(text(
+                        "SELECT tablename FROM pg_tables WHERE schemaname = 'public'")).scalars())
+
+            self.assertTrue({'job_filters', 'scrape_filter_progress'}.isdisjoint(tables()))
+            command.upgrade(self.config, '0052_scrape_filter')
+            self.assertTrue({'job_filters', 'scrape_filter_progress'}.issubset(tables()))
+            command.downgrade(self.config, '0051_cleanup_indexes')
+            self.assertTrue({'job_filters', 'scrape_filter_progress'}.isdisjoint(tables()))
+            command.upgrade(self.config, 'head')
+            self.assertTrue({'job_filters', 'scrape_filter_progress'}.issubset(tables()))
+
+    def test_0053_single_profile_up_down_up(self):
+        insert = text("INSERT INTO user_profiles (name, preferences, created_at, updated_at) "
+                      "VALUES (:name, '{}', now(), now())")
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0052_scrape_filter')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+
+            def has_index():
+                with engine.connect() as connection:
+                    return connection.scalar(text(
+                        "SELECT count(*) FROM pg_indexes WHERE indexname = 'uq_user_profiles_single'")) == 1
+
+            def profile_names():
+                with engine.connect() as connection:
+                    return connection.execute(text('SELECT name FROM user_profiles ORDER BY id')).scalars().all()
+
+            self.assertFalse(has_index())
+            with engine.begin() as connection:
+                connection.execute(insert, {'name': 'Only profile'})
+            command.upgrade(self.config, '0053_single_profile')
+            self.assertTrue(has_index())
+            with self.assertRaises(IntegrityError), engine.begin() as connection:
+                connection.execute(insert, {'name': 'Second profile'})
+            self.assertEqual(profile_names(), ['Only profile'])
+
+            command.downgrade(self.config, '0052_scrape_filter')
+            self.assertFalse(has_index())
+            command.upgrade(self.config, 'head')
+            self.assertTrue(has_index())
+            self.assertEqual(profile_names(), ['Only profile'])
+
+    def test_0053_refuses_to_upgrade_with_several_profiles_and_keeps_them(self):
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0052_scrape_filter')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+            with engine.begin() as connection:
+                for name in ('First profile', 'Second profile'):
+                    connection.execute(text(
+                        "INSERT INTO user_profiles (name, preferences, created_at, updated_at) "
+                        "VALUES (:name, '{}', now(), now())"), {'name': name})
+            with self.assertRaisesRegex(DBAPIError, 'Radius now supports one profile'):
+                command.upgrade(self.config, '0053_single_profile')
+            with engine.connect() as connection:
+                self.assertEqual(connection.execute(text(
+                    'SELECT name FROM user_profiles ORDER BY id')).scalars().all(),
+                    ['First profile', 'Second profile'])
+                self.assertEqual(connection.scalar(text('SELECT version_num FROM alembic_version')),
+                                 '0052_scrape_filter')
+                self.assertEqual(connection.scalar(text(
+                    "SELECT count(*) FROM pg_indexes WHERE indexname = 'uq_user_profiles_single'")), 0)
+
 
 if __name__ == '__main__':
     unittest.main()

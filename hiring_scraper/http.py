@@ -108,17 +108,49 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class OriginPacer:
-    """Pace requests per origin without making unrelated origins wait on each other."""
+    """Pace requests per origin without making unrelated origins wait on each other.
+
+    A long-running crawler visits hundreds of thousands of origins. Entries
+    whose pacing window and Retry-After backoff have both passed are pruned,
+    so memory follows the origins in use rather than every origin ever seen.
+    """
+    PRUNE_EVERY = 1024
+    PRUNE_IDLE_SECONDS = 600.0
+
     def __init__(self):
         self.last: dict[tuple[str, str], float] = {}
         self._locks_guard = Lock()
         self._backoff = {}
         self._origin_locks: dict[tuple[str, str], Lock] = {}
+        self._since_prune = 0
+
+    def _prune(self, now: float) -> None:
+        """Drop idle origins; caller holds ``_locks_guard``."""
+        for origin in [origin for origin, until in self._backoff.items() if until <= now]:
+            del self._backoff[origin]
+        for origin, lock in list(self._origin_locks.items()):
+            if (origin not in self._backoff and not lock.locked() and
+                    now - self.last.get(origin, 0.0) > self.PRUNE_IDLE_SECONDS):
+                del self._origin_locks[origin]
+                self.last.pop(origin, None)
 
     def wait(self, origin: tuple[str, str], delay: float) -> None:
         with self._locks_guard:
-            origin_lock = self._origin_locks.setdefault(origin, Lock())
-        with origin_lock:
+            self._since_prune += 1
+            if self._since_prune >= self.PRUNE_EVERY:
+                self._since_prune = 0
+                self._prune(time.monotonic())
+        while True:
+            with self._locks_guard:
+                origin_lock = self._origin_locks.setdefault(origin, Lock())
+            origin_lock.acquire()
+            with self._locks_guard:
+                current = self._origin_locks.get(origin) is origin_lock
+            if current:
+                break
+            # Pruned between lookup and acquire: pace on the registered lock.
+            origin_lock.release()
+        try:
             remaining = self.backoff_remaining(origin)
             if remaining is not None:
                 return remaining
@@ -130,6 +162,8 @@ class OriginPacer:
             if remaining is not None:
                 return remaining
             self.last[origin] = time.monotonic()
+        finally:
+            origin_lock.release()
 
     def defer(self, origin, retry_after=None):
         seconds = 60.0
@@ -187,6 +221,9 @@ class Client:
         self.offline_only = offline_only
         self.cache, self.last, self.records = {}, {}, []
         self.used = set()
+        # Bodies fetched in this session, oldest first, for MAX_CACHE_BYTES.
+        self._fetched: dict[str, int] = {}
+        self._fetched_bytes = 0
         if cache_from:
             for path in Path(cache_from).glob('*.json'):
                 record = json.loads(path.read_text())
@@ -196,6 +233,11 @@ class Client:
                 self.cache[record['url']] = ({**record,'reused_from':str(path)},body)
 
     DEFAULT_MAX_BODY_BYTES = 3_000_000
+    # A crawl re-reads only a few recent pages (the homepage after its HTTPS
+    # probe, a page the browser renders). Older bodies are dropped once the
+    # fetched ones exceed this, instead of holding up to 48 x 3 MB per crawl
+    # thread; a dropped URL is fetched again if it is ever requested.
+    MAX_CACHE_BYTES = 8_000_000
     FEED_MAX_BODY_BYTES = 15_000_000
 
     def _open_pinned_response(self, url, addresses, request_headers=None, max_bytes=None):
@@ -281,6 +323,8 @@ class Client:
                 self.last[origin] = time.monotonic()
         except (OSError, ValueError, http.client.HTTPException) as error:
             record.update(state='network_error', error=str(error))
+        if record.get('state') == 'body_too_large':
+            body = b''  # never read; keep neither the truncated bytes nor their copies
         record.update(elapsed_seconds=round(time.monotonic()-start,3), sha256=hashlib.sha256(body).hexdigest())
         key = hashlib.sha256(url.encode()).hexdigest()[:20]
         record['capture'] = key
@@ -290,7 +334,16 @@ class Client:
         self.records.append(record)
         self.used.add(url)
         self.cache[url] = (record,body)
+        self._remember_fetched(url, len(body))
         return record,body
+
+    def _remember_fetched(self, url: str, size: int) -> None:
+        self._fetched_bytes += size - self._fetched.pop(url, 0)
+        self._fetched[url] = size
+        while self._fetched_bytes > self.MAX_CACHE_BYTES and len(self._fetched) > 1:
+            oldest = next(iter(self._fetched))
+            self._fetched_bytes -= self._fetched.pop(oldest)
+            self.cache.pop(oldest, None)
 
     def get(self, url):
         chain=[]

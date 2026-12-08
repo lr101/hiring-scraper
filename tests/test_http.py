@@ -120,6 +120,24 @@ class PublicCrawlTests(unittest.TestCase):
             self.assertEqual(meta['final_url'], 'https://example.org/jobs')
             self.assertEqual(meta['access_mode'], 'public_http')
 
+    def test_a_crawl_keeps_only_its_recent_bodies(self):
+        pages = {f'https://example.org/{index}': b'x' * 2_900_000 for index in range(5)}
+        pages['https://example.org/huge'] = b'y' * (Client.DEFAULT_MAX_BODY_BYTES + 1)
+
+        def respond(url, addresses, headers=None, max_bytes=None):
+            return 200, {'content-type': 'text/html'}, pages[url]
+
+        client = Client('/nonexistent', delay=0, persist_captures=False)
+        with patch('hiring_scraper.http._resolve_public_addresses', return_value=['93.184.216.34']), \
+                patch.object(client, '_open_pinned_response', side_effect=respond):
+            for url in pages:
+                client.get(url)
+            meta, body = client.get('https://example.org/huge')
+        self.assertEqual((meta['state'], body), ('body_too_large', b''))
+        self.assertLessEqual(sum(len(body) for _, body in client.cache.values()), Client.MAX_CACHE_BYTES)
+        self.assertIn('https://example.org/4', client.cache)
+        self.assertNotIn('https://example.org/0', client.cache)
+
     def test_private_destination_rejection_remains_active(self):
         with tempfile.TemporaryDirectory() as folder:
             client = Client(folder, delay=0)
@@ -203,6 +221,24 @@ class PublicCrawlTests(unittest.TestCase):
                 self.assertEqual(meta['retry_after_seconds'], 120)
                 self.assertEqual(body, b'')
                 self.assertIsNone(pacer.backoff_remaining(('https', 'other.example')))
+
+    def test_pacer_forgets_idle_origins_but_keeps_active_backoff(self):
+        pacer = OriginPacer()
+        clock = [1000.0]
+        with patch('hiring_scraper.http.time.monotonic', side_effect=lambda: clock[0]), \
+                patch('hiring_scraper.http.time.sleep'):
+            for index in range(pacer.PRUNE_EVERY - 1):
+                pacer.wait(('https', f'site{index}.example'), 0)
+            pacer.defer(('https', 'busy.example'), '3600')
+            pacer.wait(('https', 'fresh.example'), 0)
+            self.assertEqual(len(pacer._origin_locks), pacer.PRUNE_EVERY)
+            clock[0] += pacer.PRUNE_IDLE_SECONDS + 1
+            # The next pruning pass drops idle origins, not the one in backoff.
+            for _ in range(pacer.PRUNE_EVERY):
+                pacer.wait(('https', 'fresh.example'), 0)
+            self.assertEqual(set(pacer._origin_locks), {('https', 'fresh.example')})
+            self.assertEqual(set(pacer.last), {('https', 'fresh.example')})
+            self.assertIsNotNone(pacer.backoff_remaining(('https', 'busy.example')))
 
     def test_queued_origin_request_observes_cooldown_set_while_waiting(self):
         network_started, release_network = Event(), Event()

@@ -14,11 +14,10 @@ from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, text, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as DatabasePoolTimeout
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, undefer
 
-from hiring_scraper.app.enrichment import refresh_enrichment, preserve_verified_detail
 from hiring_scraper.app.applications import (
     MISSING_COMPLETE_SCANS_TO_CLOSE, close_job_applications, reopen_job_applications,
 )
@@ -39,13 +38,13 @@ from hiring_scraper.app.models import (
     Job, JobFeed, JobLocation, reserve_job_source_rows, utcnow,
 )
 from hiring_scraper.app.job_search import (
-    ProfileIndexChanged, job_search_signature, refresh_application_matches_for_jobs, replace_job_locations,
+    ProfileIndexChanged, refresh_application_matches_for_jobs,
 )
-from hiring_scraper.app.employers import EmployerUpsertDeferred, upsert_job_employer
+from hiring_scraper.app.employers import EmployerUpsertDeferred
 from hiring_scraper.discovery import discover, trusted_html_jobs, trusted_html_source
 from hiring_scraper.http import Client
 from hiring_scraper.crawl_policy import ORIGIN_PACER
-from hiring_scraper.app.worker_lifecycle import LeaseHeartbeat, install_stop_handlers
+from hiring_scraper.app.worker_lifecycle import Backoff, LeaseHeartbeat, install_stop_handlers
 from hiring_scraper.location_discovery import (
     LocationSearchCancelled,
     fetch_location_companies, is_retryable_overpass_error, resolve_missing_company_websites,
@@ -55,6 +54,8 @@ from hiring_scraper.website_discovery import configured_website_search
 
 LOG = logging.getLogger("hiring_scraper.discovery_worker")
 POLL_SECONDS = max(3, int(os.getenv("CAREER_DISCOVERY_POLL_SECONDS", "3")))
+# With nothing to claim, the poll stretches from POLL_SECONDS towards this.
+IDLE_POLL_MAX_SECONDS = max(POLL_SECONDS, int(os.getenv("CAREER_DISCOVERY_IDLE_POLL_MAX_SECONDS", "30")))
 INTERVAL_DAYS = max(1, int(os.getenv("CAREER_DISCOVERY_INTERVAL_DAYS", "30")))
 LEASE_MINUTES = max(5, int(os.getenv("CAREER_DISCOVERY_LEASE_MINUTES", "30")))
 HOMEPAGE_RESOLUTION_LEASE_MINUTES = max(5, int(os.getenv("HOMEPAGE_RESOLUTION_LEASE_MINUTES", "15")))
@@ -95,69 +96,151 @@ _CAREER_STATUS = {
 _POSITIVE_CAREER_STATUSES = {"career_page_found", "jobs_feed_found", "jobs_extracted", "provider_detected"}
 
 
-def _claim_due_company() -> tuple[int, int] | None:
-    now = utcnow()
+# Claims read a bounded window of the oldest due companies through
+# ix_companies_discovery_due rather than ranking the whole inventory. The two
+# halves of "never checked or due" are separate index ranges: an OR between
+# them would make PostgreSQL walk the entire index when little is due.
+CLAIM_WINDOW = 500
+_DUE_WINDOW_SQL = """
+WITH due AS MATERIALIZED (
+  (SELECT c.id FROM companies c
+    WHERE c.website_url IS NOT NULL AND c.website_url <> '' AND c.crawl_paused IS false
+      AND (c.category IS NULL OR c.category <> 'job_board_source')
+      AND c.next_discovery_at IS NULL
+      AND (c.discovery_lease_until IS NULL OR c.discovery_lease_until < :now)
+    ORDER BY c.next_discovery_at ASC NULLS FIRST, c.crawl_priority DESC, c.id LIMIT :window)
+  UNION ALL
+  (SELECT c.id FROM companies c
+    WHERE c.website_url IS NOT NULL AND c.website_url <> '' AND c.crawl_paused IS false
+      AND (c.category IS NULL OR c.category <> 'job_board_source')
+      AND c.next_discovery_at <= :now
+      AND (c.discovery_lease_until IS NULL OR c.discovery_lease_until < :now)
+    ORDER BY c.next_discovery_at ASC NULLS FIRST, c.crawl_priority DESC, c.id LIMIT :window))
+"""
+# Ranked rescans: due companies without an active campaign task, oldest first.
+_DUE_COMPANY_SQL = _DUE_WINDOW_SQL + """
+SELECT c.id FROM due JOIN companies c ON c.id = due.id
+ WHERE c.crawl_paused IS false
+   AND (c.next_discovery_at IS NULL OR c.next_discovery_at <= :now)
+   AND (c.discovery_lease_until IS NULL OR c.discovery_lease_until < :now)
+   AND NOT EXISTS (
+   SELECT 1 FROM discovery_job_companies i JOIN discovery_jobs j ON j.id = i.discovery_job_id
+    WHERE i.company_id = c.id AND i.status IN ('queued', 'running')
+      AND j.status IN ('scheduled', 'queued', 'running'))
+ ORDER BY c.next_discovery_at ASC NULLS FIRST, c.crawl_priority DESC, c.id
+ LIMIT :limit
+ FOR UPDATE OF c SKIP LOCKED
+"""
+# Germany campaign tasks: due companies with a queued national task, by rank
+# within the due window. The lateral probe uses the small partial index of
+# active tasks instead of joining every queued task of the national campaign.
+_COUNTRY_CAMPAIGN_SQL = _DUE_WINDOW_SQL + """
+SELECT i.id, c.id FROM due
+  JOIN companies c ON c.id = due.id
+  JOIN LATERAL (SELECT * FROM discovery_job_companies t
+                 WHERE t.company_id = c.id AND t.status IN ('queued', 'running') OFFSET 0) i
+    ON i.status = 'queued'
+  JOIN discovery_jobs j ON j.id = i.discovery_job_id
+ WHERE j.search_scope = 'country' AND j.kind <> 'recurring'
+   AND j.status IN ('scheduled', 'queued', 'running')
+   AND j.stage IN ('company_homepage_discovery', 'career_page_discovery')
+   AND i.status = 'queued'
+   AND c.crawl_paused IS false
+   AND (c.next_discovery_at IS NULL OR c.next_discovery_at <= :now)
+   AND (c.discovery_lease_until IS NULL OR c.discovery_lease_until < :now)
+ ORDER BY c.crawl_priority DESC, c.next_discovery_at ASC NULLS FIRST, j.id, i.id
+ LIMIT :limit
+ FOR UPDATE OF i, c SKIP LOCKED
+"""
+# When the due window holds no national task (older due companies without one
+# fill it), the campaign continues from the queue itself: the next slice of
+# queued tasks by id, per job, from a cursor that wraps around. Every queued
+# task is reached within (queue size / CLAIM_WINDOW) polls at bounded cost.
+_COUNTRY_QUEUE_WINDOW_SQL = """
+SELECT t.id FROM discovery_job_companies t
+ WHERE t.discovery_job_id = :job AND t.status = 'queued' AND t.id > :after
+ ORDER BY t.id
+ LIMIT :window
+"""
+_COUNTRY_QUEUE_CLAIM_SQL = """
+SELECT i.id, c.id FROM discovery_job_companies i JOIN companies c ON c.id = i.company_id
+ WHERE i.id = ANY(:ids) AND i.status = 'queued'
+   AND c.website_url IS NOT NULL AND c.website_url <> '' AND c.crawl_paused IS false
+   AND (c.category IS NULL OR c.category <> 'job_board_source')
+   AND (c.next_discovery_at IS NULL OR c.next_discovery_at <= :now)
+   AND (c.discovery_lease_until IS NULL OR c.discovery_lease_until < :now)
+ ORDER BY c.crawl_priority DESC, c.next_discovery_at ASC NULLS FIRST, i.id
+ LIMIT :limit
+ FOR UPDATE OF i, c SKIP LOCKED
+"""
+_COUNTRY_QUEUE_CURSOR: dict[int, int] = {}
+_COUNTRY_QUEUE_LOCK = threading.Lock()
+
+
+def _claimable(company: Company | None, now: datetime) -> bool:
+    """The locked row is still free and due (another worker may have claimed it meanwhile)."""
+    if company is None or not company.website_url or company.crawl_paused:
+        return False
+    lease, due = company.discovery_lease_until, company.next_discovery_at
+    if lease is not None and lease.tzinfo is None:
+        lease = lease.replace(tzinfo=timezone.utc)
+    if due is not None and due.tzinfo is None:
+        due = due.replace(tzinfo=timezone.utc)
+    return (lease is None or lease < now) and (due is None or due <= now)
+
+
+def _alias_due_at(root: Company | None, now: datetime) -> datetime:
+    """Move an office alias strictly past ``now``, following its root's schedule."""
+    due = root.next_discovery_at if root is not None else None
+    if due is not None and due.tzinfo is None:
+        due = due.replace(tzinfo=timezone.utc)
+    return due if due is not None and due > now else now + timedelta(days=1)
+
+
+def _claim_due_companies(limit: int, now=None) -> list[tuple[int, int]]:
+    """Lease up to ``limit`` due companies, one per employer website."""
+    now = now or utcnow()
+    claims: list[tuple[int, int]] = []
+    if limit <= 0:
+        return claims
     with SessionLocal.begin() as session:
-        company_domain = case(
-            (func.lower(Company.domain).like("www.%"), func.substr(func.lower(Company.domain), 5)),
-            else_=func.lower(Company.domain))
-        german_priority = case((german_company_filter(), 0), else_=1)
-        pause_priority = case((Company.crawl_paused.is_(False), 0), else_=1)
-        eligible_domains = (select(Company.id.label("company_id"),
-                                   company_domain.label("domain_key"),
-                                   german_priority.label("german_priority"),
-                                   pause_priority.label("pause_priority"))
-                            .where(Company.domain.is_not(None), Company.domain != "",
-                                   Company.website_url.is_not(None), Company.website_url != "",
-                                   or_(Company.category.is_(None), Company.category != "job_board_source"))
-                            .subquery())
-        domain_roots = (select(
-            eligible_domains.c.domain_key,
-            func.coalesce(
-                func.min(case((and_(eligible_domains.c.german_priority == 0,
-                                    eligible_domains.c.pause_priority == 0),
-                              eligible_domains.c.company_id), else_=None)),
-                func.min(case((eligible_domains.c.german_priority == 0,
-                               eligible_domains.c.company_id), else_=None)),
-                func.min(case((and_(eligible_domains.c.german_priority == 1,
-                                    eligible_domains.c.pause_priority == 0),
-                              eligible_domains.c.company_id), else_=None)),
-                func.min(eligible_domains.c.company_id),
-            ).label("company_id"),
-        ).group_by(eligible_domains.c.domain_key).subquery())
-        canonical_roots = (select(domain_roots.c.company_id)
-                           .union_all(select(Company.id).where(
-                               or_(Company.domain.is_(None), Company.domain == ""),
-                               Company.website_url.is_not(None), Company.website_url != "",
-                               or_(Company.category.is_(None), Company.category != "job_board_source")))
-                           .subquery())
-        statement = (select(Company)
-                     .where(Company.id.in_(select(canonical_roots.c.company_id)),
-                            Company.website_url.is_not(None), Company.website_url != "",
-                            Company.crawl_paused.is_(False),
-                            ~Company.id.in_(select(DiscoveryJobCompany.company_id).join(DiscoveryJob).where(
-                                DiscoveryJobCompany.status.in_(("queued", "running")),
-                                DiscoveryJob.status.in_(("scheduled", "queued", "running")))),
-                            or_(Company.next_discovery_at.is_(None), Company.next_discovery_at <= now),
-                            or_(Company.discovery_lease_until.is_(None), Company.discovery_lease_until < now))
-                     .order_by(Company.next_discovery_at.asc().nullsfirst(), Company.crawl_priority.desc(), Company.id).limit(1))
-        statement = statement.with_for_update(skip_locked=True)
-        company = session.scalars(statement).first()
-        if company is None:
-            return None
-        stale_runs = session.scalars(select(DiscoveryRun).where(
-            DiscoveryRun.company_id == company.id, DiscoveryRun.status == "running"
-        ).with_for_update()).all()
-        for stale_run in stale_runs:
-            stale_run.status = "failed"
-            stale_run.error = "Worker lease expired; discovery was requeued."
-            stale_run.finished_at = now
-        company.discovery_lease_until = now + timedelta(minutes=LEASE_MINUTES)
-        company.discovery_attempt_count += 1
-        run = DiscoveryRun(company_id=company.id, started_at=now, status="running")
-        session.add(run)
-        session.flush()
-        return company.id, run.id
+        ids = list(session.scalars(text(_DUE_COMPANY_SQL), {
+            "now": now, "window": CLAIM_WINDOW, "limit": max(limit * 4, 16)}))
+        if not ids:
+            return claims
+        companies = {company.id: company for company in session.scalars(
+            select(Company).where(Company.id.in_(ids)))}
+        roots = canonical_company_map(session, ids)
+        for company_id in ids:
+            company = companies.get(company_id)
+            if company is None:
+                continue
+            root_id = roots.get(company_id, company_id)
+            if root_id != company_id:
+                # Offices sharing a website are checked once, through their
+                # root; keep this one out of the due window until then.
+                company.next_discovery_at = _alias_due_at(session.get(Company, root_id), now)
+                continue
+            if len(claims) >= limit or not _claimable(company, now):
+                continue
+            for stale_run in session.scalars(select(DiscoveryRun).where(
+                    DiscoveryRun.company_id == company.id, DiscoveryRun.status == "running"
+            ).with_for_update()).all():
+                stale_run.status = "failed"
+                stale_run.error = "Worker lease expired; discovery was requeued."
+                stale_run.finished_at = now
+            company.discovery_lease_until = now + timedelta(minutes=LEASE_MINUTES)
+            company.discovery_attempt_count += 1
+            run = DiscoveryRun(company_id=company.id, started_at=now, status="running")
+            session.add(run)
+            session.flush()
+            claims.append((company.id, run.id))
+    return claims
+
+
+def _claim_due_company(now=None) -> tuple[int, int] | None:
+    claims = _claim_due_companies(1, now=now)
+    return claims[0] if claims else None
 
 
 def _renew_discovery_lease(company_id: int, run_id: int) -> bool:
@@ -204,20 +287,35 @@ def _national_first_crawl_due(job_id: int, company_id: int, now: datetime) -> da
     return now + timedelta(seconds=offset)
 
 
+# Missing-homepage searches: rank the oldest due candidates (an index-only
+# window on ix_companies_homepage_resolution_due) instead of sorting every due
+# candidate on each batch, which during a national scan can be tens of thousands.
+HOMEPAGE_CLAIM_WINDOW = 100
+_HOMEPAGE_RESOLUTION_SQL = """
+WITH due AS MATERIALIZED (
+  SELECT c.id FROM companies c
+   WHERE c.website_url IS NULL AND c.homepage_source_tags IS NOT NULL
+     AND c.homepage_resolution_next_at <= :now
+     AND c.homepage_resolution_attempts < :max_attempts
+     AND (c.homepage_resolution_lease_until IS NULL OR c.homepage_resolution_lease_until < :now)
+   ORDER BY c.homepage_resolution_next_at, c.id
+   LIMIT :window)
+SELECT c.id FROM due JOIN companies c ON c.id = due.id
+ WHERE c.website_url IS NULL AND c.homepage_resolution_next_at <= :now
+   AND c.homepage_resolution_attempts < :max_attempts
+   AND (c.homepage_resolution_lease_until IS NULL OR c.homepage_resolution_lease_until < :now)
+ ORDER BY c.crawl_priority DESC, c.employee_count DESC NULLS LAST, c.homepage_resolution_next_at, c.id
+ LIMIT 1
+ FOR UPDATE OF c SKIP LOCKED
+"""
+
+
 def _claim_due_homepage_resolution(now=None) -> tuple[int, int, str] | None:
     now = now or utcnow()
     with SessionLocal.begin() as session:
-        statement = (select(Company)
-                     .where(Company.website_url.is_(None), Company.homepage_source_tags.is_not(None),
-                            Company.homepage_resolution_attempts < HOMEPAGE_RESOLUTION_MAX_ATTEMPTS,
-                            Company.homepage_resolution_next_at.is_not(None),
-                            Company.homepage_resolution_next_at <= now,
-                            or_(Company.homepage_resolution_lease_until.is_(None),
-                                Company.homepage_resolution_lease_until < now))
-                     .order_by(Company.crawl_priority.desc(), Company.employee_count.desc().nullslast(),
-                               Company.homepage_resolution_next_at, Company.id).limit(1))
-        statement = statement.with_for_update(skip_locked=True)
-        company = session.scalars(statement).first()
+        company_id = session.scalar(text(_HOMEPAGE_RESOLUTION_SQL), {
+            "now": now, "max_attempts": HOMEPAGE_RESOLUTION_MAX_ATTEMPTS, "window": HOMEPAGE_CLAIM_WINDOW})
+        company = session.get(Company, company_id) if company_id is not None else None
         if company is None:
             return None
         company.homepage_resolution_attempts += 1
@@ -367,103 +465,150 @@ def _defer_native_feed(session, company_id: int, jobs: list[dict]) -> bool:
         [(row[0], row[1]) for row in html_jobs], jobs)
 
 
-def _upsert_jobs(session, feed: JobFeed, rows: list[dict], complete: bool,
-                 now: datetime, *, reopened_closed_at: dict[int, datetime | None] | None = None,
-                 ) -> tuple[set[int], set[int], set[int]]:
+def _prepare_board_jobs(session, feed: JobFeed, rows: list[dict], complete: bool, now):
     existing = {job.external_id: job for job in session.scalars(
-        select(Job).where(Job.feed_id == feed.id).options(selectinload(Job.locations))).all()}
+        select(Job).where(Job.feed_id == feed.id).options(
+            selectinload(Job.locations), undefer(Job.source_content_hash),
+        )).all()}
     seen: set[str] = set()
-    seen_job_ids: set[int] = set()
-    touched_job_ids: set[int] = set()
-    closed_job_ids: set[int] = set()
     from hiring_scraper.postings import merge_duplicate_postings
-    from hiring_scraper.app.html_feed_rules import feed_company_address, with_company_address
+    from hiring_scraper.app.html_feed_rules import feed_company_address
+    from hiring_scraper.app.job_ingestion import prepare_feed_job
+    from hiring_scraper.app import scrape_filter
     rows = merge_duplicate_postings(rows)
     # A posting whose id moved to its dedicated URL keeps its stored row.
     from hiring_scraper.html_jobs import adopt_legacy_external_ids
-    adopt_legacy_external_ids(existing, rows)
+    moved = adopt_legacy_external_ids(existing, rows, assign=False)
+    adopted_ids = {new_id for _, new_id in moved}
     company_address = feed_company_address(session, feed, rows)
+    plans = []
     for data in rows:
         external_id, title, url = data.get("id"), data.get("title"), data.get("url")
         if external_id in (None, "") or not title or not url:
             continue
         external_id = str(external_id)
         seen.add(external_id)
-        job = existing.get(external_id)
-        created = job is None
-        was_closed = False
-        old_closed_at = None
-        if created:
-            job = Job(feed_id=feed.id, external_id=external_id, title=title, url=url,
-                      first_seen_at=now, last_seen_at=now)
-            session.add(job)
-            session.flush()
-            existing[external_id] = job
-            old_locations = []
-        else:
-            was_closed = not job.is_active
-            old_closed_at = job.closed_at
-            old_locations = list(job.locations)
-        before_signature = None if created else job_search_signature(job)
-        seen_job_ids.add(job.id)
-        data = preserve_verified_detail(job, data)
-        job.title, job.url = title, url
-        job.description = data.get("description")
-        job.location_text = data.get("location") or None
-        job.is_remote = bool(data.get("is_remote")) or (job.location_text or "").casefold().strip() == "remote"
-        job.work_arrangement = data.get("work_arrangement") or ("remote" if job.is_remote else None)
-        for field in ("employment_type", "schedule", "department", "seniority", "date_posted", "salary"):
-            setattr(job, field, data.get(field))
-        job.raw_metadata = data.get("raw_metadata") or {}
-        employer = upsert_job_employer(session, feed, data, now)
-        if employer is not None:
-            job.employer_company_id = employer.id
-        data = with_company_address(data, job, company_address, employer, feed)
-        refresh_enrichment(job)
+        plan = prepare_feed_job(
+            feed,
+            data,
+            existing.get(external_id),
+            company_address,
+            _job_locations,
+            now,
+            adopted=external_id in adopted_ids,
+        )
+        # A new posting that works only abroad is never stored (scrape_filter tier 1).
+        # It still counts as seen; stored postings are never dropped.
+        if plan.action == 'create' and scrape_filter.drop_new_posting(plan.fields, plan.locations):
+            continue
+        plans.append(plan)
+
+    omitted = [job for external_id, job in existing.items()
+               if complete and external_id not in seen and job.is_active]
+    return plans, omitted, company_address
+
+
+def _board_job_lock_ids(plans, omitted) -> set[int]:
+    return {plan.existing_job.id for plan in plans
+            if plan.existing_job is not None and plan.action != "skip"} | {job.id for job in omitted}
+
+
+def _apply_board_jobs(session, feed: JobFeed, plans, omitted, company_address, complete: bool,
+                      now, *, reopened_closed_at: dict[int, datetime | None] | None = None
+                      ) -> tuple[set[int], set[int], set[int]]:
+    from hiring_scraper.app.job_ingestion import apply_feed_job
+
+    seen_jobs: list[Job] = []
+    touched_jobs: set[Job] = set()
+    closed_jobs: set[Job] = set()
+    reopened_by_job: dict[Job, datetime | None] = {}
+    for plan in plans:
+        if plan.action == "skip":
+            assert plan.existing_job is not None
+            seen_jobs.append(plan.existing_job)
+            continue
+        if plan.adopted:
+            assert plan.existing_job is not None
+            plan.existing_job.external_id = plan.external_id
+        job, touched, was_closed, old_closed_at = apply_feed_job(
+            session, feed, plan, company_address, _job_locations, now,
+        )
+        seen_jobs.append(job)
         if was_closed:
-            job.first_seen_at = now
-            if reopened_closed_at is not None:
-                reopened_closed_at[job.id] = old_closed_at
-        job.last_seen_at = now
-        job.is_active = True
-        job.missing_complete_scans = 0
-        job.closed_at = None
-        replace_job_locations(job, _job_locations(data, old_locations))
-        if created or was_closed or job_search_signature(job) != before_signature:
-            touched_job_ids.add(job.id)
+            reopened_by_job[job] = old_closed_at
+        if touched:
+            touched_jobs.add(job)
 
-    if complete:
-        for external_id, job in existing.items():
-            if external_id in seen:
-                continue
-            job.missing_complete_scans += 1
-            # Require consecutive complete-scan misses before closing so a single
-            # transient feed glitch never hides a live posting or closes user applications.
-            if job.is_active and job.missing_complete_scans >= MISSING_COMPLETE_SCANS_TO_CLOSE:
-                job.is_active = False
-                job.closed_at = now
-                closed_job_ids.add(job.id)
-                touched_job_ids.add(job.id)
+    for job in omitted:
+        job.missing_complete_scans += 1
+        # A transient feed glitch must not hide a live posting.
+        if job.missing_complete_scans >= MISSING_COMPLETE_SCANS_TO_CLOSE:
+            job.is_active = False
+            job.closed_at = now
+            closed_jobs.add(job)
+            touched_jobs.add(job)
 
-    feed.job_count = len(seen)
-    feed.status = "parsed" if complete and seen else "complete_empty" if complete else "incomplete"
+    feed.job_count = len(plans)
+    feed.status = "parsed" if complete and plans else "complete_empty" if complete else "incomplete"
     feed.last_checked_at = now
     feed.last_error = None if complete else "Discovery returned a partial job list; no jobs were closed."
     feed.next_scan_at = now + timedelta(hours=FEED_INTERVAL_HOURS)
     feed.attempt_count = 0
     session.flush()
-    # Declare here, where the rows are written: changed content, reopened and closed postings.
-    source_changes.jobs_changed(session, touched_job_ids | closed_job_ids)
+    seen_job_ids = {job.id for job in seen_jobs if job.id is not None}
+    touched_job_ids = {job.id for job in touched_jobs if job.id is not None}
+    closed_job_ids = {job.id for job in closed_jobs if job.id is not None}
+    if reopened_closed_at is not None:
+        for job, old_closed_at in reopened_by_job.items():
+            if job.id is not None:
+                reopened_closed_at[job.id] = old_closed_at
     return seen_job_ids, touched_job_ids, closed_job_ids
 
 
-def _campaign_attempt(session, item_id: int, run_id: int):
-    """Load the parent job under lock and verify this campaign still owns its task."""
+def _reserve_existing(session, job_ids) -> set[int]:
+    """Lock job rows in id order; return (and forget) ids deleted since planning.
+
+    Cleanup may delete a long-closed row between planning and locking. It skips
+    locked rows, so every row still present after this call stays.
+    """
+    ids = sorted(set(job_ids))
+    reserve_job_source_rows(session, ids)
+    present = set(session.scalars(select(Job.id).where(Job.id.in_(ids))))
+    gone = set(ids) - present
+    if gone:
+        for job in [obj for obj in list(session.identity_map.values())
+                    if isinstance(obj, Job) and obj.id in gone]:
+            session.expunge(job)
+    return gone
+
+
+def _upsert_jobs(session, feed: JobFeed, rows: list[dict], complete: bool,
+                 now: datetime, *, reopened_closed_at: dict[int, datetime | None] | None = None,
+                 ) -> tuple[set[int], set[int], set[int]]:
+    plans, omitted, address = _prepare_board_jobs(session, feed, rows, complete, now)
+    lock_ids = _board_job_lock_ids(plans, omitted)
+    if lock_ids and _reserve_existing(session, lock_ids):
+        plans, omitted, address = _prepare_board_jobs(session, feed, rows, complete, now)
+    observed, touched, closed = _apply_board_jobs(
+        session, feed, plans, omitted, address, complete, now, reopened_closed_at=reopened_closed_at,
+    )
+    source_changes.jobs_changed(session, touched)
+    return observed, touched, closed
+
+
+def _campaign_attempt(session, item_id: int, run_id: int, *, write: bool = False):
+    """Load the parent job under lock and verify this campaign still owns its task.
+
+    Saving a result only reads the campaign, so it takes a share lock: saves
+    of one national campaign run side by side, and cancellation (which takes
+    the row exclusively) still waits for them. ``write=True`` for callers that
+    change the campaign row, so they never upgrade a share lock.
+    """
     item = session.get(DiscoveryJobCompany, item_id)
     if item is None:
         return None
     job = session.scalars(select(DiscoveryJob).where(
-        DiscoveryJob.id == item.discovery_job_id).with_for_update()).first()
+        DiscoveryJob.id == item.discovery_job_id).with_for_update(read=not write)).first()
     if (job is None or (job.stage != "career_page_discovery" and not (job.search_scope == "country" and job.stage == "company_homepage_discovery")) or
             job.status not in {"running", "scheduled", "queued"} or
             item.status != "running" or item.discovery_run_id != run_id):
@@ -532,31 +677,6 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
 
         feed_by_key = {(feed.provider, feed.feed_url): feed for feed in session.scalars(
             select(JobFeed).where(JobFeed.company_id == company_id)).all()}
-        # `_upsert_jobs` may flush while inserting a new posting. Reserve every
-        # existing source row this discovery batch can update or close before
-        # that first flush can reserve the profile set.
-        source_job_ids = set()
-        for board in parsed_boards:
-            feed = feed_by_key.get((board.get("provider"), board.get("feed_url")))
-            if feed is None and board.get("provider") in {"html_jobs", "browser_html"}:
-                feed = next((candidate for (provider, url), candidate in feed_by_key.items()
-                             if url == board.get("feed_url") and
-                             provider in {"html_jobs", "browser_html"}), None)
-            if feed is None or feed.id is None:
-                continue
-            external_ids = {str(row.get("id")) for row in board.get("jobs", [])
-                            if row.get("id") not in (None, "")}
-            # Rows re-keyed from a legacy title-based id are updated too.
-            external_ids.update(legacy for row in board.get("jobs", [])
-                                if isinstance(legacy := (row.get("raw_metadata") or {}).get(
-                                    "legacy_external_id"), str))
-            source_query = select(Job.id).where(Job.feed_id == feed.id)
-            if not board.get("complete") and external_ids:
-                source_query = source_query.where(Job.external_id.in_(external_ids))
-            elif not board.get("complete"):
-                continue
-            source_job_ids.update(session.scalars(source_query.order_by(Job.id)).all())
-        reserve_job_source_rows(session, source_job_ids)
         # Career listings with no current postings still need direct future checks.
         # Do not turn individual vacancy pages or untrusted pages into listings.
         new_feeds: list[JobFeed] = []
@@ -578,6 +698,8 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
         reopened_closed_at: dict[int, datetime | None] = {}
         updated_feed_ids = set()
         changed_feeds: list[JobFeed] = []  # new feeds or edited provider/tenant
+        prepared_boards = []
+        source_job_ids: set[int] = set()
         for board in parsed_boards:
             jobs = board.get("jobs", [])
             if board.get("provider") in {"html_jobs", "browser_html"}:
@@ -594,45 +716,67 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                                    existing_key[0] in {"html_jobs", "browser_html"}), None)
                 if legacy_key is not None:
                     feed = feed_by_key.pop(legacy_key)
-                    if feed.lease_until is None and feed.provider != board["provider"]:
-                        feed.provider = board["provider"]
-                        feed.source_revision = (feed.source_revision or 0) + 1
-                        changed_feeds.append(feed)
                     feed_by_key[key] = feed
             if feed is None:
-                if board["provider"] in NATIVE_ATS_PROVIDERS and _defer_native_feed(
-                        session, company_id, jobs):
-                    # HTML and the ATS API may describe the same jobs with
-                    # different public URLs. Preserve the existing rows until
-                    # aliases are verified; existing supported feeds still
-                    # refresh normally.
+                feed = JobFeed(company_id=company_id, provider=board["provider"], feed_url=board["feed_url"])
+                feed_by_key[key] = feed
+            complete = bool(board.get("complete"))
+            prepared = None
+            if feed.id is not None:
+                plans, omitted, address = _prepare_board_jobs(session, feed, jobs, complete, now)
+                source_job_ids.update(_board_job_lock_ids(plans, omitted))
+                prepared = plans, omitted, address
+            prepared_boards.append((board, feed, jobs, complete, prepared))
+
+        if source_job_ids:
+            gone = _reserve_existing(session, source_job_ids)
+            if gone:
+                # Plan boards that referenced a deleted row again (it is stored as new).
+                prepared_boards = [
+                    (board, feed, jobs, complete,
+                     None if prepared is not None and gone & _board_job_lock_ids(prepared[0], prepared[1])
+                     else prepared)
+                    for board, feed, jobs, complete, prepared in prepared_boards
+                ]
+        for board, feed, jobs, complete, prepared in prepared_boards:
+            if feed.id is None:
+                if board["provider"] in NATIVE_ATS_PROVIDERS and _defer_native_feed(session, company_id, jobs):
+                    # Evaluate this against the HTML postings persisted so far in
+                    # this discovery, as well as those from previous scans.
                     LOG.info("Deferred new %s feed for company %s: active HTML jobs lack verified aliases (%s)",
                              board["provider"], company_id, board["feed_url"])
                     continue
-                feed = JobFeed(company_id=company_id, provider=board["provider"],
-                               tenant=board.get("tenant"), board_url=board.get("board_url"),
-                               feed_url=board["feed_url"], status="parsed", job_count=0,
-                               last_checked_at=now, next_scan_at=now + timedelta(hours=FEED_INTERVAL_HOURS))
+                feed.provider = board["provider"]
+                feed.tenant = board.get("tenant")
+                feed.board_url = board.get("board_url")
+                feed.status = "parsed"
+                feed.last_checked_at = now
+                feed.next_scan_at = now + timedelta(hours=FEED_INTERVAL_HOURS)
                 session.add(feed)
                 session.flush()
-                feed_by_key[key] = feed
                 changed_feeds.append(feed)
             else:
+                if feed.lease_until is None and feed.provider != board["provider"]:
+                    feed.provider = board["provider"]
+                    feed.source_revision = (feed.source_revision or 0) + 1
+                    changed_feeds.append(feed)
                 if feed.status == "gone" and not feed.enabled and jobs:
-                    # A feed auto-paused after repeated 404/410 answers is live
-                    # again: discovery just read postings from it.
+                    # Discovery just read jobs from a previously paused feed.
                     feed.enabled = True
                     feed.status = "parsed"
                     feed.last_error = None
                     feed.attempt_count = 0
                     feed.next_scan_at = now + timedelta(hours=FEED_INTERVAL_HOURS)
-                    changed_feeds.append(feed)
                 if (board.get("tenant") or feed.tenant) != feed.tenant:
                     changed_feeds.append(feed)
                 feed.tenant = board.get("tenant") or feed.tenant
                 feed.board_url = board.get("board_url") or feed.board_url
-            observed, touched, closed = _upsert_jobs(
-                session, feed, jobs, bool(board.get("complete")), now,
+            if prepared is None or feed.id in updated_feed_ids:
+                # Earlier scopes may have created or edited the same posting.
+                prepared = _prepare_board_jobs(session, feed, jobs, complete, now)
+            plans, omitted, address = prepared
+            observed, touched, closed = _apply_board_jobs(
+                session, feed, plans, omitted, address, complete, now,
                 reopened_closed_at=reopened_closed_at,
             )
             observed_job_ids.update(observed)
@@ -651,7 +795,9 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                     Job.feed_id == feed.id, Job.is_active.is_(True)))
 
         session.flush()
-        source_changes.feeds_changed(session, [feed.id for feed in (*new_feeds, *changed_feeds)])
+        declared_feed_ids = [feed.id for feed in (*new_feeds, *changed_feeds)]
+        if declared_feed_ids:
+            source_changes.feeds_changed(session, declared_feed_ids)
         if touched_job_ids:
             def _sync_application_lifecycle(publish_session) -> None:
                 if closed_job_ids:
@@ -660,7 +806,7 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                     reopen_job_applications(publish_session, reopened_closed_at, now)
 
             refresh_application_matches_for_jobs(
-                session, touched_job_ids,
+                session, touched_job_ids, sources_reserved=True,
                 before_publish=_sync_application_lifecycle if (closed_job_ids or reopened_closed_at) else None,
             )
 
@@ -747,7 +893,7 @@ def _defer_employer_contention(company_id: int, run_id: int, error: Exception,
         campaign_job = None
         campaign_item = None
         if campaign_item_id is not None:
-            attempt = _campaign_attempt(session, campaign_item_id, run_id)
+            attempt = _campaign_attempt(session, campaign_item_id, run_id, write=True)
             if attempt is None:
                 return
             campaign_job, campaign_item = attempt
@@ -1096,6 +1242,27 @@ def _register_known_career_pages(session, now, company_ids=None) -> None:
     source_changes.feeds_changed(session, [feed.id for feed in created])
 
 
+KNOWN_CAREER_SLICE = 2000
+# Saving a discovery registers its feeds inline; this sweep only catches older
+# rows, so one slice a minute is plenty (a full pass over 600 000 companies
+# takes about five hours) and idle polls do not keep reading the inventory.
+KNOWN_CAREER_SWEEP_SECONDS = 60.0
+_KNOWN_CAREER_CURSOR = {"id": 0, "next_at": 0.0}
+
+
+def _register_known_career_pages_slice(session, now) -> None:
+    """Register feeds for the next slice of company ids, wrapping around at the end."""
+    if time.monotonic() < _KNOWN_CAREER_CURSOR["next_at"]:
+        return
+    _KNOWN_CAREER_CURSOR["next_at"] = time.monotonic() + KNOWN_CAREER_SWEEP_SECONDS
+    start = _KNOWN_CAREER_CURSOR["id"]
+    ids = list(session.scalars(select(Company.id).where(Company.id > start)
+                               .order_by(Company.id).limit(KNOWN_CAREER_SLICE)))
+    _KNOWN_CAREER_CURSOR["id"] = ids[-1] if len(ids) == KNOWN_CAREER_SLICE else 0
+    if ids:
+        _register_known_career_pages(session, now, ids)
+
+
 def _enqueue_known_sources(session, job, now) -> None:
     company_ids = company_ids_for_search(session, job)
     _register_known_career_pages(session, now, company_ids)
@@ -1149,7 +1316,12 @@ def _refresh_queued_recurring_jobs(now=None) -> None:
                         run.status = "cancelled"
                         run.finished_at = now
                         item.company.discovery_lease_until = None
-        _register_known_career_pages(session, now)
+        if jobs:
+            _register_known_career_pages(session, now)
+        else:
+            # Every poll reads one bounded id slice instead of searching the
+            # whole inventory for career pages without a feed.
+            _register_known_career_pages_slice(session, now)
 
 
 def schedule_due_locations(now=None) -> int:
@@ -1185,155 +1357,287 @@ def schedule_due_locations(now=None) -> int:
     return created
 
 
-def _claim_campaign_company(now=None) -> tuple[int, int, int, int] | None:
-    now = now or utcnow()
+_ACTIVE_JOB_STATUSES = ("scheduled", "queued", "running")
+_CAMPAIGN_STAGE = or_(DiscoveryJob.stage == "career_page_discovery",
+                      (DiscoveryJob.search_scope == "country") &
+                      (DiscoveryJob.stage == "company_homepage_discovery"))
+# Parked companies' queued national tasks are skipped by a keyset sweep that
+# reads at most this many tasks per pass (and one pass per interval), instead of
+# visiting every queued task on every claim.
+PAUSED_SWEEP_BATCH = 500
+PAUSED_SWEEP_SECONDS = 30.0
+_PAUSED_SWEEP = {"cursor": 0, "next_at": 0.0}
+_PAUSED_SWEEP_LOCK = threading.Lock()
+
+
+def _campaign_item_finished(job: DiscoveryJob, now) -> None:
+    """Advance a campaign after one queued task reached a terminal state."""
+    job.processed_count += 1
+    job.progress_updated_at = now
+    if (job.processed_count >= job.candidate_total and
+            not (job.search_scope == "country" and job.stage == "company_homepage_discovery")):
+        job.finished_at = now
+        if job.failed_count == job.candidate_total and job.candidate_total:
+            job.status = "failed"
+        elif job.failed_count:
+            job.status = "partial"
+        else:
+            job.status = "completed"
+        job.stage = "complete"
+        job.progress_message = "Search complete" if not job.failed_count else "Search finished with some issues"
+
+
+def _recover_stale_campaign_items(session, now) -> None:
+    """Requeue running tasks whose worker vanished; finish ones already saved."""
     stale_before = now - timedelta(minutes=LEASE_MINUTES)
-    with SessionLocal.begin() as session:
-        paused_statement = (select(DiscoveryJobCompany)
-                            .join(Company, Company.id == DiscoveryJobCompany.company_id)
-                            .join(DiscoveryJob, DiscoveryJob.id == DiscoveryJobCompany.discovery_job_id)
-                            .where(DiscoveryJobCompany.status == "queued",
-                                   DiscoveryJob.search_scope == "country",
-                                   DiscoveryJob.stage.in_(("company_homepage_discovery", "career_page_discovery")),
-                                   DiscoveryJob.status.in_(("scheduled", "queued", "running")),
-                                   Company.crawl_paused.is_(True))
-                            .order_by(DiscoveryJobCompany.id).limit(100))
-        paused_statement = paused_statement.with_for_update(
-            skip_locked=True, of=(DiscoveryJobCompany, Company))
-        for item in session.scalars(paused_statement).all():
-            item.status = "skipped"
-            item.finished_at = now
-            job = session.get(DiscoveryJob, item.discovery_job_id)
-            if job is None:
-                continue
-            job.processed_count += 1
-            job.progress_message = "Skipping companies parked by the relevance ranking"
-            job.progress_updated_at = now
-            if job.stage == "career_page_discovery" and job.processed_count >= job.candidate_total:
-                job.finished_at = now
-                job.status = "partial" if job.failed_count else "completed"
-                job.stage = "complete"
-                job.progress_message = "Search complete" if not job.failed_count else "Search finished with some issues"
-
-        stale_statement = (select(DiscoveryJobCompany)
-                           .join(Company, Company.id == DiscoveryJobCompany.company_id)
-                           .join(DiscoveryJob, DiscoveryJob.id == DiscoveryJobCompany.discovery_job_id)
-                           .where(DiscoveryJobCompany.status == "running",
-                                  or_(DiscoveryJob.stage == "career_page_discovery",
-                                      (DiscoveryJob.search_scope == "country") & (DiscoveryJob.stage == "company_homepage_discovery")),
-                                  DiscoveryJob.kind != "recurring",
-                                  DiscoveryJob.status.in_(("scheduled", "queued", "running")),
-                                  DiscoveryJobCompany.started_at < stale_before)
-                           .order_by(DiscoveryJobCompany.started_at, DiscoveryJobCompany.id)
-                           .limit(100))
-        stale_statement = stale_statement.with_for_update(
-            skip_locked=True, of=(DiscoveryJobCompany, Company))
-        stale_items = session.scalars(stale_statement).all()
-        for item in stale_items:
-            item.status = "queued"
-            item.started_at = None
-            if item.discovery_run_id:
-                stale_run = session.get(DiscoveryRun, item.discovery_run_id)
-                if stale_run is not None and stale_run.status == "running":
-                    stale_run.status = "failed"
-                    stale_run.error = "Worker lease expired; campaign task was requeued."
-                    stale_run.finished_at = now
-            item.discovery_run_id = None
-            company = session.get(Company, item.company_id)
-            if company is not None and company.discovery_lease_until is not None:
-                lease = company.discovery_lease_until
-                if lease.tzinfo is None:
-                    lease = lease.replace(tzinfo=timezone.utc)
-                if lease <= now:
-                    company.discovery_lease_until = None
-
-        # The session factory disables autoflush. Make the requeued status
-        # visible to the queued-task query in this same transaction.
-        if stale_items:
-            session.flush()
-
-        # Existing state/radius campaigns may predate domain-level scheduling.
-        # Repoint their queued office aliases to one canonical website task.
-        alias_statement = (select(DiscoveryJobCompany)
-                           .join(Company, Company.id == DiscoveryJobCompany.company_id)
-                           .join(DiscoveryJob, DiscoveryJob.id == DiscoveryJobCompany.discovery_job_id)
-                           .where(DiscoveryJobCompany.status == "queued", Company.domain.is_not(None),
-                                  DiscoveryJob.search_scope == "country",
-                                  DiscoveryJob.status.in_(("scheduled", "queued", "running")))
-                           .order_by(DiscoveryJobCompany.id).limit(100))
-        alias_statement = alias_statement.with_for_update(skip_locked=True,
-                                                           of=(DiscoveryJobCompany,))
-        alias_items = session.scalars(alias_statement).all()
-        roots = canonical_company_map(session, [item.company_id for item in alias_items])
-        for alias_item in alias_items:
-            canonical_id = roots.get(alias_item.company_id, alias_item.company_id)
-            if canonical_id == alias_item.company_id:
-                continue
-            duplicate = session.scalar(select(DiscoveryJobCompany).where(
-                DiscoveryJobCompany.discovery_job_id == alias_item.discovery_job_id,
-                DiscoveryJobCompany.company_id == canonical_id))
-            if duplicate is not None:
-                alias_item.status = "skipped"
-                alias_item.finished_at = now
-                alias_item.error = "A company with this website is already checked in this search."
-                job = session.get(DiscoveryJob, alias_item.discovery_job_id)
-                if job is not None:
-                    job.processed_count += 1
-                    job.progress_updated_at = now
+    statement = (select(DiscoveryJobCompany)
+                 .join(Company, Company.id == DiscoveryJobCompany.company_id)
+                 .join(DiscoveryJob, DiscoveryJob.id == DiscoveryJobCompany.discovery_job_id)
+                 .where(DiscoveryJobCompany.status == "running", _CAMPAIGN_STAGE,
+                        DiscoveryJob.kind != "recurring",
+                        DiscoveryJob.status.in_(_ACTIVE_JOB_STATUSES),
+                        DiscoveryJobCompany.started_at < stale_before,
+                        # A heartbeat keeps a healthy crawl's lease in the future.
+                        or_(Company.discovery_lease_until.is_(None),
+                            Company.discovery_lease_until <= now))
+                 .order_by(DiscoveryJobCompany.started_at, DiscoveryJobCompany.id)
+                 .limit(100)
+                 .with_for_update(skip_locked=True, of=(DiscoveryJobCompany, Company)))
+    for item in session.scalars(statement).all():
+        # The campaign may have been cancelled after the query read it; check
+        # again under its lock so recovery never revives or completes it.
+        job = session.scalar(select(DiscoveryJob).where(
+            DiscoveryJob.id == item.discovery_job_id).with_for_update()
+            .execution_options(populate_existing=True))
+        if job is None or job.status not in _ACTIVE_JOB_STATUSES:
+            continue
+        run = session.get(DiscoveryRun, item.discovery_run_id) if item.discovery_run_id else None
+        if run is not None and run.status not in {"running", "cancelled"}:
+            # The result was saved but the worker stopped before marking the
+            # task; finish it from the run instead of crawling it again.
+            failed = run.status == "failed"
+            item.status = "failed" if failed else "completed"
+            item.finished_at = run.finished_at or now
+            item.jobs_found = 0 if failed else max(0, int(run.jobs_found or 0))
+            item.error = run.error if failed else None
+            if failed:
+                job.failed_count += 1
+                job.error = run.error
             else:
-                alias_item.company_id = canonical_id
-        if alias_items:
-            session.flush()
+                job.succeeded_count += 1
+                job.jobs_found += item.jobs_found
+            _campaign_item_finished(job, now)
+            continue
+        item.status = "queued"
+        item.started_at = None
+        if run is not None and run.status == "running":
+            run.status = "failed"
+            run.error = "Worker lease expired; campaign task was requeued."
+            run.finished_at = now
+        item.discovery_run_id = None
+        company = session.get(Company, item.company_id)
+        if company is not None and company.discovery_lease_until is not None:
+            company.discovery_lease_until = None
 
-        statement = (select(DiscoveryJobCompany)
-                     .join(DiscoveryJob, DiscoveryJob.id == DiscoveryJobCompany.discovery_job_id)
-                     .join(Company, Company.id == DiscoveryJobCompany.company_id)
-                     .where(DiscoveryJobCompany.status == "queued",
-                            or_(DiscoveryJob.stage == "career_page_discovery",
-                                (DiscoveryJob.search_scope == "country") & (DiscoveryJob.stage == "company_homepage_discovery")),
-                            DiscoveryJob.kind != "recurring",
-                            DiscoveryJob.status.in_(("scheduled", "queued", "running")),
-                            or_(DiscoveryJob.search_scope == "country", DiscoveryJob.scheduled_for.is_(None), DiscoveryJob.scheduled_for <= now),
-                            or_(DiscoveryJob.search_scope != "country", Company.next_discovery_at.is_(None), Company.next_discovery_at <= now),
-                            or_(Company.discovery_lease_until.is_(None), Company.discovery_lease_until < now))
-                     .order_by(DiscoveryJob.scheduled_for.asc().nullsfirst(),
-                               Company.crawl_priority.desc(),
-                               Company.next_discovery_at.asc().nullsfirst(), DiscoveryJob.id.asc(),
-                               DiscoveryJobCompany.id.asc())
-                     .limit(1))
-        statement = statement.with_for_update(skip_locked=True, of=(DiscoveryJobCompany, Company))
-        item = session.scalars(statement).first()
-        if item is None:
-            return None
+
+def _skip_paused_country_items(session, now) -> None:
+    """Mark a bounded slice of parked companies' queued national tasks skipped."""
+    with _PAUSED_SWEEP_LOCK:
+        if time.monotonic() < _PAUSED_SWEEP["next_at"]:
+            return
+        _PAUSED_SWEEP["next_at"] = time.monotonic() + PAUSED_SWEEP_SECONDS
+        cursor = _PAUSED_SWEEP["cursor"]
+    window = (select(DiscoveryJobCompany.id)
+              .join(DiscoveryJob, DiscoveryJob.id == DiscoveryJobCompany.discovery_job_id)
+              .where(DiscoveryJobCompany.status == "queued", DiscoveryJobCompany.id > cursor,
+                     DiscoveryJob.search_scope == "country",
+                     DiscoveryJob.stage.in_(("company_homepage_discovery", "career_page_discovery")),
+                     DiscoveryJob.status.in_(_ACTIVE_JOB_STATUSES))
+              .order_by(DiscoveryJobCompany.id).limit(PAUSED_SWEEP_BATCH))
+    window_ids = list(session.scalars(window))
+    with _PAUSED_SWEEP_LOCK:
+        _PAUSED_SWEEP["cursor"] = window_ids[-1] if len(window_ids) == PAUSED_SWEEP_BATCH else 0
+    if not window_ids:
+        return
+    statement = (select(DiscoveryJobCompany)
+                 .join(Company, Company.id == DiscoveryJobCompany.company_id)
+                 .where(DiscoveryJobCompany.id.in_(window_ids),
+                        DiscoveryJobCompany.status == "queued",
+                        Company.crawl_paused.is_(True))
+                 .order_by(DiscoveryJobCompany.id)
+                 .with_for_update(skip_locked=True, of=(DiscoveryJobCompany, Company)))
+    for item in session.scalars(statement).all():
         job = session.scalar(select(DiscoveryJob).where(
             DiscoveryJob.id == item.discovery_job_id).with_for_update())
-        company = session.get(Company, item.company_id)
-        if job is None or company is None:
-            item.status = "failed"
-            item.error = "Discovery job company or company record was deleted."
-            item.finished_at = now
-            if job is not None:
-                job.processed_count += 1
-                job.failed_count += 1
-            return None
-        if ((job.stage != "career_page_discovery" and not (job.search_scope == "country" and job.stage == "company_homepage_discovery")) or
-                job.status not in {"scheduled", "queued", "running"}):
-            return None
+        if job is None or job.status not in _ACTIVE_JOB_STATUSES:
+            continue
+        item.status = "skipped"
+        item.finished_at = now
+        job.progress_message = "Skipping companies parked by the relevance ranking"
+        _campaign_item_finished(job, now)
 
-        company.discovery_lease_until = now + timedelta(minutes=LEASE_MINUTES)
-        company.discovery_attempt_count += 1
-        run = DiscoveryRun(company_id=company.id, started_at=now, status="running")
-        session.add(run)
+
+def _canonicalize_country_item(session, item: DiscoveryJobCompany, root_id: int, now) -> None:
+    """Point a queued office alias at its website's root task, or skip it as a duplicate.
+
+    The campaign row lock serializes repointing across workers, and the flush
+    makes this repoint visible to the next alias of the same root, so two
+    offices never both take the root's (job, company) slot.
+    """
+    job = session.scalar(select(DiscoveryJob).where(
+        DiscoveryJob.id == item.discovery_job_id).with_for_update())
+    duplicate = session.scalar(select(DiscoveryJobCompany).where(
+        DiscoveryJobCompany.discovery_job_id == item.discovery_job_id,
+        DiscoveryJobCompany.company_id == root_id))
+    if duplicate is None:
+        item.company_id = root_id
         session.flush()
-        item.status = "running"
-        item.started_at = now
-        item.discovery_run_id = run.id
-        if job.search_scope != "country" or job.stage != "company_homepage_discovery":
-            job.status = "running"
-        job.started_at = job.started_at or now
-        job.progress_message = f"Checking {company.name}'s website for jobs"[:500]
-        job.progress_updated_at = now
-        return company.id, run.id, item.id, job.id
+        return
+    item.status = "skipped"
+    item.finished_at = now
+    item.error = "A company with this website is already checked in this search."
+    if job is not None:
+        _campaign_item_finished(job, now)
+
+
+def _start_campaign_attempt(session, item: DiscoveryJobCompany, company: Company,
+                            now) -> tuple[int, int, int, int] | None:
+    job = session.scalar(select(DiscoveryJob).where(
+        DiscoveryJob.id == item.discovery_job_id).with_for_update())
+    if job is None:
+        item.status = "failed"
+        item.error = "Discovery job company or company record was deleted."
+        item.finished_at = now
+        return None
+    if ((job.stage != "career_page_discovery" and
+         not (job.search_scope == "country" and job.stage == "company_homepage_discovery")) or
+            job.status not in _ACTIVE_JOB_STATUSES):
+        return None
+    company.discovery_lease_until = now + timedelta(minutes=LEASE_MINUTES)
+    company.discovery_attempt_count += 1
+    run = DiscoveryRun(company_id=company.id, started_at=now, status="running")
+    session.add(run)
+    session.flush()
+    item.status = "running"
+    item.started_at = now
+    item.discovery_run_id = run.id
+    if job.search_scope != "country" or job.stage != "company_homepage_discovery":
+        job.status = "running"
+    job.started_at = job.started_at or now
+    job.progress_message = f"Checking {company.name}'s website for jobs"[:500]
+    job.progress_updated_at = now
+    return company.id, run.id, item.id, job.id
+
+
+def _claim_campaign_companies(limit: int, now=None) -> list[tuple[int, int, int, int]]:
+    """Lease up to ``limit`` queued campaign tasks, at most one per company."""
+    now = now or utcnow()
+    claims: list[tuple[int, int, int, int]] = []
+    if limit <= 0:
+        return claims
+    with SessionLocal.begin() as session:
+        _recover_stale_campaign_items(session, now)
+        _skip_paused_country_items(session, now)
+        # The session factory disables autoflush; make requeued and skipped
+        # tasks visible to the claim queries in this same transaction.
+        session.flush()
+        claimed_companies: set[int] = set()
+
+        # Area and state searches the user started: every queued task is
+        # eligible whether or not the company's ranked revisit is due.
+        local = (select(DiscoveryJobCompany, Company)
+                 .join(DiscoveryJob, DiscoveryJob.id == DiscoveryJobCompany.discovery_job_id)
+                 .join(Company, Company.id == DiscoveryJobCompany.company_id)
+                 .where(DiscoveryJobCompany.status == "queued",
+                        DiscoveryJob.search_scope != "country",
+                        DiscoveryJob.stage == "career_page_discovery",
+                        DiscoveryJob.kind != "recurring",
+                        DiscoveryJob.status.in_(_ACTIVE_JOB_STATUSES),
+                        or_(DiscoveryJob.scheduled_for.is_(None), DiscoveryJob.scheduled_for <= now),
+                        or_(Company.discovery_lease_until.is_(None), Company.discovery_lease_until < now))
+                 .order_by(DiscoveryJob.scheduled_for.asc().nullsfirst(),
+                           Company.crawl_priority.desc(),
+                           Company.next_discovery_at.asc().nullsfirst(), DiscoveryJob.id.asc(),
+                           DiscoveryJobCompany.id.asc())
+                 .limit(limit)
+                 .with_for_update(skip_locked=True, of=(DiscoveryJobCompany, Company)))
+        for item, company in session.execute(local).all():
+            if len(claims) >= limit or company.id in claimed_companies:
+                continue
+            claim = _start_campaign_attempt(session, item, company, now)
+            if claim is not None:
+                claims.append(claim)
+                claimed_companies.add(company.id)
+
+        if len(claims) < limit:
+            rows = session.execute(text(_COUNTRY_CAMPAIGN_SQL), {
+                "now": now, "window": CLAIM_WINDOW, "limit": (limit - len(claims)) * 2}).all()
+            _claim_country_rows(session, rows, limit, claims, claimed_companies, now)
+        if len(claims) < limit:
+            _claim_from_country_queue(session, limit, claims, claimed_companies, now)
+    return claims
+
+
+def _claim_country_rows(session, rows, limit: int, claims: list, claimed_companies: set[int], now) -> None:
+    """Start national tasks from locked (task id, company id) rows, canonicalizing office aliases."""
+    if not rows:
+        return
+    items = {item.id: item for item in session.scalars(select(DiscoveryJobCompany).where(
+        DiscoveryJobCompany.id.in_([row[0] for row in rows])))}
+    roots = canonical_company_map(session, [row[1] for row in rows])
+    for item_id, company_id in rows:
+        item = items.get(item_id)
+        if item is None or item.status != "queued":
+            continue
+        root_id = roots.get(company_id, company_id)
+        if root_id != company_id:
+            # Canonicalize before any crawl, so a shared employer
+            # website is checked once per national campaign.
+            _canonicalize_country_item(session, item, root_id, now)
+            continue
+        if len(claims) >= limit or company_id in claimed_companies:
+            continue
+        company = session.get(Company, company_id)
+        if not _claimable(company, now):
+            continue
+        claim = _start_campaign_attempt(session, item, company, now)
+        if claim is not None:
+            claims.append(claim)
+            claimed_companies.add(company_id)
+
+
+def _claim_from_country_queue(session, limit: int, claims: list, claimed_companies: set[int], now) -> None:
+    """Continue national campaigns from their queue when the due window held none of their tasks."""
+    jobs = session.scalars(select(DiscoveryJob.id).where(
+        DiscoveryJob.search_scope == "country", DiscoveryJob.kind != "recurring",
+        DiscoveryJob.status.in_(_ACTIVE_JOB_STATUSES),
+        DiscoveryJob.stage.in_(("company_homepage_discovery", "career_page_discovery")),
+    ).order_by(DiscoveryJob.id)).all()
+    for job_id in jobs:
+        if len(claims) >= limit:
+            return
+        with _COUNTRY_QUEUE_LOCK:
+            after = _COUNTRY_QUEUE_CURSOR.get(job_id, 0)
+        window = list(session.scalars(text(_COUNTRY_QUEUE_WINDOW_SQL), {
+            "job": job_id, "after": after, "window": CLAIM_WINDOW}))
+        if not window and after:
+            # Past the end (tasks finished meanwhile): wrap now rather than next poll.
+            window = list(session.scalars(text(_COUNTRY_QUEUE_WINDOW_SQL), {
+                "job": job_id, "after": 0, "window": CLAIM_WINDOW}))
+        rows = session.execute(text(_COUNTRY_QUEUE_CLAIM_SQL), {
+            "ids": window, "now": now, "limit": (limit - len(claims)) * 2}).all() if window else []
+        _claim_country_rows(session, rows, limit, claims, claimed_companies, now)
+        with _COUNTRY_QUEUE_LOCK:
+            if len(window) < CLAIM_WINDOW:
+                _COUNTRY_QUEUE_CURSOR[job_id] = 0  # the end of the queue: start over
+            elif len(claims) < limit:
+                # This slice has nothing more to take; continue after it next time.
+                _COUNTRY_QUEUE_CURSOR[job_id] = window[-1]
+
+
+def _claim_campaign_company(now=None) -> tuple[int, int, int, int] | None:
+    claims = _claim_campaign_companies(1, now=now)
+    return claims[0] if claims else None
 
 
 def _complete_due_empty_jobs(now=None) -> int:
@@ -1387,26 +1691,15 @@ def _finish_campaign_company(item_id: int, run_id: int, jobs_found: int = 0,
         item.jobs_found = max(0, int(jobs_found))
         item.error = str(error)[:2000] if error else None
         item.status = "failed" if error else "completed"
-        job.processed_count += 1
         if error:
             job.failed_count += 1
             job.error = str(error)[:2000]
         else:
             job.succeeded_count += 1
             job.jobs_found += item.jobs_found
-        if job.processed_count >= job.candidate_total and not (job.search_scope == "country" and job.stage == "company_homepage_discovery"):
-            job.finished_at = now
-            if job.failed_count == job.candidate_total and job.candidate_total:
-                job.status = "failed"
-            elif job.failed_count:
-                job.status = "partial"
-            else:
-                job.status = "completed"
-            job.stage = "complete"
-            job.progress_message = "Search complete" if not job.failed_count else "Search finished with some issues"
-        else:
+        _campaign_item_finished(job, now)
+        if job.stage != "complete":
             job.progress_message = f"Checked {job.processed_count} of {job.candidate_total} company websites"
-        job.progress_updated_at = now
 
 
 def _prepare_cycle() -> tuple[int, str] | None:
@@ -1492,11 +1785,16 @@ def _process_claimed_company(claim: tuple[int, int, int | None, int | None]) -> 
                             LEASE_HEARTBEAT_SECONDS, name=f"discovery-{company_id}"):
             result = discover(seed, client, max_pages=MAX_PAGES, max_depth=MAX_DEPTH)
 
+        saved: dict[str, int | None] = {}
+
         def persist_result() -> int | None:
-            jobs = _persist_discovery(company_id, run_id, result, campaign_item_id=item_id)
+            # A retry after the save committed must not save again: the run is
+            # no longer current then, and the job count would be lost.
+            if "jobs" not in saved:
+                saved["jobs"] = _persist_discovery(company_id, run_id, result, campaign_item_id=item_id)
             if item_id is not None:
-                _finish_campaign_company(item_id, run_id, jobs_found=jobs or 0)
-            return jobs
+                _finish_campaign_company(item_id, run_id, jobs_found=saved["jobs"] or 0)
+            return saved["jobs"]
 
         # Keep the crawl result through short lock contention instead of
         # discarding it and re-crawling the site after the lease expires.
@@ -1549,7 +1847,7 @@ def process_once(*, location_jobs_only: bool = False) -> bool:
 
 def process_batch(*, location_jobs_only: bool = False,
                   max_workers: int = MAX_CRAWL_WORKERS) -> bool:
-    """Claim a bounded batch serially, then crawl distinct companies concurrently."""
+    """Claim a bounded batch in a few queries, then crawl distinct companies concurrently."""
     location_attempt = _prepare_cycle()
     if location_attempt is not None:
         _process_location_company_search(location_attempt)
@@ -1561,64 +1859,53 @@ def process_batch(*, location_jobs_only: bool = False,
     # career work, so throughput is unchanged when no homepage is due.
     reserved = min(HOMEPAGE_RESOLUTION_SLOTS, worker_count - 1)
     claims: list = []
-    career_exhausted = False
+    homepage_claims: list = []
+    claim_error: BaseException | None = None
 
-    def claim_career(limit: int) -> None:
-        nonlocal career_exhausted
-        while len(claims) < limit and not career_exhausted:
-            try:
-                claim = _claim_campaign_company()
-                if claim is not None:
-                    claims.append(claim)
-                    continue
-                if location_jobs_only:
-                    career_exhausted = True
-                    break
-                due_company = _claim_due_company()
-                if due_company is None:
-                    career_exhausted = True
-                    break
-                claims.append((*due_company, None, None))
-            except (DBAPIError, DatabasePoolTimeout) as error:
-                if not is_transient_database_error(error):
-                    raise
-                LOG.warning('Discovery claim failed; finishing already claimed work', exc_info=True)
-                career_exhausted = True
-                break
-
-    claim_career(worker_count - reserved)
-
-    # Without reserved slots, reverse lookups stay behind due career checks
-    # and are capped at one company per batch.
-    homepage_budget = reserved if reserved else (1 if len(claims) < worker_count else 0)
-    homepage_claims = []
-    for _ in range(homepage_budget):
+    def claim(operation, limit: int) -> list:
+        nonlocal claim_error
+        if limit <= 0 or claim_error is not None or STOP.is_set():
+            return []
         try:
-            homepage_claim = _claim_due_homepage_resolution()
+            return operation(limit)
         except (DBAPIError, DatabasePoolTimeout) as error:
             if not is_transient_database_error(error):
                 raise
-            LOG.warning('Homepage claim failed; finishing already claimed work', exc_info=True)
-            break
-        if homepage_claim is None:
-            break
-        homepage_claims.append(homepage_claim)
+            LOG.warning('Discovery claim failed; finishing already claimed work', exc_info=True)
+            claim_error = error
+            return []
 
-    claim_career(worker_count - len(homepage_claims))
+    def claim_career(limit: int) -> None:
+        claims.extend(claim(_claim_campaign_companies, limit - len(claims)))
+        if not location_jobs_only:
+            claims.extend((*due, None, None) for due in claim(_claim_due_companies, limit - len(claims)))
 
-    if not claims and not homepage_claims:
-        return False
-    tasks = ([(_process_claimed_company, claim) for claim in claims] +
-             [(_process_homepage_resolution, claim) for claim in homepage_claims])
+    claim_career(worker_count - reserved)
+    # Without reserved slots, reverse lookups stay behind due career checks
+    # and are capped at one company per batch.
+    homepage_budget = reserved if reserved else (1 if len(claims) < worker_count else 0)
+    for _ in range(homepage_budget):
+        homepage_claim = claim(lambda _limit: [_claim_due_homepage_resolution()], 1)
+        if not homepage_claim or homepage_claim[0] is None:
+            break
+        homepage_claims.append(homepage_claim[0])
+    if len(claims) + len(homepage_claims) < worker_count:
+        claim_career(worker_count - len(homepage_claims))
+
+    tasks = ([(_process_claimed_company, item) for item in claims] +
+             [(_process_homepage_resolution, item) for item in homepage_claims])
     if len(tasks) == 1:
-        function, claim = tasks[0]
-        function(claim)
-    else:
+        function, item = tasks[0]
+        function(item)
+    elif tasks:
         with ThreadPoolExecutor(max_workers=len(tasks), thread_name_prefix="career-discovery") as pool:
-            futures = [pool.submit(function, claim) for function, claim in tasks]
+            futures = [pool.submit(function, item) for function, item in tasks]
             for future in futures:
                 future.result()
-    return True
+    if claim_error is not None and not tasks:
+        # Let the loop back off instead of polling a struggling database again.
+        raise claim_error
+    return bool(tasks)
 
 
 def main() -> None:
@@ -1641,15 +1928,24 @@ def main() -> None:
 def run_forever(stop: threading.Event | None = None, *, location_jobs_only: bool = False) -> None:
     """Process discovery batches until ``stop`` is set, finishing the claimed batch."""
     stop = stop or STOP
+    backoff = Backoff(POLL_SECONDS, idle_max=IDLE_POLL_MAX_SECONDS)
     while not stop.is_set():
         try:
             worked = process_batch(location_jobs_only=location_jobs_only)
         except (DBAPIError, DatabasePoolTimeout) as error:
             if not is_transient_database_error(error):
                 raise
-            log_worker_failure(LOG, 'Discovery database cycle failed; backing off before retry', error)
-            worked = False
-        stop.wait(CRAWL_BATCH_DELAY_SECONDS if worked else POLL_SECONDS)
+            # A restarting or recovering database (57P03, dropped connections)
+            # gets exponentially longer pauses, not a reconnect every poll.
+            delay = backoff.failure()
+            log_worker_failure(LOG, f'Discovery database cycle failed; retrying in {delay:.0f}s', error)
+            stop.wait(delay)
+            continue
+        if worked:
+            backoff.reset()
+            stop.wait(CRAWL_BATCH_DELAY_SECONDS)
+        else:
+            stop.wait(backoff.idle())
     LOG.info("career discovery worker stopped")
 
 

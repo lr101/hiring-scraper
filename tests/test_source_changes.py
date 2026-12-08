@@ -149,6 +149,109 @@ class SourceChangesTests(unittest.TestCase):
             company.name = 'Renamed'
             self.assertNotEqual(source_changes.tracked_values(company), before)
 
+    def test_analysis_and_profile_changed_do_not_bump_search_generation(self):
+        from hiring_scraper.app.models import JobSearchRefresh
+        with self.factory() as session:
+            before = search_snapshots.search_generation(session)
+        with self.application_write(), self.factory() as session:
+            session.add(JobAnalysis(job_id=self.job_id, version=VERSION, source_hash='h', status='ok', payload={}))
+            source_changes.analysis_changed(session, [self.job_id])
+            session.commit()
+        with self.factory() as session:
+            self.assertEqual(search_snapshots.search_generation(session), before)
+            self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [self.job_id])
+
+        # Updating a profile's search area queues its own prewarm without bumping global generation.
+        with self.application_write(), self.factory() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            profile.preferences = {
+                **(profile.preferences or {}),
+                'search_area': {
+                    'city': 'Berlin', 'latitude': 52.52, 'longitude': 13.405,
+                    'radius_km': 25, 'country_code': 'DE',
+                },
+            }
+            source_changes.profile_changed(session, self.profile_id)
+            session.commit()
+        with self.factory() as session:
+            self.assertEqual(search_snapshots.search_generation(session), before)
+            refreshes = session.scalars(select(JobSearchRefresh)).all()
+            self.assertTrue(refreshes)
+            self.assertTrue(all(row.prewarm for row in refreshes))
+
+    def test_feed_identity_edits_queue_active_jobs_but_bookkeeping_and_name_edits_do_not(self):
+        with self.factory.begin() as session:
+            feed = session.get(JobFeed, self.feed_id)
+            closed_job = Job(feed=feed, external_id='closed', title='Old role',
+                             url='https://example.test/closed', is_active=False)
+            session.add(closed_job)
+            session.flush()
+            closed_id = closed_job.id
+
+        for field, value in (('provider', 'greenhouse'), ('tenant', 'acme')):
+            with self.subTest(field=field):
+                with self.application_write(), self.factory.begin() as session:
+                    feed = session.get(JobFeed, self.feed_id)
+                    setattr(feed, field, value)
+                    source_changes.feeds_changed(session, [self.feed_id])
+                with self.factory.begin() as session:
+                    self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [self.job_id])
+                    session.delete(session.get(MatchDirtyJob, self.job_id))
+
+        with self.application_write(), self.factory() as session:
+            feed = session.get(JobFeed, self.feed_id)
+            feed.source_revision += 1
+            source_changes.feeds_changed(session, [self.feed_id])
+            feed.company.name = 'Renamed GmbH'
+            feed.company.domain = 'renamed.example'
+            source_changes.companies_changed(session, [feed.company_id])
+            session.commit()
+        with self.factory() as session:
+            self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [])
+
+        # Match-relevant company edit queues only active jobs, not closed ones.
+        with self.application_write(), self.factory() as session:
+            feed = session.get(JobFeed, self.feed_id)
+            feed.company.country_code = 'DE'
+            source_changes.companies_changed(session, [feed.company_id])
+            session.commit()
+        with self.factory() as session:
+            self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [self.job_id])
+            self.assertNotIn(closed_id, session.scalars(select(MatchDirtyJob.job_id)).all())
+
+    def test_non_text_job_edit_preserves_queue_similarity(self):
+        from hiring_scraper.app.models import JobAnalysisQueue
+        with self.factory.begin() as session:
+            session.add(JobAnalysisQueue(
+                job_id=self.job_id,
+                similarity=0.89,
+                raw_similarity=0.85,
+                profile_set_hash='profile-hash',
+            ))
+        with self.application_write(), self.factory() as session:
+            job = session.get(Job, self.job_id)
+            job.salary = '80.000 EUR'
+            job.date_posted = '2026-12-01'
+            source_changes.jobs_changed(session, [self.job_id])
+            session.commit()
+        with self.factory() as session:
+            row = session.get(JobAnalysisQueue, self.job_id)
+            self.assertEqual(row.similarity, 0.89)
+            self.assertEqual(row.raw_similarity, 0.85)
+            self.assertEqual(row.profile_set_hash, 'profile-hash')
+
+        # Editing the title resets cached similarity so pre-rank re-scores it.
+        with self.application_write(), self.factory() as session:
+            job = session.get(Job, self.job_id)
+            job.title = 'Principal Platform Engineer'
+            source_changes.jobs_changed(session, [self.job_id])
+            session.commit()
+        with self.factory() as session:
+            row = session.get(JobAnalysisQueue, self.job_id)
+            self.assertIsNone(row.similarity)
+            self.assertIsNone(row.raw_similarity)
+            self.assertIsNone(row.profile_set_hash)
+
 
 if __name__ == '__main__':
     unittest.main()

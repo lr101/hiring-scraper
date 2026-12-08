@@ -194,7 +194,8 @@ class PrerankRecallAndThroughputTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(parsed.call_count, 1)  # The profile is parsed once, not per batch or job.
 
-        rows = [SimpleNamespace(job_id=job_id, queued_at=f't{job_id}', max_sim=sim)
+        rows = [SimpleNamespace(job_id=job_id, queued_at=f't{job_id}', max_sim=sim,
+                                vector_indexed_at=f'indexed{job_id}', vector_hash=f'vector{job_id}')
                 for job_id, sim in ((1, 0.9), (2, 0.85), (3, 0.5))]
         writer = mock.Mock()
         worker._store_prerank_scores(writer, rows, first, 'hash')

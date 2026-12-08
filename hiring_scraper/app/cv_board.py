@@ -30,10 +30,12 @@ def import_board(session, profile_path, regional_snapshot, employer_snapshot=Non
     data['skills'] = normalize_skills(data['skills'])
     defaults = data.get('matching_defaults') or {}
     defaults.pop('low_afd_vote_share_weight', None)
-    profile = session.scalar(select(UserProfile).where(UserProfile.name == name).order_by(UserProfile.id))
+    # Radius keeps one profile: the import updates it, whatever it was called.
+    profile = session.scalar(select(UserProfile).order_by(UserProfile.id).limit(1))
     if profile is None:
         profile = UserProfile(name=name)
         session.add(profile)
+    profile.name = name
     profile.low_afd_vote_share_weight = payload.matching_defaults.low_afd_vote_share_weight
     profile.preferences = data
     profile.updated_at = utcnow()

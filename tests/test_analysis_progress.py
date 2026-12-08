@@ -16,16 +16,14 @@ class AnalysisProgressTests(unittest.TestCase):
             company=models.Company(source='test', source_id='employer', name='Example Employer'),
             provider='rss', status='parsed', feed_url='https://example.test/jobs')
         self.profile = models.UserProfile(name='Analyst', preferences={'desired_roles': ['Data Analyst']})
-        self.other = models.UserProfile(name='Other', preferences={'desired_roles': ['Designer']})
-        self.session.add_all([self.feed, self.profile, self.other])
+        self.session.add_all([self.feed, self.profile])
         self.session.flush()
-        for profile in (self.profile, self.other):
-            text = profile_embedding_text(profile.matching_preferences)
-            self.session.add(models.SemanticSearchDocument(
-                entity_type='profile', entity_id=profile.id,
-                content_hash=profile_embedding_hash(text),
-                model_revision=MODEL_KEY, embedding=[1.0] + [0.0] * 383,
-            ))
+        text = profile_embedding_text(self.profile.matching_preferences)
+        self.session.add(models.SemanticSearchDocument(
+            entity_type='profile', entity_id=self.profile.id,
+            content_hash=profile_embedding_hash(text),
+            model_revision=MODEL_KEY, embedding=[1.0] + [0.0] * 383,
+        ))
         self.session.flush()
         self.profile_hash = current_profile_set_hash(self.session)
 
@@ -57,14 +55,13 @@ class AnalysisProgressTests(unittest.TestCase):
             models.JobAnalysisQueue(job_id=backoff.id, retry_at=later, profile_set_hash=self.profile_hash, similarity=0.85),
             models.JobAnalysisQueue(job_id=closed.id, profile_set_hash=self.profile_hash, similarity=0.95),
         ])
-        for job, profile in ((read, self.profile), (old, self.profile), (read, self.other), (closed, self.profile)):
+        for job, profile in ((read, self.profile), (old, self.profile), (closed, self.profile)):
             self.session.add(models.MatchEvidence(profile_id=profile.id, job_id=job.id, version='e', analysis_hash='r',
                                                   units_hash='u', payload={}))
         self.session.add_all([
             models.MatchEvidenceQueue(profile_id=self.profile.id, job_id=old.id),
             models.MatchEvidenceQueue(profile_id=self.profile.id, job_id=refreshing.id),
             models.MatchEvidenceQueue(profile_id=self.profile.id, job_id=failed.id, retry_at=later),
-            models.MatchEvidenceQueue(profile_id=self.other.id, job_id=queued.id),
         ])
         self.session.flush()
 
@@ -72,7 +69,7 @@ class AnalysisProgressTests(unittest.TestCase):
         self.assertEqual(progress['postings'],
                          {'done': 2, 'queued': 2, 'retrying': 1, 'failed': 1, 'skipped': 0, 'last_hour': 2,
                           'last_day': 3, 'out_of_reach': 0})
-        # old is re-queued, so only read counts as done; the other profile's pairs are excluded.
+        # old is re-queued, so only read counts as done; the closed posting's pair is excluded.
         self.assertEqual(progress['matches'], {'done': 1, 'queued': 2, 'retrying': 1, 'last_hour': 2})
 
     def test_gated_out_postings_count_as_skipped_not_queued(self):
@@ -99,8 +96,11 @@ class AnalysisProgressTests(unittest.TestCase):
         from fastapi import HTTPException
         with self.assertRaises(HTTPException):
             journey.get_analysis_progress('x', self.session)
-        result = journey.get_analysis_progress(f'{self.profile.id},{self.other.id}', self.session)
-        self.assertEqual(result['profile_ids'], [self.profile.id, self.other.id])
+        with self.assertRaises(HTTPException) as raised:
+            journey.get_analysis_progress(f'{self.profile.id},{self.profile.id + 1000}', self.session)
+        self.assertEqual(raised.exception.status_code, 404)
+        result = journey.get_analysis_progress(f'{self.profile.id},{self.profile.id}', self.session)
+        self.assertEqual(result['profile_ids'], [self.profile.id])
 
 
 if __name__ == '__main__':

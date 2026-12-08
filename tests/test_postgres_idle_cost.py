@@ -13,16 +13,16 @@ import unittest
 from contextlib import ExitStack
 from unittest.mock import patch
 
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, insert, text
 from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper.app import (
-    application_preparation_queue, discovery_worker, job_analysis_worker, job_location_scope, job_search,
+    application_preparation_queue, cleanup, discovery_worker, job_analysis_worker, job_location_scope, job_search,
     search_snapshots, semantic_search_worker, worker,
 )
 from hiring_scraper.app.analysis_gate import profile_embedding_hash, profile_embedding_text
 from hiring_scraper.app.models import (
-    ProfileEvidenceUnits, SemanticSearchDocument, SemanticSearchIndexState, UserProfile,
+    DiscoveryJob, ProfileEvidenceUnits, SemanticSearchDocument, SemanticSearchIndexState, UserProfile,
 )
 from hiring_scraper.matching_v3.evidence import UNITS_VERSION, units_hash, units_source
 from hiring_scraper.semantic_matching import MODEL_KEY
@@ -56,6 +56,7 @@ def _idle_cycles():
             job_analysis_worker.analyse_next_job(analyse=_no_inference)),
         'application render claim': lambda: application_preparation_queue.process_render_once(
             lambda *_args: None),
+        'background cleanup': cleanup.cleanup_once,
     }
 
 
@@ -209,12 +210,12 @@ class IdleWorkerCostTests(unittest.TestCase):
             connection.execute(text('ANALYZE'))
 
     @classmethod
-    def measure(cls):
+    def measure(cls, cycles=None):
         with cls.engine.connect() as connection:
             if connection.scalar(text('SELECT EXISTS (SELECT 1 FROM job_location_scope_dirty)')):
                 raise AssertionError('The idle cost fixture must have an empty location scope queue')
         costs = {}
-        for name, cycle in _idle_cycles().items():
+        for name, cycle in (cycles if cycles is not None else _idle_cycles()).items():
             statements = []
 
             def record(_connection, _cursor, statement, parameters, _context, many):
@@ -229,7 +230,8 @@ class IdleWorkerCostTests(unittest.TestCase):
                 cycle()
             finally:
                 event.remove(cls.engine, 'before_cursor_execute', record)
-            costs[name] = (sum(cls.buffers(statement, parameters) for statement, parameters in statements),
+            costs[name] = (sum(cls.buffers(statement, parameters, strict=name == 'background cleanup')
+                               for statement, parameters in statements),
                            statements)
         return costs
 
@@ -269,7 +271,7 @@ class IdleWorkerCostTests(unittest.TestCase):
             raw.close()
 
     @classmethod
-    def buffers(cls, statement, parameters):
+    def buffers(cls, statement, parameters, *, strict=False):
         raw = cls.engine.raw_connection()
         try:
             cursor = raw.cursor()
@@ -279,6 +281,8 @@ class IdleWorkerCostTests(unittest.TestCase):
             top = plan[0]['Plan']
             return int(top.get('Shared Hit Blocks', 0)) + int(top.get('Shared Read Blocks', 0))
         except Exception as error:
+            if strict:
+                raise
             if os.getenv('RADIUS_IDLE_COST_REPORT') == '1':
                 print('EXPLAIN failed:', type(error).__name__, str(error).splitlines()[0],
                       ' '.join(statement.split())[:160], file=sys.stderr)
@@ -301,6 +305,47 @@ class IdleWorkerCostTests(unittest.TestCase):
                 failures.append(f'{name}: {small} -> {large} buffers; costliest statement: '
                                 f'{" ".join(worst.split())[:300]}')
         self.assertEqual(failures, [], '\n'.join(failures))
+
+    def test_cleanup_bounds_queries_with_retained_history_and_active_queue_rows(self):
+        sizes = (SMALL, LARGE)
+        costs = []
+        added = 0
+        for size in sizes:
+            with self.engine.begin() as connection:
+                connection.execute(text("""
+                    INSERT INTO job_analysis_queue (job_id, priority, queued_at)
+                    SELECT id, true, now() FROM jobs
+                    WHERE id > :start AND id <= :end AND id % 2 = 1
+                """), {'start': added, 'end': size})
+                connection.execute(text("""
+                    INSERT INTO job_applications (profile_id, job_id, status, auto_created, created_at, updated_at)
+                    SELECT (SELECT min(id) FROM user_profiles), id, 'not_interested', false, now(), now()
+                    FROM jobs WHERE id > :start AND id <= :end AND id % 2 = 0
+                """), {'start': added, 'end': size})
+                connection.execute(text("""
+                    UPDATE jobs SET is_active = false, closed_at = now() - interval '45 days'
+                    WHERE id > :start AND id <= :end AND id % 2 = 0
+                """), {'start': added, 'end': size})
+                connection.execute(insert(DiscoveryJob), [{
+                    'label': 'Finished search', 'latitude': 52.52, 'longitude': 13.405, 'radius_km': 15,
+                    'status': 'completed', 'stage': 'complete',
+                }] * (size - added))
+                connection.execute(text("UPDATE discovery_jobs SET finished_at = now() - interval '30 days'"))
+                connection.execute(text('ANALYZE discovery_jobs'))
+                connection.execute(text('ANALYZE job_analysis_queue'))
+                connection.execute(text('ANALYZE job_applications'))
+                connection.execute(text('ANALYZE jobs'))
+            added = size
+            cleanup.reset_cursors()
+
+            def cycle():
+                with self.assertNoLogs(cleanup.LOG, level='WARNING'):
+                    self.assertFalse(any(cleanup.cleanup_once().values()))
+
+            costs.append(self.measure({'background cleanup': cycle})['background cleanup'][0])
+        self.addCleanup(cleanup.reset_cursors)
+        small, large = costs
+        self.assertLessEqual(large, small * GROWTH_FACTOR + GROWTH_SLACK, f'{small} -> {large} buffers')
 
     def test_germany_and_state_scope_snapshot_queries_use_indexes_and_stay_flat(self):
         expected_counts = {'germany scope snapshot': 7, 'state scope snapshot': 5}

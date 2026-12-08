@@ -7,6 +7,7 @@ x-runtime: &runtime
     NOMINATIM_USER_AGENT: ${NOMINATIM_USER_AGENT:-HiringScraper/0.2}
     HIRING_USER_AGENT: ${HIRING_USER_AGENT:-HiringScraper/0.2 (public job discovery)}
     FEED_SCAN_INTERVAL_HOURS: ${FEED_SCAN_INTERVAL_HOURS:-6}
+    JOB_LAST_SEEN_REFRESH_HOURS: ${JOB_LAST_SEEN_REFRESH_HOURS:-24}
     SCAN_POLL_SECONDS: ${SCAN_POLL_SECONDS:-3}
     SEARCH_SNAPSHOT_POLL_SECONDS: ${SEARCH_SNAPSHOT_POLL_SECONDS:-1}
     SEARCH_SNAPSHOT_PREWARM_SECONDS: ${SEARCH_SNAPSHOT_PREWARM_SECONDS:-60}
@@ -36,6 +37,22 @@ x-runtime: &runtime
     CAREER_DISCOVERY_MAX_PAGES: ${CAREER_DISCOVERY_MAX_PAGES:-12}
     CAREER_DISCOVERY_MAX_DEPTH: ${CAREER_DISCOVERY_MAX_DEPTH:-3}
     CAREER_DISCOVERY_MAX_REQUESTS: ${CAREER_DISCOVERY_MAX_REQUESTS:-48}
+    # Idle workers stretch their poll up to this before claiming again.
+    CAREER_DISCOVERY_IDLE_POLL_MAX_SECONDS: ${CAREER_DISCOVERY_IDLE_POLL_MAX_SECONDS:-30}
+    SCAN_IDLE_POLL_MAX_SECONDS: ${SCAN_IDLE_POLL_MAX_SECONDS:-30}
+    # Chromium instances shared by all crawl threads of one process (each
+    # about 250 MB). An idle browser closes after BROWSER_IDLE_SECONDS.
+    BROWSER_RENDER_SLOTS: ${BROWSER_RENDER_SLOTS:-1}
+    BROWSER_IDLE_SECONDS: ${BROWSER_IDLE_SECONDS:-60}
+    # After SIGTERM a worker drains for this long, then exits; leased work is
+    # recovered when its lease expires. Keep below stop_grace_period.
+    WORKER_STOP_GRACE_SECONDS: ${WORKER_STOP_GRACE_SECONDS:-8}
+    # Background workers commit asynchronously (whole transactions, redone
+    # from their leases after a database crash); the API never does.
+    WORKER_SYNCHRONOUS_COMMIT: ${WORKER_SYNCHRONOUS_COMMIT:-off}
+    # Threaded crawls otherwise get up to 8 malloc arenas per core, each
+    # keeping freed page bodies as resident memory.
+    MALLOC_ARENA_MAX: ${MALLOC_ARENA_MAX:-2}
     TAVILY_API_KEY: ${TAVILY_API_KEY:-}
     BRAVE_SEARCH_API_KEY: ${BRAVE_SEARCH_API_KEY:-}
     HOMEPAGE_DISCOVERY_MAX_COMPANIES: ${HOMEPAGE_DISCOVERY_MAX_COMPANIES:-100}
@@ -47,6 +64,7 @@ x-runtime: &runtime
       condition: service_completed_successfully
   restart: unless-stopped
   init: true
+  stop_grace_period: 15s
   # The custom profiles allow Chromium's user-namespace sandbox while
   # retaining Docker's seccomp allowlist for all other syscalls.
   security_opt:
@@ -61,6 +79,67 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set POSTGRES_PASSWORD}
     restart: unless-stopped
+    # Tuned for a small host whose data directory may sit on a slow (even SMR)
+    # hard disk; see docs/operations-slow-disk.md. Every value can be
+    # overridden with POSTGRES_* variables in .env.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${POSTGRES_SHARED_BUFFERS:-256MB}
+      - -c
+      - effective_cache_size=${POSTGRES_EFFECTIVE_CACHE_SIZE:-512MB}
+      - -c
+      - maintenance_work_mem=${POSTGRES_MAINTENANCE_WORK_MEM:-64MB}
+      - -c
+      - jit=off
+      # Parallel workers are extra backends with their own work_mem, and
+      # parallel scans compete for the one disk head.
+      - -c
+      - max_parallel_workers_per_gather=${POSTGRES_MAX_PARALLEL_WORKERS_PER_GATHER:-0}
+      # Fewer, larger and compressed checkpoints: fewer full-page images and
+      # random writes. Recovery replays at most about one checkpoint interval.
+      - -c
+      - wal_compression=${POSTGRES_WAL_COMPRESSION:-lz4}
+      - -c
+      - checkpoint_timeout=${POSTGRES_CHECKPOINT_TIMEOUT:-15min}
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - max_wal_size=${POSTGRES_MAX_WAL_SIZE:-2GB}
+      - -c
+      - min_wal_size=${POSTGRES_MIN_WAL_SIZE:-256MB}
+      # Keep autovacuum from saturating a single spindle.
+      - -c
+      - autovacuum_max_workers=${POSTGRES_AUTOVACUUM_MAX_WORKERS:-2}
+      - -c
+      - autovacuum_vacuum_cost_delay=${POSTGRES_AUTOVACUUM_COST_DELAY:-10ms}
+      - -c
+      - vacuum_cost_page_miss=10
+      # Evidence for the next investigation: slow statements, temp files,
+      # lock waits, checkpoints, per-process names and I/O timing.
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - track_io_timing=on
+      - -c
+      - log_min_duration_statement=${POSTGRES_LOG_MIN_DURATION:-5000}
+      - -c
+      - log_temp_files=10MB
+      - -c
+      - log_lock_waits=on
+      - -c
+      - log_checkpoints=on
+      - -c
+      - log_autovacuum_min_duration=30s
+      - -c
+      - "log_line_prefix=%m [%p] %b %a %u@%d "
+    # A fast shutdown writes a final checkpoint, which takes a while on a
+    # busy hard disk. Killing it after Docker's default 10 s forces crash
+    # recovery (and more I/O) on the next start.
+    stop_grace_period: 120s
+    # Docker's 64 MB /dev/shm is too small for PostgreSQL's dynamic shared
+    # memory; running out crashes a backend (SIGBUS) and restarts them all.
+    shm_size: 128m
     volumes:
       - hiring_db:/var/lib/postgresql/data
     healthcheck:
