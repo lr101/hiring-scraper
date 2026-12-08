@@ -859,6 +859,18 @@ def _store_form_confirmation_message_id(session: Session, row: ApplicationEmail,
     return None
 
 
+def _mark_no_effect(row: ApplicationEmail, reason: str, now: datetime) -> None:
+    """Round 21 (item 3): record a no-effect classification and cancel any pending automatic model check."""
+    row.no_effect_reason = reason[:32]
+    row.kind = 'other'
+    row.confidence = 0.3
+    row.model_status = None
+    row.model_next_attempt_at = None
+    if row.needs_review_reason == 'pending_model':
+        row.needs_review_reason = None
+    row.updated_at = now
+
+
 def _rematch_thread_replies(
     session: Session,
     profile: UserProfile | None,
@@ -954,9 +966,12 @@ def _rematch_thread_replies(
         child.external_application_id = match.external_application_id
         child.match_strength = match.match_strength
         child.updated_at = now
+        # Round 21 (item 3): re-apply no_effect_reason before queuing any rematched reply for model retry.
+        excluded = child.no_effect_reason or no_effect_reason(stored_parsed, own_addresses=own_set)
+        if excluded is not None:
+            _mark_no_effect(child, excluded, now)
         if match.match_strength == 'strong':
-            is_own_sender = (child.from_address or '').strip().casefold() in own_set
-            if child.needs_review_reason is None and not is_own_sender and child.model_status is None:
+            if excluded is None and child.needs_review_reason is None and child.model_status is None:
                 child.model_status = 'pending'
                 child.model_next_attempt_at = now
                 child.needs_review_reason = 'pending_model'
@@ -999,6 +1014,8 @@ def apply_email_effect(
     if row.kind in ('delivery_delay', 'other', *QUARANTINE_KINDS):
         return False
     if not force:
+        if row.no_effect_reason is not None:
+            return False
         if row.confidence < AUTO_EFFECT_MIN_CONFIDENCE:
             return False
         if row.match_strength != 'strong' or row.needs_review_reason is not None:
@@ -1567,13 +1584,17 @@ def _recompute_retry_match_strength(
     profile: UserProfile | None,
     row: ApplicationEmail,
     parsed: ParsedEmail,
+    *,
+    own_addresses: frozenset[str] | None = None,
 ) -> tuple[str, str | None]:
     """Round 7 (4) + Round 8 (1) + Round 9 (R8-1): recompute match_strength, target and open state on retry."""
     if not _retry_target_is_open(session, profile, row):
         row.match_strength = 'none'
         return 'none', 'match_changed'
     profile_id = profile.id if profile is not None else None
-    match = match_email_to_application(session, profile_id, parsed, kind=row.kind)
+    match = match_email_to_application(
+        session, profile_id, parsed, kind=row.kind, own_addresses=own_addresses,
+    )
     if not _same_match_target(row, match):
         row.match_strength = 'none'
         return 'none', 'match_changed'
@@ -1594,8 +1615,16 @@ def apply_model_verdict(
     own_addresses: frozenset[str] | None = None,
 ) -> bool:
     """Store the verdict and, when model and rules agree, apply the effect. Caller holds the email row lock."""
+    own_set = own_addresses if own_addresses is not None else own_application_addresses()
+    # Round 21 (item 3): a message with any no-effect reason never takes a model verdict or Journey effect.
+    excluded = row.no_effect_reason or no_effect_reason(inp.parsed, own_addresses=own_set)
+    if excluded is not None:
+        _mark_no_effect(row, excluded, now)
+        return False
     if inp.is_retry:
-        strength, downgrade_reason = _recompute_retry_match_strength(session, profile, row, inp.parsed)
+        strength, downgrade_reason = _recompute_retry_match_strength(
+            session, profile, row, inp.parsed, own_addresses=own_set,
+        )
         if strength != 'strong' or downgrade_reason is not None:
             row.model_status = None
             row.model_next_attempt_at = None
@@ -1620,7 +1649,7 @@ def apply_model_verdict(
     terms = [term for term in (inp.job_title, inp.company) if term]
     rules = rule_kinds(
         inp.parsed,
-        own_addresses=own_addresses if own_addresses is not None else own_application_addresses(),
+        own_addresses=own_set,
         calendar_terms=terms,
     )
     reason = model_review_reason(verdict, rules, model_authored_slice(inp.parsed), inp.parsed)
@@ -1634,7 +1663,7 @@ def apply_model_verdict(
     row.confidence = verdict.confidence
     row.needs_review_reason = None
     session.flush()
-    return apply_email_effect(session, profile, row, now, own_addresses=own_addresses)
+    return apply_email_effect(session, profile, row, now, own_addresses=own_set)
 
 
 def _application_context(session: Session, row: ApplicationEmail) -> tuple[str, str]:
@@ -1685,9 +1714,11 @@ def run_model_checks(
         if monotonic_fn() - started >= budget_seconds:
             break
         current_inp = inp
-        if inp.is_retry:
-            # Round 9 (R8-1): under the inbox lock, right before each retry's model call,
-            # recompute the match and open state and build the prompt from that fresh result.
+        parsed_excluded = no_effect_reason(inp.parsed, own_addresses=own)
+        if inp.is_retry or parsed_excluded is not None:
+            # Round 9 (R8-1) + Round 21 (item 3): under the inbox lock, right before each retry's
+            # model call (and for any input carrying a no-effect signal), re-apply no_effect_reason(),
+            # recompute the match and open state, and build the prompt from that fresh result.
             skip_call = False
             stop_batch = False
             try:
@@ -1710,19 +1741,24 @@ def run_model_checks(
                         ):
                             skip_call = True
                         else:
-                            profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
-                            strength, downgrade_reason = _recompute_retry_match_strength(
-                                session, profile, row, inp.parsed,
-                            )
-                            if strength != 'strong' or downgrade_reason is not None:
-                                row.model_status = None
-                                row.model_next_attempt_at = None
-                                row.needs_review_reason = downgrade_reason or 'weak_match'
-                                row.updated_at = now
+                            excluded = row.no_effect_reason or parsed_excluded
+                            if excluded is not None:
+                                _mark_no_effect(row, excluded, now)
                                 skip_call = True
                             else:
-                                title, company = _application_context(session, row)
-                                current_inp = ModelInput(row.id, inp.parsed, title, company, is_retry=True)
+                                profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
+                                strength, downgrade_reason = _recompute_retry_match_strength(
+                                    session, profile, row, inp.parsed, own_addresses=own,
+                                )
+                                if strength != 'strong' or downgrade_reason is not None:
+                                    row.model_status = None
+                                    row.model_next_attempt_at = None
+                                    row.needs_review_reason = downgrade_reason or 'weak_match'
+                                    row.updated_at = now
+                                    skip_call = True
+                                else:
+                                    title, company = _application_context(session, row)
+                                    current_inp = ModelInput(row.id, inp.parsed, title, company, is_retry=True)
             except Exception as error:  # noqa: BLE001 - fail closed: skip this retry on DB error
                 LOG.warning('Inbox retry pre-check failed (%s); skipping call', type(error).__name__)
                 continue
@@ -1795,6 +1831,7 @@ def _quarantine_row(parsed: ParsedEmail, now: datetime) -> ApplicationEmail:
         focus_suppressed=False,
         ignored=False,
         resolved_by='auto',
+        no_effect_reason='quarantined',
         created_at=now,
         updated_at=now,
     )
@@ -1922,6 +1959,7 @@ def _ingest_one(
         model_status='pending' if needs_model else None,
         model_attempts=0,
         model_next_attempt_at=now if needs_model else None,
+        no_effect_reason=excluded[:32] if excluded is not None else None,
         dsn_original_message_id=(
             clean_persisted_text(dsn_original_message_id(parsed) or '')[:512] or None
             if parsed.is_dsn_report else None
@@ -1934,7 +1972,12 @@ def _ingest_one(
     session.flush()
 
     # B4: a calendar invite can name the matched job title or company instead of an interview word.
-    if row.kind != 'interview' and parsed.calendar_method == 'REQUEST' and (row.job_id or row.external_application_id):
+    if (
+        excluded is None
+        and row.kind != 'interview'
+        and parsed.calendar_method == 'REQUEST'
+        and (row.job_id or row.external_application_id)
+    ):
         title, company = _application_context(session, row)
         terms = [term for term in (title, company) if term]
         if terms:
@@ -1943,8 +1986,8 @@ def _ingest_one(
                 row.kind, row.confidence = new_kind, new_conf
                 session.flush()
 
-    if not needs_model:
-        apply_email_effect(session, profile, row, now)
+    if not needs_model and excluded is None:
+        apply_email_effect(session, profile, row, now, own_addresses=own_set)
         session.flush()
     return row
 

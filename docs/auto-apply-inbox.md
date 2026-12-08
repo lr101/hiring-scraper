@@ -212,6 +212,13 @@ updated_at`.
   * calendar cancellations (`METHOD:CANCEL`);
   * job-board alert senders never match automatically.
 
+  The reason is stored in `application_emails.no_effect_reason` at ingest, because the header
+  signals are not kept on the row. Every automatic path re-checks it (and re-runs
+  `no_effect_reason()` on the mail it has): initial ingest, thread-reply rematching, the locked
+  pre-check before each model call or retry, and `apply_model_verdict`. Such a mail never queues a
+  model check and never changes a Journey stage automatically. Only an explicit applicant action
+  in the inbox (assign/confirm) can still apply an effect.
+
 ## Model check, then rules as a cross-check
 
 Every mail with a strong match that is not excluded (own `From`, auto-reply, bulk, calendar
@@ -242,8 +249,11 @@ any calendar summary; it is never stored. The model answers
   quota, error, timeout, malformed answer), nothing is applied. The mail stays `pending_model` and
   is retried at +1 h, +6 h and +23 h after it arrived, by re-reading it from IMAP by UID (same
   folder and `UIDVALIDITY` only). Under the inbox lock right before each retry's model call (and
-  again inside `apply_model_verdict`), the match and open state are recomputed from the re-parsed
-  mail under the current configuration, and the prompt is built from that fresh result. The
+  again inside `apply_model_verdict`), `no_effect_reason()` is re-applied first (if any no-effect
+  signal applies — auto-replies, bulk mail, out-of-office, calendar `METHOD:CANCEL`, or own From —
+  no model call is made, `model_status` is cleared, `kind` stays `other`, and no Journey stage is
+  changed), then the match and open state are recomputed from the re-parsed mail under the current
+  configuration, and the prompt is built from that fresh result. The
   recomputed match must still identify the **same** target (the same ledger row, job, or sheet row)
   as the stored mail, and that job/application must still be open; if the target differs, is no
   longer open, or disappeared, no model call is made and the mail goes to review only
@@ -321,8 +331,11 @@ model check.
   by reply chain. A weak or flagged mail writes it only after the applicant confirms. Whenever a
   confirmed message records a new thread parent `Message-ID` on a ledger row, Radius also finds
   unmatched stored messages from the last 30 days whose `In-Reply-To`/`References` contain that ID
-  (bounded to 50 messages) and re-runs matching for them (queuing newly strong-matched replies for
-  the model check).
+  (bounded to 50 messages) and re-runs matching for them. Rematched messages go through the
+  `no_effect_reason()` rules (both persisted `no_effect_reason` from initial ingest and re-checked
+  on rematch/refetch before any model retry or effect), so auto-replies, bulk mail, out-of-office,
+  calendar cancellations, and own-From messages never queue a model check or change a Journey stage;
+  other newly strong-matched replies are queued for the model check.
 * **Exact undo:** each applied effect persists `effect_record` on the email row
   (`job_application_id`, prior `status`/`previous_status`, written `updated_at`, inserted
   `ApplicationMomentumEvent.id`, whether the effect created the Journey row, and any ledger

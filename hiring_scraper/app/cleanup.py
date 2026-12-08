@@ -12,6 +12,9 @@ Hard invariants:
   (``origin <> 'ai'``) or an active/held preparation or render task.
 - Never delete a vacancy-group anchor job while surviving siblings share its
   ``vacancy_group_id``.
+- Never delete a job referenced by ``auto_applications``,
+  ``auto_apply_send_receipts``, or ``auto_apply_notified_jobs`` (which also
+  preserves their vacancy identity rows).
 - Never delete active jobs.
 - Keep semantic vectors of jobs with user feedback statuses
   (``analysis_gate.FEEDBACK_STATUSES``).
@@ -257,6 +260,14 @@ _JOB_PROTECTION_SQL = f"""
     AND NOT EXISTS (
         SELECT 1 FROM auto_applications aa
          WHERE aa.job_id = j.id
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM auto_apply_send_receipts r
+         WHERE r.job_id = j.id
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM auto_apply_notified_jobs nj
+         WHERE nj.job_id = j.id
     )
 """
 

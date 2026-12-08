@@ -5706,6 +5706,329 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             )
             self.assertEqual(matched_count, 50)
 
+    def test_r21_item3_no_effect_rules_enforced_across_rematch_retry_and_initial_ingest(self):
+        rejection_body = 'Unfortunately we cannot move forward with your application.'
+        interview_body = 'We would like to invite you to an interview next Wednesday.'
+
+        for authserv in (True, False):
+            tag = 'auth' if authserv else 'noauth'
+            base_uid = 9600 if authserv else 9700
+            uidvalidity = 9021 if authserv else 9022
+            env = {
+                **self._R4_ENV,
+                'RADIUS_APPLY_FROM': 'applicant@fictional-mailbox.invalid',
+            }
+            if authserv:
+                env['RADIUS_APPLY_IMAP_AUTHSERV_ID'] = 'mx.fictional-mailbox.invalid'
+
+            with self.subTest(authserv=authserv), patch.dict(os.environ, env, clear=True):
+                now = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+                self.model_calls.clear()
+                self.model_impl = rule_echo_model
+
+                # --- Path A: Rematch of out-of-order no-effect replies ---
+                with self.factory.begin() as session:
+                    _co, form_job = self._create_company_and_job(
+                        session,
+                        company_name=f'NoEffectRematch {tag} GmbH',
+                        title='Backend Engineer',
+                        url=f'https://nerematch-{tag}.invalid/apply/1',
+                        domain=f'nerematch-{tag}.invalid',
+                        stage='automated_application',
+                    )
+                    form_ledger = AutoApplication(
+                        profile_id=self.profile_id,
+                        job_id=form_job.id,
+                        vacancy_key=f'job:{form_job.id}',
+                        company_keys=[f'noeffectrematch {tag}'],
+                        channel='form',
+                        target=f'https://nerematch-{tag}.invalid/apply/1',
+                        mode='live',
+                        state='sent',
+                        sent_at=now - timedelta(days=1),
+                        send_attempted=False,
+                        message_id=None,
+                    )
+                    session.add(form_ledger)
+                    session.flush()
+                    form_ledger_id, form_job_id = form_ledger.id, form_job.id
+
+                parent_mid = f'<form-parent-r21-{tag}@nerematch-{tag}.invalid>'
+                parent_raw = _build_eml(
+                    from_addr=f'recruiting@nerematch-{tag}.invalid',
+                    subject='Application received',
+                    body_text='Thank you for your application. We received your documents.',
+                    message_id=parent_mid,
+                    authenticated=authserv,
+                )
+                rematch_cases = [
+                    ('auto_submitted', _build_eml(
+                        from_addr='coordinator@external-recruiter.invalid',
+                        subject='Re: Application received',
+                        body_text=rejection_body,
+                        message_id=f'<ne-autosub-{tag}@external-recruiter.invalid>',
+                        in_reply_to=parent_mid,
+                        extra_headers={'Auto-Submitted': 'auto-replied'},
+                        authenticated=authserv,
+                    )),
+                    ('bulk_or_auto_reply', _build_eml(
+                        from_addr='coordinator@external-recruiter.invalid',
+                        subject='Re: Application received',
+                        body_text=interview_body,
+                        message_id=f'<ne-bulk-{tag}@external-recruiter.invalid>',
+                        in_reply_to=parent_mid,
+                        extra_headers={'Precedence': 'bulk'},
+                        authenticated=authserv,
+                    )),
+                    ('out_of_office', _build_eml(
+                        from_addr='coordinator@external-recruiter.invalid',
+                        subject='Out of office: Application received',
+                        body_text=rejection_body,
+                        message_id=f'<ne-ooo-{tag}@external-recruiter.invalid>',
+                        in_reply_to=parent_mid,
+                        authenticated=authserv,
+                    )),
+                    ('own_from', _build_eml(
+                        from_addr='applicant@fictional-mailbox.invalid',
+                        subject='Re: Application received',
+                        body_text=interview_body,
+                        message_id=f'<ne-own-{tag}@fictional-mailbox.invalid>',
+                        in_reply_to=parent_mid,
+                        authenticated=authserv,
+                    )),
+                ]
+                parsed_parent = parse_email_bytes(
+                    parent_raw, uid=base_uid, uidvalidity=uidvalidity, folder='INBOX', fallback_received_at=now,
+                )
+                parsed_children = [
+                    parse_email_bytes(
+                        raw, uid=base_uid + 1 + idx, uidvalidity=uidvalidity, folder='INBOX', fallback_received_at=now,
+                    )
+                    for idx, (_exp, raw) in enumerate(rematch_cases)
+                ]
+                with self.factory.begin() as session:
+                    ingested = auto_apply_inbox.ingest_parsed_emails(
+                        session, [parsed_parent, *parsed_children], now=now,
+                    )
+                    parent_id = ingested[0].id
+                    child_ids = [r.id for r in ingested[1:]]
+                    for r in ingested:
+                        r.received_at = now - timedelta(minutes=10)
+                    for child in ingested[1:]:
+                        self.assertIsNone(child.auto_application_id)
+                        self.assertEqual(child.match_strength, 'none')
+
+                # Confirm parent (triggers _store_form_confirmation_message_id -> _rematch_thread_replies).
+                with self.factory.begin() as session:
+                    if authserv:
+                        profile = session.get(UserProfile, self.profile_id)
+                        p_row = session.get(ApplicationEmail, parent_id)
+                        verdict = auto_apply_inbox.ModelVerdict(
+                            kind='acknowledgement',
+                            confidence=0.95,
+                            evidence_quote='Thank you for your application.',
+                            addressed_to_applicant=True,
+                            decision_is_current=True,
+                        )
+                        inp = auto_apply_inbox.ModelInput(parent_id, parsed_parent, 'Backend Engineer', f'NoEffectRematch {tag} GmbH')
+                        auto_apply_inbox.apply_model_verdict(session, profile, p_row, inp, verdict, now)
+                    else:
+                        auto_apply_inbox.update_inbox_email(session, parent_id, confirm=True)
+
+                with self.factory() as session:
+                    self.assertEqual(session.get(AutoApplication, form_ledger_id).message_id, parent_mid)
+                    for cid, (expected_reason, _raw) in zip(child_ids, rematch_cases):
+                        child = session.get(ApplicationEmail, cid)
+                        self.assertEqual(child.auto_application_id, form_ledger_id)
+                        self.assertEqual(child.match_strength, 'strong')
+                        self.assertEqual(child.kind, 'other')
+                        self.assertEqual(child.no_effect_reason, expected_reason)
+                        self.assertIsNone(child.model_status)
+                        self.assertIsNone(child.needs_review_reason)
+                        self.assertFalse(child.applied)
+                    self.assertEqual(self._stage(session, form_job_id), 'automated_application')
+                self.assertEqual(self.model_calls, [])
+
+                # --- Path B: Refetch / model retry of pending rows with no_effect_reason=None in DB ---
+                retry_slug = f'neretry{tag}'
+                with self.factory.begin() as session:
+                    retry_job_id, retry_ledger_id = self._r4_sent_job(session, retry_slug, stage='automated_application')
+                    # Reset inbox cursor so FakeReadOnlyImap serves refetch UIDs cleanly.
+                    state = auto_apply_inbox.get_or_create_inbox_state(session, folder='INBOX')
+                    state.uidvalidity = uidvalidity
+                    state.last_uid = base_uid + 50
+                retry_parent = f'<sent-{retry_slug}@fictional-mailbox.invalid>'
+                retry_cases = [
+                    ('auto_submitted', base_uid + 20, _build_eml(
+                        from_addr=f'talent@{retry_slug}.invalid',
+                        subject='Re: Your application',
+                        body_text=rejection_body,
+                        message_id=f'<r21-retry-auto-{tag}@{retry_slug}.invalid>',
+                        in_reply_to=retry_parent,
+                        extra_headers={'Auto-Submitted': 'auto-replied'},
+                        authenticated=authserv,
+                    )),
+                    ('bulk_or_auto_reply', base_uid + 21, _build_eml(
+                        from_addr=f'talent@{retry_slug}.invalid',
+                        subject='Re: Your application',
+                        body_text=interview_body,
+                        message_id=f'<r21-retry-bulk-{tag}@{retry_slug}.invalid>',
+                        in_reply_to=retry_parent,
+                        extra_headers={'List-Unsubscribe': '<mailto:unsub@example.invalid>'},
+                        authenticated=authserv,
+                    )),
+                    ('out_of_office', base_uid + 22, _build_eml(
+                        from_addr=f'talent@{retry_slug}.invalid',
+                        subject='Out of office: Your application',
+                        body_text=rejection_body,
+                        message_id=f'<r21-retry-ooo-{tag}@{retry_slug}.invalid>',
+                        in_reply_to=retry_parent,
+                        authenticated=authserv,
+                    )),
+                ]
+                retry_row_ids: list[tuple[int, str, bytes]] = []
+                with self.factory.begin() as session:
+                    for expected_reason, uid_val, raw in retry_cases:
+                        parsed_tmp = parse_email_bytes(raw, uid=uid_val, uidvalidity=uidvalidity, folder='INBOX')
+                        # Simulate a pending row in DB that did NOT record no_effect_reason yet.
+                        pending_row = ApplicationEmail(
+                            folder='INBOX',
+                            uidvalidity=uidvalidity,
+                            uid=uid_val,
+                            fingerprint=parsed_tmp.fingerprint,
+                            message_id=parsed_tmp.message_id,
+                            in_reply_to=retry_parent,
+                            references=[retry_parent],
+                            from_address=parsed_tmp.from_address,
+                            from_domain=parsed_tmp.from_domain,
+                            subject=parsed_tmp.subject,
+                            received_at=now - timedelta(hours=1),
+                            snippet=rejection_body,
+                            kind='rejection',
+                            confidence=0.9,
+                            match_strength='strong',
+                            needs_review_reason='pending_model',
+                            auto_application_id=retry_ledger_id,
+                            job_id=retry_job_id,
+                            model_status='pending',
+                            model_attempts=0,
+                            model_next_attempt_at=now - timedelta(minutes=1),
+                            no_effect_reason=None,
+                            created_at=now - timedelta(hours=1),
+                            updated_at=now - timedelta(hours=1),
+                        )
+                        session.add(pending_row)
+                        session.flush()
+                        retry_row_ids.append((pending_row.id, expected_reason, raw))
+
+                imap_retry = FakeReadOnlyImap(
+                    uidvalidity=uidvalidity,
+                    messages_by_uid={uid_val: raw for _exp, uid_val, raw in retry_cases},
+                )
+                self.model_calls.clear()
+                auto_apply_inbox.poll_inbox_once(
+                    session_factory=self.factory,
+                    imap_factory=lambda _c: imap_retry,
+                    now=now,
+                )
+                self.assertEqual(self.model_calls, [])
+                with self.factory() as session:
+                    for rid, expected_reason, _raw in retry_row_ids:
+                        row = session.get(ApplicationEmail, rid)
+                        self.assertIsNone(row.model_status)
+                        self.assertEqual(row.kind, 'other')
+                        self.assertEqual(row.confidence, 0.3)
+                        self.assertIsNone(row.needs_review_reason)
+                        self.assertEqual(row.no_effect_reason, expected_reason)
+                        self.assertFalse(row.applied)
+                    self.assertEqual(self._stage(session, retry_job_id), 'automated_application')
+
+                # Direct apply_model_verdict guard: even with a confirmed rejection verdict, never acts!
+                with self.factory.begin() as session:
+                    profile = session.get(UserProfile, self.profile_id)
+                    direct_row = session.get(ApplicationEmail, retry_row_ids[0][0])
+                    direct_row.no_effect_reason = None
+                    direct_row.model_status = 'pending'
+                    direct_row.kind = 'rejection'
+                    direct_row.confidence = 0.9
+                    direct_parsed = parse_email_bytes(
+                        retry_cases[0][2], uid=retry_cases[0][1], uidvalidity=uidvalidity, folder='INBOX',
+                    )
+                    verdict_rej = auto_apply_inbox.ModelVerdict(
+                        kind='rejection',
+                        confidence=0.95,
+                        evidence_quote=rejection_body,
+                        addressed_to_applicant=True,
+                        decision_is_current=True,
+                    )
+                    applied = auto_apply_inbox.apply_model_verdict(
+                        session,
+                        profile,
+                        direct_row,
+                        auto_apply_inbox.ModelInput(direct_row.id, direct_parsed, 'Backend Engineer', 'Co', is_retry=True),
+                        verdict_rej,
+                        now,
+                    )
+                    self.assertFalse(applied)
+                    self.assertEqual(direct_row.kind, 'other')
+                    self.assertEqual(direct_row.no_effect_reason, 'auto_submitted')
+                    self.assertIsNone(direct_row.model_status)
+                    self.assertFalse(direct_row.applied)
+                with self.factory() as session:
+                    self.assertEqual(self._stage(session, retry_job_id), 'automated_application')
+
+                # --- Path C: Initial ingest via poll_inbox_once of no-effect emails ---
+                init_slug = f'neinit{tag}'
+                with self.factory.begin() as session:
+                    init_job_id, _init_ledger_id = self._r4_sent_job(session, init_slug, stage='automated_application')
+                    state = auto_apply_inbox.get_or_create_inbox_state(session, folder='INBOX')
+                    state.uidvalidity = uidvalidity
+                    state.last_uid = base_uid + 50
+                init_parent = f'<sent-{init_slug}@fictional-mailbox.invalid>'
+                init_raw_reply = _build_eml(
+                    from_addr=f'talent@{init_slug}.invalid',
+                    subject='Re: Your application',
+                    body_text=rejection_body,
+                    message_id=f'<r21-init-reply-{tag}@{init_slug}.invalid>',
+                    in_reply_to=init_parent,
+                    extra_headers={'Auto-Submitted': 'auto-replied'},
+                    authenticated=authserv,
+                )
+                init_raw_domain = _build_eml(
+                    from_addr=f'talent@{init_slug}.invalid',
+                    subject='Your application update',
+                    body_text=interview_body,
+                    message_id=f'<r21-init-domain-{tag}@{init_slug}.invalid>',
+                    extra_headers={'Precedence': 'bulk'},
+                    authenticated=authserv,
+                )
+                imap_init = FakeReadOnlyImap(
+                    uidvalidity=uidvalidity,
+                    messages_by_uid={
+                        base_uid + 51: init_raw_reply,
+                        base_uid + 52: init_raw_domain,
+                    },
+                )
+                self.model_calls.clear()
+                auto_apply_inbox.poll_inbox_once(
+                    session_factory=self.factory,
+                    imap_factory=lambda _c: imap_init,
+                    now=now + timedelta(minutes=5),
+                )
+                self.assertEqual(self.model_calls, [])
+                with self.factory() as session:
+                    for mid, expected_reason in (
+                        (f'<r21-init-reply-{tag}@{init_slug}.invalid>', 'auto_submitted'),
+                        (f'<r21-init-domain-{tag}@{init_slug}.invalid>', 'bulk_or_auto_reply'),
+                    ):
+                        row = session.scalar(select(ApplicationEmail).where(ApplicationEmail.message_id == mid))
+                        self.assertIsNotNone(row)
+                        self.assertEqual(row.kind, 'other')
+                        self.assertEqual(row.no_effect_reason, expected_reason)
+                        self.assertIsNone(row.model_status)
+                        self.assertFalse(row.applied)
+                    self.assertEqual(self._stage(session, init_job_id), 'automated_application')
+
 
 if __name__ == '__main__':
     unittest.main()

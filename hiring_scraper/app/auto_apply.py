@@ -49,7 +49,10 @@ from hiring_scraper.app import (
     auto_preparation,
     codex_runtime,
 )
-from hiring_scraper.app.application_deduplication import index_vacancy_identities
+from hiring_scraper.app.application_deduplication import (
+    index_vacancy_identities,
+    reserve_vacancy_identity_writer,
+)
 from hiring_scraper.app.applications import canonical_application_states_for_jobs
 from hiring_scraper.app.board_scope import expiry, vacancy_keys
 from hiring_scraper.app.database import SessionLocal, dialect_insert
@@ -2699,6 +2702,31 @@ def execute_email_application(
                 session.execute(text(f"SET LOCAL statement_timeout = '{db_timeout_ms}ms'"))
             session.execute(text('SET LOCAL synchronous_commit = on'))
             acquire_authorise_lock(session)
+            # Round 21 (item 2): E1 lock order:
+            # auto_apply_authorise (85793011, 12) -> vacancy_identity_writer (85793011, 6)
+            # -> auto_apply_settings -> auto_applications -> job_applications.
+            # The planner and sheet publish already take (12) before (6). Indexer callers take (6)
+            # before any job/profile/job_applications row lock and never wait for (12), settings or
+            # ledger rows while holding (6) (Journey PUT commits its index before taking (12)).
+            # The try-lock never waits, so no deadlock with the indexer is possible: a busy merge
+            # defers this row; otherwise (6) is held through final eligibility and receipt commit.
+            if not reserve_vacancy_identity_writer(session, wait=False):
+                row = session.scalar(
+                    select(AutoApplication)
+                    .where(AutoApplication.id == ledger_id)
+                    .with_for_update(skip_locked=True)
+                )
+                if row is None or row.state != 'ready' or row.channel != 'email' or row.mode != 'live':
+                    rset_before_close = True
+                    return 'noop'
+                now = utcnow()
+                row.reason = 'vacancy_index_busy'
+                row.next_attempt_at = now + timedelta(minutes=1)
+                row.claim_token = None
+                row.updated_at = now
+                append_log(row, 'system', 'Vacancy identity index busy; deferred 1 minute without sending.')
+                rset_before_close = True
+                return 'deferred'
             settings = get_or_create_settings(session, for_update=True)
             row = session.scalar(
                 select(AutoApplication)

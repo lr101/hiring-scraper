@@ -254,6 +254,7 @@ def upgrade() -> None:
         sa.Column('model_confidence', sa.Float(), nullable=True),
         sa.Column('evidence_quote', sa.String(300), nullable=True),
         sa.Column('model_quote_invalid', sa.Boolean(), nullable=False, server_default=sa.false()),
+        sa.Column('no_effect_reason', sa.String(32), nullable=True),
         sa.Column('dsn_original_message_id', sa.String(512), nullable=True),
         sa.Column('dsn_failed_recipients', postgresql.ARRAY(sa.Text()), nullable=False,
                   server_default=sa.text("'{}'::text[]")),

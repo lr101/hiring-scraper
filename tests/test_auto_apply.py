@@ -6603,6 +6603,356 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertEqual(ctx_e.exception.category, 'auth_failed')
         self.assertEqual(unsupported_auth_calls, [])
 
+    def test_r21_item1_pruning_keeps_receipted_job_and_blocks_reingested_listing(self):
+        from hiring_scraper.app import application_preparation_queue as prep_queue, cleanup, profiles
+        from hiring_scraper.app.application_deduplication import index_vacancy_identities
+        from hiring_scraper.app.models import JobVacancyIdentity
+
+        now = utcnow()
+        smtp_env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_FROM': 'applicant@my-domain.de',
+        }
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        listing_url = 'https://prunereceipt.example.org/jobs/42'
+        job_orig = self._add_job(
+            company_name='PruneReceipt GmbH',
+            title='Senior Backend Engineer',
+            url=listing_url,
+            score=76,
+            description='Please send your application to jobs@prunereceipt.de.',
+            application_email='jobs@prunereceipt.de',
+            external_id='prune-orig-42',
+        )
+        with self.factory.begin() as session:
+            index_vacancy_identities(session, [job_orig])
+
+        self._add_ready_docs(job_orig, language='en')
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job_orig,
+                vacancy_key=f'vg:{job_orig}',
+                company_keys=['prunereceipt'],
+                channel='email',
+                target='jobs@prunereceipt.de',
+                mode='live',
+                state='ready',
+                planned_score=76,
+                settings_version=1,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+        with self.factory.begin() as session:
+            auto_apply.advance_documents(
+                session,
+                session.get(UserProfile, self.profile_id),
+                session.get(Job, job_orig),
+                session.get(AutoApplication, ledger_id),
+            )
+
+        sent_msgs = []
+        with patch.dict(os.environ, smtp_env, clear=False):
+            self.assertEqual(
+                auto_apply.execute_email_application(
+                    ledger_id,
+                    session_factory=self.factory,
+                    smtp_send_fn=lambda _c, m: sent_msgs.append(m),
+                ),
+                'sent',
+            )
+        self.assertEqual(len(sent_msgs), 1)
+
+        # Delete the profile (cascading auto_applications and job_applications), then close & age the job.
+        with self.factory() as session:
+            profiles.delete_profile(self.profile_id, session)
+        with self.factory.begin() as session:
+            orig = session.get(Job, job_orig)
+            orig.is_active = False
+            orig.closed_at = now - timedelta(days=45)
+
+        # Prune closed jobs: receipted job and its vacancy identity rows MUST survive!
+        cleanup.reset_cursors()
+        with patch.object(cleanup, 'SessionLocal', self.factory), \
+                patch.object(prep_queue, 'SessionLocal', self.factory):
+            counts = cleanup.cleanup_once(now=now)
+        self.assertEqual(counts['jobs'], 0)
+        with self.factory() as session:
+            self.assertIsNotNone(session.get(Job, job_orig))
+            self.assertIsNotNone(session.get(JobVacancyGroup, job_orig))
+            self.assertGreater(
+                session.scalar(
+                    select(func.count()).select_from(JobVacancyIdentity)
+                    .where(JobVacancyIdentity.vacancy_group_id == job_orig)
+                ),
+                0,
+            )
+            self.assertIsNotNone(
+                session.scalar(select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id == job_orig))
+            )
+
+        # Create a new profile and re-ingest the same listing under a new job_id -> NOT eligible!
+        with self.factory.begin() as session:
+            new_profile = UserProfile(name='Replacement Profile', preferences={})
+            session.add(new_profile)
+            session.flush()
+            new_profile.match_index_version = job_search._profile_index_version(new_profile)
+            self.profile_id = new_profile.id
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+        job_reingested = self._add_job(
+            company_name='PruneReceipt GmbH',
+            title='Senior Backend Engineer',
+            url=listing_url,
+            score=76,
+            description='Please send your application to jobs@prunereceipt.de.',
+            application_email='jobs@prunereceipt.de',
+            external_id='prune-reingested-42',
+        )
+        self.assertNotEqual(job_reingested, job_orig)
+        with self.factory() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            settings = session.get(AutoApplySettings, 1)
+            jb = session.get(Job, job_reingested)
+            _ = jb.employer_company, jb.feed.company, jb.locations
+            with patch.dict(os.environ, smtp_env, clear=False):
+                res = auto_apply.check_eligibility(session, profile, jb, settings, mode='live')
+            self.assertFalse(res.eligible)
+            self.assertEqual(res.reason, 'already_sent_receipt')
+
+    def test_r21_item2_vacancy_writer_lock_held_through_authorisation(self):
+        import threading
+        from sqlalchemy import create_engine
+        from hiring_scraper.app.application_deduplication import (
+            index_vacancy_identities,
+            reserve_vacancy_identity_writer,
+        )
+
+        smtp_env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_FROM': 'applicant@my-domain.de',
+        }
+        self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+
+        # --- Part 1: busy vacancy writer lock defers authorisation ('vacancy_index_busy', 1 min) ---
+        url_1 = 'https://lockmerge.example.org/jobs/7'
+        job_a = self._add_job(
+            company_name='LockMerge GmbH',
+            title='Data Engineer',
+            url=url_1,
+            score=75,
+            description='Please send your application to jobs@lockmerge.de.',
+            application_email='jobs@lockmerge.de',
+            external_id='lock-merge-a',
+        )
+        job_b = self._add_job(
+            company_name='LockMerge GmbH',
+            title='Data Engineer',
+            url=url_1,
+            score=75,
+            description='Please send your application to jobs@lockmerge.de.',
+            application_email='jobs@lockmerge.de',
+            external_id='lock-merge-b',
+        )
+        with self.factory.begin() as session:
+            session.add(AutoApplySendReceipt(
+                job_id=job_b,
+                vacancy_key=f'job:{job_b}',
+                company_key='lockmerge',
+                channel='email',
+                first_attempt_at=utcnow() - timedelta(hours=1),
+            ))
+        self._add_ready_docs(job_a, language='en')
+        with self.factory.begin() as session:
+            row_a = AutoApplication(
+                profile_id=self.profile_id,
+                job_id=job_a,
+                vacancy_key=f'job:{job_a}',
+                company_keys=['lockmerge'],
+                channel='email',
+                target='jobs@lockmerge.de',
+                mode='live',
+                state='ready',
+                planned_score=75,
+                settings_version=1,
+            )
+            session.add(row_a)
+            session.flush()
+            ledger_a = row_a.id
+        with self.factory.begin() as session:
+            auto_apply.advance_documents(
+                session,
+                session.get(UserProfile, self.profile_id),
+                session.get(Job, job_a),
+                session.get(AutoApplication, ledger_a),
+            )
+
+        other_engine = create_engine(pg.url())
+        self.addCleanup(other_engine.dispose)
+        other_factory = sessionmaker(bind=other_engine, autoflush=False, expire_on_commit=False)
+
+        sent_a = []
+        # Hold the vacancy identity writer lock with an uncommitted merge of job_a and job_b.
+        merge_session = other_factory()
+        try:
+            index_vacancy_identities(merge_session, [job_a, job_b])
+            with patch.dict(os.environ, smtp_env, clear=False):
+                outcome = auto_apply.execute_email_application(
+                    ledger_a,
+                    session_factory=self.factory,
+                    smtp_send_fn=lambda _c, m: sent_a.append(m),
+                )
+            self.assertEqual(outcome, 'deferred')
+            self.assertEqual(sent_a, [])
+            with self.factory() as session:
+                ra = session.get(AutoApplication, ledger_a)
+                self.assertEqual(ra.state, 'ready')
+                self.assertEqual(ra.reason, 'vacancy_index_busy')
+                self.assertFalse(ra.send_attempted)
+                self.assertIsNotNone(ra.next_attempt_at)
+                delay = (ra.next_attempt_at - ra.updated_at).total_seconds()
+                self.assertGreaterEqual(delay, 55.0)
+                self.assertLessEqual(delay, 65.0)
+                self.assertIsNone(
+                    session.scalar(select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id == job_a))
+                )
+            merge_session.commit()
+        finally:
+            merge_session.close()
+
+        # After the merge commits, retrying job_a sees job_b's receipt -> skipped, duplicate NOT sent!
+        with self.factory.begin() as session:
+            session.get(AutoApplication, ledger_a).next_attempt_at = None
+        with patch.dict(os.environ, smtp_env, clear=False):
+            outcome_after = auto_apply.execute_email_application(
+                ledger_a,
+                session_factory=self.factory,
+                smtp_send_fn=lambda _c, m: sent_a.append(m),
+            )
+        self.assertEqual(outcome_after, 'skipped')
+        self.assertEqual(sent_a, [])
+        with self.factory() as session:
+            self.assertEqual(session.get(AutoApplication, ledger_a).reason, 'already_sent_receipt')
+
+        # --- Part 2: merge attempted DURING authorisation waits until receipt commit; duplicate not sent ---
+        url_2 = 'https://lockwait.example.org/jobs/8'
+        job_c = self._add_job(
+            company_name='LockWait AG',
+            title='Platform Architect',
+            url=url_2,
+            score=77,
+            description='Please send your application to jobs@lockwait.de.',
+            application_email='jobs@lockwait.de',
+            external_id='lock-wait-c',
+        )
+        job_d = self._add_job(
+            company_name='LW Recruiting Partners',
+            title='Platform Architect',
+            url=url_2,
+            score=77,
+            description='Please send your application to jobs@lw-recruiting.de.',
+            application_email='jobs@lw-recruiting.de',
+            external_id='lock-wait-d',
+        )
+        for jid in (job_c, job_d):
+            self._add_ready_docs(jid, language='en')
+        with self.factory.begin() as session:
+            row_c = AutoApplication(
+                profile_id=self.profile_id, job_id=job_c, vacancy_key=f'job:{job_c}',
+                company_keys=['lockwait'], channel='email', target='jobs@lockwait.de',
+                mode='live', state='ready', planned_score=77, settings_version=1,
+            )
+            row_d = AutoApplication(
+                profile_id=self.profile_id, job_id=job_d, vacancy_key=f'job:{job_d}',
+                company_keys=['lw recruiting partners'], channel='email', target='jobs@lw-recruiting.de',
+                mode='live', state='ready', planned_score=77, settings_version=1,
+            )
+            session.add_all([row_c, row_d])
+            session.flush()
+            ledger_c, ledger_d = row_c.id, row_d.id
+        with self.factory.begin() as session:
+            prof = session.get(UserProfile, self.profile_id)
+            for jid, lid in ((job_c, ledger_c), (job_d, ledger_d)):
+                auto_apply.advance_documents(session, prof, session.get(Job, jid), session.get(AutoApplication, lid))
+
+        events: list[str] = []
+        try_busy_during_auth: list[bool] = []
+        merge_started = threading.Event()
+        merge_done = threading.Event()
+        merge_errors: list[BaseException] = []
+
+        def run_concurrent_merge():
+            try:
+                with other_factory.begin() as ms:
+                    try_busy_during_auth.append(reserve_vacancy_identity_writer(ms, wait=False))
+                with other_factory.begin() as ms:
+                    merge_started.set()
+                    index_vacancy_identities(ms, [job_c, job_d])
+                    events.append('merge_done')
+            except BaseException as exc:  # noqa: BLE001
+                merge_errors.append(exc)
+            finally:
+                merge_done.set()
+
+        orig_insert_receipts = auto_apply._insert_send_receipts
+        merge_thread_holder: list[threading.Thread] = []
+
+        def hooked_insert_receipts(*args, **kwargs):
+            orig_insert_receipts(*args, **kwargs)
+            t = threading.Thread(target=run_concurrent_merge, daemon=True)
+            merge_thread_holder.append(t)
+            t.start()
+            self.assertTrue(merge_started.wait(timeout=5.0))
+            # While the authorising tx holds (85793011, 6), the blocking merge MUST wait!
+            self.assertFalse(merge_done.wait(timeout=0.15))
+            events.append('auth_committing')
+
+        sent_cd = []
+        with patch.dict(os.environ, smtp_env, clear=False), \
+                patch.object(auto_apply, '_insert_send_receipts', side_effect=hooked_insert_receipts):
+            self.assertEqual(
+                auto_apply.execute_email_application(
+                    ledger_c,
+                    session_factory=self.factory,
+                    smtp_send_fn=lambda _c, m: sent_cd.append(('c', m)),
+                ),
+                'sent',
+            )
+        self.assertEqual(len(merge_thread_holder), 1)
+        merge_thread_holder[0].join(timeout=5.0)
+        self.assertEqual(merge_errors, [])
+        self.assertEqual(try_busy_during_auth, [False])
+        self.assertEqual(events, ['auth_committing', 'merge_done'])
+
+        # Duplicate job_d now sees job_c's merged vacancy group -> NOT sent!
+        with patch.dict(os.environ, smtp_env, clear=False):
+            self.assertEqual(
+                auto_apply.execute_email_application(
+                    ledger_d,
+                    session_factory=self.factory,
+                    smtp_send_fn=lambda _c, m: sent_cd.append(('d', m)),
+                ),
+                'skipped',
+            )
+        self.assertEqual(len(sent_cd), 1)
+        self.assertEqual(sent_cd[0][0], 'c')
+        with self.factory() as session:
+            self.assertIn(
+                session.get(AutoApplication, ledger_d).reason,
+                ('already_tracked', 'already_sent_receipt'),
+            )
+            self.assertEqual(
+                session.get(JobVacancyGroup, job_d).vacancy_group_id,
+                session.get(JobVacancyGroup, job_c).vacancy_group_id,
+            )
+            self.assertIsNotNone(
+                session.scalar(select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id == job_c))
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

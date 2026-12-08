@@ -862,6 +862,7 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertIn('email', live_sent_idx)
             self.assertIn('form_ready', idx_def('ix_auto_applications_form_ready_notify') or '')
             self.assertIn('ck_application_emails_match_strength', con_names('application_emails'))
+            self.assertIn('no_effect_reason', cols('application_emails'))
             self.assertNotIn('uq_application_emails_message_id', con_names('application_emails'))
             self.assertTrue({
                 'ix_application_emails_message_id',

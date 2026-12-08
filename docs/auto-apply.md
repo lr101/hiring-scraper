@@ -241,8 +241,18 @@ A job is a candidate when all of these hold:
 ### Re-authorisation at the send boundary
 
 Before any live email send begins — **before SMTP transmission (`DATA`)** — inside a
-`synchronous_commit = on` transaction following the strict lock order (`auto_apply_authorise`
-advisory lock → settings row → ledger rows → `job_applications` rows):
+`synchronous_commit = on` transaction following the strict E1 lock order (`auto_apply_authorise`
+advisory lock `(85793011, 12)` → non-blocking `vacancy_identity_writer` advisory lock
+`(85793011, 6)` → settings row → ledger rows → `job_applications` rows; the vacancy indexer takes
+`(85793011, 6)` before `jobs`/`user_profiles`/`job_applications` and never takes `(85793011, 12)`,
+settings, or ledger rows, so no deadlock with the indexer is possible):
+
+* **Vacancy identity writer lock:** before the final eligibility check, the authorising transaction
+  acquires `reserve_vacancy_identity_writer(session, wait=False)` (`pg_try_advisory_xact_lock(85793011, 6)`).
+  If a vacancy-group merge is in progress, the row is deferred immediately (`reason = 'vacancy_index_busy'`,
+  `next_attempt_at = now + 1 min`) and nothing is sent; otherwise the lock is held through the
+  final eligibility check and receipt commit so concurrent merges wait or defer until the receipt
+  is committed.
 
 * For live email, the message is built and serialised to bytes (`message.as_bytes(policy=SMTP)`),
   the SMTP connection is opened and authenticated via one `server.auth()` attempt (`PLAIN`
@@ -284,11 +294,15 @@ advisory lock → settings row → ledger rows → `job_applications` rows):
   the vacancy group (tagged with `claim_token`) synchronously before `DATA`. Form rows never enter
   `sending` and never set `send_attempted = true` because v1 never submits forms; resolving a
   `form_ready` row as `sent` writes the same per-job receipts in the same transaction.
-* **Profile deletion disables auto-apply:** deleting the profile sets `auto_apply_settings` to
-  `enabled = false, mode = 'dry_run'` in the same transaction (enforced in both the profile
-  deletion path and an `AFTER DELETE ON user_profiles` trigger), while keeping
-  `auto_apply_send_receipts` and `auto_apply_notified_jobs` intact. The user re-enables auto-apply
-  explicitly on a replacement profile.
+* **Profile deletion disables auto-apply, and cleanup keeps receipted jobs:** deleting the profile
+  sets `auto_apply_settings` to `enabled = false, mode = 'dry_run'` in the same transaction
+  (enforced in both the profile deletion path and an `AFTER DELETE ON user_profiles` trigger), while
+  keeping `auto_apply_send_receipts` and `auto_apply_notified_jobs` intact. Background closed-job
+  cleanup (`app/cleanup.py`) also excludes every job referenced by `auto_apply_send_receipts.job_id`
+  or `auto_apply_notified_jobs.job_id`, preserving their `job_vacancy_groups` and
+  `job_vacancy_identities` rows so re-ingested copies of the same listing stay ineligible even
+  after profile deletion and pruning. The user re-enables auto-apply explicitly on a replacement
+  profile.
 
 ## Ledger, receipts, ownership lease, and `send_attempted`
 

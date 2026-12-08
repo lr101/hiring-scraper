@@ -157,14 +157,19 @@ Apply Prep on the job page is separate). It is disabled and in `dry_run` mode by
   and `auto_apply_send_receipts` records one profile-independent receipt per `job_id` in the
   vacancy group (tagged with `claim_token`) in the same authorising commit (and when a `form_ready`
   row is marked `sent`) so never-apply-twice survives profile replacement and vacancy-group merges
-  (squashed migration `0054_auto_apply`); deleting the profile also resets `auto_apply_settings` to
+  (squashed migration `0054_auto_apply`); closed-job cleanup (`app/cleanup.py`) never removes a job
+  referenced by `auto_apply_send_receipts.job_id` or `auto_apply_notified_jobs.job_id`, preserving
+  their vacancy identity rows across profile replacement and pruning; deleting the profile also
+  resets `auto_apply_settings` to
   `enabled = false, mode = 'dry_run'` in the same transaction while preserving receipts and
   reservations. Live mode requires the server env gate `RADIUS_AUTO_APPLY_LIVE=1` (otherwise
   `PUT mode='live'` returns 409 and the worker leaves live rows untouched). Radius never opens
   employer pages or submits web forms in v1: before every live email SMTP send (using a single
   `server.auth()` attempt with `PLAIN` preferred over `LOGIN`, never `SMTP.login()`), the worker
-  follows the lock order (`auto_apply_authorise` advisory lock `(85793011, 12)` → settings → ledger
-  rows → `job_applications` rows), re-verifies settings, eligibility via the unified
+  follows the lock order (`auto_apply_authorise` advisory lock `(85793011, 12)` → non-blocking
+  `vacancy_identity_writer` advisory lock `(85793011, 6)` — deferring `vacancy_index_busy` for 1
+  minute if busy, otherwise held until receipt commit — → settings → ledger rows →
+  `job_applications` rows), re-verifies settings, eligibility via the unified
   `resolve_channel` (deferring live email with `sheet_stale` and `next_attempt_at = now + 15 min`
   when a configured sheet has never succeeded, failed its latest import, or is older than
   `max(2 × interval, 6 h)`, while keeping the last good rows in effect), reservation

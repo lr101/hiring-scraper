@@ -1330,6 +1330,8 @@ class ApplicationEmail(Base):
     evidence_quote: Mapped[str | None] = mapped_column(String(300), nullable=True)
     # Round 6 (7): the model returned a quote that failed validation; it was not stored.
     model_quote_invalid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    # Round 21 (item 3): closed no-effect reason recorded at ingest/rematch/retry so no-effect mails never act.
+    no_effect_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # D3: the exact DSN tuple, kept to revalidate a bounce under the ledger lock.
     dsn_original_message_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
     dsn_failed_recipients: Mapped[list[str]] = mapped_column(
