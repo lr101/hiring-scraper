@@ -200,13 +200,15 @@ Apply Prep on the job page is separate). It is disabled and in `dry_run` mode by
   (`RADIUS_APPLY_IMAP_*`, user/password defaulting to SMTP) and category-only IMAP errors. Polling is
   bounded (50 messages/cycle, 60 s budget, 5 MB `too_large` header-only quarantine, 200 MIME parts,
   `unparseable` quarantine so cursors pass permanent parse failures while stopping at transient fetch
-  failures), persists `(folder, uidvalidity, last_uid)` together only on success, and identifies a
-  message by `(folder, uidvalidity, uid)` within one mailbox generation and, across a `UIDVALIDITY`
-  change, only by an equal SHA-256 of the complete raw message (`raw_sha256`) for UIDs up to the
-  persisted rescan boundary (`rescan_boundary_uid`; rescanned mail that does not merge is review-only,
+  failures), persists `(account_id, folder, uidvalidity, last_uid)` together only on success (the
+  account id is a hash of host, port and username; another account starts a fresh cursor), and
+  identifies a message by `(account_id, folder, uidvalidity, uid)` within one mailbox generation and,
+  across a `UIDVALIDITY` change, only by an equal SHA-256 of the complete raw message (`raw_sha256`,
+  never across accounts) for UIDs up to the persisted rescan boundary (`rescan_boundary_uid`; rescanned mail that does not merge is review-only,
   `rescan_unverified`, and later UIDs never merge; the generation, boundary and `SEARCH SINCE` date
-  are committed before any message is fetched, and one poll runs at a time under the session-level
-  try-lock `(85793011, 15)`, skipping as `poll_busy` otherwise), while flagging a repeated `Message-ID` for review. Attachments, forwarded `message/rfc822`/`message/global`, `text/rfc822-headers`,
+  are committed before any message is fetched, the date filter applies only up to the boundary, and
+  one poll runs at a time under the session-level try-lock `(85793011, 15)` on its own unpooled
+  connection, skipping as `poll_busy` otherwise), while flagging a repeated `Message-ID` for review. Attachments, forwarded `message/rfc822`/`message/global`, `text/rfc822-headers`,
   and non-first `multipart/report` subtrees are never read into text; snippets come only from the first
   top-level text part and are cleared after 180 days by `app/cleanup.py`. Automatic effects run only on
   strong identity (exact 5.x.x failed DSN matching original `Message-ID` + `Final-Recipient`, unique

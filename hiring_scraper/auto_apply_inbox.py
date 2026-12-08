@@ -467,6 +467,9 @@ class ImapPollBatch:
     # Round 27 (item 3): the ``SEARCH SINCE`` date of a pending rescan or initial scan. It is stored
     # on the cursor and reused for every poll until the scan is done, never recomputed from now.
     rescan_since: date | None = None
+    # Round 28 (item 2): the pending boundary belongs to the first scan of this account (first-poll
+    # rules: rows below it never merge and are not review-only).
+    initial_scan: bool = False
 
 
 @dataclass(frozen=True)
@@ -525,6 +528,8 @@ class ParsedEmail:
     in_reply_to_ids: tuple[str, ...] = ()
     # Round 19 (item 7): exact single Message-ID header value (<id>), or None if missing/multiple/extra text.
     exact_message_id: str | None = None
+    # Round 28 (item 4): ``imap_account_id`` of the mailbox the message was fetched from.
+    account_id: str | None = None
 
 
 # --- IMAP env configuration & error categories (never logged or returned) ---------
@@ -568,6 +573,16 @@ def imap_config() -> ImapConfig | None:
     # Round 5 (5.7): the folder name goes through the same sanitiser as every stored string.
     folder = clean_persisted_text((os.environ.get('RADIUS_APPLY_IMAP_FOLDER') or 'INBOX').strip())[:255] or 'INBOX'
     return ImapConfig(host=host, port=port, user=user, password=password, folder=folder)
+
+
+def imap_account_id(cfg: ImapConfig) -> str:
+    """Round 28 (item 4): an opaque id of the IMAP account (host, port and username).
+
+    ``sha256(lower(host) + ':' + port + ':' + lower(username))``, first 32 hex characters. The cursor
+    and the delivery key are scoped to it; the username itself is never stored, logged or returned.
+    """
+    material = f'{cfg.host.lower()}:{int(cfg.port)}:{cfg.user.lower()}'
+    return hashlib.sha256(material.encode('utf-8')).hexdigest()[:32]
 
 
 def own_application_addresses() -> frozenset[str]:
@@ -879,24 +894,27 @@ def fetch_new_emails(
     refetch_uids: Iterable[int] = (),
     saved_rescan_boundary_uid: int | None = None,
     saved_rescan_since: date | None = None,
-    on_generation: Callable[[str, int, int | None, date], None] | None = None,
+    saved_initial_scan: bool = False,
+    on_generation: Callable[[str, int, int | None, date | None, bool], None] | None = None,
 ) -> ImapPollBatch:
     """Poll the mailbox read-only using EXAMINE + RFC822.SIZE + BODY.PEEK[] only.
 
-    - Resumes incrementally from ``saved_last_uid + 1`` only when folder and
-      UIDVALIDITY both match.
-    - Rescans the last 30 days when folder or UIDVALIDITY is new or changed.
-    - Round 26: when a saved generation (``saved_uidvalidity``) differs from the current one (a new
-      UIDVALIDITY or folder), records ``rescan_boundary_uid``: ``UIDNEXT - 1``, or the highest UID of
+    - Resumes from ``saved_last_uid`` only when folder and UIDVALIDITY both match.
+    - Round 26 + round 28 (item 2): when the generation is new (a first scan, or a new UIDVALIDITY or
+      folder), records ``rescan_boundary_uid``: ``UIDNEXT - 1``, or the highest UID of
       ``UID SEARCH ALL`` when the server sends no ``UIDNEXT``. Otherwise the saved boundary is kept.
-      When every searched UID was fetched, ``last_uid`` covers the whole boundary.
-    - Round 27: a scan from UID 0 (a first poll, a new generation, or a cursor still at 0) searches
-      ``SINCE saved_rescan_since`` when the generation is unchanged and a date is saved; otherwise it
-      takes today minus 30 days. Before that ``SEARCH`` (so before any message is fetched)
-      ``on_generation(folder, uidvalidity, rescan_boundary_uid, rescan_since)`` is called whenever the
-      generation is new or the date was just computed, so the caller can store them with a resume UID
-      of 0. If it fails, the poll fails (``other``) before any message is read; if it raises
-      ``ImapPollCancelled``, that propagates unchanged and nothing is fetched.
+      ``initial_scan`` is True when there was no saved generation (first-poll rules, no merging).
+    - Round 28 (item 2): while the cursor is below the boundary, UIDs up to it are searched with
+      ``UID 1:<boundary> SINCE <rescan_since>``; UIDs above ``max(boundary, cursor)`` are searched with
+      ``UID <n>:*`` and no date filter. The union is sorted by UID and paged. Once every rescan UID was
+      read, ``last_uid`` covers the whole boundary.
+    - Round 27: the ``SINCE`` date is fixed when the scan starts and reused by every retry. Before any
+      ``SEARCH`` (so before any message is fetched) ``on_generation(folder, uidvalidity,
+      rescan_boundary_uid, rescan_since, initial_scan)`` is called whenever the generation is new or the
+      date was just computed, so the caller can store them with a resume UID of 0. If it fails, the
+      poll fails (``other``) before any message is read; if it raises ``ImapPollCancelled``, that
+      propagates unchanged and nothing is fetched.
+    - Round 28 (item 1): every early exit of the fetch loop (deadline included) sets ``partial_error``.
     - G1: A server that reports no UIDVALIDITY fails the poll (``protocol_error``).
     - G2: Checks ``RFC822.SIZE`` before the body; unknown size or > 5 MB is quarantined with
       headers only, and the body fetch is a partial fetch capped at 5 MB.
@@ -960,12 +978,14 @@ def fetch_new_emails(
         same_generation = (
             same_folder and saved_uidvalidity is not None and saved_uidvalidity == current_uidvalidity
         )
-        incremental = same_generation and saved_last_uid > 0
+        cursor = max(0, int(saved_last_uid)) if same_generation else 0
 
-        # Round 26 (item 1): a change from a known generation starts a rescan up to the highest UID
-        # that exists now; later deliveries get higher UIDs and are new mail.
+        # Round 26 (item 1) + round 28 (item 2): a new generation, and the first scan ever (no saved
+        # generation), records the highest UID that exists now; later deliveries get higher UIDs.
         rescan_boundary_uid = saved_rescan_boundary_uid if same_generation else None
-        if saved_uidvalidity is not None and not same_generation:
+        rescan_since = saved_rescan_since if same_generation else None
+        initial_scan = bool(saved_initial_scan) if same_generation else saved_uidvalidity is None
+        if not same_generation:
             uidnext = _parse_uidnext(conn)
             if uidnext is not None:
                 rescan_boundary_uid = max(0, uidnext - 1)
@@ -978,51 +998,57 @@ def fetch_new_emails(
                 if status != 'OK':
                     raise ImapPollError('protocol_error')
                 rescan_boundary_uid = max(_parse_uid_list(all_data), default=0)
+        rescan_pending = rescan_boundary_uid is not None and cursor < rescan_boundary_uid
 
-        # Round 27 (items 1, 3): the SINCE date is fixed when a scan from UID 0 starts and reused by
-        # every retry of it; a new generation and its boundary are stored before any message is read.
-        rescan_since = saved_rescan_since if same_generation else None
-        if not incremental:
-            since_is_new = rescan_since is None
-            if rescan_since is None:
-                rescan_since = (current_time - timedelta(days=IMAP_RESCAN_DAYS)).date()
-            if on_generation is not None and (since_is_new or not same_generation):
-                try:
-                    on_generation(cfg.folder, current_uidvalidity, rescan_boundary_uid, rescan_since)
-                except ImapPollCancelled:
-                    raise
-                except Exception:  # noqa: BLE001 - never fetch a message the cursor cannot account for
-                    raise ImapPollError('other') from None
+        # Round 27 (items 1, 3): the SINCE date is fixed when a scan starts and reused by every retry
+        # of it; a new generation and its boundary are stored before any message is read.
+        since_is_new = False
+        if rescan_pending and rescan_since is None:
+            rescan_since = (current_time - timedelta(days=IMAP_RESCAN_DAYS)).date()
+            since_is_new = True
+        if on_generation is not None and (since_is_new or not same_generation):
+            try:
+                on_generation(cfg.folder, current_uidvalidity, rescan_boundary_uid, rescan_since, initial_scan)
+            except ImapPollCancelled:
+                raise
+            except Exception:  # noqa: BLE001 - never fetch a message the cursor cannot account for
+                raise ImapPollError('other') from None
 
-        before_command(conn)
-        try:
-            if incremental:
-                status, search_data = conn.uid('SEARCH', None, f'UID {saved_last_uid + 1}:*')
-                rescanned = False
-            else:
-                status, search_data = conn.uid('SEARCH', None, 'SINCE', _imap_since_date(rescan_since))
-                rescanned = True
-        except Exception as error:
-            raise ImapPollError(classify_imap_error(error, phase='protocol')) from None
+        def search(*criteria: str) -> list[int]:
+            before_command(conn)
+            try:
+                status, search_data = conn.uid('SEARCH', None, *criteria)
+            except Exception as error:
+                raise ImapPollError(classify_imap_error(error, phase='protocol')) from None
+            if status != 'OK':
+                raise ImapPollError('protocol_error')
+            return _parse_uid_list(search_data)
 
-        if status != 'OK':
-            raise ImapPollError('protocol_error')
+        # Round 28 (item 2): the date filter applies only through the boundary. UIDs above it (and
+        # above the cursor) are new deliveries and are always read, whatever their date.
+        rescan_uids: list[int] = []
+        if rescan_pending:
+            rescan_uids = [
+                u for u in search(f'UID 1:{rescan_boundary_uid}', 'SINCE', _imap_since_date(rescan_since))
+                if cursor < u <= rescan_boundary_uid
+            ]
+        new_after = max(rescan_boundary_uid or 0, cursor)
+        # RFC 3501: UID n:* always includes the highest UID even when < n.
+        new_uids = [u for u in search(f'UID {new_after + 1}:*') if u > new_after]
+        rescanned = rescan_pending
 
-        uids = _parse_uid_list(search_data)
-        if incremental:
-            # RFC 3501: UID n:* always includes the highest UID even when < n.
-            uids = [u for u in uids if u > saved_last_uid]
-        searched_all = True
+        uids = sorted(set(rescan_uids) | set(new_uids))
         if max_messages > 0 and len(uids) > max_messages:
             uids = uids[:max_messages]
-            searched_all = False
 
         messages: list[FetchedRawEmail] = []
-        highest_uid = saved_last_uid if incremental else 0
+        highest_uid = cursor
         partial_error: str | None = None
 
+        # Round 28 (item 1): every early exit is partial, so a pending scan keeps its SINCE date.
         for uid in uids:
             if remaining() <= 0:
+                partial_error = 'timeout'
                 break
             _set_socket_timeout(conn, remaining())
 
@@ -1038,6 +1064,7 @@ def fetch_new_emails(
             size_bytes, internal_date = _parse_size_and_internaldate(s_data)
 
             if remaining() <= 0:
+                partial_error = 'timeout'
                 break
             _set_socket_timeout(conn, remaining())
             fetched, error_category = _fetch_body_capped(
@@ -1051,14 +1078,10 @@ def fetch_new_emails(
             if uid > highest_uid:
                 highest_uid = uid
 
-        # Round 26 (item 4): every searched UID was read, so the rescan covered its whole boundary
+        # Round 26 (item 4): every rescan UID was read, so the rescan covered its whole boundary
         # (UIDs at or below it that the search did not return are skipped like any rescan).
-        if (
-            rescan_boundary_uid is not None
-            and partial_error is None
-            and searched_all
-            and len(messages) == len(uids)
-        ):
+        fetched_uids = {msg.uid for msg in messages}
+        if rescan_pending and partial_error is None and fetched_uids.issuperset(rescan_uids):
             highest_uid = max(highest_uid, rescan_boundary_uid)
 
         refetched: list[FetchedRawEmail] = []
@@ -1101,6 +1124,7 @@ def fetch_new_emails(
             refetched=tuple(refetched),
             rescan_boundary_uid=rescan_boundary_uid,
             rescan_since=rescan_since,
+            initial_scan=initial_scan,
         )
     finally:
         try:

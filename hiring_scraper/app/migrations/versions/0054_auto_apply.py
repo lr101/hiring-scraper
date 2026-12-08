@@ -204,6 +204,8 @@ def upgrade() -> None:
     op.create_table(
         'auto_apply_inbox_state',
         sa.Column('id', sa.Integer(), primary_key=True),
+        # Round 28: the IMAP account the cursor belongs to (a hash, never the username).
+        sa.Column('account_id', sa.String(32), nullable=True),
         sa.Column('folder', sa.String(255), nullable=False, server_default=sa.text("'INBOX'")),
         sa.Column('uidvalidity', sa.BigInteger(), nullable=True),
         sa.Column('last_uid', sa.BigInteger(), nullable=False, server_default=sa.text('0')),
@@ -211,6 +213,8 @@ def upgrade() -> None:
         sa.Column('rescan_boundary_uid', sa.BigInteger(), nullable=True),
         # Round 27: SEARCH SINCE date of a pending rescan or initial scan (NULL once it is done).
         sa.Column('rescan_since', sa.Date(), nullable=True),
+        # Round 28: the pending boundary belongs to the account's first scan (no merge, not review-only).
+        sa.Column('initial_scan', sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column('last_poll_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('last_attempt_at', sa.DateTime(timezone=True), nullable=True),
         sa.Column('last_error', sa.Text(), nullable=True),
@@ -222,6 +226,7 @@ def upgrade() -> None:
     op.create_table(
         'application_emails',
         sa.Column('id', sa.Integer(), primary_key=True),
+        sa.Column('account_id', sa.String(32), nullable=True),
         sa.Column('folder', sa.String(255), nullable=True),
         sa.Column('uidvalidity', sa.BigInteger(), nullable=True),
         sa.Column('uid', sa.BigInteger(), nullable=True),
@@ -284,10 +289,11 @@ def upgrade() -> None:
     )
     op.create_index('ix_application_emails_message_id', 'application_emails', ['message_id'])
     # NULLS NOT DISTINCT: a delivery without UIDVALIDITY still has one row per (folder, uid) (G5).
+    # Round 28: the delivery key is scoped to the IMAP account.
     op.create_index(
         'uq_application_emails_delivery',
         'application_emails',
-        ['folder', 'uidvalidity', 'uid'],
+        ['account_id', 'folder', 'uidvalidity', 'uid'],
         unique=True,
         postgresql_nulls_not_distinct=True,
         postgresql_where=sa.text('folder IS NOT NULL AND uid IS NOT NULL'),

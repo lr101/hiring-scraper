@@ -39,30 +39,49 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
   text and server responses are never stored or returned; a literal credential scrubber
   remains as a second layer.
 * **One poll at a time (round 27):** before it reads the cursor, a poll takes the session-level
-  `pg_try_advisory_lock(85793011, 15)` on a dedicated autocommit connection. It holds that lock
-  through IMAP I/O, ingestion, the cursor commit and the model checks (model retries included),
-  then releases it; if the unlock fails, the connection is discarded, which ends its session and
-  releases the lock. When another poll holds it, the new poll does nothing at all and returns
-  `skipped = 'poll_busy'`: no cursor read, no IMAP contact, no error recorded.
-* **Cursor (`auto_apply_inbox_state`):** persists `(folder, uidvalidity, last_uid)` together,
-  plus `rescan_boundary_uid` while a rescan after a generation change is pending (see below) and
-  `rescan_since` while a scan from UID 0 is pending. As soon as a poll has the generation (and,
-  after a change, the boundary), and before it searches or fetches any message, it commits the
-  folder, `UIDVALIDITY`, `rescan_boundary_uid`, `rescan_since` and a resume UID of 0 in a short
+  `pg_try_advisory_lock(85793011, 15)`. It holds that lock through IMAP I/O, ingestion, the cursor
+  commit and the model checks (model retries included), then releases it. When another poll holds
+  it, the new poll does nothing at all and returns `skipped = 'poll_busy'`: no cursor read, no IMAP
+  contact, no error recorded.
+* **Poll lock connection (round 28):** the lock is taken on a dedicated autocommit connection of
+  its own engine (`NullPool`, the same DSN), never on a connection from the app session pool, so
+  no pooled connection can be handed back to the app still holding the lock. The connection is
+  closed right after the unlock, which ends its database session; if the unlock fails, closing it
+  releases the lock all the same.
+* **IMAP account (round 28):** the cursor and stored mail are scoped to
+  `account_id = sha256(lower(host) + ':' + port + ':' + lower(username))`, first 32 hex
+  characters. Only this hash is stored; the username is never stored, logged or returned (neither
+  is the hash: the status API does not expose it). When the configured account differs from the
+  cursor's `account_id` (a new host, port or username), the poll starts a fresh cursor with the
+  first-scan rules below, even if the new server reports the same `UIDVALIDITY` and UIDs.
+* **Cursor (`auto_apply_inbox_state`):** persists `(account_id, folder, uidvalidity, last_uid)`
+  together, plus `rescan_boundary_uid`, `rescan_since` and `initial_scan` while a scan up to a
+  boundary is pending (see below). As soon as a poll has the generation and its boundary, and
+  before it searches or fetches any message, it commits the account, folder, `UIDVALIDITY`,
+  `rescan_boundary_uid`, `rescan_since`, `initial_scan` and a resume UID of 0 in a short
   transaction of its own (round 27), only if the cursor still has the value read at the start;
   otherwise the poll stops before fetching and keeps the newer cursor. A retry of that scan reuses the stored boundary and date and
   never recomputes them, so mail delivered after detection stays beyond the boundary.
   A server that reports no `UIDVALIDITY` fails the poll (`protocol_error`) and leaves the
   cursor alone. The poll reads the cursor at the start and writes it back only if it is still
   that value, so an overlapping poll can never move it backwards; a failed poll only records
-  `last_attempt_at` and the error category. A different `folder` or `uidvalidity` starts a
-  fresh state (30-day `SINCE` rescan). The `SINCE` date (`rescan_since`) is fixed when a scan
-  from UID 0 starts (a first poll, a generation change, or a cursor still at 0) and reused by
-  every poll until the scan is done: with a boundary, until the boundary is cleared; without one,
-  until `last_uid` leaves 0 or a poll completes. A retry after midnight therefore still searches
-  the oldest day. `last_uid` advances only past committed rows,
-  quarantines and verified duplicates: polling stops at the first transient fetch or
-  persistence failure so that UID is retried on the next cycle.
+  `last_attempt_at` and the error category. A different account, `folder` or `uidvalidity`
+  starts a fresh state with a boundary and a 30-day `SINCE` scan up to it.
+* **Searches (round 28):** while `last_uid` is below the boundary, a poll searches
+  `UID 1:<boundary> SINCE <rescan_since>` for the part up to the boundary and
+  `UID <max(boundary, last_uid) + 1>:*` with **no** date filter for everything after it. The two
+  results are joined, sorted by UID and paged (50 per poll). Mail delivered after detection is
+  therefore always read, even when its `INTERNALDATE` is old (for example a message moved into the
+  folder). Without a pending boundary a poll searches `UID <last_uid + 1>:*`. The `SINCE` date
+  (`rescan_since`) is fixed when the scan starts and reused by every poll until the boundary is
+  cleared, so a retry after midnight still searches the oldest day. `last_uid` advances only past
+  committed rows, quarantines and verified duplicates: polling stops at the first transient fetch
+  or persistence failure so that UID is retried on the next cycle.
+* **Every early stop is partial (round 28):** each early exit of the fetch loop, the deadline
+  included (after the search, after a message's metadata, or anywhere before the whole page is
+  read), records `partial_error` (`timeout` for the deadline). Such a poll is never complete: it
+  advances `last_uid` only through stored messages, keeps a pending boundary and its `SINCE`
+  date, and records the category in `last_error`.
 * **Bounds:** at most **50 messages** per cycle, and one **60 s** deadline for the whole poll.
   The deadline is checked before every IMAP command and before each message is persisted, and
   the socket timeout is set to the remaining budget (at least 5 s). `RFC822.SIZE` and
@@ -80,7 +99,7 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
 
 ## Stored message (`application_emails`), dedupe, and privacy
 
-Columns include `id, folder, uidvalidity, uid, raw_sha256, message_id, in_reply_to,
+Columns include `id, account_id, folder, uidvalidity, uid, raw_sha256, message_id, in_reply_to,
 references (text[]), from_address, from_domain, subject, received_at, snippet, kind,
 confidence, match_strength, needs_review_reason, auto_application_id, job_id,
 external_application_id, applied, previous_stage, effect_record (jsonb), focus_suppressed,
@@ -89,31 +108,36 @@ model_confidence, evidence_quote, model_quote_invalid, dsn_original_message_id, 
 updated_at`.
 
 * **Identity and dedupe (round 25):**
-  - **Within one mailbox generation** (the same folder and `UIDVALIDITY`) the UID is the
-    identity: a unique partial index on `(folder, uidvalidity, uid)` (`NULLS NOT DISTINCT`). A
-    rescan of a stored UID is a duplicate. There is no content-based merging: two deliveries with
+  - **Within one mailbox generation** (the same account, folder and `UIDVALIDITY`) the UID is the
+    identity: a unique partial index on `(account_id, folder, uidvalidity, uid)`
+    (`NULLS NOT DISTINCT`; round 28 added `account_id`). A rescan of a stored UID is a duplicate;
+    the same folder, `UIDVALIDITY` and UID in another IMAP account is another delivery. There is no content-based merging: two deliveries with
     different UIDs are always two rows, even with identical bytes.
   - **Rescan boundary (round 26):** when a poll finds that the saved generation changed (a new
     `UIDVALIDITY` or folder), it records `rescan_boundary_uid` on the cursor: the highest UID that
     existed at detection time, `UIDNEXT - 1` from the `EXAMINE` response, or the highest UID of a
-    read-only `UID SEARCH ALL` when the server sends no `UIDNEXT`. The very first poll (no saved
-    generation) sets no boundary. The boundary is kept across polls and pages until `last_uid`
-    reaches it, then cleared. The boundary is committed before any message is fetched, so a poll
-  whose first fetch fails does not lose it (round 27). A poll that read every UID its search returned (no 50-message cut,
-    no error, no deadline stop) has covered the boundary and moves `last_uid` to it; UIDs at or
-    below the boundary outside the 30-day `SINCE` window are skipped, as before. A failed poll
-    keeps the boundary as it is.
-  - **Inside the boundary (UID ≤ boundary), across generations,** a message merges with a stored
-    row only when `raw_sha256` (SHA-256 of the complete raw message bytes as fetched) is equal and
-    non-null. The stored row then takes the new folder, `UIDVALIDITY` and UID; its classification,
+    read-only `UID SEARCH ALL` when the server sends no `UIDNEXT`. Round 28: the first scan of an
+    account (no saved generation, or an account change) records a boundary the same way, with
+    `initial_scan = true`, so the same date split applies. Rows of a first scan follow the
+    first-poll rules: they never merge and are not review-only. The boundary is kept across polls
+    and pages until `last_uid` reaches it, then cleared (with `rescan_since` and `initial_scan`).
+    The boundary is committed before any message is fetched, so a poll whose first fetch fails
+    does not lose it (round 27). A poll that read every UID of the search up to the boundary
+    (no 50-message cut before it, no error, no deadline stop) has covered the boundary and moves
+    `last_uid` to it; UIDs at or below the boundary outside the 30-day `SINCE` window are skipped,
+    as before. A failed poll keeps the boundary as it is.
+  - **Inside the boundary (UID ≤ boundary) of a generation change, across generations,** a message
+    merges with a stored row only when `raw_sha256` (SHA-256 of the complete raw message bytes as
+    fetched) is equal and non-null and the stored row belongs to the same `account_id` (merges never
+    cross accounts). The stored row then takes the new folder, `UIDVALIDITY` and UID; its classification,
     effects and review state stay untouched, and there is no new effect. Each stored row is
     re-keyed at most once per generation, so two identical copies stay two rows. A rescanned
     message that does not merge may still be a stored message whose copy was rewritten (a missing
     or changed `Message-ID`, re-encoded headers), so it is stored **review-only**:
     `needs_review_reason = 'rescan_unverified'`, no automatic Journey or ledger effect, and no
     model check queued. The applicant can still assign, reclassify or confirm it from the inbox.
-  - **Beyond the boundary (UID > boundary), or with no boundary,** a message is a new delivery: it
-    never merges, not even with identical bytes, and goes through the normal effect pipeline.
+  - **Beyond the boundary (UID > boundary), within a first scan, or with no boundary,** a message
+    is a new delivery: it never merges, not even with identical bytes, and goes through the normal effect pipeline.
   - Truncated, oversized, size-unknown and unparseable messages store `raw_sha256 = NULL`. They are
     never merged, so the same UID can appear once per generation.
   - `message_id` has a plain (non-unique) index. A new row whose `Message-ID` is already stored is
@@ -298,7 +322,7 @@ any calendar summary; it is never stored. The model answers
 * **Model unavailable and retry re-verification:** when the model is unavailable (not connected,
   quota, error, timeout, malformed answer), nothing is applied. The mail stays `pending_model` and
   is retried at +1 h, +6 h and +23 h after it arrived, by re-reading it from IMAP by UID (same
-  folder and `UIDVALIDITY` only). Under the inbox lock right before each retry's model call (and
+  account, folder and `UIDVALIDITY` only; a mail of another account uses up a retry instead). Under the inbox lock right before each retry's model call (and
   again inside `apply_model_verdict`), `no_effect_reason()` is re-applied first (if any no-effect
   signal applies — auto-replies, bulk mail, out-of-office, calendar `METHOD:CANCEL`, or own From —
   no model call is made, `model_status` is cleared, `kind` stays `other`, and no Journey stage is

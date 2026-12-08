@@ -1223,6 +1223,8 @@ class AutoApplyInboxState(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    # Round 28 (item 4): ``imap_account_id`` the cursor belongs to; another account starts a fresh cursor.
+    account_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     folder: Mapped[str] = mapped_column(String(255), nullable=False, default='INBOX', server_default=text("'INBOX'"))
     uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_uid: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text('0'))
@@ -1232,6 +1234,9 @@ class AutoApplyInboxState(Base):
     # Round 27: the SEARCH SINCE date of a pending rescan or initial scan, fixed when the scan starts and
     # reused by every retry; cleared with the boundary (or, without one, once the initial scan is done).
     rescan_since: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # Round 28 (item 2): the pending boundary is the first scan of this account (first-poll rules: no
+    # merge, not review-only) rather than a generation change. Cleared with the boundary.
+    initial_scan: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text('false'))
     last_poll_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -1261,7 +1266,7 @@ class ApplicationEmail(Base):
         Index('ix_application_emails_message_id', 'message_id'),
         Index(
             'uq_application_emails_delivery',
-            'folder', 'uidvalidity', 'uid',
+            'account_id', 'folder', 'uidvalidity', 'uid',
             unique=True,
             postgresql_nulls_not_distinct=True,
             postgresql_where=text('folder IS NOT NULL AND uid IS NOT NULL'),
@@ -1293,6 +1298,8 @@ class ApplicationEmail(Base):
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    # Round 28 (item 4): ``imap_account_id`` of the mailbox; part of the delivery key.
+    account_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     folder: Mapped[str | None] = mapped_column(String(255), nullable=True)
     uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)

@@ -873,6 +873,13 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 'ix_application_emails_active_kind',
                 'ix_application_emails_snippet_cleanup',
             }.issubset(idx_names('application_emails')))
+            # Round 28 (item 4): the cursor and the delivery key are scoped to the IMAP account.
+            self.assertTrue({'account_id', 'initial_scan'}.issubset(cols('auto_apply_inbox_state')))
+            self.assertIn('account_id', cols('application_emails'))
+            self.assertIn(
+                '(account_id, folder, uidvalidity, uid) NULLS NOT DISTINCT',
+                idx_def('uq_application_emails_delivery') or '',
+            )
             self.assertIsNotNone(idx_def('ix_external_applications_url_key'))
             self.assertIsNotNone(idx_def('uq_application_momentum_sheet_row'))
 
