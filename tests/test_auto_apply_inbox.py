@@ -173,8 +173,11 @@ class FakeReadOnlyImap:
         internaldates_by_uid: dict[int, str] | None = None,
         fail_fetch_uids: dict[int, Exception | str] | None = None,
         headers_by_uid: dict[int, bytes] | None = None,
+        uidnext: int | None = None,
     ) -> None:
         self.uidvalidity = uidvalidity
+        # Round 26: the EXAMINE response's UIDNEXT code; None means the server sends none.
+        self.uidnext = uidnext
         self.messages_by_uid = dict(messages_by_uid)
         self.sizes_by_uid = dict(sizes_by_uid or {})
         self.internaldates_by_uid = dict(internaldates_by_uid or {})
@@ -196,6 +199,8 @@ class FakeReadOnlyImap:
     def response(self, code: str):
         if code == 'UIDVALIDITY':
             return ('UIDVALIDITY', [str(self.uidvalidity).encode('ascii')])
+        if code == 'UIDNEXT' and self.uidnext is not None:
+            return ('UIDNEXT', [str(self.uidnext).encode('ascii')])
         return (code, [None])
 
     def status(self, mailbox: str, names: str):
@@ -1599,6 +1604,15 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
 
     def tearDown(self):
         self.engine.dispose()
+
+    def _fresh_mailbox_cursor(self) -> None:
+        """Start the next poll on a separate test mailbox with a fresh cursor.
+
+        Round 26: a UIDVALIDITY change from a saved cursor is a rescan (review-only rows), so a test that
+        only wants a second, independent mailbox resets the cursor instead.
+        """
+        with self.factory.begin() as session:
+            session.execute(AutoApplyInboxState.__table__.delete())
 
     def _ingest(self, session, parsed_emails, **kwargs):
         """Ingest like a poll does: store, then run the (mocked) model check for pending mails.
@@ -4344,6 +4358,7 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             message_id='<r8-1-race@mossbrook.invalid>',
         )
         imap_c = FakeReadOnlyImap(uidvalidity=4083, messages_by_uid={1: mail_c})
+        self._fresh_mailbox_cursor()
         self.model_impl = lambda _p, _s: (_ for _ in ()).throw(RuntimeError('offline'))
         with patch.dict(os.environ, env, clear=True):
             auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap_c, now=t0)
@@ -4654,6 +4669,7 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             in_reply_to='<sent-hazelwood@fictional-mailbox.invalid>',
         )
         imap_d = FakeReadOnlyImap(uidvalidity=4092, messages_by_uid={1: mail_d})
+        self._fresh_mailbox_cursor()
         self.model_impl = lambda _p, _s: (_ for _ in ()).throw(RuntimeError('offline'))
         with patch.dict(os.environ, self._R4_ENV, clear=True):
             auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap_d, now=t0)
@@ -6264,9 +6280,11 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
                     self._r25_clear()
                     first = parse_email_bytes(first_raw, uid=1, uidvalidity=first_uv, folder='INBOX')
                     second = parse_email_bytes(second_raw, uid=2, uidvalidity=second_uv, folder='INBOX')
+                    # After a UIDVALIDITY change the second message is a rescan (round 26 boundary).
+                    boundary = 2 if second_uv != first_uv else None
                     with self.factory.begin() as session:
                         self.assertEqual(len(self._ingest(session, [first])), 1)
-                        self.assertEqual(len(self._ingest(session, [second])), 1)
+                        self.assertEqual(len(self._ingest(session, [second], rescan_boundary_uid=boundary)), 1)
                     # The first row keeps its delivery key; the second is a row of its own.
                     self.assertEqual(self._r25_keys(), [(first_uv, 1), (second_uv, 2)])
 
@@ -6288,7 +6306,7 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             self.assertEqual(self._ingest(session, [
                 parse_email_bytes(raw, uid=11, uidvalidity=2551, folder='INBOX'),
                 parse_email_bytes(raw, uid=12, uidvalidity=2551, folder='INBOX'),
-            ]), [])
+            ], rescan_boundary_uid=12), [])
         self.assertEqual(self._r25_keys(), [(2551, 11), (2551, 12)])
 
     def test_r25_uidvalidity_change_with_identical_raw_bytes_merges(self):
@@ -6310,7 +6328,7 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
         rescan = parse_email_bytes(raw, uid=41, uidvalidity=2601, folder='INBOX')
         self.assertEqual(rescan.raw_sha256, original.raw_sha256)
         with self.factory.begin() as session:
-            self.assertEqual(self._ingest(session, [rescan]), [])
+            self.assertEqual(self._ingest(session, [rescan], rescan_boundary_uid=41), [])
         with self.factory() as session:
             self.assertEqual(session.scalar(select(func.count(ApplicationEmail.id))), 1)
             merged = session.get(ApplicationEmail, row_id)
@@ -6327,9 +6345,10 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
         self.assertEqual((rescan.subject, rescan.message_id), (original.subject, original.message_id))
         with self.factory.begin() as session:
             self._ingest(session, [original])
-            stored = self._ingest(session, [rescan])
+            stored = self._ingest(session, [rescan], rescan_boundary_uid=6)
             self.assertEqual(len(stored), 1)
-            self.assertEqual(stored[0].needs_review_reason, 'duplicate_message_id')
+            # Round 26: a rescan that does not merge is review-only.
+            self.assertEqual(stored[0].needs_review_reason, 'rescan_unverified')
         self.assertEqual(self._r25_keys(), [(2700, 5), (2701, 6)])
         self.assertNotEqual(rescan.raw_sha256, original.raw_sha256)
 
@@ -6349,12 +6368,201 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
         with self.factory.begin() as session:
             self._ingest(session, [parse_email_bytes(raw, uid=7, uidvalidity=2800, folder='INBOX')])
             # A truncated fetch of the same message in a new generation is a new row.
-            cut = self._ingest(session, [truncated(7, 2801)])
+            cut = self._ingest(session, [truncated(7, 2801)], rescan_boundary_uid=7)
             self.assertEqual(len(cut), 1)
             self.assertIsNone(cut[0].raw_sha256)
             # Two truncated fetches never merge with each other either.
-            self.assertEqual(len(self._ingest(session, [truncated(7, 2802)])), 1)
+            self.assertEqual(len(self._ingest(session, [truncated(7, 2802)], rescan_boundary_uid=7)), 1)
         self.assertEqual(self._r25_keys(), [(2800, 7), (2801, 7), (2802, 7)])
+
+    # --- Round 26: rescan boundary after a mailbox generation change ----------------------------
+
+    _R26_REJECTION = 'Leider können wir Ihre Bewerbung nicht weiter berücksichtigen.'
+
+    def _r26_env(self, *, authserv: bool, folder: str = 'INBOX') -> dict[str, str]:
+        env = {**self._R4_ENV, 'RADIUS_APPLY_IMAP_FOLDER': folder}
+        if authserv:
+            env['RADIUS_APPLY_IMAP_AUTHSERV_ID'] = 'mx.fictional-mailbox.invalid'
+        return env
+
+    def _r26_poll(self, imap, env, *, now, max_messages=50):
+        with patch.dict(os.environ, env, clear=True):
+            return auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory, imap_factory=lambda _c: imap, now=now, max_messages=max_messages,
+            )
+
+    def _r26_state(self):
+        with self.factory() as session:
+            st = session.get(AutoApplyInboxState, 1)
+            return st.folder, st.uidvalidity, st.last_uid, st.rescan_boundary_uid
+
+    def _r26_filler(self, slug: str) -> bytes:
+        return _build_eml(
+            from_addr=f'news@{slug}-letters.invalid', subject='Weekly digest', body_text='Nothing to see here.',
+            message_id=f'<r26-filler-{slug}@{slug}-letters.invalid>',
+        )
+
+    def test_r26_sol_rescan_of_a_rewritten_rejection_is_review_only(self):
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        cases = []
+        for id_change in ('missing', 'rewritten'):
+            for authserv in (True, False):
+                for change in ('uidvalidity', 'folder'):
+                    for page in ('first', 'second'):
+                        cases.append((id_change, authserv, change, page))
+        for index, (id_change, authserv, change, page) in enumerate(cases):
+            slug = f'rescan{index}'
+            with self.subTest(message_id=id_change, authserv=authserv, change=change, page=page):
+                with self.factory.begin() as session:
+                    job_id, _ledger_id = self._r4_sent_job(session, slug)
+                self._fresh_mailbox_cursor()
+                original = _build_eml(
+                    from_addr=f'talent@{slug}.invalid', subject='Re: Ihre Bewerbung', body_text=self._R26_REJECTION,
+                    message_id=f'<r26-reply-{slug}@{slug}.invalid>',
+                    in_reply_to=f'<sent-{slug}@fictional-mailbox.invalid>',
+                )
+                uidvalidity = 5000 + index * 2
+                self.model_impl = rule_echo_model
+                self._r26_poll(
+                    FakeReadOnlyImap(uidvalidity=uidvalidity, messages_by_uid={1: original}),
+                    self._r26_env(authserv=authserv), now=t0,
+                )
+                with self.factory.begin() as session:
+                    row = session.scalar(select(ApplicationEmail).where(ApplicationEmail.uidvalidity == uidvalidity))
+                    self.assertTrue(row.applied)
+                    self.assertEqual(self._stage(session, job_id), 'rejected')
+                    original_id = row.id
+                    # The applicant moves the Journey back.
+                    session.scalar(select(JobApplication).where(JobApplication.job_id == job_id)).status = (
+                        'automated_application'
+                    )
+
+                if id_change == 'missing':
+                    copy = b'\n'.join(
+                        line for line in original.split(b'\n') if not line.lower().startswith(b'message-id:')
+                    )
+                else:
+                    copy = original.replace(
+                        f'<r26-reply-{slug}@'.encode(), f'<r26-rewritten-{slug}@'.encode(),
+                    )
+                self.assertNotEqual(copy, original)
+                if change == 'uidvalidity':
+                    new_uidvalidity, env = uidvalidity + 1, self._r26_env(authserv=authserv)
+                else:
+                    new_uidvalidity, env = uidvalidity, self._r26_env(authserv=authserv, folder='Archive')
+                messages = {7: copy} if page == 'first' else {6: self._r26_filler(slug), 7: copy}
+                imap = FakeReadOnlyImap(uidvalidity=new_uidvalidity, messages_by_uid=messages)
+                self.model_calls.clear()
+                self._r26_poll(imap, env, now=t0 + timedelta(hours=1), max_messages=1)
+                if page == 'second':
+                    self.assertEqual(self._r26_state()[2:], (6, 7))
+                    self._r26_poll(imap, env, now=t0 + timedelta(hours=2), max_messages=1)
+
+                self.assertEqual(self.model_calls, [])
+                self.assertIsNone(self._r26_state()[3])
+                with self.factory() as session:
+                    self.assertEqual(self._stage(session, job_id), 'automated_application')
+                    rescanned = session.scalar(select(ApplicationEmail).where(
+                        ApplicationEmail.uidvalidity == new_uidvalidity, ApplicationEmail.uid == 7,
+                        ApplicationEmail.folder == env['RADIUS_APPLY_IMAP_FOLDER'],
+                    ))
+                    self.assertIsNotNone(rescanned)
+                    self.assertNotEqual(rescanned.id, original_id)
+                    self.assertEqual(rescanned.needs_review_reason, 'rescan_unverified')
+                    self.assertFalse(rescanned.applied)
+                    self.assertIsNone(rescanned.effect_record)
+                    self.assertIsNone(rescanned.model_status)
+                    listed = auto_apply_inbox.list_inbox_emails(session, filter_name='needs_review')
+                    self.assertIn(rescanned.id, [item['id'] for item in listed['items']])
+
+                # The applicant can still confirm it manually.
+                with self.factory.begin() as session:
+                    auto_apply_inbox.update_inbox_email(session, rescanned.id, confirm=True)
+                with self.factory() as session:
+                    self.assertEqual(self._stage(session, job_id), 'rejected')
+
+    def test_r26_identical_delivery_after_the_rescan_is_a_new_row(self):
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        with self.factory.begin() as session:
+            job_id, _ledger_id = self._r4_sent_job(session, 'aftermath')
+        raw = _build_eml(
+            from_addr='talent@aftermath.invalid', subject='Re: Ihre Bewerbung', body_text=self._R26_REJECTION,
+            message_id='<r26-twin@aftermath.invalid>', in_reply_to='<sent-aftermath@fictional-mailbox.invalid>',
+        )
+        env = self._r26_env(authserv=True)
+        self._r26_poll(FakeReadOnlyImap(uidvalidity=5600, messages_by_uid={1: raw}), env, now=t0)
+        with self.factory.begin() as session:
+            old = session.scalars(select(ApplicationEmail)).one()
+            old_id = old.id
+            self.assertTrue(old.applied)
+            session.scalar(select(JobApplication).where(JobApplication.job_id == job_id)).status = (
+                'automated_application'
+            )
+
+        # The new generation no longer holds the message; the rescan covers its boundary at once.
+        imap = FakeReadOnlyImap(uidvalidity=5601, messages_by_uid={4: self._r26_filler('aftermath')}, uidnext=7)
+        self._r26_poll(imap, env, now=t0 + timedelta(hours=1))
+        self.assertEqual(self._r26_state(), ('INBOX', 5601, 6, None))
+
+        # A byte-identical copy delivered after the rescan is new mail: a row of its own, normal effects.
+        imap.messages_by_uid[7] = raw
+        self._r26_poll(imap, env, now=t0 + timedelta(hours=2))
+        with self.factory() as session:
+            old = session.get(ApplicationEmail, old_id)
+            self.assertEqual((old.uidvalidity, old.uid), (5600, 1))
+            new = session.scalar(select(ApplicationEmail).where(ApplicationEmail.uid == 7))
+            self.assertNotEqual(new.id, old_id)
+            self.assertEqual(new.raw_sha256, old.raw_sha256)
+            self.assertEqual(new.needs_review_reason, 'duplicate_message_id')
+            self.assertNotEqual(new.needs_review_reason, 'rescan_unverified')
+
+    def test_r26_rescan_boundary_persists_across_polls(self):
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        env = self._r26_env(authserv=True)
+        first = {uid: self._r26_filler(f'persist{uid}') for uid in (1, 2)}
+        self._r26_poll(FakeReadOnlyImap(uidvalidity=5700, messages_by_uid=first), env, now=t0)
+        self.assertEqual(self._r26_state(), ('INBOX', 5700, 2, None))
+
+        # UIDVALIDITY changes; the server sends no UIDNEXT, so the boundary is the highest UID found.
+        rescan = {uid: self._r26_filler(f'persist{uid}') for uid in (1, 2, 3)}
+        imap = FakeReadOnlyImap(uidvalidity=5701, messages_by_uid=rescan)
+        self._r26_poll(imap, env, now=t0 + timedelta(minutes=5), max_messages=1)
+        self.assertIn(('UID', 'SEARCH', None, 'ALL'), imap.commands)
+        self.assertEqual(self._r26_state(), ('INBOX', 5701, 1, 3))
+        # A failed poll keeps the boundary.
+        broken = FakeReadOnlyImap(uidvalidity=5701, messages_by_uid=rescan, fail_fetch_uids={2: 'NO'})
+        self._r26_poll(broken, env, now=t0 + timedelta(minutes=10), max_messages=1)
+        self.assertEqual(self._r26_state(), ('INBOX', 5701, 1, 3))
+        # A new mail arrives during the rescan (UID 4, beyond the boundary).
+        imap.messages_by_uid[4] = _build_eml(
+            from_addr='talent@persist-new.invalid', subject='Hello', body_text='A new message.',
+            message_id='<r26-persist-new@persist-new.invalid>',
+        )
+        self._r26_poll(imap, env, now=t0 + timedelta(minutes=15), max_messages=1)
+        self.assertEqual(self._r26_state(), ('INBOX', 5701, 2, 3))
+        self._r26_poll(imap, env, now=t0 + timedelta(minutes=20), max_messages=1)
+        self.assertEqual(self._r26_state(), ('INBOX', 5701, 3, None))
+        self._r26_poll(imap, env, now=t0 + timedelta(minutes=25), max_messages=1)
+        self.assertEqual(self._r26_state(), ('INBOX', 5701, 4, None))
+        with self.factory() as session:
+            reasons = {
+                row.uid: row.needs_review_reason
+                for row in session.scalars(select(ApplicationEmail).where(ApplicationEmail.uidvalidity == 5701))
+            }
+        # UIDs 1 and 2 merged on the digest; UID 3 is review-only; UID 4 is new mail.
+        self.assertEqual(sorted(reasons), [1, 2, 3, 4])
+        self.assertEqual(reasons[3], 'rescan_unverified')
+        self.assertNotEqual(reasons[4], 'rescan_unverified')
+        with self.factory() as session:
+            self.assertEqual(session.scalar(select(func.count(ApplicationEmail.id))), 4)
+
+        # A first poll ever (no saved generation) sets no boundary.
+        self._fresh_mailbox_cursor()
+        fresh = FakeReadOnlyImap(uidvalidity=5800, messages_by_uid={9: self._r26_filler('fresh')}, uidnext=12)
+        self._r26_poll(fresh, env, now=t0 + timedelta(minutes=30))
+        self.assertEqual(self._r26_state(), ('INBOX', 5800, 9, None))
+        self.assertNotIn(('UID', 'SEARCH', None, 'ALL'), fresh.commands)
+
 
 if __name__ == '__main__':
     unittest.main()

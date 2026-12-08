@@ -1226,6 +1226,9 @@ class AutoApplyInboxState(Base):
     folder: Mapped[str] = mapped_column(String(255), nullable=False, default='INBOX', server_default=text("'INBOX'"))
     uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_uid: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text('0'))
+    # Round 26: highest UID that existed when a generation change was detected; UIDs at or below it are
+    # rescans (merge on the raw digest or review-only). Cleared once ``last_uid`` reaches it.
+    rescan_boundary_uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_poll_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

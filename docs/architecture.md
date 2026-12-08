@@ -202,8 +202,9 @@ Apply Prep on the job page is separate). It is disabled and in `dry_run` mode by
   `unparseable` quarantine so cursors pass permanent parse failures while stopping at transient fetch
   failures), persists `(folder, uidvalidity, last_uid)` together only on success, and identifies a
   message by `(folder, uidvalidity, uid)` within one mailbox generation and, across a `UIDVALIDITY`
-  change, only by an equal SHA-256 of the complete raw message (`raw_sha256`), while flagging a repeated
-  `Message-ID` for review. Attachments, forwarded `message/rfc822`/`message/global`, `text/rfc822-headers`,
+  change, only by an equal SHA-256 of the complete raw message (`raw_sha256`) for UIDs up to the
+  persisted rescan boundary (`rescan_boundary_uid`; rescanned mail that does not merge is review-only,
+  `rescan_unverified`, and later UIDs never merge), while flagging a repeated `Message-ID` for review. Attachments, forwarded `message/rfc822`/`message/global`, `text/rfc822-headers`,
   and non-first `multipart/report` subtrees are never read into text; snippets come only from the first
   top-level text part and are cleared after 180 days by `app/cleanup.py`. Automatic effects run only on
   strong identity (exact 5.x.x failed DSN matching original `Message-ID` + `Final-Recipient`, unique

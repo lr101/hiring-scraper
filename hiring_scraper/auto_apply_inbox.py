@@ -456,6 +456,10 @@ class ImapPollBatch:
     partial_error: str | None = None
     # Bodies re-read for mails whose model check is due again (A3); they never move the cursor.
     refetched: tuple[FetchedRawEmail, ...] = ()
+    # Round 26 (items 1-4): the highest UID that existed when a mailbox generation change (a new
+    # UIDVALIDITY or folder) was detected. UIDs at or below it are rescans of the new generation;
+    # None when no rescan is pending. ``last_uid`` reaches it once the rescan has covered every UID.
+    rescan_boundary_uid: int | None = None
 
 
 @dataclass(frozen=True)
@@ -662,6 +666,22 @@ def _parse_uidvalidity(conn: Any, folder: str) -> int | None:
     return None
 
 
+def _parse_uidnext(conn: Any) -> int | None:
+    """Round 26 (item 1): the ``UIDNEXT`` response code of the last ``EXAMINE``, or None."""
+    try:
+        _code, values = conn.response('UIDNEXT')
+        for item in values or ():
+            if item is None:
+                continue
+            text_val = item.decode('ascii', errors='ignore') if isinstance(item, bytes) else str(item)
+            match = re.search(r'\d+', text_val)
+            if match:
+                return int(match.group(0))
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def _parse_uid_list(data: Any) -> list[int]:
     if not data:
         return []
@@ -850,12 +870,17 @@ def fetch_new_emails(
     monotonic_fn: Callable[[], float] = time.monotonic,
     deadline: float | None = None,
     refetch_uids: Iterable[int] = (),
+    saved_rescan_boundary_uid: int | None = None,
 ) -> ImapPollBatch:
     """Poll the mailbox read-only using EXAMINE + RFC822.SIZE + BODY.PEEK[] only.
 
     - Resumes incrementally from ``saved_last_uid + 1`` only when folder and
       UIDVALIDITY both match.
     - Rescans the last 30 days when folder or UIDVALIDITY is new or changed.
+    - Round 26: when a saved generation (``saved_uidvalidity``) differs from the current one (a new
+      UIDVALIDITY or folder), records ``rescan_boundary_uid``: ``UIDNEXT - 1``, or the highest UID of
+      ``UID SEARCH ALL`` when the server sends no ``UIDNEXT``. Otherwise the saved boundary is kept.
+      When every searched UID was fetched, ``last_uid`` covers the whole boundary.
     - G1: A server that reports no UIDVALIDITY fails the poll (``protocol_error``).
     - G2: Checks ``RFC822.SIZE`` before the body; unknown size or > 5 MB is quarantined with
       headers only, and the body fetch is a partial fetch capped at 5 MB.
@@ -916,12 +941,27 @@ def fetch_new_emails(
             # G1: without UIDVALIDITY a UID cursor is meaningless; fail and keep the saved cursor.
             raise ImapPollError('protocol_error')
         same_folder = saved_folder is None or saved_folder == cfg.folder
-        incremental = (
-            same_folder
-            and saved_uidvalidity is not None
-            and saved_uidvalidity == current_uidvalidity
-            and saved_last_uid > 0
+        same_generation = (
+            same_folder and saved_uidvalidity is not None and saved_uidvalidity == current_uidvalidity
         )
+        incremental = same_generation and saved_last_uid > 0
+
+        # Round 26 (item 1): a change from a known generation starts a rescan up to the highest UID
+        # that exists now; later deliveries get higher UIDs and are new mail.
+        rescan_boundary_uid = saved_rescan_boundary_uid if same_generation else None
+        if saved_uidvalidity is not None and not same_generation:
+            uidnext = _parse_uidnext(conn)
+            if uidnext is not None:
+                rescan_boundary_uid = max(0, uidnext - 1)
+            else:
+                before_command(conn)
+                try:
+                    status, all_data = conn.uid('SEARCH', None, 'ALL')
+                except Exception as error:
+                    raise ImapPollError(classify_imap_error(error, phase='protocol')) from None
+                if status != 'OK':
+                    raise ImapPollError('protocol_error')
+                rescan_boundary_uid = max(_parse_uid_list(all_data), default=0)
 
         before_command(conn)
         try:
@@ -942,8 +982,10 @@ def fetch_new_emails(
         if incremental:
             # RFC 3501: UID n:* always includes the highest UID even when < n.
             uids = [u for u in uids if u > saved_last_uid]
+        searched_all = True
         if max_messages > 0 and len(uids) > max_messages:
             uids = uids[:max_messages]
+            searched_all = False
 
         messages: list[FetchedRawEmail] = []
         highest_uid = saved_last_uid if incremental else 0
@@ -978,6 +1020,16 @@ def fetch_new_emails(
             messages.append(fetched)
             if uid > highest_uid:
                 highest_uid = uid
+
+        # Round 26 (item 4): every searched UID was read, so the rescan covered its whole boundary
+        # (UIDs at or below it that the search did not return are skipped like any rescan).
+        if (
+            rescan_boundary_uid is not None
+            and partial_error is None
+            and searched_all
+            and len(messages) == len(uids)
+        ):
+            highest_uid = max(highest_uid, rescan_boundary_uid)
 
         refetched: list[FetchedRawEmail] = []
         if (
@@ -1017,6 +1069,7 @@ def fetch_new_emails(
             rescanned=rescanned,
             partial_error=partial_error,
             refetched=tuple(refetched),
+            rescan_boundary_uid=rescan_boundary_uid,
         )
     finally:
         try:

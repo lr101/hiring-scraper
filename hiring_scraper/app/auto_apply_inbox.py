@@ -1846,9 +1846,15 @@ def _existing_delivery(session: Session, parsed: ParsedEmail) -> ApplicationEmai
     )
 
 
+def _in_rescan(parsed: ParsedEmail, rescan_boundary_uid: int | None) -> bool:
+    """Round 26 (item 2): True for a UID at or below the rescan boundary of a generation change."""
+    return rescan_boundary_uid is not None and parsed.uid is not None and parsed.uid <= rescan_boundary_uid
+
+
 def _merge_across_generation(session: Session, parsed: ParsedEmail, now: datetime) -> bool:
     """Round 25 (item 3): after a mailbox generation change (a new ``UIDVALIDITY`` or folder), a
     message is the same as a stored one only when its full raw digest is equal and non-null.
+    Round 26: only called for rescans (UIDs at or below the rescan boundary).
 
     The stored row from an earlier generation takes the new ``(folder, uidvalidity, uid)``; its
     classification and effects stay untouched. Rows of the current generation never merge: two UIDs
@@ -1889,8 +1895,10 @@ def _ingest_one(
     candidates: list[ApplicationCandidate],
     own_set: frozenset[str],
     now: datetime,
+    rescan_boundary_uid: int | None = None,
 ) -> ApplicationEmail | None:
     profile_id = profile.id if profile is not None else None
+    rescan = _in_rescan(parsed, rescan_boundary_uid)
 
     # Round 18 (item 2): ignore ONLY messages whose Message-ID exactly matches a recorded digest ID.
     if _is_recorded_digest_notification(session, parsed):
@@ -1901,8 +1909,9 @@ def _ingest_one(
     if _existing_delivery(session, parsed) is not None:
         return None
 
-    # 2. Across mailbox generations, merge only on the full raw digest (round 25).
-    if _merge_across_generation(session, parsed, now):
+    # 2. Across mailbox generations, merge only on the full raw digest (round 25), and only for a
+    # rescan (round 26): a UID above the rescan boundary is a new delivery and never merges.
+    if rescan and _merge_across_generation(session, parsed, now):
         return None
 
     # 3. Another row with the same Message-ID -> store this one too and flag it for review. The flag
@@ -1931,6 +1940,10 @@ def _ingest_one(
     review_reason = parsed.needs_review_reason or match.review_reason
     if duplicate_msgid:
         review_reason = 'duplicate_message_id'
+    # Round 26 (item 2): a rescanned message that did not merge may be one already stored under a
+    # rewritten copy; it is review-only (no automatic effect, no model check).
+    if rescan:
+        review_reason = 'rescan_unverified'
 
     excluded = no_effect_reason(parsed, own_addresses=own_set)
     needs_model = (
@@ -1998,7 +2011,7 @@ def _ingest_one(
                 row.kind, row.confidence = new_kind, new_conf
                 session.flush()
 
-    if not needs_model and excluded is None:
+    if not needs_model and excluded is None and not rescan:
         apply_email_effect(session, profile, row, now, own_addresses=own_set)
         session.flush()
     return row
@@ -2010,6 +2023,7 @@ def ingest_parsed_emails(
     *,
     now: datetime | None = None,
     own_addresses: frozenset[str] | None = None,
+    rescan_boundary_uid: int | None = None,
 ) -> list[ApplicationEmail]:
     """Classify, match, store, and apply effects for parsed emails.
 
@@ -2017,6 +2031,9 @@ def ingest_parsed_emails(
     - Identity (round 25): within one mailbox generation the delivery key ``(folder, uidvalidity, uid)``;
       across generations a stored row is re-keyed only on an equal, non-null ``raw_sha256``.
       Another row with the same ``message_id`` only flags the new row ``needs_review``.
+    - Rescan boundary (round 26): only a UID at or below ``rescan_boundary_uid`` (a rescan after a
+      generation change) may merge; one that does not merge is stored review-only
+      (``rescan_unverified``: no automatic effect, no model check). Higher UIDs never merge.
     - G4: each message persists in a savepoint. A duplicate key is a verified duplicate; any other
       database error quarantines the message (kind ``unparseable``, no content) and logs only the
       error type, never SQL parameters. If even the quarantine fails, the error propagates and the
@@ -2037,6 +2054,7 @@ def ingest_parsed_emails(
             with session.begin_nested():
                 row = _ingest_one(
                     session, parsed, profile=profile, candidates=candidates, own_set=own_set, now=current_time,
+                    rescan_boundary_uid=rescan_boundary_uid,
                 )
         except IntegrityError:
             if _existing_delivery(session, parsed) is not None:
@@ -2177,6 +2195,7 @@ def poll_inbox_once(
         lock_inbox_state(session)
         state = get_or_create_inbox_state(session, folder=cfg.folder)
         snapshot = (state.folder, state.uidvalidity, int(state.last_uid or 0))
+        saved_boundary = state.rescan_boundary_uid
     if snapshot[0] == cfg.folder:
         saved_folder, saved_uidvalidity, saved_last_uid = snapshot
     else:
@@ -2193,8 +2212,10 @@ def poll_inbox_once(
         batch = fetch_new_emails(
             cfg,
             saved_folder=saved_folder,
-            saved_uidvalidity=saved_uidvalidity,
+            # Round 26: the saved generation (even of another folder) so a change sets a rescan boundary.
+            saved_uidvalidity=snapshot[1],
             saved_last_uid=saved_last_uid,
+            saved_rescan_boundary_uid=saved_boundary,
             now=current_time,
             max_messages=max_messages,
             budget_seconds=budget_seconds,
@@ -2258,7 +2279,9 @@ def poll_inbox_once(
                 if not inbox_enabled(session):
                     switched_off = True
                     break
-                rows = ingest_parsed_emails(session, [item], now=current_time)
+                rows = ingest_parsed_emails(
+                    session, [item], now=current_time, rescan_boundary_uid=batch.rescan_boundary_uid,
+                )
                 for row in rows:
                     if row.model_status == 'pending':
                         title, company = _application_context(session, row)
@@ -2272,6 +2295,11 @@ def poll_inbox_once(
             persisted_through = item.uid
 
     complete = stop_error is None and safe_partial_err is None and not switched_off
+
+    def boundary_after(cursor_uid: int) -> int | None:
+        # Round 26 (items 1, 4): keep the boundary until the cursor has covered it.
+        boundary = batch.rescan_boundary_uid
+        return boundary if boundary is not None and cursor_uid < boundary else None
     with factory.begin() as session:
         lock_inbox_state(session)
         state = get_or_create_inbox_state(session, folder=cfg.folder)
@@ -2285,6 +2313,7 @@ def poll_inbox_once(
             state.folder = batch.folder
             state.uidvalidity = batch.uidvalidity
             state.last_uid = max(0, int(batch.last_uid))
+            state.rescan_boundary_uid = boundary_after(state.last_uid)
             state.last_poll_at = current_time
             state.last_error = None
         else:
@@ -2293,6 +2322,7 @@ def poll_inbox_once(
                 state.folder = batch.folder
                 state.uidvalidity = batch.uidvalidity
                 state.last_uid = max(0, int(persisted_through))
+                state.rescan_boundary_uid = boundary_after(state.last_uid)
             if not switched_off:
                 state.last_error = safe_partial_err or stop_error
 

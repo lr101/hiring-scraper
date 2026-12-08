@@ -38,7 +38,8 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
   `folder_missing`, `protocol_error`, `timeout`, `parse_error`, or `other`. Raw exception
   text and server responses are never stored or returned; a literal credential scrubber
   remains as a second layer.
-* **Cursor (`auto_apply_inbox_state`):** persists `(folder, uidvalidity, last_uid)` together.
+* **Cursor (`auto_apply_inbox_state`):** persists `(folder, uidvalidity, last_uid)` together,
+  plus `rescan_boundary_uid` while a rescan after a generation change is pending (see below).
   A server that reports no `UIDVALIDITY` fails the poll (`protocol_error`) and leaves the
   cursor alone. The poll reads the cursor at the start and writes it back only if it is still
   that value, so an overlapping poll can never move it backwards; a failed poll only records
@@ -76,11 +77,26 @@ updated_at`.
     identity: a unique partial index on `(folder, uidvalidity, uid)` (`NULLS NOT DISTINCT`). A
     rescan of a stored UID is a duplicate. There is no content-based merging: two deliveries with
     different UIDs are always two rows, even with identical bytes.
-  - **Across generations** (after a `UIDVALIDITY` or folder change) a message merges with a stored
+  - **Rescan boundary (round 26):** when a poll finds that the saved generation changed (a new
+    `UIDVALIDITY` or folder), it records `rescan_boundary_uid` on the cursor: the highest UID that
+    existed at detection time, `UIDNEXT - 1` from the `EXAMINE` response, or the highest UID of a
+    read-only `UID SEARCH ALL` when the server sends no `UIDNEXT`. The very first poll (no saved
+    generation) sets no boundary. The boundary is kept across polls and pages until `last_uid`
+    reaches it, then cleared. A poll that read every UID its search returned (no 50-message cut,
+    no error, no deadline stop) has covered the boundary and moves `last_uid` to it; UIDs at or
+    below the boundary outside the 30-day `SINCE` window are skipped, as before. A failed poll
+    keeps the boundary as it is.
+  - **Inside the boundary (UID ≤ boundary), across generations,** a message merges with a stored
     row only when `raw_sha256` (SHA-256 of the complete raw message bytes as fetched) is equal and
     non-null. The stored row then takes the new folder, `UIDVALIDITY` and UID; its classification,
-    effects and review state stay untouched. Otherwise the message is a new row. Each stored row
-    is re-keyed at most once per generation, so two identical copies stay two rows.
+    effects and review state stay untouched, and there is no new effect. Each stored row is
+    re-keyed at most once per generation, so two identical copies stay two rows. A rescanned
+    message that does not merge may still be a stored message whose copy was rewritten (a missing
+    or changed `Message-ID`, re-encoded headers), so it is stored **review-only**:
+    `needs_review_reason = 'rescan_unverified'`, no automatic Journey or ledger effect, and no
+    model check queued. The applicant can still assign, reclassify or confirm it from the inbox.
+  - **Beyond the boundary (UID > boundary), or with no boundary,** a message is a new delivery: it
+    never merges, not even with identical bytes, and goes through the normal effect pipeline.
   - Truncated, oversized, size-unknown and unparseable messages store `raw_sha256 = NULL`. They are
     never merged, so the same UID can appear once per generation.
   - `message_id` has a plain (non-unique) index. A new row whose `Message-ID` is already stored is
