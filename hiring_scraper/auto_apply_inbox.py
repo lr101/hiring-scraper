@@ -22,14 +22,12 @@ import binascii
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email import policy
-from email.generator import BytesGenerator
 from email.message import Message
 from email.parser import BytesParser
 from email.utils import getaddresses, parsedate_to_datetime
 import hashlib
 from html.parser import HTMLParser
 import imaplib
-import io
 import os
 from pathlib import Path
 import quopri
@@ -1201,12 +1199,56 @@ def normalize_message_id(value: str | None) -> str | None:
     return token[:512] if token else None
 
 
+def _strip_rfc5322_comments_and_quotes(value: str) -> str:
+    """Round 9 (R8-3): remove RFC 5322 comments (nested parens, quoted pairs) and quoted strings."""
+    out: list[str] = []
+    comment_depth = 0
+    in_quote = False
+    idx = 0
+    n = len(value)
+    while idx < n:
+        ch = value[idx]
+        if comment_depth > 0:
+            if ch == '\\' and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '(':
+                comment_depth += 1
+            elif ch == ')':
+                comment_depth -= 1
+                if comment_depth == 0:
+                    out.append(' ')
+            idx += 1
+            continue
+        if in_quote:
+            if ch == '\\' and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == '"':
+                in_quote = False
+                out.append(' ')
+            idx += 1
+            continue
+        if ch == '(':
+            comment_depth = 1
+            out.append(' ')
+            idx += 1
+            continue
+        if ch == '"':
+            in_quote = True
+            out.append(' ')
+            idx += 1
+            continue
+        out.append(ch)
+        idx += 1
+    return ''.join(out)
+
+
 def parse_references(value: str | None) -> list[str]:
     if not isinstance(value, str) or not value.strip():
         return []
-    tokens = _MSGID_TOKEN_RE.findall(value)
-    if not tokens:
-        tokens = [tok.strip() for tok in value.split() if tok.strip()]
+    stripped = _strip_rfc5322_comments_and_quotes(value)
+    tokens = _MSGID_TOKEN_RE.findall(stripped)
     seen: set[str] = set()
     ordered: list[str] = []
     for tok in tokens:
@@ -1215,6 +1257,18 @@ def parse_references(value: str | None) -> list[str]:
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             ordered.append(cleaned)
+    return ordered
+
+
+def _parse_msgid_headers(values: Iterable[str]) -> list[str]:
+    """Parse each header value independently so an unclosed comment/quote never eats the next header."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in values:
+        for tok in parse_references(clean_persisted_text(raw)):
+            if tok not in seen:
+                seen.add(tok)
+                ordered.append(tok)
     return ordered
 
 
@@ -1375,6 +1429,8 @@ def _parse_dsn_block_lines(
 
 
 _INVALID_QP_RE = re.compile(rb'=(?![0-9A-Fa-f]{2}|[ \t]*\r?\n)')
+_KNOWN_DSN_CTES = frozenset({'7bit', '8bit', 'binary', 'base64', 'quoted-printable'})
+_BLANK_LINE_RE = re.compile(rb'\r?\n\r?\n')
 
 
 def _raw_compat32_header_value(value: Any) -> str:
@@ -1384,56 +1440,86 @@ def _raw_compat32_header_value(value: Any) -> str:
     return str(value)
 
 
-def _raw_part_body_bytes(part: Message) -> bytes | None:
-    """Return the raw transfer-encoded body bytes of a ``compat32`` MIME part without synthetic blank lines."""
-    payload = part.get_payload()
-    if isinstance(payload, str):
-        return payload.encode('utf-8', errors='surrogateescape')
-    if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], Message):
-        sub = payload[0]
-        if not sub.items():
-            sub_payload = sub.get_payload()
-            if isinstance(sub_payload, str):
-                return sub_payload.encode('utf-8', errors='surrogateescape')
-            return None
-        buf = io.BytesIO()
-        BytesGenerator(buf, mangle_from_=False, maxheaderlen=0).flatten(sub)
-        return buf.getvalue()
-    return None
+def _split_part_headers_and_body(raw: bytes) -> tuple[bytes, bytes | None]:
+    """Split raw MIME bytes into ``(header_bytes, body_bytes)`` at the first blank line."""
+    if raw.startswith(b'\r\n'):
+        return b'', raw[2:]
+    if raw.startswith(b'\n'):
+        return b'', raw[1:]
+    match = _BLANK_LINE_RE.search(raw)
+    if match is None:
+        return raw, None
+    return raw[:match.start()], raw[match.end():]
 
 
-def _decode_dsn_returned_part(part: Message) -> tuple[Message | None, str | None]:
-    """Round 8 (2): decode a returned DSN original-headers part with its CTE before parsing with ``compat32``.
+def _split_raw_multipart_parts(raw_bytes: bytes, boundary: str) -> list[bytes] | None:
+    """Round 9 (R8-2a): slice raw MIME part bytes straight from ``raw_bytes`` without re-serialising."""
+    if not boundary:
+        return None
+    _root_headers, root_body = _split_part_headers_and_body(raw_bytes)
+    if root_body is None:
+        return None
+    try:
+        boundary_bytes = boundary.encode('latin-1', errors='surrogateescape')
+    except Exception:  # noqa: BLE001
+        return None
+    pattern = re.compile(
+        rb'^--' + re.escape(boundary_bytes) + rb'(--)?[ \t]*(?:\r?\n|$)',
+        re.MULTILINE,
+    )
+    parts: list[bytes] = []
+    part_start: int | None = None
+    closed = False
+    for match in pattern.finditer(root_body):
+        if part_start is not None:
+            chunk = root_body[part_start:match.start()]
+            # Per RFC 2046 section 5.1.1, the single line break before the boundary belongs to the delimiter.
+            if chunk.endswith(b'\r\n'):
+                chunk = chunk[:-2]
+            elif chunk.endswith(b'\n'):
+                chunk = chunk[:-1]
+            parts.append(chunk)
+        if match.group(1) == b'--':
+            closed = True
+            break
+        part_start = match.end()
+    if part_start is not None and not closed:
+        parts.append(root_body[part_start:])
+    return parts
 
-    Returns ``(sub_msg, None)`` on success or ``(None, malformed_tag)`` when decoding fails, the
-    Content-Transfer-Encoding is unsupported/ambiguous, or the decoded bytes cannot be parsed as
-    RFC 5322 headers.
+
+def _decode_dsn_returned_part(
+    part_headers: Message,
+    raw_body: bytes | None,
+    *,
+    part_ctype: str,
+) -> tuple[Message | None, str | None]:
+    """Round 8 (2) + Round 9 (R8-2a/R8-2b): decode raw MIME body bytes by CTE, then strictly validate.
+
+    Returns ``(sub_msg, None)`` on success or ``(None, malformed_tag)`` when the part or inner headers
+    have any defect, Content-Transfer-Encoding is empty/duplicate/unknown, decoding fails, or the
+    decoded bytes cannot be parsed as RFC 5322 headers.
     """
-    cte_values = [
-        clean_persisted_text(_raw_compat32_header_value(v)).strip().casefold()
-        for v in (part.get_all('Content-Transfer-Encoding') or ())
-        if str(v).strip()
-    ]
-    raw_body = _raw_part_body_bytes(part)
     digest = hashlib.sha256(raw_body or b'').hexdigest()[:16]
-    if len(cte_values) > 1:
-        return None, f'returned-part:duplicate-cte:{digest}'
-    cte = cte_values[0] if cte_values else ''
+    if getattr(part_headers, 'defects', None):
+        return None, f'returned-part:part-header-defect:{digest}'
+
+    raw_ctes = part_headers.get_all('Content-Transfer-Encoding')
+    if raw_ctes is not None:
+        if len(raw_ctes) != 1:
+            return None, f'returned-part:duplicate-cte:{digest}'
+        cte = _unfold_header_text(_raw_compat32_header_value(raw_ctes[0])).strip().casefold()
+        if not cte or cte not in _KNOWN_DSN_CTES:
+            return None, f'returned-part:unsupported-cte:{clean_persisted_text(cte)[:48]}:{digest}'
+    else:
+        cte = ''
 
     decoded: bytes
+    if raw_body is None:
+        return None, f'returned-part:unparseable:{digest}'
     if cte in ('', '7bit', '8bit', 'binary'):
-        payload = part.get_payload()
-        if isinstance(payload, list) and len(payload) == 1 and isinstance(payload[0], Message):
-            sub_msg = payload[0]
-            if not sub_msg.items():
-                return None, f'returned-part:unparseable:{digest}'
-            return sub_msg, None
-        if raw_body is None:
-            return None, f'returned-part:unparseable:{digest}'
         decoded = raw_body
     elif cte == 'base64':
-        if raw_body is None:
-            return None, f'returned-part:decode-failed:{digest}'
         compact = re.sub(rb'[\r\n\t ]+', b'', raw_body)
         if not compact:
             return None, f'returned-part:decode-failed:{digest}'
@@ -1442,23 +1528,29 @@ def _decode_dsn_returned_part(part: Message) -> tuple[Message | None, str | None
         except (binascii.Error, ValueError):
             return None, f'returned-part:decode-failed:{digest}'
     elif cte == 'quoted-printable':
-        if raw_body is None or not raw_body.strip() or _INVALID_QP_RE.search(raw_body):
+        if not raw_body.strip() or _INVALID_QP_RE.search(raw_body):
             return None, f'returned-part:decode-failed:{digest}'
         try:
             decoded = quopri.decodestring(raw_body)
         except Exception:  # noqa: BLE001
             return None, f'returned-part:decode-failed:{digest}'
     else:
-        return None, f'returned-part:unsupported-cte:{cte[:48]}:{digest}'
+        return None, f'returned-part:unsupported-cte:{clean_persisted_text(cte)[:48]}:{digest}'
 
     if not decoded.strip():
         return None, f'returned-part:unparseable:{digest}'
     try:
-        sub_msg = BytesParser(policy=policy.compat32).parsebytes(decoded)
+        sub_msg = BytesParser(policy=policy.compat32).parsebytes(decoded, headersonly=True)
     except Exception:  # noqa: BLE001
         return None, f'returned-part:unparseable:{digest}'
+    if getattr(sub_msg, 'defects', None):
+        return None, f'returned-part:header-defect:{digest}'
     if not sub_msg.items():
         return None, f'returned-part:unparseable:{digest}'
+    if part_ctype in ('text/rfc822-headers', 'message/global-headers'):
+        trailing = sub_msg.get_payload()
+        if isinstance(trailing, str) and trailing.strip():
+            return None, f'returned-part:unexpected-body:{digest}'
     return sub_msg, None
 
 
@@ -1474,66 +1566,79 @@ def _extract_dsn_info(
     appended to ``malformed`` as-is so the fingerprint still keeps distinct reports apart.
     Round 7 (5): parse the DSN and returned original headers with ``policy.compat32`` so Python's
     structured ``Message-ID`` parser cannot silently drop a folded second ID or trailing text.
-    Round 8 (2): decode returned original-headers parts using their ``Content-Transfer-Encoding``
-    (base64 / quoted-printable) before parsing with ``policy.compat32``; decoding or parsing failure
-    marks the report malformed so it has no effect.
+    Round 8 (2) + Round 9 (R8-2a/R8-2b): slice returned parts' raw body bytes straight from the original
+    message source (never re-serialising an already-parsed part), strictly validate CTE and compat32
+    header defects, decode by CTE, and reject multiple Message-ID headers.
     """
     root_ctype = (msg.get_content_type() or '').casefold()
     report_type = str(msg.get_param('report-type') or '').strip().strip('"').casefold()
     if root_ctype != 'multipart/report' or report_type != 'delivery-status':
         return False, (), ()
 
-    dsn_root = msg
-    if raw_bytes is not None:
-        try:
-            dsn_root = BytesParser(policy=policy.compat32).parsebytes(raw_bytes)
-        except Exception:  # noqa: BLE001
-            if malformed is not None:
-                malformed.append('dsn:parse-failed')
-            return True, (), ()
-
-    payload = dsn_root.get_payload()
-    if not isinstance(payload, list):
-        return True, (), ()
-
+    local_malformed = malformed if malformed is not None else []
     orig_msgids: list[str] = []
     recipients: list[DsnRecipientStatus] = []
 
-    # Examine ONLY non-first parts of multipart/report (part 0 is human-readable text).
-    for part in payload[1:MAX_MIME_PARTS]:
-        if not isinstance(part, Message):
-            continue
-        ctype = (part.get_content_type() or '').casefold()
-        if ctype == 'message/delivery-status':
-            sub_payload = part.get_payload()
-            if isinstance(sub_payload, list):
-                for sub in sub_payload[:MAX_MIME_PARTS]:
-                    if isinstance(sub, Message):
-                        _parse_dsn_block_lines(sub.as_string(), orig_msgids, recipients, malformed)
-                    else:
-                        _parse_dsn_block_lines(str(sub), orig_msgids, recipients, malformed)
-            else:
-                raw = _decode_part_text(part)
-                for block in re.split(r'\r?\n\r?\n+', raw):
-                    if block.strip():
-                        _parse_dsn_block_lines(block, orig_msgids, recipients, malformed)
-        elif ctype in ('text/rfc822-headers', 'message/rfc822', 'message/global-headers', 'message/global'):
-            sub_msg, decode_err = _decode_dsn_returned_part(part)
-            if decode_err is not None:
-                if malformed is not None:
-                    malformed.append(decode_err)
-                continue
-            if sub_msg is not None and _header_present(sub_msg, 'Message-ID'):
-                ids = [_raw_compat32_header_value(v) for v in (sub_msg.get_all('Message-ID') or ())]
-                if len(ids) != 1 and malformed is not None:
-                    # Round 6 (6): two Message-ID headers in the returned headers are ambiguous.
-                    malformed.append(
-                        'original-message-id:'
-                        + ' '.join(clean_persisted_text(_unfold_header_text(v))[:256] for v in ids)
-                    )
-                for value in ids[:2]:
-                    _dsn_original_message_id(value, orig_msgids, malformed)
+    if raw_bytes is not None:
+        try:
+            root_headers = BytesParser(policy=policy.compat32).parsebytes(raw_bytes, headersonly=True)
+        except Exception:  # noqa: BLE001
+            local_malformed.append('dsn:parse-failed')
+            return True, (), ()
+        boundary = root_headers.get_boundary()
+        raw_parts = _split_raw_multipart_parts(raw_bytes, boundary or '')
+        if raw_parts is None:
+            local_malformed.append('dsn:parse-failed')
+            return True, (), ()
 
+        # Examine ONLY non-first parts of multipart/report (part 0 is human-readable text).
+        for part_raw in raw_parts[1:MAX_MIME_PARTS]:
+            part_hdr_bytes, part_body_bytes = _split_part_headers_and_body(part_raw)
+            try:
+                part_headers = BytesParser(policy=policy.compat32).parsebytes(part_hdr_bytes, headersonly=True)
+            except Exception:  # noqa: BLE001
+                local_malformed.append('dsn:part-parse-failed')
+                continue
+            ctype = (part_headers.get_content_type() or '').casefold()
+            if ctype == 'message/delivery-status':
+                if part_body_bytes:
+                    raw_text = part_body_bytes.decode('utf-8', errors='replace')
+                    for block in re.split(r'\r?\n\r?\n+', raw_text):
+                        if block.strip():
+                            _parse_dsn_block_lines(block, orig_msgids, recipients, local_malformed)
+            elif ctype in ('text/rfc822-headers', 'message/rfc822', 'message/global-headers', 'message/global'):
+                sub_msg, decode_err = _decode_dsn_returned_part(part_headers, part_body_bytes, part_ctype=ctype)
+                if decode_err is not None:
+                    local_malformed.append(decode_err)
+                    continue
+                if sub_msg is not None and _header_present(sub_msg, 'Message-ID'):
+                    ids = [_raw_compat32_header_value(v) for v in (sub_msg.get_all('Message-ID') or ())]
+                    if len(ids) != 1:
+                        # Round 6 (6) + Round 9 (R8-2b): two or more Message-ID headers are malformed.
+                        local_malformed.append(
+                            'original-message-id:'
+                            + ' '.join(clean_persisted_text(_unfold_header_text(v))[:256] for v in ids)
+                        )
+                    else:
+                        _dsn_original_message_id(ids[0], orig_msgids, local_malformed)
+    else:
+        payload = msg.get_payload()
+        if not isinstance(payload, list):
+            return True, (), ()
+        for part in payload[1:MAX_MIME_PARTS]:
+            if not isinstance(part, Message):
+                continue
+            ctype = (part.get_content_type() or '').casefold()
+            if ctype == 'message/delivery-status':
+                raw_text = _decode_part_text(part)
+                for block in re.split(r'\r?\n\r?\n+', raw_text):
+                    if block.strip():
+                        _parse_dsn_block_lines(block, orig_msgids, recipients, local_malformed)
+            elif ctype in ('text/rfc822-headers', 'message/rfc822', 'message/global-headers', 'message/global'):
+                local_malformed.append('returned-part:missing-raw-source')
+
+    if local_malformed:
+        return True, (), tuple(recipients)
     return True, tuple(dict.fromkeys(orig_msgids)), tuple(recipients)
 
 
@@ -1808,9 +1913,9 @@ def parse_email_bytes(
         digest = hashlib.sha256(raw_bytes[:4096]).hexdigest()[:24]
         raw_msgid = f'<generated-{uidvalidity or 0}-{uid or 0}-{digest}@radius.invalid>'
 
-    in_reply_to_ids = tuple(parse_references(clean_persisted_text(' '.join(_safe_header_all(msg, 'In-Reply-To')))))
+    in_reply_to_ids = tuple(_parse_msgid_headers(_safe_header_all(msg, 'In-Reply-To')))
     in_reply_to = in_reply_to_ids[0] if in_reply_to_ids else None
-    references = parse_references(clean_persisted_text(' '.join(_safe_header_all(msg, 'References'))))
+    references = _parse_msgid_headers(_safe_header_all(msg, 'References'))
 
     from_pairs = getaddresses(_safe_header_all(msg, 'From'))
     from_name = ''

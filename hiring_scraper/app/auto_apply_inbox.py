@@ -1349,13 +1349,58 @@ def _same_match_target(row: ApplicationEmail, match: MatchResult) -> bool:
     )
 
 
+def _retry_target_is_open(
+    session: Session,
+    profile: UserProfile | None,
+    row: ApplicationEmail,
+) -> bool:
+    """Round 9 (R8-1): verify the stored target's job / ledger / sheet application is still open."""
+    if (
+        row.auto_application_id is None
+        and row.job_id is None
+        and row.external_application_id is None
+    ):
+        return False
+    profile_id = profile.id if profile is not None else None
+    if row.auto_application_id is not None:
+        ledger = session.get(AutoApplication, row.auto_application_id)
+        if ledger is None or ledger.mode != 'live':
+            return False
+        if ledger.state not in ('queued', 'preparing', 'ready', 'sending', 'sent', 'uncertain'):
+            return False
+        if (
+            ledger.state == 'sent'
+            and profile_id is not None
+            and not auto_apply.ledger_row_company_is_active(session, profile_id, ledger)
+        ):
+            return False
+    if row.job_id is not None:
+        job = session.get(Job, row.job_id)
+        if job is None or not job.is_active:
+            return False
+        if profile_id is not None:
+            canonical = canonical_application_states_for_jobs(session, profile_id, [job]).get(job.id)
+            if canonical is not None and canonical.status not in auto_apply.ACTIVE_RADIUS_STATUSES:
+                return False
+            if canonical is None and row.auto_application_id is None and row.external_application_id is None:
+                return False
+    if row.external_application_id is not None:
+        ext = session.get(ExternalApplication, row.external_application_id)
+        if ext is None or ext.status not in auto_apply.ACTIVE_SHEET_STATUSES:
+            return False
+    return True
+
+
 def _recompute_retry_match_strength(
     session: Session,
     profile: UserProfile | None,
     row: ApplicationEmail,
     parsed: ParsedEmail,
 ) -> tuple[str, str | None]:
-    """Round 7 (4) + Round 8 (1): recompute match_strength and target on a model retry."""
+    """Round 7 (4) + Round 8 (1) + Round 9 (R8-1): recompute match_strength, target and open state on retry."""
+    if not _retry_target_is_open(session, profile, row):
+        row.match_strength = 'none'
+        return 'none', 'match_changed'
     profile_id = profile.id if profile is not None else None
     match = match_email_to_application(session, profile_id, parsed, kind=row.kind)
     if not _same_match_target(row, match):
@@ -1461,14 +1506,67 @@ def run_model_checks(
     started = monotonic_fn()
     own = own_application_addresses()
     checked = 0
-    for inp in inputs[:max(0, max_calls)]:
+    calls_made = 0
+    limit = max(0, max_calls)
+    for inp in inputs:
+        if calls_made >= limit:
+            break
         if monotonic_fn() - started >= budget_seconds:
             break
-        if not inbox_still_enabled(session_factory):
+        current_inp = inp
+        if inp.is_retry:
+            # Round 9 (R8-1): under the inbox lock, right before each retry's model call,
+            # recompute the match and open state and build the prompt from that fresh result.
+            skip_call = False
+            stop_batch = False
+            try:
+                with session_factory.begin() as session:
+                    auto_apply.acquire_authorise_lock(session)
+                    if not inbox_enabled(session):
+                        stop_batch = True
+                    else:
+                        row = session.scalar(
+                            select(ApplicationEmail)
+                            .where(ApplicationEmail.id == inp.email_id)
+                            .with_for_update()
+                            .execution_options(populate_existing=True)
+                        )
+                        if (
+                            row is None
+                            or row.model_status != 'pending'
+                            or row.resolved_by != 'auto'
+                            or row.ignored
+                        ):
+                            skip_call = True
+                        else:
+                            profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
+                            strength, downgrade_reason = _recompute_retry_match_strength(
+                                session, profile, row, inp.parsed,
+                            )
+                            if strength != 'strong' or downgrade_reason is not None:
+                                row.model_status = None
+                                row.model_next_attempt_at = None
+                                row.needs_review_reason = downgrade_reason or 'weak_match'
+                                row.updated_at = now
+                                skip_call = True
+                            else:
+                                title, company = _application_context(session, row)
+                                current_inp = ModelInput(row.id, inp.parsed, title, company, is_retry=True)
+            except Exception as error:  # noqa: BLE001 - fail closed: skip this retry on DB error
+                LOG.warning('Inbox retry pre-check failed (%s); skipping call', type(error).__name__)
+                continue
+            if stop_batch:
+                LOG.info('Application inbox switched off; stopping the model checks of this batch')
+                break
+            if skip_call:
+                continue
+        elif not inbox_still_enabled(session_factory):
             LOG.info('Application inbox switched off; stopping the model checks of this batch')
             break
+
+        calls_made += 1
         try:
-            verdict: ModelVerdict | None = call_model(inp, model_fn=model_fn)
+            verdict: ModelVerdict | None = call_model(current_inp, model_fn=model_fn)
         except ModelUnavailable as error:
             LOG.info('Inbox model check unavailable (%s); will retry', error)
             verdict = None
@@ -1481,7 +1579,7 @@ def run_model_checks(
                 else:
                     row = session.scalar(
                         select(ApplicationEmail)
-                        .where(ApplicationEmail.id == inp.email_id)
+                        .where(ApplicationEmail.id == current_inp.email_id)
                         .with_for_update()
                         .execution_options(populate_existing=True)
                     )
@@ -1492,7 +1590,7 @@ def run_model_checks(
                         and not row.ignored
                     ):
                         profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
-                        apply_model_verdict(session, profile, row, inp, verdict, now, own_addresses=own)
+                        apply_model_verdict(session, profile, row, current_inp, verdict, now, own_addresses=own)
                         checked += 1
         except Exception as error:  # noqa: BLE001 - one bad check never stops the others
             LOG.warning('Inbox model result could not be stored (%s)', type(error).__name__)
@@ -1984,8 +2082,8 @@ def poll_inbox_once(
             'model_checked': 0,
         }
 
-    # A3: model checks after the cursor is saved; failures only schedule a retry.
-    # Round 7 (4): on a retry, recompute match_strength from the re-parsed mail under current config.
+    # A3 + Round 9 (R8-1): queue re-read retries for run_model_checks, which re-checks match,
+    # target and open state under the lock right before each retry's model call.
     refetched_inputs: list[ModelInput] = []
     reread_ids: set[int] = set()
     for msg in batch.refetched:
@@ -1995,48 +2093,8 @@ def poll_inbox_once(
         again = parse_fetched(msg)
         if again.kind_override is not None:
             continue
-        with factory.begin() as session:
-            auto_apply.acquire_authorise_lock(session)
-            if not inbox_enabled(session):
-                switched_off = True
-                break
-            row = session.scalar(
-                select(ApplicationEmail)
-                .where(ApplicationEmail.id == email_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            if (
-                row is None
-                or row.model_status != 'pending'
-                or row.resolved_by != 'auto'
-                or row.ignored
-            ):
-                continue
-            profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
-            strength, downgrade_reason = _recompute_retry_match_strength(session, profile, row, again)
-            reread_ids.add(email_id)
-            if strength != 'strong' or downgrade_reason is not None:
-                row.model_status = None
-                row.model_next_attempt_at = None
-                row.needs_review_reason = downgrade_reason or 'weak_match'
-                row.updated_at = current_time
-                continue
-            title, company = _application_context(session, row)
-        refetched_inputs.append(ModelInput(email_id, again, title, company, is_retry=True))
-    if switched_off:
-        LOG.info('Application inbox switched off before model retries; stopping')
-        return {
-            'configured': True,
-            'enabled': False,
-            'fetched': len(batch.messages),
-            'ingested': ingested_count,
-            'rescanned': batch.rescanned,
-            'uidvalidity': batch.uidvalidity,
-            'last_uid': batch.last_uid,
-            'partial_error': safe_partial_err or stop_error,
-            'model_checked': 0,
-        }
+        reread_ids.add(email_id)
+        refetched_inputs.append(ModelInput(email_id, again, '', '', is_retry=True))
     if safe_partial_err is None:
         # The re-read was attempted: a mail that is gone, too large or unreadable uses up one retry.
         _record_model_failures(

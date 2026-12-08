@@ -2266,6 +2266,97 @@ class Round8SessionTests(unittest.TestCase):
         self.assertEqual(s3.autonomous_outcome, 'needs_manual')
         self.assertEqual(s3.autonomous_reason, 'eligibility_changed')
 
+    def test_r9_5b_network_boundary_query_string_navigation_dry_run_and_live(self):
+        import asyncio
+        import types
+
+        # 1. Initial page load WITH a query string (and an initial 302 redirect with a query string) is ALLOWED.
+        dry_init = self._session(url='https://careers.kestrel-werke.de/apply?job=1', mode='dry_run', authorised=False)
+        dry_init._capture_screenshot = mock.AsyncMock()
+        r_init = _R5Route(
+            'GET', 'https://careers.kestrel-werke.de/apply?job=1', rtype='document', nav=True,
+            responses=[_R5Resp(302, {'location': 'https://careers.kestrel-werke.de/apply?job=1&lang=de'})],
+        )
+        r_init_redir = _R5Route(
+            'GET', 'https://careers.kestrel-werke.de/apply?job=1&lang=de', rtype='document', nav=True,
+            responses=[_R5Resp(200, {'content-type': 'text/html'}, b'<p>Form</p>')],
+        )
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(dry_init._route(r_init))
+            asyncio.run(dry_init._route(r_init_redir))
+        self.assertEqual(r_init.aborted, [])
+        self.assertEqual(r_init_redir.aborted, [])
+        self.assertIsNone(dry_init.autonomous_outcome)
+
+        # 2. Subsequent main-frame navigation with non-empty query string to reserved host in dry_run
+        #    -> aborted, dry_run_done with "would submit (GET navigation)" WITHOUT any page binding call!
+        r_qnav = _R5Route(
+            'GET', 'https://careers.kestrel-werke.de/submit?name=Ada', rtype='document', nav=True,
+        )
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(dry_init._route(r_qnav))
+        self.assertEqual(r_qnav.aborted, ['blockedbyclient'])
+        self.assertEqual(r_qnav.fetches, [])
+        self.assertEqual(dry_init.autonomous_outcome, 'dry_run_done')
+        self.assertEqual(dry_init.autonomous_reason, 'would submit (GET navigation)')
+        self.assertEqual(dry_init.non_get_requests, 0)
+
+        # 3. Subframe navigation (parent_frame is not None) with a query string is NOT classified as main-frame submit.
+        dry_sub = self._session(url='https://careers.kestrel-werke.de/apply', mode='dry_run', authorised=False)
+        dry_sub._initial_navigation_seen = True
+        r_sub = _R5Route(
+            'GET', 'https://careers.kestrel-werke.de/widget?theme=light', rtype='document', nav=True,
+            responses=[_R5Resp(200, {'content-type': 'text/html'}, b'<p>Widget</p>')],
+        )
+        r_sub.request.frame = types.SimpleNamespace(parent_frame=object())
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(dry_sub._route(r_sub))
+        self.assertEqual(r_sub.aborted, [])
+        self.assertEqual(len(r_sub.fetches), 1)
+        self.assertIsNone(dry_sub.autonomous_outcome)
+
+        # 4. Live mode: subsequent main-frame query-string navigation goes through eligibility hold (fails -> needs_manual + first_request_rejected).
+        checks_fail = []
+        live_fail = self._session(
+            url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True,
+            on_before_submit=lambda: (checks_fail.append(1), False)[1],
+        )
+        live_fail._initial_navigation_seen = True
+        r_live_fail = _R5Route(
+            'GET', 'https://careers.kestrel-werke.de/submit?name=Ada', rtype='document', nav=True,
+        )
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(live_fail._route(r_live_fail))
+        self.assertEqual(checks_fail, [1])
+        self.assertEqual(r_live_fail.aborted, ['blockedbyclient'])
+        self.assertEqual(r_live_fail.fetches, [])
+        self.assertEqual(live_fail.non_get_requests, 0)
+        self.assertTrue(live_fail.first_request_rejected)
+        self.assertEqual(live_fail.autonomous_outcome, 'needs_manual')
+        self.assertEqual(live_fail.autonomous_reason, 'eligibility_changed')
+
+        # 5. Live mode: when eligibility passes, counts non_get_requests += 1 AND uses sensitive=True (cross-origin 302 stops session).
+        checks_ok = []
+        live_ok = self._session(
+            url='https://careers.kestrel-werke.de/apply', mode='live', authorised=True,
+            on_before_submit=lambda: (checks_ok.append(1), True)[1],
+        )
+        live_ok._initial_navigation_seen = True
+        r_live_ok = _R5Route(
+            'GET', 'https://careers.kestrel-werke.de/submit?name=Ada', rtype='document', nav=True,
+            responses=[_R5Resp(302, {'location': 'https://other-origin.example/done'})],
+        )
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(live_ok._route(r_live_ok))
+        self.assertEqual(checks_ok, [1])
+        self.assertEqual(live_ok.non_get_requests, 1)
+        self.assertFalse(live_ok.first_request_rejected)
+        # Sensitive fetch handling aborted the cross-origin 302 instead of emitting a synthetic redirect!
+        self.assertEqual(r_live_ok.fulfilled, [])
+        self.assertEqual(r_live_ok.aborted, ['blockedbyclient'])
+        self.assertEqual(live_ok.autonomous_reason, 'cross_origin_redirect')
+        self.assertEqual(live_ok.autonomous_outcome, 'uncertain')
+
 
 @unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
 class AutonomousBrowserRound8Tests(unittest.TestCase):
@@ -2471,6 +2562,117 @@ class AutonomousBrowserRound8Tests(unittest.TestCase):
         self.assertEqual(posts2, ['/autosave'])
         self.assertEqual(s2.non_get_requests, 1)
         self.assertEqual(s2._post_mode, 'post_allowed')
+
+    def test_r9_5a_chromium_capture_phase_and_idl_effective_method(self):
+        cases = {
+            # Page calls stopPropagation() on form submit: capture-phase listener on window still intercepts it.
+            'stop_propagation_capture': (
+                '<form id="f" action="/submit" method="get">'
+                '<input name="applicant" value="AdaExample">'
+                '<button id="go" type="submit">Apply</button></form>'
+                '<script>'
+                'document.getElementById("f").addEventListener("submit", (e) => { e.stopPropagation(); });'
+                'window.addEventListener("DOMContentLoaded", () => { document.getElementById("go").click(); });'
+                '</script>'
+            ),
+            # Whitespace around "post" is invalid per HTML spec -> native form.method IDL falls back to "get"!
+            'whitespace_form_method_is_get': (
+                '<form id="f" action="/submit" method=" post ">'
+                '<input name="applicant" value="AdaExample">'
+                '<button id="go" type="submit">Apply</button></form>'
+                '<script>'
+                'window.addEventListener("DOMContentLoaded", () => { document.getElementById("go").click(); });'
+                '</script>'
+            ),
+            # Submitter with formmethod=" post " on a POST form -> native submitter.formMethod IDL is "get"!
+            'whitespace_submitter_formmethod_is_get': (
+                '<form id="f" action="/submit" method="post">'
+                '<input name="applicant" value="AdaExample">'
+                '<button id="go" type="submit" formmethod=" post ">Apply</button></form>'
+                '<script>'
+                'window.addEventListener("DOMContentLoaded", () => { document.getElementById("go").click(); });'
+                '</script>'
+            ),
+            # DOM clobbering <input name="method" value="post"> cannot fool native HTMLFormElement.prototype.method getter.
+            'dom_clobbered_method_input': (
+                '<form id="f" action="/submit">'
+                '<input name="method" value="post">'
+                '<input name="applicant" value="AdaExample">'
+                '<button id="go" type="submit">Apply</button></form>'
+                '<script>'
+                'window.addEventListener("DOMContentLoaded", () => { document.getElementById("go").click(); });'
+                '</script>'
+            ),
+        }
+        for label, body in cases.items():
+            with self.subTest(case=label):
+                html = f'<!doctype html><html><body>{body}</body></html>'
+                site, hits, posts = self._site({'/apply': html})
+                s = self._run_session(
+                    f'http://127.0.0.1:{site.server_port}/apply',
+                    mode='dry_run', authorised=False,
+                )
+                self.assertEqual(hits, ['/apply'])
+                self.assertEqual(posts, [])
+                self.assertEqual(s.autonomous_outcome, 'dry_run_done')
+                self.assertEqual(s.autonomous_reason, 'would submit (GET form)')
+                self.assertEqual(s.non_get_requests, 0)
+
+    def test_r9_5b_chromium_bypassed_binding_still_enforced_at_network_boundary(self):
+        # Page deletes window.__radiusGetFormSubmit and navigates via window.location.href with a query string.
+        # Network-boundary enforcement in _route MUST still block dry-run and hold live!
+        html_bypass = (
+            '<!doctype html><html><body><p>Acme GmbH Application</p><script>'
+            'try { delete window.__radiusGetFormSubmit; } catch {}'
+            'window.addEventListener("DOMContentLoaded", () => {'
+            '  window.location.href = "/submit?applicant=AdaExample&role=PM";'
+            '});'
+            '</script></body></html>'
+        )
+
+        # 1. Dry-run: initial URL with query string loads cleanly, then /submit?... is aborted at network boundary.
+        site_dry, hits_dry, _ = self._site({'/apply': html_bypass})
+        s_dry = self._run_session(
+            f'http://127.0.0.1:{site_dry.server_port}/apply?ref=board',
+            mode='dry_run', authorised=False,
+        )
+        self.assertEqual(hits_dry, ['/apply?ref=board'])
+        self.assertFalse(any('/submit' in h for h in hits_dry), hits_dry)
+        self.assertEqual(s_dry.autonomous_outcome, 'dry_run_done')
+        self.assertEqual(s_dry.autonomous_reason, 'would submit (GET navigation)')
+        self.assertEqual(s_dry.non_get_requests, 0)
+
+        # 2. Live (ineligible): /submit?... triggers eligibility hold, is aborted, sets first_request_rejected=True.
+        site_ref, hits_ref, _ = self._site({'/apply': html_bypass})
+        checked_ref = []
+        s_ref = self._run_session(
+            f'http://127.0.0.1:{site_ref.server_port}/apply?ref=board',
+            mode='live', authorised=True,
+            on_before_submit=lambda: (checked_ref.append(1), False)[1],
+        )
+        self.assertEqual(checked_ref, [1])
+        self.assertEqual(hits_ref, ['/apply?ref=board'])
+        self.assertFalse(any('/submit' in h for h in hits_ref), hits_ref)
+        self.assertEqual(s_ref.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s_ref.autonomous_reason, 'eligibility_changed')
+        self.assertTrue(s_ref.first_request_rejected)
+        self.assertEqual(s_ref.non_get_requests, 0)
+
+        # 3. Live (eligible): eligibility hold passes, /submit?... reaches server and counts as non_get_requests == 1.
+        site_ok, hits_ok, _ = self._site({
+            '/apply': html_bypass,
+            '/submit': '<!doctype html><html><body><p>Thank you! Your application has been submitted.</p></body></html>',
+        })
+        checked_ok = []
+        s_ok = self._run_session(
+            f'http://127.0.0.1:{site_ok.server_port}/apply?ref=board',
+            mode='live', authorised=True,
+            on_before_submit=lambda: (checked_ok.append(1), True)[1],
+        )
+        self.assertEqual(checked_ok, [1])
+        self.assertTrue(any(h.startswith('/submit?applicant=AdaExample') for h in hits_ok), hits_ok)
+        self.assertEqual(s_ok.non_get_requests, 1)
+        self.assertFalse(s_ok.first_request_rejected)
 
 
 if __name__ == '__main__':

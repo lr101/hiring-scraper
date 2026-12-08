@@ -4093,6 +4093,273 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             self.assertEqual(match.job_id, job_b)
             self.assertNotEqual(match.auto_application_id, ledger_a)
 
+    # --- Review round 9 (R8-1, R8-2a, R8-2b, R8-3) ---------------------------------
+
+    def test_r9_1_retry_rechecked_immediately_before_each_model_call_and_rejects_closed_target(self):
+        with self.factory.begin() as session:
+            job_a, ledger_a = self._r4_sent_job(session, 'oakridge')
+            job_b, ledger_b = self._r4_sent_job(session, 'pinecrest')
+            job_c, ledger_c = self._r4_sent_job(session, 'willowbay')
+
+        body = 'Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.'
+        mail_a = _build_eml(
+            from_addr='talent@oakridge.invalid', subject='Einladung A', body_text=body,
+            message_id='<r9-1-a@oakridge.invalid>',
+            in_reply_to='<sent-oakridge@fictional-mailbox.invalid>',
+        )
+        mail_b = _build_eml(
+            from_addr='talent@pinecrest.invalid', subject='Einladung B', body_text=body,
+            message_id='<r9-1-b@pinecrest.invalid>',
+            in_reply_to='<sent-pinecrest@fictional-mailbox.invalid>',
+        )
+        mail_c = _build_eml(
+            from_addr='talent@willowbay.invalid', subject='Einladung C', body_text=body,
+            message_id='<r9-1-c@willowbay.invalid>',
+            in_reply_to='<sent-willowbay@fictional-mailbox.invalid>',
+        )
+        imap = FakeReadOnlyImap(uidvalidity=4091, messages_by_uid={1: mail_a, 2: mail_b, 3: mail_c})
+        t0 = datetime(2026, 12, 8, 11, 0, tzinfo=timezone.utc)
+
+        # Poll 1: model offline -> all three stored pending_model.
+        self.model_impl = lambda _p, _s: (_ for _ in ()).throw(RuntimeError('offline'))
+        with patch.dict(os.environ, self._R4_ENV, clear=True):
+            auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap, now=t0)
+
+        # Poll 2 (+2h): during retry A's model call:
+        # - application B is closed (reply-chain match, but no longer open!) -> B must be skipped with match_changed.
+        # - job C's title is updated -> C's prompt MUST be built from the fresh DB title right before C's call.
+        def mutate_between_retries(prompt, schema):
+            if 'Oakridge' in prompt:
+                with self.factory.begin() as session:
+                    app_b = session.scalar(select(JobApplication).where(JobApplication.job_id == job_b))
+                    app_b.status = 'closed'
+                    jc = session.get(Job, job_c)
+                    jc.title = 'Willowbay Principal Platform Engineer'
+            return rule_echo_model(prompt, schema)
+
+        self.model_calls.clear()
+        self.model_impl = mutate_between_retries
+        with patch.dict(os.environ, self._R4_ENV, clear=True):
+            auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory, imap_factory=lambda _c: imap, now=t0 + timedelta(hours=2),
+            )
+
+        # Only A and C reached the model; B was re-checked immediately before its call and skipped!
+        self.assertEqual(len(self.model_calls), 2)
+        self.assertIn('Oakridge', self.model_calls[0])
+        self.assertIn('Willowbay Principal Platform Engineer', self.model_calls[1])
+        self.assertFalse(any('Pinecrest' in call for call in self.model_calls))
+
+        with self.factory() as session:
+            row_a = session.scalars(select(ApplicationEmail).where(ApplicationEmail.message_id == '<r9-1-a@oakridge.invalid>')).one()
+            row_b = session.scalars(select(ApplicationEmail).where(ApplicationEmail.message_id == '<r9-1-b@pinecrest.invalid>')).one()
+            row_c = session.scalars(select(ApplicationEmail).where(ApplicationEmail.message_id == '<r9-1-c@willowbay.invalid>')).one()
+            self.assertEqual(row_a.model_status, 'confirmed')
+            self.assertEqual(row_c.model_status, 'confirmed')
+            self.assertEqual(row_b.match_strength, 'none')
+            self.assertEqual(row_b.needs_review_reason, 'match_changed')
+            self.assertIsNone(row_b.model_status)
+            self.assertFalse(row_b.applied)
+            self.assertEqual(self._stage(session, job_b), 'closed')
+
+        # Also verify an inactive job (job.is_active=False) on a reply-chain retry sets match_changed and skips call.
+        with self.factory.begin() as session:
+            job_d, _ = self._r4_sent_job(session, 'hazelwood')
+        mail_d = _build_eml(
+            from_addr='talent@hazelwood.invalid', subject='Einladung D', body_text=body,
+            message_id='<r9-1-d@hazelwood.invalid>',
+            in_reply_to='<sent-hazelwood@fictional-mailbox.invalid>',
+        )
+        imap_d = FakeReadOnlyImap(uidvalidity=4092, messages_by_uid={1: mail_d})
+        self.model_impl = lambda _p, _s: (_ for _ in ()).throw(RuntimeError('offline'))
+        with patch.dict(os.environ, self._R4_ENV, clear=True):
+            auto_apply_inbox.poll_inbox_once(session_factory=self.factory, imap_factory=lambda _c: imap_d, now=t0)
+        with self.factory.begin() as session:
+            session.get(Job, job_d).is_active = False
+        self.model_calls.clear()
+        self.model_impl = rule_echo_model
+        with patch.dict(os.environ, self._R4_ENV, clear=True):
+            auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory, imap_factory=lambda _c: imap_d, now=t0 + timedelta(hours=2),
+            )
+        self.assertEqual(self.model_calls, [])
+        with self.factory() as session:
+            row_d = session.scalars(select(ApplicationEmail).where(ApplicationEmail.message_id == '<r9-1-d@hazelwood.invalid>')).one()
+            self.assertEqual((row_d.match_strength, row_d.needs_review_reason, row_d.model_status), ('none', 'match_changed', None))
+
+    def test_r9_2a_and_2b_dsn_raw_body_bytes_and_strict_returned_header_validation(self):
+        import base64
+        import quopri
+
+        # R8-2a: BytesGenerator must not be used to re-serialise returned MIME parts.
+        self.assertFalse(hasattr(auto_apply_inbox_core, 'BytesGenerator'))
+
+        def _dsn_custom(part_headers_raw: bytes, part_body_raw: bytes, *, suffix: str,
+                        include_ds_orig_id: bool = True) -> bytes:
+            ds_orig = 'Original-Message-ID: <sent-dsnr9@fictional-mailbox.invalid>\r\n' if include_ds_orig_id else ''
+            return (
+                f'From: MAILER-DAEMON@mx.fictional-relay.invalid\r\n'
+                f'To: applicant@fictional-mailbox.invalid\r\n'
+                f'Subject: Undelivered Mail ({suffix})\r\n'
+                f'Date: Tue, 08 Dec 2026 10:00:00 +0000\r\n'
+                f'Message-ID: <r9-dsn-{suffix}@mx.fictional-relay.invalid>\r\n'
+                f'MIME-Version: 1.0\r\n'
+                f'Content-Type: multipart/report; report-type=delivery-status; boundary="R9B"\r\n'
+                f'\r\n--R9B\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n'
+                f'Delivery failed permanently.\r\n'
+                f'--R9B\r\nContent-Type: message/delivery-status\r\n\r\n'
+                f'Reporting-MTA: dns; mx.fictional-relay.invalid\r\n'
+                f'{ds_orig}\r\n'
+                f'Final-Recipient: rfc822; jobs@dsnr9.invalid\r\n'
+                f'Action: failed\r\n'
+                f'Status: 5.1.1\r\n'
+                f'--R9B\r\n'
+            ).encode('utf-8') + part_headers_raw + b'\r\n' + part_body_raw + b'\r\n--R9B--\r\n'
+
+        with self.factory.begin() as session:
+            _job_id, ledger_id = self._r4_sent_job(session, 'dsnr9')
+
+        valid_inner = (
+            b'From: applicant@fictional-mailbox.invalid\r\n'
+            b'To: jobs@dsnr9.invalid\r\n'
+            b'Message-ID: <sent-dsnr9@fictional-mailbox.invalid>\r\n'
+            b'Subject: Application\r\n\r\n'
+            b'Original body\r\n'
+        )
+        valid_b64 = base64.encodebytes(valid_inner)
+
+        # R8-2a: message/rfc822 with QP soft line breaks & encoded chars that BytesParser would mangle if re-serialised.
+        qp_rfc822_folded = (
+            b'From: applicant@fictional-mailbox.invalid\r\n'
+            b'Message-ID: =3Csent-dsnr9@fictional-mailbox.invalid=3E=\r\n'
+            b' =3Csecond@fictional-mailbox.invalid=3E\r\n'
+            b'Subject: Application\r\n\r\nBody\r\n'
+        )
+        qp_rfc822_valid = (
+            b'From: applicant@fictional-mailbox.invalid\r\n'
+            b'Message-ID: =3Csent-dsnr9@fictional-mailbox.invalid=3E\r\n'
+            b'Subject: Application\r\n\r\nBody\r\n'
+        )
+
+        # R8-2b malformed cases: every single one MUST produce dsn_original_message_ids == () and NO bounce.
+        malformed_cases = [
+            # Empty CTE header (was silently ignored before R8-2b!)
+            ('empty_cte', b'Content-Type: message/rfc822\r\nContent-Transfer-Encoding:   \r\n', valid_inner),
+            # Duplicate CTE where one is empty (was silently ignored before R8-2b!)
+            ('empty_plus_b64_cte',
+             b'Content-Type: message/global\r\nContent-Transfer-Encoding: \r\nContent-Transfer-Encoding: base64\r\n',
+             valid_b64),
+            # Duplicate identical CTE headers
+            ('dup_b64_cte',
+             b'Content-Type: message/global\r\nContent-Transfer-Encoding: base64\r\nContent-Transfer-Encoding: base64\r\n',
+             valid_b64),
+            # compat32 MissingHeaderBodySeparatorDefect after valid Message-ID
+            ('missing_hdr_body_sep',
+             b'Content-Type: text/rfc822-headers\r\n',
+             b'From: applicant@fictional-mailbox.invalid\r\nMessage-ID: <sent-dsnr9@fictional-mailbox.invalid>\r\nnot a header line\r\nSubject: Hi\r\n'),
+            # compat32 InvalidHeaderDefect (missing header name)
+            ('invalid_header_defect',
+             b'Content-Type: text/rfc822-headers\r\n',
+             b': bad-header\r\nMessage-ID: <sent-dsnr9@fictional-mailbox.invalid>\r\n'),
+            # Two identical Message-ID headers in returned headers
+            ('two_identical_msgids',
+             b'Content-Type: text/rfc822-headers\r\n',
+             b'From: applicant@fictional-mailbox.invalid\r\nMessage-ID: <sent-dsnr9@fictional-mailbox.invalid>\r\nMessage-ID: <sent-dsnr9@fictional-mailbox.invalid>\r\n'),
+            # R8-2a QP message/rfc822 with folded second ID decoded from raw bytes
+            ('qp_rfc822_two_ids',
+             b'Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable\r\n',
+             qp_rfc822_folded),
+        ]
+        uid = 1
+        for label, part_hdrs, part_body in malformed_cases:
+            with self.subTest(case=label):
+                raw = _dsn_custom(part_hdrs, part_body, suffix=label, include_ds_orig_id=True)
+                parsed = parse_email_bytes(raw, uid=uid, uidvalidity=4093, folder='INBOX')
+                uid += 1
+                self.assertTrue(parsed.is_dsn_report)
+                self.assertEqual(parsed.dsn_original_message_ids, ())
+                with self.factory.begin() as session:
+                    row = self._ingest(session, [parsed])[0]
+                    self.assertFalse(row.applied)
+                    self.assertEqual(row.kind, 'other')
+                    self.assertEqual(session.get(AutoApplication, ledger_id).state, 'sent')
+
+        # Valid case-insensitive whitespace-trimmed CTE + QP message/rfc822 decoded from raw bytes + multipart headers-only.
+        valid_cases = [
+            ('upper_trimmed_b64', b'Content-Type: message/global\r\nContent-Transfer-Encoding:   BASE64  \r\n', valid_b64),
+            ('qp_rfc822_valid', b'Content-Type: message/rfc822\r\nContent-Transfer-Encoding: Quoted-Printable\r\n', qp_rfc822_valid),
+            ('multipart_headers_only', b'Content-Type: text/rfc822-headers\r\n',
+             b'From: applicant@fictional-mailbox.invalid\r\nMessage-ID: <sent-dsnr9@fictional-mailbox.invalid>\r\nContent-Type: multipart/mixed; boundary="APPB"\r\n'),
+        ]
+        for label, part_hdrs, part_body in valid_cases:
+            with self.subTest(valid_case=label):
+                raw = _dsn_custom(part_hdrs, part_body, suffix=label, include_ds_orig_id=False)
+                parsed = parse_email_bytes(raw, uid=uid, uidvalidity=4093, folder='INBOX')
+                uid += 1
+                self.assertEqual(parsed.dsn_original_message_ids, ('<sent-dsnr9@fictional-mailbox.invalid>',))
+
+        # Confirm the valid bounced DSN actually flips the ledger row.
+        bounce_raw = _dsn_custom(
+            b'Content-Type: message/rfc822\r\nContent-Transfer-Encoding: Quoted-Printable\r\n',
+            qp_rfc822_valid, suffix='apply-bounce', include_ds_orig_id=False,
+        )
+        with self.factory.begin() as session:
+            self._ingest(session, [parse_email_bytes(bounce_raw, uid=uid, uidvalidity=4093, folder='INBOX')])
+            ledger = session.get(AutoApplication, ledger_id)
+            self.assertEqual((ledger.state, ledger.reason), ('needs_manual', 'bounced'))
+
+    def test_r9_3_in_reply_to_and_references_ignore_ids_inside_comments_and_quotes(self):
+        with self.factory.begin() as session:
+            job_a, ledger_a = self._r4_sent_job(session, 'acmegmbh')
+            job_b, ledger_b = self._r4_sent_job(session, 'contosoag')
+
+        body = 'Wir möchten Sie gerne zu einem Vorstellungsgespräch einladen.'
+
+        # 1. Nested comments and escaped parens (quoted pairs) hiding app A's ID must be ignored -> matches ONLY app B.
+        raw_comment = (
+            'From: recruiting@shared-agency.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Einladung (commented parent)\r\n'
+            'Date: Tue, 08 Dec 2026 11:00:00 +0000\r\n'
+            'Message-ID: <r9-3-comment@shared-agency.invalid>\r\n'
+            'In-Reply-To: (outer (inner <sent-acmegmbh@fictional-mailbox.invalid>) escaped \\) <sent-acmegmbh@fictional-mailbox.invalid>) <sent-contosoag@fictional-mailbox.invalid>\r\n'
+            'References: (escaped backslash \\\\) "quoted (<sent-acmegmbh@fictional-mailbox.invalid>" "esc \\" <sent-acmegmbh@fictional-mailbox.invalid>" <sent-contosoag@fictional-mailbox.invalid>\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            f'{body}\r\n'
+        ).encode('utf-8')
+        parsed = parse_email_bytes(raw_comment, uid=1, uidvalidity=4094, folder='INBOX')
+        self.assertEqual(parsed.in_reply_to_ids, ('<sent-contosoag@fictional-mailbox.invalid>',))
+        self.assertEqual(parsed.in_reply_to, '<sent-contosoag@fictional-mailbox.invalid>')
+        self.assertEqual(parsed.references, ('<sent-contosoag@fictional-mailbox.invalid>',))
+        with self.factory.begin() as session:
+            match = auto_apply_inbox.match_email_to_application(session, self.profile_id, parsed, kind='interview')
+            self.assertEqual(match.match_strength, 'strong')
+            self.assertEqual(match.matched_via, 'reply_chain')
+            self.assertEqual(match.auto_application_id, ledger_b)
+            self.assertEqual(match.job_id, job_b)
+            self.assertNotEqual(match.auto_application_id, ledger_a)
+
+        # 2. Comment-only In-Reply-To yields NO IDs and does NOT match app A.
+        raw_only_comment = (
+            'From: recruiting@shared-agency.invalid\r\n'
+            'To: applicant@fictional-mailbox.invalid\r\n'
+            'Subject: Einladung (comment only)\r\n'
+            'Date: Tue, 08 Dec 2026 11:01:00 +0000\r\n'
+            'Message-ID: <r9-3-comment-only@shared-agency.invalid>\r\n'
+            'In-Reply-To: Your message (<sent-acmegmbh@fictional-mailbox.invalid>)\r\n'
+            'MIME-Version: 1.0\r\n'
+            'Content-Type: text/plain; charset=utf-8\r\n\r\n'
+            f'{body}\r\n'
+        ).encode('utf-8')
+        parsed_only = parse_email_bytes(raw_only_comment, uid=2, uidvalidity=4094, folder='INBOX')
+        self.assertEqual(parsed_only.in_reply_to_ids, ())
+        self.assertIsNone(parsed_only.in_reply_to)
+        with self.factory.begin() as session:
+            match_only = auto_apply_inbox.match_email_to_application(session, self.profile_id, parsed_only, kind='interview')
+            self.assertEqual(match_only.match_strength, 'none')
+            self.assertIsNone(match_only.auto_application_id)
+
 
 if __name__ == '__main__':
     unittest.main()

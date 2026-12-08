@@ -3091,11 +3091,11 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             outcome = auto_apply.execute_email_application(
                 id_slow, session_factory=self.factory, monotonic_fn=lambda: next(clock_ticks),
             )
-        self.assertEqual(outcome, 'deferred')
+        self.assertEqual(outcome, 'ready')
         self.assertEqual(slow_events, ['rcpt', 'rset', 'quit'])
         with self.factory() as session:
             r = session.get(AutoApplication, id_slow)
-            self.assertEqual((r.state, r.send_attempted), ('ready', False))
+            self.assertEqual((r.state, r.send_attempted, r.reason), ('ready', False, 'smtp:timeout'))
             self.assertIsNotNone(r.next_attempt_at)
 
         # Branch E: Exception AFTER commit, BEFORE data() starts (data_started=False) -> ready + send_attempted cleared!
@@ -3130,8 +3130,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         # Branch E2: Post-commit >30s timeout before data() starts -> RSET + claim-token-fenced clear of send_attempted.
         id_postcommit_slow = make_ready_email('postcommitslow')
         postcommit_events = []
-        # 1: rcpt_done_at=100, 2: pre-noop=105, 3: post-noop=106, 4: post-commit=135 (>30s!)
-        post_ticks = iter([100.0, 105.0, 106.0, 135.0])
+        # 1: rcpt_deadline=100+30, 2: pre-tx=102, 3: pre-noop=105, 4: post-noop=106, 5: post-commit=135 (>30s!)
+        post_ticks = iter([100.0, 102.0, 105.0, 106.0, 135.0])
 
         class PostCommitSlowSmtp:
             def __init__(self, *a, **kw): pass
@@ -3244,6 +3244,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                     asyncio.run(s._route(AutosaveRoute()))
                 observed['aborted'] = aborted
                 observed['fetches'] = fetches
+                observed['first_request_rejected'] = s.first_request_rejected
                 return apply_session.AutonomousFormResult(
                     outcome=s.autonomous_outcome or 'needs_manual',
                     reason=s.autonomous_reason,
@@ -3253,6 +3254,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
                     submit_committed=s._submit_committed,
                     non_get_requests=s.non_get_requests,
                     websockets_left=s.websockets_left,
+                    first_request_rejected=s.first_request_rejected,
                 )
             finally:
                 s.close()
@@ -3261,12 +3263,398 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         self.assertEqual(observed['initial_post_mode'], 'no_post')
         self.assertEqual(observed['aborted'], ['blockedbyclient'])
         self.assertEqual(observed['fetches'], [])
+        self.assertTrue(observed['first_request_rejected'])
         self.assertEqual(outcome, 'needs_manual')
         with self.factory() as session:
             row = session.get(AutoApplication, ledger_id)
             self.assertEqual((row.state, row.reason), ('needs_manual', 'eligibility_changed'))
-            self.assertFalse(row.send_attempted)
+            self.assertTrue(row.send_attempted)
             self.assertIsNone(row.sent_at)
+
+    def test_r9_4a_rcpt_deadline_sets_db_timeouts_skips_under_1s_bounds_noop_and_recovers_on_lock_timeout(self):
+        from contextlib import contextmanager
+        from sqlalchemy import text as sa_text
+
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.fictional-mail.invalid',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'applicant',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'test-password',
+            'RADIUS_APPLY_FROM': 'apply@fictional-mail.invalid',
+        }
+        self._enable_settings(enabled=True, mode='live', channels=['email'], daily_limit=20)
+
+        def make_ready_email(slug: str) -> int:
+            job_id = self._add_job(
+                company_name=f'{slug.title()} Works',
+                title='Backend Engineer',
+                url=f'https://{slug}.example.org/jobs/1',
+                score=75,
+                application_email=f'jobs@{slug}.invalid',
+            )
+            docs = self._add_ready_docs(job_id, language='de')
+            with self.factory.begin() as session:
+                row = AutoApplication(
+                    profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                    company_keys=[f'{slug} works'], channel='email', target=f'jobs@{slug}.invalid',
+                    mode='live', state='ready', documents=docs,
+                )
+                session.add(row)
+                session.flush()
+                return row.id
+
+        # 1. Under 1s remaining after RCPT -> authorising transaction is NOT started; RSET + close + retry.
+        id_under1s = make_ready_email('under1s')
+        tx_sqls: list[str] = []
+        base_factory = self.factory
+
+        class RecordingFactory:
+            def __call__(self):
+                return base_factory()
+
+            @contextmanager
+            def begin(self):
+                with base_factory.begin() as sess:
+                    orig_exec = sess.execute
+
+                    def spy_exec(stmt, *a, **kw):
+                        tx_sqls.append(str(stmt))
+                        return orig_exec(stmt, *a, **kw)
+
+                    sess.execute = spy_exec
+                    yield sess
+
+        under1s_events = []
+        # 1: rcpt_deadline=100+30=130, 2: remaining=130-129.4=0.6s (< 1.0s!)
+        ticks_under1s = iter([100.0, 129.4])
+
+        class Under1sSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): under1s_events.append('rcpt'); return (250, b'OK')
+            def noop(self): under1s_events.append('noop'); return (250, b'OK')
+            def rset(self): under1s_events.append('rset'); return (250, b'OK')
+            def data(self, raw): under1s_events.append('data'); return (250, b'OK')
+            def quit(self): under1s_events.append('quit')
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', Under1sSmtp):
+            outcome = auto_apply.execute_email_application(
+                id_under1s, session_factory=RecordingFactory(), monotonic_fn=lambda: next(ticks_under1s),
+            )
+        self.assertEqual(outcome, 'ready')
+        self.assertEqual(under1s_events, ['rcpt', 'rset', 'quit'])
+        # Authorising transaction (SET LOCAL synchronous_commit) was NEVER started!
+        self.assertFalse(any('synchronous_commit' in s for s in tx_sqls), tx_sqls)
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_under1s)
+            self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
+
+        # 2. Normal run: lock_timeout & statement_timeout set to remaining time, and NOOP socket timeout bounded + restored.
+        id_bounded = make_ready_email('bounded')
+        tx_sqls.clear()
+        sock_timeouts: list[float | None] = []
+        # 1: rcpt_deadline=100+30=130, 2: pre-tx=117.5 (12500ms), 3: pre-noop=118.0 (12.0s), 4: post-noop=118.5, 5: post-commit=119.0
+        ticks_bounded = iter([100.0, 117.5, 118.0, 118.5, 119.0])
+
+        class FakeSock:
+            def __init__(self):
+                self._t = 30.0
+
+            def gettimeout(self):
+                return self._t
+
+            def settimeout(self, val):
+                sock_timeouts.append(val)
+                self._t = val
+
+        class BoundedSmtp:
+            def __init__(self, *a, **kw):
+                self.sock = FakeSock()
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): return (250, b'OK')
+            def noop(self):
+                self.noop_seen_timeout = self.sock.gettimeout()
+                return (250, b'OK')
+            def data(self, raw):
+                self.data_seen_timeout = self.sock.gettimeout()
+                return (250, b'OK')
+            def quit(self): pass
+
+        created_smtp = []
+
+        def make_bounded(*a, **kw):
+            inst = BoundedSmtp(*a, **kw)
+            created_smtp.append(inst)
+            return inst
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', side_effect=make_bounded):
+            outcome_b = auto_apply.execute_email_application(
+                id_bounded, session_factory=RecordingFactory(), monotonic_fn=lambda: next(ticks_bounded),
+            )
+        self.assertEqual(outcome_b, 'sent')
+        self.assertTrue(any("SET LOCAL lock_timeout = '12500ms'" in s for s in tx_sqls), tx_sqls)
+        self.assertTrue(any("SET LOCAL statement_timeout = '12500ms'" in s for s in tx_sqls), tx_sqls)
+        self.assertEqual(sock_timeouts, [12.0, 30.0])
+        self.assertEqual(created_smtp[0].noop_seen_timeout, 12.0)
+        self.assertEqual(created_smtp[0].data_seen_timeout, 30.0)
+
+        # 3. Real PostgreSQL lock_timeout fires when another session holds the authorise advisory lock:
+        #    rolls back, sends RSET + close, then records retry with send_attempted=False.
+        id_lockto = make_ready_email('lockto')
+        lock_events: list[str] = []
+        holder_sess = self.factory()
+        holder_tx = holder_sess.begin()
+        self.addCleanup(lambda: (holder_tx.rollback() if holder_tx.is_active else None, holder_sess.close()))
+        # Hold the advisory lock only AFTER Phase 1 succeeds (right inside rcpt()).
+        # Remaining time is 1.0s -> SET LOCAL lock_timeout = '1000ms'.
+        ticks_lockto = iter([100.0, 129.0])
+
+        class LockTimeoutSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip):
+                lock_events.append('rcpt')
+                # Acquire the authorise advisory lock on the second connection while Phase 3 tries to acquire it.
+                holder_sess.execute(
+                    sa_text('SELECT pg_advisory_xact_lock(:ns, :key)'),
+                    {'ns': auto_apply.AUTO_APPLY_LOCK_NAMESPACE, 'key': auto_apply.AUTO_APPLY_AUTHORISE_LOCK_KEY},
+                )
+                return (250, b'OK')
+            def noop(self): lock_events.append('noop'); return (250, b'OK')
+            def rset(self):
+                lock_events.append('rset')
+                # Release holder lock during RSET so the subsequent retry-recording transaction succeeds!
+                if holder_tx.is_active:
+                    holder_tx.rollback()
+                return (250, b'OK')
+            def data(self, raw): lock_events.append('data'); return (250, b'OK')
+            def quit(self): lock_events.append('quit')
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', LockTimeoutSmtp):
+            outcome_l = auto_apply.execute_email_application(
+                id_lockto, session_factory=self.factory, monotonic_fn=lambda: next(ticks_lockto),
+            )
+        self.assertEqual(outcome_l, 'ready')
+        self.assertEqual(lock_events, ['rcpt', 'rset', 'quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_lockto)
+            self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
+
+        # 4. NOOP times out -> rolls back authorising tx, sends RSET + close, records retry with send_attempted=False.
+        id_noopto = make_ready_email('noopto')
+        noopto_events: list[str] = []
+
+        class NoopTimeoutSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): noopto_events.append('rcpt'); return (250, b'OK')
+            def noop(self):
+                noopto_events.append('noop')
+                raise TimeoutError('noop timed out')
+            def rset(self): noopto_events.append('rset'); return (250, b'OK')
+            def data(self, raw): noopto_events.append('data'); return (250, b'OK')
+            def quit(self): noopto_events.append('quit')
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', NoopTimeoutSmtp):
+            outcome_n = auto_apply.execute_email_application(id_noopto, session_factory=self.factory)
+        self.assertEqual(outcome_n, 'ready')
+        self.assertEqual(noopto_events, ['rcpt', 'noop', 'rset', 'quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_noopto)
+            self.assertEqual((r.state, r.send_attempted, r.reason, r.attempts), ('ready', False, 'smtp:timeout', 1))
+
+    def test_r9_4b_commit_exception_covered_by_pre_data_handler(self):
+        from contextlib import contextmanager
+        from sqlalchemy.exc import OperationalError
+
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.fictional-mail.invalid',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_SMTP_USER': 'applicant',
+            'RADIUS_APPLY_SMTP_PASSWORD': 'test-password',
+            'RADIUS_APPLY_FROM': 'apply@fictional-mail.invalid',
+        }
+        self._enable_settings(enabled=True, mode='live', channels=['email'], daily_limit=20)
+
+        def make_ready_email(slug: str) -> int:
+            job_id = self._add_job(
+                company_name=f'{slug.title()} Works',
+                title='Platform Engineer',
+                url=f'https://{slug}.example.org/jobs/1',
+                score=75,
+                application_email=f'jobs@{slug}.invalid',
+            )
+            docs = self._add_ready_docs(job_id, language='de')
+            with self.factory.begin() as session:
+                row = AutoApplication(
+                    profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                    company_keys=[f'{slug} works'], channel='email', target=f'jobs@{slug}.invalid',
+                    mode='live', state='ready', documents=docs,
+                )
+                session.add(row)
+                session.flush()
+                return row.id
+
+        base_factory = self.factory
+
+        other_claim_token = '11111111-1111-4111-8111-111111111111'
+
+        def make_commit_fault_factory(*, commit_actually_succeeded: bool, tamper_claim: bool = False):
+            call_count = [0]
+
+            class CommitFaultFactory:
+                def __call__(self):
+                    return base_factory()
+
+                @contextmanager
+                def begin(self):
+                    call_count[0] += 1
+                    n = call_count[0]
+                    if n == 2:  # Phase 3 authorising transaction
+                        if commit_actually_succeeded:
+                            with base_factory.begin() as sess:
+                                yield sess
+                            if tamper_claim:
+                                with base_factory.begin() as tamper:
+                                    r = tamper.scalar(
+                                        select(AutoApplication).where(AutoApplication.state == 'sending')
+                                    )
+                                    if r is not None:
+                                        r.claim_token = other_claim_token
+                            # Simulate lost commit acknowledgement AFTER PostgreSQL committed!
+                            raise OperationalError('COMMIT', {}, ConnectionResetError('lost commit ack'))
+                        else:
+                            sess = base_factory()
+                            try:
+                                yield sess
+                                sess.rollback()
+                            finally:
+                                sess.close()
+                            raise OperationalError('COMMIT', {}, ConnectionResetError('commit never happened'))
+                    else:
+                        with base_factory.begin() as sess:
+                            yield sess
+
+            return CommitFaultFactory()
+
+        # Case 1: Lost commit ack where PostgreSQL DID commit (state='sending', send_attempted=True).
+        # Must close SMTP without DATA, then reset to ready + send_attempted=False fenced by claim_token.
+        id_lost_ack = make_ready_email('lostack')
+        events_1: list[str] = []
+
+        class RecordingSmtp:
+            def __init__(self, *a, **kw): pass
+            def ehlo(self): pass
+            def starttls(self, context=None): pass
+            def login(self, u, p): pass
+            def mail(self, sender): return (250, b'OK')
+            def rcpt(self, recip): return (250, b'OK')
+            def noop(self): return (250, b'OK')
+            def rset(self): events_1.append('rset'); return (250, b'OK')
+            def data(self, raw): events_1.append('data'); return (250, b'OK')
+            def quit(self): events_1.append('quit')
+
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', RecordingSmtp):
+            outcome_1 = auto_apply.execute_email_application(
+                id_lost_ack, session_factory=make_commit_fault_factory(commit_actually_succeeded=True),
+            )
+        self.assertEqual(outcome_1, 'ready')
+        self.assertEqual(events_1, ['quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_lost_ack)
+            self.assertEqual((r.state, r.send_attempted, r.attempts), ('ready', False, 1))
+            self.assertIsNone(r.claim_token)
+            self.assertIsNone(r.sending_started_at)
+
+        # Case 2: Commit exception where PostgreSQL rolled back (commit never happened).
+        # The sending+claim_token update matches nothing, so the existing pre-auth retry path applies!
+        id_no_commit = make_ready_email('nocommit')
+        events_1.clear()
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', RecordingSmtp):
+            outcome_2 = auto_apply.execute_email_application(
+                id_no_commit, session_factory=make_commit_fault_factory(commit_actually_succeeded=False),
+            )
+        self.assertEqual(outcome_2, 'ready')
+        self.assertEqual(events_1, ['quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_no_commit)
+            self.assertEqual((r.state, r.send_attempted, r.attempts), ('ready', False, 1))
+            self.assertIsNone(r.claim_token)
+
+        # Case 3: Claim token changed after lost commit ack -> fenced update matches nothing, row untouched!
+        id_fenced = make_ready_email('fencedack')
+        events_1.clear()
+        with patch.dict(os.environ, env, clear=False), patch.object(smtplib, 'SMTP', RecordingSmtp):
+            outcome_3 = auto_apply.execute_email_application(
+                id_fenced,
+                session_factory=make_commit_fault_factory(commit_actually_succeeded=True, tamper_claim=True),
+            )
+        self.assertEqual(outcome_3, 'noop')
+        self.assertEqual(events_1, ['quit'])
+        with self.factory() as session:
+            r = session.get(AutoApplication, id_fenced)
+            self.assertEqual((r.state, r.send_attempted, r.claim_token), ('sending', True, other_claim_token))
+
+    def test_r9_6_first_request_rejected_flag_keeps_send_attempted_without_inferring_from_zero_non_get(self):
+        self._enable_settings(enabled=True, mode='live', channels=['form'], min_score=60, manual_score=85)
+
+        # 1. Explicit first_request_rejected=True with non_get_requests=0 -> needs_manual + KEEP send_attempted=True.
+        _job1, ledger1 = self._r5_live_form_row('Acme GmbH')
+        outcome1 = self._r5_execute(
+            ledger1,
+            lambda **_kw: apply_session.AutonomousFormResult(
+                outcome='needs_manual',
+                reason='eligibility_changed',
+                summary='Rejected by eligibility hold.',
+                log=[],
+                screenshot=None,
+                submit_committed=True,
+                non_get_requests=0,
+                websockets_left=0,
+                first_request_rejected=True,
+            ),
+        )
+        self.assertEqual(outcome1, 'needs_manual')
+        with self.factory() as session:
+            r1 = session.get(AutoApplication, ledger1)
+            self.assertEqual((r1.state, r1.reason), ('needs_manual', 'eligibility_changed'))
+            self.assertTrue(r1.send_attempted)
+
+        # 2. Control: first_request_rejected=False with non_get_requests=0 (e.g. login wall before any submit) -> clears send_attempted.
+        _job2, ledger2 = self._r5_live_form_row('Contoso AG')
+        outcome2 = self._r5_execute(
+            ledger2,
+            lambda **_kw: apply_session.AutonomousFormResult(
+                outcome='needs_manual',
+                reason='login_page',
+                summary='Login required.',
+                log=[],
+                screenshot=None,
+                submit_committed=True,
+                non_get_requests=0,
+                websockets_left=0,
+                first_request_rejected=False,
+            ),
+        )
+        self.assertEqual(outcome2, 'needs_manual')
+        with self.factory() as session:
+            r2 = session.get(AutoApplication, ledger2)
+            self.assertEqual((r2.state, r2.reason), ('needs_manual', 'login_page'))
+            self.assertFalse(r2.send_attempted)
 
 
 if __name__ == '__main__':

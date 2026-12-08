@@ -180,7 +180,9 @@ _AUTONOMOUS_INIT_SCRIPT = r"""
     }
   } catch {}
 
-  // Round 8 (5): intercept plain-GET form submissions (submit event, form.submit(), requestSubmit()).
+  // Round 8 (5) + Round 9 (R8-5a): intercept plain-GET form submissions (submit event in capture phase,
+  // form.submit(), requestSubmit()) using native IDL method semantics. Network-boundary enforcement
+  // in _route (R8-5b) is the guarantee; this helper only adds an earlier dry-run stop.
   try {
     const nativeSubmit = HTMLFormElement.prototype.submit;
     const nativeRequestSubmit = HTMLFormElement.prototype.requestSubmit;
@@ -188,21 +190,29 @@ _AUTONOMOUS_INIT_SCRIPT = r"""
     const nativeHasAttr = HTMLFormElement.prototype.hasAttribute;
     const nativeSetAttr = HTMLFormElement.prototype.setAttribute;
     const nativeRemoveAttr = HTMLFormElement.prototype.removeAttribute;
+    const elemHasAttr = Element.prototype.hasAttribute;
+    const formMethodGetter = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'method')?.get;
+    const btnFormMethodGetter = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, 'formMethod')?.get;
+    const inpFormMethodGetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'formMethod')?.get;
 
     const effectiveMethod = (form, submitter) => {
-      let raw = '';
       try {
-        if (submitter && typeof submitter.getAttribute === 'function') {
-          raw = submitter.getAttribute('formmethod') || '';
+        if (submitter && elemHasAttr.call(submitter, 'formmethod')) {
+          let sm = '';
+          if (btnFormMethodGetter && submitter instanceof HTMLButtonElement) {
+            sm = btnFormMethodGetter.call(submitter) || '';
+          } else if (inpFormMethodGetter && submitter instanceof HTMLInputElement) {
+            sm = inpFormMethodGetter.call(submitter) || '';
+          } else if (typeof submitter.formMethod === 'string') {
+            sm = submitter.formMethod;
+          }
+          if (sm) return String(sm).toLowerCase();
         }
       } catch {}
-      if (!raw) {
-        try {
-          raw = nativeGetAttr.call(form, 'method') || '';
-        } catch {}
-      }
-      const m = String(raw || 'get').trim().toLowerCase();
-      if (m === 'post' || m === 'dialog') return m;
+      try {
+        const fm = formMethodGetter ? formMethodGetter.call(form) : form.method;
+        if (typeof fm === 'string' && fm) return fm.toLowerCase();
+      } catch {}
       return 'get';
     };
 
@@ -310,7 +320,7 @@ _AUTONOMOUS_INIT_SCRIPT = r"""
       event.preventDefault();
       form.__radiusSubmitHandled = true;
       handleGetSubmit(form, submitter);
-    }, false);
+    }, true);
 
     HTMLFormElement.prototype.submit = function() {
       if (effectiveMethod(this, null) === 'get') {
@@ -995,6 +1005,7 @@ class ApplySession:
         self._authorised = bool(self.autonomous and self.autonomous_mode == 'live' and authorised)
         self._post_mode = 'no_post'
         self._post_gate_failed = False
+        self.first_request_rejected = False
         self._post_gate_lock: asyncio.Lock | None = None
         self._post_gate_lock_loop: asyncio.AbstractEventLoop | None = None
         self._first_post_check_timeout = FIRST_POST_ELIGIBILITY_TIMEOUT_SECONDS
@@ -1002,6 +1013,8 @@ class ApplySession:
         self._pending_get_form_urls: list[tuple[str, tuple[str, str, int, str], float]] = []
         self._dry_run_get_form_blocked = False
         self._get_form_submissions = 0
+        self._initial_navigation_seen = False
+        self._pending_initial_redirect_url: str | None = None
         self._check_claim = check_claim
         self._claim_lost = False
         self._on_before_submit = on_before_submit
@@ -1114,11 +1127,11 @@ class ApplySession:
                 self._post_mode = 'post_allowed'
                 return True
             self._post_gate_failed = True
+            self.first_request_rejected = True
             self._stop_session('eligibility_changed')
             return False
 
-    async def _end_dry_run_get_form(self) -> dict:
-        reason = 'would submit (GET form)'
+    async def _end_dry_run_get_form(self, reason: str = 'would submit (GET form)') -> dict:
         self._finished = True
         self.autonomous_outcome = 'dry_run_done'
         self.autonomous_reason = reason
@@ -1127,6 +1140,28 @@ class ApplySession:
         await self._capture_screenshot()
         self._agent_active = False
         return {'mode': 'dry_run', 'dry_run_done': True, 'reason': reason}
+
+    def _is_main_frame_document_navigation(self, request) -> bool:
+        """Round 9 (R8-5b): True when ``request`` is a main-frame document navigation."""
+        if not request.is_navigation_request():
+            return False
+        rtype = (getattr(request, 'resource_type', None) or '').casefold()
+        if rtype != 'document':
+            return False
+        try:
+            frame = getattr(request, 'frame', None)
+        except Exception:  # noqa: BLE001
+            frame = None
+        if frame is None:
+            return True
+        if getattr(frame, 'parent_frame', None) is not None:
+            return False
+        page = getattr(self, 'page', None)
+        if page is not None:
+            main = getattr(page, 'main_frame', None)
+            if main is not None and getattr(frame, 'page', None) is page:
+                return frame == main
+        return True
 
     async def _on_get_form_submit(self, _source, token: str = '', action_url: str = '', full_url: str = '') -> bool:
         """Round 8 (5): bridge called by the autonomous init script when a GET form attempts to submit."""
@@ -1262,29 +1297,31 @@ class ApplySession:
                 self.browser_context.on('page', lambda page: asyncio.ensure_future(self._attach_safely(page)))
                 server = await asyncio.start_unix_server(self._serve_tools, path=self.socket_path)
                 os.chmod(self.socket_path, 0o600)
-                page = await self.browser_context.new_page()
-                await self._attach(page)
-                if self.autonomous:
-                    initial_block = check_autonomous_egress_url(self.start_url)
-                    if initial_block is not None:
-                        self._trip_egress_block(initial_block, self.start_url)
-                        return
-                try:
-                    await page.goto(self.start_url, wait_until='domcontentloaded', timeout=45_000)
-                except Exception as error:  # noqa: BLE001
-                    if self.autonomous:
-                        self._log_guard('page_load_incomplete')
-                    else:
-                        self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
-                if self._egress_blocked or self._closing.is_set():
-                    return
-                await self._settle()
-                self.log('system', 'Application page opened.')
-                self.state = 'ready'
-                self.message = 'Page ready.'
-                if self.autostart:
-                    self.start_agent()
                 async with server:
+                    page = await self.browser_context.new_page()
+                    await self._attach(page)
+                    if self.autonomous:
+                        initial_block = check_autonomous_egress_url(self.start_url)
+                        if initial_block is not None:
+                            self._trip_egress_block(initial_block, self.start_url)
+                            return
+                    try:
+                        await page.goto(self.start_url, wait_until='domcontentloaded', timeout=45_000)
+                    except Exception as error:  # noqa: BLE001
+                        if self.autonomous:
+                            self._log_guard('page_load_incomplete')
+                        else:
+                            self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
+                    if self._egress_blocked or self._closing.is_set():
+                        return
+                    await self._settle()
+                    if self._egress_blocked or self._closing.is_set() or getattr(self, '_finished', False):
+                        return
+                    self.log('system', 'Application page opened.')
+                    self.state = 'ready'
+                    self.message = 'Page ready.'
+                    if self.autostart:
+                        self.start_agent()
                     while not self._closing.is_set():
                         await asyncio.sleep(0.5 if self.autonomous else 1)
                         if self.autonomous and not self._agent_active:
@@ -1436,7 +1473,13 @@ class ApplySession:
         except ValueError:
             return False
 
-    async def _fetch_and_fulfill_autonomous(self, route, *, sensitive: bool = False) -> None:
+    async def _fetch_and_fulfill_autonomous(
+        self,
+        route,
+        *,
+        sensitive: bool = False,
+        is_initial_nav: bool = False,
+    ) -> None:
         """C1 + round 5 (2.2/2.3) + round 7 (2): fetch with max_redirects=0 and re-check every hop.
 
         * Subresources (any non-document request) whose redirect hop changes origin are aborted so
@@ -1546,6 +1589,8 @@ class ApplySession:
                             f'<script>window.location.replace({safe_js_url});</script>'
                             '</body></html>'
                         )
+                        if is_initial_nav:
+                            self._pending_initial_redirect_url = next_url
                         await route.fulfill(status=200, headers=fwd_headers, body=body)
                         return
                     if next_method != 'GET':
@@ -1598,18 +1643,48 @@ class ApplySession:
                 return
             has_body = self._request_has_body(request)
             method = (getattr(request, 'method', None) or 'GET').upper()
+            is_main_doc = self._is_main_frame_document_navigation(request)
+            is_initial_nav = False
+            if is_main_doc:
+                if not self._initial_navigation_seen:
+                    self._initial_navigation_seen = True
+                    is_initial_nav = True
+                elif self._pending_initial_redirect_url is not None and url == self._pending_initial_redirect_url:
+                    self._pending_initial_redirect_url = None
+                    is_initial_nav = True
+                else:
+                    self._pending_initial_redirect_url = None
             is_get_form = (
                 method == 'GET'
                 and not has_body
                 and request.is_navigation_request()
                 and self._consume_pending_get_form_url(url)
             )
-            if not self._can_live_post() and (_is_blocked_dry_run_request(request) or has_body or is_get_form):
+            # Round 9 (R8-5b): enforce GET restrictions at the network boundary.
+            # Every main-frame document navigation to the reserved destination host after the
+            # initial page load with a non-empty query string is classified as possibly submitting.
+            is_query_nav = (
+                method == 'GET'
+                and not has_body
+                and is_main_doc
+                and not is_initial_nav
+                and bool(urlsplit(url).query)
+                and post_destination_allowed(url, self.start_url)
+            )
+            if not self._can_live_post() and (
+                _is_blocked_dry_run_request(request) or has_body or is_get_form or is_query_nav
+            ):
+                if is_query_nav:
+                    self._dry_run_get_form_blocked = True
+                    self._log_guard('dry_run_get_nav_blocked', url)
+                    await route.abort('blockedbyclient')
+                    await self._end_dry_run_get_form(reason='would submit (GET navigation)')
+                    return
                 if is_get_form:
                     self._dry_run_get_form_blocked = True
                     self._log_guard('dry_run_get_form_blocked', url)
                     await route.abort('blockedbyclient')
-                    await self._end_dry_run_get_form()
+                    await self._end_dry_run_get_form(reason='would submit (GET form)')
                     return
                 if self._is_attributable_dry_run_post(request):
                     self._dry_run_step_blocked_post = True
@@ -1622,8 +1697,9 @@ class ApplySession:
             if not url.startswith(('http://', 'https://')):
                 await route.abort('blockedbyclient')
                 return
-            if method != 'GET' or has_body or is_get_form:
-                # Round 5 (2.1): live posts (and GET-form submissions) go only to the reserved destination.
+            if method != 'GET' or has_body or is_get_form or is_query_nav:
+                # Round 5 (2.1) + Round 9 (R8-5b): live posts and submitting GET navigations go
+                # only to the reserved destination.
                 if not post_destination_allowed(url, self.start_url):
                     self._live_blocked_other += 1
                     self._log_guard('post_destination_blocked', url)
@@ -1634,13 +1710,14 @@ class ApplySession:
                     self._log_guard('scripted_submit_blocked', url)
                     await route.abort('blockedbyclient')
                     return
-                # Round 8 (6): pause the first submitting request in a live session to re-check eligibility.
+                # Round 8 (6) + Round 9 (R8-5b): pause the first submitting request in a live session
+                # to re-check eligibility.
                 if self._post_mode != 'post_allowed':
                     if not await self._ensure_live_post_allowed():
                         await route.abort('blockedbyclient')
                         return
                 self.non_get_requests += 1
-                if is_get_form:
+                if is_get_form or is_query_nav:
                     self._get_form_submissions += 1
                 await self._fetch_and_fulfill_autonomous(route, sensitive=True)
                 return
@@ -1652,7 +1729,9 @@ class ApplySession:
             # Round 6 (2): images, fonts, stylesheets and scripts too; each redirect hop is checked
             # before it connects (followed inside the handler, see _fetch_and_fulfill_autonomous).
             await self._fetch_and_fulfill_autonomous(
-                route, sensitive=await self._request_has_credentials(request),
+                route,
+                sensitive=await self._request_has_credentials(request),
+                is_initial_nav=is_initial_nav,
             )
             return
 
@@ -1853,7 +1932,11 @@ class ApplySession:
             await self._settle(2500)
             if self.autonomous and not self._can_live_post():
                 if self._dry_run_get_form_blocked:
-                    return {'mode': 'dry_run', 'dry_run_done': True, 'reason': 'would submit (GET form)'}
+                    return {
+                        'mode': 'dry_run',
+                        'dry_run_done': True,
+                        'reason': self.autonomous_reason or 'would submit (GET form)',
+                    }
                 if self._dry_run_step_blocked_post:
                     return await self._end_dry_run_at_post_step()
             return 'ok'
@@ -2139,6 +2222,8 @@ class ApplySession:
         if self._on_before_submit is not None:
             still_eligible = await self._run_eligibility_recheck(timeout=self._first_post_check_timeout)
             if not still_eligible:
+                if self._post_mode != 'post_allowed':
+                    self.first_request_rejected = True
                 self._submit_called = True
                 self._finished = True
                 self.autonomous_outcome = 'needs_manual'
@@ -2542,6 +2627,7 @@ class AutonomousFormResult:
     submit_committed: bool
     non_get_requests: int = 0
     websockets_left: int = 0
+    first_request_rejected: bool = False
 
 
 def run_autonomous(*, profile_id: int, job_id: int, url: str, title: str, context: dict,
@@ -2579,6 +2665,7 @@ def run_autonomous(*, profile_id: int, job_id: int, url: str, title: str, contex
             submit_committed=session._submit_committed,
             non_get_requests=session.non_get_requests,
             websockets_left=session.websockets_left,
+            first_request_rejected=session.first_request_rejected,
         )
     if session.autonomous_outcome is not None:
         outcome = session.autonomous_outcome
@@ -2596,6 +2683,7 @@ def run_autonomous(*, profile_id: int, job_id: int, url: str, title: str, contex
         submit_committed=session._submit_committed,
         non_get_requests=session.non_get_requests,
         websockets_left=session.websockets_left,
+        first_request_rejected=session.first_request_rejected,
     )
 
 

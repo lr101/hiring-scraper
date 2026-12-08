@@ -2001,6 +2001,16 @@ class _PreSendSmtpError(Exception):
 
 
 SMTP_RCPT_TO_COMMIT_MAX_SECONDS = 30.0
+SMTP_RCPT_MIN_REMAINING_SECONDS = 1.0
+
+
+def _is_db_timeout_error(error: BaseException) -> bool:
+    """True when PostgreSQL aborted a wait via lock_timeout (55P03) or statement_timeout (57014)."""
+    orig = getattr(error, 'orig', error)
+    code = getattr(orig, 'sqlstate', None) or getattr(orig, 'pgcode', None)
+    if code in ('55P03', '57014'):
+        return True
+    return type(orig).__name__ in ('LockNotAvailable', 'QueryCanceled')
 
 
 def _smtp_rset(server) -> None:
@@ -2070,13 +2080,30 @@ def _smtp_prepare_envelope(server, from_address: str, to_address: str) -> None:
         raise _PreSendSmtpError('recipient_refused', rcpt_code)
 
 
-def _smtp_noop_check(server) -> None:
-    """Round 8 (4): send NOOP right before commit so a dropped idle connection is caught."""
+def _smtp_noop_check(server, *, timeout: float | None = None) -> None:
+    """Round 8 (4) + Round 9 (R8-4a): send NOOP bounded by ``timeout`` right before commit."""
+    sock = getattr(server, 'sock', None)
+    prev_timeout = None
+    timeout_applied = False
+    if timeout is not None and sock is not None and hasattr(sock, 'settimeout'):
+        try:
+            if hasattr(sock, 'gettimeout'):
+                prev_timeout = sock.gettimeout()
+            sock.settimeout(max(0.001, float(timeout)))
+            timeout_applied = True
+        except Exception:  # noqa: BLE001
+            pass
     try:
         code, _resp = server.noop()
     except Exception as error:  # noqa: BLE001
         cat, code = classify_smtp_error(error)
         raise _PreSendSmtpError(cat, code) from error
+    finally:
+        if timeout_applied and sock is not None:
+            try:
+                sock.settimeout(prev_timeout)
+            except Exception:  # noqa: BLE001
+                pass
     if code != 250:
         raise _PreSendSmtpError('connect_failed', code)
 
@@ -2336,24 +2363,41 @@ def execute_email_application(
     # Phase 2: connect, EHLO/STARTTLS, login, MAIL FROM, RCPT TO BEFORE the authorising transaction.
     # Any failure here is a normal pre-authorisation retry; send_attempted is NOT set.
     server = None
-    rcpt_done_at: float | None = None
+    rcpt_deadline: float | None = None
     if smtp_send_fn is None:
         connector = smtp_connect_fn or _smtp_connect
         try:
             server = connector(cfg)
             _smtp_prepare_envelope(server, cfg.from_address, prepared_target)
-            rcpt_done_at = mono()
+            rcpt_deadline = mono() + SMTP_RCPT_TO_COMMIT_MAX_SECONDS
         except Exception as error:  # noqa: BLE001 - pre-authorisation failure: retry normally
             _smtp_rset(server)
             _smtp_close(server)
             server = None
             return _record_pre_auth_email_failure(factory, ledger_id, error)
 
+    # Round 9 (R8-4a): check the RCPT deadline before starting the authorising transaction.
+    # If less than 1 s remains, do not start the transaction at all; RSET, close and retry.
+    db_timeout_ms: int | None = None
+    if smtp_send_fn is None and rcpt_deadline is not None:
+        remaining = rcpt_deadline - mono()
+        if remaining < SMTP_RCPT_MIN_REMAINING_SECONDS:
+            _smtp_rset(server)
+            _smtp_close(server)
+            server = None
+            return _record_pre_auth_email_failure(factory, ledger_id, _PreSendSmtpError('timeout', None))
+        db_timeout_ms = max(1000, int(remaining * 1000))
+
     rset_before_close = False
+    data_started = False
     try:
         # Phase 3: authorising transaction (synchronous_commit = on) right before DATA exchange.
+        # Round 9 (R8-4b): the transaction commit/exit is covered by the pre-DATA handler (data_started=False).
         with factory.begin() as session:
             session.execute(text('SET LOCAL synchronous_commit = on'))
+            if db_timeout_ms is not None:
+                session.execute(text(f"SET LOCAL lock_timeout = '{db_timeout_ms}ms'"))
+                session.execute(text(f"SET LOCAL statement_timeout = '{db_timeout_ms}ms'"))
             acquire_authorise_lock(session)
             settings = get_or_create_settings(session, for_update=True)
             row = session.scalar(
@@ -2393,30 +2437,18 @@ def execute_email_application(
                 return 'deferred'
 
             if smtp_send_fn is None:
-                # Round 8 (4): abort with RSET if DB wait after RCPT exceeded 30 s.
-                if rcpt_done_at is not None and (mono() - rcpt_done_at) > SMTP_RCPT_TO_COMMIT_MAX_SECONDS:
-                    row.next_attempt_at = now + timedelta(minutes=1)
-                    row.claim_token = None
-                    row.updated_at = now
-                    append_log(row, 'system', 'Database wait after RCPT exceeded 30s; aborted with RSET to retry later.')
+                # Round 8 (4) + Round 9 (R8-4a): NOOP right before commit with its socket timeout bounded
+                # by the remaining RCPT deadline; any timeout rolls back, RSETs/closes, and retries.
+                noop_remaining = (
+                    (rcpt_deadline - mono()) if rcpt_deadline is not None else SMTP_RCPT_TO_COMMIT_MAX_SECONDS
+                )
+                if noop_remaining <= 0:
                     rset_before_close = True
-                    return 'deferred'
-                # Round 8 (4): NOOP right before commit catches a dropped idle connection before setting send_attempted.
-                try:
-                    _smtp_noop_check(server)
-                except Exception as error:  # noqa: BLE001
-                    category, code = classify_smtp_error(error)
-                    row.claim_token = None
-                    row.sending_started_at = None
-                    record_transient_failure(row, format_smtp_error(category, code), fallback_state='ready')
-                    return row.state
-                if rcpt_done_at is not None and (mono() - rcpt_done_at) > SMTP_RCPT_TO_COMMIT_MAX_SECONDS:
-                    row.next_attempt_at = now + timedelta(minutes=1)
-                    row.claim_token = None
-                    row.updated_at = now
-                    append_log(row, 'system', 'Database wait after RCPT exceeded 30s; aborted with RSET to retry later.')
+                    raise _PreSendSmtpError('timeout', None)
+                _smtp_noop_check(server, timeout=noop_remaining)
+                if rcpt_deadline is not None and (rcpt_deadline - mono()) <= 0:
                     rset_before_close = True
-                    return 'deferred'
+                    raise _PreSendSmtpError('timeout', None)
 
             # HARD INVARIANTS (Items 5 & 6): commit sending + send_attempted + claim_token + sending_started_at BEFORE DATA.
             claim_token = str(uuid.uuid4())
@@ -2431,26 +2463,40 @@ def execute_email_application(
             job_id = row.job_id
 
         # Phase 4: after commit, the ONLY network call is server.data(raw_message).
-        data_started = False
-        try:
-            if smtp_send_fn is not None:
-                data_started = True
-                smtp_send_fn(cfg, message)
+        if smtp_send_fn is not None:
+            data_started = True
+            smtp_send_fn(cfg, message)
+        else:
+            if rcpt_deadline is not None and (rcpt_deadline - mono()) <= 0:
+                rset_before_close = True
+                raise _PreSendSmtpError('timeout', None)
+            data_call = server.data
+            data_started = True
+            code, resp = data_call(raw_message)
+            if code != 250:
+                raise smtplib.SMTPDataError(code, resp)
+    except Exception as error:  # noqa: BLE001
+        # Proven failure BEFORE data() started (including DB lock/statement timeout, NOOP failure,
+        # lost commit acknowledgement, or _PreSendSmtpError from injected smtp_send_fn).
+        if not data_started or (smtp_send_fn is not None and isinstance(error, _PreSendSmtpError)):
+            is_timeout = (
+                _is_db_timeout_error(error)
+                or isinstance(error, (TimeoutError, socket.timeout))
+                or (isinstance(error, _PreSendSmtpError) and error.category == 'timeout')
+            )
+            if server is not None:
+                if rset_before_close or is_timeout:
+                    _smtp_rset(server)
+                _smtp_close(server)
+                server = None
+            if is_timeout:
+                category, code = 'timeout', None
+            elif isinstance(error, _PreSendSmtpError):
+                category, code = error.category, error.code
             else:
-                if rcpt_done_at is not None and (mono() - rcpt_done_at) > SMTP_RCPT_TO_COMMIT_MAX_SECONDS:
-                    rset_before_close = True
-                    raise _PreSendSmtpError('timeout', None)
-                data_call = server.data
-                data_started = True
-                code, resp = data_call(raw_message)
-                if code != 250:
-                    raise smtplib.SMTPDataError(code, resp)
-        except Exception as error:  # noqa: BLE001
-            # Proven failure BEFORE data() started (or _PreSendSmtpError from injected smtp_send_fn)
-            # -> return to ready with send_attempted cleared, fenced by claim_token.
-            if not data_started or (smtp_send_fn is not None and isinstance(error, _PreSendSmtpError)):
                 category, code = classify_smtp_error(error)
-                reason = format_smtp_error(category, code)
+            reason = format_smtp_error(category, code)
+            if claim_token is not None:
                 with factory.begin() as session:
                     acquire_authorise_lock(session)
                     row = session.scalar(
@@ -2468,33 +2514,36 @@ def execute_email_application(
                         row.sending_started_at = None
                         record_transient_failure(row, reason, fallback_state='ready')
                         return row.state
-                return 'noop'
-            # Once data() has been called, ANY error -> uncertain, never auto-retry!
-            category, code = classify_smtp_error(error)
-            reason = format_smtp_error(category, code)
-            LOG.warning('Email send failed mid-transmission for auto_application=%s: %s', ledger_id, reason)
-            with factory.begin() as session:
-                acquire_authorise_lock(session)
-                row = session.scalar(
-                    select(AutoApplication)
-                    .where(
-                        AutoApplication.id == ledger_id,
-                        AutoApplication.state == 'sending',
-                        AutoApplication.claim_token == claim_token,
-                    )
-                    .with_for_update()
+            # Either we failed before committing, or the commit never took effect on PostgreSQL:
+            # apply the existing pre-authorisation retry path with send_attempted unchanged (False).
+            return _record_pre_auth_email_failure(factory, ledger_id, _PreSendSmtpError(category, code))
+        # Once data() has been called, ANY error -> uncertain, never auto-retry!
+        category, code = classify_smtp_error(error)
+        reason = format_smtp_error(category, code)
+        LOG.warning('Email send failed mid-transmission for auto_application=%s: %s', ledger_id, reason)
+        with factory.begin() as session:
+            acquire_authorise_lock(session)
+            row = session.scalar(
+                select(AutoApplication)
+                .where(
+                    AutoApplication.id == ledger_id,
+                    AutoApplication.state == 'sending',
+                    AutoApplication.claim_token == claim_token,
                 )
-                if row is not None:
-                    row.state = 'uncertain'
-                    row.reason = reason
-                    row.claim_token = None
-                    row.updated_at = utcnow()
-                    append_log(row, 'error', reason)
-            return 'uncertain'
+                .with_for_update()
+            )
+            if row is not None:
+                row.state = 'uncertain'
+                row.reason = reason
+                row.claim_token = None
+                row.updated_at = utcnow()
+                append_log(row, 'error', reason)
+        return 'uncertain'
     finally:
-        if rset_before_close:
-            _smtp_rset(server)
-        _smtp_close(server)
+        if server is not None:
+            if rset_before_close:
+                _smtp_rset(server)
+            _smtp_close(server)
 
     now = utcnow()
     with factory.begin() as session:
@@ -2798,9 +2847,11 @@ def execute_form_application(
             row.updated_at = now
             return row.state
 
-        # A3: Live form session outcome based on confirmation and non-GET request count.
+        # A3 + Round 9 (R8-6): Live form session outcome based on confirmation, explicit
+        # first-request rejection, and non-GET request count.
         non_get_count = int(getattr(result, 'non_get_requests', 0) or 0)
         websockets_left = int(getattr(result, 'websockets_left', 0) or 0)
+        first_request_rejected = bool(getattr(result, 'first_request_rejected', False))
         if result.outcome == 'sent':
             row.state = 'sent'
             row.sent_at = now
@@ -2808,6 +2859,17 @@ def execute_form_application(
             row.claim_token = None
             row.updated_at = now
             mark_job_applied_on_sent(session, profile_id, job_id, now)
+            return row.state
+
+        if first_request_rejected:
+            # Round 9 (R8-6): when the eligibility hold rejects the first submitting request in an
+            # authorised live session, finalise as needs_manual (eligibility_changed) and KEEP
+            # send_attempted=True (carried explicitly; never inferred from non_get_requests == 0).
+            row.state = 'needs_manual'
+            row.reason = result.reason or 'eligibility_changed'
+            row.claim_token = None
+            row.updated_at = now
+            append_log(row, 'system', 'Eligibility hold rejected first submitting request; marked needs_manual and kept send_attempted.')
             return row.state
 
         if non_get_count == 0 and websockets_left == 0:
