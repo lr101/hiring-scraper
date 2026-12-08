@@ -35,7 +35,7 @@ type AutoApplySettingsData = {
 type AutoApplyLiveStatus = {
   live_allowed: boolean
   smtp: { configured: boolean }
-  notify?: { configured: boolean; recipient_configured?: boolean }
+  notify?: { configured: boolean; recipient_configured?: boolean; recipient_owned?: boolean }
   inbox?: InboxStatusData
   sheet: {
     configured: boolean
@@ -611,7 +611,12 @@ export default function AutoApplySettings() {
             Set <code>RADIUS_APPLY_SMTP_HOST</code>, <code>RADIUS_APPLY_SMTP_USER</code>, <code>RADIUS_APPLY_SMTP_PASSWORD</code> (or <code>_FILE</code>) and <code>RADIUS_APPLY_FROM</code> to send email applications.
           </p>
         )}
-        {!notifyConfigured && (
+        {notify?.recipient_configured && notify.recipient_owned === false && (
+          <p className="settings-error" role="alert">
+            Reminders are off: <code>RADIUS_AUTO_APPLY_NOTIFY_TO</code> must be your own address (<code>RADIUS_APPLY_FROM</code>, one of <code>RADIUS_APPLY_ADDRESS_ALIASES</code>, or the email in your profile).
+          </p>
+        )}
+        {!notifyConfigured && !(notify?.recipient_configured && notify.recipient_owned === false) && (
           <p className="settings-note">
             Set <code>RADIUS_AUTO_APPLY_NOTIFY_TO</code> (your own mailbox, together with SMTP) to receive digest emails when web-form applications are waiting for you to complete.
           </p>

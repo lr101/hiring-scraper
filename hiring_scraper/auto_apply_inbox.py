@@ -490,6 +490,9 @@ class ParsedEmail:
     uidvalidity: int | None = None
     fingerprint: str | None = None
     auto_submitted: str = ''
+    # Round 22 (items 3, 4): any ``Auto-Submitted`` occurrence other than ``no`` (the only rule a
+    # DSN is exempt from); ``has_no_effect_header`` covers every other bulk/list/auto-reply header.
+    auto_submitted_flag: bool = False
     has_no_effect_header: bool = False
     calendar_method: str | None = None
     dsn_recipients: tuple[DsnRecipientStatus, ...] = ()
@@ -2139,32 +2142,81 @@ def _header_present(msg: Message, name: str) -> bool:
         return False
 
 
-def _has_no_effect_headers(msg: Message) -> tuple[str, bool]:
-    """Return ``(auto_submitted_value, has_no_effect_header)`` (C2: headers count by presence).
+_LIST_HEADERS = (
+    'List-Id', 'List-Unsubscribe', 'List-Unsubscribe-Post', 'List-Post', 'List-Help',
+    'List-Subscribe', 'List-Owner', 'List-Archive',
+)
+_AUTO_REPLY_FLAG_HEADERS = ('X-Autoreply', 'X-Autorespond')
 
-    - ``List-Id`` / ``List-Unsubscribe``: present, even when empty.
-    - ``X-Autoreply`` / ``X-Autorespond``: present, unless the value is exactly ``no`` or ``false``.
-    - ``Auto-Submitted``: present, unless the value is ``no``.
-    - ``Precedence: bulk|list|junk``.
+
+def _header_values_all(msg: Message, name: str) -> list[str] | None:
+    """Every occurrence of ``name`` as a string (``[]`` if absent), or ``None`` if unreadable.
+
+    Round 22 (item 4): a no-effect header counts on ANY occurrence, never only the first.
     """
-    raw_auto = _safe_header_str(msg, 'Auto-Submitted').strip()
-    auto_submitted = raw_auto.split(';', 1)[0].strip().casefold() if raw_auto else ''
+    try:
+        values = msg.get_all(name)
+    except Exception:  # noqa: BLE001
+        return None
+    if values is None:
+        return []
+    out: list[str] = []
+    for value in values:
+        try:
+            out.append(str(value) if value is not None else '')
+        except Exception:  # noqa: BLE001
+            return None
+    return out
+
+
+def _auto_submitted_token(value: str) -> str:
+    return value.strip().split(';', 1)[0].strip().casefold()
+
+
+def _has_no_effect_headers(msg: Message) -> tuple[str, bool, bool]:
+    """Return ``(auto_submitted_value, auto_submitted_flag, has_bulk_or_auto_reply_header)``.
+
+    C2: headers count by presence. Round 22 (item 4): EVERY occurrence is checked (``get_all``);
+    if any occurrence signals auto-reply, bulk or list mail, the mail has no automatic effect. An
+    unreadable header counts as a signal (fail closed).
+    Round 22 (item 3): ``Auto-Submitted`` is reported separately because it is the only rule a DSN
+    is exempt from; every other signal below also applies to DSNs.
+
+    - ``Auto-Submitted``: any occurrence other than ``no``.
+    - ``List-*`` (``List-Id``, ``List-Unsubscribe``, ``List-Post``, ...): present, even when empty.
+    - ``X-Autoreply`` / ``X-Autorespond``: any occurrence other than exactly ``no`` or ``false``.
+    - ``X-Auto-Response-Suppress``: any occurrence with a value other than empty or ``none``.
+    - ``Precedence``: any occurrence of ``bulk``, ``list`` or ``junk``.
+    """
+    auto_submitted = ''
+    auto_flag = False
+    auto_values = _header_values_all(msg, 'Auto-Submitted')
+    if auto_values is None:
+        auto_flag = True
+    else:
+        for value in auto_values:
+            token = _auto_submitted_token(value)
+            if token != 'no':
+                auto_flag = True
+                if not auto_submitted:
+                    auto_submitted = token
 
     no_effect = False
-    if _header_present(msg, 'Auto-Submitted') and auto_submitted != 'no':
-        no_effect = True
-    for header_name in ('List-Id', 'List-Unsubscribe'):
-        if _header_present(msg, header_name):
+    for header_name in _LIST_HEADERS:
+        values = _header_values_all(msg, header_name)
+        if values is None or values:
             no_effect = True
-    for header_name in ('X-Autoreply', 'X-Autorespond'):
-        if _header_present(msg, header_name):
-            val = _safe_header_str(msg, header_name).strip().casefold()
-            if val not in ('no', 'false'):
-                no_effect = True
-    precedence = _safe_header_str(msg, 'Precedence').strip().casefold()
-    if precedence in ('bulk', 'list', 'junk'):
+    for header_name in _AUTO_REPLY_FLAG_HEADERS:
+        values = _header_values_all(msg, header_name)
+        if values is None or any(v.strip().casefold() not in ('no', 'false') for v in values):
+            no_effect = True
+    values = _header_values_all(msg, 'X-Auto-Response-Suppress')
+    if values is None or any(v.strip().casefold() not in ('', 'none') for v in values):
         no_effect = True
-    return auto_submitted, no_effect
+    values = _header_values_all(msg, 'Precedence')
+    if values is None or any(v.strip().casefold() in ('bulk', 'list', 'junk') for v in values):
+        no_effect = True
+    return auto_submitted, auto_flag, no_effect
 
 
 _SKIPPED_SUBTREE_TYPES = frozenset({
@@ -2283,7 +2335,7 @@ def parse_email_bytes(
 
     subject = clean_persisted_text(' '.join(_safe_header_str(msg, 'Subject').split()))[:500]
     received_at = _parse_received_at(_safe_header_str(msg, 'Date'), now)
-    auto_submitted, has_no_effect_header = _has_no_effect_headers(msg)
+    auto_submitted, auto_submitted_flag, has_no_effect_header = _has_no_effect_headers(msg)
 
     dsn_malformed: list[str] = []
     is_dsn_report, dsn_original_message_ids, dsn_recipients = _extract_dsn_info(
@@ -2392,6 +2444,7 @@ def parse_email_bytes(
         dsn_original_message_ids=dsn_original_message_ids,
         dsn_failed_recipients=failed_rcpts,
         auto_submitted=auto_submitted,
+        auto_submitted_flag=auto_submitted_flag,
         has_no_effect_header=has_no_effect_header,
         calendar_method=calendar_method,
         dsn_recipients=dsn_recipients,
@@ -2423,6 +2476,9 @@ def parse_too_large_email(
     subject = ''
     raw_msgid = None
     exact_message_id: str | None = None
+    auto_submitted = ''
+    auto_submitted_flag = False
+    has_no_effect_header = False
 
     reason = fetched.quarantine or 'too_large'
     if fetched.header_bytes:
@@ -2446,6 +2502,8 @@ def parse_too_large_email(
             from_domain = from_address.rsplit('@', 1)[-1].casefold()[:255] if '@' in from_address else ''
             subject = clean_persisted_text(' '.join(_safe_header_str(hdr, 'Subject').split()))[:500]
             received_at = _parse_received_at(_safe_header_str(hdr, 'Date'), received_at)
+            # Round 22 (item 4): the same every-occurrence header rules on the headers-only path.
+            auto_submitted, auto_submitted_flag, has_no_effect_header = _has_no_effect_headers(hdr)
         except Exception:  # noqa: BLE001
             pass
 
@@ -2477,6 +2535,9 @@ def parse_too_large_email(
         kind_override=kind,
         needs_review_reason=reason,
         exact_message_id=exact_message_id,
+        auto_submitted=auto_submitted,
+        auto_submitted_flag=auto_submitted_flag,
+        has_no_effect_header=has_no_effect_header,
     )
 
 
@@ -2778,12 +2839,14 @@ def no_effect_reason(parsed: ParsedEmail, *, own_addresses: Iterable[str] | None
     """Why a mail can never have an automatic effect (own From, auto-reply, bulk, cancel, out-of-office)."""
     if parsed.kind_override in QUARANTINE_KINDS:
         return 'quarantined'
-    if parsed.is_dsn_report:
-        return None
     own = _own_set(own_addresses)
     if parsed.from_address and parsed.from_address.casefold() in own:
         return 'own_from'
-    if parsed.auto_submitted and parsed.auto_submitted != 'no':
+    # Round 22 (item 3): a DSN is exempt ONLY from the Auto-Submitted rule (DSNs are
+    # ``Auto-Submitted: auto-replied`` by definition); every other rule still applies to it.
+    if not parsed.is_dsn_report and (
+        parsed.auto_submitted_flag or (parsed.auto_submitted and parsed.auto_submitted != 'no')
+    ):
         return 'auto_submitted'
     if parsed.has_no_effect_header:
         return 'bulk_or_auto_reply'

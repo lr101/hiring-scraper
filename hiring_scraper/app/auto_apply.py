@@ -39,7 +39,7 @@ import uuid
 from fastapi import HTTPException
 from sqlalchemy import and_, case, delete, func, or_, select, text, tuple_, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, joinedload, object_session, selectinload
 
 from hiring_scraper.app import (
     application_documents_v2 as documents,
@@ -397,18 +397,73 @@ def notify_to_address(*, log_invalid: bool = False) -> str | None:
     return parsed
 
 
-def notify_configured(*, log_invalid: bool = False) -> bool:
-    """True when ``RADIUS_AUTO_APPLY_NOTIFY_TO`` (valid) and SMTP are both configured."""
-    return notify_to_address(log_invalid=log_invalid) is not None and smtp_config() is not None
+def _profile_email_addresses(session: Session | None) -> frozenset[str]:
+    """Casefolded ``application_details.email`` of the (single) profile, when it has one."""
+    if session is None:
+        return frozenset()
+    addrs: set[str] = set()
+    for preferences in session.scalars(select(UserProfile.preferences)):
+        details = (preferences or {}).get('application_details') or {}
+        value = details.get('email') if isinstance(details, dict) else None
+        if isinstance(value, str) and value.strip():
+            addrs.add(value.strip().casefold())
+    return frozenset(addrs)
 
 
-def notify_status() -> dict[str, Any]:
+def notify_owned_addresses(session: Session | None = None) -> frozenset[str]:
+    """Round 22 (item 2): the applicant's own addresses a reminder may go to (casefolded).
+
+    ``RADIUS_APPLY_FROM``, every ``RADIUS_APPLY_ADDRESS_ALIASES`` entry, and the profile's own
+    ``application_details.email`` if it has one. SMTP/IMAP login names do not count.
+    """
+    addrs: set[str] = set()
+    sender = (os.environ.get('RADIUS_APPLY_FROM') or '').strip().casefold()
+    if sender:
+        addrs.add(sender)
+    for alias in (os.environ.get('RADIUS_APPLY_ADDRESS_ALIASES') or '').split(','):
+        value = alias.strip().casefold()
+        if value:
+            addrs.add(value)
+    return frozenset(addrs | _profile_email_addresses(session))
+
+
+def notify_recipient_owned(address: str | None, session: Session | None = None) -> bool:
+    """True when ``address`` equals (case-insensitively) one of the applicant's own addresses."""
+    if not address:
+        return False
+    return address.strip().casefold() in notify_owned_addresses(session)
+
+
+def owned_notify_to_address(session: Session | None = None, *, log_invalid: bool = False) -> str | None:
+    """Return ``RADIUS_AUTO_APPLY_NOTIFY_TO`` only when it is valid AND the applicant's own address.
+
+    A valid but foreign address disables reminders and logs only the fixed code ``notify_to_not_owned``.
+    """
+    address = notify_to_address(log_invalid=log_invalid)
+    if address is None:
+        return None
+    if not notify_recipient_owned(address, session):
+        if log_invalid:
+            LOG.warning('notify_to_not_owned')
+        return None
+    return address
+
+
+def notify_configured(session: Session | None = None, *, log_invalid: bool = False) -> bool:
+    """True when ``RADIUS_AUTO_APPLY_NOTIFY_TO`` is valid and owned and SMTP is configured."""
+    return owned_notify_to_address(session, log_invalid=log_invalid) is not None and smtp_config() is not None
+
+
+def notify_status(session: Session | None = None) -> dict[str, Any]:
     """API-safe notification status: never returns the notify address or credentials."""
-    has_recipient = notify_to_address() is not None
+    address = notify_to_address()
+    has_recipient = address is not None
+    owned = has_recipient and notify_recipient_owned(address, session)
     has_smtp = smtp_config() is not None
     return {
-        'configured': has_recipient and has_smtp,
+        'configured': owned and has_smtp,
         'recipient_configured': has_recipient,
+        'recipient_owned': owned,
     }
 
 
@@ -418,7 +473,7 @@ def form_ready_notification_status(row: AutoApplication) -> str | None:
         return None
     if row.notified_at is not None:
         return 'skipped' if bool(getattr(row, 'notify_skipped', False)) else 'sent'
-    if not notify_configured():
+    if not notify_configured(object_session(row)):
         return 'not_configured'
     if int(row.notify_attempts or 0) >= MAX_NOTIFY_ATTEMPTS:
         return 'failed'
@@ -2153,6 +2208,34 @@ class _PreSendSmtpError(Exception):
         super().__init__(format_smtp_error(self.category, self.code))
 
 
+class _LiveGateClosedBeforeData(Exception):
+    """Round 22 (item 1): a live gate was switched off (or the claim was lost) after authorisation, before DATA."""
+
+
+def _live_gates_open_before_data(factory, ledger_id: int, claim_token: str | None) -> bool:
+    """Round 22 (item 1): short read right before ``DATA`` -- no locks, no row writes.
+
+    Re-reads ``RADIUS_AUTO_APPLY_LIVE``, ``settings.enabled``, ``settings.mode == 'live'`` and the
+    row's ``claim_token``. Any failure to read counts as closed (the caller then takes the proven
+    pre-DATA abort path). The milliseconds between this read and ``DATA`` are an accepted residual risk.
+    """
+    if not live_mode_allowed() or claim_token is None:
+        return False
+    try:
+        with factory() as session:
+            enabled, mode = session.execute(
+                select(AutoApplySettings.enabled, AutoApplySettings.mode).where(AutoApplySettings.id == 1)
+            ).one_or_none() or (False, None)
+            token = session.scalar(
+                select(AutoApplication.claim_token).where(AutoApplication.id == ledger_id)
+            )
+            session.rollback()
+    except Exception:  # noqa: BLE001 - fail closed: abort before DATA
+        LOG.warning('Live gate re-check before DATA failed for auto_application=%s; aborting send.', ledger_id)
+        return False
+    return bool(enabled) and mode == 'live' and token == claim_token
+
+
 class _NotificationSmtpError(Exception):
     """SMTP error during digest notification; ``ambiguous`` is True once DATA has started."""
 
@@ -2575,8 +2658,11 @@ def execute_email_application(
     ``lock_timeout`` and ``statement_timeout`` at the same value; SQLSTATE ``25P04`` maps like
     ``55P03``/``57014``). After commit, the wall clock is re-checked before ``DATA``; if the deadline
     has passed, ``DATA`` is not called, SMTP is closed, and a claim-fenced write reverts the row to
-    ``ready`` with ``send_attempted=False``. After commit, the only network call is
-    ``server.data(bytes)``; any error once ``data()`` has started marks ``uncertain``.
+    ``ready`` with ``send_attempted=False``. Round 22 (item 1): immediately before ``DATA``, a short
+    lock-free read re-checks the live gates and the claim token; if any is off, the same pre-DATA
+    abort runs (receipts deleted by token, row back to ``ready``, deferred 5 minutes). After commit,
+    the only network call is ``server.data(bytes)``; any error once ``data()`` has started marks
+    ``uncertain``.
     """
     factory = session_factory or SessionLocal
     mono = monotonic_fn or time.monotonic
@@ -2788,13 +2874,21 @@ def execute_email_application(
             job_id = row.job_id
 
         # Phase 4: after commit, re-check wall clock before DATA; the ONLY network call is server.data(raw_message).
+        # Round 22 (item 1): immediately before DATA, a short lock-free read re-checks the live gates
+        # (env switch, settings.enabled, settings.mode) and that the claim is still ours. No DB lock is
+        # held across network I/O (E1); the window between this read and DATA is an accepted residual.
         if smtp_send_fn is not None:
+            if not _live_gates_open_before_data(factory, ledger_id, claim_token):
+                raise _LiveGateClosedBeforeData()
             data_started = True
             smtp_send_fn(cfg, message)
         else:
             if rcpt_deadline is not None and mono() > rcpt_deadline:
                 rset_before_close = True
                 raise _PreSendSmtpError('timeout', None)
+            if not _live_gates_open_before_data(factory, ledger_id, claim_token):
+                rset_before_close = True
+                raise _LiveGateClosedBeforeData()
             data_call = server.data
             data_started = True
             code, resp = data_call(raw_message)
@@ -2803,6 +2897,39 @@ def execute_email_application(
     except Exception as error:  # noqa: BLE001
         # Proven failure BEFORE data() started (including DB transaction/lock/statement timeout,
         # post-commit deadline expiry, lost commit acknowledgement, or _PreSendSmtpError).
+        if not data_started and isinstance(error, _LiveGateClosedBeforeData):
+            # Round 22 (item 1): proven pre-DATA abort for a gate switched off after authorisation.
+            # Close SMTP, delete receipts by claim_token, return the row to ``ready`` with
+            # send_attempted=False. A gate change is not a send failure, so no attempt is counted.
+            if server is not None:
+                _smtp_rset(server)
+                _smtp_close(server)
+                server = None
+            with factory.begin() as session:
+                acquire_authorise_lock(session)
+                session.execute(
+                    delete(AutoApplySendReceipt).where(AutoApplySendReceipt.claim_token == claim_token)
+                )
+                row = session.scalar(
+                    select(AutoApplication)
+                    .where(
+                        AutoApplication.id == ledger_id,
+                        AutoApplication.state == 'sending',
+                        AutoApplication.claim_token == claim_token,
+                    )
+                    .with_for_update()
+                )
+                if row is None:
+                    return 'noop'
+                now = utcnow()
+                row.state = 'ready'
+                row.send_attempted = False
+                row.claim_token = None
+                row.sending_started_at = None
+                row.next_attempt_at = now + timedelta(minutes=5)
+                row.updated_at = now
+                append_log(row, 'system', 'Live gate switched off before DATA; not sent, deferred 5 minutes.')
+                return 'deferred'
         if not data_started or (smtp_send_fn is not None and isinstance(error, _PreSendSmtpError)):
             is_timeout = (
                 _is_db_timeout_error(error)
@@ -3341,7 +3468,7 @@ def send_form_ready_notifications_once(
     """Claim up to 20 un-notified ``form_ready`` rows with a fenced 15-minute lease and send one digest email.
 
     Round 19:
-    - Requires the master switch (``settings.enabled``), plus ``RADIUS_AUTO_APPLY_NOTIFY_TO`` and SMTP.
+    - Requires the master switch (``settings.enabled``), plus an owned ``RADIUS_AUTO_APPLY_NOTIFY_TO`` and SMTP.
       Does NOT require live mode or ``RADIUS_AUTO_APPLY_LIVE``.
     - At claim time, skips rows whose job now has a Journey application, a sheet row, or an active
       company block, and deduplicates by ``vacancy_key`` across modes (one reminder per vacancy ever).
@@ -3374,6 +3501,11 @@ def send_form_ready_notifications_once(
         acquire_authorise_lock(session)
         settings = session.get(AutoApplySettings, 1)
         if settings is None or not settings.enabled:
+            return 0
+        # Round 22 (item 2): the reminder recipient must be the applicant's own address
+        # (RADIUS_APPLY_FROM, an alias, or the profile's email); otherwise reminders are disabled.
+        if not notify_recipient_owned(to_address, session):
+            LOG.warning('notify_to_not_owned')
             return 0
 
         # Round 20 (item 4): expire stale 'reserved' reminder leases before claiming so ambiguous

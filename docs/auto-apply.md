@@ -67,17 +67,21 @@ authserv-id, e.g. `mx.google.com`); without it such mail is review only. See
 The SMTP mailbox comes from environment variables, never from the UI or the database:
 `RADIUS_APPLY_SMTP_HOST`, `RADIUS_APPLY_SMTP_PORT` (default 587, STARTTLS; 465 = implicit TLS),
 `RADIUS_APPLY_SMTP_USER`, `RADIUS_APPLY_SMTP_PASSWORD` or `RADIUS_APPLY_SMTP_PASSWORD_FILE`,
-`RADIUS_APPLY_FROM`. The API never returns any email address or credential: both `smtp` and
-`notify` report only `configured` booleans.
+`RADIUS_APPLY_FROM`. The API never returns any email address or credential: `smtp` and `notify`
+report only booleans (`configured`, plus `recipient_configured`/`recipient_owned` for `notify`).
 
 `RADIUS_AUTO_APPLY_NOTIFY_TO` (optional, single email address, env-only, never stored, logged, or
-returned by the API) must be **the user's own mailbox**; because it is the operator's own
-environment setting, it is trusted. It enables digest reminder emails when web-form rows enter
+returned by the API) must be **the applicant's own address**: it is accepted only if it equals,
+case-insensitively, `RADIUS_APPLY_FROM`, an address in `RADIUS_APPLY_ADDRESS_ALIASES`, or the
+email in the profile's application details (if the profile has one). SMTP/IMAP login names do not
+count. Any other valid address disables reminders and logs only the fixed code
+`notify_to_not_owned` (never the value); the settings API then reports `notify.recipient_owned:
+false` (and `configured: false`). It enables digest reminder emails when web-form rows enter
 `needs_manual` with reason `form_ready`. It is validated fully — the local part by the existing
 RFC 5322 `atext` rules, and every domain label 1–63 characters of `[A-Za-z0-9-]`, not starting or
 ending with `-`, with at least two labels. An invalid value disables notifications and logs only
 the fixed code `notify_to_invalid`. Digest reminders require auto-apply to be enabled
-(`settings.enabled`), `RADIUS_AUTO_APPLY_NOTIFY_TO`, and `RADIUS_APPLY_SMTP_*`; they do **not**
+(`settings.enabled`), an owned `RADIUS_AUTO_APPLY_NOTIFY_TO`, and `RADIUS_APPLY_SMTP_*`; they do **not**
 require live mode or `RADIUS_AUTO_APPLY_LIVE` (reminders work in `dry_run` too, because a
 reminder to the user's own mailbox is not an employer-facing application). If unset or when
 auto-apply is off, no notification is sent.
@@ -401,7 +405,14 @@ and use the separate interactive **Apply Prep** panel.
 - **Email:** the message is built and serialised (`policy=SMTP`), the SMTP connection is opened and
   authenticated, `MAIL FROM`/`RCPT TO` are validated, and `NOOP` runs outside the database lock
   bounded absolutely by the RCPT deadline; the authorising transaction sets `transaction_timeout`
-  first, and the wall clock is re-checked after commit before `server.data(bytes)`. A
+  first, and the wall clock is re-checked after commit before `server.data(bytes)`.
+  Immediately before `DATA`, a short separate read (no locks, no row writes) re-checks
+  `RADIUS_AUTO_APPLY_LIVE`, `settings.enabled`, `settings.mode = 'live'` and the row's
+  `claim_token`; if any gate is off or the token is gone, `DATA` is not sent: SMTP is closed, the
+  receipts are deleted by token and the row returns to `ready` with `send_attempted = false`
+  (deferred 5 minutes, not counted as a failed attempt). No database lock is held across network
+  I/O (E1), so switching auto-apply off in the **milliseconds between that read and `DATA`** can
+  still send that one email; this window is accepted. A
   match score crossing `manual_score` or an applicant saving an application at the same company
   during that `DATA` exchange is still possible; failures before `data()` starts retry cleanly with
   `send_attempted` cleared.
@@ -425,7 +436,8 @@ mode or `RADIUS_AUTO_APPLY_LIVE`).
 
 `/api/v1/auto-apply`: `GET` settings (including `inbox_enabled`, `settings_version`) +
 `live_allowed` + SMTP/notify/inbox/sheet status + counts (never returns SMTP credentials or any
-email address — `smtp` and `notify` return only `configured` booleans);
+email address — `smtp` returns only `configured`; `notify` returns only the booleans
+`configured`, `recipient_configured` and `recipient_owned`);
 `PUT` settings (returns 409 for `mode="live"` without `RADIUS_AUTO_APPLY_LIVE=1`);
 `POST /sheet/import`; `GET /applications` (ledger + inbox mail timeline + notification status);
 `POST /applications/{id}/resolve` (`resolution`, optional `confirm_not_sent`);

@@ -1424,6 +1424,89 @@ class AutoApplyInboxReview14PureTests(unittest.TestCase):
         )), 'leaf_padded_soft_break')
 
 
+def _dsn_with_root_headers(headers: str) -> bytes:
+    """A standard 3-part bounce DSN with ``headers`` (CRLF lines) added to its root header block."""
+    raw = _build_dsn_bounce_eml(
+        failed_recipient='jobs@lumen-werke.invalid',
+        original_message_id='<sent-r22@fictional-mailbox.invalid>',
+    ).decode()
+    return raw.replace('Auto-Submitted: auto-replied\r\n', f'Auto-Submitted: auto-replied\r\n{headers}', 1).encode()
+
+
+class AutoApplyInboxReview22PureTests(unittest.TestCase):
+    BODY = 'We would like to invite you to an interview.'
+
+    def test_item3_dsn_exempt_only_from_auto_submitted(self):
+        plain_dsn = parse_email_bytes(_dsn_with_root_headers(''), uid=1)
+        self.assertTrue(plain_dsn.is_dsn_report)
+        self.assertEqual(classify_email(plain_dsn, own_addresses=OWN)[0], 'bounce')
+        # Auto-Submitted: auto-replied alone never suppresses a DSN.
+        self.assertIsNone(auto_apply_inbox_core.no_effect_reason(plain_dsn, own_addresses=OWN))
+        for headers in (
+            'Precedence: bulk\r\n',
+            'Precedence: list\r\n',
+            'Precedence: junk\r\n',
+            'List-Id: <alerts.fictional.invalid>\r\n',
+            'List-Unsubscribe: <mailto:leave@fictional.invalid>\r\n',
+            'List-Post: NO\r\n',
+            'X-Autoreply: yes\r\n',
+            'X-Auto-Response-Suppress: All\r\n',
+        ):
+            with self.subTest(headers=headers):
+                parsed = parse_email_bytes(_dsn_with_root_headers(headers), uid=1)
+                self.assertTrue(parsed.is_dsn_report)
+                self.assertEqual(
+                    auto_apply_inbox_core.no_effect_reason(parsed, own_addresses=OWN), 'bulk_or_auto_reply',
+                )
+
+    def test_item4_every_header_occurrence_counts(self):
+        base = _plain(self.BODY, subject='Interview')
+        self.assertEqual(classify_email(parse_email_bytes(base, uid=1), own_addresses=OWN)[0], 'interview')
+        excluded = (
+            ('Precedence: normal\nPrecedence: bulk\n', 'bulk_or_auto_reply'),
+            ('Precedence: first-class\nPrecedence: junk\n', 'bulk_or_auto_reply'),
+            ('Auto-Submitted: no\nAuto-Submitted: auto-generated\n', 'auto_submitted'),
+            ('Auto-Submitted: no\nAuto-Submitted: auto-replied\n', 'auto_submitted'),
+            ('X-Autoreply: no\nX-Autoreply: yes\n', 'bulk_or_auto_reply'),
+            ('X-Autorespond: false\nX-Autorespond: true\n', 'bulk_or_auto_reply'),
+            ('X-Auto-Response-Suppress: None\nX-Auto-Response-Suppress: OOF, AutoReply\n', 'bulk_or_auto_reply'),
+        )
+        for headers, reason in excluded:
+            with self.subTest(headers=headers):
+                parsed = parse_email_bytes(headers.encode() + base, uid=1)
+                self.assertEqual(auto_apply_inbox_core.no_effect_reason(parsed, own_addresses=OWN), reason)
+                self.assertEqual(classify_email(parsed, own_addresses=OWN), ('other', 0.3))
+        allowed = (
+            'Precedence: normal\nPrecedence: first-class\n',
+            'Auto-Submitted: no\nAuto-Submitted: No\n',
+            'X-Autoreply: no\nX-Autoreply: false\n',
+            'X-Auto-Response-Suppress: None\n',
+        )
+        for headers in allowed:
+            with self.subTest(allowed=headers):
+                parsed = parse_email_bytes(headers.encode() + base, uid=1)
+                self.assertIsNone(auto_apply_inbox_core.no_effect_reason(parsed, own_addresses=OWN))
+                self.assertEqual(classify_email(parsed, own_addresses=OWN)[0], 'interview')
+
+        # The DSN path checks every occurrence as well (bulk in the second Precedence header).
+        dsn = parse_email_bytes(_dsn_with_root_headers('Precedence: normal\r\nPrecedence: bulk\r\n'), uid=1)
+        self.assertTrue(dsn.is_dsn_report)
+        self.assertEqual(auto_apply_inbox_core.no_effect_reason(dsn, own_addresses=OWN), 'bulk_or_auto_reply')
+
+        # The headers-only (too large) path reads the same every-occurrence signals.
+        header_block = b'Precedence: normal\nPrecedence: bulk\nAuto-Submitted: no\nAuto-Submitted: auto-generated\n'
+        too_large = auto_apply_inbox_core.parse_too_large_email(
+            auto_apply_inbox_core.FetchedRawEmail(
+                uid=9, raw_bytes=None, size_bytes=9_000_000, too_large=True,
+                header_bytes=header_block + base.split(b'\n\n', 1)[0] + b'\n\n', quarantine='too_large',
+            ),
+            folder='INBOX', uidvalidity=1, fallback_received_at=datetime(2026, 12, 8, tzinfo=timezone.utc),
+        )
+        self.assertTrue(too_large.has_no_effect_header)
+        self.assertTrue(too_large.auto_submitted_flag)
+        self.assertEqual(too_large.auto_submitted, 'auto-generated')
+
+
 class AutoApplyInboxPostgresTests(unittest.TestCase):
     def setUp(self):
         # Round 6 (5): domain-only strong matches need the provider's authserv-id configured; the
@@ -6028,6 +6111,48 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
                         self.assertIsNone(row.model_status)
                         self.assertFalse(row.applied)
                     self.assertEqual(self._stage(session, init_job_id), 'automated_application')
+
+
+    def test_r22_item3_bulk_dsn_bounce_has_no_automatic_effect(self):
+        with self.factory.begin() as session:
+            settings = auto_apply.get_or_create_settings(session)
+            settings.enabled = True
+            settings.mode = 'live'
+            _c1, job1 = self._create_company_and_job(
+                session,
+                company_name='Nordlicht Optik GmbH',
+                title='Optics Engineer',
+                url='https://nordlicht-optik.invalid/jobs/1',
+                domain='nordlicht-optik.invalid',
+                app_email='bad-address@nordlicht-optik.invalid',
+                stage='automated_application',
+                auto_created=True,
+            )
+            ledger = self._create_sent_ledger(
+                session, job1,
+                company_name='Nordlicht Optik GmbH',
+                target='bad-address@nordlicht-optik.invalid',
+                message_id='<sent-nordlicht-1@fictional-mailbox.invalid>',
+            )
+            ledger_id = ledger.id
+
+        dsn_raw = _build_dsn_bounce_eml(
+            failed_recipient='bad-address@nordlicht-optik.invalid',
+            original_message_id='<sent-nordlicht-1@fictional-mailbox.invalid>',
+        ).decode().replace(
+            'Auto-Submitted: auto-replied\r\n',
+            'Auto-Submitted: auto-replied\r\nPrecedence: normal\r\nPrecedence: bulk\r\n',
+            1,
+        ).encode()
+        with self.factory.begin() as session:
+            stored = self._ingest(session, [parse_email_bytes(dsn_raw, uid=1)])
+            self.assertEqual(len(stored), 1)
+            self.assertEqual(stored[0].kind, 'bounce')
+            self.assertEqual(stored[0].no_effect_reason, 'bulk_or_auto_reply')
+            self.assertFalse(stored[0].applied)
+            ledger = session.get(AutoApplication, ledger_id)
+            self.assertEqual(ledger.state, 'sent')
+            self.assertNotEqual(ledger.reason, 'bounced')
 
 
 if __name__ == '__main__':

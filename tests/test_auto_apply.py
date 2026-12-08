@@ -1057,7 +1057,8 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             'RADIUS_APPLY_SMTP_USER': 'secret-user',
             'RADIUS_APPLY_SMTP_PASSWORD': 'SUPER_SECRET_PASSWORD_123',
             'RADIUS_APPLY_FROM': 'apply@my-domain.de',
-            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'owner@private-mail.de',
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'owner@private-mail.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'owner@private-mail.example.org',  # Round 22 (item 2): owned recipient
         }
         with patch.dict(os.environ, env, clear=False), \
                 patch.object(auto_apply_api, 'SessionLocal', self.factory):
@@ -1067,10 +1068,10 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertFalse(body['settings']['enabled'])
             self.assertEqual(body['settings']['mode'], 'dry_run')
             self.assertEqual(body['smtp'], {'configured': True})
-            self.assertEqual(body['notify'], {'configured': True, 'recipient_configured': True})
+            self.assertEqual(body['notify'], {'configured': True, 'recipient_configured': True, 'recipient_owned': True})
             self.assertNotIn('from_address', body['smtp'])
             self.assertNotIn('apply@my-domain.de', resp.text)
-            self.assertNotIn('owner@private-mail.de', resp.text)
+            self.assertNotIn('owner@private-mail.example.org', resp.text)
             self.assertNotIn('SUPER_SECRET_PASSWORD_123', resp.text)
             self.assertNotIn('secret-user', resp.text)
             self.assertNotIn('smtp.secret-host.invalid', resp.text)
@@ -3915,6 +3916,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         env = {
             'RADIUS_AUTO_APPLY_LIVE': '0',  # Must NOT depend on RADIUS_AUTO_APPLY_LIVE.
             'RADIUS_AUTO_APPLY_NOTIFY_TO': notify_addr,
+            'RADIUS_APPLY_ADDRESS_ALIASES': notify_addr,  # Round 22 (item 2): owned recipient
             'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
             'RADIUS_APPLY_SMTP_PORT': '587',
             'RADIUS_APPLY_SMTP_USER': 'mailer',
@@ -4042,6 +4044,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         env = {
             'RADIUS_AUTO_APPLY_LIVE': '0',
             'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'applicant@alerts.example.org',  # Round 22 (item 2): owned recipient
             'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
             'RADIUS_APPLY_SMTP_PORT': '587',
             'RADIUS_APPLY_SMTP_USER': 'mailer',
@@ -4257,6 +4260,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
 
         env = {
             'RADIUS_AUTO_APPLY_NOTIFY_TO': notify_addr,
+            'RADIUS_APPLY_ADDRESS_ALIASES': notify_addr,  # Round 22 (item 2): owned recipient
             'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
             'RADIUS_APPLY_SMTP_PORT': '587',
             'RADIUS_APPLY_SMTP_USER': 'mailer',
@@ -4450,6 +4454,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
 
         env = {
             'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'applicant@alerts.example.org',  # Round 22 (item 2): owned recipient
             'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
             'RADIUS_APPLY_SMTP_PORT': '587',
             'RADIUS_APPLY_SMTP_USER': 'mailer',
@@ -4760,22 +4765,23 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         env = {
             'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
             'RADIUS_APPLY_FROM': 'sender-secret@my-domain.de',
-            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'notify-secret@my-domain.de',
+            'RADIUS_AUTO_APPLY_NOTIFY_TO': 'notify-secret@my-domain.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'notify-secret@my-domain.example.org',  # Round 22 (item 2): owned recipient
         }
         with patch.dict(os.environ, env, clear=False):
             resp = client.get('/api/v1/auto-apply')
             self.assertEqual(resp.status_code, 200)
             body = resp.json()
             self.assertEqual(body['smtp'], {'configured': True})
-            self.assertEqual(body['notify'], {'configured': True, 'recipient_configured': True})
+            self.assertEqual(body['notify'], {'configured': True, 'recipient_configured': True, 'recipient_owned': True})
             self.assertNotIn('sender-secret@my-domain.de', resp.text)
-            self.assertNotIn('notify-secret@my-domain.de', resp.text)
+            self.assertNotIn('notify-secret@my-domain.example.org', resp.text)
 
             put_resp = client.put('/api/v1/auto-apply', json={'daily_limit': 4})
             self.assertEqual(put_resp.status_code, 200)
             self.assertEqual(put_resp.json()['smtp'], {'configured': True})
             self.assertNotIn('sender-secret@my-domain.de', put_resp.text)
-            self.assertNotIn('notify-secret@my-domain.de', put_resp.text)
+            self.assertNotIn('notify-secret@my-domain.example.org', put_resp.text)
 
     # --- Round 19 regression tests ------------------------------------------------
 
@@ -5161,6 +5167,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         env = {
             'RADIUS_AUTO_APPLY_LIVE': '0',
             'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'applicant@alerts.example.org',  # Round 22 (item 2): owned recipient
             'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
             'RADIUS_APPLY_SMTP_PORT': '587',
             'RADIUS_APPLY_SMTP_USER': 'mailer',
@@ -5294,6 +5301,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
 
         env = {
             'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'applicant@alerts.example.org',  # Round 22 (item 2): owned recipient
             'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
             'RADIUS_APPLY_FROM': 'radius@mail.example.org',
         }
@@ -5434,6 +5442,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
         env = {
             'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'applicant@alerts.example.org',  # Round 22 (item 2): owned recipient
             'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
             'RADIUS_APPLY_SMTP_PORT': '587',
             'RADIUS_APPLY_SMTP_USER': 'mailer',
@@ -5654,6 +5663,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
             'RADIUS_APPLY_FROM': 'applicant@my-domain.de',
             'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'applicant@alerts.example.org',  # Round 22 (item 2): owned recipient
         }
 
         # 1. Send standalone job_a -> writes receipt for job_a.
@@ -6044,6 +6054,7 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
         self._enable_settings(enabled=True, mode='dry_run', channels=['email', 'form'])
         env = {
             'RADIUS_AUTO_APPLY_NOTIFY_TO': 'applicant@alerts.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'applicant@alerts.example.org',  # Round 22 (item 2): owned recipient
             'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
             'RADIUS_APPLY_SMTP_PORT': '587',
             'RADIUS_APPLY_SMTP_USER': 'applicant',
@@ -6952,6 +6963,231 @@ New Role,NewCo GmbH,Berlin,TBD,10/oct/26,https://newco.example.org/jobs/1,
             self.assertIsNotNone(
                 session.scalar(select(AutoApplySendReceipt).where(AutoApplySendReceipt.job_id == job_c))
             )
+
+
+    # --- Round 22 regression tests ------------------------------------------------
+
+    def _r22_live_ready_row(self, slug: str) -> tuple[int, int]:
+        target = f'jobs@{slug}.example.org'
+        job_id = self._add_job(
+            company_name=f'{slug.title()} GmbH', title='Platform Engineer',
+            url=f'https://{slug}.example.org/jobs/1', score=76,
+            description=f'Please send your application to {target}.',
+            application_email=target,
+        )
+        self._add_ready_docs(job_id, language='en')
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                company_keys=[slug], channel='email', target=target,
+                mode='live', state='ready', planned_score=76, settings_version=1,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+        with self.factory.begin() as session:
+            auto_apply.advance_documents(
+                session, session.get(UserProfile, self.profile_id),
+                session.get(Job, job_id), session.get(AutoApplication, ledger_id),
+            )
+        return job_id, ledger_id
+
+    def test_r22_item1_live_gates_rechecked_immediately_before_data(self):
+        from contextlib import contextmanager
+
+        env = {
+            'RADIUS_AUTO_APPLY_LIVE': '1',
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_FROM': 'radius@mail.example.org',
+        }
+        base_factory = self.factory
+
+        def switch_settings(**values):
+            def apply(_ledger_id):
+                with base_factory.begin() as s:
+                    st = s.get(AutoApplySettings, 1)
+                    for key, value in values.items():
+                        setattr(st, key, value)
+            return apply
+
+        def switch_env_off(_ledger_id):
+            os.environ['RADIUS_AUTO_APPLY_LIVE'] = '0'
+
+        other_token = str(uuid.uuid4())
+
+        def steal_claim(ledger_id):
+            with base_factory.begin() as s:
+                s.get(AutoApplication, ledger_id).claim_token = other_token
+
+        cases = (
+            ('master-off', switch_settings(enabled=False), 'deferred'),
+            ('dry-run-mode', switch_settings(mode='dry_run'), 'deferred'),
+            ('env-off', switch_env_off, 'deferred'),
+            ('claim-lost', steal_claim, 'noop'),
+            ('control', None, 'sent'),
+        )
+        for slug_suffix, switch, expected in cases:
+            with self.subTest(case=slug_suffix):
+                self._enable_settings(enabled=True, mode='live', channels=['email', 'form'])
+                job_id, ledger_id = self._r22_live_ready_row(f'gate{slug_suffix.replace("-", "")}')
+                tx_n = [0]
+                receipts_at_switch = []
+                data_called = []
+
+                class SwitchAfterAuthFactory:
+                    def __call__(self):
+                        return base_factory()
+
+                    @contextmanager
+                    def begin(self):
+                        tx_n[0] += 1
+                        n = tx_n[0]
+                        with base_factory.begin() as sess:
+                            yield sess
+                        if n == 2 and switch is not None:
+                            # The authorising commit has happened (receipts exist); flip a gate before DATA.
+                            with base_factory() as reader:
+                                receipts_at_switch.append(reader.scalar(
+                                    select(func.count()).select_from(AutoApplySendReceipt)
+                                    .where(AutoApplySendReceipt.job_id == job_id)
+                                ))
+                            switch(ledger_id)
+
+                class FakeSmtp:
+                    def mail(self, _s): return (250, b'OK')
+                    def rcpt(self, _r): return (250, b'OK')
+                    def noop(self): return (250, b'OK')
+                    def rset(self): return (250, b'OK')
+                    def data(self, _raw):
+                        data_called.append(True)
+                        return (250, b'OK')
+                    def quit(self): return (221, b'bye')
+                    def close(self): pass
+
+                with patch.dict(os.environ, env, clear=False):
+                    outcome = auto_apply.execute_email_application(
+                        ledger_id, session_factory=SwitchAfterAuthFactory(),
+                        smtp_connect_fn=lambda _cfg: FakeSmtp(),
+                    )
+                self.assertEqual(outcome, expected)
+                with self.factory() as session:
+                    row = session.get(AutoApplication, ledger_id)
+                    receipts = session.scalar(
+                        select(func.count()).select_from(AutoApplySendReceipt)
+                        .where(AutoApplySendReceipt.job_id == job_id)
+                    )
+                    if switch is None:
+                        self.assertEqual(data_called, [True])
+                        self.assertEqual(row.state, 'sent')
+                        self.assertEqual(receipts, 1)
+                        continue
+                    self.assertEqual(receipts_at_switch, [1])
+                    self.assertEqual(data_called, [])
+                    self.assertEqual(receipts, 0)
+                    if expected == 'deferred':
+                        self.assertEqual(row.state, 'ready')
+                        self.assertFalse(row.send_attempted)
+                        self.assertIsNone(row.claim_token)
+                        self.assertIsNone(row.sending_started_at)
+                        self.assertEqual(int(row.attempts or 0), 0)
+                        self.assertIsNotNone(row.next_attempt_at)
+                    else:
+                        # Someone else owns the row now: it is left alone.
+                        self.assertEqual(str(row.claim_token), other_token)
+                        with self.factory.begin() as cleanup:
+                            cleanup.delete(cleanup.get(AutoApplication, ledger_id))
+
+    def test_r22_item2_reminder_recipient_must_be_applicant_owned(self):
+        self._enable_settings(enabled=True, mode='dry_run', channels=['form'])
+        job_id = self._add_job(
+            company_name='OwnedRecipientCo', title='Operations Lead',
+            url='https://ownedrecipient.example.org/apply/1', score=74,
+        )
+        with self.factory.begin() as session:
+            row = AutoApplication(
+                profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                company_keys=['ownedrecipientco'], channel='form',
+                target='https://ownedrecipient.example.org/apply/1',
+                mode='dry_run', state='needs_manual', reason='form_ready', planned_score=74,
+            )
+            session.add(row)
+            session.flush()
+            ledger_id = row.id
+
+        base_env = {
+            'RADIUS_APPLY_SMTP_HOST': 'smtp.example.org',
+            'RADIUS_APPLY_SMTP_PORT': '587',
+            'RADIUS_APPLY_FROM': 'radius@mail.example.org',
+            'RADIUS_APPLY_ADDRESS_ALIASES': 'alias@mail.example.org, other-alias@mail.example.org',
+        }
+        foreign = 'stranger@elsewhere.example.org'
+
+        def override_session():
+            with self.factory() as session:
+                yield session
+
+        api.app.dependency_overrides[database.get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+        client = TestClient(api.app)
+
+        # A valid but foreign recipient disables reminders (fixed log code, never the value).
+        sent = []
+        with patch.dict(os.environ, {**base_env, 'RADIUS_AUTO_APPLY_NOTIFY_TO': foreign}, clear=False):
+            with self.assertLogs(auto_apply.LOG, level='WARNING') as logs:
+                self.assertEqual(
+                    auto_apply.send_form_ready_notifications_once(
+                        session_factory=self.factory, smtp_send_fn=lambda _c, m: sent.append(m),
+                    ),
+                    0,
+                )
+            self.assertEqual(sent, [])
+            joined = '\n'.join(logs.output)
+            self.assertIn('notify_to_not_owned', joined)
+            self.assertNotIn(foreign, joined)
+            resp = client.get('/api/v1/auto-apply')
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(
+                resp.json()['notify'],
+                {'configured': False, 'recipient_configured': True, 'recipient_owned': False},
+            )
+            self.assertNotIn(foreign, resp.text)
+            with self.factory() as session:
+                r = session.get(AutoApplication, ledger_id)
+                self.assertIsNone(r.notified_at)
+                self.assertEqual(int(r.notify_attempts or 0), 0)
+                self.assertEqual(auto_apply.form_ready_notification_status(r), 'not_configured')
+
+        # RADIUS_APPLY_FROM, any alias, or the profile's own email (case-insensitive) are owned.
+        with self.factory() as session:
+            for owned in ('RADIUS@mail.example.org', 'Other-Alias@Mail.Example.org', 'PERSONAL@example.org'):
+                with self.subTest(owned=owned), \
+                        patch.dict(os.environ, {**base_env, 'RADIUS_AUTO_APPLY_NOTIFY_TO': owned}, clear=False):
+                    self.assertEqual(auto_apply.owned_notify_to_address(session), owned)
+                    self.assertEqual(
+                        auto_apply.notify_status(session),
+                        {'configured': True, 'recipient_configured': True, 'recipient_owned': True},
+                    )
+            # SMTP/IMAP login names are not owned recipients.
+            with patch.dict(os.environ, {
+                **base_env, 'RADIUS_APPLY_ADDRESS_ALIASES': '',
+                'RADIUS_APPLY_SMTP_USER': 'login@mail.example.org', 'RADIUS_APPLY_SMTP_PASSWORD': 'pw',
+                'RADIUS_AUTO_APPLY_NOTIFY_TO': 'login@mail.example.org',
+            }, clear=False):
+                self.assertIsNone(auto_apply.owned_notify_to_address(session))
+
+        # The profile's own email (no alias) is enough to send the digest there.
+        with patch.dict(os.environ, {
+            **base_env, 'RADIUS_APPLY_ADDRESS_ALIASES': '', 'RADIUS_AUTO_APPLY_NOTIFY_TO': 'Personal@Example.org',
+        }, clear=False):
+            self.assertEqual(
+                auto_apply.send_form_ready_notifications_once(
+                    session_factory=self.factory, smtp_send_fn=lambda _c, m: sent.append(m),
+                ),
+                1,
+            )
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]['To'], 'Personal@Example.org')
 
 
 if __name__ == '__main__':

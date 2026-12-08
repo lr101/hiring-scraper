@@ -204,9 +204,18 @@ updated_at`.
   on every parse path, including headers-only quarantines.
 * **No effects ever (`other`, confidence 0.3):**
   * mail `From` the application/mailbox address itself;
-  * mail with `Auto-Submitted` present and other than `no` (except DSNs handled above);
-  * mail with `List-Id` or `List-Unsubscribe` present (even empty), `X-Autoreply` or
-    `X-Autorespond` present unless exactly `no`/`false`, or `Precedence: bulk|list|junk`;
+  * mail with `Auto-Submitted` present and other than `no`. This is the **only** rule DSNs are
+    exempt from (a DSN is `Auto-Submitted: auto-replied` by definition); every other rule in this
+    list, including the bulk/list headers below, also applies to DSNs and suppresses their effect;
+  * mail with any `List-*` header (`List-Id`, `List-Unsubscribe`, `List-Unsubscribe-Post`,
+    `List-Post`, `List-Help`, `List-Subscribe`, `List-Owner`, `List-Archive`) present (even empty),
+    `X-Autoreply` or `X-Autorespond` present unless exactly `no`/`false`,
+    `X-Auto-Response-Suppress` with a value other than empty or `None`, or
+    `Precedence: bulk|list|junk`;
+  * **every occurrence counts:** each of these headers is read with `get_all`, so if *any*
+    occurrence signals auto-reply, bulk or list mail there is no automatic effect (a first
+    `Precedence: normal` does not hide a later `Precedence: bulk`). An unreadable header counts as
+    a signal. The same rules run on every parse path (full parse and headers-only quarantine);
   * out-of-office subjects (`Abwesenheit`, `Out of office`, `Automatic reply`,
     `Fuera de la oficina`, etc.);
   * calendar cancellations (`METHOD:CANCEL`);
