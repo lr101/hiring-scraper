@@ -10,7 +10,7 @@ from typing import Any, Callable, Iterator
 
 from fastapi import HTTPException
 from sqlalchemy import and_, case, create_engine, delete, func, or_, select, text
-from sqlalchemy.exc import DBAPIError, IntegrityError, InterfaceError, OperationalError, SQLAlchemyError
+from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy.pool import NullPool
 
@@ -196,27 +196,26 @@ def active_inbox_state(session: Session) -> AutoApplyInboxState | None:
     return session.get(AutoApplyInboxState, imap_account_id(cfg))
 
 
-# Round 29 (item 3): SQLSTATEs of database errors that go away on a retry. Class 08 (connection
-# exceptions) and 57P01-57P03 (server shutdown, cannot connect now) are connection errors too.
-TRANSIENT_DB_SQLSTATES = frozenset({'40001', '40P01', '55P03', '57014', '57P01', '57P02', '57P03'})
+# Round 30 (item 2): SQLSTATE classes of database errors caused by one message's content: data
+# exceptions (22) and integrity constraint violations (23). Only these are quarantined.
+MESSAGE_SPECIFIC_DB_SQLSTATE_CLASSES = frozenset({'22', '23'})
 
 
-def is_transient_db_error(error: BaseException) -> bool:
-    """Round 29 (item 3): True for a database error worth retrying on the next poll.
+def is_message_specific_db_error(error: BaseException) -> bool:
+    """Round 30 (item 2): True only for a database error that this message's content caused.
 
-    Serialization failure, deadlock, lock timeout, query canceled, and lost or refused connections.
-    Never inspects the error text (it can contain SQL parameters).
+    A ``DataError`` (SQLSTATE class 22) or an ``IntegrityError`` (class 23). Every other database
+    error (connection 08, transaction rollback 40, insufficient resources 53, object state 55,
+    operator intervention 57, system 58, internal XX, or unknown) is not the message's fault: the
+    poll stops before it and retries it. Never inspects the error text (it can contain SQL parameters).
     """
-    if not isinstance(error, DBAPIError):
+    if not isinstance(error, DBAPIError) or error.connection_invalidated:
         return False
-    if error.connection_invalidated:
-        return True
     orig = error.orig
     code = getattr(orig, 'sqlstate', None) or getattr(orig, 'pgcode', None)
     if isinstance(code, str) and code:
-        return code in TRANSIENT_DB_SQLSTATES or code.startswith('08')
-    # A driver OperationalError/InterfaceError without a SQLSTATE is a client-side connection failure.
-    return isinstance(error, (OperationalError, InterfaceError))
+        return code[:2] in MESSAGE_SPECIFIC_DB_SQLSTATE_CLASSES
+    return isinstance(error, (DataError, IntegrityError))
 
 
 def _unmatched_clause():
@@ -1740,6 +1739,9 @@ def run_model_checks(
     Round 6 (3): ``inbox_enabled`` is re-read right before every model call and again inside every
     effect transaction. Once it is off the batch stops: no further model calls, no further
     effects, and the remaining mails stay ``pending_model``.
+
+    Round 30 (item 4): the budget (the poll's remaining deadline) is checked immediately before each
+    model call; a call is never started after it, and the input stays pending.
     """
     started = monotonic_fn()
     own = own_application_addresses()
@@ -1809,6 +1811,10 @@ def run_model_checks(
             LOG.info('Application inbox switched off; stopping the model checks of this batch')
             break
 
+        # Round 30 (item 4): the pre-checks above take time; never start a call after the deadline.
+        # This input and the rest stay pending for the next poll.
+        if monotonic_fn() - started >= budget_seconds:
+            break
         calls_made += 1
         try:
             verdict: ModelVerdict | None = call_model(current_inp, model_fn=model_fn)
@@ -1932,6 +1938,24 @@ def _merge_across_generation(session: Session, parsed: ParsedEmail, now: datetim
     return True
 
 
+def _is_copy_of_applied_message(session: Session, parsed: ParsedEmail) -> bool:
+    """Round 30 (item 3): True when a row in another folder of the same IMAP account has the same raw
+    digest (equal, non-null ``raw_sha256``) and already had an automatic effect (``applied``)."""
+    if parsed.raw_sha256 is None:
+        return False
+    folder = clean_persisted_text(parsed.folder)[:255] or None
+    return session.scalar(
+        select(ApplicationEmail.id)
+        .where(
+            ApplicationEmail.raw_sha256 == parsed.raw_sha256,
+            ApplicationEmail.account_id.is_not_distinct_from(parsed.account_id),
+            ApplicationEmail.folder.is_distinct_from(folder),
+            ApplicationEmail.applied.is_(True),
+        )
+        .limit(1)
+    ) is not None
+
+
 def _ingest_one(
     session: Session,
     parsed: ParsedEmail,
@@ -1970,6 +1994,15 @@ def _ingest_one(
         )
         duplicate_msgid = existing_mid is not None
 
+    # Round 30 (item 3): without a reliable Message-ID (missing, so generated), a copy of an applied
+    # message in another folder (a filter or the applicant copied it) cannot be told apart from a new
+    # delivery by its Message-ID. Keep both rows; this one is review-only.
+    possible_copy = (
+        parsed.kind_override not in QUARANTINE_KINDS
+        and not _is_real_message_id(parsed.message_id)
+        and _is_copy_of_applied_message(session, parsed)
+    )
+
     kind, class_confidence = classify_email(parsed, own_addresses=own_set)
     match = match_email_to_application(
         session, profile_id, parsed, kind=kind, candidates=candidates, own_addresses=own_set,
@@ -1985,6 +2018,8 @@ def _ingest_one(
     review_reason = parsed.needs_review_reason or match.review_reason
     if duplicate_msgid:
         review_reason = 'duplicate_message_id'
+    if possible_copy:
+        review_reason = 'possible_copy'
     # Round 26 (item 2): a rescanned message that did not merge may be one already stored under a
     # rewritten copy; it is review-only (no automatic effect, no model check).
     if rescan:
@@ -2057,7 +2092,7 @@ def _ingest_one(
                 row.kind, row.confidence = new_kind, new_conf
                 session.flush()
 
-    if not needs_model and excluded is None and not rescan:
+    if not needs_model and excluded is None and not rescan and not possible_copy:
         apply_email_effect(session, profile, row, now, own_addresses=own_set)
         session.flush()
     return row
@@ -2081,14 +2116,17 @@ def ingest_parsed_emails(
     - Rescan boundary (round 26): only a UID at or below ``rescan_boundary_uid`` (a rescan after a
       generation change) may merge; one that does not merge is stored review-only
       (``rescan_unverified``: no automatic effect, no model check). Higher UIDs never merge.
-    - G4: each message persists in a savepoint. A duplicate key is a verified duplicate; any other
-      permanent database error quarantines the message (kind ``unparseable``, no content) and logs
-      only the error type, never SQL parameters. If even the quarantine fails, the error propagates
-      and the caller stops before this message.
-    - Round 29 (item 3): a transient database error (``is_transient_db_error``: serialization
-      failure, deadlock, lock timeout, query canceled, connection errors) is never quarantined: it
-      propagates, the caller stops before this message (``partial_error = 'db'``) and the next poll
-      reads it again.
+    - G4: each message persists in a savepoint. A duplicate key is a verified duplicate.
+    - Round 30 (item 2): only a message-specific database error (``is_message_specific_db_error``: a
+      ``DataError``, SQLSTATE class 22, or a non-duplicate ``IntegrityError``, class 23) quarantines
+      the message (kind ``unparseable``, no content) and logs only the error type, never SQL
+      parameters. If even the quarantine fails, the error propagates.
+    - Round 29 (item 3) + round 30 (item 2): every other database error (classes 08, 40, 53, 55, 57,
+      58, XX, unknown) is never quarantined: it propagates, the caller stops before this message
+      (``partial_error = 'db'``) and the next poll reads it again.
+    - Round 30 (item 3): a message without a reliable Message-ID whose raw digest equals that of a
+      row in another folder of the same account that already had an automatic effect is stored
+      review-only (``possible_copy``: no automatic effect, no model check).
     - A: strong matches that are not excluded are stored ``pending_model`` without an effect; the
       caller runs the model check afterwards.
     """
@@ -2108,8 +2146,8 @@ def ingest_parsed_emails(
                     rescan_boundary_uid=rescan_boundary_uid,
                 )
         except SQLAlchemyError as error:
-            if is_transient_db_error(error):
-                raise  # Round 29 (item 3): retried by the next poll, never quarantined
+            if not is_message_specific_db_error(error):
+                raise  # Round 30 (item 2): retried by the next poll, never quarantined
             if isinstance(error, IntegrityError) and _existing_delivery(session, parsed) is not None:
                 continue  # verified duplicate (a concurrent poll stored it)
             row = _quarantine_after_error(session, parsed, current_time, type(error).__name__)
@@ -2237,12 +2275,15 @@ def poll_inbox_once(
     - G1: every cursor write is conditional on the ``(folder, uidvalidity, last_uid)`` this poll read
       or last wrote, so an overlapping poll never moves it backwards.
     - G3: one deadline covers IMAP, parsing, persistence and (round 29) the model checks.
-    - G4 + round 29 (item 2): fetched mails are stored in chunks of at most 10 inside the fetch loop,
-      and after each chunk the cursor advances to its highest stored UID (in UID order, no gaps). A
-      deadline or failure loses at most the chunk not yet committed.
-    - Round 29 (item 3): a transient database error stops the poll before that UID with
+    - G4 + round 29 (item 2) + round 30 (item 1): each fetched mail is stored and committed, and the
+      cursor advances to its UID, before the next body is fetched. The deadline is checked before
+      every fetch, never between a completed fetch and its storage, so a slow mailbox still makes
+      progress on every poll.
+    - Round 29 (item 3) + round 30 (item 2): a database error that is not specific to the message
+      (anything but SQLSTATE classes 22 and 23) stops the poll before that UID with
       ``partial_error = 'db'``; the message is read again next poll, never quarantined.
     - A3: model checks run after fetching and never fail the poll; checks left undone stay pending.
+      Round 30 (item 4): the deadline is checked immediately before each model call.
     """
     factory = session_factory or SessionLocal
     # Round 5 (1.2): no IMAP contact and no model call unless the applicant switched the inbox on.
@@ -2425,10 +2466,11 @@ def _poll_inbox_locked(
     cursor_moved = False
 
     def failure_category(error: BaseException) -> str:
-        return 'db' if is_transient_db_error(error) else 'other'
+        # Round 30 (item 2): any database error that reaches here was not quarantined: retry it.
+        return 'db' if isinstance(error, SQLAlchemyError) else 'other'
 
     def persist_chunk(messages: tuple[FetchedRawEmail, ...], uidvalidity: int) -> bool:
-        """Round 29 (item 2): store one fetched chunk, then advance the cursor through it.
+        """Round 29 (item 2) + round 30 (item 1): store one fetched message, then advance the cursor.
 
         Messages are stored in UID order; the first failure stops before its UID, so the cursor never
         skips a message. Returns False to stop the fetch loop.
@@ -2439,9 +2481,8 @@ def _poll_inbox_locked(
         ingest_boundary = None if generation['initial'] else generation['boundary']
         chunk_through: int | None = None
         for msg in messages:
-            if mono() >= deadline:
-                stop_error = 'timeout'
-                break
+            # Round 30 (item 1): no deadline check here. The fetch loop checks it before every body;
+            # a body whose fetch completed is always stored (storing one message is short).
             try:
                 item = parse_fetched(msg, uidvalidity)
                 with factory.begin() as session:

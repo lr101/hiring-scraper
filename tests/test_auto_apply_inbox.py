@@ -7265,18 +7265,18 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
             result = auto_apply_inbox.poll_inbox_once(
                 session_factory=self.factory, imap_factory=lambda _c: imap, now=t0, monotonic_fn=lambda: clock[0],
             )
-        # Each chunk of 10 was committed, and the cursor moved past it, before the next fetch.
+        # Each message was committed, and the cursor moved past it, before the next fetch.
         self.assertEqual(seen, {'11': (10, 10), '21': (20, 20)})
         self.assertEqual(result['partial_error'], 'timeout')
-        # The deadline lost only the uncommitted chunk (UIDs 21 and 22).
-        self.assertEqual(self._r29_state(account), (7951, 20, 23, 'timeout'))
-        self.assertEqual([uid for uid, _kind, _reason in self._r29_rows(7951)], list(range(1, 21)))
+        # Round 30 (item 1): UID 22, whose fetch completed after the deadline, is still stored.
+        self.assertEqual(self._r29_state(account), (7951, 22, 23, 'timeout'))
+        self.assertEqual([uid for uid, _kind, _reason in self._r29_rows(7951)], list(range(1, 23)))
 
         # The next poll resumes from the committed cursor.
         clock[0] = 0.0
         imap.commands.clear()
         self._r26_poll(imap, env, now=t0 + timedelta(minutes=5))
-        self.assertEqual(self._r29_body_fetches(imap), [21, 22, 23])
+        self.assertEqual(self._r29_body_fetches(imap), [23])
         self.assertEqual(self._r29_state(account), (7951, 23, None, None))
         self.assertEqual([uid for uid, _kind, _reason in self._r29_rows(7951)], list(range(1, 24)))
 
@@ -7324,27 +7324,31 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
         import psycopg
         from sqlalchemy.exc import OperationalError
 
+        self._db_errors_stop_before_the_uid(7971, (
+            ('serialization_failure', OperationalError, psycopg.errors.SerializationFailure),
+            ('deadlock', OperationalError, psycopg.errors.DeadlockDetected),
+            ('lock_timeout', OperationalError, psycopg.errors.LockNotAvailable),
+            ('query_canceled', OperationalError, psycopg.errors.QueryCanceled),
+            ('connection', OperationalError, psycopg.OperationalError),
+        ))
+
+    def _db_errors_stop_before_the_uid(self, first_uidvalidity: int, cases) -> None:
         t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
         env = self._r26_env(authserv=True)
         account = self._r28_account(env)
         real_ingest_one = auto_apply_inbox._ingest_one
-        cases = (
-            ('serialization_failure', psycopg.errors.SerializationFailure),
-            ('deadlock', psycopg.errors.DeadlockDetected),
-            ('lock_timeout', psycopg.errors.LockNotAvailable),
-            ('query_canceled', psycopg.errors.QueryCanceled),
-            ('connection', psycopg.OperationalError),
-        )
-        for index, (name, orig_cls) in enumerate(cases):
+        for index, (name, wrapper_cls, orig_cls) in enumerate(cases):
             with self.subTest(name):
                 self._fresh_mailbox_cursor()
-                uidvalidity = 7971 + index
-                mailbox = {uid: self._r26_filler(f'r29db{index}u{uid}') for uid in range(1, 14)}
+                uidvalidity = first_uidvalidity + index
+                mailbox = {uid: self._r26_filler(f'dberr{uidvalidity}u{uid}') for uid in range(1, 14)}
                 imap = FakeReadOnlyImap(uidvalidity=uidvalidity, messages_by_uid=mailbox, uidnext=14)
+                failures = [0]
 
-                def failing(session, parsed, *, _orig_cls=orig_cls, **kwargs):
-                    if parsed.uid == 12:
-                        raise OperationalError('INSERT INTO application_emails', {}, _orig_cls('transient'))
+                def failing(session, parsed, *, _wrapper=wrapper_cls, _orig_cls=orig_cls, **kwargs):
+                    if parsed.uid == 12 and failures[0] == 0:
+                        failures[0] += 1
+                        raise _wrapper('INSERT INTO application_emails', {}, _orig_cls('database error'))
                     return real_ingest_one(session, parsed, **kwargs)
 
                 with patch.object(auto_apply_inbox, '_ingest_one', side_effect=failing):
@@ -7367,9 +7371,228 @@ class AutoApplyInboxPostgresTests(unittest.TestCase):
                     [(uid, 'other') for uid in range(1, 14)],
                 )
 
+    # --- Round 30: inbox progress and error classes ----------------------------------------------
+
+    def test_r30_1_slow_bodies_still_make_progress_on_every_poll(self):
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        env = self._r26_env(authserv=True)
+        account = self._r28_account(env)
+        factory = self.factory
+        clock = [0.0]
+        cursor_before_body: list[tuple[int, int]] = []
+
+        class SlowBodies(FakeReadOnlyImap):
+            def uid(imap_self, command, *args):
+                is_body = command.upper() == 'FETCH' and str(args[1]).upper().startswith('(BODY.PEEK[]')
+                if is_body:
+                    with factory() as session:
+                        cursor_before_body.append((int(args[0]), _inbox_state(session, account).last_uid))
+                result = super().uid(command, *args)
+                if is_body:
+                    clock[0] += 7.0  # every body fetch takes 7 s of the poll's 60 s budget
+                return result
+
+        mailbox = {uid: self._r26_filler(f'r30slow{uid}') for uid in range(1, 21)}
+        imap = SlowBodies(uidvalidity=8101, messages_by_uid=mailbox, uidnext=21)
+        progress = []
+        for poll in range(3):
+            imap.commands.clear()
+            with patch.dict(os.environ, _with_pg_env(env), clear=True):
+                result = auto_apply_inbox.poll_inbox_once(
+                    session_factory=self.factory, imap_factory=lambda _c: imap, now=t0 + timedelta(minutes=5 * poll),
+                    monotonic_fn=lambda: clock[0], budget_seconds=60.0,
+                )
+            progress.append((result['partial_error'], self._r29_body_fetches(imap), self._r29_state(account)[1]))
+        # Nine bodies fit in each poll; the ninth finishes after the deadline and is stored anyway.
+        self.assertEqual(progress, [
+            ('timeout', list(range(1, 10)), 9),
+            ('timeout', list(range(10, 19)), 18),
+            (None, [19, 20], 20),
+        ])
+        # Every message was committed, and the cursor moved past it, before the next body was fetched.
+        self.assertEqual(cursor_before_body, [(uid, uid - 1) for uid in range(1, 21)])
+        self.assertEqual([uid for uid, _kind, _reason in self._r29_rows(8101)], list(range(1, 21)))
+        self.assertEqual(self._r29_state(account), (8101, 20, None, None))
+
+    def test_r30_2_database_errors_that_are_not_the_messages_fault_are_retried(self):
+        import psycopg
+        from sqlalchemy.exc import DBAPIError, InternalError, OperationalError
+
+        self._db_errors_stop_before_the_uid(8201, (
+            ('disk_full_53100', OperationalError, psycopg.errors.DiskFull),
+            ('out_of_memory_53200', OperationalError, psycopg.errors.OutOfMemory),
+            ('object_state_55000', OperationalError, psycopg.errors.ObjectNotInPrerequisiteState),
+            ('io_error_58030', OperationalError, psycopg.errors.IoError),
+            ('internal_XX000', InternalError, psycopg.errors.InternalError_),
+            ('unknown', DBAPIError, RuntimeError),
+        ))
+
+    def test_r30_2_data_and_integrity_errors_are_still_quarantined(self):
+        import psycopg
+        from sqlalchemy.exc import DataError, IntegrityError
+
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        env = self._r26_env(authserv=True)
+        account = self._r28_account(env)
+        real_ingest_one = auto_apply_inbox._ingest_one
+        cases = (
+            ('data_22001', DataError, psycopg.errors.StringDataRightTruncation),
+            ('not_null_23502', IntegrityError, psycopg.errors.NotNullViolation),
+        )
+        for index, (name, wrapper_cls, orig_cls) in enumerate(cases):
+            with self.subTest(name):
+                self._fresh_mailbox_cursor()
+                uidvalidity = 8251 + index
+                mailbox = {uid: self._r26_filler(f'r30q{index}u{uid}') for uid in range(1, 4)}
+                imap = FakeReadOnlyImap(uidvalidity=uidvalidity, messages_by_uid=mailbox, uidnext=4)
+
+                def failing(session, parsed, *, _wrapper=wrapper_cls, _orig_cls=orig_cls, **kwargs):
+                    if parsed.uid == 2:
+                        raise _wrapper('INSERT INTO application_emails', {}, _orig_cls('bad value'))
+                    return real_ingest_one(session, parsed, **kwargs)
+
+                with patch.object(auto_apply_inbox, '_ingest_one', side_effect=failing):
+                    result = self._r26_poll(imap, env, now=t0)
+                self.assertIsNone(result['partial_error'])
+                self.assertEqual(self._r29_state(account), (uidvalidity, 3, None, None))
+                self.assertEqual(
+                    [(uid, kind) for uid, kind, _reason in self._r29_rows(uidvalidity)],
+                    [(1, 'other'), (2, 'unparseable'), (3, 'other')],
+                )
+
+    def test_r30_3_a_copy_of_an_applied_mail_in_another_folder_is_review_only(self):
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        for index, message_id in enumerate(('missing', 'reliable')):
+            slug = f'r30copy{index}'
+            with self.subTest(message_id=message_id):
+                self._fresh_mailbox_cursor()
+                with self.factory.begin() as session:
+                    job_id, _ledger_id = self._r4_sent_job(session, slug)
+                original = self._r27_rejection(slug)
+                if message_id == 'missing':
+                    original = b'\n'.join(
+                        line for line in original.split(b'\n') if not line.lower().startswith(b'message-id:')
+                    )
+                inbox_env = self._r26_env(authserv=True)
+                archive_env = self._r26_env(authserv=True, folder='Archive')
+                uidvalidity = 8301 + index * 2
+                self.model_impl = rule_echo_model
+
+                # The reply arrives in INBOX and applies its rejection.
+                self._r26_poll(
+                    FakeReadOnlyImap(uidvalidity=uidvalidity, messages_by_uid={1: original}, uidnext=2),
+                    inbox_env, now=t0,
+                )
+                with self.factory.begin() as session:
+                    first = session.scalar(select(ApplicationEmail).where(
+                        ApplicationEmail.uidvalidity == uidvalidity, ApplicationEmail.folder == 'INBOX',
+                    ))
+                    self.assertTrue(first.applied)
+                    self.assertEqual(self._stage(session, job_id), 'rejected')
+                    first_id, digest = first.id, first.raw_sha256
+                    # The applicant moves the Journey back.
+                    session.scalar(select(JobApplication).where(JobApplication.job_id == job_id)).status = (
+                        'automated_application'
+                    )
+
+                # The same account now reads Archive; a filter later copies the reply there as a new
+                # delivery (above the rescan boundary, so it is not a rescan).
+                archive = FakeReadOnlyImap(
+                    uidvalidity=uidvalidity + 1, messages_by_uid={1: self._r26_filler(slug)}, uidnext=2,
+                )
+                self._r26_poll(archive, archive_env, now=t0 + timedelta(minutes=5))
+                archive.messages_by_uid[2] = original
+                archive.uidnext = 3
+                self.model_calls.clear()
+                self._r26_poll(archive, archive_env, now=t0 + timedelta(minutes=10))
+
+                self.assertEqual(self.model_calls, [])
+                with self.factory() as session:
+                    self.assertEqual(self._stage(session, job_id), 'automated_application')
+                    rows = session.scalars(
+                        select(ApplicationEmail).where(ApplicationEmail.raw_sha256 == digest)
+                        .order_by(ApplicationEmail.id)
+                    ).all()
+                    # Both rows are kept.
+                    self.assertEqual([(row.folder, row.uid) for row in rows], [('INBOX', 1), ('Archive', 2)])
+                    self.assertEqual(rows[0].id, first_id)
+                    self.assertTrue(rows[0].applied)
+                    copy = rows[1]
+                    self.assertEqual(
+                        copy.needs_review_reason,
+                        'possible_copy' if message_id == 'missing' else 'duplicate_message_id',
+                    )
+                    self.assertFalse(copy.applied)
+                    self.assertIsNone(copy.effect_record)
+                    self.assertIsNone(copy.model_status)
+                    listed = auto_apply_inbox.list_inbox_emails(session, filter_name='needs_review')
+                    self.assertIn(copy.id, [item['id'] for item in listed['items']])
+
+    def test_r30_3_a_copy_of_an_unapplied_mail_or_of_another_account_is_not_flagged(self):
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        raw = b'\n'.join(
+            line for line in self._r26_filler('r30plain').split(b'\n') if not line.lower().startswith(b'message-id:')
+        )
+
+        def parsed(account_id: str, folder: str, uid: int):
+            return dataclass_replace(
+                parse_email_bytes(raw, uid=uid, uidvalidity=8401, folder=folder), account_id=account_id,
+            )
+
+        account_a, account_b = 'a' * 32, 'b' * 32
+        with self.factory.begin() as session:
+            first = self._ingest(session, [parsed(account_a, 'INBOX', 1)], now=t0)
+            self.assertFalse(first[0].applied)
+            # The stored copy had no effect: a copy in another folder is an ordinary row.
+            copy = self._ingest(session, [parsed(account_a, 'Archive', 2)], now=t0)
+            self.assertIsNone(copy[0].needs_review_reason)
+            # Mark the first one applied: only copies in the same account are flagged.
+            first[0].applied = True
+            session.flush()
+            other_account = self._ingest(session, [parsed(account_b, 'Archive', 3)], now=t0)
+            self.assertIsNone(other_account[0].needs_review_reason)
+            same_folder = self._ingest(session, [parsed(account_a, 'INBOX', 4)], now=t0)
+            self.assertIsNone(same_folder[0].needs_review_reason)
+            flagged = self._ingest(session, [parsed(account_a, 'Spam', 5)], now=t0)
+            self.assertEqual(flagged[0].needs_review_reason, 'possible_copy')
+
+    def test_r30_4_the_deadline_is_checked_right_before_each_model_call(self):
+        t0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+        env = self._r26_env(authserv=True)
+        with self.factory.begin() as session:
+            job_id, _ledger_id = self._r4_sent_job(session, 'r30mdl')
+        imap = FakeReadOnlyImap(uidvalidity=8501, messages_by_uid={1: self._r27_rejection('r30mdl')}, uidnext=2)
+        clock = [0.0]
+        real_still_enabled = auto_apply_inbox.inbox_still_enabled
+
+        def slow_still_enabled(session_factory):
+            clock[0] = 10_000.0  # the pre-check before the call uses up the rest of the budget
+            return real_still_enabled(session_factory)
+
+        self.model_impl = rule_echo_model
+        with patch.dict(os.environ, _with_pg_env(env), clear=True), \
+                patch.object(auto_apply_inbox, 'inbox_still_enabled', side_effect=slow_still_enabled):
+            result = auto_apply_inbox.poll_inbox_once(
+                session_factory=self.factory, imap_factory=lambda _c: imap, now=t0, monotonic_fn=lambda: clock[0],
+            )
+        self.assertEqual(self.model_calls, [])
+        self.assertEqual(result['model_checked'], 0)
+        with self.factory() as session:
+            row = session.scalar(select(ApplicationEmail).where(ApplicationEmail.uidvalidity == 8501))
+            self.assertEqual((row.model_status, row.model_attempts), ('pending', 0))
+            self.assertLessEqual(row.model_next_attempt_at, t0)
+            self.assertEqual(self._stage(session, job_id), 'automated_application')
+
+        # The pending check runs on the next poll.
+        clock[0] = 0.0
+        self._r26_poll(imap, env, now=t0 + timedelta(minutes=5))
+        self.assertEqual(len(self.model_calls), 1)
+        with self.factory() as session:
+            self.assertEqual(self._stage(session, job_id), 'rejected')
+
 
 class AutoApplyInboxReview29PureTests(unittest.TestCase):
-    def test_r29_2_fetch_hands_over_chunks_of_ten_before_fetching_more(self):
+    def test_r30_1_fetch_hands_over_each_message_before_fetching_the_next(self):
         imap = FakeReadOnlyImap(uidvalidity=2901, messages_by_uid={u: _r28_mail(u) for u in range(1, 24)}, uidnext=24)
         chunks: list[tuple[list[int], int, int]] = []
 
@@ -7385,10 +7608,8 @@ class AutoApplyInboxReview29PureTests(unittest.TestCase):
             _R28_CFG, now=_R28_NOW, imap_factory=lambda _c: imap, saved_uidvalidity=None, saved_last_uid=0,
             on_messages=on_messages,
         )
-        self.assertEqual(
-            chunks,
-            [(list(range(1, 11)), 2901, 10), (list(range(11, 21)), 2901, 20), ([21, 22, 23], 2901, 23)],
-        )
+        # Round 30 (item 1): a chunk size of 1, each handed over right after its own body fetch.
+        self.assertEqual(chunks, [([uid], 2901, uid) for uid in range(1, 24)])
         self.assertFalse(batch.stopped)
         self.assertEqual(batch.last_uid, 23)
 
@@ -7399,32 +7620,43 @@ class AutoApplyInboxReview29PureTests(unittest.TestCase):
             on_messages=lambda messages, _uidvalidity: messages[0].uid != 11,
         )
         self.assertTrue(batch.stopped)
-        self.assertEqual(max(int(c[2]) for c in imap.commands if c[:2] == ('UID', 'FETCH')), 20)
+        self.assertEqual(max(int(c[2]) for c in imap.commands if c[:2] == ('UID', 'FETCH')), 11)
         # The boundary was not covered, so the scan stays pending.
-        self.assertEqual((batch.last_uid, batch.rescan_boundary_uid), (20, 23))
+        self.assertEqual((batch.last_uid, batch.rescan_boundary_uid), (11, 23))
 
-    def test_r29_3_transient_database_errors(self):
+    def test_r30_2_only_data_and_integrity_errors_are_message_specific(self):
         import psycopg
-        from sqlalchemy.exc import DataError, IntegrityError, OperationalError
+        from sqlalchemy.exc import DataError, DBAPIError, IntegrityError, InternalError, OperationalError
 
         def wrap(cls, orig):
             return cls('INSERT INTO application_emails', {}, orig)
 
-        for orig in (
-            psycopg.errors.SerializationFailure('x'),
-            psycopg.errors.DeadlockDetected('x'),
-            psycopg.errors.LockNotAvailable('x'),
-            psycopg.errors.QueryCanceled('x'),
-            psycopg.errors.AdminShutdown('x'),
-            psycopg.OperationalError('connection lost'),
+        for error in (
+            wrap(DataError, psycopg.errors.StringDataRightTruncation('x')),  # 22001
+            wrap(DataError, psycopg.errors.InvalidTextRepresentation('x')),  # 22P02
+            wrap(IntegrityError, psycopg.errors.UniqueViolation('x')),  # 23505
+            wrap(IntegrityError, psycopg.errors.NotNullViolation('x')),  # 23502
         ):
-            with self.subTest(type(orig).__name__):
-                self.assertTrue(auto_apply_inbox.is_transient_db_error(wrap(OperationalError, orig)))
-        self.assertFalse(auto_apply_inbox.is_transient_db_error(
-            wrap(DataError, psycopg.errors.StringDataRightTruncation('x'))))
-        self.assertFalse(auto_apply_inbox.is_transient_db_error(
-            wrap(IntegrityError, psycopg.errors.UniqueViolation('x'))))
-        self.assertFalse(auto_apply_inbox.is_transient_db_error(ValueError('not a database error')))
+            with self.subTest(type(error.orig).__name__):
+                self.assertTrue(auto_apply_inbox.is_message_specific_db_error(error))
+        for error in (
+            wrap(OperationalError, psycopg.errors.SerializationFailure('x')),  # 40001
+            wrap(OperationalError, psycopg.errors.DeadlockDetected('x')),  # 40P01
+            wrap(OperationalError, psycopg.errors.LockNotAvailable('x')),  # 55P03
+            wrap(OperationalError, psycopg.errors.ObjectNotInPrerequisiteState('x')),  # 55000
+            wrap(OperationalError, psycopg.errors.QueryCanceled('x')),  # 57014
+            wrap(OperationalError, psycopg.errors.AdminShutdown('x')),  # 57P01
+            wrap(OperationalError, psycopg.errors.DiskFull('x')),  # 53100
+            wrap(OperationalError, psycopg.errors.OutOfMemory('x')),  # 53200
+            wrap(OperationalError, psycopg.errors.IoError('x')),  # 58030
+            wrap(InternalError, psycopg.errors.InternalError_('x')),  # XX000
+            wrap(OperationalError, psycopg.errors.ConnectionException('x')),  # 08000
+            wrap(OperationalError, psycopg.OperationalError('connection lost')),  # no SQLSTATE
+            wrap(DBAPIError, RuntimeError('unknown driver error')),  # unknown
+        ):
+            with self.subTest(type(error.orig).__name__):
+                self.assertFalse(auto_apply_inbox.is_message_specific_db_error(error))
+        self.assertFalse(auto_apply_inbox.is_message_specific_db_error(ValueError('not a database error')))
         self.assertIn('db', IMAP_ERROR_CATEGORIES)
 
 if __name__ == '__main__':

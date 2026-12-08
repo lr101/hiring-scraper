@@ -35,8 +35,8 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
 
 * **Error categories only:** IMAP failures are stored (`last_error`), logged, and returned
   solely as closed categories: `connect_failed`, `tls_failed`, `auth_failed`,
-  `folder_missing`, `protocol_error`, `timeout`, `parse_error`, `db` (round 29: a transient
-  database error stopped ingestion), or `other`. Raw exception
+  `folder_missing`, `protocol_error`, `timeout`, `parse_error`, `db` (round 29/30: a database
+  error that is not specific to the message stopped ingestion), or `other`. Raw exception
   text and server responses are never stored or returned; a literal credential scrubber
   remains as a second layer.
 * **One poll at a time (round 27):** before it reads the cursor, a poll takes the session-level
@@ -92,7 +92,8 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
   advances `last_uid` only through stored messages, keeps a pending boundary and its `SINCE`
   date, and records the category in `last_error`.
 * **Bounds:** at most **50 messages** per cycle, and one **60 s** deadline for the whole poll.
-  The deadline is checked before every IMAP command and before each message is persisted, and
+  The deadline is checked before every IMAP command, so before every body fetch (round 30: never
+  between a completed body fetch and its storage), and
   the socket timeout is set to the remaining budget (at least 5 s). `RFC822.SIZE` and
   `INTERNALDATE` are fetched before the body. A message over **5 MiB** (5,242,880 bytes) is
   quarantined as `too_large`, and one without a size as `size_unknown`, both with header
@@ -100,21 +101,23 @@ so mails stay unread for the applicant. Nothing is ever deleted, moved, flagged,
   5 MiB is accepted, and a literal shorter than `RFC822.SIZE` is quarantined as `truncated`. MIME
   parsing walks at most **200 parts** per message. Unparseable or overflowing `Date` headers
   fall back to the IMAP `INTERNALDATE`, or to `now`. One bad message never aborts the batch.
-* **Persistence while fetching (round 29):** fetched messages are not held until the fetch
-  loop ends. Every 10 fetched messages (and the rest when the loop ends) are handed over, in UID
-  order, and stored before the next message is fetched; then the cursor advances to the highest
-  stored UID of that chunk, with no gaps: a failure stops before the failed UID. A deadline or
-  failure therefore loses at most the chunk not yet committed, and the next poll resumes from the
-  committed cursor. A poll that stops early this way neither covers the boundary nor re-reads
-  model retries.
+* **Persistence while fetching (round 29, round 30):** fetched messages are not held until the
+  fetch loop ends. Each fetched message is handed over in UID order, stored and committed, and the
+  cursor advances to its UID, before the next body is fetched (a chunk size of 1); a failure stops
+  before the failed UID. A body whose fetch completed is always stored, even when the deadline
+  passed during its fetch: storing one message is bounded and short. So a slow mailbox still makes
+  progress on every poll (for example 7 s per body with the 60 s budget stores nine messages per
+  poll), a failure loses nothing already fetched, and the next poll resumes from the committed
+  cursor. A poll that stops early this way neither covers the boundary nor re-reads model retries.
 * **Persistence:** each message is stored in its own short transaction and savepoint. A
-  duplicate key is a verified duplicate. A **transient** database error (round 29: serialization
-  failure `40001`, deadlock `40P01`, lock timeout `55P03`, query canceled `57014`, server
-  shutdown `57P01`–`57P03`, or a connection error, SQLSTATE class `08` or a lost connection) is
-  never quarantined: the poll stops before that UID with `partial_error = 'db'` and the next poll
-  reads the message again. Any other database error stores a content-free `unparseable`
-  quarantine row instead, so one message that can never be stored does not block the inbox. Only
-  the error type is logged, never SQL parameters. NUL and other control characters (except
+  duplicate key is a verified duplicate. Round 30: only a **message-specific** database error, a
+  `DataError` (SQLSTATE class `22`) or a non-duplicate `IntegrityError` (class `23`), stores a
+  content-free `unparseable` quarantine row, so one message that can never be stored does not
+  block the inbox. **Every other** database error (connection `08`, transaction rollback `40`,
+  insufficient resources `53` such as disk full `53100`, object state `55`, operator intervention
+  `57`, system `58`, internal `XX`, or an unknown error) is not the message's fault and is never
+  quarantined: the poll stops before that UID with `partial_error = 'db'` and the next poll reads
+  the message again. Only the error type is logged, never SQL parameters. NUL and other control characters (except
   newline and tab) are removed from every stored string.
 
 ## Stored message (`application_emails`), dedupe, and privacy
@@ -162,7 +165,14 @@ updated_at`.
     never merged, so the same UID can appear once per generation.
   - `message_id` has a plain (non-unique) index. A new row whose `Message-ID` is already stored is
     flagged `needs_review` (`needs_review_reason = 'duplicate_message_id'`, never auto-applied). The
-    flag never merges or drops a row.
+    flag never merges or drops a row, and it applies across folders.
+  - **Copies in another folder (round 30):** a new message without a reliable `Message-ID`
+    (missing, so a generated `@radius.invalid` one) whose `raw_sha256` equals that of a row in
+    another folder of the same account that already had an effect (`applied`) is stored, but
+    review-only: `needs_review_reason = 'possible_copy'`, no automatic effect and no model check.
+    Both rows are kept. This covers a filter or the applicant copying an applied reply into
+    another folder, which would otherwise look like a new delivery. The inbox shows it as
+    "Possible copy of an applied mail in another folder — please review".
 * **No attachment or forwarded-message leakage:** the MIME walk skips the entire subtree of
   any attachment, `message/rfc822`, `message/global`, `text/rfc822-headers`,
   `message/global-headers`, `message/delivery-status`, `message/global-delivery-status`, and
@@ -320,7 +330,8 @@ cancel, out-of-office) is stored with `model_status = 'pending'` and
 `needs_review_reason = 'pending_model'`, and has no effect yet. After fetching, once the poll
 has saved its cursor, the worker asks the selected ChatGPT model through `codex_runtime.generate`
 (at most 5 calls per poll, 90 s each). Round 29: the model checks share the poll's deadline; no
-check starts once it has passed (a call already started can run up to its 90 s timeout). Checks
+check starts once it has passed (round 30: the deadline is checked immediately before each model
+call, after its pre-checks, so slow pre-checks cannot start a call late) (a call already started can run up to its 90 s timeout). Checks
 left undone stay `pending` and due, and the next poll re-reads and checks them. The prompt holds only the authored,
 quote-stripped text (max 4000 characters), the subject, the matched job title and company, and
 any calendar summary; it is never stored. The model answers

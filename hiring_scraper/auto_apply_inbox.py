@@ -51,8 +51,9 @@ IMAP_TIMEOUT_SECONDS = 30
 IMAP_RESCAN_DAYS = 30
 IMAP_DEFAULT_MAX_MESSAGES = 50
 IMAP_CYCLE_BUDGET_SECONDS = 60.0
-# Round 29 (item 2): fetched messages are handed to the caller to persist in chunks of at most 10.
-IMAP_PERSIST_CHUNK = 10
+# Round 29 (item 2) + round 30 (item 1): each fetched message is handed to the caller, which stores
+# and commits it, before the next body is fetched.
+IMAP_PERSIST_CHUNK = 1
 IMAP_MAX_MESSAGE_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_MIME_PARTS = 200
 MAX_MIME_DEPTH = 32
@@ -923,9 +924,11 @@ def fetch_new_emails(
       poll fails (``other``) before any message is read; if it raises ``ImapPollCancelled``, that
       propagates unchanged and nothing is fetched.
     - Round 28 (item 1): every early exit of the fetch loop (deadline included) sets ``partial_error``.
-    - Round 29 (item 2): inside the fetch loop, every ``persist_chunk`` (10) fetched messages, and the
-      rest once the loop ends, are passed in UID order to ``on_messages(messages, uidvalidity)`` so the
-      caller can store them and advance its cursor before the next message is fetched. When it returns
+    - Round 29 (item 2) + round 30 (item 1): inside the fetch loop, every ``persist_chunk`` (1) fetched
+      messages, and the rest once the loop ends, are passed in UID order to
+      ``on_messages(messages, uidvalidity)`` so the caller can store them and advance its cursor before
+      the next body is fetched. The deadline is checked before every fetch; a body whose fetch
+      completed is always handed over, even if the deadline passed during its fetch. When it returns
       False the loop stops, ``stopped`` is set, the boundary is not covered and no retry is re-read.
     - G1: A server that reports no UIDVALIDITY fails the poll (``protocol_error``).
     - G2: Checks ``RFC822.SIZE`` before the body; unknown size or > 5 MB is quarantined with

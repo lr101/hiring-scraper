@@ -166,6 +166,7 @@ function requiresConfirmation(item: InboxEmailItem, targetKind: string, hasTarge
 function formatReviewReason(item: InboxEmailItem): string | null {
   if (item.needs_review_reason === 'duplicate_message_id') return 'Duplicate Message-ID'
   if (item.needs_review_reason === 'rescan_unverified') return 'Seen again after a mailbox change — please review'
+  if (item.needs_review_reason === 'possible_copy') return 'Possible copy of an applied mail in another folder — please review'
   if (item.needs_review_reason === 'reference_conflict') return 'Conflicting reply references'
   if (item.needs_review_reason === 'match_changed') return 'Matched application changed — please review'
   if (item.needs_review_reason === 'weak_match' || item.match_strength === 'weak') return 'Weak match — confirm'
