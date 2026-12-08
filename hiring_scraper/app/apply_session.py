@@ -195,18 +195,37 @@ _AMBIGUOUS_PATH_TOKEN_RE = re.compile(r'\\|%2f|%5c|%00', re.IGNORECASE)
 _PERCENT_DOT_RE = re.compile('%2e', re.IGNORECASE)
 
 
+# Round 16 (F2): ASCII control characters (C0 and DEL). A start-chain URL or ``Location`` that
+# contains one after stripping leading/trailing whitespace is invalid.
+_CONTROL_CHAR_RE = re.compile(r'[\x00-\x1f\x7f]')
+# WHATWG "ASCII whitespace": the only characters stripped from either end before that check.
+_ASCII_WHITESPACE = ' \t\n\f\r'
+
+
+def _has_control_char(value: str) -> bool:
+    """Round 16 (F2): ``True`` when ``value`` (stripped of ASCII whitespace at both ends) contains
+    an ASCII control character (``\\x00``-``\\x1f`` or ``\\x7f``)."""
+    return bool(_CONTROL_CHAR_RE.search(str(value or '').strip(_ASCII_WHITESPACE)))
+
+
 def _start_chain_path_ambiguous(url: str) -> bool:
-    """Round 14 (F3b): ``True`` when the path of a start-chain URL is ambiguous.
+    """Round 14 (F3b) + Round 16 (F3): ``True`` when the path of a start-chain URL is ambiguous.
 
     A path is ambiguous when any segment is ``.`` or ``..`` after case-insensitive decoding of
-    ``%2e``, or when it contains a backslash, ``%2f``, ``%5c`` or ``%00``. The client's own
-    normalisation is not replicated: such a URL simply stops the chain. A URL that does not parse
-    counts as ambiguous.
+    ``%2e``, or when it contains a backslash, ``%2f``, ``%5c`` or ``%00``. Round 16 (F3): a path
+    or query containing a non-ASCII character or a literal space is ambiguous too (the client may
+    encode it differently); percent-encoded forms stay allowed. The client's own normalisation is
+    not replicated: such a URL simply stops the chain. A URL that does not parse counts as
+    ambiguous.
     """
     try:
-        path = urlsplit(str(url or '')).path
+        parts = urlsplit(str(url or ''))
     except ValueError:
         return True
+    path = parts.path
+    for component in (path, parts.query):
+        if ' ' in component or not component.isascii():
+            return True
     if _AMBIGUOUS_PATH_TOKEN_RE.search(path):
         return True
     return any(_PERCENT_DOT_RE.sub('.', segment) in {'.', '..'} for segment in path.split('/'))
@@ -215,14 +234,16 @@ def _start_chain_path_ambiguous(url: str) -> bool:
 def _start_chain_redirect_target(base_url: str, headers: dict) -> str | None:
     """Round 14 (F3c): the resolved ``Location`` of a start-chain 3xx, or ``None`` when invalid.
 
-    Invalid: a missing, empty or whitespace-only ``Location``; one ``urljoin``/``urlsplit``
-    rejects; or one without a hostname (or a parsable canonical form) after resolution.
+    Invalid: a missing, empty or whitespace-only ``Location``; one that contains an ASCII control
+    character after stripping leading/trailing whitespace (Round 16, F2); one
+    ``urljoin``/``urlsplit`` rejects; or one without a hostname (or a parsable canonical form)
+    after resolution.
     """
     location = headers.get('location')
     if location is None:
         location = headers.get('Location')
-    location = str(location if location is not None else '').strip()
-    if not location:
+    location = str(location if location is not None else '').strip(_ASCII_WHITESPACE)
+    if not location or _has_control_char(location):
         return None
     try:
         # Round 15 (F3c): judge the raw Location before joining. ``urljoin`` turns a same-scheme
@@ -1303,20 +1324,30 @@ class ApplySession:
         is_main_doc: bool,
         is_initial_nav: bool,
         is_get_form: bool = False,
+        is_late_fetch: bool = False,
     ) -> tuple[bool, bool]:
-        """Round 11 (R9-F1, R9-F2a): single classifier for direct requests and redirect hops.
+        """Round 11 (R9-F1, R9-F2a) + Round 16 (F1): single classifier for direct requests and
+        redirect hops.
 
         Returns ``(possibly_submitting, is_get_nav_submit)``.
         * Any non-GET request or request with a body is possibly submitting.
         * Any GET-form submission is possibly submitting.
         * After the initial load, every main-frame document navigation (with or without a query
           string, including reloads, history navigations and redirect hops) is possibly submitting.
+        * Round 16 (F1): after the initial-load exemption closed, every ``fetch``/``xhr`` request
+          (``is_late_fetch``, see ``_is_late_fetch``) is possibly submitting, whatever its method
+          and host. A GET one counts as a GET submission (``is_get_nav_submit``).
         """
         is_non_get = (method != 'GET') or has_body
         is_later_main_nav = (not is_non_get) and is_main_doc and not is_initial_nav
-        possibly_submitting = is_non_get or is_get_form or is_later_main_nav
-        is_get_nav_submit = is_get_form or is_later_main_nav
+        is_get_fetch = (not is_non_get) and is_late_fetch
+        possibly_submitting = is_non_get or is_get_form or is_later_main_nav or is_late_fetch
+        is_get_nav_submit = is_get_form or is_later_main_nav or is_get_fetch
         return possibly_submitting, is_get_nav_submit
+
+    def _is_late_fetch(self, resource_type: str) -> bool:
+        """Round 16 (F1): ``True`` for a ``fetch``/``xhr`` request once the initial load closed."""
+        return self._initial_load_closed and (resource_type or '').casefold() in {'fetch', 'xhr'}
 
     async def _gate_autonomous_possibly_submitting(
         self,
@@ -1325,14 +1356,25 @@ class ApplySession:
         url: str,
         is_get_nav_submit: bool,
         is_get_form: bool = False,
+        is_get_fetch: bool = False,
         request=None,
     ) -> bool:
-        """Round 11 (R9-F1, R9-F2a/b/c): unified dry-run and live gate for direct requests and hops."""
+        """Round 11 (R9-F1, R9-F2a/b/c) + Round 16 (F1): unified dry-run and live gate for direct
+        requests and hops. A GET ``fetch``/XHR after the initial load (``is_get_fetch``) ends a dry
+        run like a GET navigation; in live it takes the same off-destination stop, eligibility
+        hold and single submission allowance as any possible submission."""
         if self._is_terminal_or_closing():
             await route.abort('blockedbyclient')
             return False
         if not self._can_live_post():
             # Round 12 (F2b): the session is terminal before the first await on every stop path.
+            if is_get_fetch:
+                self._dry_run_get_form_blocked = True
+                self._log_guard('dry_run_get_fetch_blocked', url)
+                self._mark_dry_run_done('would submit (GET fetch/XHR)')
+                await route.abort('blockedbyclient')
+                await self._end_dry_run_get_form(reason='would submit (GET fetch/XHR)')
+                return False
             if is_get_form:
                 self._dry_run_get_form_blocked = True
                 self._log_guard('dry_run_get_form_blocked', url)
@@ -1609,9 +1651,11 @@ class ApplySession:
         page keeps its real URL and origin, and the recorded initial request is served the
         prefetched final response without a second fetch.
 
-        * Before every GET, the first included, ``_start_chain_hit`` runs the shared egress check
-          (parsed lowercased scheme http/https, a hostname, and ``_check_autonomous_url``), and a
-          URL with an ambiguous path (``_start_chain_path_ambiguous``) stops the chain
+        * Before every GET, the first included, a URL with an ASCII control character stops the
+          chain (Round 16, F2; ``redirect_chain_failed``); then ``_start_chain_hit`` runs the shared
+          egress check (parsed lowercased scheme http/https, a hostname, and
+          ``_check_autonomous_url``), and a URL with an ambiguous path, or a non-ASCII character or
+          literal space in its path or query (``_start_chain_path_ambiguous``), stops the chain
           (``redirect_chain_failed``).
         * Each redirect target is checked in this order: an invalid or missing target
           (``_start_chain_redirect_target``) and then an ambiguous path end the chain
@@ -1635,6 +1679,10 @@ class ApplySession:
         try:
             while True:
                 if self._is_terminal_or_closing():
+                    return None
+                # Round 16 (F2): a URL with an ASCII control character is invalid (before any GET).
+                if _has_control_char(current_url):
+                    self._stop_start_chain('redirect_chain_failed', current_url, log_code='start_url_invalid')
                     return None
                 hit = await self._start_chain_hit(current_url)
                 if self._is_terminal_or_closing():
@@ -2027,18 +2075,22 @@ class ApplySession:
                     next_has_body = current_has_body if status in (307, 308) else False
                     # Round 11 (R9-F1, R9-F2a): same classifier and gate as direct requests. Round 13
                     # (F3c): no hop here belongs to the initial load.
+                    # Round 16 (F1): a fetch/XHR hop after the initial load is possibly submitting.
+                    hop_late_fetch = self._is_late_fetch(rtype)
                     hop_submitting, hop_get_nav = self._classify_autonomous_request(
                         method=next_method,
                         has_body=next_has_body,
                         is_main_doc=is_main_doc,
                         is_initial_nav=False,
                         is_get_form=False,
+                        is_late_fetch=hop_late_fetch,
                     )
                     if hop_submitting:
                         if not await self._gate_autonomous_possibly_submitting(
                             route,
                             url=next_url,
                             is_get_nav_submit=hop_get_nav,
+                            is_get_fetch=hop_late_fetch and next_method == 'GET' and not next_has_body,
                         ):
                             return
                         sensitive = True
@@ -2137,12 +2189,15 @@ class ApplySession:
                 and request.is_navigation_request()
                 and self._consume_pending_get_form_url(url)
             )
+            # Round 16 (F1): every fetch/XHR after the initial load is possibly submitting.
+            is_late_fetch = self._is_late_fetch(getattr(request, 'resource_type', None) or '')
             possibly_submitting, is_get_nav_submit = self._classify_autonomous_request(
                 method=method,
                 has_body=has_body,
                 is_main_doc=is_main_doc,
                 is_initial_nav=is_initial_nav,
                 is_get_form=is_get_form,
+                is_late_fetch=is_late_fetch,
             )
             if possibly_submitting:
                 if scheme not in _HTTP_SCHEMES and self._can_live_post():
@@ -2153,6 +2208,7 @@ class ApplySession:
                     url=url,
                     is_get_nav_submit=is_get_nav_submit,
                     is_get_form=is_get_form,
+                    is_get_fetch=is_late_fetch and method == 'GET' and not has_body,
                     request=request,
                 ):
                     return

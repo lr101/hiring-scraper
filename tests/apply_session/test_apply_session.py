@@ -4129,5 +4129,348 @@ class AutonomousBrowserRound14Tests(unittest.TestCase):
                     self.assertEqual(s.non_get_requests, 0)
                     self.assertNotEqual(s.state, 'ready')
 
+
+class Round16FetchTests(unittest.TestCase):
+    """Review round 16 (F1): after the initial load, every fetch/XHR request is possibly
+    submitting, whatever its method or host; invented companies only."""
+
+    URL = 'https://careers.kestrel-werke.de/api/application?id=7'
+
+    def _session(self, *, mode='live', on_before_submit=None, loaded=True):
+        s = apply_session.ApplySession(
+            profile_id=-161, job_id=-161, url='https://careers.kestrel-werke.de/apply/1', title='PM',
+            context={}, files={}, autostart=False, autonomous=True, autonomous_mode=mode,
+            authorised=(mode == 'live'), on_before_submit=on_before_submit,
+        )
+        self.addCleanup(lambda: __import__('shutil').rmtree(s._folder, ignore_errors=True))
+        s._capture_screenshot = mock.AsyncMock()
+        s._agent_active = True
+        s._initial_load_closed = loaded
+        return s
+
+    def _run(self, session, route):
+        import asyncio
+
+        with mock.patch.object(apply_session, '_public_host', return_value=True):
+            asyncio.run(session._route(route))
+
+    def _guards(self, session):
+        return [e['text'].split(':', 1)[0] for e in session.snapshot()['log'] if e['kind'] == 'guard']
+
+    def test_r16_f1_classifier_counts_late_fetch_whatever_its_method(self):
+        classify = apply_session.ApplySession._classify_autonomous_request
+        for method in ('GET', 'POST', 'PUT', 'DELETE'):
+            with self.subTest(method=method):
+                submitting, _ = classify(
+                    method=method, has_body=False, is_main_doc=False, is_initial_nav=False, is_late_fetch=True,
+                )
+                self.assertTrue(submitting)
+        self.assertEqual(
+            classify(method='GET', has_body=False, is_main_doc=False, is_initial_nav=False, is_late_fetch=True),
+            (True, True),
+        )
+        # Before the initial load closed, a GET fetch is not possibly submitting (unchanged).
+        self.assertEqual(
+            classify(method='GET', has_body=False, is_main_doc=False, is_initial_nav=False, is_late_fetch=False),
+            (False, False),
+        )
+        s = self._session(loaded=False)
+        self.assertFalse(s._is_late_fetch('fetch'))
+        s._initial_load_closed = True
+        for rtype in ('fetch', 'xhr', 'XHR'):
+            self.assertTrue(s._is_late_fetch(rtype), rtype)
+        for rtype in ('document', 'image', 'script', ''):
+            self.assertFalse(s._is_late_fetch(rtype), rtype)
+
+    def test_r16_f1_late_get_fetch_ends_a_dry_run_and_never_leaves(self):
+        for rtype in ('fetch', 'xhr'):
+            for url in (self.URL, 'https://cdn.other-host.example/data.json'):
+                with self.subTest(rtype=rtype, url=url):
+                    s = self._session(mode='dry_run')
+                    route = _R5Route('GET', url, rtype=rtype)
+                    self._run(s, route)
+                    self.assertEqual(route.fetches, [])
+                    self.assertEqual(route.aborted, ['blockedbyclient'])
+                    self.assertEqual(s.autonomous_outcome, 'dry_run_done')
+                    self.assertEqual(s.autonomous_reason, 'would submit (GET fetch/XHR)')
+                    self.assertIn('dry_run_get_fetch_blocked', self._guards(s))
+                    self.assertEqual(s.non_get_requests, 0)
+
+    def test_r16_f1_live_late_get_fetch_takes_the_eligibility_hold_and_the_single_allowance(self):
+        checks = []
+        s = self._session(on_before_submit=lambda: (checks.append(1), True)[1])
+        first = _R5Route('GET', self.URL, responses=[_R5Resp(200, {}, b'{}')])
+        self._run(s, first)
+        self.assertEqual(checks, [1])
+        self.assertEqual(len(first.fetches), 1)
+        self.assertEqual(len(first.fulfilled), 1)
+        self.assertTrue(s.submission_consumed)
+        self.assertEqual(s.non_get_requests, 1)
+        self.assertIsNone(s.autonomous_outcome)
+
+        # The same GET again: the allowance is used, nothing leaves, the outcome is uncertain.
+        second = _R5Route('GET', self.URL, rtype='xhr')
+        self._run(s, second)
+        self.assertEqual(second.fetches, [])
+        self.assertEqual(second.aborted, ['blockedbyclient'])
+        self.assertEqual(checks, [1])
+        self.assertEqual(s.autonomous_outcome, 'uncertain')
+        self.assertEqual(s.autonomous_reason, 'submission_already_consumed')
+
+    def test_r16_f1_live_late_fetch_failing_eligibility_never_leaves(self):
+        checks = []
+        s = self._session(on_before_submit=lambda: (checks.append(1), False)[1])
+        route = _R5Route('GET', self.URL)
+        self._run(s, route)
+        self.assertEqual(checks, [1])
+        self.assertEqual(route.fetches, [])
+        self.assertEqual(s.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s.autonomous_reason, 'eligibility_changed')
+
+    def test_r16_f1_live_late_get_fetch_to_another_host_stops_off_destination(self):
+        checks = []
+        s = self._session(on_before_submit=lambda: (checks.append(1), True)[1])
+        route = _R5Route('GET', 'https://cdn.other-host.example/data.json')
+        self._run(s, route)
+        self.assertEqual(route.fetches, [])
+        self.assertEqual(checks, [])
+        self.assertEqual(s.non_get_requests, 0)
+        self.assertEqual(s.autonomous_outcome, 'needs_manual')
+        self.assertEqual(s.autonomous_reason, 'off_destination_submit')
+
+    def test_r16_f1_get_fetch_during_the_initial_load_is_unchanged(self):
+        checks = []
+        for mode in ('dry_run', 'live'):
+            with self.subTest(mode=mode):
+                s = self._session(mode=mode, loaded=False, on_before_submit=lambda: (checks.append(1), True)[1])
+                route = _R5Route('GET', self.URL)
+                self._run(s, route)
+                self.assertEqual(len(route.fetches), 1)
+                self.assertIsNone(s.autonomous_outcome)
+                self.assertFalse(s.submission_consumed)
+        self.assertEqual(checks, [])
+
+    def test_r16_f1_redirect_hop_of_a_fetch_after_the_load_closed_is_gated(self):
+        session_ref = {}
+
+        class ClosingRoute(_R5Route):
+            """The initial load closes while the first fetch is in flight (goto returned)."""
+
+            async def fetch(self, **kwargs):
+                session_ref['s']._initial_load_closed = True
+                return await super().fetch(**kwargs)
+
+        # Dry run: the hop is never requested and the dry run ends.
+        s = self._session(mode='dry_run', loaded=False)
+        session_ref['s'] = s
+        route = ClosingRoute('GET', self.URL, responses=[
+            _R5Resp(302, {'location': '/api/application?id=8'}), _R5Resp(200, {}, b'{}'),
+        ])
+        self._run(s, route)
+        self.assertEqual(len(route.fetches), 1)
+        self.assertEqual(route.aborted, ['blockedbyclient'])
+        self.assertEqual(s.autonomous_outcome, 'dry_run_done')
+        self.assertEqual(s.autonomous_reason, 'would submit (GET fetch/XHR)')
+
+        # Live: the hop takes the eligibility hold and the single allowance.
+        checks = []
+        s = self._session(loaded=False, on_before_submit=lambda: (checks.append(1), True)[1])
+        session_ref['s'] = s
+        route = ClosingRoute('GET', self.URL, responses=[
+            _R5Resp(302, {'location': '/api/application?id=8'}), _R5Resp(200, {}, b'{}'),
+        ])
+        self._run(s, route)
+        self.assertEqual(checks, [1])
+        self.assertEqual(len(route.fetches), 2)
+        self.assertTrue(s.submission_consumed)
+        self.assertEqual(s.non_get_requests, 1)
+
+
+class Round16StartChainTests(unittest.TestCase):
+    """Review round 16 (F2, F3): control characters, non-ASCII characters and spaces stop the
+    start-URL chain before the GET; invented companies only."""
+
+    START = Round13SessionTests.START
+    PUBLIC = Round13SessionTests.PUBLIC
+    _session = Round13SessionTests._session
+    _resolve = Round13SessionTests._resolve
+    _redirect = staticmethod(Round13SessionTests._redirect)
+    _assert_stopped = Round13SessionTests._assert_stopped
+    _guard_codes = Round14SessionTests._guard_codes
+
+    def test_r16_f2_location_with_a_control_character_is_invalid(self):
+        locations = {
+            'nul': '/apply\x00x',
+            'tab_inside': '/ap\tply',
+            'lf_inside': '/ap\nply',
+            'cr_inside': '/ap\rply',
+            'leading_soh': '\x01/apply',
+            'unit_separator': 'https://jobs.kestrel-werke.de/ap\x1fply',
+            'del': '/apply\x7f',
+            'vertical_tab_trailing': '/de/apply\x0b',
+            'control_in_query': '/de/apply?x=\x02',
+        }
+        for label, location in locations.items():
+            for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
+                with self.subTest(location=label, mode=mode):
+                    s, api = self._session(mode=mode, handler=lambda url, loc=location: (
+                        self._redirect(loc) if url == self.START else _R5Resp(200, {}, b'<p>Form</p>')
+                    ))
+                    self.assertIsNone(self._resolve(s))
+                    self.assertEqual(api.calls, [self.START])
+                    self._assert_stopped(s, outcome, 'redirect_chain_failed')
+                    self.assertIn('redirect_target_invalid', self._guard_codes(s))
+            with self.subTest(location=label, helper=True):
+                self.assertIsNone(apply_session._start_chain_redirect_target(self.START, {'location': location}))
+
+        # Leading and trailing whitespace is stripped first and stays allowed.
+        final = 'https://careers.kestrel-werke.de/de/apply'
+        s, api = self._session(handler=lambda url: (
+            self._redirect(' \t/de/apply \r\n') if url == self.START else _R5Resp(200, {}, b'<p>Form</p>')
+        ))
+        self.assertEqual(self._resolve(s), final)
+        self.assertEqual(api.calls, [self.START, final])
+
+    def test_r16_f2_start_url_with_a_control_character_is_never_requested(self):
+        for label, url in {
+            'nul': self.START + '\x00',
+            'tab_inside': 'https://careers.kestrel-werke.de/ap\tply',
+            'lf_inside': 'https://careers.kestrel-werke.de/ap\nply',
+            'del_in_query': self.START + '?id=\x7f',
+        }.items():
+            for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
+                with self.subTest(start=label, mode=mode):
+                    s, api = self._session(mode=mode, url=url)
+                    self.assertIsNone(self._resolve(s))
+                    self.assertEqual(api.calls, [])
+                    self._assert_stopped(s, outcome, 'redirect_chain_failed')
+                    self.assertIn('start_url_invalid', self._guard_codes(s))
+
+    def test_r16_f3_non_ascii_or_space_in_path_or_query_stops_the_chain(self):
+        base = 'https://careers.kestrel-werke.de'
+        spellings = {
+            'non_ascii_path': '/stellen/münchen',
+            'non_ascii_query': '/apply?ort=köln',
+            'space_in_path': '/apply now',
+            'space_in_query': '/apply?q=product manager',
+            'non_breaking_space': '/apply now',
+        }
+        # The first GET is checked too: nothing is requested.
+        for label, path in spellings.items():
+            for mode, outcome in (('live', 'needs_manual'), ('dry_run', 'dry_run_done')):
+                with self.subTest(start=label, mode=mode):
+                    s, api = self._session(mode=mode, url=base + path)
+                    self.assertIsNone(self._resolve(s))
+                    self.assertEqual(api.calls, [])
+                    self._assert_stopped(s, outcome, 'redirect_chain_failed')
+                    self.assertIn('redirect_path_ambiguous', self._guard_codes(s))
+        # Redirect targets, relative and absolute: the hop is never requested.
+        for label, path in spellings.items():
+            for location in (path, 'https://jobs.kestrel-werke.de' + path):
+                with self.subTest(target=label, location=location):
+                    s, api = self._session(handler=lambda url, loc=location: (
+                        self._redirect(loc) if url == self.START else _R5Resp(200, {}, b'<p>Form</p>')
+                    ))
+                    self.assertIsNone(self._resolve(s))
+                    self.assertEqual(api.calls, [self.START])
+                    self._assert_stopped(s, 'needs_manual', 'redirect_chain_failed')
+                    self.assertIn('redirect_path_ambiguous', self._guard_codes(s))
+
+        # Percent-encoded forms stay allowed, and the fragment is not checked.
+        for label, location, final in (
+            ('encoded_non_ascii', '/stellen/m%C3%BCnchen?ort=k%C3%B6ln', base + '/stellen/m%C3%BCnchen?ort=k%C3%B6ln'),
+            ('encoded_space', '/apply%20now?q=product%20manager+lead', base + '/apply%20now?q=product%20manager+lead'),
+            ('non_ascii_fragment', '/de/apply#münchen', base + '/de/apply#münchen'),
+        ):
+            with self.subTest(control=label):
+                s, api = self._session(handler=lambda url, loc=location: (
+                    self._redirect(loc) if url == self.START else _R5Resp(200, {}, b'<p>Form</p>')
+                ))
+                self.assertEqual(self._resolve(s), final)
+                self.assertEqual(len(api.calls), 2)
+                self.assertIsNone(s.autonomous_outcome)
+
+
+@unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
+class AutonomousBrowserRound16Tests(unittest.TestCase):
+    """Real Chromium probe for review round 16 (F1): a page that issues the same application GET
+    twice via fetch after load sends nothing in a dry run and at most one request in live, after
+    the eligibility check ran."""
+
+    def _run_session(self, handler_cls, *, mode, on_before_submit=None):
+        import time as _time
+
+        srv = _r5_server(handler_cls)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with mock.patch.dict(os.environ, {'RADIUS_APPLY_ALLOW_PRIVATE': '1', 'RADIUS_APPLY_CHROMIUM_SANDBOX': '0'}):
+            s = apply_session.ApplySession(
+                profile_id=-161, job_id=-161, url=f'http://127.0.0.1:{srv.server_port}/start', title='R16-F1',
+                context={}, files={}, autostart=False, autonomous=True,
+                autonomous_mode=mode, authorised=(mode == 'live'), on_before_submit=on_before_submit,
+            )
+            s._agent_active = True
+            s.start()
+            deadline = _time.monotonic() + 30
+            while s._thread.is_alive() and _time.monotonic() < deadline and s.autonomous_outcome is None:
+                _time.sleep(0.1)
+            s._thread.join(timeout=30)
+            s.close()
+        self.assertFalse(s._thread.is_alive())
+        return s
+
+    def test_r16_chromium_repeated_fetch_get_after_load(self):
+        from http.server import BaseHTTPRequestHandler
+
+        hits = []
+        page = (
+            b'<!doctype html><form><label>Name <input name="name"></label></form>'
+            b'<script>'
+            b'window.addEventListener("load", () => setTimeout(async () => {'
+            b'  for (let i = 0; i < 2; i++) {'
+            b'    try { await fetch("/api/application?id=7"); } catch (e) {}'
+            b'  }'
+            b'}, 1000));'
+            b'</script>'
+        )
+
+        class FetchSite(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path == '/start':
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.end_headers()
+                    self.wfile.write(page)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+
+        api = '/api/application?id=7'
+        with self.subTest(mode='dry_run'):
+            hits.clear()
+            s = self._run_session(FetchSite, mode='dry_run')
+            self.assertEqual(hits, ['/start'], 'nothing may leave in a dry run')
+            self.assertEqual(s.autonomous_outcome, 'dry_run_done')
+            self.assertEqual(s.autonomous_reason, 'would submit (GET fetch/XHR)')
+            self.assertEqual(s.non_get_requests, 0)
+
+        with self.subTest(mode='live'):
+            hits.clear()
+            checks = []
+            s = self._run_session(FetchSite, mode='live', on_before_submit=lambda: (checks.append(1), True)[1])
+            self.assertEqual(checks, [1], 'the eligibility check runs before the request leaves')
+            self.assertLessEqual(hits.count(api), 1, hits)
+            self.assertEqual(hits, ['/start', api])
+            self.assertEqual(s.non_get_requests, 1)
+            self.assertEqual(s.autonomous_outcome, 'uncertain')
+            self.assertEqual(s.autonomous_reason, 'submission_already_consumed')
+
+
 if __name__ == '__main__':
     unittest.main()

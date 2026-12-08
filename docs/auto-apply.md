@@ -302,7 +302,9 @@ WebSocket), while interactive user sessions remain unchanged:
   autonomous session — including an authorised live session — starts with posting held (`no_post`)
   and `submission_consumed = false`.
   In `dry_run` or unauthorised `no_post`, the browser aborts every non-GET request, every request
-  with a body, every GET-form submission, and every post-initial main-frame document navigation,
+  with a body, every GET-form submission, every post-initial main-frame document navigation, and
+  every `fetch`/XHR request issued after the initial load (any method; a GET one ends the dry run
+  as `dry_run_done`, `would submit (GET fetch/XHR)`),
   disables `navigator.sendBeacon` and `navigator.serviceWorker.register`, and blocks service workers
   (`service_workers='block'`). A blocked non-GET request ends dry-run as `stopped at step N (would
   need to post)` only when it is attributable to advancing the application (a navigation request, or
@@ -368,10 +370,21 @@ WebSocket), while interactive user sessions remain unchanged:
       the chain without requesting it again (`redirect_loop`, even when the 5-GET cap is reached
       at the same time); only then does a new target past the cap end it
       (`redirect_chain_failed`, guard code `too_many_redirects`).
+    * **Non-ASCII characters and spaces stop the chain:** before every GET, the first included, a
+      URL whose path or query contains a non-ASCII character or a literal space is ambiguous
+      (the client may encode it differently) and ends the chain (`redirect_chain_failed`, guard
+      code `redirect_path_ambiguous`). Percent-encoded forms (`%C3%BC`, `%20`) stay allowed; the
+      fragment is not checked.
+    * **Control characters are invalid:** a `Location` that contains an ASCII control character
+      (`\x00`–`\x1f`, `\x7f`) after stripping leading and trailing ASCII whitespace is invalid
+      and is judged before it is parsed or joined (`redirect_chain_failed`, guard code
+      `redirect_target_invalid`), so `urlsplit` can never silently drop a tab or newline. The start
+      URL itself gets the same check before the first GET (`redirect_chain_failed`, guard code
+      `start_url_invalid`).
     * **Invalid or missing redirect targets are terminal:** a 3xx whose `Location` is missing,
-      empty or whitespace-only, that `urljoin`/`urlsplit` rejects, or that has no hostname after
-      resolution ends the chain (`redirect_chain_failed`, guard code `redirect_target_invalid`);
-      it is never read as the final response.
+      empty or whitespace-only, contains a control character, that `urljoin`/`urlsplit` rejects,
+      or that has no hostname after resolution ends the chain (`redirect_chain_failed`, guard code
+      `redirect_target_invalid`); it is never read as the final response.
     * **Start URLs with redirect loops or failing chains go to manual handling.** If resolving
       fails for any reason (a loop, more than 5 GETs, an ambiguous path, an invalid redirect
       target, a failed or timed-out GET, an unreadable or over-10 MB final response), the session
@@ -388,6 +401,14 @@ WebSocket), while interactive user sessions remain unchanged:
     **every** main-frame document request to the reserved destination counts as *possibly
     submitting* — with or without a query string, including reloads, history navigations, and every
     redirect hop — alongside all non-GET requests, requests with a body, and GET-form submissions.
+    After the initial-load exemption closes (`goto` returned or raised), every request whose
+    Playwright resource type is `fetch` or `xhr` is possibly submitting too, **whatever its method
+    and host**, both as a direct request and as a redirect hop. It passes the same gates as any
+    possible submission: the off-destination stop, the eligibility hold, the one-submission
+    allowance and the request count in live, and `dry_run_done` (`would submit (GET fetch/XHR)`,
+    guard code `dry_run_get_fetch_blocked`) for a GET one in a dry run (a non-GET one keeps the
+    attributable-POST rule above). A `fetch`/XHR issued while the initial `goto` is still pending
+    is not affected.
     Main-frame navigations to other hosts (and any off-destination possibly submitting request) are
     aborted before connecting: dry-run → `dry_run_done` (`would submit (GET navigation)`), live →
     `needs_manual` (`off_destination_submit`, or `uncertain` if a submission already left).
@@ -402,7 +423,8 @@ WebSocket), while interactive user sessions remain unchanged:
   opens a WebSocket ends the session as `needs_manual` (`websocket_required`), or `uncertain`
   when a live non-GET request already left.
 * **Live egress:** in a live session every possibly submitting request (any non-GET request, any
-  request with a body, any GET-form submission, and any post-initial main-frame document navigation)
+  request with a body, any GET-form submission, any post-initial main-frame document navigation,
+  and any `fetch`/XHR after the initial load)
   may go only to the reserved destination: the exact reserved host, or its registrable domain when
   the host is not a multi-tenant ATS. Any off-destination possibly submitting request is aborted
   before connecting and ends the session (`off_destination_submit`).
@@ -499,8 +521,15 @@ WebSocket), while interactive user sessions remain unchanged:
   (`needs_manual`, `redirect_loop` / `redirect_chain_failed`) before the browser loads any page;
   a portal whose redirect chain fails only transiently is not retried automatically. A portal
   that redirects through an ambiguous path (dot segments, `%2e`, a backslash, `%2f`, `%5c` or
-  `%00`) or sends a 3xx without a usable `Location` also goes to manual handling, even if a
-  browser would have reached the form.
+  `%00`, or a non-ASCII character or literal space in the path or query), whose start URL or
+  `Location` contains a control character, or that sends a 3xx without a usable `Location` also
+  goes to manual handling, even if a browser would have reached the form.
+- **Forms (known limit):** every `fetch`/XHR request after the first load counts as possibly
+  submitting, whatever its method. Portals that load data with `fetch`/XHR after the first load
+  (search widgets, lazy-loaded questions, analytics) end a dry run early as `dry_run_done`
+  (`would submit (GET fetch/XHR)`), and in live they use the single submission allowance, so a
+  later submission ends `needs_manual`/`uncertain`. Live forms stay experimental behind
+  `RADIUS_AUTO_APPLY_LIVE_FORMS`.
 - **Forms:** confirmation wording is heuristic. A portal that confirms with unusual wording ends
   `uncertain` (safe default: the role and the company stay blocked until resolved), and a
   portal that shows a success phrase for something else could be read as `sent`.
