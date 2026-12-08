@@ -705,8 +705,10 @@ class AutoApplyInboxReview4PureTests(unittest.TestCase):
         self.assertIsNone(normalize_domain_root('github.io'))
         self.assertEqual(registrable_domain('apply.acme.github.io'), 'acme.github.io')
         self.assertEqual(registrable_domain('127.0.0.1'), '')
-        self.assertTrue(host_allowed_for_submit('https://apply.acme.github.io/form', 'https://acme.github.io/careers'))
-        self.assertFalse(host_allowed_for_submit('https://other.github.io/form', 'https://acme.github.io/careers'))
+        # Host checks resolve DNS; CI containers have no network, so treat the hosts as public here.
+        with patch('hiring_scraper.app.apply_session._public_host', return_value=True):
+            self.assertTrue(host_allowed_for_submit('https://apply.acme.github.io/form', 'https://acme.github.io/careers'))
+            self.assertFalse(host_allowed_for_submit('https://other.github.io/form', 'https://acme.github.io/careers'))
 
     def test_c2_no_effect_headers_count_by_presence(self):
         body = 'We would like to invite you to an interview.'
