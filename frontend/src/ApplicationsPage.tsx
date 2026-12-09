@@ -6,7 +6,7 @@ import { applicationStatuses, fetchApplicationResults, saveApplication, trackJob
 import type { Application, ApplicationStatus, ApplicationSwipeAction } from './applications'
 import { getApplicationMomentum } from './applicationMomentum'
 import type { ApplicationMomentum } from './applicationMomentum'
-import { focusHeadline, focusHref, getTodaysFocus } from './todaysFocus'
+import { focusHeadline, focusHref, focusInboxHref, getTodaysFocus } from './todaysFocus'
 import type { TodaysFocus } from './todaysFocus'
 import type { Enrichment, ProfileMatch } from './JobEvidence'
 import type { Profile } from './profile'
@@ -681,6 +681,19 @@ export default function ApplicationsPage() {
           </div>
         </div>
         <p className="journey-focus-headline">{focusHeadline(focus)}</p>
+        {(focus.inbox_alerts?.length ?? 0) > 0 && <ol className="journey-focus-list journey-focus-inbox-list">
+          {(focus.inbox_alerts ?? []).map(alert => <li key={`inbox-${alert.email_id}`}>
+            <a href={focusInboxHref(alert, focusProfileId)}>
+              <span className="journey-focus-item-copy">
+                <span className="journey-focus-title">{alert.title}</span>
+                <small>{[alert.company, alert.reason].filter(Boolean).join(' · ')}</small>
+              </span>
+              <span className={`journey-focus-badge journey-focus-badge-${alert.kind}`}>
+                {alert.badge}
+              </span>
+            </a>
+          </li>)}
+        </ol>}
         {!focus.completed && focus.items.length > 0 && <ol className="journey-focus-list">
           {focus.items.map(item => <li key={item.job_id}>
             <a href={focusHref(item, focusProfileId)}>

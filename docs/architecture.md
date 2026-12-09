@@ -24,6 +24,7 @@ development, run the same modules with `python -m hiring_scraper.app.<module>`.
 | Model containers | `llm`, `llm-reranker` | llama.cpp servers for the pinned Qwen3.5-4B (posting analysis) and Qwen3-Reranker-0.6B (CV evidence checks). CPU only. Optional `local-models` compose profile. |
 | Profile match worker | `app.profile_match_worker` | Scores profiles against jobs from stored analyses and evidence (no inference), rebuilds stale matches, re-checks the scrape-time filter after profile edits (`app.scrape_filter`), and runs bounded background cleanup (`app.cleanup`). |
 | Application preparation worker | `app.application_preparation_worker` | Runs inference and PDF rendering on separate threads with independent PostgreSQL queues. |
+| Auto-apply worker | `app.auto_apply_worker` | Imports the optional manual-application Google Sheet, polls the optional read-only IMAP application inbox every 5 minutes, plans eligible non-LinkedIn candidates, prepares AI documents/PDFs, and sends at most one application per cycle (opt-in, dry-run by default, synchronous commit before send). |
 
 PostgreSQL (with PostGIS and pgvector) is the only database. Development and tests use
 the same migrated schema and the same workers as production; requests never match,
@@ -75,7 +76,7 @@ flowchart LR
   which `scripts/dev/migrate.py` and the test harness apply too). Write sites declare source changes through
   `source_changes.py`, which invalidates caches, queues rematching and publishes search generations. Routers live beside their domain: `journey.py`
   (stages, Journey list, momentum), `focus.py` (Today's focus), `profiles.py`,
-  `companion.py`, `application_documents_v2.py`, `apply_sessions.py` (live Codex form filling); `api.py` keeps search, companies,
+  `companion.py`, `application_documents_v2.py`, `apply_sessions.py` (live Codex form filling), `auto_apply_api.py` (auto-apply settings, sheet import and ledger); `api.py` keeps search, companies,
   feeds and discovery.
 - `frontend/` — React + TypeScript + Vite single-page app.
 - `extensions/application-companion/` — Chrome extension that fills application
@@ -136,6 +137,93 @@ drives, non-GET navigations are aborted unless they directly follow a click or
 key the guard approved (the next tool call closes that window). Requests to non-public addresses are always aborted.
 The request handler reads the profile, documents and cached verified PDFs once;
 the session never touches the database.
+
+## Auto-apply
+
+`app.auto_apply_worker` (service `auto-apply-worker`, migration `0054_auto_apply`) automates
+well-matching non-LinkedIn applications by email and creates "Open to complete" reminders for
+web-form jobs while leaving very-fitting roles (`match_score >= manual_score`) to the applicant
+(see [auto-apply spec](auto-apply.md)). Auto-apply runs no browser automation in v1 (interactive
+Apply Prep on the job page is separate). It is disabled and in `dry_run` mode by default.
+
+- **Manual-application sheet:** `auto_apply_sheet.py` converts public `docs.google.com` Google Sheets
+  links to CSV exports, fetches them through the SSRF-checked HTTP client, and discards every
+  unrecognised column (notably `Notes / Salary`) at parse time. Rows replace `external_applications`
+  atomically, match Radius jobs by normalized URL or company key + title, update untouched Radius
+  stages without overwriting explicit decisions, and contribute unmatched dated applications to
+  Journey momentum without double counting.
+- **Never apply twice:** `auto_applications` enforces a unique partial index on
+  `(profile_id, vacancy_key)` where `mode = 'live' AND (state <> 'skipped' OR send_attempted)`,
+  and `auto_apply_send_receipts` records one profile-independent receipt per `job_id` in the
+  vacancy group (tagged with `claim_token`) in the same authorising commit (and when a `form_ready`
+  row is marked `sent`) so never-apply-twice survives profile replacement and vacancy-group merges
+  (squashed migration `0054_auto_apply`); closed-job cleanup (`app/cleanup.py`) never removes a job
+  referenced by `auto_apply_send_receipts.job_id` or `auto_apply_notified_jobs.job_id`, preserving
+  their vacancy identity rows across profile replacement and pruning; deleting the profile also
+  resets `auto_apply_settings` to
+  `enabled = false, mode = 'dry_run'` in the same transaction while preserving receipts and
+  reservations. Live mode requires the server env gate `RADIUS_AUTO_APPLY_LIVE=1` (otherwise
+  `PUT mode='live'` returns 409 and the worker leaves live rows untouched). Radius never opens
+  employer pages or submits web forms in v1: before every live email SMTP send (using a single
+  `server.auth()` attempt with `PLAIN` preferred over `LOGIN`, never `SMTP.login()`), the worker
+  follows the lock order (`auto_apply_authorise` advisory lock `(85793011, 12)` → non-blocking
+  `vacancy_identity_writer` advisory lock `(85793011, 6)` — deferring `vacancy_index_busy` for 1
+  minute if busy, otherwise held until receipt commit — → settings → ledger rows →
+  `job_applications` rows), re-verifies settings, eligibility via the unified
+  `resolve_channel` (deferring live email with `sheet_stale` and `next_attempt_at = now + 15 min`
+  when a configured sheet has never succeeded, failed its latest import, or is older than
+  `max(2 × interval, 6 h)`, while keeping the last good rows in effect), reservation
+  target/channel/company, and fail-closed document freshness, and commits `state = 'sending'`,
+  `send_attempted = true`, `claim_token`, `sending_started_at`, and the per-job send receipts
+  synchronously (rolled back by `claim_token` on proven pre-DATA aborts, even if the ledger row is
+  gone). All final writes fence on `claim_token`; startup and periodic recovery mark only `sending`
+  rows older than 45 minutes as `uncertain` and never auto-retry. For web-form jobs in both modes,
+  the worker opens no browser and marks the row `needs_manual` (`form_ready`) once documents are
+  ready; when `settings.enabled` is true (in either `dry_run` or `live` mode), it rechecks
+  receipt/Journey/sheet/company-block state and reserves each job in `auto_apply_notified_jobs`
+  (`ON CONFLICT DO NOTHING`, independent of the ledger), then sends a batched digest reminder email
+  (up to 20 per cycle, fenced 15-minute lease, 60 s SMTP budget with a single `server.auth()`
+  attempt where a late 250 reply to `DATA` marks `notified` by token, post-DATA errors keep
+  `reserved` for re-send after the lease, and pre-DATA errors delete the reservation by token and
+  back off up to 5 attempts from failure time) to `RADIUS_AUTO_APPLY_NOTIFY_TO` when configured. The
+  live daily quota is enforced and counted only for `channel = 'email'`; `form_ready` rows are
+  never deferred by quota.
+- **Channels and credentials:** SMTP credentials, `RADIUS_APPLY_FROM`, and
+  `RADIUS_AUTO_APPLY_NOTIFY_TO` (the user's own trusted mailbox) come solely from environment
+  variables (`RADIUS_APPLY_SMTP_*`, `RADIUS_APPLY_FROM`, `RADIUS_AUTO_APPLY_NOTIFY_TO`) and are
+  never stored, logged or returned by the API (which reports only `configured` booleans). Auto-apply
+  never opens employer pages in v1.
+- **Application inbox (phase 2, in migration `0054_auto_apply`):**
+  `auto_apply_inbox.py` and `app/auto_apply_inbox.py` poll the dedicated mailbox every 5 minutes over
+  TLS using strictly read-only IMAP (`EXAMINE`, `RFC822.SIZE`, `INTERNALDATE`, `BODY.PEEK[]` only;
+  never `STORE`, `EXPUNGE`, `MOVE`, `COPY`, or `APPEND`) with env-only credentials
+  (`RADIUS_APPLY_IMAP_*`, user/password defaulting to SMTP) and category-only IMAP errors. Polling is
+  bounded (50 messages/cycle, 60 s budget, 5 MB `too_large` header-only quarantine, 200 MIME parts,
+  `unparseable` quarantine so cursors pass permanent parse failures while stopping at transient fetch
+  failures), persists `(account_id, folder, uidvalidity, last_uid)` together only on success (the
+  account id is a hash of host, port and username; another account starts a fresh cursor), and
+  identifies a message by `(account_id, folder, uidvalidity, uid)` within one mailbox generation and,
+  across a `UIDVALIDITY` change, only by an equal SHA-256 of the complete raw message (`raw_sha256`,
+  never across accounts) for UIDs up to the persisted rescan boundary (`rescan_boundary_uid`; rescanned mail that does not merge is review-only,
+  `rescan_unverified`, and later UIDs never merge; the generation, boundary and `SEARCH SINCE` date
+  are committed before any message is fetched, the date filter applies only up to the boundary, and
+  one poll runs at a time under the session-level try-lock `(85793011, 15)` on its own unpooled
+  connection, skipping as `poll_busy` otherwise), while flagging a repeated `Message-ID` for review. Attachments, forwarded `message/rfc822`/`message/global`, `text/rfc822-headers`,
+  and non-first `multipart/report` subtrees are never read into text; snippets come only from the first
+  top-level text part and are cleared after 180 days by `app/cleanup.py`. Automatic effects run only on
+  strong identity (exact 5.x.x failed DSN matching original `Message-ID` + `Final-Recipient`, unique
+  reply chain over live rows and manually completed `form_ready` rows marked as `sent` in any mode
+  while excluding dry-run email previews, or non-generic/non-ATS registrable domain with one active
+  application at that company); digest suppression requires an exact single `Message-ID` header
+  matching `auto_apply_notifications` across all parse paths including headers-only; ATS,
+  company-name, and title tie-break matches stay weak/review-only, and auto-submitted,
+  list/bulk, out-of-office, own-`From`, `METHOD:CANCEL`, and delay DSNs have no effect. Quote-stripped
+  DE/EN/ES rules require affirmative interview/offer wording (guarded against conditionals and negations).
+  Stage writes take Journey's lock sequence and re-read under it (automatic `interview`/`rejected` only
+  from `waiting_for_reply`/`automated_application`), sheet sync never lowers stage rank, bounces preserve
+  `send_attempted` daily-limit counts, undo verifies `effect_record` timestamps, deletes only its own
+  momentum event id, never restores `sending`, and suppresses focus alerts; all mailbox-data API
+  responses send `Cache-Control: no-store` (see [application inbox spec](auto-apply-inbox.md)).
 
 ## Invariants
 
@@ -335,6 +423,7 @@ a later tick. Shutdown stops the worker from starting another cleanup batch.
 | Search snapshots | Two freshness buckets (30 minutes) for prewarmed snapshots, `CLEANUP_SNAPSHOT_HOURS` (24 hours) for interactive snapshots | 20 snapshots and 500 results | Expire old snapshots for paging and remove their results in batches. Delete the snapshot row once its results are gone. |
 | Closed-job vectors | `CLEANUP_CLOSED_JOB_VECTOR_DAYS` (7 days) | 500 | Vectors for jobs that are still closed and have no current or archived feedback status. Reopening queues the vector again when it is missing. |
 | Queue rows | Immediate | 500 each | Orphaned `job_location_scope_dirty` marks, inactive `match_evidence_queue` entries, inactive `match_dirty_jobs` entries with no stored match or automatic New application, and analysis queue entries that are inactive, already analysed or past their freshness window and have no priority or user intent. |
+| Email snippets | `CLEANUP_EMAIL_SNIPPET_DAYS` (180 days) | 500 | Clears `application_emails.snippet` to `''` for messages received over 180 days ago while preserving metadata. |
 
 `CLEANUP_BATCH_SIZE` sets the flat batch limit and also supplies the job limit
 when `CLEANUP_JOB_BATCH_SIZE` is unset. `CLEANUP_SNAPSHOT_BATCH_SIZE` is capped

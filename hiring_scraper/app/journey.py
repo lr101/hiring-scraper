@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from hiring_scraper.app import search_snapshots
@@ -24,8 +24,8 @@ from hiring_scraper.app.job_search import (
     profile_match_index_stale,
 )
 from hiring_scraper.app.models import (
-    ApplicationMomentumEvent, Job, JobAnalysisQueue, JobApplication, JobFeed, JobVacancyGroup, UserProfile, hold_profiles,
-    utcnow,
+    ApplicationMomentumEvent, ExternalApplication, Job, JobAnalysisQueue, JobApplication, JobFeed, JobVacancyGroup,
+    UserProfile, hold_profiles, utcnow,
 )
 from hiring_scraper.app.profiles import require_profile
 
@@ -36,26 +36,36 @@ APPLICATION_WEEKLY_GOAL = max(1, int(os.getenv("APPLICATION_WEEKLY_GOAL", "10"))
 def _application_momentum_json(session: Session) -> dict[str, int]:
     now = utcnow()
     week_start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=now.weekday())
-    weekly_jobs: dict[datetime, set[int]] = {}
-    lifetime_jobs: set[int] = set()
+    weekly_jobs: dict[datetime, set[Any]] = {}
+    lifetime_jobs: set[Any] = set()
     logical_job_id = func.coalesce(JobVacancyGroup.vacancy_group_id, Job.id)
     applied_events = session.execute(select(
         logical_job_id,
+        ApplicationMomentumEvent.sheet_row_key,
         ApplicationMomentumEvent.occurred_at,
         ApplicationMomentumEvent.is_legacy,
-    ).select_from(ApplicationMomentumEvent).join(Job, Job.id == ApplicationMomentumEvent.job_id)
+    ).select_from(ApplicationMomentumEvent)
+        .outerjoin(Job, Job.id == ApplicationMomentumEvent.job_id)
         .outerjoin(JobVacancyGroup, JobVacancyGroup.job_id == Job.id)
         .where(ApplicationMomentumEvent.event_type == 'applied')
-        .order_by(ApplicationMomentumEvent.occurred_at)).all()
-    counted_weekly_jobs: set[int] = set()
-    for job_id, occurred_at, is_legacy in applied_events:
-        lifetime_jobs.add(job_id)
-        if is_legacy or job_id in counted_weekly_jobs:
+        .order_by(ApplicationMomentumEvent.occurred_at, ApplicationMomentumEvent.id)).all()
+    counted_weekly_keys: set[Any] = set()
+    seen_sheet_keys: set[str] = set()
+    for job_id, sheet_row_key, occurred_at, is_legacy in applied_events:
+        if sheet_row_key:
+            if sheet_row_key in seen_sheet_keys:
+                continue
+            seen_sheet_keys.add(sheet_row_key)
+        entity_key: Any = ('job', int(job_id)) if job_id is not None else ('sheet', sheet_row_key)
+        if entity_key == ('sheet', None):
             continue
-        counted_weekly_jobs.add(job_id)
+        lifetime_jobs.add(entity_key)
+        if is_legacy or entity_key in counted_weekly_keys:
+            continue
+        counted_weekly_keys.add(entity_key)
         occurred_at = occurred_at.replace(tzinfo=timezone.utc) if occurred_at.tzinfo is None else occurred_at.astimezone(timezone.utc)
         event_week = occurred_at.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=occurred_at.weekday())
-        weekly_jobs.setdefault(event_week, set()).add(job_id)
+        weekly_jobs.setdefault(event_week, set()).add(entity_key)
 
     weekly_goal = APPLICATION_WEEKLY_GOAL
     applied_this_week = len(weekly_jobs.get(week_start, set()))
@@ -67,16 +77,29 @@ def _application_momentum_json(session: Session) -> dict[str, int]:
         successful_weeks += 1
         streak_week -= timedelta(days=7)
 
-    interview_count = session.scalar(select(func.count(func.distinct(logical_job_id))).select_from(
-        ApplicationMomentumEvent).join(Job, Job.id == ApplicationMomentumEvent.job_id).outerjoin(
-            JobVacancyGroup, JobVacancyGroup.job_id == Job.id).where(
-            ApplicationMomentumEvent.event_type == 'interview',
-        )) or 0
-    jobs_won = session.scalar(select(func.count(func.distinct(logical_job_id))).select_from(
-        ApplicationMomentumEvent).join(Job, Job.id == ApplicationMomentumEvent.job_id).outerjoin(
-            JobVacancyGroup, JobVacancyGroup.job_id == Job.id).where(
-            ApplicationMomentumEvent.event_type == 'accepted',
-        )) or 0
+    def _distinct_event_count(event_type: str) -> int:
+        rows = session.execute(select(
+            logical_job_id,
+            ApplicationMomentumEvent.sheet_row_key,
+        ).select_from(ApplicationMomentumEvent)
+            .outerjoin(Job, Job.id == ApplicationMomentumEvent.job_id)
+            .outerjoin(JobVacancyGroup, JobVacancyGroup.job_id == Job.id)
+            .where(ApplicationMomentumEvent.event_type == event_type)).all()
+        keys: set[Any] = set()
+        seen_sheets: set[str] = set()
+        for jid, skey in rows:
+            if skey:
+                if skey in seen_sheets:
+                    continue
+                seen_sheets.add(skey)
+            if jid is not None:
+                keys.add(('job', int(jid)))
+            elif skey is not None:
+                keys.add(('sheet', skey))
+        return len(keys)
+
+    interview_count = _distinct_event_count('interview')
+    jobs_won = _distinct_event_count('accepted')
     return {
         'weekly_goal': weekly_goal,
         'applied_this_week': applied_this_week,
@@ -100,6 +123,8 @@ def set_job_application(profile_id: int, job_id: int, request: ApplicationReques
     # identity union guard before holding the profile like a publisher does.
     index_vacancy_identities(session, [job_id])
     session.commit()
+    # Serialize briefly with auto-apply send authorisation (same advisory lock key).
+    session.execute(text('SELECT pg_advisory_xact_lock(85793011, 12)'))
     # Serialize tracking with source closure before reading the posting state.
     # Only application state changes; NO KEY UPDATE serializes source closure
     # and allows a concurrent match-index foreign-key check to finish.

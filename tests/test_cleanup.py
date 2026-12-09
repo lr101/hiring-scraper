@@ -23,6 +23,8 @@ from hiring_scraper.app.models import (
     ApplicationMomentumEvent,
     ApplicationPreparationTask,
     ApplicationRenderTask,
+    AutoApplyNotifiedJob,
+    AutoApplySendReceipt,
     Company,
     DiscoveryJob,
     DiscoveryJobCompany,
@@ -345,6 +347,63 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(cleanup.cleanup_once(now=self.now)['jobs'], 0)
         with self.factory() as session:
             self.assertIsNotNone(session.get(Job, job_id))
+
+    def test_receipted_and_notified_jobs_and_vacancy_identities_survive_cleanup(self):
+        with self.factory.begin() as session:
+            # 1. Closed job referenced only by auto_apply_send_receipts (no auto_applications row).
+            j_receipt = self._make_job(session, 'receipted-job')
+            # 2. Closed vacancy anchor whose closed sibling holds a send receipt.
+            j_anchor = self._make_job(session, 'receipted-anchor')
+            j_sibling = self._make_job(session, 'receipted-sibling')
+            # 3. Closed job referenced only by auto_apply_notified_jobs.
+            j_notified = self._make_job(session, 'notified-job')
+            # 4. Control: unreferenced closed job is still pruned.
+            j_control = self._make_job(session, 'receipted-control')
+
+            session.add_all([
+                JobVacancyGroup(job_id=j_receipt.id, vacancy_group_id=j_receipt.id),
+                JobVacancyIdentity(key_hash='hash-receipted-solo', vacancy_group_id=j_receipt.id),
+                AutoApplySendReceipt(
+                    job_id=j_receipt.id,
+                    vacancy_key=f'vg:{j_receipt.id}',
+                    company_key='acme',
+                    channel='email',
+                    first_attempt_at=self.now - timedelta(days=45),
+                ),
+                JobVacancyGroup(job_id=j_anchor.id, vacancy_group_id=j_anchor.id),
+                JobVacancyGroup(job_id=j_sibling.id, vacancy_group_id=j_anchor.id),
+                JobVacancyIdentity(key_hash='hash-receipted-group', vacancy_group_id=j_anchor.id),
+                AutoApplySendReceipt(
+                    job_id=j_sibling.id,
+                    vacancy_key=f'vg:{j_anchor.id}',
+                    company_key='acme',
+                    channel='form',
+                    first_attempt_at=self.now - timedelta(days=45),
+                ),
+                JobVacancyGroup(job_id=j_notified.id, vacancy_group_id=j_notified.id),
+                JobVacancyIdentity(key_hash='hash-notified-solo', vacancy_group_id=j_notified.id),
+                AutoApplyNotifiedJob(
+                    job_id=j_notified.id,
+                    claim_token='11111111-1111-1111-1111-111111111111',
+                    state='notified',
+                    reserved_at=self.now - timedelta(days=45),
+                ),
+            ])
+            receipt_id, anchor_id, sibling_id = j_receipt.id, j_anchor.id, j_sibling.id
+            notified_id, control_id = j_notified.id, j_control.id
+
+        counts = cleanup.cleanup_once(now=self.now)
+        self.assertEqual(counts['jobs'], 1)
+        with self.factory() as session:
+            self.assertIsNone(session.get(Job, control_id))
+            for surviving_id in (receipt_id, anchor_id, sibling_id, notified_id):
+                self.assertIsNotNone(session.get(Job, surviving_id))
+            self.assertIsNotNone(session.get(JobVacancyGroup, receipt_id))
+            self.assertIsNotNone(session.get(JobVacancyIdentity, 'hash-receipted-solo'))
+            self.assertIsNotNone(session.get(JobVacancyGroup, sibling_id))
+            self.assertIsNotNone(session.get(JobVacancyIdentity, 'hash-receipted-group'))
+            self.assertIsNotNone(session.get(JobVacancyGroup, notified_id))
+            self.assertIsNotNone(session.get(JobVacancyIdentity, 'hash-notified-solo'))
 
     def test_job_with_legacy_preparation_record_survives(self):
         with self.factory.begin() as session:
