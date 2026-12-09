@@ -22,7 +22,7 @@ from sqlalchemy.dialects.postgresql import insert
 from tokenizers import Tokenizer
 
 from hiring_scraper.app.database import SessionLocal, log_worker_failure
-from hiring_scraper.semantic_matching import MODEL_ID, MODEL_KEY, MODEL_REVISION
+from hiring_scraper.semantic_matching import EMBED_MAX_CHARS, MODEL_ID, MODEL_KEY, MODEL_REVISION
 from hiring_scraper.app.models import (
     Company, Job, SemanticSearchDocument, SemanticSearchIndexState,
     SemanticSearchRefresh, utcnow,
@@ -530,8 +530,9 @@ def embed(request: EmbedRequest) -> dict[str, list[float]]:
 def embed_batch(request: EmbedBatchRequest):
     if _embedder is None:
         raise HTTPException(status_code=503, detail='Local embedding model is loading')
-    if any(not text.strip() or len(text) > 900 for text in request.texts):
-        raise HTTPException(status_code=422, detail='Sections must contain between 1 and 900 characters')
+    if any(not text.strip() or len(text) > EMBED_MAX_CHARS for text in request.texts):
+        raise HTTPException(status_code=422,
+                            detail=f'Sections must contain between 1 and {EMBED_MAX_CHARS} characters')
     return {'model': MODEL_KEY, 'embeddings': _embedder.encode([
         request.kind + ': ' + text.strip() for text in request.texts])}
 

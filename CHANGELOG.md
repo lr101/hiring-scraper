@@ -27,6 +27,8 @@ no historical releases have been reconstructed.
 
 ### Fixed
 
+- Profile matching no longer stalls on HTTP 422 when embedding longer profile text. The matching client and embedding service now share the same 2,400-character section limit, preserving the profile's career context.
+
 - Career discovery fits a small host again (see `docs/operations-slow-disk.md`):
   - **Scrape-time filter (migration `0052`):** new postings whose every workplace is abroad are no longer stored, and stored postings the profile can never see (abroad only, expired, excluded by the eligibility gates, or outside a local search area) skip LLM analysis, CV evidence and match rows unless you saved or progressed them. Verdicts live in a small `job_filters` table; after a profile edit that changes the area or gate inputs, the profile match worker re-checks stored postings in the background, so widening the area brings postings back within minutes (postings older than the 14-day analysis window stay unanalysed until saved). `SCRAPE_FILTER=0` / `INGEST_SKIP_FOREIGN_ONLY=0` turn it off.
   - **One profile (migration `0053`):** Radius keeps exactly one job profile. A unique index allows one `user_profiles` row, creating a second profile returns 409, `/profile/new` opens the existing profile, and the CV board import updates it. The migration stops, deleting nothing, if a database still holds several profiles. Parsed CV facts and languages are cached per CV source, so matching and document generation no longer re-parse the same LaTeX CV for every job.
