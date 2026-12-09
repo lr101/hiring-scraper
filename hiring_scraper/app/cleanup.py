@@ -645,7 +645,7 @@ def _cleanup_job_analysis_queue(limit: int) -> int | None:
 
 
 def _cleanup_email_snippets(now: datetime, limit: int) -> int | None:
-    """Clear inbox email snippets and model evidence quotes older than 180 days; keep row metadata."""
+    """Clear inbox email snippets older than 180 days; keep row metadata."""
     cutoff = now - timedelta(days=email_snippet_days())
 
     def prune(session, page):
@@ -658,7 +658,7 @@ def _cleanup_email_snippets(now: datetime, limit: int) -> int | None:
         return session.execute(
             update(ApplicationEmail)
             .where(ApplicationEmail.id.in_(victims))
-            .values(snippet='', evidence_quote=None, updated_at=now)
+            .values(snippet='', updated_at=now)
         ).rowcount
 
     return _run_page(

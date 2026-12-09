@@ -24,7 +24,7 @@ from hiring_scraper.app.job_search import (
     profile_match_index_stale,
 )
 from hiring_scraper.app.models import (
-    ApplicationMomentumEvent, ExternalApplication, Job, JobAnalysisQueue, JobApplication, JobFeed, JobVacancyGroup,
+    ApplicationMomentumEvent, Job, JobAnalysisQueue, JobApplication, JobFeed, JobVacancyGroup,
     UserProfile, hold_profiles, utcnow,
 )
 from hiring_scraper.app.profiles import require_profile

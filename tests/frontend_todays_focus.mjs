@@ -11,7 +11,7 @@ const inboxAlert = {
   email_id: 11, kind: 'interview', badge: 'Interview', subject: 'Interview invitation',
   from_address: 'hr@example.invalid', snippet: 'Let us schedule a call.',
   received_at: '2026-10-10T10:00:00Z', job_id: 7, auto_application_id: 1,
-  external_application_id: null, title: 'Developer', company: 'Employer',
+  title: 'Developer', company: 'Employer',
   reason: 'Interview invitation: Interview invitation',
 }
 assert.equal(focusInboxHref(inboxAlert, 3), '/jobs/7?profile_id=3&from=applications')

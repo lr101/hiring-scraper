@@ -1017,7 +1017,7 @@ class ApplicationRenderTask(Base):
 
 
 class AutoApplySettings(Base):
-    """Singleton configuration and sheet-import status for automatic applications."""
+    """Singleton auto-apply configuration and sheet-import status."""
     __tablename__ = 'auto_apply_settings'
     __table_args__ = (
         CheckConstraint('id = 1', name='ck_auto_apply_settings_singleton'),
@@ -1050,10 +1050,7 @@ class AutoApplySettings(Base):
     sheet_row_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text('0'))
     planner_cursor_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
     planner_cursor_job_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # Round 5 (1.2): the inbox has its own switch; IMAP env alone never starts polling.
     inbox_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
-    # Round 5 (4.1): bumped when a save changes min_score, manual_score or channels.
-    settings_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text('1'))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
@@ -1063,7 +1060,6 @@ class ExternalApplication(Base):
     __table_args__ = (
         CheckConstraint("status IN ('planned', 'applied', 'interview', 'rejected', 'accepted', 'closed')",
                         name='ck_external_applications_status'),
-        Index('ix_external_applications_status', 'status'),
         Index('ix_external_applications_url_key', 'url_key'),
         Index('ix_external_applications_company_keys', 'company_keys', postgresql_using='gin'),
     )
@@ -1081,10 +1077,7 @@ class ExternalApplication(Base):
     raw_status: Mapped[str | None] = mapped_column(String(120), nullable=True)
     event_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     link: Mapped[str | None] = mapped_column(Text, nullable=True)
-    normalized_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     url_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    source_url: Mapped[str | None] = mapped_column(Text, nullable=True)
-    generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text('0'))
     matched_job_id: Mapped[int | None] = mapped_column(
         ForeignKey('jobs.id', ondelete='SET NULL'), nullable=True, index=True,
     )
@@ -1093,7 +1086,7 @@ class ExternalApplication(Base):
 
 
 class AutoApplication(Base):
-    """Durable ledger of auto-apply runs; enforces never-apply-twice via partial unique index."""
+    """Auto-apply ledger row: one planned application and its outcome."""
     __tablename__ = 'auto_applications'
     __table_args__ = (
         CheckConstraint("channel IN ('email', 'form')", name='ck_auto_applications_channel'),
@@ -1103,7 +1096,6 @@ class AutoApplication(Base):
             "'dry_run_done', 'needs_manual', 'failed', 'skipped', 'uncertain')",
             name='ck_auto_applications_state',
         ),
-        CheckConstraint('notify_attempts >= 0', name='ck_auto_applications_notify_attempts'),
         Index(
             'uq_auto_applications_live_vacancy',
             'profile_id', 'vacancy_key',
@@ -1116,20 +1108,7 @@ class AutoApplication(Base):
             postgresql_where=text("state IN ('queued', 'preparing', 'ready', 'sending')"),
         ),
         Index('ix_auto_applications_profile_created', 'profile_id', text('created_at DESC'), text('id DESC')),
-        Index(
-            'ix_auto_applications_live_sent',
-            'profile_id', 'sent_at',
-            postgresql_where=text("mode = 'live' AND channel = 'email' AND send_attempted"),
-        ),
-        Index('ix_auto_applications_vacancy_mode', 'profile_id', 'vacancy_key', 'mode'),
         Index('ix_auto_applications_company_keys', 'company_keys', postgresql_using='gin'),
-        Index(
-            'ix_auto_applications_form_ready_notify',
-            'notify_next_attempt_at', 'id',
-            postgresql_where=text(
-                "state = 'needs_manual' AND reason = 'form_ready' AND notified_at IS NULL AND notify_attempts < 5"
-            ),
-        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -1149,11 +1128,8 @@ class AutoApplication(Base):
     claim_token: Mapped[str | None] = mapped_column(UUID(as_uuid=False), nullable=True)
     sending_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     send_attempted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
-    rearmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     planned_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    planned_content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    settings_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    message_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    message_id: Mapped[str | None] = mapped_column(String(512), nullable=True, index=True)
     documents: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
     log: Mapped[list] = mapped_column(JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
@@ -1163,198 +1139,102 @@ class AutoApplication(Base):
     notify_skipped: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     notify_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text('0'))
     notify_next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    notify_claim_token: Mapped[str | None] = mapped_column(UUID(as_uuid=False), nullable=True)
     notify_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     job: Mapped[Job | None] = relationship()
 
 
 class AutoApplySendReceipt(Base):
-    """Profile-independent per-job send receipt so never-apply-twice survives profile replacement and group merges."""
+    """Durable per-job send receipt, written before SMTP DATA. No profile key, so it outlives profile deletion."""
     __tablename__ = 'auto_apply_send_receipts'
-    __table_args__ = (
-        CheckConstraint("channel IN ('email', 'form')", name='ck_auto_apply_send_receipts_channel'),
-    )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    job_id: Mapped[int] = mapped_column(Integer, nullable=False, unique=True)
-    vacancy_key: Mapped[str] = mapped_column(String(128), nullable=False)
-    company_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    channel: Mapped[str] = mapped_column(String(16), nullable=False)
-    first_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    job_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     claim_token: Mapped[str | None] = mapped_column(UUID(as_uuid=False), nullable=True, index=True)
     auto_application_id: Mapped[int | None] = mapped_column(
         ForeignKey('auto_applications.id', ondelete='SET NULL'), nullable=True, index=True,
     )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class AutoApplyNotification(Base):
-    """Recorded Message-IDs of Radius's own form-ready digest notification emails."""
+    """Message-IDs of Radius's own reminder digests; the inbox ignores exactly these."""
     __tablename__ = 'auto_apply_notifications'
-    __table_args__ = (
-        CheckConstraint('row_count >= 1', name='ck_auto_apply_notifications_row_count'),
-    )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    message_id: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
+    message_id: Mapped[str] = mapped_column(String(512), primary_key=True)
     sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
-    row_count: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class AutoApplyNotifiedJob(Base):
-    """Profile-independent per-job reminder reservation/notification marker across modes and group merges."""
+    """Jobs already included in a reminder digest (one reminder per job)."""
     __tablename__ = 'auto_apply_notified_jobs'
-    __table_args__ = (
-        CheckConstraint("state IN ('reserved', 'notified')", name='ck_auto_apply_notified_jobs_state'),
-    )
 
-    job_id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    claim_token: Mapped[str] = mapped_column(UUID(as_uuid=False), nullable=False, index=True)
-    state: Mapped[str] = mapped_column(String(16), nullable=False)
-    reserved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    job_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    notified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class AutoApplyInboxState(Base):
-    """IMAP polling cursor and connection status of the application inbox, one row per IMAP account."""
+    """Read-only IMAP cursor per (account, folder)."""
     __tablename__ = 'auto_apply_inbox_state'
     __table_args__ = (
         CheckConstraint('last_uid >= 0', name='ck_auto_apply_inbox_state_last_uid'),
     )
 
-    # Round 29 (item 1): keyed by ``imap_account_id`` (a hash, never the username). Each account keeps
-    # its own cursor; switching back to an account resumes it.
     account_id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    folder: Mapped[str] = mapped_column(String(255), nullable=False, default='INBOX', server_default=text("'INBOX'"))
+    folder: Mapped[str] = mapped_column(String(255), primary_key=True)
     uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_uid: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text('0'))
-    # Round 26: highest UID that existed when a generation change was detected; UIDs at or below it are
-    # rescans (merge on the raw digest or review-only). Cleared once ``last_uid`` reaches it.
-    rescan_boundary_uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    # Round 27: the SEARCH SINCE date of a pending rescan or initial scan, fixed when the scan starts and
-    # reused by every retry; cleared with the boundary (or, without one, once the initial scan is done).
-    rescan_since: Mapped[date | None] = mapped_column(Date, nullable=True)
-    # Round 28 (item 2): the pending boundary is the first scan of this account (first-poll rules: no
-    # merge, not review-only) rather than a generation change. Cleared with the boundary.
-    initial_scan: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text('false'))
     last_poll_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(32), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class AutoApplyInboxEffect(Base):
+    """Permanent log: an automatic status change happens at most once per (account, Message-ID)."""
+    __tablename__ = 'auto_apply_inbox_effects'
+
+    account_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    message_id: Mapped[str] = mapped_column(String(512), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class ApplicationEmail(Base):
-    """Classified employer reply or bounce fetched read-only from the application mailbox."""
+    """An employer reply or bounce read from the application mailbox, with its suggested or applied effect."""
     __tablename__ = 'application_emails'
     __table_args__ = (
-        CheckConstraint(
-            "kind IN ('acknowledgement', 'rejection', 'interview', 'offer', 'request', "
-            "'bounce', 'delivery_delay', 'unparseable', 'too_large', 'size_unknown', 'other')",
-            name='ck_application_emails_kind',
-        ),
-        CheckConstraint(
-            "model_status IS NULL OR model_status IN ('pending', 'confirmed', 'disagreed', 'unavailable')",
-            name='ck_application_emails_model_status',
-        ),
-        CheckConstraint(
-            'model_confidence IS NULL OR (model_confidence >= 0.0 AND model_confidence <= 1.0)',
-            name='ck_application_emails_model_confidence',
-        ),
-        CheckConstraint('confidence >= 0.0 AND confidence <= 1.0', name='ck_application_emails_confidence'),
-        CheckConstraint("resolved_by IN ('auto', 'user')", name='ck_application_emails_resolved_by'),
-        CheckConstraint("match_strength IN ('strong', 'weak', 'user', 'none')", name='ck_application_emails_match_strength'),
-        Index('ix_application_emails_message_id', 'message_id'),
-        Index(
-            'uq_application_emails_delivery',
-            'account_id', 'folder', 'uidvalidity', 'uid',
-            unique=True,
-            postgresql_nulls_not_distinct=True,
-            postgresql_where=text('folder IS NOT NULL AND uid IS NOT NULL'),
-        ),
-        Index(
-            'ix_application_emails_model_pending',
-            'model_next_attempt_at', 'id',
-            postgresql_where=text("model_status = 'pending'"),
-        ),
-        Index(
-            'ix_application_emails_raw_sha256',
-            'raw_sha256',
-            postgresql_where=text('raw_sha256 IS NOT NULL'),
-        ),
+        CheckConstraint("kind IN ('acknowledgement', 'rejection', 'interview', 'bounce', 'other')",
+                        name='ck_application_emails_kind'),
+        CheckConstraint("state IN ('info', 'suggested', 'applied', 'undone', 'dismissed')",
+                        name='ck_application_emails_state'),
+        UniqueConstraint('account_id', 'folder', 'uidvalidity', 'uid', name='uq_application_emails_delivery'),
+        Index('ix_application_emails_account_message', 'account_id', 'message_id'),
         Index('ix_application_emails_received_at', text('received_at DESC'), text('id DESC')),
-        Index('ix_application_emails_auto_application_id', 'auto_application_id'),
-        Index('ix_application_emails_job_id', 'job_id'),
-        Index('ix_application_emails_external_application_id', 'external_application_id'),
-        Index(
-            'ix_application_emails_active_kind',
-            'kind', text('received_at DESC'), text('id DESC'),
-            postgresql_where=text('ignored = false'),
-        ),
-        Index(
-            'ix_application_emails_snippet_cleanup',
-            'received_at', 'id',
-            postgresql_where=text("snippet <> ''"),
-        ),
+        Index('ix_application_emails_snippet_cleanup', 'received_at', 'id', postgresql_where=text("snippet <> ''")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    # Round 28 (item 4): ``imap_account_id`` of the mailbox; part of the delivery key.
-    account_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    folder: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    uidvalidity: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    uid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    # SHA-256 of the complete raw message; NULL for a truncated, oversized or unread body.
-    raw_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    message_id: Mapped[str] = mapped_column(String(512), nullable=False)
-    in_reply_to: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    references: Mapped[list[str]] = mapped_column(
-        ARRAY(Text), nullable=False, default=list, server_default=text("'{}'::text[]"),
-    )
-    from_address: Mapped[str] = mapped_column(String(320), nullable=False)
-    from_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    account_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    folder: Mapped[str] = mapped_column(String(255), nullable=False)
+    uidvalidity: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    uid: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    from_address: Mapped[str] = mapped_column(String(320), nullable=False, default='', server_default=text("''"))
     subject: Mapped[str] = mapped_column(String(500), nullable=False, default='', server_default=text("''"))
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     snippet: Mapped[str] = mapped_column(String(600), nullable=False, default='', server_default=text("''"))
     kind: Mapped[str] = mapped_column(String(24), nullable=False)
-    confidence: Mapped[float] = mapped_column(Float, nullable=False)
-    match_strength: Mapped[str] = mapped_column(String(16), nullable=False, default='none', server_default=text("'none'"))
-    needs_review_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    applied_by: Mapped[str | None] = mapped_column(String(8), nullable=True)
     auto_application_id: Mapped[int | None] = mapped_column(
-        ForeignKey('auto_applications.id', ondelete='SET NULL'), nullable=True,
+        ForeignKey('auto_applications.id', ondelete='SET NULL'), nullable=True, index=True,
     )
-    job_id: Mapped[int | None] = mapped_column(
-        ForeignKey('jobs.id', ondelete='SET NULL'), nullable=True,
-    )
-    external_application_id: Mapped[int | None] = mapped_column(
-        ForeignKey('external_applications.id', ondelete='SET NULL'), nullable=True,
-    )
-    applied: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    job_id: Mapped[int | None] = mapped_column(ForeignKey('jobs.id', ondelete='SET NULL'), nullable=True, index=True)
     previous_stage: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    effect_record: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
-    focus_suppressed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
-    ignored: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
-    resolved_by: Mapped[str] = mapped_column(String(16), nullable=False, default='auto', server_default=text("'auto'"))
-    # Review round 4 A: the model check. Only its verdict is stored, never the prompt or the mail text.
-    model_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
-    model_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text('0'))
-    model_next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    model_kind: Mapped[str | None] = mapped_column(String(24), nullable=True)
-    model_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
-    evidence_quote: Mapped[str | None] = mapped_column(String(300), nullable=True)
-    # Round 6 (7): the model returned a quote that failed validation; it was not stored.
-    model_quote_invalid: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
-    # Round 21 (item 3): closed no-effect reason recorded at ingest/rematch/retry so no-effect mails never act.
-    no_effect_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    # D3: the exact DSN tuple, kept to revalidate a bounce under the ledger lock.
-    dsn_original_message_id: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    dsn_failed_recipients: Mapped[list[str]] = mapped_column(
-        ARRAY(Text), nullable=False, default=list, server_default=text("'{}'::text[]"),
-    )
+    momentum_event_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
-    auto_application: Mapped[AutoApplication | None] = relationship()
     job: Mapped[Job | None] = relationship()
-    external_application: Mapped[ExternalApplication | None] = relationship()
 
 
 # Write paths declare their changes through source_changes; importing it installs

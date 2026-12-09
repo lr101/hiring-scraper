@@ -352,7 +352,7 @@ website request budget is exhausted.
 ## Documentation
 
 - [Architecture](docs/architecture.md)
-- [Auto-apply](docs/auto-apply.md) and [Application inbox](docs/auto-apply-inbox.md) (v1 sends email applications plus "Open to complete" reminders for web forms with no browser automation in auto-apply; server live gate: `RADIUS_AUTO_APPLY_LIVE=1` enables live email sending; set `RADIUS_AUTO_APPLY_NOTIFY_TO` to your own mailbox to receive digest reminders when auto-apply is enabled; the inbox is read only after switching on *Read employer replies*; set `APP_BIND=127.0.0.1` unless behind an authenticating proxy because Radius has no built-in login and auto-apply exposes mailbox content and send controls; `RADIUS_APPLY_SMTP_*`, `RADIUS_APPLY_IMAP_*`, and `RADIUS_APPLY_ADDRESS_ALIASES` env vars)
+- [Auto-apply](docs/auto-apply.md) and [Application inbox](docs/auto-apply-inbox.md)
 - [Saved CVs, structured application documents and PDF export](docs/application-preparation.md)
 - [Parallel application stages](docs/application-stages.md)
 - [CV formatting prompt](docs/cv-formatting-prompt.md)
