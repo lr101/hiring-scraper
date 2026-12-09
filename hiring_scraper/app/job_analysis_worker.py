@@ -73,13 +73,13 @@ from hiring_scraper.matching_v3.evidence import (
     units_source,
 )
 from hiring_scraper.semantic_matching import MODEL_KEY as EMBEDDING_MODEL_KEY
+from hiring_scraper.semantic_matching import EMBED_MAX_CHARS
 
 LOG = logging.getLogger(__name__)
 POLL_SECONDS = max(1.0, float(os.getenv('JOB_ANALYSIS_POLL_SECONDS', '5')))
 EVIDENCE_PAIRS_PER_CYCLE = max(1, int(os.getenv('JOB_ANALYSIS_EVIDENCE_PAIRS', '6')))
 PRERANK_BATCH_SIZE = max(50, int(os.getenv('JOB_ANALYSIS_PRERANK_BATCH', '500')))
 CANDIDATE_WINDOW = 400
-EMBED_MAX_CHARS = 2400
 _SCORED_PICKS = 0  # scored LLM slots handed out by this process (exploration rotation)
 MAX_RETRY_HOURS = 24
 _DEFAULT_AREA = (49.0068705, 8.4034195, 15.0)
