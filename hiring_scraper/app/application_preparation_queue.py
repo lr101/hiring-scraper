@@ -428,6 +428,16 @@ def prune_finished(
 
 # --- Render lane -----------------------------------------------------------------
 
+def render_failure_detail(code):
+    """Safe, actionable render errors shared by PDF downloads and auto-apply."""
+    return {
+        'render_verification_failed': 'The PDF did not pass its readability checks. Review the name, contact details and text before retrying.',
+        'document_too_large': 'The document is too large to export as a PDF. Shorten it and try again.',
+        'render_unavailable': 'PDF rendering is unavailable on this server.',
+        'timeout': 'PDF rendering timed out. Try again.',
+    }.get(code, 'This document could not be rendered. Try again, or edit the document.')
+
+
 def render_status(session, profile_id, job_id, kind, version, template):
     row = session.get(RenderTask, (profile_id, job_id, kind, version, template))
     return None if row is None else {'state': row.state, 'attempts': row.attempts, 'error_code': row.error_code}

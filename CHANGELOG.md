@@ -32,6 +32,7 @@ no historical releases have been reconstructed.
 
 ### Fixed
 
+- Auto-apply notices recovered CV and letter PDFs during retry backoff instead of leaving them in Preparing. Render failures show their specific cause, and waiting PDF checks do not delay due preparations.
 - Manual application sheet imports now use indexed URL and title candidates instead of loading every job into Python. Migration `0055_sheet_match_keys` backfills the lookup keys; job writes keep them current, while company names are read live.
 - Importing a sheet while another import is running now shows that it is already running instead of incorrectly reporting “Imported 0 rows.” Superseded imports also show the latest-result message.
 - Profile matching no longer stalls on HTTP 422 when embedding longer profile text. The matching client and embedding service now share the same 2,400-character section limit, preserving the profile's career context.

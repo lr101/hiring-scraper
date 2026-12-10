@@ -18,7 +18,7 @@ import os
 import smtplib
 from typing import Any
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 from sqlalchemy import event, func, select, text
@@ -41,6 +41,7 @@ from hiring_scraper.app.models import (
     ApplicationDocument,
     ApplicationDocumentRender,
     ApplicationMomentumEvent,
+    ApplicationRenderTask,
     AutoApplication,
     AutoApplyNotification,
     AutoApplyNotifiedJob,
@@ -312,6 +313,78 @@ class ChannelTests(unittest.TestCase):
             self.assertNotIn(forbidden, source)
 
 
+class PreparationRenderRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = UserProfile(id=1, cv=ProfileCV(variants={'de': {'document': _cv_doc()}}))
+        self.job = Job(id=2, description='Wir suchen dich für unser Team.')
+        self.row = AutoApplication(state='preparing', channel='email', attempts=0, log=[])
+        self.docs = {
+            kind: ApplicationDocument(kind=kind, version=1, revision=f'rev-{kind}', language='de',
+                                      body=body, origin='ai', stale_inputs=False, input_digest='current')
+            for kind, body in (('cv', _cv_doc()), ('letter', _letter_doc()))
+        }
+        # Replace database reads only; exercise render keys, queue transitions,
+        # verification and the auto-apply state machine together.
+        self.stored = {}
+        self.session = Mock()
+        self.session.get.side_effect = lambda model, key, **_kw: self.stored.get((model, key))
+        latest = patch.object(documents, 'latest', side_effect=lambda _s, _p, _j, kind: self.docs[kind])
+        latest.start()
+        self.addCleanup(latest.stop)
+        digest = patch.object(auto_apply, '_documents_fresh_digest', return_value='current')
+        digest.start()
+        self.addCleanup(digest.stop)
+        self.keys = {
+            kind: (1, 2, kind, 1, documents.render_key(self.session, 1, kind, doc.body))
+            for kind, doc in self.docs.items()
+        }
+        self.task = ApplicationRenderTask(state='failed', attempts=3, error_code='timeout')
+        self.stored[ApplicationRenderTask, self.keys['cv']] = self.task
+        self._cache_pdf('letter')
+
+    def _cache_pdf(self, kind):
+        self.stored[ApplicationDocumentRender, self.keys[kind]] = ApplicationDocumentRender(
+            version=1, template=self.keys[kind][-1], checks=[
+                {'code': code, 'status': 'passed'} for code in (
+                    'text_extractable', 'glyphs', 'special_characters', 'name_present', 'contacts_present')])
+
+    def test_completed_pdf_retry_is_checked_without_email_backoff(self):
+        auto_apply.advance_documents(self.session, self.profile, self.job, self.row)
+        self.assertEqual((self.row.state, self.row.attempts, self.task.state), ('preparing', 1, 'queued'))
+        self.assertIsNotNone(self.row.next_attempt_at)
+        self.assertGreater(self.row.next_attempt_at, utcnow())
+        # Polling the queued render must not consume another attempt.
+        auto_apply.advance_documents(self.session, self.profile, self.job, self.row)
+        self.assertEqual(self.row.attempts, 1)
+        self._cache_pdf('cv')
+        auto_apply.advance_documents(self.session, self.profile, self.job, self.row)
+        self.assertEqual(self.row.state, 'ready')
+        self.assertIsNone(self.row.reason)
+        self.assertEqual(self.row.documents['cv']['version'], 1)
+
+    def test_failed_pdf_retry_keeps_backoff_before_consuming_another_attempt(self):
+        auto_apply.advance_documents(self.session, self.profile, self.job, self.row)
+        retry_at = self.row.next_attempt_at
+        self.task.state = 'failed'
+        auto_apply.advance_documents(self.session, self.profile, self.job, self.row)
+        self.assertEqual((self.row.attempts, self.task.state), (1, 'failed'))
+        self.assertEqual(self.row.next_attempt_at, retry_at)
+
+    def test_pdf_failure_keeps_the_renderer_error_code(self):
+        self.task.error_code = 'render_verification_failed'
+        auto_apply.advance_documents(self.session, self.profile, self.job, self.row)
+        self.assertIn('render_verification_failed', self.row.reason)
+        self.assertIn('readability', self.row.reason)
+        self.assertIn('render_verification_failed', self.row.log[-1]['text'])
+
+    def test_exhausted_pdf_retries_still_stop_before_sending(self):
+        self.row.attempts = 2
+        auto_apply.advance_documents(self.session, self.profile, self.job, self.row)
+        self.assertEqual((self.row.state, self.row.attempts, self.task.state), ('failed', 3, 'failed'))
+        self.assertIsNone(self.row.next_attempt_at)
+        self.assertFalse(self.row.documents)
+
+
 # --- PostgreSQL ---------------------------------------------------------------------------------
 
 class AutoApplyPostgresTestCase(unittest.TestCase):
@@ -538,6 +611,58 @@ class EligibilityTests(AutoApplyPostgresTestCase):
 
 
 class PreparationTests(AutoApplyPostgresTestCase):
+    def test_pdf_backoff_checks_do_not_starve_due_preparations(self):
+        job_ids = [self._add_job(f'pdf-wait-{index}') for index in range(6)]
+        self._settings(enabled=True)
+        old = utcnow() - timedelta(days=1)
+        with self.factory.begin() as session:
+            # Five old rows in backoff plus a newer row whose work is due.
+            for index, job_id in enumerate(job_ids):
+                session.add(AutoApplication(
+                    profile_id=self.profile_id, job_id=job_id, vacancy_key=f'backoff-test:{job_id}',
+                    mode='live', channel='form', target='https://kestrel-werke.de/apply',
+                    state='preparing' if index < 5 else 'queued',
+                    reason='PDF render failed for cv' if index < 5 else None,
+                    attempts=1 if index < 5 else 0,
+                    next_attempt_at=utcnow() + timedelta(hours=1) if index < 5 else None,
+                    created_at=old + timedelta(seconds=index), updated_at=old))
+        seen = []
+
+        def visit(_session, _profile, job, row):
+            seen.append(job.id)
+            row.updated_at = utcnow()
+
+        with patch.dict(os.environ, LIVE_ENV), \
+                patch.object(auto_apply, 'check_eligibility', return_value=auto_apply.Eligibility(
+                    True, None, channel='form', target='https://kestrel-werke.de/apply')), \
+                patch.object(auto_apply, 'advance_documents', side_effect=visit):
+            auto_apply.advance_preparing_once(session_factory=self.factory)
+            self.assertEqual(seen[0], job_ids[-1])
+            self.assertNotIn(job_ids[4], seen)
+            seen.clear()
+            auto_apply.advance_preparing_once(session_factory=self.factory)
+        self.assertEqual(seen[0], job_ids[-1])
+        self.assertIn(job_ids[4], seen)
+
+    def test_pdf_failure_backoff_does_not_hide_recovered_documents(self):
+        job_id = self._add_job('pdf-recovered', email_to='jobs@kestrel-werke.de')
+        self._add_ready_docs(job_id)
+        self._settings(enabled=True)
+        with patch.dict(os.environ, GATE_OFF_ENV):
+            auto_apply.plan_candidates_once(session_factory=self.factory)
+            (row,) = self._rows(job_id)
+            with self.factory.begin() as session:
+                waiting = session.get(AutoApplication, row.id)
+                waiting.state, waiting.reason = 'preparing', 'PDF render failed for cv'
+                waiting.attempts = 1
+                waiting.next_attempt_at = utcnow() + timedelta(hours=1)
+            auto_apply.advance_preparing_once(session_factory=self.factory)
+        recovered = self._row(row.id)
+        self.assertEqual(recovered.state, 'ready')
+        self.assertIsNone(recovered.reason)
+        self.assertIsNone(recovered.next_attempt_at)
+        self.assertEqual(recovered.attempts, 1)
+
     def test_email_job_becomes_ready_and_form_job_needs_the_applicant(self):
         email_job = self._add_job('mailjob', email_to='jobs@mailjob-werke.de')
         form_job = self._add_job('formjob')

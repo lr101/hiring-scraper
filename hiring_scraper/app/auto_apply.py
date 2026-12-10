@@ -1029,6 +1029,11 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         return None
 
     row.state, row.updated_at = 'preparing', now
+    if (row.next_attempt_at is not None and row.next_attempt_at > now
+            and (row.reason or '').startswith('PDF render failed for ')):
+        # Inspect completed PDFs above even during backoff, but do not spend
+        # another attempt or enqueue fresh work before the retry is due.
+        return None
     digest = _documents_fresh_digest(session, profile.id, job.id, language)
     if all(_document_is_current(doc, language, digest) for doc in latest.values()):
         for kind, doc in latest.items():  # documents are current: make sure both PDFs render
@@ -1040,10 +1045,13 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
             if status is None:
                 application_preparation_queue.enqueue_render(session, profile.id, job.id, kind, doc.version, template)
             elif status['state'] == 'failed':
-                if row.attempts + 1 < MAX_ATTEMPTS:
+                code = status.get('error_code') or 'render_failed'
+                detail = application_preparation_queue.render_failure_detail(code)
+                record_transient_failure(row, f'PDF render failed for {kind} ({code}): {detail}',
+                                         fallback_state='preparing')
+                if row.state == 'preparing':
                     application_preparation_queue.enqueue_render(session, profile.id, job.id, kind, doc.version,
                                                                  template, retry=True)
-                record_transient_failure(row, f'PDF render failed for {kind}', fallback_state='preparing')
                 return None
         return None
 
@@ -1674,12 +1682,19 @@ def advance_preparing_once(*, session_factory=None) -> int:
         settings = session.get(AutoApplySettings, 1)
         if settings is None or not settings.enabled:
             return 0
+        due = or_(AutoApplication.next_attempt_at.is_(None), AutoApplication.next_attempt_at <= now)
         filters = [AutoApplication.state.in_(('queued', 'preparing')),
-                   or_(AutoApplication.next_attempt_at.is_(None), AutoApplication.next_attempt_at <= now)]
+                   or_(due,
+                       and_(AutoApplication.state == 'preparing',
+                            AutoApplication.reason.startswith('PDF render failed for ')))]
         if not live_mode_allowed():
             filters.append(AutoApplication.mode == 'dry_run')
         rows = session.scalars(select(AutoApplication).where(*filters)
-                               .order_by(AutoApplication.created_at, AutoApplication.id)
+                               # Due work comes first; otherwise rotate PDF checks
+                               # by the last visit so waiting rows cannot monopolise a batch.
+                               .order_by(case((due, 0), else_=1),
+                                         case((due, AutoApplication.created_at), else_=AutoApplication.updated_at),
+                                         AutoApplication.id)
                                .limit(5).with_for_update(skip_locked=True)).all()
         for row in rows:
             before = (row.state, row.reason)
