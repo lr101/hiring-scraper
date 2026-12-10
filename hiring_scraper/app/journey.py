@@ -208,13 +208,11 @@ def _analysis_backlog(session, profile_ids) -> int:
     """Active postings still waiting for the local models (gated analysis work, or pair
     evidence for the selected profiles). Closed, gated-out and retrying postings are excluded."""
     from sqlalchemy import union
-    from hiring_scraper.app.analysis_gate import queue_row_eligible_clause
+    from hiring_scraper.app.analysis_gate import eligible_analysis_queue_statement
     from hiring_scraper.app.models import MatchEvidenceQueue
     now = utcnow()
-    analysis = (select(JobAnalysisQueue.job_id).join(Job, Job.id == JobAnalysisQueue.job_id)
-                .where(Job.is_active.is_(True),
-                       queue_row_eligible_clause(),
-                       or_(JobAnalysisQueue.retry_at.is_(None), JobAnalysisQueue.retry_at <= now)))
+    eligible = eligible_analysis_queue_statement().subquery()
+    analysis = select(eligible.c.job_id).where(or_(eligible.c.retry_at.is_(None), eligible.c.retry_at <= now))
     evidence = (select(MatchEvidenceQueue.job_id).join(Job, Job.id == MatchEvidenceQueue.job_id)
                 .where(Job.is_active.is_(True), MatchEvidenceQueue.profile_id.in_(list(profile_ids)),
                        or_(MatchEvidenceQueue.retry_at.is_(None), MatchEvidenceQueue.retry_at <= now)))
@@ -229,8 +227,7 @@ def analysis_progress(session, profile_ids) -> dict[str, Any]:
     by the reranker."""
     from sqlalchemy import exists
     from hiring_scraper.app.analysis_gate import (
-        fresh_job_clause, max_age_days, min_similarity, potentially_german_workplace_clause,
-        queue_row_eligible_clause,
+        eligible_analysis_queue_statement, fresh_job_clause, max_age_days, min_similarity, user_intent_job_exists,
     )
     from hiring_scraper.app.match_documents import USABLE_ANALYSIS_STATUSES
     from hiring_scraper.app.models import JobAnalysis, MatchEvidence, MatchEvidenceQueue
@@ -239,10 +236,10 @@ def analysis_progress(session, profile_ids) -> dict[str, Any]:
     active = Job.is_active.is_(True)
     max_days = max_age_days()
     min_sim = min_similarity()
-    gated_in = queue_row_eligible_clause(max_days=max_days, min_sim=min_sim)
+    eligible = eligible_analysis_queue_statement(max_days=max_days, min_sim=min_sim).cte('eligible_analysis_queue')
 
     total_active = int(session.scalar(select(func.count()).select_from(Job).where(active)) or 0)
-    in_gated_queue = exists().where(JobAnalysisQueue.job_id == JobAnalysis.job_id, gated_in)
+    in_gated_queue = exists().where(eligible.c.job_id == JobAnalysis.job_id)
     analysed = session.execute(
         select(func.count().filter(JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES), ~in_gated_queue),
                func.count().filter(JobAnalysis.status == 'failed', ~in_gated_queue),
@@ -252,23 +249,27 @@ def analysis_progress(session, profile_ids) -> dict[str, Any]:
                                    JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES)))
         .select_from(JobAnalysis).join(Job, Job.id == JobAnalysis.job_id).where(active)).one()
     has_analysis = exists().where(JobAnalysis.job_id == JobAnalysisQueue.job_id)
+    # Unscored postings are undecided: the pre-ranker classifies workplaces
+    # once, rather than a UI poll rechecking the entire ingestion backlog.
     awaiting_prerank = and_(
-        ~gated_in,
+        JobAnalysisQueue.priority.is_(False),
+        ~user_intent_job_exists(JobAnalysisQueue.job_id),
         ~has_analysis,
         fresh_job_clause(max_days=max_days),
-        potentially_german_workplace_clause(),
         JobAnalysisQueue.similarity.is_(None),
     )
     waiting = session.execute(
         select(
-            func.count().filter(gated_in, or_(JobAnalysisQueue.retry_at.is_(None), JobAnalysisQueue.retry_at <= now)),
-            func.count().filter(gated_in, JobAnalysisQueue.retry_at > now),
-            func.count().filter(awaiting_prerank),
+            func.count().filter(or_(eligible.c.retry_at.is_(None), eligible.c.retry_at <= now)),
+            func.count().filter(eligible.c.retry_at > now),
         )
-        .select_from(JobAnalysisQueue).join(Job, Job.id == JobAnalysisQueue.job_id).where(active)).one()
+        .select_from(eligible)).one()
+    awaiting_count = int(session.scalar(
+        select(func.count()).select_from(JobAnalysisQueue).join(Job, Job.id == JobAnalysisQueue.job_id)
+        .where(active, awaiting_prerank)) or 0)
     done_count, failed_count, last_hour_count = int(analysed[0]), int(analysed[1]), int(analysed[2])
     last_day_count = int(analysed[3])
-    queued_count, retrying_count, awaiting_count = int(waiting[0]), int(waiting[1]), int(waiting[2])
+    queued_count, retrying_count = int(waiting[0]), int(waiting[1])
     skipped_count = max(0, total_active - done_count - failed_count - queued_count - retrying_count - awaiting_count)
     postings = {
         'done': done_count,
@@ -276,6 +277,7 @@ def analysis_progress(session, profile_ids) -> dict[str, Any]:
         'retrying': retrying_count,
         'failed': failed_count,
         'skipped': skipped_count,
+        'awaiting_prerank': awaiting_count,
         'last_hour': last_hour_count,
         'last_day': last_day_count,
         # The queue is read best-first; at the last day's pace only about this many more

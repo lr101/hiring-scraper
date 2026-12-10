@@ -68,7 +68,7 @@ class AnalysisProgressTests(unittest.TestCase):
         progress = journey.analysis_progress(self.session, [self.profile.id])
         self.assertEqual(progress['postings'],
                          {'done': 2, 'queued': 2, 'retrying': 1, 'failed': 1, 'skipped': 0, 'last_hour': 2,
-                          'last_day': 3, 'out_of_reach': 0})
+                          'last_day': 3, 'out_of_reach': 0, 'awaiting_prerank': 0})
         # old is re-queued, so only read counts as done; the closed posting's pair is excluded.
         self.assertEqual(progress['matches'], {'done': 1, 'queued': 2, 'retrying': 1, 'last_hour': 2})
 
@@ -90,7 +90,7 @@ class AnalysisProgressTests(unittest.TestCase):
         # eligible + old_but_priority are queued; low_sim + too_old are skipped; awaiting is neither.
         self.assertEqual(progress['postings'],
                          {'done': 0, 'queued': 2, 'retrying': 0, 'failed': 0, 'skipped': 2, 'last_hour': 0,
-                          'last_day': 0, 'out_of_reach': 0})
+                          'last_day': 0, 'out_of_reach': 0, 'awaiting_prerank': 1})
 
     def test_endpoint_validates_profiles(self):
         from fastapi import HTTPException
@@ -101,6 +101,49 @@ class AnalysisProgressTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 404)
         result = journey.get_analysis_progress(f'{self.profile.id},{self.profile.id}', self.session)
         self.assertEqual(result['profile_ids'], [self.profile.id])
+
+    def test_unscored_workplaces_remain_undecided_until_preranked(self):
+        foreign = self.job('foreign')
+        foreign.location_text = 'Paris, France'
+        self.session.add(models.JobAnalysisQueue(job_id=foreign.id))
+        self.session.flush()
+
+        # A progress read does not classify the workplace on behalf of the worker.
+        before = journey.analysis_progress(self.session, [self.profile.id])['postings']
+        self.assertEqual(before['queued'], 0)
+        self.assertEqual(before['skipped'], 0)
+        self.assertEqual(before['awaiting_prerank'], 1)
+
+        self.session.get(models.JobAnalysisQueue, foreign.id).similarity = -2.0
+        self.session.flush()
+        after = journey.analysis_progress(self.session, [self.profile.id])['postings']
+        self.assertEqual(after['queued'], 0)
+        self.assertEqual(after['skipped'], 1)
+        self.assertEqual(after['awaiting_prerank'], 0)
+
+    def test_backlog_counts_each_ready_active_job_once_with_gate_overrides(self):
+        eligible, foreign, priority, saved, dismissed, automatic, closed, backoff = (
+            self.job(name, active=name != 'closed', date_posted='2020-01-01' if name in (
+                'priority', 'saved', 'dismissed', 'automatic') else None)
+            for name in ('eligible', 'foreign', 'priority', 'saved', 'dismissed', 'automatic', 'closed', 'backoff'))
+        foreign.location_text = 'Paris, France'
+        for job in (eligible, foreign, priority, saved, dismissed, automatic, closed, backoff):
+            self.session.add(models.JobAnalysisQueue(
+                job_id=job.id, similarity=0.9 if job not in (priority, saved, dismissed, automatic) else None,
+                priority=job == priority, retry_at=utcnow() + timedelta(hours=1) if job == backoff else None))
+        for job, status, auto in ((saved, 'open', False), (dismissed, 'not_interested', False),
+                                  (automatic, 'new', True)):
+            self.session.add(models.JobApplication(profile_id=self.profile.id, job_id=job.id,
+                                                    status=status, auto_created=auto))
+        # Evidence overlaps the eligible posting and also has an evidence-only posting.
+        evidence_only = self.job('evidence-only')
+        for job in (eligible, evidence_only, closed, backoff):
+            self.session.add(models.MatchEvidenceQueue(
+                profile_id=self.profile.id, job_id=job.id,
+                retry_at=utcnow() + timedelta(hours=1) if job == backoff else None))
+        self.session.flush()
+
+        self.assertEqual(journey._analysis_backlog(self.session, [self.profile.id]), 4)
 
 
 if __name__ == '__main__':

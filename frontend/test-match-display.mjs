@@ -94,6 +94,17 @@ try {
   assert.match(idle, /Up to date/)
   assert.doesNotMatch(idle, /analysis-progress-skipped/)
 
+  const unscored = renderToStaticMarkup(React.createElement(AnalysisProgressView, { data: {
+    checked_at: '', postings: { done: 0, queued: 0, retrying: 0, awaiting_prerank: 500, last_hour: 0 },
+    matches: { done: 0, queued: 0, retrying: 0, last_hour: 0 } } }))
+  assert.match(unscored, /Working through the queue/)
+  assert.match(unscored, /500 waiting to be checked/)
+  assert.match(unscored, /role="progressbar"[^>]*aria-valuemax="500"[^>]*aria-valuenow="0"/)
+  assert.doesNotMatch(unscored, /Up to date/)
+  assert.match(unscored, /class="analysis-progress-meta"><span>0%/)
+  assert.equal(remainingLabel({ done: 0, queued: 0, retrying: 0, awaiting_prerank: 500, last_hour: 60 }), null)
+  assert.equal(remainingLabel({ done: 0, queued: 10, retrying: 0, awaiting_prerank: 500, last_hour: 60 }), 'about 10 min left')
+
   const { default: JobEvidence, JobPostingAnalysis } = await server.ssrLoadModule('/src/JobEvidence.tsx')
   const postingEvidence = (state, analysis = null) =>
     renderToStaticMarkup(React.createElement(JobPostingAnalysis, { state, analysis }))
