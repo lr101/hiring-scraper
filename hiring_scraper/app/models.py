@@ -1016,6 +1016,22 @@ class ApplicationRenderTask(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class JobSheetMatchKey(Base):
+    """Normalized title/URL lookup keys; company names are resolved at read time."""
+    __tablename__ = 'job_sheet_match_keys'
+
+    key_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    job_id: Mapped[int] = mapped_column(
+        ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True, index=True)
+
+
+class JobSheetMatchDirty(Base):
+    """Durable reconciliation for writers that have not adopted the Python hook."""
+    __tablename__ = 'job_sheet_match_dirty'
+
+    job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True)
+
+
 class AutoApplySettings(Base):
     """Singleton auto-apply configuration and sheet-import status."""
     __tablename__ = 'auto_apply_settings'

@@ -250,7 +250,8 @@ def jobs_changed(session: Session, job_ids: Iterable[int]) -> None:
         .execution_options(populate_existing=True)
     ).all()
     if jobs:
-        from hiring_scraper.app import scrape_filter
+        from hiring_scraper.app import scrape_filter, sheet_matching
+        sheet_matching.refresh_jobs(session, jobs)
         scrape_filter.stamp(session, jobs)
         _mark_stale_analyses(session, jobs, scrape_filter.filtered_ids(session, ids))
         _queue_rematch(session, [job.id for job in jobs])
