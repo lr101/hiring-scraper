@@ -1,5 +1,6 @@
 import base64
 import unittest
+from unittest.mock import patch
 from io import BytesIO
 
 from hiring_scraper.app import application_pdf
@@ -75,6 +76,12 @@ def fictional_letter() -> LetterDocument:
 
 @unittest.skipUnless(application_pdf.available(), 'Chromium or frontend/dist/print.html unavailable')
 class RenderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        renderer = application_pdf._Renderer()
+        cls.addClassCleanup(renderer.shutdown)
+        cls.enterClassContext(patch.object(application_pdf, '_RENDERER', renderer))
+
     def _passed(self, result, code):
         return next(c for c in result.checks if c['code'] == code)['status']
 
