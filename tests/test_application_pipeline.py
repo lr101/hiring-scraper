@@ -13,6 +13,13 @@ from hiring_scraper.app.application_pdf import RenderResult
 from hiring_scraper.documents import CvDocument
 
 
+def tearDownModule():
+    # Full host runs also exercise the real renderer. Do not leave its browser
+    # in the process when the discovery-browser lifecycle test measures children.
+    from hiring_scraper.app.application_pdf import _RENDERER
+    _RENDERER.shutdown()
+
+
 def inputs(mode='full'):
     cv = CvDocument.model_validate({
         'language': 'en',

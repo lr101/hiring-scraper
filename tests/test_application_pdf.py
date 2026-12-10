@@ -75,6 +75,10 @@ def fictional_letter() -> LetterDocument:
 
 @unittest.skipUnless(application_pdf.available(), 'Chromium or frontend/dist/print.html unavailable')
 class RenderTests(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        application_pdf._RENDERER.shutdown()
+
     def _passed(self, result, code):
         return next(c for c in result.checks if c['code'] == code)['status']
 
