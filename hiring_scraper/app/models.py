@@ -1041,9 +1041,11 @@ class AutoApplySettings(Base):
         CheckConstraint('min_score >= 0 AND min_score <= 100', name='ck_auto_apply_settings_min_score'),
         CheckConstraint('manual_score >= 0 AND manual_score <= 100 AND manual_score >= min_score',
                         name='ck_auto_apply_settings_manual_score'),
-        CheckConstraint('daily_limit >= 1 AND daily_limit <= 100', name='ck_auto_apply_settings_daily_limit'),
+        CheckConstraint('daily_limit >= 1 AND daily_limit <= 25', name='ck_auto_apply_settings_daily_limit'),
         CheckConstraint('sheet_interval_minutes >= 5 AND sheet_interval_minutes <= 1440',
                         name='ck_auto_apply_settings_sheet_interval'),
+        CheckConstraint('digest_interval_hours >= 1 AND digest_interval_hours <= 168',
+                        name='ck_auto_apply_settings_digest_interval'),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
@@ -1051,7 +1053,11 @@ class AutoApplySettings(Base):
     mode: Mapped[str] = mapped_column(String(16), nullable=False, default='dry_run', server_default=text("'dry_run'"))
     min_score: Mapped[int] = mapped_column(Integer, nullable=False, default=60, server_default=text('60'))
     manual_score: Mapped[int] = mapped_column(Integer, nullable=False, default=85, server_default=text('85'))
-    daily_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=5, server_default=text('5'))
+    daily_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=25, server_default=text('25'))
+    form_automation: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    digest_interval_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=12, server_default=text('12'))
+    digest_last_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    digest_last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     channels: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=lambda: ['email', 'form'],
         server_default=text("""'["email", "form"]'::jsonb"""),

@@ -27,7 +27,9 @@ class AutoApplySettingsUpdate(BaseModel):
     mode: Literal['dry_run', 'live'] | None = None
     min_score: int | None = Field(default=None, ge=0, le=100)
     manual_score: int | None = Field(default=None, ge=0, le=100)
-    daily_limit: int | None = Field(default=None, ge=1, le=100)
+    daily_limit: int | None = Field(default=None, ge=1, le=25)
+    form_automation: bool | None = None
+    digest_interval_hours: int | None = Field(default=None, ge=1, le=168)
     channels: list[Literal['email', 'form']] | None = None
     sheet_url: str | None = Field(default=None, max_length=2000)
     sheet_interval_minutes: int | None = Field(default=None, ge=5, le=1440)
@@ -110,6 +112,18 @@ def trigger_sheet_import(session: Session = Depends(get_session)) -> dict[str, A
         raise HTTPException(422, str(error)) from None
     except RuntimeError as error:
         raise HTTPException(502, str(error)) from None
+
+
+@router.post('/digest/send')
+def trigger_update_digest(session: Session = Depends(get_session)) -> dict[str, int]:
+    settings = session.get(AutoApplySettings, 1)
+    if settings is None or not settings.enabled:
+        raise HTTPException(409, 'Enable auto-apply before sending an update digest.')
+    status = auto_apply.notify_status(session)
+    if not status['configured']:
+        raise HTTPException(422, 'Configure SMTP and an owned RADIUS_AUTO_APPLY_NOTIFY_TO address first.')
+    session.rollback()  # release the request session before outbound SMTP
+    return auto_apply.send_update_digest_once(session_factory=SessionLocal, respect_interval=False)
 
 
 def _ledger_query():

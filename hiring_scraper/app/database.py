@@ -111,6 +111,10 @@ def retry_transient(operation, *, action: str, attempts: int = 4, retry_on: tupl
 # entrypoint, the dev migrate script and the PostgreSQL test harness. They do not
 # advance Alembic's revision, so a previous image still starts on this database.
 RUNTIME_COLUMNS = (
+    "ALTER TABLE auto_apply_settings ADD COLUMN IF NOT EXISTS form_automation BOOLEAN NOT NULL DEFAULT false",
+    "ALTER TABLE auto_apply_settings ADD COLUMN IF NOT EXISTS digest_interval_hours INTEGER NOT NULL DEFAULT 12",
+    "ALTER TABLE auto_apply_settings ADD COLUMN IF NOT EXISTS digest_last_sent_at TIMESTAMPTZ",
+    "ALTER TABLE auto_apply_settings ADD COLUMN IF NOT EXISTS digest_last_attempt_at TIMESTAMPTZ",
     "ALTER TABLE job_search_snapshot_refreshes "
     "ADD COLUMN IF NOT EXISTS failure_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE job_search_snapshot_refreshes "

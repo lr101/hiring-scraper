@@ -9,8 +9,7 @@ Hard rules (see docs/auto-apply.md):
 * Never apply where the applicant is already active (Journey, sheet, active company block), and
   never auto-apply at or above ``manual_score``.
 * Nothing reaches an employer unless ``enabled``, ``mode = 'live'`` and ``RADIUS_AUTO_APPLY_LIVE=1``.
-* No browser automation: a form-only job becomes ``needs_manual`` (``form_ready``) plus a reminder
-  digest to the applicant's own address.
+* Website automation needs a separate opt-in. Email and website attempts share a daily cap of 25.
 * Sheet notes are dropped by the parser and never stored, logged or returned.
 """
 from __future__ import annotations
@@ -102,6 +101,11 @@ MAX_ATTEMPTS = 3
 FORM_READY = 'form_ready'
 USER_SKIPPED = 'skipped_by_user'
 NOTIFY_BATCH_LIMIT = 20
+DIGEST_LEDGER_LIMIT = 100
+DIGEST_HIGH_MATCH_LIMIT = 25
+DEFAULT_DIGEST_INTERVAL_HOURS = 12
+DIGEST_FAILURE_BACKOFF = timedelta(minutes=15)
+DIGEST_REPORTABLE_STATES = ('sent', 'failed', 'uncertain', 'needs_manual')
 MAX_NOTIFY_ATTEMPTS = 5
 NOTIFY_RETRY_BACKOFF = (timedelta(minutes=5), timedelta(minutes=15), timedelta(hours=1), timedelta(hours=4))
 NOTIFY_LEASE = timedelta(minutes=15)
@@ -255,13 +259,16 @@ def notify_to_address(session: Session | None = None, *, log: bool = False) -> s
 
 
 def notify_status(session: Session) -> dict[str, Any]:
-    """API-safe reminder status: booleans only, never an address."""
+    """API-safe digest status: booleans and timestamp only, never an address."""
     raw = (os.environ.get('RADIUS_AUTO_APPLY_NOTIFY_TO') or '').strip()
     owned = notify_to_address(session) is not None
+    settings = session.get(AutoApplySettings, 1)
+    last_sent = settings.digest_last_sent_at.isoformat() if settings and settings.digest_last_sent_at else None
     return {
         'configured': owned and smtp_config() is not None,
         'recipient_configured': bool(raw),
         'recipient_owned': owned,
+        'last_sent_at': last_sent,
     }
 
 
@@ -280,7 +287,8 @@ def get_or_create_settings(session: Session, *, for_update: bool = False) -> Aut
 
 
 def settings_json(row: AutoApplySettings | None) -> dict[str, Any]:
-    row = row or AutoApplySettings(enabled=False, mode='dry_run', min_score=60, manual_score=85, daily_limit=5,
+    row = row or AutoApplySettings(enabled=False, mode='dry_run', min_score=60, manual_score=85, daily_limit=25,
+                                   form_automation=False, digest_interval_hours=DEFAULT_DIGEST_INTERVAL_HOURS,
                                    channels=['email', 'form'], sheet_interval_minutes=30, inbox_enabled=False)
     return {
         'enabled': bool(row.enabled),
@@ -288,6 +296,8 @@ def settings_json(row: AutoApplySettings | None) -> dict[str, Any]:
         'min_score': int(row.min_score),
         'manual_score': int(row.manual_score),
         'daily_limit': int(row.daily_limit),
+        'form_automation': bool(row.form_automation),
+        'digest_interval_hours': int(row.digest_interval_hours or DEFAULT_DIGEST_INTERVAL_HOURS),
         'channels': list(row.channels or []),
         'sheet_url': row.sheet_url,
         'sheet_interval_minutes': int(row.sheet_interval_minutes),
@@ -323,12 +333,11 @@ def sheet_is_stale(settings: AutoApplySettings, now: datetime | None = None) -> 
 
 
 def live_sends_today(session: Session, profile_id: int, *, ignore_ledger_id: int | None = None) -> int:
-    """Live email send attempts since UTC midnight (forms never count)."""
+    """Live email and website attempts since UTC midnight, including uncertain sends."""
     day_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     stmt = select(func.count()).select_from(AutoApplication).where(
         AutoApplication.profile_id == profile_id,
         AutoApplication.mode == 'live',
-        AutoApplication.channel == 'email',
         AutoApplication.send_attempted.is_(True),
         func.coalesce(AutoApplication.sent_at, AutoApplication.sending_started_at) >= day_start,
     )
@@ -347,7 +356,7 @@ def ledger_counts(session: Session, profile_id: int | None, settings: AutoApplyS
         ).all():
             counts[state] = int(count)
     counts['sent_today'] = live_sends_today(session, profile_id) if profile_id is not None else 0
-    counts['daily_limit'] = int(settings.daily_limit) if settings is not None else 5
+    counts['daily_limit'] = min(int(settings.daily_limit), 25) if settings is not None else 25
     return counts
 
 
@@ -671,10 +680,10 @@ def check_eligibility(
     resolved = resolve_channel(job, settings, smtp_configured=mode != 'live' or smtp_config() is not None)
     if resolved.channel is None:
         return Eligibility(False, resolved.reason, vacancy_key=vacancy_key, company_keys=c_keys, score=score)
-    if mode == 'live' and resolved.channel == 'email':
+    if mode == 'live' and (resolved.channel == 'email' or settings.form_automation):
         if sheet_is_stale(settings):
             return Eligibility(False, 'sheet_stale')
-        if live_sends_today(session, profile.id, ignore_ledger_id=own_id) >= settings.daily_limit:
+        if live_sends_today(session, profile.id, ignore_ledger_id=own_id) >= min(settings.daily_limit, 25):
             return Eligibility(False, 'daily_limit_reached')
     return Eligibility(True, None, resolved.channel, resolved.target, vacancy_key, c_keys, score)
 
@@ -921,6 +930,15 @@ def mark_job_applied_on_sent(session: Session, profile_id: int, job_id: int | No
     record_momentum_once_returning_id(session, profile_id, job, 'applied', occurred_at=now)
 
 
+def _reset_notification(row: AutoApplication) -> None:
+    """Clear previous notification markers so a new reportable outcome appears in the next batch."""
+    row.notified_at = None
+    row.notify_skipped = False
+    row.notify_attempts = 0
+    row.notify_next_attempt_at = None
+    row.notify_claimed_at = None
+
+
 def record_transient_failure(row: AutoApplication, reason: str, *, fallback_state: str) -> None:
     """Retry after 10 min, 1 h, 6 h; ``failed`` after three attempts."""
     now = utcnow()
@@ -929,6 +947,7 @@ def record_transient_failure(row: AutoApplication, reason: str, *, fallback_stat
     row.updated_at = now
     if row.attempts >= MAX_ATTEMPTS:
         row.state, row.next_attempt_at = 'failed', None
+        _reset_notification(row)
         append_log(row, 'error', f'Failed after {row.attempts} attempts: {reason}')
         return
     delay = RETRY_BACKOFF[min(row.attempts - 1, len(RETRY_BACKOFF) - 1)]
@@ -998,7 +1017,7 @@ def verified_documents(session: Session, profile: UserProfile, job: Job) -> dict
 
 
 def advance_documents(session: Session, profile: UserProfile, job: Job, row: AutoApplication) -> dict | None:
-    """Move a row to ``ready`` (email) or ``needs_manual``/``form_ready`` once its documents are verified.
+    """Move verified documents to ready, or form_ready when website automation is off.
 
     Returns a preparation request to enqueue outside this transaction, or None.
     """
@@ -1013,6 +1032,7 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         manual_reason = 'Documents for this job were edited by hand; apply manually.'
     if manual_reason:
         row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', manual_reason, None, now
+        _reset_notification(row)
         append_log(row, 'system', manual_reason)
         return None
 
@@ -1020,8 +1040,10 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
     if meta is not None:
         row.documents = meta
         row.next_attempt_at, row.updated_at = None, now
-        if row.channel == 'form':
+        settings = session.get(AutoApplySettings, 1)
+        if row.channel == 'form' and not (settings and settings.form_automation):
             row.state, row.reason = 'needs_manual', FORM_READY
+            _reset_notification(row)
             append_log(row, 'system', 'Documents ready; open the apply link to complete the form.')
         else:
             row.state, row.reason = 'ready', None
@@ -1240,7 +1262,7 @@ def _load_job(session: Session, job_id: int | None) -> Job | None:
 
 def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApplySettings,
                        now: datetime) -> tuple[str | None, UserProfile | None, Job | None]:
-    """Gates, eligibility, reservation and document freshness for a ready email row.
+    """Gates, eligibility, reservation and document freshness for a ready application.
 
     Returns ``(outcome, profile, job)``; an outcome means the row must not be sent now.
     """
@@ -1286,10 +1308,17 @@ def _blocked_before_data(factory, ledger_id: int, claim_token: str) -> str | Non
                 row = session.get(AutoApplication, ledger_id)
                 if row is None or row.state != 'sending' or row.claim_token != claim_token:
                     return 'claim_lost'
+                if row.channel == 'form' and not settings.form_automation:
+                    return 'form_automation_off'
                 profile, job = session.get(UserProfile, row.profile_id), _load_job(session, row.job_id)
                 if profile is None or job is None:
                     return 'job_or_profile_missing'
                 check = check_eligibility(session, profile, job, settings, mode='live', own_row=row)
+                if row.channel == 'form' and check.eligible:
+                    if (check.channel, check.target) != (row.channel, row.target):
+                        return 'target_changed'
+                    if verified_documents(session, profile, job) != row.documents:
+                        return 'documents_changed'
                 return None if check.eligible else check.reason
             finally:
                 session.rollback()
@@ -1408,6 +1437,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
                 AutoApplication.id == ledger_id, AutoApplication.claim_token == claim_token).with_for_update())
             if row is not None:
                 row.state, row.reason, row.claim_token, row.updated_at = 'uncertain', reason, None, utcnow()
+                _reset_notification(row)
                 append_log(row, 'error', f'{reason}; check your sent mail before deciding.')
         return 'uncertain'
     finally:
@@ -1420,6 +1450,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         now = utcnow()
         if row is not None:
             row.state, row.sent_at, row.reason, row.claim_token, row.updated_at = 'sent', now, None, None, now
+            _reset_notification(row)
             append_log(row, 'system', 'Email sent.')
         mark_job_applied_on_sent(session, profile_id, job_id, now)
     return 'sent'
@@ -1462,55 +1493,303 @@ def _already_applied(session: Session, profile_id: int, job_ids: set[int]) -> bo
         AutoApplySendReceipt.job_id.in_(ids)).limit(1)) is not None)
 
 
-def send_form_ready_notifications_once(*, session_factory=None, smtp_connect=None) -> int:
-    """One digest for up to 20 ``form_ready`` rows, one reminder per job.
+def _digest_reason(reason: str | None) -> str:
+    if not reason:
+        return ''
+    if reason == FORM_READY:
+        return 'Open the apply link to complete manually.'
+    if reason == 'chatgpt_not_connected':
+        return 'Waiting for ChatGPT to be connected in Settings.'
+    if reason == 'form_automation_off':
+        return 'Website automation is turned off.'
+    return _header(reason, 300)
 
-    Needs auto-apply ``enabled``, SMTP and an owned ``RADIUS_AUTO_APPLY_NOTIFY_TO`` (not live mode).
-    Any failure retries with backoff; a duplicate reminder after an ambiguous failure is acceptable.
+
+def build_update_digest_email(
+    *,
+    from_address: str,
+    to_address: str,
+    applied: list[dict[str, Any]],
+    failed: list[dict[str, Any]],
+    needs_attention: list[dict[str, Any]],
+    high_matches: list[dict[str, Any]],
+    message_id: str,
+) -> EmailMessage:
+    """Batched job update email to the applicant's own address: applied, failed, attention, high matches."""
+    parts = []
+    if applied:
+        parts.append(f'{len(applied)} applied')
+    if failed:
+        parts.append(f'{len(failed)} failed/check status')
+    if needs_attention:
+        parts.append(f'{len(needs_attention)} need{"s" if len(needs_attention) == 1 else ""} attention')
+    if high_matches:
+        parts.append(f'{len(high_matches)} high match{"" if len(high_matches) == 1 else "es"}')
+    summary = ', '.join(parts) or 'updates'
+
+    msg = EmailMessage()
+    msg['From'] = _header(from_address)
+    msg['To'] = _header(to_address)
+    msg['Subject'] = f'Radius job update: {summary}'
+    msg['Message-ID'] = _header(message_id)
+    msg['Auto-Submitted'] = 'auto-generated'
+
+    sections: list[tuple[str, str, list[dict[str, Any]]]] = [
+        ('Applied', 'Applications submitted automatically:', applied),
+        ('Failed / Check status', 'Applications that failed or need status verification before retrying:', failed),
+        ('Needs your attention', 'Applications paused for your input or manual completion:', needs_attention),
+        ('High match scores', 'Strong matches left for you to apply personally:', high_matches),
+    ]
+    lines = ['Here is your batched Radius job update:', '']
+    html_sections = ['<p>Here is your batched Radius job update:</p>']
+
+    for heading, subtitle, items in sections:
+        if not items:
+            continue
+        lines.append(f'{heading} ({len(items)}) — {subtitle}')
+        html_items = []
+        for index, item in enumerate(items, start=1):
+            title = _header(item.get('title') or 'Untitled role', 300)
+            company = _header(item.get('company') or 'Unknown company', 300)
+            meta_bits = []
+            if item.get('score') is not None:
+                meta_bits.append(f'match score: {int(item["score"])}')
+            if item.get('channel'):
+                meta_bits.append('website' if item['channel'] == 'form' else str(item['channel']))
+            if item.get('status_label'):
+                meta_bits.append(str(item['status_label']))
+            meta = f' ({", ".join(meta_bits)})' if meta_bits else ''
+            reason = _digest_reason(item.get('reason'))
+            raw_url = str(item.get('apply_url') or '')
+            url = raw_url if apply_session.public_url(raw_url) else ''
+            lines.append(f'{index}. {title} — {company}{meta}')
+            if reason:
+                lines.append(f'   Note: {reason}')
+            if url:
+                lines.append(f'   Link: {url}')
+            detail_html = f'<br><span>{html.escape(reason)}</span>' if reason else ''
+            link_html = f'<br><a href="{html.escape(url, quote=True)}">Open link</a>' if url else ''
+            html_items.append(
+                f'<li><strong>{html.escape(title)}</strong> &mdash; {html.escape(company + meta)}'
+                f'{detail_html}{link_html}</li>'
+            )
+        lines.append('')
+        html_sections.append(
+            f'<h3>{html.escape(heading)} ({len(items)})</h3>'
+            f'<p>{html.escape(subtitle)}</p>'
+            f'<ol>{"".join(html_items)}</ol>'
+        )
+
+    footer = 'Review details, resolve uncertain items, or adjust your digest schedule in Radius Settings.'
+    lines.append(footer)
+    html_sections.append(f'<p>{html.escape(footer)}</p>')
+    msg.set_content('\n'.join(lines) + '\n', charset='utf-8')
+    msg.add_alternative(f'<!doctype html><html><body>{"".join(html_sections)}</body></html>',
+                        subtype='html', charset='utf-8')
+    return msg
+
+
+def _public_job_link(job: Job) -> str:
+    for candidate in ((job.raw_metadata or {}).get('apply_url'), job.url):
+        if isinstance(candidate, str) and apply_session.public_url(candidate.strip()):
+            return candidate.strip()
+    return ''
+
+
+def _high_match_digest_candidates(
+    session: Session,
+    profile_id: int,
+    settings: AutoApplySettings,
+    now: datetime,
+    *,
+    exclude_job_ids: set[int],
+) -> tuple[list[dict[str, Any]], set[int], datetime | None]:
+    """Top active, unnotified high-match jobs (>= manual_score) left for the applicant."""
+    notified = select(AutoApplyNotifiedJob.job_id).where(AutoApplyNotifiedJob.job_id == ProfileJobMatch.job_id).exists()
+    tracked = select(JobApplication.id).where(
+        JobApplication.profile_id == profile_id, JobApplication.job_id == ProfileJobMatch.job_id,
+        JobApplication.status != 'new',
+    ).exists()
+    receipted = select(AutoApplySendReceipt.job_id).where(
+        AutoApplySendReceipt.job_id == ProfileJobMatch.job_id,
+    ).exists()
+    stmt = (
+        select(Job, ProfileJobMatch.match_score)
+        .join(ProfileJobMatch, and_(ProfileJobMatch.job_id == Job.id, ProfileJobMatch.profile_id == profile_id))
+        .where(
+            Job.is_active.is_(True),
+            ProfileJobMatch.match_score >= settings.manual_score,
+            ProfileJobMatch.match_tier.notin_(('pending', 'unscorable')),
+            ProfileJobMatch.score_version == current_score_version(),
+            not_(notified),
+            not_(tracked),
+            not_(receipted),
+        )
+        .options(joinedload(Job.employer_company), joinedload(Job.feed).joinedload(JobFeed.company))
+        .order_by(ProfileJobMatch.match_score.desc(), ProfileJobMatch.job_id.desc())
+        .limit(DIGEST_HIGH_MATCH_LIMIT * 2)
+    )
+    items: list[dict[str, Any]] = []
+    seen_jobs: set[int] = set(exclude_job_ids)
+    notified_ids: set[int] = set()
+    oldest_at: datetime | None = None
+    for job, score in session.execute(stmt).unique().all():
+        if len(items) >= DIGEST_HIGH_MATCH_LIMIT:
+            break
+        if expiry(job)['expired']:
+            continue
+        if is_linkedin_url(job.url) or is_linkedin_url((job.raw_metadata or {}).get('apply_url')):
+            continue
+        job_ids = vacancy_scope(session, job)[1]
+        if (not job_ids or seen_jobs & job_ids or _already_applied(session, profile_id, job_ids)
+                or session.scalar(select(AutoApplyNotifiedJob.job_id).where(
+                    AutoApplyNotifiedJob.job_id.in_(sorted(job_ids))).limit(1)) is not None):
+            continue
+        seen_jobs |= job_ids
+        notified_ids |= job_ids
+        ts = job.first_seen_at
+        if ts is not None and (oldest_at is None or ts < oldest_at):
+            oldest_at = ts
+        items.append({
+            'title': job.title,
+            'company': job_company_name(job),
+            'score': int(score),
+            'apply_url': _public_job_link(job),
+        })
+    return items, notified_ids, oldest_at
+
+
+def send_update_digest_once(
+    *,
+    session_factory=None,
+    smtp_connect=None,
+    respect_interval: bool = False,
+) -> dict[str, int]:
+    """Send ONE batched update email covering applied, failed/uncertain, needs_manual, and high matches.
+
+    When ``respect_interval`` is True (used by the worker), batches are sent at most once every
+    ``digest_interval_hours`` (default 12 h) and never fire single-job drip emails immediately.
     """
+    empty = {'sent': 0, 'applied': 0, 'failed': 0, 'needs_attention': 0, 'high_matches': 0}
     cfg = smtp_config()
     if cfg is None:
-        return 0
+        return empty
     factory = session_factory or SessionLocal
     claimed_at = utcnow()
-    claimed: dict[int, set[int]] = {}
+    claimed_rows: list[int] = []
+    notified_job_ids: set[int] = set()
     with factory.begin() as session:
         acquire_authorise_lock(session)
         settings = session.get(AutoApplySettings, 1)
         to_address = notify_to_address(session, log=True) if settings is not None and settings.enabled else None
         if to_address is None:
-            return 0
+            return empty
+        interval = timedelta(hours=max(1, int(settings.digest_interval_hours or DEFAULT_DIGEST_INTERVAL_HOURS)))
+        if respect_interval:
+            if settings.digest_last_sent_at is not None and claimed_at - settings.digest_last_sent_at < interval:
+                return empty
+            if (settings.digest_last_attempt_at is not None
+                    and claimed_at - settings.digest_last_attempt_at < DIGEST_FAILURE_BACKOFF):
+                return empty
+
         rows = session.scalars(
             select(AutoApplication).where(
-                AutoApplication.state == 'needs_manual', AutoApplication.reason == FORM_READY,
-                AutoApplication.notified_at.is_(None), AutoApplication.notify_attempts < MAX_NOTIFY_ATTEMPTS,
+                AutoApplication.state.in_(DIGEST_REPORTABLE_STATES),
+                AutoApplication.notified_at.is_(None),
+                AutoApplication.notify_attempts < MAX_NOTIFY_ATTEMPTS,
                 or_(AutoApplication.notify_next_attempt_at.is_(None), AutoApplication.notify_next_attempt_at <= claimed_at),
                 or_(AutoApplication.notify_claimed_at.is_(None), AutoApplication.notify_claimed_at <= claimed_at - NOTIFY_LEASE),
-            ).order_by(AutoApplication.created_at, AutoApplication.id).limit(NOTIFY_BATCH_LIMIT)
+            ).order_by(AutoApplication.created_at, AutoApplication.id).limit(DIGEST_LEDGER_LIMIT)
             .with_for_update(skip_locked=True)
         ).all()
-        items = []
-        seen: set[int] = set()
+
+        applied: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        needs_attention: list[dict[str, Any]] = []
+        candidate_rows: list[AutoApplication] = []
+        seen_form_ready_jobs: set[int] = set()
+        seen_section_vacancies: set[tuple[str, str]] = set()
+        ledger_job_ids: set[int] = set()
+        oldest_pending: datetime | None = None
+
         for row in rows:
             job = _load_job(session, row.job_id)
             job_ids = vacancy_scope(session, job)[1] if job is not None else set()
-            if (not job_ids or seen & job_ids or _already_applied(session, row.profile_id, job_ids)
-                    or session.scalar(select(AutoApplyNotifiedJob.job_id).where(
-                        AutoApplyNotifiedJob.job_id.in_(sorted(job_ids))).limit(1)) is not None):
+            ledger_job_ids |= job_ids
+            if row.state == 'needs_manual' and row.reason == FORM_READY:
+                if (not job_ids or seen_form_ready_jobs & job_ids or _already_applied(session, row.profile_id, job_ids)
+                        or session.scalar(select(AutoApplyNotifiedJob.job_id).where(
+                            AutoApplyNotifiedJob.job_id.in_(sorted(job_ids))).limit(1)) is not None):
+                    row.notified_at, row.notify_skipped = claimed_at, True
+                    continue
+                seen_form_ready_jobs |= job_ids
+                notified_job_ids |= job_ids
+
+            section_key = (row.state, row.vacancy_key)
+            if section_key in seen_section_vacancies:
                 row.notified_at, row.notify_skipped = claimed_at, True
                 continue
-            seen |= job_ids
-            claimed[row.id] = job_ids
+            seen_section_vacancies.add(section_key)
+
+            score = row.planned_score
+            if score is None and job is not None:
+                score = session.scalar(select(ProfileJobMatch.match_score).where(
+                    ProfileJobMatch.profile_id == row.profile_id, ProfileJobMatch.job_id == job.id))
+            title = job.title if job is not None else 'Job no longer available'
+            company = job_company_name(job) if job is not None else 'Unknown company'
+            apply_url = row.target if row.channel == 'form' and apply_session.public_url(row.target) else (
+                _public_job_link(job) if job is not None else ''
+            )
+            entry = {
+                'title': title,
+                'company': company,
+                'score': score,
+                'channel': row.channel,
+                'reason': row.reason,
+                'apply_url': apply_url,
+            }
+            if row.state == 'sent':
+                entry['apply_url'] = ''
+                applied.append(entry)
+            elif row.state in ('failed', 'uncertain'):
+                entry['status_label'] = 'Check status' if row.state == 'uncertain' else 'Failed'
+                failed.append(entry)
+            else:
+                needs_attention.append(entry)
+            candidate_rows.append(row)
+            row_ts = row.sent_at or row.updated_at or row.created_at
+            if row_ts is not None and (oldest_pending is None or row_ts < oldest_pending):
+                oldest_pending = row_ts
+
+        profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
+        high_matches: list[dict[str, Any]] = []
+        high_match_job_ids: set[int] = set()
+        if profile is not None:
+            high_matches, high_match_job_ids, oldest_high = _high_match_digest_candidates(
+                session, profile.id, settings, claimed_at, exclude_job_ids=ledger_job_ids,
+            )
+            if oldest_high is not None and (oldest_pending is None or oldest_high < oldest_pending):
+                oldest_pending = oldest_high
+
+        total_items = len(applied) + len(failed) + len(needs_attention) + len(high_matches)
+        if total_items == 0:
+            return empty
+        if respect_interval and settings.digest_last_sent_at is None:
+            if oldest_pending is not None and claimed_at - oldest_pending < interval:
+                return empty
+
+        for row in candidate_rows:
             row.notify_claimed_at = claimed_at
-            score = session.scalar(select(ProfileJobMatch.match_score).where(
-                ProfileJobMatch.profile_id == row.profile_id, ProfileJobMatch.job_id == job.id))
-            items.append({'title': job.title, 'company': job_company_name(job), 'score': score, 'apply_url': row.target})
-        if not items:
-            return 0
+            claimed_rows.append(row.id)
+        notified_job_ids |= high_match_job_ids
         message_id = f'<radius-notify.{uuid.uuid4()}@{cfg.from_address.rsplit("@", 1)[1]}>'
         session.add(AutoApplyNotification(message_id=message_id, sent_at=claimed_at))  # the inbox ignores it
-        message = build_form_ready_notification_email(from_address=cfg.from_address, to_address=to_address,
-                                                      items=items, message_id=message_id)
+        message = build_update_digest_email(
+            from_address=cfg.from_address, to_address=to_address,
+            applied=applied, failed=failed, needs_attention=needs_attention,
+            high_matches=high_matches, message_id=message_id,
+        )
+
     server = None
     try:
         server = (smtp_connect or _smtp_connect)(cfg)
@@ -1526,30 +1805,52 @@ def send_form_ready_notifications_once(*, session_factory=None, smtp_connect=Non
 
     with factory.begin() as session:
         acquire_authorise_lock(session)
-        rows = session.scalars(select(AutoApplication).where(
-            AutoApplication.id.in_(sorted(claimed)), AutoApplication.notify_claimed_at == claimed_at,
-            AutoApplication.notified_at.is_(None),
-        ).with_for_update()).all()
         now = utcnow()
-        for row in rows:
-            row.notify_claimed_at = None
+        settings = session.get(AutoApplySettings, 1)
+        if settings is not None:
+            settings.digest_last_attempt_at = now
             if error is None:
-                row.notified_at, row.notify_skipped = now, False
-            else:
-                row.notify_attempts = int(row.notify_attempts or 0) + 1
-                row.notify_next_attempt_at = now + NOTIFY_RETRY_BACKOFF[min(row.notify_attempts, len(NOTIFY_RETRY_BACKOFF)) - 1]
-        if error is None:
-            job_ids = sorted(set().union(*claimed.values()))
+                settings.digest_last_sent_at = now
+        if claimed_rows:
+            rows = session.scalars(select(AutoApplication).where(
+                AutoApplication.id.in_(sorted(claimed_rows)), AutoApplication.notify_claimed_at == claimed_at,
+                AutoApplication.notified_at.is_(None),
+            ).with_for_update()).all()
+            for row in rows:
+                row.notify_claimed_at = None
+                if error is None:
+                    row.notified_at, row.notify_skipped = now, False
+                else:
+                    row.notify_attempts = int(row.notify_attempts or 0) + 1
+                    row.notify_next_attempt_at = now + NOTIFY_RETRY_BACKOFF[
+                        min(row.notify_attempts, len(NOTIFY_RETRY_BACKOFF)) - 1
+                    ]
+        if error is None and notified_job_ids:
             session.execute(dialect_insert(session)(AutoApplyNotifiedJob).values(
-                [{'job_id': job_id, 'notified_at': now} for job_id in job_ids]).on_conflict_do_nothing())
+                [{'job_id': job_id, 'notified_at': now} for job_id in sorted(notified_job_ids)]
+            ).on_conflict_do_nothing())
     if error is not None:
-        LOG.warning('form_ready_notify_failed (%s)', format_smtp_error(error))
-        return 0
-    return len(rows)
+        LOG.warning('update_digest_failed (%s)', format_smtp_error(error))
+        return empty
+    return {
+        'sent': total_items,
+        'applied': len(applied),
+        'failed': len(failed),
+        'needs_attention': len(needs_attention),
+        'high_matches': len(high_matches),
+    }
+
+
+def send_form_ready_notifications_once(*, session_factory=None, smtp_connect=None,
+                                       respect_interval: bool = False) -> int:
+    """Send one batched job update digest and return the total items included."""
+    return send_update_digest_once(
+        session_factory=session_factory, smtp_connect=smtp_connect, respect_interval=respect_interval,
+    )['sent']
 
 
 def notification_status(row: AutoApplication, notify_configured: bool) -> str | None:
-    if row.state != 'needs_manual' or row.reason != FORM_READY:
+    if row.state not in DIGEST_REPORTABLE_STATES:
         return None
     if row.notified_at is not None:
         return 'skipped' if row.notify_skipped else 'sent'
@@ -1573,6 +1874,7 @@ def reconcile_sending_once(*, session_factory=None) -> int:
         for row in rows:
             row.state, row.claim_token, row.updated_at = 'uncertain', None, now
             row.reason = 'Sending did not finish; check your sent mail before deciding.'
+            _reset_notification(row)
             append_log(row, 'system', 'Stale sending row marked uncertain (never retried automatically).')
         return len(rows)
 
@@ -1726,8 +2028,83 @@ def advance_preparing_once(*, session_factory=None) -> int:
     return advanced
 
 
+def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
+    """Reserve one website attempt before opening Chromium; never retry an ambiguous outcome."""
+    from hiring_scraper.app import apply_sessions, auto_apply_browser
+
+    factory = session_factory or SessionLocal
+    with factory.begin() as session:
+        session.execute(text('SET LOCAL synchronous_commit = on'))
+        acquire_authorise_lock(session)
+        settings = get_or_create_settings(session)
+        row = session.scalar(select(AutoApplication).where(
+            AutoApplication.id == ledger_id, AutoApplication.state == 'ready', AutoApplication.channel == 'form',
+        ).with_for_update(skip_locked=True))
+        if row is None or not settings.form_automation:
+            return 'noop'
+        now = utcnow()
+        outcome, profile, job = _recheck_ready_row(session, row, settings, now)
+        if outcome:
+            return outcome
+        if row.mode != 'live':
+            row.state, row.updated_at = 'dry_run_done', now
+            row.reason = 'Dry run: would complete the website application, including required account and terms. No website opened.'
+            append_log(row, 'dry_run', row.reason)
+            return 'dry_run_done'
+        if not codex_runtime.status()['enabled']:
+            _defer(row, 'chatgpt_not_connected', now)
+            return 'deferred'
+        details = (profile.preferences or {}).get('application_details') or {}
+        name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
+        files, letter, _language = apply_sessions._documents(session, profile.id, job.id, name)
+        if set(files) != {'cv', 'cover_letter'}:
+            row.state, row.reason = 'preparing', 'documents_changed'
+            return 'preparing'
+        context = apply_sessions._context(profile, job, letter)
+        claim = str(uuid.uuid4())
+        row.state, row.send_attempted, row.claim_token = 'sending', True, claim
+        row.sending_started_at = row.updated_at = now
+        session.add_all(AutoApplySendReceipt(job_id=job_id, claim_token=claim, auto_application_id=row.id,
+                                             created_at=now) for job_id in sorted(vacancy_scope(session, job)[1]))
+        append_log(row, 'system', 'Website application reserved; starting automatic completion.')
+        browser_args = {'profile_id': profile.id, 'job_id': job.id, 'url': row.target, 'title': job.title,
+                        'context': context, 'files': files}
+
+    try:
+        result = auto_apply_browser.run_application(
+            **browser_args, authorise=lambda: _blocked_before_data(factory, ledger_id, claim))
+    except Exception as error:  # noqa: BLE001 - a crashed browser may already have submitted
+        result = {'submitted': False, 'attempted': True,
+                  'reason': f'Browser stopped ({type(error).__name__}); check the employer portal before retrying.'}
+    with factory.begin() as session:
+        acquire_authorise_lock(session)
+        row = session.scalar(select(AutoApplication).where(
+            AutoApplication.id == ledger_id, AutoApplication.state == 'sending',
+            AutoApplication.claim_token == claim).with_for_update())
+        if row is None:
+            return 'noop'
+        now = utcnow()
+        row.updated_at, row.claim_token = now, None
+        if result.get('submitted'):
+            row.state, row.sent_at, row.reason = 'sent', now, None
+            _reset_notification(row)
+            append_log(row, 'system', f'Website application received: {str(result.get("reason") or "")[:400]}')
+            mark_job_applied_on_sent(session, row.profile_id, row.job_id, now)
+        elif result.get('attempted', True):
+            row.state, row.reason = 'uncertain', str(result.get('reason') or 'Submission outcome unknown.')[:1500]
+            _reset_notification(row)
+            append_log(row, 'system', row.reason)
+        else:
+            # Keep the durable reservation even for known blockers. Arbitrary sites may
+            # save an application on a step or upload before their final submit button.
+            row.state, row.reason = 'needs_manual', str(result.get('reason') or 'Website requires your input.')[:1500]
+            _reset_notification(row)
+            append_log(row, 'system', row.reason)
+        return row.state
+
+
 def send_next_ready_once(*, session_factory=None, smtp_connect=None) -> str | None:
-    """Send at most one ready email row of the current effective mode."""
+    """Send at most one ready application of the current effective mode."""
     factory = session_factory or SessionLocal
     now = utcnow()
     with factory.begin() as session:
@@ -1735,13 +2112,24 @@ def send_next_ready_once(*, session_factory=None, smtp_connect=None) -> str | No
         settings = session.get(AutoApplySettings, 1)
         if settings is None or not settings.enabled:
             return None
-        ledger_id = session.scalar(select(AutoApplication.id).where(
-            AutoApplication.state == 'ready', AutoApplication.channel == 'email',
+        ready = AutoApplication.state == 'ready'
+        if settings.form_automation:
+            ready = or_(ready, and_(AutoApplication.state == 'needs_manual', AutoApplication.reason == FORM_READY,
+                                    AutoApplication.send_attempted.is_(False)))
+        row = session.scalar(select(AutoApplication).where(
+            ready,
+            AutoApplication.channel.in_(['email', 'form'] if settings.form_automation else ['email']),
             AutoApplication.mode == effective_mode(settings.mode),
             or_(AutoApplication.next_attempt_at.is_(None), AutoApplication.next_attempt_at <= now),
-        ).order_by(AutoApplication.created_at, AutoApplication.id).limit(1))
-    if ledger_id is None:
-        return None
+        ).order_by(AutoApplication.created_at, AutoApplication.id).limit(1).with_for_update(skip_locked=True))
+        if row is None:
+            return None
+        ledger_id, channel = row.id, row.channel
+        if row.state != 'ready':
+            row.state, row.reason = 'ready', None
+            _reset_notification(row)
+    if channel == 'form':
+        return execute_form_application(ledger_id, session_factory=factory)
     return execute_email_application(ledger_id, session_factory=factory, smtp_connect=smtp_connect)
 
 

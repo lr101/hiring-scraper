@@ -71,8 +71,22 @@ TOOLS = [
                         'description': 'Each question, consent or blocker the applicant must handle.'}}}},
 ]
 
+AUTONOMOUS_TOOLS = [
+    {**tool, 'description': 'Click a non-final control, including registration/login. Use submit_application for final submission.'}
+    if tool['name'] in {'click', 'click_text'} else
+    {**tool, 'description': 'Record the result and any blockers after confirming receipt or exhausting supported actions.'}
+    if tool['name'] == 'finish' else tool for tool in TOOLS
+] + [
+    {'name': 'submit_application', 'description': 'Attempt the final application submission ONCE after validation and authorisation.',
+     'inputSchema': {'type': 'object', 'required': ['ref'], 'properties': {'ref': _REF}}},
+    {'name': 'confirm_submission', 'description': 'Verify the exact visible employer application receipt confirmation after submitting.',
+     'inputSchema': {'type': 'object', 'required': ['evidence'], 'properties': {'evidence': {'type': 'string'}}}},
+    {'name': 'account_password', 'description': 'Fill a password input with the stored origin/email account password, creating one if needed.',
+     'inputSchema': {'type': 'object', 'required': ['ref'], 'properties': {'ref': _REF}}},
+]
 
-def main(path: str) -> None:
+
+def main(path: str, autonomous: bool = False) -> None:
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connection.connect(path)
     stream = connection.makefile('rwb')
@@ -92,20 +106,19 @@ def main(path: str) -> None:
                 'protocolVersion': (message.get('params') or {}).get('protocolVersion', '2025-06-18'),
                 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'radius-apply', 'version': '1'}}})
         elif method == 'tools/list':
-            send({'jsonrpc': '2.0', 'id': identifier, 'result': {'tools': TOOLS}})
+            send({'jsonrpc': '2.0', 'id': identifier, 'result': {'tools': AUTONOMOUS_TOOLS if autonomous else TOOLS}})
         elif method == 'tools/call':
             params = message.get('params') or {}
             stream.write(json.dumps({'tool': params.get('name'), 'args': params.get('arguments') or {}}).encode() + b'\n')
             stream.flush()
             reply = json.loads(stream.readline() or b'{"ok": false, "error": "The browser session ended."}')
-            text = reply['result'] if reply.get('ok') else reply.get('error', 'failed')
-            if not isinstance(text, str):
-                text = json.dumps(text, ensure_ascii=False, separators=(',', ':'))
+            result = reply['result'] if reply.get('ok') else reply.get('error', 'failed')
+            value = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, separators=(',', ':'))
             send({'jsonrpc': '2.0', 'id': identifier,
-                  'result': {'content': [{'type': 'text', 'text': text}], 'isError': not reply.get('ok')}})
+                  'result': {'content': [{'type': 'text', 'text': value}], 'isError': not reply.get('ok')}})
         elif identifier is not None:
             send({'jsonrpc': '2.0', 'id': identifier, 'result': {}})
 
 
 if __name__ == '__main__':
-    main(sys.argv[1])
+    main(sys.argv[1], autonomous='--autonomous' in sys.argv[2:])

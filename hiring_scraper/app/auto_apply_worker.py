@@ -2,7 +2,7 @@
 
 Each cycle: import the sheet when due and poll the inbox when due (both also while auto-apply is
 off), mark stale ``sending`` rows ``uncertain``, then, when auto-apply is enabled, plan, prepare,
-send at most one email (with a pause between sends) and send one reminder digest.
+submit at most one email or website application (with a pause between attempts) and send a batched update digest when due.
 """
 from __future__ import annotations
 
@@ -103,11 +103,12 @@ def run_cycle(state: dict, *, session_factory=None, fetch_fn=None, smtp_connect=
         if time.monotonic() >= state.get('next_send_at', 0.0):
             outcome = step('send', lambda: auto_apply.send_next_ready_once(session_factory=factory,
                                                                           smtp_connect=smtp_connect))
-            if outcome in ('sent', 'dry_run_done', 'uncertain'):
+            if outcome in ('sent', 'dry_run_done', 'uncertain', 'needs_manual'):
                 pause = SEND_PAUSE_SECONDS if send_pause_seconds is None else send_pause_seconds
                 state['next_send_at'] = time.monotonic() + pause
-        step('reminder', lambda: auto_apply.send_form_ready_notifications_once(session_factory=factory,
-                                                                               smtp_connect=smtp_connect))
+        step('digest', lambda: auto_apply.send_form_ready_notifications_once(
+            session_factory=factory, smtp_connect=smtp_connect, respect_interval=True,
+        ))
     return failed or not worked
 
 

@@ -24,7 +24,7 @@ development, run the same modules with `python -m hiring_scraper.app.<module>`.
 | Model containers | `llm`, `llm-reranker` | llama.cpp servers for the pinned Qwen3.5-4B (posting analysis) and Qwen3-Reranker-0.6B (CV evidence checks). CPU only. Optional `local-models` compose profile. |
 | Profile match worker | `app.profile_match_worker` | Scores profiles against jobs from stored analyses and evidence (no inference), rebuilds stale matches, re-checks the scrape-time filter after profile edits (`app.scrape_filter`), and runs bounded background cleanup (`app.cleanup`). |
 | Application preparation worker | `app.application_preparation_worker` | Runs inference and PDF rendering on separate threads with independent PostgreSQL queues. |
-| Auto-apply worker | `app.auto_apply_worker` | Imports the optional manual-application Google Sheet, polls the optional read-only IMAP inbox every 5 minutes, plans eligible non-LinkedIn jobs, prepares AI documents, and sends at most one email per cycle (opt-in, dry run by default). |
+| Auto-apply worker | `app.auto_apply_worker` | Imports the optional manual-application Google Sheet, polls the optional read-only IMAP inbox every 5 minutes, plans eligible non-LinkedIn jobs, prepares AI documents, and submits at most one email or website application per cycle (opt-in, dry run by default). |
 
 PostgreSQL (with PostGIS and pgvector) is the only database. Development and tests use
 the same migrated schema and the same workers as production; requests never match,
@@ -139,15 +139,26 @@ the session never touches the database.
 
 `app.auto_apply_worker` (service `auto-apply-worker`) imports the optional Google Sheet of manual
 applications, polls the optional read-only application inbox, and sends opt-in email
-applications for jobs in the score band. Web-form jobs become "Open to complete" reminders. It
-starts disabled and in dry run; live email also needs `RADIUS_AUTO_APPLY_LIVE=1`.
+and website applications for jobs in the score band. Website automation requires a separate opt-in;
+otherwise web forms remain "Open to complete" reminders. Both channels share a maximum of 25 live
+attempts per UTC day. It starts disabled and in dry run; live submission also needs `RADIUS_AUTO_APPLY_LIVE=1`.
 
 - **Never twice:** a per-job send receipt and `send_attempted` are committed under the authorise
   advisory lock `(85793011, 12)` before SMTP `DATA`, with no network I/O while the lock is held.
   Receipts have no profile key, and cleanup keeps receipted and reminded jobs. An error once
   `DATA` started leaves the row `uncertain` for the applicant.
+- **Websites:** the worker commits a receipt before starting its own `AutonomousApplySession`.
+  Each mutation rechecks the live gate, website opt-in, claim, eligibility and documents. The explicit
+  final-submit tool allows one attempt; new visible receipt confirmation is required for `sent`.
+  Crashes and ambiguous outcomes retain receipts and become `uncertain`. Private origin/email-scoped
+  account-password files survive restarts through the `radius_codex` volume. API Apply Prep sessions
+  retain their manual-submission guards.
 - **One rule set:** `check_eligibility()` serves planning, preparation and both pre-send
   re-checks (Journey, sheet, active company, score band, daily limit, sheet freshness).
+- **Batched digests:** `send_update_digest_once()` sends one batched email per `digest_interval_hours`
+  (default 12 h) to the verified own `RADIUS_AUTO_APPLY_NOTIFY_TO` address grouping applied,
+  failed/uncertain, needs-attention, and high-score (`>= manual_score`) updates, recording its
+  Message-ID so the inbox ignores it.
 - **Inbox:** strictly read-only IMAP (`EXAMINE`, `BODY.PEEK`). Each message is committed with its
   cursor advance. Automatic stage changes only for thread replies or standard DSNs of mail Radius
   sent, once per Message-ID (permanent effects log); everything else is a suggestion.

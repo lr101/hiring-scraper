@@ -1,7 +1,8 @@
 # Auto-apply
 
-Auto-apply sends email applications for well-matching jobs and reminds you about web-form jobs
-you need to finish yourself. It is opt-in: it starts **disabled** and in **dry run**. Settings live
+Auto-apply submits email and website applications for well-matching jobs, with a shared maximum
+of **25 live attempts per UTC day**. It is opt-in: it starts **disabled** and in **dry run**. Website
+automation has a separate opt-in for submission, account creation and required terms/privacy consent. Settings live
 under *Settings → Auto-apply*. Code: `app/auto_apply.py` (core), `app/auto_apply_api.py` (API),
 `app/auto_apply_worker.py` (service `auto-apply-worker`), `auto_apply_sheet.py` (sheet parsing).
 The read-only inbox is described in [auto-apply-inbox.md](auto-apply-inbox.md).
@@ -23,9 +24,10 @@ The read-only inbox is described in [auto-apply-inbox.md](auto-apply-inbox.md).
    and the worker leaves live rows untouched.
 4. **Sheet notes are never stored, logged or returned.** The parser drops every column it does not
    recognise, including `Notes / Salary`.
-5. **No browser automation.** A job whose only channel is a web form becomes `needs_manual` with
-   reason `form_ready` and an apply link ("Open to complete"), plus an email reminder to your own
-   address. Interactive Apply Prep on the job page is a separate, user-driven feature.
+5. **Website automation is separately authorised.** Without `form_automation`, website jobs become
+   `needs_manual` / `form_ready` ("Open to complete") plus an optional reminder. With it, live mode
+   uses a worker-owned Chromium session to complete and submit the application. Interactive Apply
+   Prep on a job page keeps its review-only guards.
 
 A false "needs manual" or "skipped" is always acceptable; a duplicate application is not.
 
@@ -36,8 +38,8 @@ Each worker cycle (back to back while there is work, every 10 s when idle):
 1. **Sheet import** when due (also while auto-apply is off).
 2. **Inbox poll** when switched on and due (every 5 minutes).
 3. **Reconcile:** `sending` rows older than 45 minutes become `uncertain`.
-4. When enabled: **plan**, **prepare**, **send** at most one email (30 s pause after a send),
-   and send one **reminder digest**.
+4. When enabled: **plan**, **prepare**, **submit** at most one email or website application (30 s pause after a submission),
+   and send a **batched update digest** when the digest interval (default 12 h) is due.
 
 ### Eligibility
 
@@ -45,7 +47,9 @@ Each worker cycle (back to back while there is work, every 10 s when idle):
 re-checks call it. A job must be active, unexpired, not on LinkedIn, freshly scored
 (current `score_version`, no pending rematch) and inside the score band. It must also pass the
 duplicate and activity rules above. For live email it also needs a fresh sheet and room under
-the daily limit.
+the daily limit. Autonomous websites pass the same sheet and daily-limit checks. Live `sending`,
+`sent` and `uncertain` attempts across both channels consume the shared budget; the maximum and
+default daily limit is 25. Existing lower configured limits are preserved during upgrade.
 
 Reasons that clear by themselves (`daily_limit_reached`, `sheet_stale`, `smtp_not_configured`,
 stale matches, active company blocks) defer a row. Any other reason skips it.
@@ -67,7 +71,7 @@ stale matches, active company blocks) defer a row. Any other reason skips it.
 The planner walks the score band (highest first) with a rotating cursor and keeps at most five
 rows in flight per mode. Each planned row records its channel, target, vacancy key and company
 keys. Preparation queues the normal AI document preparation in the job's language, waits for both
-PDFs to render and verify, then moves email rows to `ready` and form rows to `form_ready`.
+PDFs to render and verify, then moves email and opted-in website rows to `ready`; other form rows become `form_ready`.
 Hand-edited documents, or a missing base CV in that language, mean `needs_manual`. When ChatGPT is
 unavailable the row waits without using up an attempt.
 
@@ -92,8 +96,46 @@ Outcomes:
 * Success → `sent`, Journey stage `automated_application` (only over an untouched row) and one
   `applied` momentum event.
 
-Dry run builds the same message and stops: the row becomes `dry_run_done` and SMTP is never
-contacted.
+Dry run builds the same message and stops: the row becomes `dry_run_done` and SMTP is never contacted.
+
+### Completing a website (live)
+
+Enable **Website applications**, then **Allow automatic website submission, required account creation,
+and required terms / privacy consent** in Settings. Connect ChatGPT, enable auto-apply, select Live,
+and permit live submissions with `RADIUS_AUTO_APPLY_LIVE=1`. Select a daily limit up to 25.
+
+The worker rechecks eligibility and document freshness, then commits `sending`, `send_attempted`
+and vacancy-wide receipts **before opening the browser**, releasing its database lock before network
+work. The browser navigates to the ATS, fills supported fields from saved applicant facts, uploads
+the verified PDFs, creates/logs into necessary accounts and accepts application terms and privacy
+consent. Optional newsletters, talent pools and marketing are not authorised. Each browser mutation
+rechecks the live gate, website opt-in, claim, eligibility and documents.
+
+Account passwords are generated and reused per exact site origin and applicant email, stored in
+mode-0600 files in `RADIUS_AUTO_APPLY_ACCOUNTS_DIR`. Compose stores these in the persistent
+`radius_codex` volume; local development defaults to `RADIUS_CODEX_STATE_DIR/application-accounts`
+or `data/application-accounts`. Keep that directory private and backed up. Passwords are filled by
+the server without exposing them to the model, activity logs or API. An existing account with an
+unknown password is a blocker; the worker does not reset it.
+
+CAPTCHAs and anti-bot challenges (such as reCAPTCHA, hCaptcha, Cloudflare Turnstile, or Altcha) are
+never solved, clicked through, or bypassed automatically; the worker stops immediately and reports
+them as `needs_manual` blockers so you can complete them directly. Email verification, OTPs,
+unsupported forms and missing facts also require applicant input. Universal unattended completion on
+arbitrary employer sites is not guaranteed.
+
+Only `submit_application` can activate a recognised final-submit control. It permits one attempt,
+then refuses further mutations. `confirm_submission` requires new visible text explicitly confirming
+application receipt; registration success is not sufficient. Confirmed receipt moves the ledger to
+`sent` and Journey to `automated_application`. An unclear result, browser crash or timeout becomes
+`uncertain`, retains receipts and is never automatically retried. A known blocker before submission
+becomes `needs_manual` and retains its reservation and daily slot: some websites save application
+data on intermediate steps or uploads. The daily budget therefore counts started website attempts,
+including blocked ones. Only explicit `confirm_not_sent` resolution releases a reservation.
+
+Existing `form_ready` rows of the current mode are picked up when website automation is enabled.
+Other blocked or uncertain rows require resolution. Dry run records the intended website action
+as `dry_run_done` without opening a website, creating accounts, accepting terms or submitting.
 
 ### Resolving rows
 
@@ -104,14 +146,25 @@ contacted.
 * `skipped` with `confirm_not_sent: true` → deletes the row's receipts (reason `rearmed`), so the
   role may be planned again.
 
-### Reminders for web-form jobs
+### Batched update digests
 
-One digest (up to 20 jobs) goes to `RADIUS_AUTO_APPLY_NOTIFY_TO`, only while auto-apply is
-enabled and SMTP is configured; live mode is not required. The recipient must equal
-`RADIUS_APPLY_FROM`, an address in `RADIUS_APPLY_ADDRESS_ALIASES`, or your profile email;
-otherwise reminders stay off (log code `notify_to_not_owned`). Each job is reminded once
-(`auto_apply_notified_jobs`). A failed digest retries with backoff (5 attempts). A duplicate
-reminder after an ambiguous failure is acceptable. Digest Message-IDs are recorded so the inbox
+Batched job update emails go to `RADIUS_AUTO_APPLY_NOTIFY_TO` on a configurable schedule
+(`digest_interval_hours`, default **12 hours**, range 1–168 h) rather than sending one email per
+job. Digests run while auto-apply is enabled and SMTP is configured; live mode is not required.
+The recipient must equal `RADIUS_APPLY_FROM`, an address in `RADIUS_APPLY_ADDRESS_ALIASES`, or your
+profile email; otherwise digests stay off (log code `notify_to_not_owned`).
+
+Each batched email groups new updates since the previous digest into up to four sections:
+
+* **Applied** (`sent` email and website applications)
+* **Failed / Check status** (`failed` and `uncertain` rows)
+* **Needs your attention** (`needs_manual` rows, including `form_ready`, CAPTCHAs, verification codes, and hand-edited docs)
+* **High match scores** (open non-LinkedIn jobs at or above `manual_score` left for you to apply personally)
+
+Each ledger outcome is reported once, and each high-match or `form_ready` job is recorded in
+`auto_apply_notified_jobs` so it is not repeated. Failed digests retry with backoff (15 min worker
+cooldown, up to 5 attempts per row). `POST /api/v1/auto-apply/digest/send` triggers a batch on
+demand. Digest Message-IDs are recorded in `auto_apply_notifications` so the read-only inbox
 ignores them.
 
 ## Google Sheet of manual applications
@@ -142,11 +195,12 @@ last attempt, or is older than max(2 × interval, 6 h).
 
 | Variable | Purpose |
 |---|---|
-| `RADIUS_AUTO_APPLY_LIVE=1` | Server gate for live email. |
+| `RADIUS_AUTO_APPLY_LIVE=1` | Server gate for live email and website submission. |
+| `RADIUS_AUTO_APPLY_ACCOUNTS_DIR` | Private persistent account-password directory for website automation. |
 | `RADIUS_APPLY_SMTP_HOST`, `_PORT` (587), `_USER`, `_PASSWORD` or `_PASSWORD_FILE` | SMTP mailbox. |
 | `RADIUS_APPLY_FROM` | Sender address. |
 | `RADIUS_APPLY_ADDRESS_ALIASES` | Other addresses of yours (comma-separated). |
-| `RADIUS_AUTO_APPLY_NOTIFY_TO` | Reminder recipient (one of your own addresses). |
+| `RADIUS_AUTO_APPLY_NOTIFY_TO` | Batched job-update digest recipient (one of your own addresses). |
 | `AUTO_APPLY_POLL_SECONDS`, `AUTO_APPLY_SEND_PAUSE_SECONDS` | Worker pacing (10 s, 30 s). |
 
 Credentials and addresses come only from the environment. The API reports booleans only and never
