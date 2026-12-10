@@ -34,6 +34,7 @@ from sqlalchemy import and_, case, func, or_, select, text, update
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import dialect_insert, get_session
+from hiring_scraper.app.company_queries import company_jobs_clause as _company_jobs_clause
 from hiring_scraper.app.match_documents import USABLE_ANALYSIS_STATUSES
 from hiring_scraper.app.models import (
     Company, ConfiguredLocation, DiscoveryJob, DiscoveryJobCompany,
@@ -492,19 +493,6 @@ def _company_json(company: Company, distance_m: float, active_job_count: int | N
             "feed_count": len(company.feeds),
             "active_job_count": active_job_count if active_job_count is not None else
             sum(feed.job_count or 0 for feed in company.feeds)}
-
-
-def _company_jobs_clause(company_ids: list[int], feed_ids: list[int], *, employer_only: bool = False):
-    """Filter indexed job columns after resolving the small set of company feeds.
-
-    An OR across jobs and feeds makes even a small employer lookup scan jobs.
-    Company cards count a board posting under its attributed employer only;
-    board details still show everything sourced from that board's own feeds.
-    """
-    feed_jobs = Job.feed_id.in_(feed_ids)
-    if employer_only:
-        feed_jobs = and_(feed_jobs, Job.employer_company_id.is_(None))
-    return or_(Job.employer_company_id.in_(company_ids), feed_jobs)
 
 
 def _unique_active_job_counts(session: Session, company_ids: list[int]) -> dict[int, int]:
