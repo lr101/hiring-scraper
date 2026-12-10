@@ -180,6 +180,49 @@ class BrowserGuard(unittest.TestCase):
         self.assertEqual(SUBMISSIONS, [])
         self.assertTrue(any(e['kind'] == 'guard' for e in self.session.snapshot()['log']))
 
+    def test_finish_reports_visible_invalid_fields_even_when_model_says_complete(self):
+        page = self.tool('observe')
+        self.tool('fill', ref=self.ref(page, 'E-Mail'), value='invalid-email')
+        self.tool('finish', summary='Everything is filled.', needs_user=['Check the draft wording.'])
+        notes = '\n'.join(self.session.snapshot()['needs_user'])
+        for label in ('Anrede', 'Vorname', 'Nachname', 'E-Mail'):
+            self.assertIn(label, notes)
+        self.assertIn('Check the draft wording.', notes)
+        # Optional blanks and fields on a later, hidden step are not current blockers.
+        self.assertNotIn('Telefonnummer', notes)
+        self.assertNotIn('Gehaltsvorstellung', notes)
+        self.assertEqual(self.session.call(self.session.page.input_value('input[name=email]')), 'invalid-email')
+        self.assertEqual(SUBMISSIONS, [])
+
+    def test_finish_checks_custom_required_fields_without_changing_consent(self):
+        self.session.call(self.session.page.set_content('''<form>
+          <label>Valid email<input type="email" value="mara@example.org" required></label>
+          <label>Optional invalid email<input type="email" value="bad"></label>
+          <label>Disabled field<input required disabled></label>
+          <label>Hidden field<input type="hidden" required></label>
+          <label>Read only field<input required readonly></label>
+          <label>Required custom input<input aria-required="true"></label>
+          <div role="textbox" contenteditable="true" aria-label="Required answer" aria-required="true"></div>
+          <div role="checkbox" aria-label="Privacy consent" aria-required="true" aria-checked="false">Privacy consent</div>
+        </form>'''))
+        self.tool('finish', summary='Ready for review.', needs_user=[])
+        notes = '\n'.join(self.session.snapshot()['needs_user'])
+        for label in ('Optional invalid email', 'Required custom input', 'Required answer', 'Privacy consent'):
+            self.assertIn(label, notes)
+        for label in ('Valid email', 'Disabled field', 'Hidden field', 'Read only field'):
+            self.assertNotIn(label, notes)
+        self.assertEqual(self.session.call(self.session.page.get_attribute('[role=checkbox]', 'aria-checked')), 'false')
+        self.assertEqual(SUBMISSIONS, [])
+
+    def test_finish_leaves_valid_fields_and_optional_blanks_alone(self):
+        page = self.tool('observe')
+        self.tool('select_option', ref=self.ref(page, 'Anrede'), option='Frau')
+        for label, value in (('Vorname', 'Mara'), ('Nachname', 'Feldmann'), ('E-Mail', 'mara@example.org')):
+            self.tool('fill', ref=self.ref(page, label), value=value)
+        self.tool('finish', summary='Filled the current step.', needs_user=[])
+        self.assertEqual(self.session.snapshot()['needs_user'], [])
+        self.assertEqual(SUBMISSIONS, [])
+
     def test_tools_browse_the_site_to_reach_the_form(self):
         base = f'http://127.0.0.1:{self.server.server_port}'
         self.assertEqual(self.tool('navigate', url=f'{base}/posting.html')['url'], f'{base}/posting.html')

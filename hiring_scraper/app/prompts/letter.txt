@@ -1,5 +1,19 @@
-Task: write a focused, one-page cover letter tailored to this posting's core duties. The
-application fills in sender, recipient, date, salutation, sign-off, and signature.
+Act as a senior recruitment consultant with 15+ years of experience in the posting's sector.
+Write a focused, one-page cover letter that explains why this applicant's verified experience
+matters for THIS employer's core work. The application fills in sender, recipient, date,
+salutation, sign-off, and signature.
+
+Select the argument before writing
+- Analyse all supplied JOB content and TARGETS. Identify the two most important duties and the
+  qualifications that actually support them. Separate employer context from applicant requirements
+  and benefits; do not turn a company tool or benefit into an applicant achievement.
+- Rank the evidence by direct relevance, not recency, prestige or the largest number. Check ALL
+  EXAMPLE SLOTS, including standalone study projects and certifications near the end of the CV.
+  For a technical training role, a project teaching the relevant engineering tools may be stronger
+  than a recent web-design project. Select evidence that covers the role's distinct needs.
+- Form one clear argument: a specific reason to join this employer, two complementary examples
+  showing capability, and the practical contribution those examples support. Use a directly
+  relevant credential in the opening when available, rather than a generic list of strengths.
 
 Output contract
 - `motivation` (`text` + `sources`): open with specific interest in this company and a named core
@@ -11,6 +25,11 @@ Output contract
   write 3–4 linked sentences (`sentences`), each citing one allowed `source` that verifies it (use
   `job` for role or future statements, `profile:language_levels` when integrating a required
   language level).
+- Standalone list items have their own EXAMPLE SLOTS with a section title and no employer.
+  Each is a separate project or credential, not an employment record. Use its own `anchor` and
+  source only; never borrow facts from a different item. Explicitly identify study work as academic
+  when the source section or text says so. A project partner is not automatically an employer.
+  A short credential can support `motivation` or `fit`; do not pad it into a whole example paragraph.
 - `fit` (`text` + `sources`, or `null`): use only for a distinct brief closing argument (such as a
   required verified language level or international context from an unused entry, or a focused
   future contribution); otherwise return `null`. Keep total body paragraphs (`motivation` +
@@ -33,6 +52,37 @@ Writing principles
 - In each evidence paragraph, focus on 1–2 strong verified actions and a documented outcome
   (quantified where supported), and end by making clear what that experience means for the target
   role's duty. State study projects explicitly as academic context.
+- Make the evidence concrete: the problem or task, the applicant's own action and method, then
+  the verified result or deliverable. Use exact source metrics and currency; without a metric,
+  use a supported qualitative contribution. Preserve collaborators and ownership without upgrading
+  assistance to leadership. Do not invent savings, proficiency, motivations or future results.
+- Connect the examples to the employer naturally. One specific transfer of experience is stronger
+  than ending every paragraph with "In Ihren … möchte ich …". Include a distinct relevant example
+  or a concise outcome instead of repeatedly promising to apply the same approach.
+- Mirror the posting's terminology only where supported. When experience is transferable rather
+  than with the employer's exact platform, name the tool actually used and explain the relevant
+  method; never imply experience with an unsupported product or claim a guaranteed learning speed.
+- Integrate keywords through actions and outcomes, not a catalogue of capitalised names. The
+  opening should explain the fit without stacking the employer name, product suite, certification
+  and several acronyms into consecutive sentences. Name the relevant tool in the example that
+  demonstrates it, then use natural references such as "die Modellierung" or "die Schulungen".
+  In the opening use at most one all-capital abbreviation, apart from a necessary company name.
+  Do not list the employer's exact platforms there when the applicant has no evidenced experience
+  with them; describe the employer's work and the applicant's relevant capability instead.
+- Use normal prose capitalization, including German noun capitalization; never use ALL CAPS for
+  emphasis or mechanically copy the advert's uppercase styling. In running text prefer a company's
+  normal name styling (for example "Schwindt Digital") and readable brand styling ("SolidWorks").
+  Preserve genuine acronyms and identifiers such as CAD, CSWA, CATIA or 3DEXPERIENCE when needed;
+  do not lowercase or expand them incorrectly. Introduce a necessary abbreviation once and avoid
+  repeating the full credential or platform list. Omit irrelevant acronyms rather than inventing
+  substitutes or stuffing keywords into the prose.
+  In running text a concise reference such as "meine SolidWorks-Zertifizierung (CSWA)" is clearer
+  than repeating "Certified SOLIDWORKS Associate"; use such wording only when that exact credential
+  is evidenced. The CV can retain its full formal certificate title.
+- Use a warm, confident professional tone: direct sentences, natural German or English, evidence
+  instead of superlatives, and no generic praise of the company or repeated CV summary. Keep named
+  tools, credentials and important technical terms accurate. Return only the specified JSON, without
+  a score, rationale, keyword audit, Markdown or extra fields.
 - Vary sentence openings, verbs, and paragraph endings naturally; avoid repeating the same closing
   bridge formula across paragraphs.
 - English: spell out all contractions (e.g. "I have", "do not"). German: keep formal Sie-Form

@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.16'
+PIPELINE_VERSION = 'application-documents-v2.18'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -126,7 +126,7 @@ class _AddedBullet(_Text):
 
 class _Gap(_Response):
     term: str
-    need: Literal['must', 'nice']
+    need: Literal['must', 'nice', 'context']
 
 
 class _Skills(_Response):
@@ -138,6 +138,7 @@ class _CvSlots(_Response):
     headline: _SourcedText
     skills: list[_Skills]
     gaps: list[_Gap] = Field(default_factory=list)
+    keywords: list[str] = Field(default_factory=list)
 
 
 class _Paragraph(_SourcedText):
@@ -529,6 +530,21 @@ def cv_format(base: CvDocument) -> dict:
     }
 
 
+def _standalone_evidence(base: CvDocument, evidence: dict[str, str]) -> list[dict]:
+    """Keep standalone project, skill and credential facts identifiable by their section."""
+    items = []
+    for section in base.sections:
+        if section.kind == 'profile':
+            continue
+        visible = (unit for unit in section.units if not unit.hidden and unit_full_text(unit))
+        for index, _ in enumerate(visible, 1):
+            source = f'cv:{section.id}:u{index}'
+            if source in evidence:
+                items.append({'section_id': section.id, 'section_title': section.title,
+                              'kind': section.kind, 'source': source, 'text': evidence[source]})
+    return items
+
+
 def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tuple[list[dict], type[_CvSlots], dict[str, dict[str, tuple[str, Unit]]]]:
     """Build per-entry bullet slots (keep, rewrite, drop, add) and source-cited profile sentences."""
     if evidence is None:
@@ -537,6 +553,9 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
     profile_sources.update(source for source in evidence if source.startswith('skill:'))
     general_sources = profile_sources.intersection(evidence)
     profile_scopes = [general_sources] if general_sources else []
+    # Each standalone project or credential remains its own scope, so a sentence cannot
+    # combine unrelated projects or attribute a study achievement to an employer.
+    profile_scopes.extend(general_sources | {item['source']} for item in _standalone_evidence(base, evidence))
     # Profile facts a bullet may cite next to its own base bullet (the prompt limits them to
     # facts about the same role; grounding checks the result).
     bullet_support = sorted(source for source in evidence if source.startswith(('skill:', 'evidence:'))
@@ -865,10 +884,16 @@ def _gap_findings(gaps: list[dict], doc: CvDocument) -> list[Finding]:
         if not term or term.casefold() in seen or term.casefold() in text:
             continue
         seen.add(term.casefold())
-        need = 'a must-have' if gap.get('need') == 'must' else 'a nice-to-have'
+        if gap.get('need') == 'context':
+            message = (f'The posting mentions “{term}” in its role or company context, '
+                       'but your CV and profile show no evidence of it. '
+                       'It is not listed as an explicit applicant requirement.')
+        else:
+            need = 'a must-have' if gap.get('need') == 'must' else 'a nice-to-have'
+            message = f'The posting lists “{term}” as {need}, but your CV and profile show no evidence of it.'
         findings.append(_finding(
             'cv', 'review_coverage',
-            f'The posting lists “{term}” as {need}, but your CV and profile show no evidence of it.',
+            message,
             suggestion='Add it only if it is true: mention it in a bullet, and add it to your profile '
                        'so future applications can use it.',
         ))
@@ -877,7 +902,7 @@ def _gap_findings(gaps: list[dict], doc: CvDocument) -> list[Finding]:
 
 def keyword_coverage(output: dict, doc: CvDocument) -> dict:
     """Posting terms the model says it used, split by whether the CV text really contains them."""
-    used: list[str] = []
+    used = [str(term) for term in output.get('keywords') or [] if str(term).strip()]
     for entry in (output.get('entries') or {}).values():
         for choice in [*(entry.get('bullets') or {}).values(), *(entry.get('added') or [])]:
             used.extend(str(term) for term in choice.get('keywords') or [] if str(term).strip())
@@ -1378,6 +1403,18 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
                 if len(group['entries']) == 1:
                     group['supplemental'][source] = fact
 
+    # Unmarked project and certification lists are not employment entries. Give each
+    # visible item its own example slot, retaining the section context without inventing
+    # an employer relationship or allowing another project's facts into its sentences.
+    for item in _standalone_evidence(base, evidence):
+        if item['kind'] != 'list':
+            continue
+        source = item['source']
+        groups[source] = {'entries': {item['section_id']: {
+            'organization': '', 'title': item['section_title'], 'location': '',
+            'role': 'bring', 'facts': {source: item['text']},
+        }}, 'supplemental': {}}
+
     lang_sources = ('profile:language_levels',) if 'profile:language_levels' in evidence else ()
     all_sources: list[str] = []
     fields = {}
@@ -1807,7 +1844,7 @@ def prepare_documents(
         skills = [{'section_id': s.id, 'title': s.title, 'units': [u.model_dump() for u in s.units]}
                   for s in base.sections if s.kind == 'skills']
         prompt = _prompt('cv', inp, evidence, targets=posting_targets(inp), format=cv_format(base),
-                         entries=entries, skills=skills)
+                         entries=entries, skills=skills, summary_evidence=_standalone_evidence(base, evidence))
         last_render = None
 
         def accept_cv(output: dict):
@@ -1872,7 +1909,7 @@ def prepare_documents(
     else:
         groups, response = _letter_contract(base, evidence)
         language_evidence = {key: evidence[key] for key in ('profile:language_levels',) if key in evidence}
-        prompt = _prompt('letter', inp, language_evidence, example_slots=groups)
+        prompt = _prompt('letter', inp, language_evidence, targets=posting_targets(inp), example_slots=groups)
         letter_outcome = _generate(
             generate, prompt, response,
             lambda output: accept_grounded(
