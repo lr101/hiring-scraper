@@ -32,6 +32,7 @@ no historical releases have been reconstructed.
 
 ### Fixed
 
+- Auto-apply notices recovered CV and letter PDFs during retry backoff instead of leaving them in Preparing. Render failures show their specific cause, and waiting PDF checks do not delay due preparations.
 - Profile matching no longer stalls on HTTP 422 when embedding longer profile text. The matching client and embedding service now share the same 2,400-character section limit, preserving the profile's career context.
 
 - Career discovery fits a small host again (see `docs/operations-slow-disk.md`):
