@@ -19,7 +19,6 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from hiring_scraper.app.companion import router as companion_router
 from hiring_scraper.app.application_documents_v2 import router as application_documents_v2_router
 from hiring_scraper.app.application_generation import router as application_generation_router
 from hiring_scraper.app.apply_sessions import router as apply_sessions_router
@@ -530,7 +529,6 @@ app.add_middleware(CORSMiddleware, allow_origins=cors_origins,
 
 
 app.include_router(profiles_router)
-app.include_router(companion_router)
 app.include_router(application_documents_v2_router)
 app.include_router(application_generation_router)
 app.include_router(apply_sessions_router)
@@ -1642,7 +1640,7 @@ def create_managed_feed(request: ManagedFeedCreate,
         if not company.domain and company.domain_match_method != "manual":
             company.domain = company_domain(website_url)
     if track_company:
-        if company.source == "extension_job" and company.category == "job_posting":
+        if company.category == "job_posting":
             company.crawl_paused = False
             company.category = "manual_company"
         if company.category == "job_board_source" and website_url:

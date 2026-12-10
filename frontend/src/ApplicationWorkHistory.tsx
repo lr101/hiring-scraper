@@ -7,7 +7,7 @@ export default function ApplicationWorkHistory({ entries, onChange }: {
   const update = (index: number, patch: Partial<ApplicationExperience>) =>
     onChange(entries.map((entry, position) => position === index ? { ...entry, ...patch } : entry))
   return <fieldset className="profile-section"><legend>Application work history</legend>
-    <p className="muted">Set this up once for the application companion. Add your most recent role first. Use known years or months; a CV is not required.</p>
+    <p className="muted">Set this up once for your applications. Add your most recent role first. Use known years or months; a CV is not required.</p>
     {entries.map((entry, index) => <fieldset className="profile-section" key={entry.id}>
       <legend>Work experience {index + 1}</legend>
       {([['company', 'Company'], ['title', 'Job title'], ['location', 'Location']] as const).map(([key, label]) =>

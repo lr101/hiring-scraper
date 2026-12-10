@@ -1,15 +1,13 @@
 """Browsing capture attaches sources to a company without expanding profile scope."""
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from tempfile import TemporaryDirectory
 from threading import Barrier
 
 from sqlalchemy import event, func, select
 from sqlalchemy.orm import Session
 
 from hiring_scraper.app import api
-from hiring_scraper.app.companion import SaveJobRequest, save_companion_job
-from hiring_scraper.app.models import Base, Company, Job, JobApplication, JobFeed, UserProfile
+from hiring_scraper.app.models import Base, Company, JobFeed
 from tests import pg
 
 
@@ -107,97 +105,39 @@ class CompanySourceCaptureTests(unittest.TestCase):
         self.assertEqual(company.domain, 'acme.example')
         self.assertIsNotNone(company.next_discovery_at)
 
-    def test_single_job_reuses_company_and_links_the_profile(self):
-        company = self.company(domain='acme.example')
-        profile = UserProfile(name='Developer')
-        self.session.add(profile)
-        self.session.commit()
-        request = SaveJobRequest(profile_id=profile.id,
-                                 url='https://careers.acme.example/jobs/42', title='Engineer')
-        result = save_companion_job(request, self.session)
-        self.assertEqual(self.count(Company), 1)
-        feed = self.session.scalar(select(JobFeed))
-        self.assertEqual(feed.company_id, company.id)
-        self.assertFalse(feed.enabled)
-        self.assertEqual(api.list_feeds(self.session)['total'], 0)
-        application = self.session.scalar(select(JobApplication))
-        self.assertEqual(application.profile_id, profile.id)
-        self.assertEqual(application.status, 'new')
-        application.status = 'interview'
-        self.session.commit()
-        repeated = save_companion_job(request, self.session)
-        self.assertTrue(repeated['already_added'])
-        self.assertEqual(repeated['status'], 'interview')
-        self.assertEqual(result['job']['id'], repeated['job']['id'])
-        self.assertEqual(self.count(JobApplication), 1)
-
-    def test_single_ats_job_can_use_employer_website(self):
-        company = self.company(domain='acme.example')
-        profile = UserProfile(name='Developer')
-        self.session.add(profile)
-        self.session.commit()
-        save_companion_job(SaveJobRequest(profile_id=profile.id,
-            url='https://jobs.lever.co/acme/42', title='Engineer',
-            website_url='https://acme.example/'), self.session)
-        self.assertEqual(self.session.scalar(select(JobFeed)).company_id, company.id)
-        self.assertEqual(self.count(Company), 1)
-
-    def test_company_first_saved_as_single_job_can_later_be_tracked(self):
-        profile = UserProfile(name='Developer')
-        self.session.add(profile)
-        self.session.commit()
-        save_companion_job(SaveJobRequest(profile_id=profile.id,
-            url='https://acme.example/jobs/42', title='Engineer'), self.session)
+    def test_individually_saved_company_can_later_be_tracked(self):
+        company = self.company(domain='acme.example', website_url='https://acme.example/',
+                               category='job_posting', crawl_paused=True)
         result = self.feed('https://acme.example/jobs')
+        self.assertEqual(result['company_id'], company.id)
         self.assertEqual(self.count(Company), 1)
-        self.assertFalse(self.session.get(Company, result['company_id']).crawl_paused)
-        self.assertEqual(self.count(JobApplication), 1)
-        company = self.session.get(Company, result['company_id'])
+        self.assertEqual(company.category, 'manual_company')
+        self.assertFalse(company.crawl_paused)
         company.crawl_paused = True
         self.session.commit()
         self.feed('https://acme.example/jobs')
         self.assertTrue(company.crawl_paused, 'A later deliberate pause must be preserved')
 
-    def test_overlapping_captures_reuse_company_feed_job_and_application(self):
-        for kind in ('feed', 'job'):
-            with self.subTest(kind=kind), TemporaryDirectory() as directory:
-                engine = pg.engine(self)
-                Base.metadata.create_all(engine)
-                with Session(engine) as session:
-                    profile = UserProfile(name='Developer')
-                    session.add(profile)
-                    session.commit()
-                    profile_id = profile.id
-                barrier = Barrier(2)
+    def test_overlapping_captures_reuse_company_and_feed(self):
+        barrier = Barrier(2)
 
-                def overlap_company_inserts(connection, cursor, statement, parameters, context, executemany):
-                    if statement.lower().startswith('insert into companies '):
-                        barrier.wait(timeout=5)
+        def overlap_company_inserts(connection, cursor, statement, parameters, context, executemany):
+            if statement.lower().startswith('insert into companies '):
+                barrier.wait(timeout=5)
 
-                event.listen(engine, 'before_cursor_execute', overlap_company_inserts)
+        event.listen(self.engine, 'before_cursor_execute', overlap_company_inserts)
 
-                def capture():
-                    with Session(engine, autoflush=False) as session:
-                        if kind == 'feed':
-                            return api.create_managed_feed(api.ManagedFeedCreate(
-                                feed_url='https://acme.example/jobs', track_company=True), session)
-                        return save_companion_job(SaveJobRequest(profile_id=profile_id,
-                            url='https://acme.example/jobs/42', title='Engineer'), session)
+        def capture():
+            with Session(self.engine, autoflush=False) as session:
+                return api.create_managed_feed(api.ManagedFeedCreate(
+                    feed_url='https://acme.example/jobs', track_company=True), session)
 
-                try:
-                    with ThreadPoolExecutor(max_workers=2) as executor:
-                        futures = [executor.submit(capture) for _ in range(2)]
-                        results = [future.result(timeout=15) for future in futures]
-                    with Session(engine) as session:
-                        self.assertEqual(session.scalar(select(func.count()).select_from(Company)), 1)
-                        self.assertEqual(session.scalar(select(func.count()).select_from(JobFeed)), 1)
-                        if kind == 'feed':
-                            self.assertEqual(sum(result['already_tracked'] for result in results), 1)
-                        else:
-                            self.assertEqual(sum(result['created'] for result in results), 1)
-                            self.assertEqual(sum(result['already_added'] for result in results), 1)
-                            self.assertEqual(session.scalar(select(func.count()).select_from(Job)), 1)
-                            self.assertEqual(session.scalar(select(func.count()).select_from(JobApplication)), 1)
-                            self.assertEqual(session.scalar(select(JobFeed.job_count)), 1)
-                finally:
-                    engine.dispose()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(capture) for _ in range(2)]
+                results = [future.result(timeout=15) for future in futures]
+            self.assertEqual(self.count(Company), 1)
+            self.assertEqual(self.count(JobFeed), 1)
+            self.assertEqual(sum(result['already_tracked'] for result in results), 1)
+        finally:
+            event.remove(self.engine, 'before_cursor_execute', overlap_company_inserts)

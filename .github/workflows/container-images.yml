@@ -66,7 +66,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-  extension-browser:
+  application-browser:
     name: Radius browser (${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -75,7 +75,7 @@ jobs:
       matrix:
         shard: [1, 2]
     concurrency:
-      group: extension-${{ matrix.shard }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+      group: browser-${{ matrix.shard }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     permissions:
       contents: read
@@ -174,9 +174,9 @@ jobs:
       - name: Build production frontend
         run: npm --prefix frontend run build
 
-      - name: Test shipped extension and production CV flow in Chromium
+      - name: Test production application flow in Chromium
         env:
-          RADIUS_EXTENSION_BROWSER_TESTS: '1'
+          RADIUS_BROWSER_TESTS: '1'
           RADIUS_BROWSER_TRACE_DIR: .ci-results/browser-traces
         run: >-
           uv run python scripts/ci/test_shard.py
@@ -206,34 +206,21 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Build installable ZIP and checksum
-        if: matrix.shard == 1
-        run: uv run python scripts/build_extension.py
-
-      - name: Upload installable Chrome package
-        if: matrix.shard == 1
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: radius-application-companion
-          path: dist/extension/*
-          if-no-files-found: error
-          retention-days: 30
-
-  extension:
-    name: Radius extension
-    needs: extension-browser
+  browser:
+    name: Radius browser
+    needs: application-browser
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require both browser shards
         env:
-          RESULT: ${{ needs.extension-browser.result }}
+          RESULT: ${{ needs.application-browser.result }}
         run: test "$RESULT" = success
 
   publish:
     name: Publish container images
-    needs: [checks, extension]
+    needs: [checks, browser]
     if: >-
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -323,7 +310,7 @@ jobs:
 
   release:
     name: Create GitHub Release
-    needs: [checks, extension, publish]
+    needs: [checks, browser, publish]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -337,12 +324,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Download tested Chrome package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: radius-application-companion
-          path: dist/extension
 
       - name: Extract curated release notes
         env:
@@ -365,10 +346,3 @@ jobs:
             gh release create "$RELEASE_TAG" --verify-tag \
               --title "Radius $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
-
-      - name: Attach tested Chrome package and checksum
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release upload "$RELEASE_TAG" dist/extension/radius-application-companion.zip dist/extension/radius-application-companion.zip.sha256 --clobber

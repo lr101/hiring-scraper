@@ -76,11 +76,9 @@ flowchart LR
   which `scripts/dev/migrate.py` and the test harness apply too). Write sites declare source changes through
   `source_changes.py`, which invalidates caches, queues rematching and publishes search generations. Routers live beside their domain: `journey.py`
   (stages, Journey list, momentum), `focus.py` (Today's focus), `profiles.py`,
-  `companion.py`, `application_documents_v2.py`, `apply_sessions.py` (live Codex form filling), `auto_apply_api.py` (auto-apply settings, sheet import and ledger); `api.py` keeps search, companies,
+  `application_documents_v2.py`, `apply_sessions.py` (live Codex form filling), `auto_apply_api.py` (auto-apply settings, sheet import and ledger); `api.py` keeps search, companies,
   feeds and discovery.
 - `frontend/` — React + TypeScript + Vite single-page app.
-- `extensions/application-companion/` — Chrome extension that fills application
-  forms from a saved profile. It never submits a form.
 - `runtime/codex/` — pinned Codex CLI bundled for ChatGPT subscription access.
 - `fixtures/` — sanitized data for the seed command, CI smoke test and manual demos.
 
@@ -88,7 +86,7 @@ flowchart LR
 
 The applicant confirms the imported base CV in the chosen language. The profile
 stores the structured source in `ProfileCV.variants[language].document` alongside
-marked text for the matcher and companion. The editor and bundled Vite
+marked text for matching and application preparation. The editor and bundled Vite
 `print.html` entry use the same React document views. The editor includes an
 inline review panel that steps through AI changes with word diffs, versioned
 source citations and unit findings, saving acceptance in the document JSON while
@@ -116,8 +114,7 @@ render failures retry after 15 and 60 seconds. Applicants can retry an exhausted
 export from the editor.
 
 Removing the base CV clears the profile's inference tasks and document versions,
-including each version's render task and cached PDF by cascade. The companion
-fills saved profile facts and can capture employer form questions. See the
+including each version's render task and cached PDF by cascade. See the
 [application preparation guide](application-preparation.md).
 
 ### Apply sessions
@@ -401,9 +398,9 @@ empties every table before each test. `pg.isolated_engine()` gives migration and
 tests a private schema; `pg.run_workers()`, `pg.list_jobs()` and `pg.list_applications()`
 drain the worker queues the way production does before a test reads results. Run the
 suite with `scripts/dev/postgres-sandbox.sh` (a throwaway local cluster),
-`scripts/ci/postgres-local.sh` (an existing local test server) or `scripts/ci/run.sh`. The extension and application browser suite in
-`tests/application_companion/` needs `RADIUS_EXTENSION_BROWSER_TESTS=1` and runs as two
-CI shards. Node checks for the frontend and extension are listed in `scripts/ci/check.sh`.
+`scripts/ci/postgres-local.sh` (an existing local test server) or `scripts/ci/run.sh`. The application browser suite in
+`tests/browser/` needs `RADIUS_BROWSER_TESTS=1` and runs as two
+CI shards. Node checks for the frontend are listed in `scripts/ci/check.sh`.
 The `tests/frontend_*_browser.py` scripts are manual end-to-end checks against an isolated
 preview started with `scripts/dev/preview.sh`; they read the preview URLs from
 `APPLICATION_TEST_WEB_URL` and `APPLICATION_TEST_API_URL`. `tests/test_postgres_*.py`

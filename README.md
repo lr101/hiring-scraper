@@ -88,7 +88,7 @@ when you choose to pursue it; you can also move it to Not interested later.
 Update stages from the job details or application overview.
 **In GOD's hand** is an alternative to Interested for overqualified roles and can
 be selected from New or Interested. **Automated application** runs alongside
-Waiting for reply for applications sent using browser-plugin autofill. Both sent
+Waiting for reply for applications sent using AI browser assistance. Both sent
 stages count toward application momentum; filling a form alone does not.
 Statuses are saved per profile and remain visible after a source posting closes
 or expires.
@@ -358,7 +358,6 @@ website request budget is exhausted.
 - [CV formatting prompt](docs/cv-formatting-prompt.md)
 - [Matching strategy](docs/matching-strategy-review.md)
 - [German job-source candidates](docs/job-source-candidates.md)
-- [Chrome application companion](extensions/application-companion/README.md)
 - [Demo application profile](fixtures/demo-application/README.md)
 - [CI and release guide](docs/ci.md)
 - [Changelog](CHANGELOG.md)
@@ -378,17 +377,9 @@ its respective licenses and attribution requirements.
 
 The Karlsruhe seed fixture includes OpenStreetMap-derived data. See [OpenStreetMap attribution and license](https://www.openstreetmap.org/copyright); other source data retains its respective rights.
 
-## Chrome application companion
+## German and English application profiles
 
-In **Settings → Application companion**, download the extension ZIP and load its
-`extension/` folder unpacked in Chrome. Connect the extension to Radius and select
-your profile. Use **Prepare documents** to open the Radius editor for a job.
-The companion can capture employer form questions and fill saved profile facts
-when you choose to fill. Attach PDFs downloaded from Radius on the employer's form.
-
-### German and English application profiles
-
-The profile editor and companion offer **English** and **Deutsch** tabs for base CVs,
+The profile editor offers **English** and **Deutsch** tabs for base CVs,
 summaries, writing instructions, career evidence, writing samples, goals, skill and
 qualification wording, and common application wording. Each version is saved
 independently; switching tabs preserves unsaved edits. Existing profile text is
@@ -398,4 +389,3 @@ Missing German text stays blank rather than silently borrowing English prose.
 Contact details, salary amounts and currency, availability dates, weekly hours,
 work permissions, search area and board settings are shared outside the tabs.
 Application preparation uses the selected base CV and matching profile language.
-Connected companion saves and syncs preserve both language versions.

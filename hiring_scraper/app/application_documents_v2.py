@@ -547,16 +547,11 @@ def start_preparation(profile_id: int, request: PrepareRequest, session: Session
 
 
 @router.get('/{profile_id}/application-documents/task')
-def preparation_task(profile_id: int, job_id: int, summary: bool = False,
+def preparation_task(profile_id: int, job_id: int,
                      session: Session = Depends(get_session)):
     require_profile(profile_id, session)
     record = queue.status(session, profile_id, job_id)
-    if summary:
-        task = ({key: record.get(key) for key in ('kind', 'state', 'stage', 'error')}
-                if record and record.get('kind') == 'prepare' else None)
-    else:
-        task = public_task(record)
-    return _json({'task': task})
+    return _json({'task': public_task(record)})
 
 
 @router.post('/{profile_id}/application-documents/task/cancel')

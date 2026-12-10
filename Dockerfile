@@ -7,9 +7,6 @@ RUN node export-runtime.mjs /codex-runtime
 
 FROM node:26-alpine@sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94 AS frontend-build
 WORKDIR /frontend
-RUN apk add --no-cache python3
-COPY scripts/build_extension.py /scripts/build_extension.py
-COPY extensions/application-companion /extensions/application-companion
 COPY frontend/package.json frontend/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 COPY frontend/ ./

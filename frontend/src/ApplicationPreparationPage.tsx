@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import SiteHeader from './SiteHeader'
 import ChatGPTConnection from './ChatGPTConnection'
 import { ApplyPrepSkeleton, SkeletonBlock, SkeletonLine } from './Skeleton'
-import { selectCVLanguage } from '../../extensions/application-companion/tex-cv.js'
+import { selectCVLanguage } from './cv-language.js'
 import { DocumentEditor } from './documents/DocumentEditor'
 import type { CvDocument, Finding } from './documents/types'
 import { findUnitById, updateUnitText } from './documents/editing'
@@ -11,7 +11,6 @@ import {
   preparationStages, taskErrorMessage,
 } from './applicationDocuments'
 import type { DocumentKind, Documents, Language, Mode, Revision, Structure, Task, Version } from './applicationDocuments'
-import { readApplicationForm } from './applicationForm'
 import { useApplicationDraft } from './useApplicationDraft'
 import ApplySessionPanel from './ApplySessionPanel'
 import type { Profile } from './profile'
@@ -111,7 +110,6 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
   const [selectedKind, setSelectedKind] = useState<DocumentKind>()
   const [versionsOpen, setVersionsOpen] = useState(false)
   const [dismissedOutput, setDismissedOutput] = useState<string[]>([])
-  const [form, setForm] = useState(() => readApplicationForm(job.id, profile.id!))
   const [connected, setConnected] = useState(false)
   const closed = job.expired || job.is_active === false
   const postingUrl = applicationPostingURL(job.url)
@@ -136,20 +134,6 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
     }).catch(reason => { if (!controller.signal.aborted) setBaseError(message(reason)) })
     return () => controller.abort()
   }, [structureUrl, baseReload])
-
-  useEffect(() => {
-    const update = () => {
-      const next = readApplicationForm(job.id, profile.id!)
-      setForm(current => current?.form_id === next?.form_id ? current : next)
-    }
-    document.addEventListener('radius-form-updated', update)
-    window.addEventListener('storage', update)
-    update()
-    return () => {
-      document.removeEventListener('radius-form-updated', update)
-      window.removeEventListener('storage', update)
-    }
-  }, [job.id, profile.id])
 
   const receiveCV = cv.receive
   const receiveLetter = letter.receive
@@ -288,7 +272,6 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
           Discard local edits and reload base CV
         </button>}
       </details>}
-    {!!form?.fields.length && <p className="finish-help">{form.fields.length} questions captured by the application companion. Open the employer form to review them.</p>}
     <div className="preparation-actions">
       <button type="button" className="primary-button" disabled={!canPrepare} onClick={prepare}>
         {busy && !active ? 'Starting…' : retryPrepare && retryMatchesControls ? (task?.failed_stage === 'review' ? 'Retry review' : 'Retry preparation') : hasDocuments ? 'Regenerate documents' : 'Prepare documents'}
