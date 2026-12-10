@@ -4,7 +4,7 @@ import { SettingsTileSkeleton } from './Skeleton'
 
 export type ProgressCounts = {
   done: number; queued: number; retrying: number; failed?: number; skipped?: number; last_hour: number
-  last_day?: number; out_of_reach?: number
+  last_day?: number; out_of_reach?: number; awaiting_prerank?: number
 }
 export type AnalysisProgressData = { postings: ProgressCounts; matches: ProgressCounts; checked_at: string }
 
@@ -18,13 +18,13 @@ export async function loadAnalysisProgress(base: string, profileIds: number[], s
 }
 
 function waiting(row: ProgressCounts) {
-  return row.queued + row.retrying
+  return row.queued + row.retrying + (row.awaiting_prerank ?? 0)
 }
 
 /** Rough time left at the last hour's pace for the postings the queue will reach, or null
  *  when there is no pace yet. Lower-ranked postings beyond reach age out instead. */
 export function remainingLabel(row: ProgressCounts): string | null {
-  const left = waiting(row) - (row.out_of_reach ?? 0)
+  const left = row.queued + row.retrying - (row.out_of_reach ?? 0)
   if (!left) return null
   if (!row.last_hour) return 'starting…'
   const minutes = Math.ceil((left / row.last_hour) * 60)
@@ -36,11 +36,13 @@ export function remainingLabel(row: ProgressCounts): string | null {
 function ProgressRow({ label, row, unit }: { label: string; row: ProgressCounts; unit: string }) {
   const failed = row.failed ?? 0
   const skipped = row.skipped ?? 0
-  const total = row.done + row.queued + row.retrying + failed
+  const awaiting = row.awaiting_prerank ?? 0
+  const total = row.done + waiting(row) + failed
   const share = (value: number) => (total ? `${(value / total) * 100}%` : '0%')
   const percent = total ? Math.floor((row.done / total) * 100) : 100
   const remaining = remainingLabel(row)
   const parts = [`${count.format(row.done)} done`, `${count.format(row.queued)} queued`]
+  if (awaiting) parts.push(`${count.format(awaiting)} waiting to be checked`)
   if (row.retrying) parts.push(`${count.format(row.retrying)} retrying later`)
   if (failed) parts.push(`${count.format(failed)} failed`)
   return <div className="analysis-progress-row">
@@ -51,7 +53,7 @@ function ProgressRow({ label, row, unit }: { label: string; row: ProgressCounts;
     <div className="analysis-progress-bar" role="progressbar" aria-label={label}
       aria-valuemin={0} aria-valuemax={total} aria-valuenow={row.done} aria-valuetext={parts.join(', ')}>
       <span className="is-done" style={{ width: share(row.done) }} />
-      <span className="is-queued" style={{ width: share(row.queued) }} />
+      <span className="is-queued" style={{ width: share(row.queued + awaiting) }} />
       {row.retrying > 0 && <span className="is-retrying" style={{ width: share(row.retrying) }} />}
       {failed > 0 && <span className="is-failed" style={{ width: share(failed) }} />}
     </div>
@@ -122,7 +124,7 @@ export default function AnalysisProgress({ base, profileIds, onProgress }: {
   if (!data) return failed
     ? <MatchingStatusTile status="Unavailable">Matching progress is not available right now. Trying again shortly.</MatchingStatusTile>
     : <SettingsTileSkeleton title="Matching" titleId="matching-status-heading" statusText="Checking…" subtitleText="Loading matching progress…" rows={2} />
-  const total = (row: ProgressCounts) => row.done + row.queued + row.retrying + (row.failed ?? 0)
+  const total = (row: ProgressCounts) => row.done + waiting(row) + (row.failed ?? 0)
   if (!total(data.postings) && !(data.postings.skipped ?? 0) && !total(data.matches)) {
     return <MatchingStatusTile status="Up to date">No open postings to match yet. New jobs are scored as they are found.</MatchingStatusTile>
   }

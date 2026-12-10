@@ -83,6 +83,43 @@ production error when the hold is switched back to `FOR UPDATE`.
   It now commits in chunks of 500 and reloads task rows per chunk, so claimers don't queue
   behind it.
 
+### 4. Journey and analysis progress polls scan the inventory
+
+**Root cause:** the analysis backlog count combined priority, saved-job and similarity
+gates in one `OR`. PostgreSQL overestimated the eligible queue, hashed the full jobs
+table and built regex-filtered location subplans across the inventory. Progress counts
+repeated the same workplace checks, including on low-similarity queue rows.
+
+**Fix:** a materialized `UNION` selects queue candidates before joining jobs. The
+shared gate uses `CASE` to check cheap eligibility first, and location `EXISTS`
+subqueries stay correlated index lookups. Progress uses that candidate selection too
+and counts unscored postings separately. Those remain undecided until the pre-ranker
+classifies them, and the UI shows "waiting to be checked" and keeps polling instead of
+repeating workplace checks in requests. Priority, saved-job and retry behavior stays
+the same; exact totals still read the relevant narrow indexes/tables.
+
+Tests: `tests/test_analysis_poll_cost.py` checks the real PostgreSQL plans with
+40,000 queued postings (scored and mostly unscored) and 100 eligible jobs at both
+4 MB and 32 MB `work_mem`.
+`tests/test_analysis_progress.py` covers counts, overrides and overlapping queues.
+
+### 5. Company cards, details and filtered job search scan shared-board inventory
+
+**Root cause:** company job queries combined feed ownership and attributed employer
+with an `OR` across a join. A small employer detail request could scan the entire jobs
+table. Card counts also loaded all postings from a selected board's feeds before
+discarding jobs attributed to other employers in Python.
+The company filter in radius, country/state and semantic job search repeated the same join.
+
+**Fix:** resolve company feed IDs first, then filter the indexed columns on jobs without
+a cross-table `OR`. Country/state search also applies the company filter inside every
+scope branch. Card counts exclude postings attributed to another employer in SQL; board detail pages
+still include their own feed inventory. Deduplication and active-job semantics are kept.
+
+Tests: `tests/test_company_query_cost.py` verifies that a 40,000-posting shared board
+loads only the selected employer's 100 jobs and bounds job reads in details, snapshot
+generation and semantic search at both 4 MB and 32 MB `work_mem`.
+
 ## Known risks
 
 | Area | Observation |

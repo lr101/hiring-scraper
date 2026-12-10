@@ -24,6 +24,7 @@ from hiring_scraper.app.job_location_scope import (
     state_text_patterns,
 )
 from hiring_scraper.app.application_deduplication import index_vacancy_identities
+from hiring_scraper.app.company_queries import company_jobs_clause
 from hiring_scraper.app.database import dialect_insert, SessionLocal
 from hiring_scraper.app.models import (
     Company, ConfiguredLocation, Job, JobApplication, JobFeed, JobLocation, JobLocationScopeDirty, JobSearchRefresh,
@@ -945,6 +946,7 @@ def _scoped_job_rows_statement(
     normalized_query: str | None,
     work_style: str,
     posting_status: str,
+    company_feed_ids: list[int] | None = None,
 ):
     """Build one query returning ``(job_id, feed_id)`` for Germany or state scopes."""
     posting_filter = posting_status_filter(posting_status)
@@ -963,16 +965,24 @@ def _scoped_job_rows_statement(
 
     employer_company = aliased(Company)
     filters = [posting_filter]
+    company_filter = None
+    if company_id is not None:
+        # Materialization supplies concrete IDs so an empty company feed set
+        # cannot be estimated as a large fraction of a shared board's inventory.
+        feed_ids = (company_feed_ids if company_feed_ids is not None else
+                    select(JobFeed.id).where(JobFeed.company_id == company_id))
+        company_filter = company_jobs_clause([company_id], feed_ids)
+        filters.append(company_filter)
     if work_style == 'remote':
         filters.append(_remote_job_candidate())
     else:
         branches = _scope_candidate_branches(
             employer_country, state, location_scope, work_style, posting_status
         )
+        if company_filter is not None:
+            branches = [branch.where(company_filter) for branch in branches]
         scope_ids = union(*(branch.with_only_columns(Job.id) for branch in branches))
         filters.append(Job.id.in_(scope_ids))
-    if company_id is not None:
-        filters.append(or_(JobFeed.company_id == company_id, Job.employer_company_id == company_id))
     if normalized_query:
         pattern = f"%{normalized_query}%"
         filters.append(or_(Job.title.ilike(pattern), Company.name.ilike(pattern), Company.domain.ilike(pattern),
@@ -1007,6 +1017,8 @@ def materialize_search_snapshot(session: Session, profiles: list[UserProfile], k
     normalized_query = criteria['query']
     work_style = criteria['work_style']
     posting_status = criteria.get('posting_status', 'open')
+    company_feed_ids = (list(session.scalars(select(JobFeed.id).where(JobFeed.company_id == company_id)))
+                        if company_id is not None else None)
 
     if employer_country or state:
         # For country/state scopes, source_filters and candidate filters are
@@ -1020,6 +1032,7 @@ def materialize_search_snapshot(session: Session, profiles: list[UserProfile], k
             normalized_query=normalized_query,
             work_style=work_style,
             posting_status=posting_status,
+            company_feed_ids=company_feed_ids,
         )).all()
         candidate_ids = [int(row[0]) for row in rows]
         source_count = len(rows)
@@ -1030,7 +1043,7 @@ def materialize_search_snapshot(session: Session, profiles: list[UserProfile], k
                                .outerjoin(employer_company, Job.employer_company_id == employer_company.id))
         filters = [posting_status_filter(posting_status)]
         if company_id is not None:
-            filters.append(or_(JobFeed.company_id == company_id, Job.employer_company_id == company_id))
+            filters.append(company_jobs_clause([company_id], company_feed_ids))
         if normalized_query:
             pattern = f"%{normalized_query}%"
             filters.append(or_(Job.title.ilike(pattern), Company.name.ilike(pattern), Company.domain.ilike(pattern),
@@ -1394,7 +1407,8 @@ def semantic_jobs_page(session: Session, vector: list[float], *,
             scope_candidates.append(_remote_job_candidate())
         filters.append(or_(*scope_candidates))
     if company_id is not None:
-        filters.append(or_(JobFeed.company_id == company_id, Job.employer_company_id == company_id))
+        feed_ids = list(session.scalars(select(JobFeed.id).where(JobFeed.company_id == company_id)))
+        filters.append(company_jobs_clause([company_id], feed_ids))
     if work_style == "remote":
         filters.append(or_(Job.work_arrangement == "remote",
                            and_(Job.is_remote.is_(True), Job.work_arrangement.is_(None))))

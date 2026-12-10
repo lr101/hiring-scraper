@@ -33,6 +33,7 @@ from sqlalchemy import and_, case, func, or_, select, text, update
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import dialect_insert, get_session
+from hiring_scraper.app.company_queries import company_jobs_clause as _company_jobs_clause
 from hiring_scraper.app.match_documents import USABLE_ANALYSIS_STATUSES
 from hiring_scraper.app.models import (
     Company, ConfiguredLocation, DiscoveryJob, DiscoveryJobCompany,
@@ -496,9 +497,9 @@ def _company_json(company: Company, distance_m: float, active_job_count: int | N
 def _unique_active_job_counts(session: Session, company_ids: list[int]) -> dict[int, int]:
     if not company_ids:
         return {}
-    jobs = session.scalars(select(Job).join(Job.feed).where(
-        Job.is_active.is_(True), or_(JobFeed.company_id.in_(company_ids),
-                                     Job.employer_company_id.in_(company_ids))).options(
+    feed_ids = list(session.scalars(select(JobFeed.id).where(JobFeed.company_id.in_(company_ids))))
+    jobs = session.scalars(select(Job).where(
+        Job.is_active.is_(True), _company_jobs_clause(company_ids, feed_ids, employer_only=True)).options(
         joinedload(Job.feed).joinedload(JobFeed.company), joinedload(Job.employer_company),
         selectinload(Job.locations))).unique().all()
     grouped: dict[int, list[Job]] = {company_id: [] for company_id in company_ids}
@@ -1514,8 +1515,8 @@ def get_company(company_id: int,
                               .where(Company.id == company_id)).first()
     if not company:
         raise HTTPException(status_code=404, detail="Company not found")
-    source_jobs = session.scalars(select(Job).join(Job.feed).where(or_(
-        JobFeed.company_id == company_id, Job.employer_company_id == company_id)).options(
+    source_jobs = session.scalars(select(Job).where(
+        _company_jobs_clause([company_id], [feed.id for feed in company.feeds])).options(
             joinedload(Job.feed).joinedload(JobFeed.company), joinedload(Job.employer_company),
             selectinload(Job.locations))).unique().all()
     all_jobs = deduplicate_jobs(source_jobs)
