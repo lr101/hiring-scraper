@@ -186,7 +186,7 @@ _OBSERVE_JS = r"""
     if (tag === 'input' && type === 'hidden') continue;
     const choice = tag === 'input' && (type === 'checkbox' || type === 'radio');
     const file = tag === 'input' && type === 'file';
-    if (!(shown(el) || file || (choice && (labelVisible(el) || shown(el.parentElement))))) continue;
+    if (!(shown(el) || ((file || choice) && (labelVisible(el) || shown(el.parentElement))))) continue;
     if (!el.dataset.radiusRef) el.dataset.radiusRef = prefix + (++window.__radiusRefs);
     const ref = el.dataset.radiusRef;
     const role = el.getAttribute('role') || '';
@@ -221,7 +221,8 @@ _OBSERVE_JS = r"""
     }
     if (el.name) item.name = clean(el.name, 80);
     if (el.required || el.getAttribute('aria-required') === 'true') item.required = true;
-    if (el.disabled || el.readOnly) item.disabled = true;
+    if (el.matches(':disabled') || el.readOnly || el.getAttribute('aria-disabled') === 'true' ||
+        el.getAttribute('aria-readonly') === 'true') item.disabled = true;
     if (choice || role === 'checkbox' || role === 'radio' || role === 'switch') {
       item.checked = choice ? el.checked : el.getAttribute('aria-checked') === 'true';
       if (choice && el.value && el.value !== 'on') item.value = clean(el.value, 80);
@@ -241,8 +242,11 @@ _OBSERVE_JS = r"""
       if (el.maxLength > 0) item.max_length = el.maxLength;
       if (role === 'combobox' || el.getAttribute('aria-autocomplete')) item.autocomplete = true;
     }
-    const message = el.validationMessage || (el.getAttribute('aria-invalid') === 'true' ? 'invalid' : '');
-    if (message && (item.value || item.checked || el.dataset.radiusTouched)) item.error = clean(message, 120);
+    const customMissing = !el.required && item.required &&
+      (typeof item.checked === 'boolean' ? !item.checked : !item.value);
+    const message = el.validationMessage || (el.getAttribute('aria-invalid') === 'true' ? 'Invalid value.' : '') ||
+      (customMissing ? 'Required answer is missing.' : '');
+    if (message && !item.disabled) item.error = clean(message, 120);
     if (fields.length < maxFields) fields.push(item);
   }
   // Application entry points first, so a long navigation menu never hides them.
@@ -545,7 +549,14 @@ class ApplySession:
             return await self._observe(int(args.get('text_offset') or 0))
         if name == 'finish':
             self.summary = str(args.get('summary') or '')[:2000]
-            self.needs_user = [str(item)[:1500] for item in (args.get('needs_user') or [])][:30]
+            # Inspect the actual controls, even if the model overlooks an empty required
+            # answer or a malformed optional value. Reading validity never submits a form.
+            observed = await self._observe(0)
+            validation = [f"{field.get('group') or field.get('label') or field.get('name') or 'Field'}: "
+                          f"{field['error']}"
+                          for frame in observed['frames'] for field in frame['fields'] if field.get('error')]
+            notes = validation + [str(item)[:1500] for item in (args.get('needs_user') or [])]
+            self.needs_user = list(dict.fromkeys(notes))[:30]
             self._finished = True
             self.log('agent', 'Finished: ' + self.summary)
             return 'Recorded. The applicant will review and submit.'
@@ -817,6 +828,9 @@ The applicant watches the screen and will review and submit the application them
 
 How to work:
 1. Call `observe` to see the page: its text, open tabs and every field/button/link with a `ref`.
+   Before navigating further or filling fields, accept any visible website cookie banner using
+   its "Accept" / "Accept all" / "Alle akzeptieren" control, then `observe` again. Repeat this
+   check on a new employer or ATS page; if no banner is visible, continue with the application.
 2. Get to the real application form. On a posting or careers page, click the button or link that opens
    it (e.g. "Apply", "Jetzt bewerben", "Online bewerben"). If observe lists no ref for it, use
    `click_text` with its visible text, `scroll` to reveal it, or `navigate` to its href. Explore the
@@ -838,15 +852,23 @@ Hard rules:
 - Never change consent, privacy policy, terms, talent-pool or marketing checkboxes, in either direction
   (Radius refuses it). If one is unticked, list it in `needs_user`.
 - Keep the applicant's own entries: never clear or overwrite a field that already has a value unless it
-  shows a validation error or contradicts the facts. When resuming, only fill what is still empty or wrong.
+  shows a validation error, contradicts the facts, or the applicant explicitly asks you to revise its wording.
+  For wording revisions, preserve the facts and leave other existing entries alone. When resuming without
+  such a request, only fill what is still empty or wrong.
 - If the application form is already open (check `observe`), continue there instead of reopening it.
 - If the employer only accepts email applications, say so in `needs_user` with the address and the
   documents the posting asks for.
 - Do not create accounts, enter passwords or solve CAPTCHAs. If a login, registration, email code or
   CAPTCHA blocks you, call `finish` and explain it in `needs_user`.
-- Cookie banners: choose the most privacy-preserving option ("only necessary"/"reject"), else accept.
-- Write free-text answers in the form's language, short and grounded in the facts and the cover letter.
-  For a cover-letter / motivation text field, paste the cover letter text.
+- Accept website cookie banners at the start. This is separate from application consent: never
+  tick privacy, terms, talent-pool or marketing choices in the application form.
+- Write free-text answers in the form's language as short, natural, complete sentences with proper
+  punctuation, grounded in the facts and the cover letter. Do not use semicolons or concatenate
+  labels and fragments. Use separate sentences for separate points; keep names, addresses, dates
+  and other literal fields in their expected format.
+- Answer the field's actual question. For "Why this company?" or career goals, write a focused
+  answer in 2–3 sentences. Paste the letter body only when the field explicitly asks for a full
+  cover letter; do not dump its address block, salutation or signature into a motivation answer.
 - Dates: use the format the field shows or expects. Phone numbers: as given.
 
 Job and applicant (JSON):

@@ -854,6 +854,62 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.telemetry['attempt_failures'], {})
         self.assertEqual(result.letter['paragraphs'][1]['sources'], ['cv:work-1:b1', 'job'])
 
+    def test_letter_receives_the_matchers_posting_targets(self):
+        self.inp.targets = {'duties': ['Teach CAD'], 'requirements': [
+            {'text': 'Engineering qualification', 'need': 'must', 'kind': 'qualification'},
+        ]}
+        prompts = []
+        replies = iter((cv_reply(), letter_reply(), {'findings': [], 'patches': []}))
+
+        def generate(prompt, schema):
+            prompts.append(prompt)
+            return next(replies)
+
+        self.prepare(generate, self.hooks)
+        self.assertIn('\n\nTARGETS\n', prompts[1])
+        targets = json.loads(prompts[1].split('\n\nTARGETS\n', 1)[1].split('\n\n', 1)[0])
+        self.assertEqual(targets, {'source': 'matcher', 'duties': ['Teach CAD'], 'requirements': [
+            {'text': 'Engineering qualification', 'need': 'must', 'kind': 'qualification'},
+        ]})
+
+    def test_letter_can_select_a_fixed_project_and_cite_a_credential(self):
+        self.inp.base_cv['sections'].extend([
+            {'id': 's-projects', 'kind': 'list', 'title': 'Study projects', 'units': [
+                {'id': 'u-cad-project', 'text': 'In a study project, taught CAD to 15 students.'},
+                {'id': 'u-other-project', 'text': 'Built a research prototype in Python.'},
+                {'id': 'u-hidden-project', 'text': 'Used CATIA.', 'hidden': True},
+            ]},
+            {'id': 's-certs', 'kind': 'list', 'title': 'Certifications', 'units': [
+                {'id': 'u-cad-cert', 'text': 'Certified SOLIDWORKS Associate (CSWA).'},
+            ]},
+        ])
+        base = CvDocument.model_validate(self.inp.base_cv)
+        evidence = pipeline.build_evidence(base)
+        groups, response = pipeline._letter_contract(base, evidence)
+        self.assertIn('cv:s-projects:u1', groups)
+        output = slot_letter_reply(response.model_json_schema(), letter_reply())
+        output['motivation']['text'] += ' I hold the Certified SOLIDWORKS Associate (CSWA) certification.'
+        output['motivation']['sources'].append('cv:s-certs:u1')
+        output['examples']['work-1']['priority'] = 2
+        output['examples']['cv:s-projects:u1'] = {
+            'anchor': 'cv:s-projects:u1', 'priority': 1, 'duty': 'Teach CAD',
+            'sentences': [
+                {'text': 'During a study project I taught CAD to 15 students.', 'source': 'cv:s-projects:u1'},
+                {'text': 'I would bring this practical teaching experience to your workshops.', 'source': 'job'},
+            ],
+        }
+        doc = pipeline._letter_from_slots(output, response, groups, evidence, self.inp, base, base)
+        self.assertIn('study project', doc.paragraphs[1].text)
+        self.assertIn('cv:s-projects:u1', doc.paragraphs[1].sources)
+        self.assertIn('cv:s-certs:u1', doc.paragraphs[0].sources)
+        self.assertNotIn('cv:s-projects:u3', evidence)
+        for source in ('cv:s-projects:u2', 'cv:work-1:b1', 'cv:s-projects:u3'):
+            with self.subTest(source=source):
+                candidate = deepcopy(output)
+                candidate['examples']['cv:s-projects:u1']['sentences'][0]['source'] = source
+                with self.assertRaises(ValidationError):
+                    response.model_validate(candidate)
+
     def test_letter_response_schema_rejects_cross_entry_citations(self):
         entries = self.inp.base_cv['sections'][1]['entries']
         other = deepcopy(entries[0])
@@ -1670,6 +1726,91 @@ class TailoringContractTests(unittest.TestCase):
         reply = cv_reply()
         reply['entries']['work-1']['bullets']['u-base-bullet'].update(bullet)
         return reply
+
+    def test_summary_can_cite_fixed_projects_and_credentials_without_changing_them(self):
+        data = self.base.model_dump()
+        data['sections'].extend([
+            {'id': 's-projects', 'kind': 'list', 'title': 'Study projects', 'units': [
+                {'id': 'u-project-one', 'text': 'Built CAD models in SolidWorks as a design student.'},
+                {'id': 'u-project-two', 'text': 'Taught Fusion 360 to 15 students.'},
+                {'id': 'u-hidden-project', 'text': 'Used CATIA.', 'hidden': True},
+            ]},
+            {'id': 's-credentials', 'kind': 'list', 'title': 'Certifications', 'units': [
+                {'id': 'u-cswa', 'text': 'Certified SOLIDWORKS Associate (CSWA)'},
+            ]},
+        ])
+        base = CvDocument.model_validate(data)
+        evidence = pipeline.build_evidence(base)
+        _, response, slots = pipeline._cv_contract(base, evidence)
+        reply = cv_reply()
+        reply['profile']['first'] = {
+            'text': 'Certified SOLIDWORKS Associate (CSWA).', 'sources': ['cv:s-credentials:u1'],
+        }
+        reply['profile']['second'] = {
+            'text': 'Built CAD models in SolidWorks as a design student.', 'sources': ['cv:s-projects:u1'],
+        }
+        try:
+            doc, _ = pipeline._cv_from_slots(reply, response, slots, base)
+        except ValidationError:
+            self.fail('Summary slots must accept citations of visible fixed projects and credentials.')
+        self.assertIn('cv:s-credentials:u1', doc.sections[0].units[0].sources)
+        self.assertEqual(doc.sections[-2:], base.sections[-2:])
+        self.assertFalse(any(f.severity == 'high' for f in pipeline.check_document(
+            doc, evidence, language='en', profile={}, base_cv=base,
+        )))
+        # A summary sentence must not blend unrelated projects or move their facts into a job.
+        for extra in ('cv:s-projects:u2', 'cv:work-1:b1', 'cv:s-projects:u3', 'job'):
+            with self.subTest(extra=extra):
+                candidate = deepcopy(reply)
+                candidate['profile']['second']['sources'].append(extra)
+                with self.assertRaises(ValidationError):
+                    response.model_validate(candidate)
+        reply['entries']['work-1']['bullets']['u-base-bullet']['support'] = ['cv:s-projects:u1']
+        with self.assertRaises(ValidationError):
+            response.model_validate(reply)
+
+    def test_cv_prompt_identifies_the_section_of_fixed_summary_evidence(self):
+        inp = inputs()
+        inp.base_cv['sections'].append({
+            'id': 's-projects', 'kind': 'list', 'title': 'Study projects', 'units': [
+                {'id': 'u-project', 'text': 'Taught CAD in a study project.'},
+            ],
+        })
+        prompts = []
+        replies = iter((cv_reply(), letter_reply(), {'findings': [], 'patches': []}))
+
+        def generate(prompt, schema):
+            prompts.append(prompt)
+            reply = next(replies)
+            return slot_letter_reply(schema, reply) if 'paragraphs' in reply else reply
+
+        pipeline.prepare_documents(inp, generate, pipeline.StageHooks(lambda _: None, lambda *_: None,
+                                                                     lambda _: None, lambda: False))
+        self.assertIn('SUMMARY EVIDENCE\n', prompts[0])
+        context = json.loads(prompts[0].split('SUMMARY EVIDENCE\n', 1)[1].split('\n\n', 1)[0])
+        self.assertIn({'section_id': 's-projects', 'section_title': 'Study projects', 'kind': 'list',
+                       'source': 'cv:s-projects:u1', 'text': 'Taught CAD in a study project.'}, context)
+
+    def test_context_gaps_do_not_claim_the_posting_requires_a_tool(self):
+        reply = cv_reply()
+        reply['gaps'] = [{'term': 'CATIA', 'need': 'context'}]
+        try:
+            _, findings = pipeline._cv_from_slots(reply, self.response, self.slot_map, self.base)
+        except ValidationError:
+            self.fail('Role-context gaps must be distinguishable from explicit requirements.')
+        self.assertEqual(len(findings), 1)
+        self.assertIn('role or company context', findings[0].message)
+        self.assertNotIn('nice-to-have', findings[0].message)
+        self.assertNotIn('must-have', findings[0].message)
+
+    def test_keywords_are_checked_across_summary_and_fixed_sections(self):
+        reply = cv_reply()
+        doc, _ = pipeline._cv_from_slots(reply, self.response, self.slot_map, self.base)
+        reply['keywords'] = ['public participation', 'Facilitation', 'Power BI']
+        self.assertEqual(pipeline.keyword_coverage(reply, doc), {
+            'used': ['public participation', 'Facilitation'], 'claimed_missing': ['Power BI'],
+        })
+        self.response.model_validate(reply)
 
     def test_rewrite_cites_its_base_bullet_first_then_support(self):
         reply = self.reply(text='Planned hands-on exhibits and designed a workshop with librarians.',

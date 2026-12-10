@@ -17,14 +17,43 @@ Findings (anchor to `unit_id`, or `null` for document-level)
 - `style`: translationese, clichés, awkward phrasing, heavy repetition, CV/letter verbatim copying,
   or voice errors (first/third person in CV profile, informal du-form in German letter,
   contractions in English letter).
+- Preserve natural keyword integration and normal prose capitalization when reviewing letters.
+  Do not restore the advert's uppercase company styling, expand concise credential references
+  into uppercase formal titles, or add product/acronym lists to an already readable opening.
+  The opening should use at most one all-capital abbreviation apart from a necessary company
+  name. Keep genuine identifiers correct, use readable forms such as "Schwindt Digital" and
+  "SolidWorks-Zertifizierung (CSWA)", and focus on evidenced actions and outcomes. A tool should
+  appear in the example that demonstrates it, without mechanical keyword stuffing.
 - `format`: overflow past page limits (CV > 2 pages, letter > 1 page), headline > 70 characters,
   or unbalanced paragraph lengths.
 - Include the exact affected wording in `claim`, a brief `suggestion`, and a complete `replacement`
   backed by the same citations when available (empty strings otherwise).
 
+ATS and recruiter scan review
+- Check the CV against the posting's most important duties and requirements: are supported terms
+  easy to find in the headline/profile, relevant achievements or existing skills? Flag a critical
+  supported term missing from the CV as `coverage`, even when the letter mentions it. Unsupported
+  requirements remain gaps; never recommend adding them as facts.
+- Check whether the opening communicates the strongest relevant credential and whether vague
+  wording hides a verified achievement, useful scope or result. Report genuine problems as
+  `style` or `coverage`; suggest an evidence-backed terminology swap or achievement rewrite.
+- Prefer direct evidence of the role's core work over adjacent experience. If the summary omits
+  relevant project work or a credential that is present in EVIDENCE, flag the omission and name
+  its source id. A patch cannot introduce new sources; give a finding when its citations need to
+  change. Do not label employer-context tools as required or optional applicant qualifications.
+- Flag observable parsing obstacles as `format`: spaced-out letters in important terms, unusual
+  separators that split words, unclear section labels visible in the supplied text, or PDF text
+  extraction/reading-order failures explicitly reported by RENDER. Distinguish an observed issue
+  from an unverified risk; do not infer columns, tables, font problems or lost text from units alone.
+- Make each finding an actionable item with its location, a specific change and a short supported
+  example or replacement when possible. Recommend hierarchy or template changes for applicant
+  review rather than trying to change section order, chronology, locked facts or layout in patches.
+- Do not output numeric ATS, interview-potential or scan-effectiveness ratings, arbitrary issue
+  quotas or a separate audit report. Use the existing findings and patches schema only.
+
 Patches (`origin == "ai"` units ONLY — never patch kept `origin == "source"` bullets or skills)
 - `rephrase`: same facts and citations, clearer or more idiomatic wording. Keep each CV profile
-  unit to one sentence.
+  unit's existing sentence count and paragraph length; it may contain several summary sentences.
 - `shorten`: same facts, fewer words (use when RENDER shows overflow).
 - `content`: changes or narrows facts (shown to the applicant for review, not auto-applied).
 - Verify every patch preserves its unit's cited facts and introduces no new claims, repetitions,
