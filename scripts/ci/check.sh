@@ -35,6 +35,7 @@ node tests/frontend_application_documents.mjs
 node tests/frontend_documents_editing.mjs
 node tests/frontend_documents_types.mjs
 node tests/frontend_todays_focus.mjs
+node tests/frontend_auto_apply_inbox.mjs
 npm --prefix extensions/application-companion run check
 npm --prefix extensions/application-companion test
 # The app image already runs the TypeScript/Vite build and its output is served

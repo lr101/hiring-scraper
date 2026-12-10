@@ -9,10 +9,11 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, joinedload
 
+from hiring_scraper.app import auto_apply_inbox
 from hiring_scraper.app.applications import canonical_application_states
 from hiring_scraper.app.database import get_session
 from hiring_scraper.app.models import ApplicationDocument, ApplicationMomentumEvent, Job, JobFeed, JobVacancyGroup, utcnow
@@ -94,11 +95,16 @@ def todays_focus(session: Session, profile_id: int) -> dict:
             'match_score': score, 'documents_ready': ready, 'reason': _reason(state.status, ready, score),
         })
     sent = _sent_today(session)
-    return {'items': items, 'sent_today': sent, 'daily_target': DAILY_TARGET,
-            'completed': sent >= DAILY_TARGET}
+    inbox_alerts = auto_apply_inbox.focus_inbox_alerts(session, profile_id)
+    return {'items': items, 'inbox_alerts': inbox_alerts, 'sent_today': sent,
+            'daily_target': DAILY_TARGET, 'completed': sent >= DAILY_TARGET}
 
 
-@router.get('/profiles/{profile_id}/focus')
+def _set_no_store(response: Response) -> None:
+    response.headers['Cache-Control'] = 'no-store'
+
+
+@router.get('/profiles/{profile_id}/focus', dependencies=[Depends(_set_no_store)])
 def get_todays_focus(profile_id: int, session: Session = Depends(get_session)) -> dict:
     require_profile(profile_id, session)
     return todays_focus(session, profile_id)

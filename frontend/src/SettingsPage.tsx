@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import AnalysisProgress, { MatchingStatusTile } from './AnalysisProgress'
+import AutoApplySettings from './AutoApplySettings'
 import SiteHeader from './SiteHeader'
 import { getThemePreference, setThemePreference } from './theme'
 import type { ThemePreference } from './theme'
@@ -18,6 +19,7 @@ const themeOptions: { value: ThemePreference; label: string }[] = [
 const sections = [
   { id: 'matching', label: 'Matching' },
   { id: 'applications', label: 'Applications' },
+  { id: 'auto-apply', label: 'Auto-apply' },
   { id: 'sources', label: 'Job sources' },
   { id: 'appearance', label: 'Appearance' },
 ]
@@ -386,6 +388,11 @@ export default function SettingsPage() {
           <a className="settings-action" href="/downloads/radius-application-companion.zip" download>Download extension <Chevron /></a>
           <p className="settings-note">Extract the ZIP and load its folder in chrome://extensions with Developer mode on.</p>
         </Row>
+      </section>
+
+      <section className="settings-section" id="auto-apply" aria-labelledby="auto-apply-heading">
+        <h2 id="auto-apply-heading">Auto-apply</h2>
+        <AutoApplySettings />
       </section>
 
       <section className="settings-section" id="sources" aria-labelledby="sources-heading">

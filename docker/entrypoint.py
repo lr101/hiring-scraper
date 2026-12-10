@@ -271,6 +271,7 @@ WORKER_MODULES = (
     "semantic_search_worker",
     "job_analysis_worker",
     "application_preparation_worker",
+    "auto_apply_worker",
 )
 # PostgreSQL's default max_connections is 100 (3 reserved for superusers).
 # Every process sizes its pool to the threads that actually hold sessions, so
@@ -308,8 +309,8 @@ def _discovery_pool() -> dict[str, str]:
 
 
 def _worker_pool(module: str) -> dict[str, str]:
-    # Both run one item at a time; a small pool keeps the stack under max_connections.
-    small = {"application_preparation_worker", "job_analysis_worker"}
+    # Single-lane workers run one item at a time; a small pool keeps the stack under max_connections.
+    small = {"application_preparation_worker", "job_analysis_worker", "auto_apply_worker"}
     if module in small:
         return PREPARATION_POOL
     if module == "discovery_worker":
@@ -321,6 +322,12 @@ def _process_environment(module: str | None) -> dict[str, str]:
     """Per-process database identity and commit mode (see app/database.py)."""
     if module is None:
         return {"DB_APPLICATION_NAME": "radius-api"}
+    if module == "auto_apply_worker":
+        # Auto-apply commits 'sending' durably before every live email send (v1 never submits forms).
+        return {
+            "DB_APPLICATION_NAME": f"radius-{module}",
+            "DB_SYNCHRONOUS_COMMIT": "on",
+        }
     return {
         "DB_APPLICATION_NAME": f"radius-{module}",
         "DB_SYNCHRONOUS_COMMIT": os.getenv("WORKER_SYNCHRONOUS_COMMIT", "off"),

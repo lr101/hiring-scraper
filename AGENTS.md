@@ -6,7 +6,7 @@ easier, stress-free and gamified**. Judge changes against that loop:
 - **Find:** fresh, complete public job inventory; never lose crawled work to transient errors.
 - **Match:** explainable, evidence-based ranking that stays current without blocking ingestion.
 - **Apply:** fewer steps and less anxiety; reward progress (Journey stages, weekly goal,
-  momentum); never submit an application on the user's behalf.
+  momentum); never submit without the applicant's opt-in; auto-apply is opt-in, dry-run by default, and never applies twice.
 
 Prefer simple, robust designs over clever locking. Background work must degrade
 gracefully (retry, queue, resume) rather than fail loudly. See `docs/architecture.md`
