@@ -21,7 +21,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper.app import (
@@ -33,6 +33,8 @@ from hiring_scraper.app import (
     database,
     job_search,
     profiles,
+    sheet_matching,
+    source_changes,
 )
 from hiring_scraper.app.match_compute import current_score_version
 from hiring_scraper.app.models import (
@@ -428,6 +430,7 @@ class AutoApplyPostgresTestCase(unittest.TestCase):
                       raw_metadata={}, is_active=True)
             session.add(job)
             session.flush()
+            sheet_matching.refresh_jobs(session, [job])
             if score is not None:
                 session.add(ProfileJobMatch(profile_id=profile_id or self.profile_id, job_id=job.id, match_score=score,
                                             match_tier='possible', match_uncertain=False,
@@ -975,6 +978,169 @@ class SheetImportTests(AutoApplyPostgresTestCase):
                 raise payload
             return payload
         return auto_apply.import_sheet_now(session_factory=self.factory, fetch_fn=fetch)
+
+    def test_matching_does_not_load_the_job_inventory(self):
+        target = self._add_job('target', title='Product Owner')
+        for i in range(12):
+            self._add_job(f'unrelated{i}')
+        rows = parse_sheet_csv('Puesto,Empresa\nProduct Owner,Target Werke\n')
+        loaded_jobs = []
+
+        def loaded(_session, instance):
+            if isinstance(instance, Job):
+                loaded_jobs.append(instance.id)
+
+        event.listen(self.factory, 'loaded_as_persistent', loaded)
+        try:
+            result = auto_apply._match_sheet_rows(self.factory, rows, batch_size=2)
+        finally:
+            event.remove(self.factory, 'loaded_as_persistent', loaded)
+        self.assertEqual(list(result.values()), [target])
+        self.assertEqual(loaded_jobs, [], 'matching must return IDs without hydrating Job objects')
+
+    def test_unrelated_inventory_does_not_increase_matching_work(self):
+        target = self._add_job('target', title='Product Owner')
+        rows = parse_sheet_csv('Puesto,Empresa\nProduct Owner,Target Werke\nMissing Role,Absent\n')
+        measurements = []
+        first = 1
+        for last in (1000, 8000):
+            with self.engine.begin() as connection:
+                connection.execute(text("""
+                    INSERT INTO jobs(feed_id, external_id, title, url, description, raw_metadata, enrichment,
+                                     first_seen_at, last_seen_at, is_active, is_remote, missing_complete_scans)
+                    SELECT (SELECT min(id) FROM job_feeds), 'bulk-' || g, 'Unrelated ' || g,
+                           'https://example.org/jobs/' || g, repeat('Description. ', 100), '{}', '{}',
+                           now(), now(), true, false, 0
+                    FROM generate_series(CAST(:first AS integer), CAST(:last AS integer)) g
+                """), {'first': first, 'last': last})
+                sheet_matching.backfill_keys(connection)
+                connection.execute(text('ANALYZE jobs'))
+                connection.execute(text('ANALYZE job_sheet_match_keys'))
+            first = last + 1
+            statements = []
+
+            def record(_connection, _cursor, statement, parameters, _context, many):
+                if not many and statement.lstrip().upper().startswith('SELECT'):
+                    statements.append((statement, parameters))
+
+            event.listen(self.engine, 'before_cursor_execute', record)
+            try:
+                self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 100).values()), [target, None])
+            finally:
+                event.remove(self.engine, 'before_cursor_execute', record)
+            buffers = 0
+            with self.engine.connect() as connection:
+                for statement, parameters in statements:
+                    plan = connection.exec_driver_sql(
+                        'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + statement, parameters).scalar_one()[0]['Plan']
+                    buffers += plan.get('Shared Hit Blocks', 0) + plan.get('Shared Read Blocks', 0)
+            measurements.append((len(statements), buffers))
+        self.assertEqual(measurements[1][0], measurements[0][0], measurements)
+        self.assertLessEqual(measurements[1][1], measurements[0][1] * 1.5 + 30, measurements)
+
+    def test_indexed_matching_preserves_url_precedence_active_and_oldest(self):
+        url = 'https://example.org/jobs/42'
+        oldest = self._add_job('oldest', title='Unrelated', url=url + '/?utm_source=old')
+        newer = self._add_job('newer', title='Unrelated', url=url)
+        pair = self._add_job('pair', company='Acme GmbH', title='Product Owner (m/w/d)')
+        rows = parse_sheet_csv(f'Puesto,Empresa,Link\nProduct Owner,Acme,{url}\n')
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 1).values()), [oldest])
+        with self.factory.begin() as session:
+            session.get(Job, oldest).is_active = False
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 1).values()), [newer])
+        with self.factory.begin() as session:
+            session.get(Job, newer).is_active = False
+        # Even a closed URL match beats an active company/title candidate.
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 1).values()), [oldest])
+        rows = parse_sheet_csv('Puesto,Empresa\nProduct Owner,Acme\n')
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 1).values()), [pair])
+
+    def test_indexed_matching_uses_current_company_names_and_board_metadata(self):
+        target = self._add_job('board', company='Board', title='Product Manager (f/m/d)')
+        with self.factory.begin() as session:
+            job = session.get(Job, target)
+            job.employer_company_id = None
+            job.feed.company.category = 'job_board_source'
+            job.raw_metadata = {'company_name': '  AuWerk r.e.  ', 'apply_url': 'https://auwerk.example.org/apply/1'}
+            source_changes.jobs_changed(session, [target])
+        rows = parse_sheet_csv('Puesto,Empresa,Link\nProduct Manager,AuWerk r.e.,\nOther,Other,https://auwerk.example.org/apply/1\n')
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 2).values()), [target, target])
+        with self.factory.begin() as session:
+            company = session.get(Job, target).feed.company
+            company.name, company.category = 'Renamed Employer', None
+            source_changes.companies_changed(session, [company.id])
+        rows = parse_sheet_csv('Puesto,Empresa\nProduct Manager,Renamed Employer\nProduct Manager,AuWerk r.e.\n')
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 2).values()), [target, None])
+
+    def test_job_changes_replace_keys_atomically_and_backfill_uses_the_same_rules(self):
+        from hiring_scraper.app.models import JobSheetMatchKey
+        target = self._add_job('changed', company='Acme', title='Old Role', url='https://acme.example.org/old')
+        old_rows = parse_sheet_csv('Puesto,Empresa,Link\nOld Role,Acme,https://acme.example.org/old\n')
+        new_rows = parse_sheet_csv('Puesto,Empresa,Link\nNew Role,Acme,https://acme.example.org/new\n')
+        with self.factory() as session:
+            job = session.get(Job, target)
+            job.title, job.url = 'New Role', 'https://acme.example.org/new'
+            source_changes.jobs_changed(session, [target])
+            session.rollback()
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, old_rows, 1).values()), [target])
+        with self.factory.begin() as session:
+            job = session.get(Job, target)
+            job.title, job.url = 'New Role', 'https://acme.example.org/new'
+            source_changes.jobs_changed(session, [target])
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, old_rows, 1).values()), [None])
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, new_rows, 1).values()), [target])
+        with self.engine.begin() as connection:
+            connection.execute(JobSheetMatchKey.__table__.delete())
+            sheet_matching.backfill_keys(connection, batch_size=1)
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, new_rows, 1).values()), [target])
+        with self.factory.begin() as session:
+            session.delete(session.get(Job, target))
+        with self.factory() as session:
+            self.assertEqual(session.scalar(select(func.count()).select_from(JobSheetMatchKey)), 0)
+
+    def test_job_writes_from_an_older_worker_are_reconciled_before_matching(self):
+        target = self._add_job('rolling', company='Acme', title='Old Role', url='https://acme.example.org/old')
+        # A worker from the previous release has no Python key-maintenance hook.
+        with self.engine.begin() as connection:
+            connection.execute(text("UPDATE jobs SET title = 'New Role', url = 'https://acme.example.org/new' "
+                                    'WHERE id = :id'), {'id': target})
+            inserted = connection.execute(text("""
+                INSERT INTO jobs (feed_id, external_id, title, url, is_remote, raw_metadata, enrichment,
+                                  first_seen_at, last_seen_at, is_active, missing_complete_scans)
+                SELECT feed_id, 'new-from-old-worker', 'Other Role', 'https://acme.example.org/other',
+                       false, '{}', '{}', now(), now(), true, 0 FROM jobs WHERE id = :id RETURNING id
+            """), {'id': target}).scalar_one()
+        rows = parse_sheet_csv('Puesto,Empresa,Link\nNew Role,Acme,https://acme.example.org/new\n'
+                               'Other Role,Acme,https://acme.example.org/other\n')
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 1).values()), [target, inserted])
+        old_rows = parse_sheet_csv('Puesto,Empresa,Link\nOld Role,Acme,https://acme.example.org/old\n')
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, old_rows, 1).values()), [None])
+
+    def test_running_import_does_not_replace_the_last_good_import_with_zero_rows(self):
+        self._settings(sheet_url=SHEET_URL)
+        self._import(SAMPLE_CSV.encode())
+        with auto_apply._SHEET_IMPORT_INFLIGHT:
+            result = self._import(b'Puesto,Empresa\n')
+        self.assertTrue(result['coalesced'])
+        with self.factory() as session:
+            self.assertEqual(session.get(AutoApplySettings, 1).sheet_row_count, 5)
+            self.assertEqual(session.scalar(select(func.count()).select_from(ExternalApplication)), 5)
+
+    def test_an_old_worker_change_after_reconciliation_cannot_match_stale_keys(self):
+        target = self._add_job('concurrent', company='Acme', title='Old Role', url='https://acme.example.org/old')
+        reconcile = sheet_matching.refresh_pending
+
+        def reconcile_then_change(*args):
+            reconcile(*args)
+            with self.engine.begin() as connection:
+                connection.execute(text("UPDATE jobs SET title = 'New Role', url = 'https://acme.example.org/new' "
+                                        'WHERE id = :id'), {'id': target})
+
+        old_rows = parse_sheet_csv('Puesto,Empresa,Link\nOld Role,Acme,https://acme.example.org/old\n')
+        with patch.object(sheet_matching, 'refresh_pending', reconcile_then_change):
+            self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, old_rows, 1).values()), [None])
+        new_rows = parse_sheet_csv('Puesto,Empresa,Link\nNew Role,Acme,https://acme.example.org/new\n')
+        self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, new_rows, 1).values()), [target])
 
     def test_import_matches_jobs_syncs_stages_and_never_stores_notes(self):
         auwerk = self._add_job('auwerk', url='https://jobs.auwerk.example.org/job/99')

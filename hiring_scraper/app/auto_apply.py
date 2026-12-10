@@ -84,6 +84,7 @@ from hiring_scraper.auto_apply_sheet import (
     parse_sheet_csv,
     public_suffix_list,
     registrable_domain,
+    resolve_company_name,
     sheet_csv_url,
 )
 
@@ -357,15 +358,12 @@ def append_log(row: AutoApplication, kind: str, message: str) -> None:
 # --- Channel and company -----------------------------------------------------------
 
 def job_company_name(job: Job) -> str | None:
-    if job.employer_company is not None and job.employer_company.name:
-        return job.employer_company.name
     feed_company = job.feed.company if job.feed is not None else None
-    if feed_company is not None and feed_company.name and feed_company.category != 'job_board_source':
-        return feed_company.name
-    meta_name = (job.raw_metadata or {}).get('company_name')
-    if isinstance(meta_name, str) and meta_name.strip():
-        return meta_name.strip()
-    return feed_company.name if feed_company is not None and feed_company.name else None
+    return resolve_company_name(
+        job.employer_company.name if job.employer_company is not None else None,
+        feed_company.name if feed_company is not None else None,
+        feed_company.category if feed_company is not None else None,
+        (job.raw_metadata or {}).get('company_name'))
 
 
 def job_company_keys(job: Job) -> list[str]:
@@ -809,47 +807,9 @@ def sync_matched_job_from_sheet(session: Session, profile: UserProfile, job: Job
 
 
 def _match_sheet_rows(session_factory, rows: list[SheetRow], batch_size: int) -> dict[str, int | None]:
-    """Exact sheet-to-job matches (URL first, then company key + title key), outside any lock, in batches."""
-    by_url: dict[str, list[str]] = {}
-    by_pair: dict[tuple[str, str], list[str]] = {}
-    for row in rows:
-        if row.url_key:
-            by_url.setdefault(row.url_key, []).append(row.row_key)
-        title_key = row.title_key or normalize_title(row.title)
-        for ckey in (row.company_keys if title_key else ()):
-            by_pair.setdefault((ckey, title_key), []).append(row.row_key)
-    url_match: dict[str, tuple[bool, int]] = {}
-    pair_match: dict[str, tuple[bool, int]] = {}
-
-    def keep(found: dict[str, tuple[bool, int]], row_key: str, rank: tuple[bool, int]) -> None:
-        if row_key not in found or rank > found[row_key]:
-            found[row_key] = rank
-
-    last_id = 0
-    while by_url or by_pair:
-        with session_factory() as session:
-            jobs = session.scalars(
-                select(Job).where(Job.id > last_id)
-                .options(joinedload(Job.employer_company), joinedload(Job.feed).joinedload(JobFeed.company))
-                .order_by(Job.id).limit(max(1, int(batch_size)))
-            ).unique().all()
-            if not jobs:
-                break
-            last_id = int(jobs[-1].id)
-            for job in jobs:
-                rank = (bool(job.is_active), -int(job.id))  # prefer active, then the oldest job
-                for raw in (job.url, (job.raw_metadata or {}).get('apply_url')):
-                    for row_key in by_url.get(normalize_url(raw) or '', ()):
-                        keep(url_match, row_key, rank)
-                title_key = normalize_title(job.title)
-                for ckey in (job_company_keys(job) if title_key and by_pair else ()):
-                    for row_key in by_pair.get((ckey, title_key), ()):
-                        keep(pair_match, row_key, rank)
-    result: dict[str, int | None] = {}
-    for row in rows:
-        rank = url_match.get(row.row_key) or pair_match.get(row.row_key)
-        result[row.row_key] = -rank[1] if rank else None
-    return result
+    """Look up indexed URL/title candidates outside the publication locks."""
+    from hiring_scraper.app.sheet_matching import match_rows
+    return match_rows(session_factory, rows, batch_size)
 
 
 def _record_sheet_failure(factory, target_url: str, start_generation: int, message: str) -> None:

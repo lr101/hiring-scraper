@@ -133,6 +133,18 @@ def company_keys(name: str | None) -> list[str]:
     return sorted(keys)
 
 
+def resolve_company_name(employer_name: str | None, feed_name: str | None,
+                         feed_category: str | None, metadata_name: object) -> str | None:
+    """Employer first, then an employer feed, then board metadata, then the feed."""
+    if employer_name:
+        return employer_name
+    if feed_name and feed_category != 'job_board_source':
+        return feed_name
+    if isinstance(metadata_name, str) and metadata_name.strip():
+        return metadata_name.strip()
+    return feed_name or None
+
+
 def normalize_title(title: str | None) -> str:
     """Normalize a job title for sheet-to-job matching."""
     if not isinstance(title, str) or not title.strip():

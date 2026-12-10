@@ -30,6 +30,7 @@ node tests/frontend_profile_languages.mjs
 node tests/frontend_profile_onboarding.mjs
 node tests/frontend_applications.mjs
 node tests/frontend_application_interactions.mjs
+node tests/frontend_sheet_import.mjs
 node tests/frontend_application_documents.mjs
 node tests/frontend_documents_editing.mjs
 node tests/frontend_documents_types.mjs
