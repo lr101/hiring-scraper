@@ -221,13 +221,8 @@ class HistoricalUpgradeTests(unittest.TestCase):
             old_config.set_main_option('script_location', str(migrations))
             with TemporaryDirectory() as folder, patch.dict(os.environ, {'DATABASE_URL': self.target}):
                 for file in (migrations / 'versions').glob('*.py'):
-                    # The previous image shipped none of 0044 (application documents v2),
-                    # 0045 (local job analysis), 0046 (precomputed job location scopes),
-                    # 0047 (analysis pre-ranking gate), 0048 (plain pre-rank similarity),
-                    # 0049 (discovery claim indexes), 0050 (skip repeated writes), 0051 (cleanup indexes),
-                    # 0052 (scrape filter), 0053 (single profile), or 0054 (auto-apply).
-                    if not file.name.startswith(('0044_', '0045_', '0046_', '0047_', '0048_', '0049_', '0050_', '0051_',
-                                                 '0052_', '0053_', '0054_')):
+                    # The previous image shipped only revisions through 0043.
+                    if not (file.name[:4].isdigit() and int(file.name[:4]) >= 44):
                         (Path(folder) / file.name).symlink_to(file)
                 old_config.set_main_option('version_locations', folder)
                 command.upgrade(old_config, 'head')
@@ -756,6 +751,44 @@ class HistoricalUpgradeTests(unittest.TestCase):
                                  '0052_scrape_filter')
                 self.assertEqual(connection.scalar(text(
                     "SELECT count(*) FROM pg_indexes WHERE indexname = 'uq_user_profiles_single'")), 0)
+
+    def test_0055_backfills_matching_keys_and_survives_downgrade_reupgrade(self):
+        from hiring_scraper.app.sheet_matching import match_rows
+        from hiring_scraper.auto_apply_sheet import parse_sheet_csv
+
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0054_auto_apply')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+            factory = sessionmaker(engine)
+            with engine.begin() as connection:
+                connection.execute(text("""
+                    INSERT INTO companies (id, source, source_id, name, career_status, discovery_attempt_count)
+                    VALUES (1, 'manual', 'c1', 'AuWerk r.e.', 'not_checked', 0)
+                """))
+                connection.execute(text("""
+                    INSERT INTO job_feeds (id, company_id, provider, feed_url, status, enabled, attempt_count)
+                    VALUES (1, 1, 'rss', 'https://example.org/feed', 'ok', true, 0)
+                """))
+                connection.execute(text("""
+                    INSERT INTO jobs (id, feed_id, external_id, title, url, is_remote, raw_metadata, enrichment,
+                                      first_seen_at, last_seen_at, is_active, missing_complete_scans)
+                    VALUES (1, 1, 'j1', 'Produktmanager (m/w/d)', 'https://example.org/jobs/1/?utm_source=test',
+                            false, '{"apply_url":"https://example.org/apply/1"}', '{}', now(), now(), true, 0)
+                """))
+            rows = parse_sheet_csv('Puesto,Empresa,Link\nProduktmanager,AuWerk r.e.,\nOther,Other,https://example.org/apply/1\n')
+            for attempt in range(2):
+                command.upgrade(self.config, '0055_sheet_match_keys')
+                self.assertEqual(list(match_rows(factory, rows, 1).values()), [1, 1])
+                with engine.begin() as connection:
+                    connection.execute(text('SET LOCAL ROLE hiring_app'))
+                    self.assertEqual(connection.scalar(text('SELECT count(*) FROM job_sheet_match_keys')), 3)
+                    connection.execute(text('UPDATE job_sheet_match_keys SET job_id = job_id'))
+                if attempt == 0:
+                    command.downgrade(self.config, '0054_auto_apply')
+                    with engine.connect() as connection:
+                        self.assertEqual(connection.scalar(text('SELECT count(*) FROM jobs')), 1)
+                        self.assertIsNone(connection.scalar(text("SELECT to_regclass('job_sheet_match_keys')")))
 
     def test_0054_auto_apply_up_down_up(self):
         from hiring_scraper.app.models import Base

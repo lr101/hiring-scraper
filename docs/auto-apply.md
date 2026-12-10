@@ -127,6 +127,14 @@ moves an untouched Journey row forward (planned → open, applied → waiting fo
 accepted, rejected, closed) and never lowers a stage or overrides one you set. Dated rows count
 toward momentum once per row key, matched or not.
 
+Migration `0055_sheet_match_keys` backfills normalised title and URL lookup keys once, in bounded
+pages without loading descriptions. Source job writes maintain these keys in the same transaction.
+The initial backfill holds job writers until it commits. A database trigger retains later changes
+from older workers in a durable queue, which imports reconcile in short transactions before matching.
+Each import then queries only indexed URL/title candidates, reading company names live so renames
+and feed ownership changes take effect immediately. Unmatched sheet rows are retained for duplicate
+prevention and dated momentum; they do not create new job postings or Journey cards.
+
 Live email is deferred (`sheet_stale`) while a configured sheet was never imported, failed its
 last attempt, or is older than max(2 × interval, 6 h).
 

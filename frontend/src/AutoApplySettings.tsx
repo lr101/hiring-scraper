@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import AutoApplyInbox, { type InboxStatusData } from './AutoApplyInbox'
 import { SkeletonBlock, SkeletonLine } from './Skeleton'
+import { sheetImportMessage } from './sheetImport'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
@@ -312,7 +313,7 @@ export default function AutoApplySettings() {
       if (!response.ok) {
         throw new Error(typeof data?.detail === 'string' ? data.detail : 'Sheet import failed.')
       }
-      setImportMessage(`Imported ${data.imported} rows (${data.matched} matched to Radius jobs).`)
+      setImportMessage(sheetImportMessage(data))
       await refreshLiveStatus()
     } catch (error) {
       setImportError(error instanceof Error ? error.message : 'Sheet import failed.')
