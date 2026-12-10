@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.18'
+PIPELINE_VERSION = 'application-documents-v2.19'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -135,7 +135,6 @@ class _Skills(_Response):
 
 
 class _CvSlots(_Response):
-    headline: _SourcedText
     skills: list[_Skills]
     gaps: list[_Gap] = Field(default_factory=list)
     keywords: list[str] = Field(default_factory=list)
@@ -509,19 +508,27 @@ def _headline_limit(base_text: str) -> int:
     return max(70, len(base_text.strip()) + 10)
 
 
+def _has_base_headline(base: CvDocument) -> bool:
+    """Whether the base CV has a visible headline that tailoring should rewrite."""
+    return not base.headline.hidden and bool(base.headline.text.strip())
+
+
 def cv_format(base: CvDocument) -> dict:
     """Layout facts of the base headline and profile that tailoring keeps; only wording changes."""
-    headline = base.headline.text.strip()
-    separator = _headline_separator(headline)
+    headline_format = None
+    if _has_base_headline(base):
+        headline = base.headline.text.strip()
+        separator = _headline_separator(headline)
+        headline_format = {
+            'base_text': headline, 'max_chars': _headline_limit(headline),
+            **({'separator': separator, 'segments': len(headline.split(separator))} if separator else {}),
+        }
     profile = next((s for s in base.sections if s.kind == 'profile'), None)
     units = [unit for unit in (profile.units if profile else []) if not unit.hidden and unit.text.strip()]
     text = ' '.join(unit.text.strip() for unit in units)
     count = len(editorial.sentences(text)) if text else 2
     return {
-        'headline': {
-            'base_text': headline, 'max_chars': _headline_limit(headline),
-            **({'separator': separator, 'segments': len(headline.split(separator))} if separator else {}),
-        },
+        'headline': headline_format,
         'profile': {
             'paragraphs': max(1, len(units)),
             'sentences': max(1, min(_MAX_PROFILE_SENTENCES, count)),
@@ -626,7 +633,7 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
     entries_model = create_model('CvEntries', __base__=_Response, **entry_fields)
     # Keep any scoped facts within one entry per sentence. General facts supply identity.
     if not profile_scopes:
-        profile_scopes.append({'cv:headline'})
+        profile_scopes.append(set(evidence) or {'cv:headline'})
     sentence = Union[tuple(
         create_model(
             f'CvProfileSentence{index}', __base__=_Text,
@@ -640,13 +647,16 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
         first=(sentence, ...), second=(sentence | None, ...), third=(sentence | None, ...), fourth=(sentence | None, ...),
     )
     headline_field: dict = {}
-    if 'separator' in shape['headline']:
-        # Pillar headlines keep their separator and part count: the model writes the parts only.
-        segments = shape['headline']['segments']
-        headline_field['headline'] = (create_model(
-            'CvHeadlineSegments', __base__=_Response,
-            segments=(list[str], Field(min_length=segments, max_length=segments)), sources=(list[str], ...),
-        ), ...)
+    if shape['headline'] is not None:
+        if 'separator' in shape['headline']:
+            # Pillar headlines keep their separator and part count: the model writes the parts only.
+            segments = shape['headline']['segments']
+            headline_field['headline'] = (create_model(
+                'CvHeadlineSegments', __base__=_Response,
+                segments=(list[str], Field(min_length=segments, max_length=segments)), sources=(list[str], ...),
+            ), ...)
+        else:
+            headline_field['headline'] = (_SourcedText, ...)
     response = create_model(
         'CvDraft', __base__=_CvSlots, entries=(entries_model, ...), profile=(profile, ...), **headline_field,
     )
@@ -725,20 +735,22 @@ def _cv_from_slots(
         issues.append(_ProseIssue('cv_unknown_id', message, 'review_format', message))
 
     shape = cv_format(base)
-    raw_headline = reply['headline']
-    if 'segments' in raw_headline:
-        separator = shape['headline']['separator']
-        raw_headline = {'text': separator.join(' '.join(part.split()) for part in raw_headline['segments']),
-                        'sources': raw_headline['sources']}
-    headline = _SourcedText.model_validate(raw_headline)
-    if not headline.sources:
-        issues.append(_ProseIssue(
-            'cv_missing_sources',
-            'Headline is missing evidence ids; cite the evidence supporting the headline.',
-            'review_grounding',
-            'The rewritten CV headline lacked evidence source citations.',
-            unit_id=base.headline.id,
-        ))
+    headline: _SourcedText | None = None
+    if shape['headline'] is not None:
+        raw_headline = reply['headline']
+        if 'segments' in raw_headline:
+            separator = shape['headline']['separator']
+            raw_headline = {'text': separator.join(' '.join(part.split()) for part in raw_headline['segments']),
+                            'sources': raw_headline['sources']}
+        headline = _SourcedText.model_validate(raw_headline)
+        if not headline.sources:
+            issues.append(_ProseIssue(
+                'cv_missing_sources',
+                'Headline is missing evidence ids; cite the evidence supporting the headline.',
+                'review_grounding',
+                'The rewritten CV headline lacked evidence source citations.',
+                unit_id=base.headline.id,
+            ))
 
     skill_sections = {s.id for s in base.sections if s.kind == 'skills'}
     skills: dict[str, _Skills] = {}
@@ -766,13 +778,14 @@ def _cv_from_slots(
         used_ids.add(candidate)
         return candidate
 
-    original_headline = doc.headline
-    doc.headline = _ai(original_headline.id, headline, hidden=original_headline.hidden,
-                       lead_in=original_headline.lead_in)
-    if doc.headline.text == original_headline.text:
-        doc.headline.origin = 'source'
-    else:
-        doc.headline.original_text = original_headline.text
+    if headline is not None:
+        original_headline = doc.headline
+        doc.headline = _ai(original_headline.id, headline, hidden=original_headline.hidden,
+                           lead_in=original_headline.lead_in)
+        if doc.headline.text == original_headline.text:
+            doc.headline.origin = 'source'
+        else:
+            doc.headline.original_text = original_headline.text
     profile = next((s for s in doc.sections if s.kind == 'profile'), None)
     if profile is not None:
         written = [_SourcedText.model_validate(sentence) for sentence in reply['profile'].values() if sentence is not None]
@@ -1564,7 +1577,7 @@ def _snapshot_sources(doc: Document, evidence: dict[str, str], inp: PreparationI
     doc.review_sources = source_texts
 
 
-def _units(doc: Document) -> list[dict]:
+def _units(doc: Document, *, include_empty_headline: bool = False) -> list[dict]:
     context = {}
     if isinstance(doc, CvDocument):
         for section in doc.sections:
@@ -1574,8 +1587,11 @@ def _units(doc: Document) -> list[dict]:
                 for unit in entry.intro + entry.units:
                     context[unit.id] = {'section': section.kind, 'entry_id': entry.id,
                                         'company': entry.locked.company, 'title': entry.locked.title}
-    return [{**unit.model_dump(exclude={'original_text', 'ai_edited', 'reviewed_text'}), 'context': context.get(unit.id, {})}
-            for unit in walk_units(doc)]
+    return [
+        {**unit.model_dump(exclude={'original_text', 'ai_edited', 'reviewed_text'}), 'context': context.get(unit.id, {})}
+        for unit in walk_units(doc)
+        if include_empty_headline or not (isinstance(doc, CvDocument) and unit is doc.headline and not unit_full_text(unit))
+    ]
 
 
 def _ground(doc: Document, evidence: dict, inp: PreparationInput, base: CvDocument) -> list[Finding]:
@@ -2031,7 +2047,7 @@ def revise_unit(
         raise KeyError(unit_id)
     base = CvDocument.model_validate(inp.base_cv)
     evidence = build_evidence(base, inp.profile)
-    context = next(item for item in _units(doc) if item['id'] == unit_id)
+    context = next(item for item in _units(doc, include_empty_headline=True) if item['id'] == unit_id)
     prompt = _prompt('revise', inp, evidence, targets=posting_targets(inp), unit=context, instruction=instruction)
 
     def accept(output: dict) -> Unit:

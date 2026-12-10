@@ -19,7 +19,8 @@ How your answer is used
   that the applicant accepts, edits or restores.
 - Checks that reject the whole draft: a number not in the unit's cited sources, a citation of
   another entry's evidence, a scope qualifier not in the cited evidence (see Truthfulness), first
-  person in the profile, a headline over FORMAT.headline.max_chars, or a CV longer than two pages.
+  person in the profile, a headline over FORMAT.headline.max_chars (when FORMAT.headline is set),
+  or a CV longer than two pages.
 - Checks shown to the applicant as review notes: tools or terms not found in the cited evidence or
   profile skills, a rewrite that drops a detail of its base bullet, four-word phrases repeated
   between bullets of one entry, an opening verb starting more than two bullets, profile sentences
@@ -41,7 +42,7 @@ ATS keyword planning
   happens to have related experience. Employer onboarding as a benefit is not a duty of the role.
 - For each term, identify its supporting evidence, the best existing section and unit, and the
   minimum useful number of occurrences. Place a core verified functional pillar in the headline
-  or profile where appropriate, demonstrate a method/tool in its own entry's achievement bullet,
+  (when present) or profile where appropriate, demonstrate a method/tool in its own entry's achievement bullet,
   and prioritise an existing skill item when it already contains the term. Skills can only be
   reordered, not renamed or added. Unsupported requirements belong in `gaps`, not CV text.
 - Prefer one strong evidenced use to repetition. Repeat a priority term in the profile and a
@@ -64,8 +65,8 @@ ATS keyword planning
   Use the exact posting term where idiomatic and truthful, not an awkward insertion to fill a list.
 
 Recruiter scan and natural integration
-- Optimise for a six-second scan: make the role fit clear in the headline and profile opening,
-  lead each entry with its strongest relevant achievement and put the most relevant existing
+- Optimise for a six-second scan: make the role fit clear in the profile opening (and headline
+  when present), lead each entry with its strongest relevant achievement and put the most relevant existing
   skills first. Work within the fixed section order, entry chronology and profile format.
 - Look for up to three places where vague activity wording undersells a verified achievement,
   hides its scope or buries its result. Make those facts easy to spot without strengthening the
@@ -87,8 +88,10 @@ Format
   wording: the same structure, separator, number of parts, sentence count and similar length.
 
 Headline
-- Return: when FORMAT.headline has `segments`, exactly that many parts in `headline.segments`;
-  otherwise one line no longer than FORMAT.headline.max_chars. Cite the supporting evidence ids.
+- When FORMAT.headline is null, the base CV has no headline: omit it and do not invent one.
+- Return (only when FORMAT.headline is set): when FORMAT.headline has `segments`, exactly that many
+  parts in `headline.segments`; otherwise one line no longer than FORMAT.headline.max_chars. Cite the
+  supporting evidence ids.
 - Write: short noun phrases naming 2–3 verified functional pillars, ordered by fit for the
   posting's core duties, in the posting's role-family wording where it accurately describes
   verified work. No unheld job title; no single study project promoted to a specialty.

@@ -1710,6 +1710,60 @@ class CvFormatTests(unittest.TestCase):
         self.assertEqual(len(profile), len(base_profile))
         self.assertEqual(len(pipeline.editorial.sentences(profile[0].text)), 3)
 
+    def test_missing_or_hidden_base_headline_skips_headline_generation(self):
+        from hiring_scraper.documents.schema import Unit
+
+        for headline in (
+            Unit(id='u-headline', text=''),
+            Unit(id='u-headline', text='Workshop designer', hidden=True),
+        ):
+            base = CvDocument.model_validate(inputs().base_cv)
+            base.headline = headline
+            self.assertIsNone(pipeline.cv_format(base)['headline'])
+            _, response, slot_map = pipeline._cv_contract(base)
+            self.assertNotIn('headline', response.model_json_schema()['properties'])
+            reply = cv_reply()
+            reply.pop('headline')
+            reply['profile']['first'] = {
+                'text': 'Designed a public workshop for the city library.',
+                'sources': ['cv:work-1:b1'],
+            }
+            doc, _ = pipeline._cv_from_slots(reply, response, slot_map, base)
+            self.assertEqual(doc.headline.text, headline.text)
+            self.assertEqual(doc.headline.origin, 'source')
+            self.assertEqual(doc.headline.hidden, headline.hidden)
+            if not headline.text:
+                self.assertNotIn('u-headline', [u['id'] for u in pipeline._units(doc)])
+                self.assertIn('u-headline', [u['id'] for u in pipeline._units(doc, include_empty_headline=True)])
+
+    def test_prepare_documents_without_base_headline_does_not_create_one(self):
+        inp = inputs(mode='full')
+        inp.base_cv['headline']['text'] = ''
+        no_headline_cv = cv_reply()
+        no_headline_cv.pop('headline')
+        no_headline_cv['profile']['first'] = {
+            'text': 'Designed a public workshop for the city library.',
+            'sources': ['cv:work-1:b1'],
+        }
+        seen_schemas = []
+        seen_prompts = []
+
+        def fake_generate(prompt, schema):
+            seen_prompts.append(prompt)
+            seen_schemas.append(schema)
+            if len(seen_schemas) == 1:
+                return no_headline_cv
+            if len(seen_schemas) == 2:
+                return slot_letter_reply(schema, letter_reply())
+            return {'findings': [], 'patches': []}
+
+        hooks = pipeline.StageHooks(lambda _: None, lambda *_: None, lambda _: None, lambda: False)
+        result = pipeline.prepare_documents(inp, fake_generate, hooks)
+        self.assertNotIn('headline', seen_schemas[0]['properties'])
+        self.assertEqual(result.cv['headline']['text'], '')
+        self.assertEqual(result.cv['headline']['origin'], 'source')
+        self.assertNotIn('"u-headline"', seen_prompts[2])
+
 
 class TailoringContractTests(unittest.TestCase):
     """Rewrites draw on profile evidence and posting terms; gaps become review notes."""

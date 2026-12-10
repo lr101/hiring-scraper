@@ -24,14 +24,15 @@ Findings (anchor to `unit_id`, or `null` for document-level)
   name. Keep genuine identifiers correct, use readable forms such as "Schwindt Digital" and
   "SolidWorks-Zertifizierung (CSWA)", and focus on evidenced actions and outcomes. A tool should
   appear in the example that demonstrates it, without mechanical keyword stuffing.
-- `format`: overflow past page limits (CV > 2 pages, letter > 1 page), headline > 70 characters,
-  or unbalanced paragraph lengths.
+- `format`: overflow past page limits (CV > 2 pages, letter > 1 page), headline > 70 characters
+  (when a headline is present), or unbalanced paragraph lengths. Do not suggest adding a headline
+  when the base CV has none.
 - Include the exact affected wording in `claim`, a brief `suggestion`, and a complete `replacement`
   backed by the same citations when available (empty strings otherwise).
 
 ATS and recruiter scan review
 - Check the CV against the posting's most important duties and requirements: are supported terms
-  easy to find in the headline/profile, relevant achievements or existing skills? Flag a critical
+  easy to find in the headline (when present), profile, relevant achievements or existing skills? Flag a critical
   supported term missing from the CV as `coverage`, even when the letter mentions it. Unsupported
   requirements remain gaps; never recommend adding them as facts.
 - Check whether the opening communicates the strongest relevant credential and whether vague

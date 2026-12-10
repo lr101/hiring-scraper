@@ -401,7 +401,10 @@ export function CvView({
   }, [doc, showHidden, className])
 
   const showPhoto = Boolean(photoUrl?.trim())
-  const showHeadline = showHidden || !doc.headline.hidden
+  const hasHeadlineContent = Boolean(doc.headline.lead_in.trim() || doc.headline.text.trim())
+  const showHeadline =
+    (hasHeadlineContent || (Boolean(renderUnit) && doc.headline.origin !== 'source')) &&
+    (showHidden || !doc.headline.hidden)
   const profile = doc.sections[0]?.kind === 'profile' ? doc.sections[0] : null
   const leadingProfile = profile && isVisibleSection(profile, showHidden) ? profile : null
   const remainingSections = (profile ? doc.sections.slice(1) : doc.sections)
