@@ -363,31 +363,14 @@ class CleanupTests(unittest.TestCase):
             session.add_all([
                 JobVacancyGroup(job_id=j_receipt.id, vacancy_group_id=j_receipt.id),
                 JobVacancyIdentity(key_hash='hash-receipted-solo', vacancy_group_id=j_receipt.id),
-                AutoApplySendReceipt(
-                    job_id=j_receipt.id,
-                    vacancy_key=f'vg:{j_receipt.id}',
-                    company_key='acme',
-                    channel='email',
-                    first_attempt_at=self.now - timedelta(days=45),
-                ),
+                AutoApplySendReceipt(job_id=j_receipt.id, created_at=self.now - timedelta(days=45)),
                 JobVacancyGroup(job_id=j_anchor.id, vacancy_group_id=j_anchor.id),
                 JobVacancyGroup(job_id=j_sibling.id, vacancy_group_id=j_anchor.id),
                 JobVacancyIdentity(key_hash='hash-receipted-group', vacancy_group_id=j_anchor.id),
-                AutoApplySendReceipt(
-                    job_id=j_sibling.id,
-                    vacancy_key=f'vg:{j_anchor.id}',
-                    company_key='acme',
-                    channel='form',
-                    first_attempt_at=self.now - timedelta(days=45),
-                ),
+                AutoApplySendReceipt(job_id=j_sibling.id, created_at=self.now - timedelta(days=45)),
                 JobVacancyGroup(job_id=j_notified.id, vacancy_group_id=j_notified.id),
                 JobVacancyIdentity(key_hash='hash-notified-solo', vacancy_group_id=j_notified.id),
-                AutoApplyNotifiedJob(
-                    job_id=j_notified.id,
-                    claim_token='11111111-1111-1111-1111-111111111111',
-                    state='notified',
-                    reserved_at=self.now - timedelta(days=45),
-                ),
+                AutoApplyNotifiedJob(job_id=j_notified.id, notified_at=self.now - timedelta(days=45)),
             ])
             receipt_id, anchor_id, sibling_id = j_receipt.id, j_anchor.id, j_sibling.id
             notified_id, control_id = j_notified.id, j_control.id

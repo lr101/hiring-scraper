@@ -225,10 +225,9 @@ class HistoricalUpgradeTests(unittest.TestCase):
                     # 0045 (local job analysis), 0046 (precomputed job location scopes),
                     # 0047 (analysis pre-ranking gate), 0048 (plain pre-rank similarity),
                     # 0049 (discovery claim indexes), 0050 (skip repeated writes), 0051 (cleanup indexes),
-                    # 0052 (scrape filter), 0053 (single profile), 0054 (auto-apply), 0055 (auto-apply inbox),
-                    # or 0056 (auto-apply hardening), or 0057 (auto-apply inbox hardening).
+                    # 0052 (scrape filter), 0053 (single profile), or 0054 (auto-apply).
                     if not file.name.startswith(('0044_', '0045_', '0046_', '0047_', '0048_', '0049_', '0050_', '0051_',
-                                                 '0052_', '0053_', '0054_', '0055_', '0056_', '0057_')):
+                                                 '0052_', '0053_', '0054_')):
                         (Path(folder) / file.name).symlink_to(file)
                 old_config.set_main_option('version_locations', folder)
                 command.upgrade(old_config, 'head')
@@ -766,150 +765,51 @@ class HistoricalUpgradeTests(unittest.TestCase):
             engine = create_engine(self.target)
             self.addCleanup(engine.dispose)
 
-            def tables() -> set[str]:
+            def query(sql: str, **params) -> set:
                 with engine.connect() as connection:
-                    return set(connection.execute(text(
-                        "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
-                    )).scalars())
+                    return set(connection.scalars(text(sql), params).all())
+
+            def tables() -> set[str]:
+                return query("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()")
 
             def cols(table_name: str) -> set[str]:
-                with engine.connect() as connection:
-                    return set(connection.scalars(text(
-                        "SELECT column_name FROM information_schema.columns "
-                        "WHERE table_schema = current_schema() AND table_name = :t"
-                    ), {'t': table_name}).all())
+                return query("SELECT column_name FROM information_schema.columns "
+                             "WHERE table_schema = current_schema() AND table_name = :t", t=table_name)
 
-            def idx_names(table_name: str) -> set[str]:
-                with engine.connect() as connection:
-                    return set(connection.scalars(text(
-                        "SELECT indexname FROM pg_indexes "
-                        "WHERE schemaname = current_schema() AND tablename = :t"
-                    ), {'t': table_name}).all())
-
-            def idx_def(name: str) -> str | None:
-                with engine.connect() as connection:
-                    return connection.scalar(text(
-                        "SELECT indexdef FROM pg_indexes "
-                        "WHERE schemaname = current_schema() AND indexname = :n"
-                    ), {'n': name})
-
-            def con_names(table_name: str) -> set[str]:
-                with engine.connect() as connection:
-                    return set(connection.scalars(text(
-                        "SELECT conname FROM pg_constraint "
-                        "WHERE conrelid = to_regclass(:t)"
-                    ), {'t': table_name}).all())
+            def idx_def(name: str) -> str:
+                return next(iter(query("SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() "
+                                       "AND indexname = :n", n=name)), '')
 
             expected_tables = {
-                'auto_apply_settings',
-                'external_applications',
-                'auto_applications',
-                'auto_apply_send_receipts',
-                'auto_apply_notifications',
-                'auto_apply_notified_jobs',
-                'auto_apply_inbox_state',
-                'application_emails',
+                'auto_apply_settings', 'external_applications', 'auto_applications', 'auto_apply_send_receipts',
+                'auto_apply_notifications', 'auto_apply_notified_jobs', 'auto_apply_inbox_state',
+                'auto_apply_inbox_effects', 'application_emails',
             }
+
+            def assert_schema_matches_models() -> None:
+                self.assertTrue(expected_tables.issubset(tables()))
+                for table_name in (*sorted(expected_tables), 'application_momentum_events'):
+                    orm_table = Base.metadata.tables[table_name]
+                    self.assertEqual(cols(table_name), set(orm_table.c.keys()), table_name)
+                    indexes = query("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() "
+                                    "AND tablename = :t", t=table_name)
+                    self.assertTrue({index.name for index in orm_table.indexes}.issubset(indexes), table_name)
+
             self.assertTrue(expected_tables.isdisjoint(tables()))
-            self.assertNotIn('sheet_row_key', cols('application_momentum_events'))
-            self.assertNotIn('source', cols('application_momentum_events'))
-
             command.upgrade(self.config, '0054_auto_apply')
-            self.assertTrue(expected_tables.issubset(tables()))
-            self.assertNotIn('auto_apply_notified_vacancies', tables())
-
-            # Verify migrated schema matches ORM models for every auto-apply table + application_momentum_events.
-            for table_name in (*sorted(expected_tables), 'application_momentum_events'):
-                orm_table = Base.metadata.tables[table_name]
-                self.assertEqual(cols(table_name), set(orm_table.c.keys()), table_name)
-                orm_indexes = {index.name for index in orm_table.indexes}
-                self.assertTrue(orm_indexes.issubset(idx_names(table_name)), table_name)
-
-            self.assertIn('rearmed_at', cols('auto_applications'))
-            self.assertNotIn('screenshot', cols('auto_applications'))
-            self.assertIn('notified_at', cols('auto_applications'))
-            self.assertIn('notify_skipped', cols('auto_applications'))
-            self.assertIn('notify_attempts', cols('auto_applications'))
-            self.assertIn('notify_next_attempt_at', cols('auto_applications'))
-            self.assertIn('notify_claim_token', cols('auto_applications'))
-            self.assertIn('notify_claimed_at', cols('auto_applications'))
-            self.assertEqual(
-                cols('auto_apply_send_receipts'),
-                {'id', 'job_id', 'vacancy_key', 'company_key', 'channel', 'first_attempt_at', 'claim_token', 'auto_application_id'},
-            )
-            self.assertIn('auto_apply_send_receipts_job_id_key', con_names('auto_apply_send_receipts'))
-            self.assertNotIn('auto_apply_send_receipts_vacancy_key_key', con_names('auto_apply_send_receipts'))
-            self.assertEqual(
-                cols('auto_apply_notifications'),
-                {'id', 'message_id', 'sent_at', 'row_count'},
-            )
-            self.assertIn('auto_apply_notifications_message_id_key', con_names('auto_apply_notifications'))
-            self.assertEqual(
-                cols('auto_apply_notified_jobs'),
-                {'job_id', 'claim_token', 'state', 'reserved_at'},
-            )
-            self.assertIn('ck_auto_apply_notified_jobs_state', con_names('auto_apply_notified_jobs'))
-            with engine.connect() as connection:
-                triggers = set(connection.scalars(text(
-                    "SELECT tgname FROM pg_trigger "
-                    "WHERE tgrelid = to_regclass('user_profiles') AND NOT tgisinternal"
-                )).all())
-            self.assertIn('user_profiles_disable_auto_apply', triggers)
-            self.assertIn('send_attempted', idx_def('uq_auto_applications_live_vacancy') or '')
-            live_sent_idx = idx_def('ix_auto_applications_live_sent') or ''
-            self.assertIn('send_attempted', live_sent_idx)
-            self.assertIn("channel", live_sent_idx)
-            self.assertIn('email', live_sent_idx)
-            self.assertIn('form_ready', idx_def('ix_auto_applications_form_ready_notify') or '')
-            self.assertIn('ck_application_emails_match_strength', con_names('application_emails'))
-            self.assertIn('no_effect_reason', cols('application_emails'))
-            self.assertIn('raw_sha256', cols('application_emails'))
-            self.assertNotIn('fingerprint', cols('application_emails'))
-            self.assertNotIn('uq_application_emails_message_id', con_names('application_emails'))
-            self.assertTrue({
-                'ix_application_emails_message_id',
-                'uq_application_emails_delivery',
-                'ix_application_emails_raw_sha256',
-                'ix_application_emails_active_kind',
-                'ix_application_emails_snippet_cleanup',
-            }.issubset(idx_names('application_emails')))
-            # Round 28 (item 4): the cursor and the delivery key are scoped to the IMAP account.
-            self.assertTrue({'account_id', 'initial_scan'}.issubset(cols('auto_apply_inbox_state')))
-            # Round 29 (item 1): one cursor row per IMAP account.
-            self.assertNotIn('id', cols('auto_apply_inbox_state'))
-            with engine.connect() as connection:
-                inbox_state_pk = connection.scalars(text(
-                    "SELECT a.attname FROM pg_index i "
-                    "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
-                    "WHERE i.indrelid = to_regclass('auto_apply_inbox_state') AND i.indisprimary"
-                )).all()
-            self.assertEqual(inbox_state_pk, ['account_id'])
-            self.assertIn('account_id', cols('application_emails'))
-            self.assertIn(
-                '(account_id, folder, uidvalidity, uid) NULLS NOT DISTINCT',
-                idx_def('uq_application_emails_delivery') or '',
-            )
-            self.assertIsNotNone(idx_def('ix_external_applications_url_key'))
-            self.assertIsNotNone(idx_def('uq_application_momentum_sheet_row'))
+            assert_schema_matches_models()
+            # Never apply twice: one live row per vacancy, one receipt per job (no profile key).
+            self.assertIn('send_attempted', idx_def('uq_auto_applications_live_vacancy'))
+            self.assertNotIn('profile_id', cols('auto_apply_send_receipts'))
+            self.assertIn('(account_id, folder, uidvalidity, uid)', idx_def('uq_application_emails_delivery'))
+            self.assertIn('sheet_row_key', idx_def('uq_application_momentum_sheet_row'))
 
             command.downgrade(self.config, '0053_single_profile')
             self.assertTrue(expected_tables.isdisjoint(tables()))
-            self.assertNotIn('sheet_row_key', cols('application_momentum_events'))
-            self.assertNotIn('source', cols('application_momentum_events'))
-            self.assertIsNone(idx_def('uq_application_momentum_sheet_row'))
-            with engine.connect() as connection:
-                triggers_after = set(connection.scalars(text(
-                    "SELECT tgname FROM pg_trigger "
-                    "WHERE tgrelid = to_regclass('user_profiles') AND NOT tgisinternal"
-                )).all())
-            self.assertNotIn('user_profiles_disable_auto_apply', triggers_after)
+            self.assertFalse({'sheet_row_key', 'source'} & cols('application_momentum_events'))
 
             command.upgrade(self.config, 'head')
-            self.assertTrue(expected_tables.issubset(tables()))
-            for table_name in (*sorted(expected_tables), 'application_momentum_events'):
-                orm_table = Base.metadata.tables[table_name]
-                self.assertEqual(cols(table_name), set(orm_table.c.keys()), table_name)
-
+            assert_schema_matches_models()
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import AutoApplyInbox, { type EmailKind, type InboxStatusData } from './AutoApplyInbox'
+import AutoApplyInbox, { type InboxStatusData } from './AutoApplyInbox'
 import { SkeletonBlock, SkeletonLine } from './Skeleton'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -27,8 +27,7 @@ type AutoApplySettingsData = {
   channels: Channel[]
   sheet_url: string | null
   sheet_interval_minutes: number
-  inbox_enabled?: boolean
-  settings_version?: number
+  inbox_enabled: boolean
   updated_at: string | null
 }
 
@@ -43,8 +42,6 @@ type AutoApplyLiveStatus = {
     last_attempt_at: string | null
     last_error: string | null
     row_count: number
-    generation?: number
-    imported_current_url?: boolean
   }
   counts: Record<string, number>
 }
@@ -53,46 +50,26 @@ type AutoApplyStatusResponse = AutoApplyLiveStatus & {
   settings: AutoApplySettingsData
 }
 
-type TimelineEmail = {
-  id: number
-  kind: EmailKind
-  label: string
-  subject: string
-  from_address: string
-  received_at: string
-  snippet: string
-  confidence: number
-  applied: boolean
-  can_undo: boolean
-  resolved_by: 'auto' | 'user'
-}
-
 type NotificationStatus = 'sent' | 'skipped' | 'pending' | 'not_configured' | 'failed'
 
 type AutoApplicationItem = {
   id: number
-  profile_id: number
   job_id: number | null
   job_title: string | null
   company_name: string | null
-  job_url: string | null
-  vacancy_key: string
-  company_keys: string[]
   channel: Channel
   target: string
   mode: AutoApplyMode
   state: LedgerState
-  send_attempted?: boolean
+  send_attempted: boolean
   reason: string | null
   attempts: number
+  next_attempt_at: string | null
   created_at: string
   updated_at: string
   sent_at: string | null
-  notified_at?: string | null
-  notify_skipped?: boolean
-  notify_attempts?: number
-  notification_status?: NotificationStatus | null
-  emails?: TimelineEmail[]
+  notified_at: string | null
+  notification_status: NotificationStatus | null
 }
 
 const STATE_LABELS: Record<LedgerState, string> = {
@@ -194,7 +171,6 @@ export default function AutoApplySettings() {
   const [loadingList, setLoadingList] = useState(false)
   const [resolvingId, setResolvingId] = useState<number | null>(null)
   const [confirmNotSentId, setConfirmNotSentId] = useState<number | null>(null)
-  const [activityError, setActivityError] = useState('')
   const statusAbortRef = useRef<AbortController | null>(null)
   const pageSize = 20
   const offset = page * pageSize
@@ -348,7 +324,6 @@ export default function AutoApplySettings() {
 
   async function handleResolve(id: number, resolution: 'sent' | 'skipped', confirmNotSent = false) {
     setResolvingId(id)
-    setActivityError('')
     try {
       const response = await fetch(`${API}/api/v1/auto-apply/applications/${id}/resolve`, {
         method: 'POST',
@@ -362,22 +337,6 @@ export default function AutoApplySettings() {
       }
     } finally {
       setResolvingId(null)
-    }
-  }
-
-  async function handleUndoEmail(emailId: number) {
-    setActivityError('')
-    const response = await fetch(`${API}/api/v1/auto-apply/inbox/${emailId}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ undo: true }),
-    })
-    if (response.ok) {
-      reloadActivity()
-      await refreshLiveStatus()
-    } else {
-      const data = await response.json().catch(() => null)
-      setActivityError(typeof data?.detail === 'string' ? data.detail : 'Could not undo email effect.')
     }
   }
 
@@ -592,7 +551,7 @@ export default function AutoApplySettings() {
         <label className="settings-check">
           <input
             type="checkbox"
-            checked={Boolean(settings.inbox_enabled)}
+            checked={settings.inbox_enabled}
             disabled={saving}
             onChange={event => void patchSettings({ inbox_enabled: event.target.checked })}
           />
@@ -719,8 +678,6 @@ export default function AutoApplySettings() {
         ))}
       </div>
 
-      {activityError && <p className="settings-error" role="alert">{activityError}</p>}
-
       {items.length === 0 ? (
         <p className="settings-note auto-apply-empty">No auto-apply activity in this view yet.</p>
       ) : (
@@ -738,7 +695,7 @@ export default function AutoApplySettings() {
                     {item.job_id ? (
                       <a href={`/jobs/${item.job_id}`}>{item.job_title || `Job #${item.job_id}`}</a>
                     ) : (
-                      <strong>{item.job_title || item.vacancy_key}</strong>
+                      <strong>{item.job_title || 'Job no longer available'}</strong>
                     )}
                     {item.company_name && <span className="auto-apply-company">{item.company_name}</span>}
                   </div>
@@ -763,28 +720,6 @@ export default function AutoApplySettings() {
                         </>
                       )}
                     </p>
-                  )}
-                  {item.emails && item.emails.length > 0 && (
-                    <ul className="auto-apply-timeline" aria-label="Email timeline">
-                      {item.emails.map(mail => (
-                        <li key={mail.id} className="auto-apply-timeline-entry">
-                          <span className={`auto-apply-chip auto-apply-inbox-chip-${mail.kind}`}>
-                            {mail.label}
-                          </span>
-                          <span className="auto-apply-timeline-subject">{mail.subject || mail.from_address}</span>
-                          <span className="auto-apply-time">{formatDate(mail.received_at)}</span>
-                          {mail.can_undo && (
-                            <button
-                              type="button"
-                              className="text-button"
-                              onClick={() => void handleUndoEmail(mail.id)}
-                            >
-                              Not right?
-                            </button>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
                   )}
                 </div>
                 {needsAction && (

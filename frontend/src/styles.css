@@ -2992,7 +2992,7 @@ html[data-theme="dark"] .auto-apply-chip-skipped { background: #2d363a; color: #
 .auto-apply-pager { display: flex; align-items: center; gap: 12px; }
 .auto-apply-empty { padding: 8px 0; }
 
-/* Auto-apply phase 2: application inbox, mail timeline & Today's focus alerts */
+/* Auto-apply: application inbox and Today's focus alerts */
 .auto-apply-inbox { margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--st-line); }
 .auto-apply-inbox-snippet {
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
@@ -3002,51 +3002,21 @@ html[data-theme="dark"] .auto-apply-chip-skipped { background: #2d363a; color: #
   padding: 6px 10px; border: 1px solid var(--st-line); border-radius: 8px;
   font: inherit; font-size: 12px; font-weight: 600;
 }
-.auto-apply-select {
-  padding: 6px 9px; border: 1px solid var(--st-line); border-radius: 8px;
-  background: var(--st-raised); color: var(--st-ink); font: inherit; font-size: 12px; max-width: 220px;
-}
 .auto-apply-inbox-link { color: var(--st-accent); font-weight: 600; text-decoration: none; }
 .auto-apply-inbox-link:hover { text-decoration: underline; }
-.auto-apply-timeline {
-  list-style: none; margin: 6px 0 0; padding: 6px 0 0 10px;
-  border-left: 2px solid var(--st-line); display: grid; gap: 5px;
-}
-.auto-apply-timeline-entry { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
-.auto-apply-timeline-subject { color: var(--st-ink); font-weight: 500; }
 .auto-apply-inbox-chip-interview { background: #e3f2e7; color: #22663c; }
-.auto-apply-inbox-chip-offer { background: #dff1ea; color: #195f4a; }
-.auto-apply-inbox-chip-request { background: #faefd8; color: #8c6216; }
-.auto-apply-inbox-chip-rejection { background: #f8e5e2; color: #9c3d30; }
+.auto-apply-inbox-chip-rejection,
 .auto-apply-inbox-chip-bounce { background: #f8e5e2; color: #9c3d30; }
 .auto-apply-inbox-chip-acknowledgement { background: #e6eef5; color: #315a7d; }
-.auto-apply-inbox-chip-other,
-.auto-apply-inbox-chip-delivery_delay { background: #ecefed; color: #56635c; }
-.auto-apply-inbox-chip-unparseable,
-.auto-apply-inbox-chip-too_large { background: #faefd8; color: #8c6216; }
-.auto-apply-inbox-confirm,
-.auto-apply-inbox-choices {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
-  margin-top: 6px; padding: 6px 10px; border: 1px solid var(--st-line); border-radius: 8px;
-  background: var(--st-raised);
-}
+.auto-apply-inbox-chip-other { background: #ecefed; color: #56635c; }
 html[data-theme="dark"] .auto-apply-inbox-chip-interview { background: #233b2d; color: #95d2aa; }
-html[data-theme="dark"] .auto-apply-inbox-chip-offer { background: #1e3b34; color: #8fd8c3; }
-html[data-theme="dark"] .auto-apply-inbox-chip-request { background: #3f331c; color: #e8c97b; }
 html[data-theme="dark"] .auto-apply-inbox-chip-rejection,
 html[data-theme="dark"] .auto-apply-inbox-chip-bounce { background: #422624; color: #ef9c91; }
 html[data-theme="dark"] .auto-apply-inbox-chip-acknowledgement { background: #223242; color: #9bc4e8; }
-html[data-theme="dark"] .auto-apply-inbox-chip-other,
-html[data-theme="dark"] .auto-apply-inbox-chip-delivery_delay { background: #2d363a; color: #b4c0c4; }
-html[data-theme="dark"] .auto-apply-inbox-chip-unparseable,
-html[data-theme="dark"] .auto-apply-inbox-chip-too_large { background: #3f331c; color: #e8c97b; }
+html[data-theme="dark"] .auto-apply-inbox-chip-other { background: #2d363a; color: #b4c0c4; }
 .journey-focus-inbox-list { margin-bottom: 8px; }
 .journey-focus-badge {
   flex: none; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
 }
 .journey-focus-badge-interview { background: #e3f2e7; color: #22663c; }
-.journey-focus-badge-offer { background: #dff1ea; color: #195f4a; }
-.journey-focus-badge-request { background: #faefd8; color: #8c6216; }
 html[data-theme="dark"] .journey-focus-badge-interview { background: #233b2d; color: #95d2aa; }
-html[data-theme="dark"] .journey-focus-badge-offer { background: #1e3b34; color: #8fd8c3; }
-html[data-theme="dark"] .journey-focus-badge-request { background: #3f331c; color: #e8c97b; }
