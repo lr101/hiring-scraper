@@ -776,13 +776,19 @@ class ApplySession:
 
     # --- Codex ----------------------------------------------------------------------------
 
+    def agent_prompt(self, instruction: str) -> str:
+        return build_prompt(self.context, sorted(self.files), instruction)
+
+    def agent_mcp_command(self) -> list[str]:
+        return [sys.executable, '-m', 'hiring_scraper.app.apply_mcp', self.socket_path]
+
     def _run_agent(self, instruction: str):
         from hiring_scraper.app import codex_runtime
         try:
             self.log('system', 'Codex started filling in the form.')
             codex_runtime.run_tool_agent(
-                build_prompt(self.context, sorted(self.files), instruction),
-                mcp_command=[sys.executable, '-m', 'hiring_scraper.app.apply_mcp', self.socket_path],
+                self.agent_prompt(instruction),
+                mcp_command=self.agent_mcp_command(),
                 on_event=self._agent_event, timeout=AGENT_SECONDS, cancelled=self._closing.is_set,
                 started=lambda process: setattr(self, '_agent_process', process),
                 model=os.environ.get('RADIUS_APPLY_MODEL') or None)

@@ -819,18 +819,23 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 'auto_apply_inbox_effects', 'application_emails',
             }
 
-            def assert_schema_matches_models() -> None:
+            def assert_schema_matches_models(*, at_head: bool) -> None:
                 self.assertTrue(expected_tables.issubset(tables()))
                 for table_name in (*sorted(expected_tables), 'application_momentum_events'):
                     orm_table = Base.metadata.tables[table_name]
-                    self.assertEqual(cols(table_name), set(orm_table.c.keys()), table_name)
+                    expected_cols = set(orm_table.c.keys())
+                    if not at_head and table_name == 'auto_apply_settings':
+                        expected_cols -= {
+                            'form_automation', 'digest_interval_hours', 'digest_last_sent_at', 'digest_last_attempt_at',
+                        }
+                    self.assertEqual(cols(table_name), expected_cols, table_name)
                     indexes = query("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() "
                                     "AND tablename = :t", t=table_name)
                     self.assertTrue({index.name for index in orm_table.indexes}.issubset(indexes), table_name)
 
             self.assertTrue(expected_tables.isdisjoint(tables()))
             command.upgrade(self.config, '0054_auto_apply')
-            assert_schema_matches_models()
+            assert_schema_matches_models(at_head=False)
             # Never apply twice: one live row per vacancy, one receipt per job (no profile key).
             self.assertIn('send_attempted', idx_def('uq_auto_applications_live_vacancy'))
             self.assertNotIn('profile_id', cols('auto_apply_send_receipts'))
@@ -842,7 +847,42 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertFalse({'sheet_row_key', 'source'} & cols('application_momentum_events'))
 
             command.upgrade(self.config, 'head')
-            assert_schema_matches_models()
+            assert_schema_matches_models(at_head=True)
+
+    def test_0056_autonomous_forms_up_down_up(self):
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0055_sheet_match_keys')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+
+            with engine.begin() as connection:
+                connection.execute(text(
+                    'INSERT INTO auto_apply_settings (id, daily_limit) VALUES (1, 50)'
+                ))
+
+            command.upgrade(self.config, '0056_autonomous_forms')
+            with engine.connect() as connection:
+                self.assertEqual(
+                    connection.execute(text(
+                        'SELECT daily_limit, form_automation, digest_interval_hours '
+                        'FROM auto_apply_settings WHERE id = 1'
+                    )).one(),
+                    (25, False, 12),
+                )
+
+            command.downgrade(self.config, '0055_sheet_match_keys')
+            with engine.begin() as connection:
+                connection.execute(text('UPDATE auto_apply_settings SET daily_limit = 40 WHERE id = 1'))
+
+            command.upgrade(self.config, '0056_autonomous_forms')
+            with engine.connect() as connection:
+                self.assertEqual(
+                    connection.execute(text(
+                        'SELECT daily_limit, form_automation, digest_interval_hours '
+                        'FROM auto_apply_settings WHERE id = 1'
+                    )).one(),
+                    (25, False, 12),
+                )
 
 if __name__ == '__main__':
     unittest.main()

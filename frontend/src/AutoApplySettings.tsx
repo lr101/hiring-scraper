@@ -25,6 +25,8 @@ type AutoApplySettingsData = {
   min_score: number
   manual_score: number
   daily_limit: number
+  form_automation: boolean
+  digest_interval_hours: number
   channels: Channel[]
   sheet_url: string | null
   sheet_interval_minutes: number
@@ -35,7 +37,12 @@ type AutoApplySettingsData = {
 type AutoApplyLiveStatus = {
   live_allowed: boolean
   smtp: { configured: boolean }
-  notify?: { configured: boolean; recipient_configured?: boolean; recipient_owned?: boolean }
+  notify?: {
+    configured: boolean
+    recipient_configured?: boolean
+    recipient_owned?: boolean
+    last_sent_at?: string | null
+  }
   inbox?: InboxStatusData
   sheet: {
     configured: boolean
@@ -124,6 +131,12 @@ function formatReason(item: AutoApplicationItem): string | null {
   if (item.reason === 'sheet_stale') {
     return 'Waiting for a fresh import of your manual-applications sheet.'
   }
+  if (item.reason === 'chatgpt_not_connected') {
+    return 'Waiting for ChatGPT to be connected in Settings.'
+  }
+  if (item.reason === 'form_automation_off') {
+    return 'Website automation is turned off.'
+  }
   return item.reason
 }
 
@@ -157,7 +170,11 @@ export default function AutoApplySettings() {
 
   const [minScore, setMinScore] = useState('60')
   const [manualScore, setManualScore] = useState('85')
-  const [dailyLimit, setDailyLimit] = useState('5')
+  const [dailyLimit, setDailyLimit] = useState('25')
+  const [digestInterval, setDigestInterval] = useState('12')
+  const [sendingDigest, setSendingDigest] = useState(false)
+  const [digestMessage, setDigestMessage] = useState('')
+  const [digestError, setDigestError] = useState('')
   const [sheetUrl, setSheetUrl] = useState('')
   const [sheetInterval, setSheetInterval] = useState('30')
   const [importing, setImporting] = useState(false)
@@ -180,6 +197,7 @@ export default function AutoApplySettings() {
     setMinScore(String(settings.min_score))
     setManualScore(String(settings.manual_score))
     setDailyLimit(String(settings.daily_limit))
+    setDigestInterval(String(settings.digest_interval_hours ?? 12))
     setSheetUrl(settings.sheet_url ?? '')
     setSheetInterval(String(settings.sheet_interval_minutes))
   }, [])
@@ -289,6 +307,7 @@ export default function AutoApplySettings() {
       if ('min_score' in patch) setMinScore(String(parsed.settings.min_score))
       if ('manual_score' in patch) setManualScore(String(parsed.settings.manual_score))
       if ('daily_limit' in patch) setDailyLimit(String(parsed.settings.daily_limit))
+      if ('digest_interval_hours' in patch) setDigestInterval(String(parsed.settings.digest_interval_hours ?? 12))
       if ('sheet_url' in patch) setSheetUrl(parsed.settings.sheet_url ?? '')
       if ('sheet_interval_minutes' in patch) setSheetInterval(String(parsed.settings.sheet_interval_minutes))
       setSaveMessage(feedback)
@@ -320,6 +339,31 @@ export default function AutoApplySettings() {
       await refreshLiveStatus()
     } finally {
       setImporting(false)
+    }
+  }
+
+  async function handleSendDigestNow() {
+    setSendingDigest(true)
+    setDigestError('')
+    setDigestMessage('')
+    try {
+      const response = await fetch(`${API}/api/v1/auto-apply/digest/send`, { method: 'POST' })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) {
+        throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not send update digest.')
+      }
+      const count = Number(data?.sent ?? 0)
+      setDigestMessage(
+        count > 0
+          ? `Digest sent with ${count} update${count === 1 ? '' : 's'}.`
+          : 'No new job updates to include right now.',
+      )
+      reloadActivity()
+      await refreshLiveStatus()
+    } catch (error) {
+      setDigestError(error instanceof Error ? error.message : 'Could not send update digest.')
+    } finally {
+      setSendingDigest(false)
     }
   }
 
@@ -371,6 +415,7 @@ export default function AutoApplySettings() {
     Number(minScore) !== settings.min_score ||
     Number(manualScore) !== settings.manual_score ||
     Number(dailyLimit) !== settings.daily_limit
+  const digestDirty = Number(digestInterval) !== (settings.digest_interval_hours ?? 12)
   const sheetDirty =
     sheetUrl.trim() !== (settings.sheet_url ?? '') ||
     Number(sheetInterval) !== settings.sheet_interval_minutes
@@ -401,7 +446,7 @@ export default function AutoApplySettings() {
           {settings.enabled ? 'Auto-apply is enabled' : 'Auto-apply is off'}
         </label>
         <p className="settings-note">
-          Live sends today (UTC): <strong>{counts.sent_today ?? 0} / {counts.daily_limit ?? settings.daily_limit}</strong>
+          Live attempts today (UTC): <strong>{counts.sent_today ?? 0} / {counts.daily_limit ?? settings.daily_limit}</strong>
         </p>
       </div>
     </div>
@@ -409,7 +454,7 @@ export default function AutoApplySettings() {
     <div className="settings-row">
       <div className="settings-row-label">
         <h3 id="auto-apply-mode-heading">Mode</h3>
-        <p>Dry run prepares documents and previews email sends without contacting SMTP. Live mode sends email applications automatically. In both modes, web-form jobs go straight to Open to complete (auto-apply never opens employer pages or submits web forms in v1).</p>
+        <p>Dry run prepares documents and previews applications without contacting employers. Live mode submits by email or website, with a shared limit of up to 25 a day. Website automation requires the opt-in below.</p>
       </div>
       <div className="settings-row-control">
         <div className="settings-segmented" role="radiogroup" aria-labelledby="auto-apply-mode-heading">
@@ -455,13 +500,27 @@ export default function AutoApplySettings() {
               disabled={saving}
               onChange={event => toggleChannel('form', event.target.checked)}
             />
-            Web form reminders
+            Website applications
           </label>
         </div>
         {settings.channels.includes('form') && (
-          <p className="settings-note">
-            Auto-apply does not open or submit web forms in v1. Form-only jobs are marked <strong>Open to complete</strong> with their apply link (and included in a digest email when notifications are configured).
-          </p>
+          <div>
+            <label className="settings-check">
+              <input
+                type="checkbox"
+                checked={settings.form_automation ?? false}
+                disabled={saving}
+                onChange={event => void patchSettings({ form_automation: event.target.checked })}
+              />
+              Allow automatic website submission, required account creation, and required terms / privacy consent
+            </label>
+            <p className="settings-note">
+              In live mode, Radius fills forms, uploads documents, creates required accounts and submits the application.
+              CAPTCHAs, anti-bot challenges, verification codes and missing facts pause the job for you to complete manually.
+              Optional marketing stays off. Unclear submission results are held for review and never retried automatically.
+              With this off, website jobs remain <strong>Open to complete</strong>.
+            </p>
+          </div>
         )}
       </div>
     </div>
@@ -510,7 +569,7 @@ export default function AutoApplySettings() {
             <input
               type="number"
               min={1}
-              max={100}
+              max={25}
               value={dailyLimit}
               disabled={saving}
               onChange={event => setDailyLimit(event.target.value)}
@@ -538,9 +597,48 @@ export default function AutoApplySettings() {
         </div>
         <div className="auto-apply-mailbox">
           <span className={`auto-apply-chip auto-apply-chip-${notifyConfigured ? 'sent' : 'skipped'}`}>
-            {notifyConfigured ? 'Form-ready notifications configured' : 'Form-ready notifications not configured'}
+            {notifyConfigured
+              ? `Update digests configured (every ${settings.digest_interval_hours ?? 12}h)`
+              : 'Update digests not configured'}
           </span>
+          {notifyConfigured && notify?.last_sent_at && (
+            <span className="settings-note">Last digest: {formatDate(notify.last_sent_at)}</span>
+          )}
         </div>
+        <form
+          className="settings-inline-form"
+          onSubmit={event => {
+            event.preventDefault()
+            void patchSettings({ digest_interval_hours: Number(digestInterval) }, 'Digest schedule saved')
+          }}
+        >
+          <label>
+            <span>Batch digest every (hours)</span>
+            <input
+              type="number"
+              className="auto-apply-interval"
+              min={1}
+              max={168}
+              value={digestInterval}
+              disabled={saving || sendingDigest}
+              onChange={event => setDigestInterval(event.target.value)}
+            />
+          </label>
+          <button type="submit" disabled={saving || sendingDigest || !digestDirty}>Save</button>
+          <button
+            type="button"
+            className="auto-apply-secondary-btn"
+            disabled={sendingDigest || saving || !notifyConfigured || !settings.enabled}
+            onClick={() => void handleSendDigestNow()}
+          >
+            {sendingDigest ? 'Sending…' : 'Send digest now'}
+          </button>
+        </form>
+        <p className="settings-note">
+          Radius sends batched job update emails (applied, failed / check status, needs your attention, and high match scores) on this schedule instead of individual emails.
+        </p>
+        {digestMessage && <span className="settings-saved" role="status">{digestMessage}</span>}
+        {digestError && <p className="settings-error" role="alert">{digestError}</p>}
         <div className="auto-apply-mailbox">
           <span className={`auto-apply-chip auto-apply-chip-${inbox?.configured ? 'sent' : 'skipped'}`}>
             {inbox?.configured ? `Inbox connected (${inbox.folder})` : 'Inbox not configured'}
@@ -578,7 +676,7 @@ export default function AutoApplySettings() {
         )}
         {!notifyConfigured && !(notify?.recipient_configured && notify.recipient_owned === false) && (
           <p className="settings-note">
-            Set <code>RADIUS_AUTO_APPLY_NOTIFY_TO</code> (your own mailbox, together with SMTP) to receive digest emails when web-form applications are waiting for you to complete.
+            Set <code>RADIUS_AUTO_APPLY_NOTIFY_TO</code> (your own mailbox, together with SMTP) to receive batched job update digests every {settings.digest_interval_hours ?? 12} hours.
           </p>
         )}
         {!inbox?.configured && (
@@ -687,8 +785,11 @@ export default function AutoApplySettings() {
             const reason = formatReason(item)
             const formReady = isFormReady(item)
             const notifyLabel = formatNotificationStatus(item, notifyConfigured)
-            const applyLink = formReady && isHttpUrl(item.target) ? item.target.trim() : null
             const needsAction = item.state === 'uncertain' || item.state === 'needs_manual'
+            const applyLink =
+              (formReady || (needsAction && item.channel === 'form')) && isHttpUrl(item.target)
+                ? item.target.trim()
+                : null
             return (
               <li key={item.id} className="auto-apply-item">
                 <div className="auto-apply-item-main">
@@ -709,12 +810,12 @@ export default function AutoApplySettings() {
                     {notifyLabel && <span className="auto-apply-tag">{notifyLabel}</span>}
                     <span className="auto-apply-time">{formatDate(item.sent_at || item.updated_at)}</span>
                   </div>
-                  {reason && (
+                  {(reason || applyLink) && (
                     <p className="auto-apply-reason">
                       {reason}
                       {applyLink && (
                         <>
-                          {' '}
+                          {reason ? ' ' : null}
                           <a href={applyLink} target="_blank" rel="noopener noreferrer">
                             Open apply link
                           </a>
