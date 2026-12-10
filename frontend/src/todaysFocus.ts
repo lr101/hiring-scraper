@@ -10,7 +10,7 @@ export type FocusItem = {
 
 export type FocusInboxAlert = {
   email_id: number
-  kind: 'interview' | 'offer' | 'request'
+  kind: 'interview'
   badge: string
   subject: string
   from_address: string
@@ -18,7 +18,6 @@ export type FocusInboxAlert = {
   received_at: string
   job_id: number | null
   auto_application_id: number | null
-  external_application_id: number | null
   title: string
   company: string | null
   reason: string
