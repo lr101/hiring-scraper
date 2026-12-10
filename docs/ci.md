@@ -16,7 +16,6 @@ On a host with Python 3.11+, Node 24, npm, ShellCheck, [mise](https://mise.jdx.d
 mise install
 mise exec -- uv sync --locked
 npm --prefix frontend ci
-npm --prefix extensions/application-companion ci
 mise exec actionlint@1.7.12 shellcheck@0.11.0 -- scripts/dev/postgres-sandbox.sh bash scripts/ci/check.sh
 ```
 
@@ -81,7 +80,7 @@ The value must be a positive whole number of seconds. It changes the stack start
 
 ## What the checks cover
 
-The script builds a quality image with Python and Node, then runs actionlint for the workflows, ShellCheck for the CI scripts, changelog validation, Python unittest suites, extension formatting, and frontend/extension Node regression checks inside containers. The quality container runs the whole Python suite against a disposable `hiring_test` database on the freshly built PostgreSQL/PostGIS/pgvector image, over an internal network without internet access; browser suites are skipped unless explicitly enabled. The combined app image runs the TypeScript/Vite production build, then an isolated PostgreSQL/PostGIS Compose stack exercises migrations, repeatable fixture imports, API requests, and the built frontend. The CI override disables background crawlers during the smoke run.
+The script builds a quality image with Python and Node, then runs actionlint for the workflows, ShellCheck for the CI scripts, changelog validation, Python unittest suites and frontend Node regression checks inside containers. The quality container runs the whole Python suite against a disposable `hiring_test` database on the freshly built PostgreSQL/PostGIS/pgvector image, over an internal network without internet access; browser suites are skipped unless explicitly enabled. The combined app image runs the TypeScript/Vite production build, then an isolated PostgreSQL/PostGIS Compose stack exercises migrations, repeatable fixture imports, API requests, and the built frontend. The CI override disables background crawlers during the smoke run.
 
 The PostgreSQL image build requires glibc to keep the persistent cluster's libc family stable. The smoke test forces stale collation metadata, replays the repair migration, and verifies that the version stays stale while reindexing is blocked, then refreshes after a populated text index is rebuilt. It also checks the usable company index and compares applied revisions against Alembic's migration graph before and after repair. Adding a migration does not require updating a hard-coded expected head. Static assertions about the exact image tag and historical migration SQL were removed in favor of checking the built image and real migration behavior.
 
@@ -93,16 +92,16 @@ Health logs preserve probe timestamps, exit codes and output before teardown.
 
 ## GitHub workflow
 
-[Container CI](../.github/workflows/container-images.yml) runs on pull requests, pushes to `main`, pushes of `v*` tags, and manual dispatch. It has no path filters, so documentation-only pull requests also produce the required check. Require both stable **Container checks** and **Radius extension** statuses in a ruleset or branch protection rule for `main`; optionally require review and an up-to-date branch. Repository administrators configure those GitHub settings separately from the workflow.
+[Container CI](../.github/workflows/container-images.yml) runs on pull requests, pushes to `main`, pushes of `v*` tags, and manual dispatch. It has no path filters, so documentation-only pull requests also produce the required check. Require both stable **Container checks** and **Radius browser** statuses in a ruleset or branch protection rule for `main`; optionally require review and an up-to-date branch. Repository administrators configure those GitHub settings separately from the workflow.
 
 Pull requests and manual dispatch run checks without registry login or publication. The workflow's default token permission is `contents: read`, and checkout does not persist credentials. Publication uses a separate job with `packages: write`, which only runs after checks pass on a push to `main` or a valid stable release tag. Tag checks require the tagged commit to be reachable from `origin/main` and reject malformed tags, versions that differ from `pyproject.toml`, and missing or empty dated changelog entries before publishing images. There is no `pull_request_target` trigger. New commits cancel older checks for the same pull request; publication jobs are not canceled by concurrency settings. Check and image jobs have a 30-minute timeout. A separate five-minute job requests `contents: write` to create the GitHub Release only after both images publish successfully.
 
 ### Keeping the pipeline fast
 
-The successful PR run [40300241093](https://github.com/lr101/hiring-scraper/actions/runs/40300241093) took about ten minutes: 515 seconds for 133 extension tests, compared with 92 seconds for 857 backend tests. The pipeline therefore retains the backend regressions and all browser behavior scenarios, and reduces repeated work:
+The pipeline retains the backend regressions and application browser scenarios:
 
-- Two browser jobs each run half the discovered tests, in deterministic test-ID order. New browser tests are included automatically. The stable **Radius extension** check requires both shards to succeed; one failure does not cancel the other shard's diagnostics.
-- Node checks and extension formatting run once in the quality image. The packaging regression runs once in the backend suite. The frontend is built in the app image and in each browser job that consumes it, without an additional unused quality-image build.
+- Two browser jobs each run half the discovered application tests, in deterministic test-ID order. New browser tests are included automatically. The stable **Radius browser** check requires both shards to succeed; one failure does not cancel the other's diagnostics.
+- Frontend Node checks run once in the quality image. The frontend is built in the app image and in each browser job that consumes it.
 - Buildx Bake builds all three CI images with independent GitHub Actions layer caches. App and database cache scopes are shared with publication. The pinned semantic-model download precedes application source copies, so backend edits can reuse that layer. Cache misses still build and test the full images; no registry write credentials are needed on PRs.
 - Ordinary checks use a shallow checkout; tag validation keeps full history for its ancestry check.
 
@@ -120,14 +119,14 @@ export RADIUS_CODEX_BIN="$RADIUS_CI_CODEX_RUNTIME/bin/codex"
 export RADIUS_CODEX_STATE_DIR="$RADIUS_CI_CODEX_STATE"
 npm --prefix frontend run build
 export TEST_POSTGRES_URL=postgresql+psycopg://...@127.0.0.1:5432/radius_test DATABASE_URL="$TEST_POSTGRES_URL"
-RADIUS_EXTENSION_BROWSER_TESTS=1 uv run python scripts/ci/test_shard.py --top-level-directory tests --shard 1 --shards 2
-RADIUS_EXTENSION_BROWSER_TESTS=1 uv run python scripts/ci/test_shard.py --top-level-directory tests --shard 2 --shards 2
+RADIUS_BROWSER_TESTS=1 uv run python scripts/ci/test_shard.py --top-level-directory tests --shard 1 --shards 2
+RADIUS_BROWSER_TESTS=1 uv run python scripts/ci/test_shard.py --top-level-directory tests --shard 2 --shards 2
 RADIUS_APPLY_BROWSER_TESTS=1 uv run python -m unittest -v tests.apply_session.test_apply_session
 ```
 
 The GitHub browser jobs build that database from `docker/Dockerfile.postgres` in the checkout and run it on `127.0.0.1:5432`.
 
-Unsharded discovery remains available with `RADIUS_EXTENSION_BROWSER_TESTS=1 uv run python -m unittest discover -s tests/application_companion -t tests -v`. Browser jobs use fresh contexts and disposable databases per test. They retain the shipped-package, real API/PDF, stale-document, navigation-race, consent, and no-automatic-submit regressions. Change-based test exclusion and broad removal of behavioral tests were avoided because they can hide cross-component regressions.
+Unsharded discovery remains available with `RADIUS_BROWSER_TESTS=1 uv run python -m unittest discover -s tests/browser -t tests -v`. Browser jobs use fresh contexts and disposable databases per test. They exercise the production profile editor, API/PDF export, rich-content sanitization and document-save conflicts. Apply-session tests separately cover consent and no-automatic-submit guards.
 
 Actions are pinned to verified release commit hashes, with their versions recorded beside the pins. Build base images are pinned to the manifest digests resolved by Docker so checks and publishing use the same bases. [Dependabot](../.github/dependabot.yml) checks actions, Docker images, Compose images, `frontend/package-lock.json`, and `uv.lock` weekly. Dependency updates go through the same container checks. GitHub documents the supported [Dependabot ecosystems](https://docs.github.com/en/code-security/reference/supply-chain-security/supported-ecosystems-and-repositories).
 

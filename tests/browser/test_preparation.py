@@ -1,0 +1,209 @@
+"""Exercise the production application editor without live employer requests."""
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from urllib.request import urlopen
+
+from playwright.sync_api import expect, sync_playwright
+from tests import pg
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class ProductionPreparationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if os.environ.get('RADIUS_BROWSER_TESTS') != '1':
+            raise unittest.SkipTest('Set RADIUS_BROWSER_TESTS=1 to run application browser tests')
+        cls.playwright = sync_playwright().start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.playwright.stop()
+
+    def setUp(self):
+        if not (ROOT / 'frontend/dist/index.html').is_file():
+            self.fail('Build the production frontend before running browser tests')
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        self.origin = f'http://127.0.0.1:{listener.getsockname()[1]}'
+        env = dict(os.environ, DATABASE_URL=pg.server_url(), HIRING_FRONTEND_DIR=str(ROOT / 'frontend/dist'), PYTHONPATH=str(ROOT))
+        self.server_log = open(Path(directory.name) / 'server.log', 'w+')
+        self.addCleanup(self.server_log.close)
+        self.server = subprocess.Popen([sys.executable, str(Path(__file__).with_name('production_server.py')), '--fd', str(listener.fileno())], pass_fds=[listener.fileno()], env=env, stdout=self.server_log, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop_server)
+        listener.close()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                with urlopen(self.origin + '/health/ready', timeout=1):
+                    break
+            except OSError:
+                if self.server.poll() is not None:
+                    self.server_log.seek(0)
+                    self.fail(self.server_log.read())
+                time.sleep(.05)
+        else:
+            self.fail('Isolated production API did not become ready')
+        browser = self.playwright.chromium.launch(headless=True)
+        self.addCleanup(browser.close)
+        self.context = browser.new_context(service_workers='allow')
+        self.addCleanup(self.context.close)
+        self.context.set_default_timeout(10000)
+        self.context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(self.origin + '/') else route.abort())
+        self.page = self.context.new_page()
+        if os.environ.get('RADIUS_BROWSER_TRACE_DIR'):
+            self.context.tracing.start(screenshots=True, snapshots=True)
+            self.addCleanup(self.save_trace)
+
+    def save_trace(self):
+        result = self._outcome.result
+        if any(test is self for test, _ in result.failures + result.errors):
+            directory = Path(os.environ['RADIUS_BROWSER_TRACE_DIR'])
+            directory.mkdir(parents=True, exist_ok=True)
+            self.context.tracing.stop(path=str(directory / f'{self.id()}.zip'))
+        else:
+            self.context.tracing.stop()
+
+    def stop_server(self):
+        self.server.terminate()
+        try:
+            self.server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.server.kill()
+            self.server.wait(timeout=5)
+
+    def upload_base(self):
+        from tests.test_tex_cv import source
+        response = self.context.request.put(self.origin + '/api/v1/profiles/1/cv?filename=base.tex&language=en',
+            data=source().encode(), headers={'Content-Type': 'application/x-tex'})
+        self.assertTrue(response.ok, response.text())
+
+    def setup_preparation(self):
+        self.upload_base()
+        self.page.goto(self.origin + '/jobs/1574/apply?profile_id=1')
+        expect(self.page.get_by_role('heading', name='Prepare your application')).to_be_visible()
+
+    def test_app_profile_details_survive_edit_and_reload(self):
+        self.context.set_default_timeout(60000)
+        # The production fixture has a legacy profile with no preference lists.
+        self.page.goto(self.origin + '/profile')
+        self.page.get_by_role('link', name='Edit profile', exact=True).click()
+        self.page.get_by_role('navigation', name='Profile setup').get_by_role('button', name='Application details', exact=False).click()
+        self.page.get_by_label('First name', exact=True).fill('Alex')
+        self.page.get_by_label('Last name', exact=True).fill('Example')
+        self.page.get_by_label('Expected salary', exact=True).fill('75000')
+        self.page.get_by_label('Salary currency (e.g. EUR)', exact=True).fill('EUR')
+        self.page.get_by_label('Salary period (e.g. year)', exact=True).fill('year')
+        self.page.get_by_role('button', name='Save profile', exact=True).click()
+        expect(self.page.get_by_role('status')).to_contain_text('Profile saved', timeout=60000)
+        expect(self.page.get_by_label('First name', exact=True)).to_have_value('Alex', timeout=60000)
+        self.page.reload()
+        expect(self.page.get_by_role('navigation', name='Profile setup').get_by_role('button', name='Application details', exact=False)).to_have_attribute('aria-current', 'step')
+        expect(self.page.get_by_label('First name', exact=True)).to_have_value('Alex', timeout=60000)
+    def test_preparation_downloads_a_verified_pdf(self):
+        from pypdf import PdfReader
+        from tests.test_application_documents_v2_unit import letter
+
+        self.setup_preparation()
+        endpoint = self.origin + '/api/v1/profiles/1/application-documents/letter?job_id=1574'
+        saved = self.context.request.put(endpoint, data={'body': letter(), 'expected_version': 0})
+        self.assertTrue(saved.ok, saved.text())
+
+        application = self.page
+        expect(application.get_by_role('heading', name='Prepare your application')).to_be_visible()
+        with (
+            application.expect_download(timeout=30000) as downloaded,
+            application.expect_response(
+                lambda response: '/letter/pdf?' in response.url and response.status != 202,
+                timeout=30000,
+            ) as rendered,
+        ):
+            # Download starts the render directly, even with unreviewed AI changes.
+            with application.expect_response(lambda response: '/letter/pdf?' in response.url) as first:
+                application.get_by_role('button', name='Download PDF', exact=True).click()
+            self.assertEqual(first.value.status, 202)
+            # Claim the real queue row and run the shipped renderer without
+            # starting the long-lived inference worker or touching a subscription.
+            subprocess.run([sys.executable, '-c', (
+                'from hiring_scraper.app.application_preparation_queue import process_render_once; '
+                'from hiring_scraper.app.application_preparation_worker import render; '
+                'assert process_render_once(render)'
+            )], cwd=ROOT, check=True, timeout=25, env={**os.environ, 'DATABASE_URL': pg.url()})
+
+            response = rendered.value
+            self.assertEqual(response.status, 200, response.text() if not response.ok else '')
+
+        artifact = downloaded.value
+        self.assertEqual(artifact.suggested_filename, 'application-letter-v1.pdf')
+        reader = PdfReader(artifact.path())
+        self.assertEqual(len(reader.pages), 1)
+        self.assertIn('I build reliable services.', reader.pages[0].extract_text())
+
+    def test_document_editor_blocks_rich_drops_and_removes_rich_nodes(self):
+        from tests.test_application_documents_v2_unit import letter
+
+        self.upload_base()
+        endpoint = self.origin + '/api/v1/profiles/1/application-documents/letter?job_id=1574'
+        saved = self.context.request.put(endpoint, data={'body': letter(), 'expected_version': 0})
+        self.assertTrue(saved.ok, saved.text())
+        # Force the same editor path used by browsers without plaintext-only.
+        self.page.add_init_script("""(() => {
+          const property = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'contentEditable');
+          Object.defineProperty(HTMLElement.prototype, 'contentEditable', {
+            ...property,
+            set(value) { property.set.call(this, value === 'plaintext-only' ? 'true' : value); }
+          });
+        })();""")
+        self.page.goto(self.origin + '/jobs/1574/apply?profile_id=1')
+        paragraph = self.page.locator('[data-editable-unit="u-p1"]')
+        expect(paragraph).to_have_attribute('contenteditable', 'true')
+        result = paragraph.evaluate("""el => {
+          const drop = new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: new DataTransfer()});
+          drop.dataTransfer.setData('text/html', '<b>Fictional drop</b>');
+          el.dispatchEvent(drop);
+          el.append(document.createElement('b'));
+          el.dispatchEvent(new InputEvent('input', {bubbles: true}));
+          return [drop.defaultPrevented, el.childElementCount, el.textContent];
+        }""")
+        self.assertEqual(result, [True, 0, 'I build reliable services.'])
+
+    def test_structured_document_conflict_preserves_the_local_edit(self):
+        from tests.test_application_documents_v2_unit import letter
+
+        self.upload_base()
+        api = self.origin + '/api/v1/profiles/1/application-documents'
+        endpoint = f'{api}/letter?job_id=1574'
+        initial = self.context.request.put(endpoint, data={'body': letter(), 'expected_version': 0})
+        self.assertTrue(initial.ok, initial.text())
+        self.page.goto(self.origin + '/jobs/1574/apply?profile_id=1')
+        paragraph = self.page.locator('[data-editable-unit="u-p1"]')
+        expect(paragraph).to_have_text('I build reliable services.')
+        server_edit = self.context.request.put(endpoint, data={
+            'body': letter(paragraph='A newer saved paragraph.'), 'expected_version': 1,
+            'expected_revision': initial.json()['revision'],
+        })
+        self.assertTrue(server_edit.ok, server_edit.text())
+        paragraph.fill('My reviewed paragraph.')
+        expect(self.page.get_by_text('Your local edits are still here.', exact=False)).to_be_visible()
+        expect(paragraph).to_have_text('My reviewed paragraph.')
+        overwrite = self.page.get_by_role('button', name='Overwrite with my edits')
+        expect(overwrite).to_be_enabled()
+        overwrite.click()
+        # The version label is gone from the lean toolbar; the conflict notice clears and the
+        # editor reports the save once version 3 is stored.
+        expect(self.page.get_by_text('Your local edits are still here.', exact=False)).to_have_count(0)
+        expect(self.page.get_by_text('Saved', exact=True)).to_be_visible()
+        saved = self.context.request.get(f'{api}?job_id=1574').json()['letter']
+        self.assertEqual(saved['version'], 3)
+        body = saved['body']
+        self.assertEqual(body['paragraphs'][0]['text'], 'My reviewed paragraph.')

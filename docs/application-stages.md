@@ -14,9 +14,8 @@ preserved; swiping right in In GOD's hand marks a manual application sent, and
 swiping right in Automated application logs an interview. Undo returns to the
 previous stage.
 
-The bundled [application companion](../extensions/application-companion/README.md)
-never submits forms or changes stages, and the Journey UI offers no transition into
-this stage. An integration that observes a successful autofill submission records it
+The Journey UI offers no transition into this stage. An integration that observes
+a successful browser-assisted submission records it
 through the profile-specific status API:
 
 ```http

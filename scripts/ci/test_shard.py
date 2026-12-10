@@ -20,7 +20,7 @@ def main() -> int:
     # working directory even though this entry point lives in ci/.
     sys.path.insert(0, str(Path.cwd()))
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--start-directory', type=Path, default=Path('tests/application_companion'))
+    parser.add_argument('--start-directory', type=Path, default=Path('tests/browser'))
     parser.add_argument('--top-level-directory', type=Path)
     parser.add_argument('--shard', type=int, required=True)
     parser.add_argument('--shards', type=int, required=True)

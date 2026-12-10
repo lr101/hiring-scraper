@@ -35,11 +35,6 @@ currently saved version (review metadata is excluded from the PDF). CVs use the
 shared print layout with an optional saved portrait. When Radius flags changed
 inputs, regenerate to update the tailoring. Radius leaves submission to you.
 
-The companion fills saved profile facts after you start a fill, and can
-capture the current form's question labels and constraints. Download v2 PDFs
-in Radius and attach them on the employer's form. Existing v1 packages retained
-by the companion can still be used through its legacy package tools.
-
 ## Fill the application form with Codex
 
 Below the documents, **Fill application with Codex** opens the job's application

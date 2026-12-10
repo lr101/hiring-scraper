@@ -10,7 +10,7 @@ from unittest.mock import patch
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from hiring_scraper.app import api, companion, journey, models, semantic_search_worker, source_changes
+from hiring_scraper.app import api, journey, models, semantic_search_worker, source_changes
 from hiring_scraper.app import job_analysis_worker as worker
 from hiring_scraper.app.analysis_gate import (
     enqueue_priority_analysis, profile_embedding_hash, profile_embedding_text,
@@ -311,7 +311,7 @@ class AnalysisPrerankTests(unittest.TestCase):
             # Auto-created 'new' application is NOT user intent.
             session.add(models.JobApplication(
                 profile_id=self.profile_id, job_id=auto_new_id, status='new', auto_created=True))
-            # Companion-saved ('new', auto_created=False) IS user intent.
+            # Explicitly saved ('new', auto_created=False) IS user intent.
             session.add(models.JobApplication(
                 profile_id=self.profile_id, job_id=saved_id, status='new', auto_created=False))
         with self.factory() as session:
@@ -339,27 +339,6 @@ class AnalysisPrerankTests(unittest.TestCase):
         with self.factory() as session:
             self.assertIsNone(session.get(models.JobAnalysis, auto_new_id))
             self.assertIsNone(session.get(models.JobAnalysisQueue, auto_new_id))
-
-    def test_companion_save_priority_enqueues_old_posting(self):
-        old_date = (date.today() - timedelta(days=60)).isoformat()
-        job_id = self._add_job('companion-job', date_posted=old_date, vector=_unit_vec(0.05), enqueue=False)
-        with self.factory() as session:
-            job = session.get(models.Job, job_id)
-            response = companion.save_companion_job(
-                companion.SaveJobRequest(
-                    profile_id=self.profile_id,
-                    url=job.url,
-                    title=job.title,
-                    company_name='Employer',
-                ),
-                session=session,
-            )
-            self.assertEqual(response['job']['id'], job_id)
-        with self.factory() as session:
-            queued = session.get(models.JobAnalysisQueue, job_id)
-            self.assertIsNotNone(queued)
-            self.assertTrue(queued.priority)
-        self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), job_id)
 
     def test_reconcile_prunes_expired_non_priority_and_gate_changes_reenable_postings(self):
         old_date = (date.today() - timedelta(days=30)).isoformat()

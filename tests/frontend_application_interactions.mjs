@@ -57,7 +57,7 @@ try {
     assert.ok(nextApplicationStages[stage].includes('in_gots_hand'), `${stage} jobs can be set aside as stretch roles`)
   }
   for (const stage of ['new', 'open', 'in_gots_hand']) {
-    assert.ok(!nextApplicationStages[stage].includes('automated_application'), 'Only plugin submission callbacks assign the automated lane')
+    assert.ok(!nextApplicationStages[stage].includes('automated_application'), 'Only automated submission callbacks assign the automated lane')
   }
   assert.deepEqual(applicationSwipeAction({ status: 'in_gots_hand' }, 'right'),
     { kind: 'stage', status: 'waiting_for_reply' }, 'Manual swipes mark a sent application without claiming autofill')

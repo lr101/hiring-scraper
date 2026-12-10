@@ -13,7 +13,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     with SessionLocal.begin() as session:
         session.add(UserProfile(id=1, name='Research profile', preferences={}))
-        company = Company(source='test', source_id='extension-e2e', name='Research Labs')
+        company = Company(source='test', source_id='preparation-e2e', name='Research Labs')
         feed = JobFeed(company=company, provider='html_jobs', feed_url='https://employer.example/jobs', status='parsed')
         session.add(Job(id=1574, feed=feed, external_id='1574', title='Research project manager', url='https://employer.example/jobs/1574', description='Coordinate research projects with partner teams.', is_active=True))
         session.flush()

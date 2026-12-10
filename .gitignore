@@ -15,7 +15,4 @@ data/
 .superpowers/
 .ci-results/
 
-# Reproducible extension artifacts are built by CI, never committed.
 dist/
-frontend/public/downloads/
-

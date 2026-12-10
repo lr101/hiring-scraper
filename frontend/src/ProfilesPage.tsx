@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { profileForLanguage } from '../../extensions/application-companion/profile-language.js'
+import { profileForLanguage } from './profile-language.js'
 import SiteHeader from './SiteHeader'
 import './profile-onboarding.css'
 import { readCVPhoto } from './cvPhoto'
-import { cvFormattingPrompt, cvFormattingPromptDe } from '../../extensions/application-companion/tex-cv-prompt.js'
+import { cvFormattingPrompt, cvFormattingPromptDe } from './cv-formatting-prompt.js'
 import { ProfileCardsSkeleton, ProfileEditorSkeleton } from './Skeleton'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -484,7 +484,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
         <section className="profile-step" data-profile-step="details" hidden={step !== 'details'} aria-labelledby="heading-details">
           <header className="profile-step-heading"><p>Step 3 of 5</p><h2 id="heading-details" tabIndex={-1}>Fewer forms to fill in later.</h2><p>Save your contact details and practical preferences once. Leave any answer you’re unsure about blank.</p></header>
         <fieldset className="profile-section"><legend>Contact details</legend>
-          <p className="muted">Saved with this profile and synced to the browser extension. Enter confirmed facts only; leave unknown answers blank. Your profile name above is a label, not your applicant name.</p>
+          <p className="muted">Saved with this profile for application preparation and form filling. Enter confirmed facts only; leave unknown answers blank. Your profile name above is a label, not your applicant name.</p>
           <div className="profile-contact-grid">{(['first_name', 'last_name', 'email', 'phone', 'city', 'country'] as const).map(key => applicationField(key))}</div>
           <details className="profile-advanced"><summary>Address, links and additional personal details</summary><p className="muted">Only add details you want to reuse in application forms.</p>
           <div className="profile-contact-grid">{(['street', 'postal_code', 'linkedin', 'website', 'portfolio', 'github', 'salutation', 'birth_name', 'birth_date', 'birth_place', 'nationality', 'driving_licence'] as const).map(key => applicationField(key))}</div>

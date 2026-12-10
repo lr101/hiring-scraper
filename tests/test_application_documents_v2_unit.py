@@ -356,18 +356,6 @@ class RouterValidationTests(unittest.TestCase):
                             {'unit_id': 'u-p1', 'instruction': 'x' * 501}, b'job_id=1')
         self.assertEqual(status, 422)
 
-    def test_companion_status_omits_private_task_payloads(self):
-        record = {'id': 't', 'kind': 'prepare', 'state': 'running', 'stage': 'cv',
-                  'held': {'cv': {'body': {'text': 'Fictional draft'}}},
-                  'result': {'cv': 'Fictional result'}}
-        with patch.object(queue, 'status', return_value=record):
-            status, payload, headers = call(
-                'GET', '/api/v1/profiles/1/application-documents/task',
-                query=b'job_id=2&summary=true')
-        self.assertEqual(status, 200)
-        self.assertEqual(payload, {'task': {'kind': 'prepare', 'state': 'running', 'stage': 'cv', 'error': None}})
-        self.assertEqual(headers.get(b'cache-control'), b'no-store')
-
     def test_cv_structure_rejects_invalid_documents_before_storage(self):
         status, _, _ = call('PUT', '/api/v1/profiles/1/cv/structure', {'expected_revision': '1', 'document': {'format': 'radius-cv-v2'}},
                             b'language=en')

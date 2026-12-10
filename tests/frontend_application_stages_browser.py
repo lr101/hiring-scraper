@@ -1,4 +1,4 @@
-"""Parallel Journey stages support click transitions, plugin writes and reloads."""
+"""Parallel Journey stages support click transitions, automated submission writes and reloads."""
 import os
 import re
 from playwright.sync_api import sync_playwright, expect
@@ -34,7 +34,7 @@ with sync_playwright() as pw:
         page.reload()
         expect(page.locator('.application-state-badge')).to_have_text('In GOD\'s hand', timeout=25000)
         expect(page.locator('.application-job-card').get_by_role('button', name='Automated application', exact=True)).to_have_count(0)
-        # The sent-autofill stage is written by the plugin, not a manual action.
+        # The sent-autofill stage is written after automated submission, not a manual action.
         saved = context.request.put(f'{api}/api/v1/profiles/{pid}/applications/{job_id}', data={'status':'automated_application'})
         assert saved.ok, saved.text()
         page.reload()
@@ -44,7 +44,7 @@ with sync_playwright() as pw:
         expect(page.locator('.application-state-badge')).to_have_text('Automated application')
         page.get_by_role('button', name='Undo to In GOD\'s hand', exact=False).click()
         expect(stretch_filter).to_have_accessible_name('In GOD\'s hand, 1 roles')
-        # Simulate the browser plugin persisting its result through the public API.
+        # Simulate automated submission persisting its result through the public API.
         saved = context.request.put(f'{api}/api/v1/profiles/{pid}/applications/{job_id}', data={'status':'automated_application'})
         assert saved.ok, saved.text()
         page.reload()
@@ -72,7 +72,7 @@ with sync_playwright() as pw:
                 page.set_viewport_size({'width':width,'height':1000})
                 assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), (theme,width)
                 assert automated_filter.evaluate('(el) => el.scrollWidth <= el.clientWidth'), 'Stage label must fit'
-        print('Parallel stage placement, New/Interested transitions, plugin API write, undo, reload, outcomes and mobile layout passed')
+        print('Parallel stage placement, New/Interested transitions, automated submission API write, undo, reload, outcomes and mobile layout passed')
     finally:
         context.request.delete(f'{api}/api/v1/profiles/{pid}')
         browser.close()

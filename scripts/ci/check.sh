@@ -30,12 +30,9 @@ node tests/frontend_profile_languages.mjs
 node tests/frontend_profile_onboarding.mjs
 node tests/frontend_applications.mjs
 node tests/frontend_application_interactions.mjs
-node tests/frontend_application_form.mjs
 node tests/frontend_application_documents.mjs
 node tests/frontend_documents_editing.mjs
 node tests/frontend_documents_types.mjs
 node tests/frontend_todays_focus.mjs
-npm --prefix extensions/application-companion run check
-npm --prefix extensions/application-companion test
 # The app image already runs the TypeScript/Vite build and its output is served
 # by the PostgreSQL smoke stack. Browser shards build their own tested bundle.

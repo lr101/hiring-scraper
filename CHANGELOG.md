@@ -10,6 +10,10 @@ no historical releases have been reconstructed.
 
 ## [Unreleased]
 
+### Removed
+
+- Retire the Chrome application add-on and its packaging, catalog API, documentation and tests in favor of the AI browser integration.
+
 ### Added
 
 - **Auto-apply and read-only application inbox** (migration `0054_auto_apply`, service `auto-apply-worker`): opt-in, disabled and in dry run by default. Plans well-matching non-LinkedIn jobs in the score band (60–84 by default; 85+ stays with you), prepares AI documents, and sends email applications only when enabled, in live mode and with `RADIUS_AUTO_APPLY_LIVE=1`. A per-job send receipt is committed before SMTP `DATA`, survives profile deletion and cleanup, so a job is never sent twice; an error after `DATA` started is left `uncertain` for you to resolve. Never applies to roles or companies active in Journey or your Google Sheet (imported read-only; the Notes column is never stored). Form-only jobs become "Open to complete" with a digest reminder to your own address; auto-apply runs no browser automation. An optional read-only IMAP inbox applies a rejection, interview or bounce automatically only for a reply to (or a standard DSN of) an email Radius sent, once per message, after a model check; everything else is a one-click suggestion with undo. See `docs/auto-apply.md` and `docs/auto-apply-inbox.md`.
@@ -88,30 +92,25 @@ no historical releases have been reconstructed.
 - Automatically prepare documents for each profile's 25 highest-ranked New applications when subscription usage permits.
 - A guided application preparation flow with progress, a faster draft-only mode, instance and per-application model selection, and mobile-friendly revision comparison.
 - A fictional bilingual CV and portrait fixture for application testing.
-- Resumable application preparation with a backend-saved ChatGPT connection, automatically generated CV and cover letter, prompt-based document revisions, and human confirmation before extension autofill.
+- Resumable application preparation with a backend-saved ChatGPT connection, automatically generated CV and cover letter, prompt-based document revisions, and human review before browser-assisted form filling.
 - Saved profile photos reused in English and German CV previews, PDF exports and source + photo ZIPs, with per-application exclusion and temporary replacements.
 - Local content-based profile matching across skills, summaries, work descriptions and career evidence, allowing unfamiliar job titles to surface in Journey with explained overlap and existing qualification checks.
 - Local multilingual semantic profile matching with cached section embeddings, background CPU inference, explained possible leads for unfamiliar wording, and migration `0034_profile_semantics`.
 - Optional PNG CV photos, restricted-template PDF rendering, and source + photo ZIP downloads for custom templates.
 - Language-specific example cover letters in profile content, used as structure and voice references in application briefs.
-- Independent German and English profile content tabs, shared contact and factual preferences, and German application, CV-formatting and LaTeX prompts in Radius and the browser companion.
+- Independent German and English profile content tabs, shared contact and factual preferences, and German application, CV-formatting and LaTeX prompts in Radius.
 - English and German LaTeX base CVs with marked work and study history extraction, starter templates, and automatic application-language selection. New CV uploads require `.tex`; PostgreSQL deployments apply migration `0031_cv_languages` during startup.
-- Current-job application preparation in the extension: fill details first, open ChatGPT with a copied brief, import results, and download validated LaTeX/PDF documents while Radius syncs in the background.
 - Reusable career evidence, writing samples, goals and working preferences for application briefs.
 - LaTeX CV uploads and Canvas source return links, with editable `.tex` and LuaLaTeX PDF downloads for application documents.
 - Agentur für Arbeit scheduled scans in the current and upcoming search lists, with Germany ranked-check cadence, due, overdue, and unscheduled counts.
 - Open, Closed, and All posting filters, retained closure dates, and a Closed Journey outcome.
-- Form-aware application briefs and question answers bound to the captured step, plus explicit selection of current prepared PDF/DOCX documents in native employer upload fields.
-- On-demand posting lookup and server-backed extension search for jobs outside the bounded local catalog, with exact URL matching and bounded metadata caching.
 - Pipeline-style branch and merge connections between Journey checkpoints, including mobile scrolling and resizing.
-- Parallel Journey stages: In GOD's hand for overqualified roles and Automated application for applications sent using browser-plugin autofill, with persistent filters, undo history and application momentum.
+- Parallel Journey stages: In GOD's hand for overqualified roles and Automated application for applications sent using AI browser assistance, with persistent filters, undo history and application momentum.
 - Focused ChatGPT application pages with shorter instructions, one back link, and secondary actions under Options.
 - Company-based application download names and an in-app PDF page preview that works without a native mobile PDF viewer.
 - Saved custom application instructions per profile, explicit document-language precedence, and more specific cover-letter writing guidance.
 - Saved profile CVs (PDF, DOCX and TXT), a one-button application handoff, and a dedicated ChatGPT return/editor page. DOCX-based CV edits retain the original template and export to DOCX or PDF; PDF/TXT imports use an explicitly labeled simple layout. PostgreSQL adds migration `0028_profile_cv`.
 - Single-block ChatGPT application packages, optional return links that fill the correct editor, result-file import, and browser drafts with explicit clear and seven-day expiry.
-- Track companies and job feeds directly from the Chrome extension, reusing companies by domain or creating new ones; save individual postings to a chosen profile without changing an existing application stage.
-- Add the Chrome Application Companion with local CV preparation, job-linked autofill, and tested installable ZIP/checksum builds in CI, Settings, and tagged releases.
 - Application journey progress, weekly goals, and milestone rewards, with existing application history preserved as legacy milestones.
 - Germany discovery across all 16 states with durable section progress and employer-scoped directory results, including all work locations.
 - Failed Germany map searches can resume from their last saved section instead of restarting discovery.
@@ -160,7 +159,6 @@ no historical releases have been reconstructed.
 
 - Precompute per-job Germany and German-state scope membership (`germany_candidate`, `location_states`, `location_scope_version`) in PostgreSQL via bounded worker backfill and invalidation triggers added with concurrent indexes in migration `0046_job_location_scope`, and compute Germany/state snapshot candidate IDs and source counts in one indexed query so `search-snapshot-worker` no longer hits statement timeouts scanning hundreds of `ILIKE` patterns.
 - Prevent a deadlock between editing a managed feed and a concurrent crawl of the same feed.
-- Match jobs saved from the browser companion like crawled jobs, so they appear in Journey with a score.
 - Upgrade populated databases through migration `0033` again and keep a Journey stage saved while duplicates are being consolidated.
 - Create the `hiring_app` role in the development migration script, build the browser-test database from the checkout instead of pulling it from GHCR, and refuse to run tests against databases not named `hiring_test*` or `radius_test*`.
 - Stop the profile matching worker from scanning every active job for missing vectors every two seconds. Edited and new postings get vectors right away; the rest of the inventory is checked in small windows.
@@ -183,16 +181,10 @@ no historical releases have been reconstructed.
 - Show the actual error when applying a suggested document revision and isolate draft state in development previews.
 - Align the Open original post button to the left of job cards, including when Undo is available.
 - Preserve the original CV template, header, history and layout during application tailoring, allowing only marked Kurzprofil and description edits with fixed-line budgets. Cover letters use a separate business-letter template and stacked contact details.
-- Accept independently translated English/German base CVs in the companion while retaining career identity checks.
-- Keep the reviewed fill action available on linked application steps that contain only job-specific questions.
-- Remove URL credentials, queries and fragments from captured form data before saving or prompting.
 - Serialize preparation, revision and draft writes with profile and CV deletion so concurrent requests cannot restore deleted application data.
 - Restore Python 3.14 in production and CI containers so the locked ONNX Runtime dependency has compatible wheels.
 - Invalidate filtered Journey pages after a status change moves a job between checkpoints, preventing stale pagination offsets from skipping jobs.
 - Journey loading no longer rebuilds every profile/job match after editing application wording, translations or contact details. Concurrent and repeated reads share requirement extraction while checking the source hash and matcher version. Journey retries once if a background inventory update interrupts its match rebuild.
-- Captured application questions remain available when the extension delivers them while the saved-CV preparation page mounts.
-- Unchanged DOCX application packages remain prepared in the companion, and linked question-only wizard steps can reuse their exact application answers without requiring contact fields again.
-- ChatGPT application handoffs open the destination even when clipboard access fails, with a browser copy fallback and selected text for manual copying.
 - Opening an original job post leaves its stage unchanged until interest is explicitly selected. Interested roles can move to Not interested through their actions or a left swipe.
 - Cancelled company searches avoid a database lock cycle and preserve leases owned by newer discovery attempts.
 - Large job searches reuse normalized location aliases to reduce repeated geography processing.

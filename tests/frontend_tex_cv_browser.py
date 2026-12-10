@@ -11,8 +11,8 @@ with sync_playwright() as pw:
     profile = context.request.post(f'{api}/api/v1/profiles', data={'name': 'Marked LaTeX CV browser test'}).json()
     pid = profile['id']
     try:
-        jobs = context.request.get(f'{api}/api/v1/companion/jobs?limit=1').json()['items']
-        jid = jobs[0]['id']
+        # The isolated preview seeds job 1; search snapshots may still be warming.
+        jid = 1
         job = context.request.get(f'{api}/api/v1/jobs/{jid}').json()
         job['description'] = 'Please apply in German. We are looking for an engineer.'
         page = context.new_page()
