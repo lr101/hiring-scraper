@@ -624,6 +624,8 @@ class PipelineTests(unittest.TestCase):
             ('Loam Bay (Hybrid Remote)', ['Wren Museum', 'Loam Bay']),
             ('Fully Remote (Canada)', ['Wren Museum']),
             ('Remote, Loam Bay', ['Wren Museum']),
+            ('Company address', ['Wren Museum']),
+            ('Company address, Bayern', ['Wren Museum']),
         ]:
             with self.subTest(location=location):
                 self.inp.job['location'] = location
@@ -1235,8 +1237,8 @@ class PipelineTests(unittest.TestCase):
         )
         ok_letter = letter_reply()
         ok_letter['paragraphs'][1]['text'] = (
-            f'While contributing to {quoted} at {long_org}, I handled stewardship of a city-wide catalog and archive initiative. '
-            'In that effort I brought curators, archivists, printers, and docents together to review hands-on prompts. '
+            f'While contributing to {quoted} at {long_org}, I handled stewardship of a citywide catalog and archive initiative. '
+            'In that effort I brought curators, archivists, printers, and docents together to review tactile prompts. '
             'Later I worked with the team on the design of the visitor tables to see which prompts invited curiosity. '
             'That work directly informs how I structure clear interactive activities for museum guests.'
         )
@@ -1613,6 +1615,116 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(letter.paragraphs[2].sources, ['profile:language_levels', 'job'])
         issues = pipeline._letter_prose_issues(letter, base, base, 'Wren Museum')
         self.assertNotIn('letter_duplicate_employer', {issue.code for issue in issues})
+
+    def test_letter_rejects_dashes_hyphens_and_semicolons_but_allows_hyphenated_company_name(self):
+        base = CvDocument.model_validate(self.inp.base_cv)
+        for bad_text in (
+            'I worked on hands-on activities.',
+            'My German is B2; I attend a C1 course.',
+            'I solved the scheduling bottleneck — faster delivery followed.',
+            'I improved onboarding – visitors stayed longer.',
+        ):
+            with self.subTest(bad_text=bad_text):
+                reply = letter_reply()
+                reply['paragraphs'][2]['text'] = bad_text
+                with self.assertRaises(pipeline._InvalidResponse) as ctx:
+                    pipeline._letter_draft(reply, self.inp, base)
+                self.assertIn('letter_forbidden_punctuation', ctx.exception.codes)
+
+        # A literal locked hyphenated company name does not block the letter.
+        self.inp.job['company_name'] = 'Wren-Harbor Museum'
+        ok_reply = letter_reply()
+        ok_reply['paragraphs'][0]['text'] = (
+            'Wren-Harbor Museum builds participatory exhibits that help visitors explore craft materials. '
+            + ok_reply['paragraphs'][0]['text']
+        )
+        letter = pipeline._letter_draft(ok_reply, self.inp, base)
+        self.assertEqual(
+            [issue for issue in pipeline._letter_prose_issues(letter, base, base, 'Wren-Harbor Museum')
+             if issue.code == 'letter_forbidden_punctuation'],
+            [],
+        )
+
+        # Review patches cannot introduce hyphens, dashes, or semicolons into a letter.
+        self.inp.job['company_name'] = 'Wren Museum'
+        result = self.run_with(review={
+            'findings': [],
+            'patches': [{
+                'document': 'letter',
+                'unit_id': 'u-letter-p3',
+                'kind': 'rephrase',
+                'text': 'My German is B2; I attend a C1-Kurs.',
+            }],
+        })
+        self.assertEqual(result.telemetry['applied_patches'], [])
+
+    def test_letter_preserves_visa_status_and_language_sections_in_prompt_and_contract(self):
+        self.inp.mode = 'fast'
+        self.inp.base_cv['sections'].extend([
+            {'id': 's-visa', 'kind': 'text', 'title': 'Work Authorization', 'layout': 'paragraphs', 'units': [
+                {'id': 'u-visa', 'text': 'Valid residence permit with unrestricted work authorization in Germany.'},
+            ]},
+            {'id': 's-languages', 'kind': 'list', 'title': 'Sprachen', 'layout': 'bullets', 'units': [
+                {'id': 'u-lang-de', 'text': 'Deutsch: B2, aktuell im Deutschkurs auf Niveau C1'},
+            ]},
+        ])
+        self.inp.profile.update({
+            'language_levels': {'German': 'B2', 'English': 'C1'},
+            'application_details': {
+                'additional_information': 'Available full time in Heidelberg.',
+                'preferences': {
+                    'authorization_country': 'Germany',
+                    'authorized_to_work': True,
+                    'sponsorship_required': False,
+                },
+            },
+        })
+        prompts = []
+
+        def generate(prompt, schema):
+            prompts.append(prompt)
+            if self.stages[-1] == 'cv':
+                return cv_reply()
+            # Dedicated Sprachen section stays in EVIDENCE, not as an employment/project slot.
+            self.assertNotIn('cv:s-languages:u1', schema['$defs']['LetterExamples']['properties'])
+            fit_sources = schema['$defs']['LetterFit']['properties']['sources']['items']['enum']
+            for expected_id in (
+                'profile:language_levels',
+                'profile:work_authorization',
+                'profile:additional_information',
+                'cv:s-visa:u1',
+                'cv:s-languages:u1',
+            ):
+                self.assertIn(expected_id, fit_sources)
+            reply = slot_letter_reply(schema, letter_reply())
+            reply['fit'] = {
+                'text': (
+                    'I hold a valid residence permit with unrestricted work authorization in Germany and need no visa sponsorship. '
+                    'My German is currently at B2 level and I attend a C1 course.'
+                ),
+                'sources': ['cv:s-visa:u1', 'cv:s-languages:u1', 'profile:work_authorization', 'profile:language_levels'],
+            }
+            return reply
+
+        result = self.prepare(generate, self.hooks)
+        letter_prompt = prompts[1]
+        evidence_block = json.loads(letter_prompt.split('\n\nEVIDENCE\n', 1)[1].split('\n\nJOB\n', 1)[0])
+        self.assertIn('profile:work_authorization', evidence_block)
+        self.assertIn('profile:language_levels', evidence_block)
+        self.assertIn('profile:additional_information', evidence_block)
+        self.assertIn('cv:s-visa:u1', evidence_block)
+        self.assertIn('cv:s-languages:u1', evidence_block)
+        self.assertEqual(result.telemetry['attempts'], {'cv': 1, 'letter': 1})
+        self.assertEqual([f for f in result.findings if f['document'] == 'letter' and f['severity'] == 'high'], [])
+
+    def test_letter_prompts_cover_problem_context_visa_preservation_and_punctuation_rules(self):
+        letter_prompt = pipeline._instructions('letter')
+        review_prompt = pipeline._instructions('review')
+        self.assertIn('Problem, Solution, Proof', letter_prompt)
+        self.assertIn('IN CONTEXT', letter_prompt)
+        self.assertIn('NEVER use hyphens, dashes, or semicolons', letter_prompt)
+        self.assertIn('visa or work authorization status', letter_prompt)
+        self.assertIn('NEVER remove or omit verified visa/work authorization status or language skills', review_prompt)
 
     def test_review_patch_rejects_cv_profile_style_regressions(self):
         result = self.run_with(review={

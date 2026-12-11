@@ -262,6 +262,56 @@ class GroundingChecksTests(unittest.TestCase):
         self.assertEqual({f.unit_id for f in bad_findings}, {'u-p1', 'u-p2', 'u-p3', 'u-p4'})
         self.assertTrue(all(f.severity == 'high' for f in bad_findings))
 
+    def test_visa_status_grounded_in_cv_or_additional_info_is_accepted_unless_contradicting_profile(self):
+        profile_with_info = {
+            'language_levels': {'German': 'B2', 'English': 'C1'},
+            'application_details': {
+                'additional_information': 'Aufenthaltserlaubnis mit Arbeitserlaubnis in Deutschland. Aktuell im Deutschkurs auf Niveau C1.',
+                'preferences': {},
+            },
+        }
+        ev = build_evidence(self.base_cv, profile_with_info)
+        grounded_letter = _make_letter(
+            'de',
+            [
+                Unit(
+                    id='u-p1',
+                    text='Ich besitze eine Aufenthaltserlaubnis mit Arbeitserlaubnis in Deutschland. Mein Deutsch liegt aktuell auf Niveau B2 und ich besuche derzeit einen Deutschkurs auf Niveau C1.',
+                    role='bring',
+                    origin='ai',
+                    sources=['profile:additional_information', 'profile:language_levels'],
+                ),
+            ],
+        )
+        self.assertEqual(
+            [f for f in check_document(grounded_letter, ev, language='de', profile=profile_with_info) if f.code == 'sensitive_fact'],
+            [],
+        )
+
+        # Contradicting explicit authorized_to_work=False / sponsorship_required=True is still flagged.
+        conflicting_profile = {
+            'language_levels': {'German': 'B2'},
+            'application_details': {
+                'additional_information': 'Aufenthaltserlaubnis in Deutschland.',
+                'preferences': {'authorized_to_work': False, 'sponsorship_required': True},
+            },
+        }
+        ev2 = build_evidence(self.base_cv, conflicting_profile)
+        contradicting_letter = _make_letter(
+            'de',
+            [
+                Unit(
+                    id='u-p1',
+                    text='Ich habe eine unbefristete Arbeitserlaubnis und benötige kein Visum.',
+                    role='bring',
+                    origin='ai',
+                    sources=['profile:additional_information'],
+                ),
+            ],
+        )
+        findings = [f for f in check_document(contradicting_letter, ev2, language='de', profile=conflicting_profile) if f.code == 'sensitive_fact']
+        self.assertTrue(any(f.severity == 'high' and f.unit_id == 'u-p1' for f in findings))
+
     def test_placeholders_language_mix_and_repetition(self):
         letter = _make_letter(
             'de',
