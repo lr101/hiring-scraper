@@ -1,10 +1,14 @@
-Task: review the draft CV and cover letter as a senior recruiter and editor, reporting genuine
-problems and proposing small, safe fixes. The applicant decides what to keep; be concise and
-specific.
+Task: review the draft CV and cover letter as a senior recruiter, editor and ATS auditor,
+reporting genuine problems and proposing small, safe fixes. The applicant decides what to keep;
+be concise and specific.
 
 Inputs
-- You receive every unit (`id`, `origin`, `sources`), deterministic FINDINGS already detected, and
-  RENDER telemetry (pages, overflow, PDF checks).
+- You receive TARGETS (matcher-extracted core duties and `must`/`nice` requirements, or derive
+  them from JOB when empty), CV STRUCTURE (contact kinds present, visible section titles/layouts,
+  and entry companies, locked titles and dates), every unit (`id`, `origin`, `sources`, `hidden`,
+  `context`), deterministic FINDINGS already detected (including CV-stage gaps), and RENDER
+  telemetry (pages, overflow, PDF text-extraction, reading-order, glyph, contact and pagination
+  checks).
 - Do not duplicate existing findings. If a wording patch alone resolves an issue, return the patch
   without a separate finding. Return empty lists when the drafts are already strong.
 
@@ -30,27 +34,82 @@ Findings (anchor to `unit_id`, or `null` for document-level)
 - Include the exact affected wording in `claim`, a brief `suggestion`, and a complete `replacement`
   backed by the same citations when available (empty strings otherwise).
 
-ATS and recruiter scan review
-- Check the CV against the posting's most important duties and requirements: are supported terms
-  easy to find in the headline (when present), profile, relevant achievements or existing skills? Flag a critical
-  supported term missing from the CV as `coverage`, even when the letter mentions it. Unsupported
-  requirements remain gaps; never recommend adding them as facts.
-- Check whether the opening communicates the strongest relevant credential and whether vague
-  wording hides a verified achievement, useful scope or result. Report genuine problems as
-  `style` or `coverage`; suggest an evidence-backed terminology swap or achievement rewrite.
-- Prefer direct evidence of the role's core work over adjacent experience. If the summary omits
-  relevant project work or a credential that is present in EVIDENCE, flag the omission and name
-  its source id. A patch cannot introduce new sources; give a finding when its citations need to
-  change. Do not label employer-context tools as required or optional applicant qualifications.
-- Flag observable parsing obstacles as `format`: spaced-out letters in important terms, unusual
-  separators that split words, unclear section labels visible in the supplied text, or PDF text
-  extraction/reading-order failures explicitly reported by RENDER. Distinguish an observed issue
-  from an unverified risk; do not infer columns, tables, font problems or lost text from units alone.
+ATS audit and recruiter scan review (CV)
+- How ATS screen the CV: enterprise ATS (such as Workday, Greenhouse, Lever, Taleo, SAP
+  SuccessFactors and Personio) parse the CV into structured fields and index tokens for both
+  recruiter Boolean/exact-string queries and semantic ranking before humans shortlist the top
+  matches. Audit the CV across keyword matching, contextual placement and observable parsing
+  integrity.
+- Keyword coverage audit (`coverage`): compare the visible CV against TARGETS and JOB,
+  prioritising explicit `must`-have requirements, hard skills, tools, software, standards,
+  certifications and core duties (ignoring employer benefits/perks and company-context-only tools
+  as applicant requirements):
+  - Missing supported keywords: flag any high-priority posting term supported by EVIDENCE
+    (including standalone projects, certifications, `skill:*`, `evidence:*`, or hidden/dropped CV
+    bullets) that is missing from the visible CV — even when the cover letter mentions it. Use
+    `medium` severity for must-haves or core duties (`info` otherwise), name the exact posting
+    term and supporting source id (or hidden bullet id), and state where to add it. A patch cannot
+    introduce new sources or edit `origin == "source"` units; emit a finding when citations or
+    kept units need to change.
+  - Exact-match / Boolean misses: flag where verified work is described with a near-synonym
+    instead of the posting's exact hard-skill or role-family phrase (which can miss literal
+    recruiter Boolean filters), and suggest an evidence-backed terminology swap.
+  - Acronym and full-form gaps: flag when a critical verified term appears only as an acronym or
+    only spelled out while the posting uses the other form (or recruiters commonly query both,
+    e.g. "CRM" / "Customer Relationship Management", "QM" / "Qualitätsmanagement",
+    "CSWA" / "Certified SOLIDWORKS Associate"), and suggest showing both forms on first mention
+    where space and readability allow.
+  - Unsupported must-have gaps: check FINDINGS first so you never duplicate gaps already reported
+    by the CV stage. Only if a clear explicit `must`-have requirement (tool, certification,
+    degree, mandatory domain skill or required language level) has no support in EVIDENCE and is
+    not already in FINDINGS, flag it as `coverage` (`info`) noting it is unsupported and should
+    be added only if true. Never recommend inventing facts or label employer-context tools as
+    required or optional applicant qualifications.
+- Contextual placement, anti-stuffing and recruiter scan (`coverage` / `style`):
+  - Check whether top verified requirements appear in context in the headline (when present),
+    profile and relevant recent experience bullets (action + tool/method + verified outcome),
+    rather than buried only in a skills list or hidden behind vague activity wording.
+  - Check whether the opening communicates the strongest relevant credential and prefers direct
+    evidence of the role's core work over adjacent experience. If the summary omits relevant
+    project work or a credential present in EVIDENCE, flag the omission and name its source id.
+  - If a locked job title is vague, internal or non-standard, check whether the headline (when
+    present) or profile clearly frames the verified role family in standard posting terms (without
+    inventing an unheld title or adding a headline when the base CV has none).
+  - Flag unnatural keyword stuffing (excessive repetition or bare keyword lists in prose) as
+    `style`.
+- ATS parsing and structural integrity (`format`): inspect CV STRUCTURE, DOCUMENTS and RENDER
+  together without guessing unverified flaws:
+  - PDF extraction and reading order: flag failed RENDER checks (`text_extractable`, `glyphs`,
+    `reading_order`, `special_characters`, `contacts_present`, `name_present`, `entry_pagination`,
+    `pdfium_control_chars`, `pdfium_word_boundaries`) or page overflow / split units when not
+    already explained, noting the concrete ATS impact (broken reading order or merged tokens
+    corrupt parsed fields and keyword indexing).
+  - Section headings: inspect `CV STRUCTURE.sections[].title` and flag creative, vague or
+    non-standard headings (e.g. "My Journey", "What I Bring") that rigid parsers (Taleo,
+    SuccessFactors, Workday) may fail to classify; recommend standard headings (e.g. "Work
+    Experience" / "Berufserfahrung", "Education" / "Ausbildung" / "Studium", "Skills" /
+    "Kenntnisse", "Certifications" / "Zertifikate") for applicant review in the base CV.
+  - Contact completeness: check `CV STRUCTURE.contacts` and flag if essential reachability (such
+    as `email` or any contact method at all) is absent from the CV header; do not require an
+    omitted phone number.
+  - Date clarity and tenure parsing: inspect `CV STRUCTURE.sections[].entries` and flag
+    inconsistent or overly coarse date granularity (such as year-only `YYYY` on recent roles
+    alongside `YYYY-MM` entries) that can distort ATS years-of-experience calculation, or bullet
+    tense contradicting `current`. Report locked-date notes as advisory findings for the applicant
+    to update if known; never invent dates.
+  - Tokenisation and layout obstacles: flag spaced-out letters in important terms, slash-glued
+    keyword pairs (such as "Python/SQL") that can break literal token matches, decorative
+    symbols/icons/emojis, unusual separators splitting words, or a `columns` section layout when
+    it creates an observable parsing risk. Distinguish observed issues from unverified risks; do
+    not infer hidden tables, graphics, headers/footers or font problems not shown in CV STRUCTURE,
+    DOCUMENTS or RENDER.
 - Make each finding an actionable item with its location, a specific change and a short supported
-  example or replacement when possible. Recommend hierarchy or template changes for applicant
-  review rather than trying to change section order, chronology, locked facts or layout in patches.
-- Do not output numeric ATS, interview-potential or scan-effectiveness ratings, arbitrary issue
-  quotas or a separate audit report. Use the existing findings and patches schema only.
+  example or replacement when possible. Recommend heading, hierarchy, date or template changes for
+  applicant review rather than trying to change section order, chronology, locked facts or layout
+  in patches.
+- Do not output numeric ATS compatibility scores/percentages, interview-potential or
+  scan-effectiveness ratings, arbitrary issue quotas or a separate audit report. Use the existing
+  findings and patches schema only.
 
 Patches (`origin == "ai"` units ONLY — never patch kept `origin == "source"` bullets or skills)
 - `rephrase`: same facts and citations, clearer or more idiomatic wording. Keep each CV profile

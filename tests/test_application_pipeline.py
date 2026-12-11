@@ -1845,6 +1845,48 @@ class TailoringContractTests(unittest.TestCase):
         self.assertIn({'section_id': 's-projects', 'section_title': 'Study projects', 'kind': 'list',
                        'source': 'cv:s-projects:u1', 'text': 'Taught CAD in a study project.'}, context)
 
+    def test_review_prompt_supplies_targets_and_cv_structure_for_ats_auditing(self):
+        inp = replace(inputs(), targets={
+            'duties': [{'line': 1, 'text': 'Plan hands-on exhibits'}],
+            'requirements': [{'text': 'Museum pedagogy', 'need': 'must', 'kind': 'skill'}],
+        })
+        inp.base_cv['header']['contacts'] = [
+            {'kind': 'email', 'text': 'robin@example.test'},
+            {'kind': 'location', 'text': 'Leipzig, Germany'},
+        ]
+        inp.base_cv['sections'][1]['title'] = 'My Journey'
+        prompts = []
+        replies = iter((cv_reply(), letter_reply(), {'findings': [], 'patches': []}))
+
+        def generate(prompt, schema):
+            prompts.append(prompt)
+            reply = next(replies)
+            return slot_letter_reply(schema, reply) if 'paragraphs' in reply else reply
+
+        pipeline.prepare_documents(inp, generate, pipeline.StageHooks(lambda _: None, lambda *_: None,
+                                                                     lambda _: None, lambda: False))
+        review_prompt = prompts[2]
+        self.assertIn('\n\nTARGETS\n', review_prompt)
+        targets = json.loads(review_prompt.split('\n\nTARGETS\n', 1)[1].split('\n\n', 1)[0])
+        self.assertEqual(targets, {
+            'source': 'matcher',
+            'duties': ['Plan hands-on exhibits'],
+            'requirements': [{'text': 'Museum pedagogy', 'need': 'must', 'kind': 'skill'}],
+        })
+        self.assertIn('\n\nCV STRUCTURE\n', review_prompt)
+        structure_raw = review_prompt.split('\n\nCV STRUCTURE\n', 1)[1].split('\n\n', 1)[0]
+        self.assertNotIn('robin@example.test', structure_raw)
+        structure = json.loads(structure_raw)
+        self.assertEqual(structure['contacts'], ['email', 'location'])
+        exp = next(section for section in structure['sections'] if section['id'] == 's-work')
+        self.assertEqual(exp['title'], 'My Journey')
+        self.assertEqual(exp['entries'][0]['start'], '2020')
+        self.assertEqual(exp['entries'][0]['end'], '2022')
+        self.assertFalse(exp['entries'][0]['current'])
+        documents = json.loads(review_prompt.split('\n\nDOCUMENTS\n', 1)[1].split('\n\n', 1)[0])
+        bullet = next(unit for unit in documents['cv'] if unit['id'] == 'u-base-bullet')
+        self.assertEqual(bullet['context']['section_title'], 'My Journey')
+
     def test_context_gaps_do_not_claim_the_posting_requires_a_tool(self):
         reply = cv_reply()
         reply['gaps'] = [{'term': 'CATIA', 'need': 'context'}]
