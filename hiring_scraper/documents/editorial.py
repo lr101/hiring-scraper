@@ -212,6 +212,19 @@ _NON_VERB_OPENERS = frozenset(
     'in im am an auf aus bei für mit nach über unter von vor zu zum zur '
     'at by for from in into of on over through to under with'.split()
 )
+_FORBIDDEN_LETTER_PUNCT = re.compile(r'[-–—\u2010\u2011\u2212;]')
+
+
+def forbidden_letter_punctuation(text: str, ignore_phrases: Iterable[str] = ()) -> list[str]:
+    """Return forbidden dash, hyphen, or semicolon characters found in cover letter prose."""
+    cleaned = text
+    for phrase in sorted(
+        {p.strip() for p in ignore_phrases if p and _FORBIDDEN_LETTER_PUNCT.search(p)},
+        key=len,
+        reverse=True,
+    ):
+        cleaned = re.sub(rf'(?<!\w){re.escape(phrase)}(?!\w)', ' ', cleaned, flags=re.I)
+    return list(dict.fromkeys(_FORBIDDEN_LETTER_PUNCT.findall(cleaned)))
 
 
 

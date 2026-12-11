@@ -21,12 +21,22 @@ Findings (anchor to `unit_id`, or `null` for document-level)
 - `style`: translationese, clichés, awkward phrasing, heavy repetition, CV/letter verbatim copying,
   or voice errors (first/third person in CV profile, informal du-form in German letter,
   contractions in English letter).
+- Cover letter quality checks (`style` / `coverage`):
+  - Never use hyphens, dashes, or semicolons (`-`, `–`, `—`, `;`) anywhere in cover letter body or
+    closing prose (except inside a literal locked hyphenated company name). Patch any forbidden
+    dash, hyphen, or semicolon into clean, natural phrasing using periods, commas, or conjunctions.
+  - Check that Paragraph 1 (hook) does not prematurely retell the same project story covered in an
+    example paragraph, and that every skill or experience mentioned is shown in concrete problem
+    solving context rather than dumped as a bare label.
+  - NEVER remove or omit verified visa/work authorization status or language skills supplied in
+    EVIDENCE when reviewing or shortening a cover letter. If EVIDENCE contains the applicant's visa
+    status or language skills and the letter omitted them, flag the omission as `coverage`.
 - Preserve natural keyword integration and normal prose capitalization when reviewing letters.
   Do not restore the advert's uppercase company styling, expand concise credential references
   into uppercase formal titles, or add product/acronym lists to an already readable opening.
   The opening should use at most one all-capital abbreviation apart from a necessary company
   name. Keep genuine identifiers correct, use readable forms such as "Schwindt Digital" and
-  "SolidWorks-Zertifizierung (CSWA)", and focus on evidenced actions and outcomes. A tool should
+  "Zertifizierung in SolidWorks (CSWA)", and focus on evidenced actions and outcomes. A tool should
   appear in the example that demonstrates it, without mechanical keyword stuffing.
 - `format`: overflow past page limits (CV > 2 pages, letter > 1 page), headline > 70 characters
   (when a headline is present), or unbalanced paragraph lengths. Do not suggest adding a headline

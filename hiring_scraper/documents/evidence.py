@@ -50,6 +50,24 @@ def _format_education(items: Any) -> str:
     return '; '.join(parts)
 
 
+def _format_work_authorization(prefs: Mapping[str, Any]) -> str:
+    country = str(prefs.get('authorization_country') or '').strip()
+    authorized = prefs.get('authorized_to_work')
+    sponsorship = prefs.get('sponsorship_required')
+    parts: list[str] = []
+    if authorized is True:
+        parts.append(f'Authorized to work in {country}' if country else 'Authorized to work')
+    elif authorized is False:
+        parts.append(f'Not yet authorized to work in {country}' if country else 'Not yet authorized to work')
+    elif country:
+        parts.append(f'Work authorization country: {country}')
+    if sponsorship is False:
+        parts.append('no visa sponsorship required')
+    elif sponsorship is True:
+        parts.append('visa sponsorship required')
+    return ', '.join(parts)
+
+
 def _format_experience_years(value: Any) -> str:
     if value is None or isinstance(value, bool):
         return ''
@@ -210,6 +228,9 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
     # Optional structured application preference facts if explicitly saved
     app_details = prof.get('application_details')
     if isinstance(app_details, Mapping):
+        additional_info = str(app_details.get('additional_information') or '').strip()
+        if additional_info:
+            evidence['profile:additional_information'] = additional_info
         prefs = app_details.get('preferences')
         loc_prefs = localized.get('application_preferences')
         if isinstance(prefs, Mapping):
@@ -229,5 +250,8 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
                 period = str(prefs.get('salary_period') or '').strip()
                 parts = [p for p in (salary_amount, currency, f'/{period}' if period else '') if p]
                 evidence['profile:salary'] = ' '.join(parts)
+            work_auth = _format_work_authorization(prefs)
+            if work_auth:
+                evidence['profile:work_authorization'] = work_auth
 
     return evidence

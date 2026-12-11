@@ -115,6 +115,16 @@ _VISA_CLAIM_RE = re.compile(
     re.I,
 )
 
+_VISA_EVIDENCE_RE = re.compile(
+    r'\b(?:'
+    r'work\s+permit|work\s+authori[sz]\w*|authori[sz]ed\s+to\s+work|eligible\s+to\s+work|'
+    r'visa\w*|sponsorship|residence\s+permit|permanent\s+residen\w*|blue\s+card|eu\s+blue\s+card|'
+    r'arbeitserlaubnis|arbeitsgenehmigung|aufenthalt\w*|niederlassungserlaubnis|'
+    r'visum\w*|blaue\s+karte|chancenkarte|erwerbstätigkeit'
+    r')\b',
+    re.I,
+)
+
 _SALARY_CLAIM_RE = re.compile(
     r'(?:'
     r'\b(?:salary|compensation|gehalt|gehaltsvorstellung|jahresgehalt|brutto|vergütung)\b[^.,;\n]{0,40}?\b(\d+(?:[.,]\d+)*)\b'
@@ -707,25 +717,54 @@ def _check_sensitive_facts(
             )
 
     # 6b. Visa / work authorization
-    visa_match = _VISA_CLAIM_RE.search(full_text)
-    if visa_match:
+    for visa_match in _VISA_CLAIM_RE.finditer(full_text):
         authorized = prefs.get('authorized_to_work')
         sponsorship_req = prefs.get('sponsorship_required')
         claim_lower = visa_match.group(0).casefold()
-        no_sponsor_claim = 'no ' in claim_lower or 'not required' in claim_lower or 'kein' in claim_lower or 'frei' in claim_lower
+        window = full_text[max(0, visa_match.start() - 20):min(len(full_text), visa_match.end() + 20)].casefold()
+        no_sponsor_claim = (
+            'no ' in claim_lower or 'not required' in claim_lower
+            or 'kein' in claim_lower or 'frei' in claim_lower
+        )
+        unrestricted_claim = (
+            no_sponsor_claim
+            or 'unrestricted' in window
+            or 'unbefristet' in window
+            or 'permanent' in window
+        )
+        cited_supports_visa = bool(_VISA_EVIDENCE_RE.search(cited_corpus))
         valid = False
         if no_sponsor_claim:
-            valid = sponsorship_req is False or authorized is True
+            if sponsorship_req is True:
+                valid = False
+            elif sponsorship_req is False or authorized is True:
+                valid = True
+            else:
+                valid = cited_supports_visa
+        elif unrestricted_claim:
+            if authorized is False:
+                valid = False
+            elif authorized is True:
+                valid = True
+            else:
+                valid = cited_supports_visa
         else:
-            valid = authorized is True
+            if authorized is True:
+                valid = True
+            elif cited_supports_visa:
+                valid = authorized is not False or bool(re.search(
+                    r'\b(?:sponsorship|need|require|benötig\w*|aktuell\w*|current\w*|student\w*|chancenkarte|job\s*seeker|suche\w*)\b',
+                    full_text, re.I,
+                ))
         if not valid:
             add_finding(
                 unit_id,
                 'sensitive_fact',
                 'high',
-                f"Work authorization/visa claim '{visa_match.group(0)}' is not confirmed in profile preferences.",
-                'State work authorization only when explicitly saved in profile preferences.',
+                f"Work authorization/visa claim '{visa_match.group(0)}' is not confirmed in profile preferences or cited evidence.",
+                'State work authorization or visa status only when explicitly saved in profile preferences or cited CV evidence.',
             )
+            break
 
     # 6c. Salary
     salary_match = _SALARY_CLAIM_RE.search(full_text)

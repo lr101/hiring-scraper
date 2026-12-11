@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.20'
+PIPELINE_VERSION = 'application-documents-v2.21'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -51,6 +51,7 @@ _BLOCKING_PROSE_CODES = frozenset({
     'cv_headline_too_long',
     'cv_profile_first_person',
     'letter_contraction',
+    'letter_forbidden_punctuation',
 })
 
 
@@ -1143,6 +1144,16 @@ _WORK_ARRANGEMENT = re.compile(
     r'\b(?:hybrid|remote|on[- ]?site|on[- ]?premises|in[- ]?office|home[- ]?office|'
     r'telework|work from home|vor ort|mobiles arbeiten)\b', re.I,
 )
+_PLACEHOLDER_LOCATIONS = frozenset({
+    'company address',
+    'unternehmensadresse',
+    'firmenadresse',
+    'firmensitz',
+    'headquarters',
+    'multiple locations',
+    'various locations',
+    'mehrere standorte',
+})
 
 
 def _recipient_city(value: str) -> str:
@@ -1152,6 +1163,8 @@ def _recipient_city(value: str) -> str:
     if arrangement:
         city = city[:arrangement.start()].rstrip(' –—-')
         city = re.sub(r'\b(?:fully|mostly|partly|100%)$', '', city, flags=re.I).strip()
+    if city.casefold() in _PLACEHOLDER_LOCATIONS:
+        return ''
     if re.fullmatch(rf'{_NAME_WORD}(?: {_NAME_WORD})*', city):
         return city[:200]
     return ''
@@ -1207,6 +1220,13 @@ def _letter_prose_issues(
     company_pattern = re.compile(
         r'(?<!\w)' + r'[\W_]+'.join(map(re.escape, company_name.split())) + r'(?!\w)', re.I,
     ) if company_name else None
+    hyphen_names = tuple(dict.fromkeys(
+        name for name in (
+            company,
+            *(entry.locked.company for src_cv in (base, cv) for section in src_cv.sections for entry in section.entries),
+        )
+        if name and '-' in name
+    ))
     other_company_mentions = 0
     conditional_total = 0
     recent_openers: list[str] = []
@@ -1343,12 +1363,14 @@ def _letter_prose_issues(
             ))
         if unit.role != 'close':
             conditional_total += conditionals
-        if letter.language == 'de' and editorial.missing_german_compound_hyphens(unit.text):
+        if bad_punct := editorial.forbidden_letter_punctuation(unit.text, ignore_phrases=hyphen_names):
+            shown = ', '.join(repr(ch) for ch in bad_punct)
             issues.append(_ProseIssue(
-                'letter_de_compound_hyphen',
-                f'{label} is missing a German suspension hyphen in a coordinated compound (e.g. "Markt- und Nutzerbedürfnisse").',
+                'letter_forbidden_punctuation',
+                f'{label} uses forbidden punctuation ({shown}). Never use dashes, hyphens, or semicolons (-, –, —, ;) '
+                'in cover letter prose; rewrite with periods, commas, and natural unhyphenated phrasing.',
                 'review_style',
-                f'{label} has a coordinated German compound missing its suspension hyphen.',
+                f'{label} contains a forbidden dash, hyphen, or semicolon ({shown}).',
                 unit_id=unit.id,
             ))
         if letter.language == 'de' and editorial.has_awkward_de_verb_phrase(unit.text):
@@ -1379,6 +1401,50 @@ def _letter_prose_issues(
                 unit_id=first_body.id,
             ))
     return issues
+
+
+_LETTER_STATUS_KEYS = (
+    'profile:language_levels',
+    'profile:work_authorization',
+    'profile:additional_information',
+    'profile:notice_period',
+    'profile:available_from',
+)
+_LETTER_STATUS_TITLE_RE = re.compile(
+    r'\b(?:'
+    r'language\w*|sprache\w*|fremdsprache\w*|'
+    r'visa\w*|visum\w*|work\s+permit|work\s+authori[sz]\w*|residence\s+permit|'
+    r'arbeitserlaubnis|arbeitsgenehmigung|aufenthalt\w*|status|'
+    r'additional\s+info\w*|weitere\s+angaben|zusätzliche\s+angaben|persönliche\s+angaben'
+    r')\b',
+    re.I,
+)
+_LETTER_STATUS_TEXT_RE = re.compile(
+    r'\b(?:'
+    r'A1|A2|B1|B2|C1|C2|muttersprache\w*|native\s+speaker|'
+    r'visa\w*|visum\w*|work\s+permit|work\s+authori[sz]\w*|authori[sz]ed\s+to\s+work|'
+    r'sponsorship|residence\s+permit|blue\s+card|blaue\s+karte|chancenkarte|'
+    r'arbeitserlaubnis|arbeitsgenehmigung|aufenthalt\w*|niederlassungserlaubnis|erwerbstätigkeit'
+    r')\b',
+    re.I,
+)
+
+
+def _letter_evidence(base: CvDocument, evidence: dict[str, str]) -> dict[str, str]:
+    """Keep profile/CV visa status, language skills, and practical status facts for the letter prompt."""
+    kept: dict[str, str] = {key: evidence[key] for key in _LETTER_STATUS_KEYS if key in evidence}
+    for item in _standalone_evidence(base, evidence):
+        if item['kind'] == 'text':
+            kept[item['source']] = evidence[item['source']]
+        elif item['kind'] in ('list', 'skills') and (
+            _LETTER_STATUS_TITLE_RE.search(item['section_title'])
+            or _LETTER_STATUS_TEXT_RE.search(item['text'])
+        ):
+            kept[item['source']] = evidence[item['source']]
+    for source, fact in evidence.items():
+        if source.startswith('evidence:') and _LETTER_STATUS_TEXT_RE.search(fact):
+            kept[source] = fact
+    return kept
 
 
 def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, type[_LetterSlots]]:
@@ -1419,8 +1485,9 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
     # Unmarked project and certification lists are not employment entries. Give each
     # visible item its own example slot, retaining the section context without inventing
     # an employer relationship or allowing another project's facts into its sentences.
+    # Dedicated language/visa/status sections stay in EVIDENCE rather than example slots.
     for item in _standalone_evidence(base, evidence):
-        if item['kind'] != 'list':
+        if item['kind'] != 'list' or _LETTER_STATUS_TITLE_RE.search(item['section_title']):
             continue
         source = item['source']
         groups[source] = {'entries': {item['section_id']: {
@@ -1428,7 +1495,8 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
             'role': 'bring', 'facts': {source: item['text']},
         }}, 'supplemental': {}}
 
-    lang_sources = ('profile:language_levels',) if 'profile:language_levels' in evidence else ()
+    letter_ev = _letter_evidence(base, evidence)
+    profile_status_sources = tuple(source for source in letter_ev if source.startswith('profile:'))
     all_sources: list[str] = []
     fields = {}
     index = 0
@@ -1438,7 +1506,7 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
             index += 1
             direct = tuple(entry['facts'])
             all_sources.extend(direct)
-            allowed = direct + tuple(group['supplemental']) + lang_sources + ('job',)
+            allowed = direct + tuple(group['supplemental']) + profile_status_sources + ('job',)
             sentence = create_model(f'LetterSentence{index}', __base__=_Text, source=(Literal[allowed], ...))
             options.append(create_model(
                 f'LetterExample{index}', __base__=_LetterExample,
@@ -1447,7 +1515,7 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
             ))
         all_sources.extend(group['supplemental'])
         fields[f's{slot_idx}'] = (Union[tuple(options)] | None, Field(alias=slot))
-    all_sources.extend(lang_sources)
+    all_sources.extend(letter_ev)
     all_sources.append('job')
     allowed_all = tuple(dict.fromkeys(all_sources))
     motivation = create_model('LetterMotivation', __base__=_Text, sources=(list[Literal[allowed_all]], ...))
@@ -1953,8 +2021,8 @@ def prepare_documents(
         resume(stats, checkpoint)
     else:
         groups, response = _letter_contract(base, evidence)
-        language_evidence = {key: evidence[key] for key in ('profile:language_levels',) if key in evidence}
-        prompt = _prompt('letter', inp, language_evidence, targets=posting_targets(inp), example_slots=groups)
+        letter_ev = _letter_evidence(base, evidence)
+        prompt = _prompt('letter', inp, letter_ev, targets=posting_targets(inp), example_slots=groups)
         letter_outcome = _generate(
             generate, prompt, response,
             lambda output: accept_grounded(

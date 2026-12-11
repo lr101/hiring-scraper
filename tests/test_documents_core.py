@@ -295,6 +295,14 @@ class EvidenceTests(unittest.TestCase):
             'certifications': ['Six Sigma Green Belt', 'ISO 9001 Auditor'],
             'language_levels': {'German': 'native', 'English': 'C1'},
             'experience_years': 4.0,
+            'application_details': {
+                'additional_information': 'Current residence permit allows full time work in Germany.',
+                'preferences': {
+                    'authorization_country': 'Germany',
+                    'authorized_to_work': True,
+                    'sponsorship_required': False,
+                },
+            },
         }
         ev = build_evidence(cv, profile)
 
@@ -322,6 +330,14 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(ev['profile:certifications'], 'Six Sigma Green Belt, ISO 9001 Auditor')
         self.assertEqual(ev['profile:language_levels'], 'German: native, English: C1')
         self.assertEqual(ev['profile:experience_years'], '4 years')
+        self.assertEqual(
+            ev['profile:work_authorization'],
+            'Authorized to work in Germany, no visa sponsorship required',
+        )
+        self.assertEqual(
+            ev['profile:additional_information'],
+            'Current residence permit allows full time work in Germany.',
+        )
         self.assertEqual(skill_slug('Qualitätsmanagement'), 'qualitaetsmanagement')
 
 
