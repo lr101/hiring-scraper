@@ -10,7 +10,7 @@ easier, stress-free and gamified**. Judge changes against that loop:
 
 Prefer simple, robust designs over clever locking. Background work must degrade
 gracefully (retry, queue, resume) rather than fail loudly. See `docs/architecture.md`
-for the concurrency model and `docs/code-review.md` for known risks and the roadmap.
+for the concurrency model.
 
 # Local verification
 

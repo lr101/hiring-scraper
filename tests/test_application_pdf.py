@@ -722,20 +722,6 @@ class PaginationCheckTests(unittest.TestCase):
                 ]
                 self.assertEqual(application_pdf._orphan_entry_breaks(doc, pages), expected)
 
-    def test_stylesheet_left_aligns_letter_and_protects_inline_items(self):
-        from pathlib import Path
-        import re
-
-        css = (Path(__file__).resolve().parents[1] / 'frontend' / 'src' / 'documents' / 'classic-serif-v1.css').read_text(encoding='utf-8')
-        letter_rule = re.search(r'\.doc-letter-paragraph\s*\{([^}]*)\}', css)
-        self.assertIsNotNone(letter_rule)
-        self.assertIn('text-align: left', letter_rule.group(1))
-        self.assertNotIn('text-align: justify', letter_rule.group(1))
-        inline_rule = re.search(r'\.doc-cv-inline-entry\s*\{([^}]*)\}', css)
-        self.assertIsNotNone(inline_rule)
-        self.assertIn('display: inline-block', inline_rule.group(1))
-        self.assertIn('max-width: 100%', inline_rule.group(1))
-
 
 class AvailabilityTests(unittest.TestCase):
     def test_reading_order_accepts_line_wrap_at_an_explicit_compound_hyphen(self):

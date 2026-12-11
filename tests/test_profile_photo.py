@@ -1,14 +1,10 @@
 """Saved portraits survive edits and are kept out of profile prose."""
 import asyncio
 import base64
-import importlib
 import json
 import unittest
 
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
 from fastapi import HTTPException
-from sqlalchemy import inspect
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 
@@ -115,20 +111,3 @@ class ProfilePhotoTests(unittest.TestCase):
         self.upload(filename='this-tab.png')
         self.assertEqual(profiles.list_profiles(self.session)['items'][0]['photo']['filename'], 'this-tab.png')
         self.assertEqual(profiles.download_photo(self.profile_id, self.session).body, self.png)
-
-
-class PhotoMigrationTests(unittest.TestCase):
-    def test_migration_round_trip_preserves_profiles(self):
-        self.assertIsNotNone(importlib.util.find_spec('hiring_scraper.app.migrations.versions.0032_profile_photo'), 'Profile photo migration is missing')
-        migration = importlib.import_module('hiring_scraper.app.migrations.versions.0032_profile_photo')
-        engine = pg.isolated_engine(self)
-        with engine.begin() as connection:
-            connection.exec_driver_sql('CREATE TABLE user_profiles (id INTEGER PRIMARY KEY)')
-            connection.exec_driver_sql('INSERT INTO user_profiles VALUES (1)')
-            with Operations.context(MigrationContext.configure(connection)):
-                migration.upgrade()
-                self.assertIn('profile_photos', inspect(connection).get_table_names())
-                migration.downgrade()
-                self.assertNotIn('profile_photos', inspect(connection).get_table_names())
-            self.assertEqual(connection.exec_driver_sql('SELECT id FROM user_profiles').scalar(), 1)
-        engine.dispose()

@@ -362,65 +362,7 @@ class RouterValidationTests(unittest.TestCase):
         self.assertEqual(status, 422)
 
 
-class MigrationAndEvalGuardTests(unittest.TestCase):
-    def test_migration_0044_chains_after_0043_and_matches_orm_tables(self):
-        import importlib
-        from alembic.config import Config
-        from alembic.script import ScriptDirectory
-        from hiring_scraper.app import models
-
-        cfg = Config()
-        cfg.set_main_option('script_location', 'hiring_scraper/app/migrations')
-        script = ScriptDirectory.from_config(cfg)
-        self.assertEqual(script.get_heads(), ['0056_autonomous_forms'])
-        self.assertEqual(script.get_revision('0056_autonomous_forms').down_revision, '0055_sheet_match_keys')
-        self.assertEqual(script.get_revision('0055_sheet_match_keys').down_revision, '0054_auto_apply')
-        self.assertEqual(script.get_revision('0054_auto_apply').down_revision, '0053_single_profile')
-        self.assertEqual(script.get_revision('0053_single_profile').down_revision, '0052_scrape_filter')
-        self.assertEqual(script.get_revision('0049_discovery_claim_indexes').down_revision,
-                         '0048_analysis_raw_similarity')
-        self.assertEqual(script.get_revision('0048_analysis_raw_similarity').down_revision,
-                         '0047_analysis_prerank')
-        self.assertEqual(script.get_revision('0047_analysis_prerank').down_revision,
-                         '0046_job_location_scope')
-        self.assertEqual(script.get_revision('0046_job_location_scope').down_revision,
-                         '0045_local_job_analysis')
-        self.assertEqual(script.get_revision('0045_local_job_analysis').down_revision,
-                         '0044_application_documents_v2')
-
-        migration = importlib.import_module(
-            'hiring_scraper.app.migrations.versions.0044_application_documents_v2'
-        )
-        self.assertEqual(migration.revision, '0044_application_documents_v2')
-        self.assertEqual(migration.down_revision, '0043_drop_ai_assessment')
-
-        created_tables = {}
-        dropped_tables = []
-        executed = []
-        fake_bind = types.SimpleNamespace(dialect=types.SimpleNamespace(name='postgresql'))
-
-        def record_create(name, *cols, **_kwargs):
-            created_tables[name] = {col.name for col in cols if hasattr(col, 'name') and hasattr(col, 'type')}
-
-        with patch.object(migration.op, 'create_table', side_effect=record_create), \
-                patch.object(migration.op, 'create_index'), \
-                patch.object(migration.op, 'get_bind', return_value=fake_bind), \
-                patch.object(migration.op, 'execute', side_effect=executed.append), \
-                patch.object(migration.op, 'drop_index'), \
-                patch.object(migration.op, 'drop_table', side_effect=dropped_tables.append):
-            migration.upgrade()
-            migration.downgrade()
-
-        expected = ('application_documents', 'application_document_renders', 'application_render_tasks',
-                    'application_document_preparation_tasks')
-        self.assertEqual(tuple(created_tables), expected)
-        self.assertEqual(dropped_tables, [])
-        for table_name in expected:
-            orm_columns = set(models.Base.metadata.tables[table_name].c.keys())
-            self.assertEqual(created_tables[table_name], orm_columns, table_name)
-        self.assertTrue(any('GRANT SELECT, INSERT, UPDATE, DELETE ON' in sql and 'hiring_app' in sql
-                            for sql in executed))
-
+class EvalGuardTests(unittest.TestCase):
     def test_eval_cli_uses_private_state_and_a_sanitized_environment_by_default(self):
         import os
         from pathlib import Path

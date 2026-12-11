@@ -412,7 +412,5 @@ suite with `scripts/dev/postgres-sandbox.sh` (a throwaway local cluster),
 `scripts/ci/postgres-local.sh` (an existing local test server) or `scripts/ci/run.sh`. The application browser suite in
 `tests/browser/` needs `RADIUS_BROWSER_TESTS=1` and runs as two
 CI shards. Node checks for the frontend are listed in `scripts/ci/check.sh`.
-The `tests/frontend_*_browser.py` scripts are manual end-to-end checks against an isolated
-preview started with `scripts/dev/preview.sh`; they read the preview URLs from
-`APPLICATION_TEST_WEB_URL` and `APPLICATION_TEST_API_URL`. `tests/test_postgres_*.py`
-cover concurrency, lock ordering and idle worker cost. See the [CI guide](ci.md).
+`tests/test_postgres_*.py` cover concurrency, lock ordering and idle worker cost.
+See the [CI guide](ci.md).

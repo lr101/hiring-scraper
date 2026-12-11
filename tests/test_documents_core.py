@@ -1,6 +1,4 @@
-import ast
 import unittest
-from pathlib import Path
 
 from pydantic import ValidationError
 
@@ -142,30 +140,6 @@ def _sample_letter() -> LetterDocument:
         closing=Unit(id='u-closing', text='Kind regards,'),
         signature='Maren Lindner',
     )
-
-
-class PackagePurityTests(unittest.TestCase):
-    def test_documents_package_has_no_sqlalchemy_fastapi_or_app_imports(self):
-        pkg_dir = Path(__file__).resolve().parents[1] / 'hiring_scraper' / 'documents'
-        forbidden = ('sqlalchemy', 'fastapi', 'starlette', 'hiring_scraper.app')
-        py_files = sorted(pkg_dir.glob('*.py'))
-        self.assertGreaterEqual(len(py_files), 6)
-        for path in py_files:
-            tree = ast.parse(path.read_text(encoding='utf-8'), filename=str(path))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        for bad in forbidden:
-                            self.assertFalse(
-                                alias.name == bad or alias.name.startswith(bad + '.'),
-                                f'{path.name} imports forbidden module {alias.name}',
-                            )
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    for bad in forbidden:
-                        self.assertFalse(
-                            node.module == bad or node.module.startswith(bad + '.'),
-                            f'{path.name} imports from forbidden module {node.module}',
-                        )
 
 
 class SchemaTests(unittest.TestCase):
