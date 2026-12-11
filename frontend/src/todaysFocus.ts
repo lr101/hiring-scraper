@@ -53,7 +53,7 @@ export function focusInboxHref(alert: FocusInboxAlert, profileId: number): strin
     const query = new URLSearchParams({ profile_id: String(profileId), from: 'applications' })
     return `/jobs/${alert.job_id}?${query}`
   }
-  return '/settings#auto-apply'
+  return '/auto-apply#inbox'
 }
 
 export function focusHeadline(focus: TodaysFocus): string {

@@ -62,9 +62,11 @@ function appliedText(item: InboxEmailItem): string {
 type Props = {
   inboxStatus?: InboxStatusData
   onChanged: () => Promise<void> | void
+  standalone?: boolean
+  onOpenSettings?: () => void
 }
 
-export default function AutoApplyInbox({ inboxStatus, onChanged }: Props) {
+export default function AutoApplyInbox({ inboxStatus, onChanged, standalone = false, onOpenSettings }: Props) {
   const [view, setView] = useState<InboxView>('suggestions')
   const [items, setItems] = useState<InboxEmailItem[]>([])
   const [loading, setLoading] = useState(false)
@@ -112,11 +114,30 @@ export default function AutoApplyInbox({ inboxStatus, onChanged }: Props) {
     }
   }
 
-  if (!inboxStatus?.enabled) return null
+  if (!inboxStatus?.enabled) {
+    if (!standalone) return null
+    return (
+      <div className="auto-apply-empty-panel">
+        <h3>Employer replies inbox is off</h3>
+        <p className="settings-note">
+          {inboxStatus?.configured
+            ? 'IMAP is configured on the server. Turn on “Read employer replies” in Configuration to poll your inbox every 5 minutes for acknowledgements, interviews, rejections and bounces.'
+            : 'Configure read-only IMAP access (RADIUS_APPLY_IMAP_HOST) and enable “Read employer replies” in Configuration to track employer replies automatically.'}
+        </p>
+        {onOpenSettings && (
+          <div>
+            <button type="button" className="auto-apply-secondary-btn" onClick={onOpenSettings}>
+              Open configuration
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
   const counts = inboxStatus.counts
 
   return (
-    <div className="auto-apply-activity auto-apply-inbox">
+    <div className={`auto-apply-activity${standalone ? ' auto-apply-inbox-standalone' : ' auto-apply-inbox'}`}>
       <div className="auto-apply-activity-head">
         <h3>Application inbox</h3>
         <button

@@ -266,6 +266,7 @@ class _LetterCheckpoint(_Checkpoint):
     document: LetterDocument
     cv_digest: str
     non_prose_findings: list[Finding] = Field(default_factory=list)
+    fallback: bool = False
 
 
 class _ReviewCheckpoint(_Checkpoint):
@@ -2078,8 +2079,9 @@ def prepare_documents(
         stats.update(state=state, seconds=round(time.monotonic() - started, 3))
         return {name: stats[name] for name in ('attempts', 'seconds')}
 
-    def resume(stats: dict, checkpoint: _Checkpoint) -> None:
-        stats.update(state='resumed', attempts=checkpoint.attempts, seconds=checkpoint.seconds)
+    def resume(stats: dict, checkpoint: _Checkpoint, *, fallback: bool = False) -> None:
+        stats.update(state='fallback' if fallback else 'resumed',
+                     attempts=checkpoint.attempts, seconds=checkpoint.seconds)
 
     started, key, stats = start('cv')
     checkpoint = _load(hooks, key, _CvCheckpoint)
@@ -2088,7 +2090,7 @@ def prepare_documents(
         cv, cv_findings, renders['cv'] = checkpoint.document, checkpoint.findings, checkpoint.render
         draft_findings = checkpoint.draft_findings
         cv_state = 'fallback' if checkpoint.fallback else 'completed'
-        resume(stats, checkpoint)
+        resume(stats, checkpoint, fallback=checkpoint.fallback)
     else:
         entries, cv_response, slot_map = _cv_contract(base, evidence)
         skills = [{'section_id': s.id, 'title': s.title, 'units': [u.model_dump() for u in s.units]}
@@ -2155,7 +2157,7 @@ def prepare_documents(
     if checkpoint is not None and checkpoint.cv_digest == cv_digest:
         letter, letter_findings, renders['letter'] = checkpoint.document, checkpoint.findings, checkpoint.render
         letter_non_prose_findings = checkpoint.non_prose_findings
-        resume(stats, checkpoint)
+        resume(stats, checkpoint, fallback=checkpoint.fallback)
     else:
         groups, response = _letter_contract(base, evidence)
         letter_ev = _letter_evidence(base, evidence)
@@ -2188,7 +2190,8 @@ def prepare_documents(
         timing = complete(stats, started, letter_state)
         _snapshot_sources(letter, evidence, inp)
         saved = _LetterCheckpoint(document=letter, cv_digest=cv_digest, findings=letter_findings,
-                                  render=renders['letter'], non_prose_findings=letter_non_prose_findings, **timing)
+                                  render=renders['letter'], non_prose_findings=letter_non_prose_findings,
+                                  fallback=letter_state == 'fallback', **timing)
         commit(key, saved, {'letter': letter}, letter_findings)
 
     docs = {'cv': cv, 'letter': letter}

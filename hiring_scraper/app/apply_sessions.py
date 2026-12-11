@@ -39,20 +39,35 @@ def _raise(error: apply_session.SessionError):
 
 
 def _letter_text(body: dict) -> str:
+    """Clean cover letter body paragraphs (without address block, subject, salutation or signature)."""
     from hiring_scraper.documents.schema import LetterDocument, walk_units
     try:
         document = LetterDocument.model_validate(body)
     except Exception:  # noqa: BLE001 - an unreadable letter is simply not offered
         return ''
+    paragraphs = [unit.text.strip() for unit in document.paragraphs if unit.text and unit.text.strip()]
+    if paragraphs:
+        return '\n\n'.join(paragraphs)
     return '\n\n'.join(unit.text for unit in walk_units(document) if unit.text.strip())
+
+
+def _cv_text(body: dict) -> str:
+    """Plain-text projection of a tailored CV document for grounding form answers."""
+    from hiring_scraper.documents.schema import CvDocument
+    from hiring_scraper.documents.text import cv_text
+    try:
+        return cv_text(CvDocument.model_validate(body)).strip()
+    except Exception:  # noqa: BLE001
+        return ''
 
 
 def _documents(session: Session, profile_id: int, job_id: int, name: str):
     """Latest tailored documents: the letter text and any verified cached PDFs."""
     from hiring_scraper.app.application_documents_v2 import get_render, latest, render_key
     from hiring_scraper.app.application_pdf import export_verified
+    from hiring_scraper.app.auto_apply import attachment_filename
     files, letter, language = {}, '', None
-    labels = {'cv': ('cv', 'CV'), 'letter': ('cover_letter', 'Cover letter')}
+    keys = {'cv': 'cv', 'letter': 'cover_letter'}
     for kind in ('cv', 'letter'):
         row = latest(session, profile_id, job_id, kind)
         if row is None:
@@ -63,23 +78,35 @@ def _documents(session: Session, profile_id: int, job_id: int, name: str):
         render = get_render(session, profile_id, job_id, kind, row.version,
                             render_key(session, profile_id, kind, row.body))
         if render is not None and export_verified(render.checks):
-            key, label = labels[kind]
-            files[key] = (f'{label} - {name}.pdf' if name else f'{label}.pdf', bytes(render.pdf))
+            doc_lang = row.language or language or 'en'
+            files[keys[kind]] = (attachment_filename(kind, doc_lang, name), bytes(render.pdf))
     return files, letter, language
 
 
-def _context(profile, job: Job, letter: str) -> dict:
+def _tailored_cv_text(session: Session, profile_id: int, job_id: int) -> str:
+    from hiring_scraper.app.application_documents_v2 import latest
+    row = latest(session, profile_id, job_id, 'cv')
+    return _cv_text(row.body) if row is not None else ''
+
+
+def _context(profile, job: Job, letter: str, *, cv_text: str = '', language: str | None = None) -> dict:
     preferences = profile.preferences or {}
     details = preferences.get('application_details') or {}
-    facts = profile_data(profile)
+    facts = profile_data(profile, language=language)
     applicant = {'contact': {key: details[key] for key in _CONTACT_FIELDS if details.get(key)}}
     for key in ('work_history', 'education', 'languages', 'language_levels', 'cv_language_levels',
                 'certifications', 'application_preferences', 'experience_years', 'skills', 'cv_career_facts'):
         if facts.get(key):
             applicant[key] = facts[key]
     company = job.employer_company.name if job.employer_company else (job.raw_metadata or {}).get('company_name')
-    context = {'job': {'title': job.title, 'company': company, 'location': job.location_text,
-                       'posting_url': job.url}, 'applicant': applicant}
+    job_info: dict = {'title': job.title, 'company': company, 'location': job.location_text,
+                      'posting_url': job.url}
+    description = (job.description or '').strip()
+    if description:
+        job_info['description'] = description[:4000]
+    context: dict = {'job': job_info, 'applicant': applicant}
+    if cv_text:
+        context['tailored_cv_text'] = cv_text[:6000]
     if letter:
         context['cover_letter_text'] = letter
     return context
@@ -103,7 +130,8 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
     details = (profile.preferences or {}).get('application_details') or {}
     name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
     files, letter, language = _documents(session, profile_id, job.id, name)
-    context = _context(profile, job, letter)
+    cv_summary = _tailored_cv_text(session, profile_id, job.id)
+    context = _context(profile, job, letter, cv_text=cv_summary, language=language)
     session.rollback()
     try:
         created = apply_session.create(profile_id=profile_id, job_id=job.id, url=url, title=job.title,

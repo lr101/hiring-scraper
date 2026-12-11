@@ -827,6 +827,7 @@ class HistoricalUpgradeTests(unittest.TestCase):
                     if not at_head and table_name == 'auto_apply_settings':
                         expected_cols -= {
                             'form_automation', 'digest_interval_hours', 'digest_last_sent_at', 'digest_last_attempt_at',
+                            'require_approval', 'paused_at', 'pause_reason', 'pause_resumed_at',
                         }
                     self.assertEqual(cols(table_name), expected_cols, table_name)
                     indexes = query("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() "
@@ -882,6 +883,35 @@ class HistoricalUpgradeTests(unittest.TestCase):
                         'FROM auto_apply_settings WHERE id = 1'
                     )).one(),
                     (25, False, 12),
+                )
+
+    def test_0057_auto_apply_quality_controls_up_down_up(self):
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0056_autonomous_forms')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+
+            with engine.begin() as connection:
+                connection.execute(text('INSERT INTO auto_apply_settings (id) VALUES (1)'))
+
+            command.upgrade(self.config, '0057_auto_apply_quality_controls')
+            with engine.connect() as connection:
+                self.assertEqual(
+                    connection.execute(text(
+                        'SELECT require_approval, paused_at, pause_reason, pause_resumed_at '
+                        'FROM auto_apply_settings WHERE id = 1'
+                    )).one(),
+                    (False, None, None, None),
+                )
+
+            command.downgrade(self.config, '0056_autonomous_forms')
+            command.upgrade(self.config, '0057_auto_apply_quality_controls')
+            with engine.connect() as connection:
+                self.assertEqual(
+                    connection.execute(text(
+                        'SELECT require_approval FROM auto_apply_settings WHERE id = 1'
+                    )).scalar_one(),
+                    False,
                 )
 
 if __name__ == '__main__':

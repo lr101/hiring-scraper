@@ -72,8 +72,57 @@ def poll_inbox_if_due(*, session_factory=None, connect=None) -> bool:
     return True
 
 
+class _SenderLane:
+    """Single bounded background sender thread so long browser runs never stall sheet/inbox/planning."""
+
+    def __init__(self, *, session_factory=None, smtp_connect=None, imap_connect=None,
+                 send_pause_seconds: float | None = None):
+        self.session_factory = session_factory
+        self.smtp_connect = smtp_connect
+        self.imap_connect = imap_connect
+        self.send_pause_seconds = send_pause_seconds
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self.next_send_at = 0.0
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def maybe_start(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return False
+            if now < self.next_send_at:
+                return False
+            thread = threading.Thread(target=self._run_one, name='auto-apply-sender', daemon=True)
+            self._thread = thread
+            thread.start()
+            return True
+
+    def _run_one(self) -> None:
+        try:
+            outcome = auto_apply.send_next_ready_once(
+                session_factory=self.session_factory, smtp_connect=self.smtp_connect,
+                imap_connect=self.imap_connect,
+            )
+            if outcome in ('sent', 'dry_run_done', 'uncertain', 'needs_manual'):
+                pause = SEND_PAUSE_SECONDS if self.send_pause_seconds is None else self.send_pause_seconds
+                with self._lock:
+                    self.next_send_at = time.monotonic() + pause
+        except Exception as error:  # noqa: BLE001 - worker must never die on a single send failure
+            log_worker_failure(LOG, 'Auto-apply sender lane failed; retrying next cycle', error)
+
+    def join(self, timeout: float = 30.0) -> None:
+        with self._lock:
+            thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+
 def run_cycle(state: dict, *, session_factory=None, fetch_fn=None, smtp_connect=None, imap_connect=None,
-              send_pause_seconds: float | None = None) -> bool:
+              send_pause_seconds: float | None = None, sender_lane: _SenderLane | None = None) -> bool:
     """One pass; returns True when the loop should wait before the next cycle."""
     factory = session_factory or SessionLocal
     worked = failed = False
@@ -100,7 +149,9 @@ def run_cycle(state: dict, *, session_factory=None, fetch_fn=None, smtp_connect=
     if enabled:
         step('planning', lambda: auto_apply.plan_candidates_once(session_factory=factory))
         step('preparing', lambda: auto_apply.advance_preparing_once(session_factory=factory))
-        if time.monotonic() >= state.get('next_send_at', 0.0):
+        if sender_lane is not None:
+            sender_lane.maybe_start()
+        elif time.monotonic() >= state.get('next_send_at', 0.0):
             outcome = step('send', lambda: auto_apply.send_next_ready_once(
                 session_factory=factory, smtp_connect=smtp_connect, imap_connect=imap_connect,
             ))
@@ -120,9 +171,13 @@ def run_once(*, session_factory=None) -> bool:
 
 def run_forever() -> None:
     state: dict = {}
-    while not STOP.is_set():
-        if run_cycle(state):
-            STOP.wait(POLL_SECONDS)
+    sender = _SenderLane()
+    try:
+        while not STOP.is_set():
+            if run_cycle(state, sender_lane=sender):
+                STOP.wait(POLL_SECONDS)
+    finally:
+        sender.join(timeout=30.0)
 
 
 def main() -> None:

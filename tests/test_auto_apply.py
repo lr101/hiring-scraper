@@ -536,6 +536,355 @@ class PreparationRenderRetryTests(unittest.TestCase):
         self.assertFalse(self.row.documents)
 
 
+class ApplicationQualityGateTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = UserProfile(id=1, cv=ProfileCV(variants={'de': {'document': _cv_doc('de')},
+                                                                'en': {'document': _cv_doc('en')}}))
+        self.job = Job(id=2, title='Produktmanager', description='Wir suchen dich für unser Team.')
+        self.row = AutoApplication(state='preparing', channel='email', attempts=0, log=[])
+        self.docs = {
+            kind: ApplicationDocument(kind=kind, version=1, revision=f'rev-{kind}', language='de',
+                                      body=body, findings=[], origin='ai', stale_inputs=False, input_digest='current')
+            for kind, body in (('cv', _cv_doc('de')), ('letter', _letter_doc('de')))
+        }
+        self.stored: dict[tuple[Any, Any], Any] = {}
+        self.session = Mock()
+        self.session.get.side_effect = lambda model, key, **_kw: self.stored.get((model, key))
+        latest = patch.object(documents, 'latest', side_effect=lambda _s, _p, _j, kind: self.docs[kind])
+        latest.start()
+        self.addCleanup(latest.stop)
+        digest = patch.object(auto_apply, '_documents_fresh_digest', return_value='current')
+        digest.start()
+        self.addCleanup(digest.stop)
+        self.keys = {
+            kind: (1, 2, kind, 1, documents.render_key(self.session, 1, kind, doc.body))
+            for kind, doc in self.docs.items()
+        }
+        self._cache_pdf('cv')
+        self._cache_pdf('letter')
+
+    def _cache_pdf(self, kind: str, *, pages: int = 1, extra_checks: list[dict] | None = None):
+        checks = [{'code': code, 'status': 'passed'} for code in (
+            'text_extractable', 'glyphs', 'special_characters', 'name_present', 'contacts_present')]
+        if extra_checks:
+            checks.extend(extra_checks)
+        self.stored[ApplicationDocumentRender, self.keys[kind]] = ApplicationDocumentRender(
+            version=1, pages=pages, template=self.keys[kind][-1], checks=checks)
+
+    def _set_prepare_task(self, record: dict):
+        from hiring_scraper.app.models import ApplicationPreparationTask
+        self.stored[ApplicationPreparationTask, (1, 2)] = ApplicationPreparationTask(
+            profile_id=1, job_id=2, state=record['state'], record=record)
+
+    def test_active_prepare_task_waits_for_review_instead_of_sending_v1(self):
+        self._set_prepare_task({
+            'id': 'task-review', 'kind': 'prepare', 'state': 'running', 'stage': 'review',
+            'request': {'job_id': 2, 'language': 'de', 'mode': 'full'},
+        })
+        self.assertIsNone(auto_apply.verified_documents(self.session, self.profile, self.job))
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, self.row))
+        self.assertEqual(self.row.state, 'preparing')
+
+    def test_partial_prepare_task_blocks_sending_v1_and_retries_prepare(self):
+        self._set_prepare_task({
+            'id': 'task-partial', 'kind': 'prepare', 'state': 'partial', 'stage': 'failed',
+            'request': {'job_id': 2, 'language': 'de', 'mode': 'full'},
+        })
+        self.assertIsNone(auto_apply.verified_documents(self.session, self.profile, self.job))
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, self.row))
+        self.assertEqual(self.row.state, 'preparing')
+        self.assertEqual(self.row.attempts, 1)
+        self.assertIn('review failed', self.row.reason or '')
+        with patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
+                patch('hiring_scraper.app.codex_runtime.subscription_usage', return_value={'allowed': True}):
+            spec = auto_apply.advance_documents(self.session, self.profile, self.job, self.row)
+        self.assertIsNotNone(spec)
+        self.assertEqual(spec['language'], 'de')
+        self.assertEqual(self.row.state, 'preparing')
+
+    def test_fallback_prepare_task_routes_to_needs_manual(self):
+        self._set_prepare_task({
+            'id': 'task-fallback', 'kind': 'prepare', 'state': 'completed', 'stage': 'completed',
+            'request': {'job_id': 2, 'language': 'de', 'mode': 'full'},
+            'result': {'input_digest': 'current', 'stage_states': {'cv': 'fallback', 'letter': 'completed', 'review': 'completed'}},
+        })
+        self.assertIsNone(auto_apply.verified_documents(self.session, self.profile, self.job))
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, self.row))
+        self.assertEqual(self.row.state, 'needs_manual')
+        self.assertIn('fell back to an unverified draft', self.row.reason or '')
+
+    def test_high_severity_findings_and_strict_pdf_checks_route_to_needs_manual(self):
+        from hiring_scraper.app import application_pdf
+
+        # High-severity grounding finding blocks auto-send.
+        self.docs['letter'].findings = [{'id': 'f1', 'severity': 'high', 'code': 'unsupported_term', 'message': 'Unverified'}]
+        self.assertIsNone(auto_apply.verified_documents(self.session, self.profile, self.job))
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, self.row))
+        self.assertEqual(self.row.state, 'needs_manual')
+        self.assertIn('high-severity', self.row.reason or '')
+
+        # Exceeding CV page limit (>2 pages) blocks auto-send.
+        self.docs['letter'].findings = []
+        self.row.state, self.row.reason = 'preparing', None
+        self._cache_pdf('cv', pages=3, extra_checks=[{'code': 'page_count', 'status': 'warning', 'detail': '3 page(s); limit 2.'}])
+        self.assertIsNone(auto_apply.verified_documents(self.session, self.profile, self.job))
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, self.row))
+        self.assertEqual(self.row.state, 'needs_manual')
+        self.assertIn('3 pages (limit 2)', self.row.reason or '')
+
+        # Orphan entry break blocks auto-send.
+        self.row.state, self.row.reason = 'preparing', None
+        self._cache_pdf('cv', pages=2, extra_checks=[{'code': 'entry_pagination', 'status': 'failed', 'detail': '1 entry split.'}])
+        self.assertIsNone(auto_apply.verified_documents(self.session, self.profile, self.job))
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, self.row))
+        self.assertEqual(self.row.state, 'needs_manual')
+        self.assertIn('entry_pagination', self.row.reason or '')
+
+        # Heuristic pdfium_word_boundaries remains advisory so valid Chromium PDFs still pass.
+        advisory_checks = [
+            *[{'code': code, 'status': 'passed'} for code in (
+                'text_extractable', 'glyphs', 'special_characters', 'name_present', 'contacts_present',
+                'page_count', 'reading_order', 'entry_pagination', 'pdfium_control_chars')],
+            {'code': 'pdfium_word_boundaries', 'status': 'failed', 'detail': '1 merged token.'},
+        ]
+        self.assertTrue(application_pdf.auto_apply_verified('cv', 2, advisory_checks))
+
+    def test_missing_base_cv_language_routes_to_needs_manual_instead_of_falling_back(self):
+        english_only_profile = UserProfile(id=1, cv=ProfileCV(variants={'en': {'document': _cv_doc('en')}}))
+        german_job = Job(id=3, title='Produktmanager',
+                         description='Wir suchen Verstärkung. Bitte senden Sie Ihre Bewerbung auf Deutsch.')
+        row = AutoApplication(state='preparing', channel='email', attempts=0, log=[])
+        self.assertEqual(auto_apply._language(english_only_profile, german_job), 'de')
+        self.assertIsNone(auto_apply.advance_documents(self.session, english_only_profile, german_job, row))
+        self.assertEqual(row.state, 'needs_manual')
+        self.assertIn('No confirmed base CV in DE', row.reason or '')
+
+    def test_single_pdf_email_instruction_routes_to_needs_manual(self):
+        self.job.description = 'Wir suchen dich. Bitte senden Sie Ihre Bewerbungsunterlagen in einer PDF-Datei an jobs@kestrel-werke.de.'
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, self.row))
+        self.assertEqual(self.row.state, 'needs_manual')
+        self.assertIn('single combined PDF', self.row.reason or '')
+
+    def test_email_composition_includes_reference_code_closing_and_display_name(self):
+        letter = {
+            **_letter_doc('de'),
+            'email_body': (
+                'Ihre Ausschreibung für die Rolle als Produktmanager spricht mich sehr an.\n\n'
+                'Meinen Lebenslauf und mein Anschreiben finden Sie im Anhang; '
+                'über ein persönliches Gespräch freue ich mich sehr.'
+            ),
+        }
+        desc = 'Bitte senden Sie Ihre Bewerbung unter Angabe der Kennziffer 2026-PM-42 an jobs@kestrel-werke.de.'
+        subject, body = auto_apply.compose_application_email_content(
+            job_title='Produktmanager', language='de', letter_body=letter,
+            applicant_name='Ada Example', job_description=desc,
+        )
+        self.assertEqual(subject, 'Bewerbung als Produktmanager (Kennziffer 2026-PM-42)')
+        self.assertIn('Rolle als Produktmanager spricht mich sehr an.', body)
+        self.assertIn('über ein persönliches Gespräch freue ich mich sehr.', body)
+        self.assertTrue(body.endswith('Mit freundlichen Grüßen,\n\nAda Example\n'))
+        msg = auto_apply.build_application_email(
+            from_address=APPLY_FROM, to_address='jobs@kestrel-werke.de', job_title='Produktmanager',
+            language='de', letter_body=letter, applicant_name='Ada Example',
+            files={'cv': ('Lebenslauf.pdf', b'%PDF-1'), 'cover_letter': ('Anschreiben.pdf', b'%PDF-2')},
+            message_id='<m-ref@fictional-mailbox.invalid>', job_description=desc,
+        )
+        self.assertIn('Ada Example', msg['From'])
+        self.assertIn(APPLY_FROM, msg['From'])
+        # Non-code words after Kennziffer are never misread as reference numbers.
+        self.assertIsNone(auto_apply._extract_posting_reference('Bitte unter Angabe der Kennziffer bewerben.'))
+
+    def test_form_context_includes_job_description_tailored_cv_and_clean_letter_body(self):
+        from hiring_scraper.app import apply_sessions
+
+        letter_text = apply_sessions._letter_text(_letter_doc('de'))
+        self.assertIn('Mit großem Interesse bewerbe ich mich auf die Stelle.', letter_text)
+        self.assertNotIn('Sehr geehrte Damen und Herren,', letter_text)
+        self.assertNotIn('Mit freundlichen Grüßen', letter_text)
+
+        cv_text = apply_sessions._cv_text(_cv_doc('de'))
+        self.assertIn('Product Manager', cv_text)
+
+        self.profile.preferences = {'application_details': {'first_name': 'Ada', 'email': 'ada@fictional-mailbox.invalid'}}
+        ctx = apply_sessions._context(self.profile, self.job, letter_text, cv_text=cv_text, language='de')
+        self.assertEqual(ctx['job']['description'], self.job.description)
+        self.assertIn('Product Manager', ctx['tailored_cv_text'])
+        self.assertEqual(ctx['cover_letter_text'], letter_text)
+
+    def test_autonomous_prompt_preserves_answer_quality_rules_and_audit_summary(self):
+        from hiring_scraper.app import auto_apply_browser
+
+        self.assertIn('tailored_cv_text', auto_apply_browser.AUTONOMOUS_PROMPT)
+        self.assertIn('2–3 focused sentences', auto_apply_browser.AUTONOMOUS_PROMPT)
+        self.assertIn('Do not use semicolons', auto_apply_browser.AUTONOMOUS_PROMPT)
+        self.assertIn('never paste address blocks, salutations', auto_apply_browser.AUTONOMOUS_PROMPT)
+
+        session = auto_apply_browser.AutonomousApplySession(
+            authorise=lambda: None, profile_id=1, job_id=2, url='https://example.org/apply', title='PM',
+            context={}, files={'cv': ('Lebenslauf.pdf', b'%PDF-1')}, autostart=False,
+        )
+        fixture_val = f'fixture-acct-value-{101}'
+        session._passwords.add(fixture_val)
+        session._uploaded_documents.add('cv')
+        session.confirmation = 'Bewerbung eingegangen'
+        session.log('fill', f'Motivation: Excited about PM role; token {fixture_val}')
+        audit = session.audit_summary()
+        self.assertEqual(audit['uploaded_documents'], ['cv'])
+        self.assertEqual(audit['confirmation'], 'Bewerbung eingegangen')
+        self.assertEqual(len(audit['actions']), 1)
+        self.assertNotIn(fixture_val, str(audit))
+        self.assertIn('[password]', audit['actions'][0]['text'])
+
+    def test_match_requires_verification_helper(self):
+        self.assertFalse(auto_apply._match_requires_verification({}))
+        self.assertTrue(auto_apply._match_requires_verification({'language_review': True}))
+        self.assertTrue(auto_apply._match_requires_verification({
+            'prerequisite_conditions': [{'gate': 'eligibility', 'status': 'unknown'}],
+        }))
+        self.assertFalse(auto_apply._match_requires_verification({
+            'prerequisite_conditions': [{'gate': 'qualification', 'status': 'unknown'}],
+        }))
+
+    def test_failed_revise_task_does_not_delay_prepared_documents(self):
+        self._set_prepare_task({
+            'id': 'task-revise-failed', 'kind': 'revise', 'state': 'failed', 'stage': 'failed',
+            'request': {'job_id': 2, 'document': 'cv', 'unit_id': 'u1'},
+        })
+        self.assertIsNotNone(auto_apply.verified_documents(self.session, self.profile, self.job))
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, self.row))
+        self.assertEqual(self.row.state, 'ready')
+        self.assertEqual(self.row.attempts, 0)
+
+    def test_resumed_letter_checkpoint_preserves_fallback_provenance(self):
+        self._set_prepare_task({
+            'id': 'task-resumed-fb', 'kind': 'prepare', 'state': 'completed', 'stage': 'completed',
+            'request': {'job_id': 2, 'language': 'de', 'mode': 'full'},
+            'result': {'input_digest': 'current', 'stage_states': {'cv': 'resumed', 'letter': 'resumed', 'review': 'completed'}},
+            'checkpoints': {'letter:current': {'fallback': True, 'attempts': 3, 'seconds': 12.0}},
+        })
+        self.assertIsNone(auto_apply.verified_documents(self.session, self.profile, self.job))
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, self.row))
+        self.assertEqual(self.row.state, 'needs_manual')
+        self.assertIn('fell back to an unverified draft', self.row.reason or '')
+
+    def test_ambiguous_reference_codes_and_unknown_language_are_not_guessed(self):
+        self.assertIsNone(auto_apply._extract_posting_reference(
+            'Kennziffer 2026-A1 oder alternativ Kennziffer 2026-B2 angeben.'
+        ))
+        self.assertEqual(
+            auto_apply._extract_posting_reference('Kennziffer 2026-A1 (Ref.-Nr. 2026-A1)'),
+            '2026-A1',
+        )
+        sparse_job = Job(id=9, title='PM', description='Python SQL Docker Kubernetes')
+        row = AutoApplication(state='preparing', channel='email', attempts=0, log=[])
+        self.assertIsNone(auto_apply._language(self.profile, sparse_job))
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, sparse_job, row))
+        self.assertEqual(row.state, 'needs_manual')
+        self.assertIn('posting language', row.reason or '')
+
+    def test_pinned_document_meta_ignores_extra_snapshot_and_audit_keys(self):
+        base_meta = auto_apply.verified_documents(self.session, self.profile, self.job)
+        self.assertIsNotNone(base_meta)
+        enriched = {
+            **base_meta,
+            'email_snapshot': {'subject': 'S', 'body': 'B', 'attachments': {}},
+            'form_audit': {'uploaded_documents': ['cv'], 'confirmation': 'ok', 'actions': []},
+            'approval': {'approved_at': '2026-10-10T10:00:00Z', 'documents': base_meta},
+        }
+        self.assertEqual(auto_apply._pinned_document_meta(enriched), base_meta)
+
+    def test_require_approval_holds_live_rows_and_allows_user_edits_only_in_approval_mode(self):
+        settings = AutoApplySettings(id=1, enabled=True, mode='live', require_approval=True, form_automation=True)
+        self.stored[AutoApplySettings, 1] = settings
+        live_row = AutoApplication(state='preparing', channel='email', mode='live', attempts=0, log=[])
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, live_row))
+        self.assertEqual(live_row.state, 'awaiting_approval')
+
+        # User-edited document is allowed into awaiting_approval when require_approval is on...
+        self.docs['letter'].origin = 'user'
+        live_row2 = AutoApplication(state='preparing', channel='email', mode='live', attempts=0, log=[])
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, live_row2))
+        self.assertEqual(live_row2.state, 'awaiting_approval')
+
+        # ...but unattended mode (require_approval=False) still routes user edits to needs_manual.
+        settings.require_approval = False
+        live_row3 = AutoApplication(state='preparing', channel='email', mode='live', attempts=0, log=[])
+        self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, live_row3))
+        self.assertEqual(live_row3.state, 'needs_manual')
+        self.assertIn('edited by hand', live_row3.reason or '')
+
+    def test_browser_upload_field_classification_and_sensitive_audit_redaction(self):
+        from hiring_scraper.app import auto_apply_browser
+
+        self.assertFalse(auto_apply_browser._field_requires_cv_upload(
+            {'type': 'file', 'label': 'Optional photo', 'required': False}
+        ))
+        self.assertFalse(auto_apply_browser._field_requires_cv_upload(
+            {'type': 'file', 'label': 'Portfolio upload', 'required': False}
+        ))
+        self.assertTrue(auto_apply_browser._field_requires_cv_upload(
+            {'type': 'file', 'label': 'Lebenslauf (PDF)', 'required': False}
+        ))
+        self.assertTrue(auto_apply_browser._field_requires_cv_upload(
+            {'type': 'file', 'label': 'Upload attachment', 'required': True}
+        ))
+
+        session = auto_apply_browser.AutonomousApplySession(
+            authorise=lambda: None, profile_id=1, job_id=2, url='https://example.org/apply', title='PM',
+            context={}, files={}, autostart=False,
+        )
+        session.log('fill', 'Salary expectation: 85000 EUR')
+        session.log('fill', 'Phone number: +49 170 9999999')
+        session.log('upload', 'CV: Lebenslauf - Ada.pdf')
+        audit = session.audit_summary()
+        texts = [item['text'] for item in audit['actions']]
+        self.assertIn('Salary expectation: [redacted]', texts)
+        self.assertIn('Phone number: [redacted]', texts)
+        self.assertIn('CV: Lebenslauf - Ada.pdf', texts)
+        self.assertNotIn('85000', str(audit))
+        self.assertNotIn('9999999', str(audit))
+
+    def test_sender_lane_runs_async_without_blocking_coordinator(self):
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def fake_send(**_kwargs):
+            started.set()
+            release.wait(2.0)
+            return 'sent'
+
+        lane = auto_apply_worker._SenderLane(send_pause_seconds=60)
+        with patch.object(auto_apply, 'send_next_ready_once', side_effect=fake_send):
+            self.assertTrue(lane.maybe_start())
+            self.assertTrue(started.wait(2.0))
+            self.assertTrue(lane.is_running())
+            self.assertFalse(lane.maybe_start())  # bounded to one concurrent send
+            release.set()
+            lane.join(timeout=2.0)
+        self.assertFalse(lane.is_running())
+        self.assertGreater(lane.next_send_at, 0.0)
+
+    def test_analysis_gate_feedback_query_excludes_untouched_automated_application(self):
+        from hiring_scraper.app import analysis_gate
+
+        captured = []
+
+        class CaptureSession:
+            def execute(self, stmt):
+                compiled = stmt.compile()
+                captured.append((str(compiled), dict(compiled.params)))
+                return []
+
+        analysis_gate.load_feedback_centroids(CaptureSession(), profile_ids=[1])
+        self.assertEqual(len(captured), 1)
+        sql, params = captured[0]
+        self.assertIn('auto_created IS true', sql)
+        self.assertIn('automated_application', params.values())
+        self.assertLess(sql.index('auto_created IS true'), sql.index('anon_1.rank <='))
+
+
 # --- PostgreSQL ---------------------------------------------------------------------------------
 
 class AutoApplyPostgresTestCase(unittest.TestCase):
@@ -674,6 +1023,21 @@ class EligibilityTests(AutoApplyPostgresTestCase):
         with patch.dict(os.environ, GATE_OFF_ENV):
             auto_apply.plan_candidates_once(session_factory=self.factory)
         self.assertEqual(sorted(row.job_id for row in self._rows()), [jobs[60], jobs[84]])
+
+    def test_unlikely_and_hard_gate_failed_matches_are_excluded(self):
+        unlikely_job = self._add_job('unlikely', score=75, email_to='jobs@unlikely-werke.de')
+        ineligible_job = self._add_job('ineligible', score=75, email_to='jobs@ineligible-werke.de')
+        verify_job = self._add_job('verify', score=75, email_to='jobs@verify-werke.de')
+        with self.factory.begin() as session:
+            session.get(ProfileJobMatch, (self.profile_id, unlikely_job)).match_tier = 'unlikely'
+            session.get(ProfileJobMatch, (self.profile_id, ineligible_job)).explanation = {'eligible': False}
+            session.get(ProfileJobMatch, (self.profile_id, verify_job)).explanation = {'language_review': True}
+        self._settings(enabled=True, mode='live', min_score=60, manual_score=85)
+        with patch.dict(os.environ, LIVE_ENV):
+            self.assertEqual(self._check(unlikely_job).reason, 'match_ineligible')
+            self.assertEqual(self._check(ineligible_job).reason, 'match_ineligible')
+            self.assertEqual(self._check(verify_job).reason, 'match_requires_verification')
+            self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 0)
 
     def test_journey_and_sheet_roles_are_never_auto_applied(self):
         tracked = self._add_job('tracked', email_to='jobs@tracked-werke.de')
@@ -1536,14 +1900,31 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
             self.assertEqual({receipt.job_id for receipt in self._receipts()}, {job_id})
             self.assertEqual(self._rows(job_id)[0].state, 'sending')
             self.assertIsNone(kwargs['authorise']())
-            return {'submitted': True, 'attempted': True, 'reason': 'Bewerbung eingegangen'}
+            self.assertEqual(kwargs['context'].get('locale'), 'de-DE')
+            self.assertIn('Wir suchen dich', kwargs['context']['job'].get('description', ''))
+            self.assertIn('Product Manager', kwargs['context'].get('tailored_cv_text', ''))
+            self.assertEqual(kwargs['files']['cv'][0], 'Lebenslauf - Ada Example.pdf')
+            self.assertEqual(kwargs['files']['cover_letter'][0], 'Anschreiben - Ada Example.pdf')
+            return {
+                'submitted': True, 'attempted': True, 'reason': 'Bewerbung eingegangen',
+                'audit': {
+                    'uploaded_documents': ['cover_letter', 'cv'],
+                    'confirmation': 'Bewerbung eingegangen',
+                    'actions': [{'at': '2026-10-10T10:00:00Z', 'kind': 'upload', 'text': 'CV: Lebenslauf - Ada Example.pdf'}],
+                },
+            }
         with patch.dict(os.environ, LIVE_ENV), \
                 patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
                 patch('hiring_scraper.app.auto_apply_browser.run_application', side_effect=browser):
             self._plan_and_prepare()
             self.assertEqual(auto_apply.send_next_ready_once(session_factory=self.factory), 'sent')
             self.assertIsNone(auto_apply.send_next_ready_once(session_factory=self.factory))
-        self.assertEqual(self._rows(job_id)[0].state, 'sent')
+        row = self._rows(job_id)[0]
+        self.assertEqual(row.state, 'sent')
+        detail = self._client().get(f'/api/v1/auto-apply/applications/{row.id}').json()
+        self.assertEqual(detail['form_audit']['uploaded_documents'], ['cover_letter', 'cv'])
+        self.assertEqual(detail['form_audit']['confirmation'], 'Bewerbung eingegangen')
+        self.assertEqual(len(detail['form_audit']['actions']), 1)
         with self.factory() as session:
             self.assertEqual(session.scalar(select(JobApplication.status).where(JobApplication.job_id == job_id)),
                              'automated_application')
@@ -1793,6 +2174,85 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         self.assertEqual(client.get(f'/api/v1/auto-apply/applications/{ledger_id}/documents/cv/pdf').status_code, 404)
         self.assertEqual(client.get(f'/api/v1/auto-apply/applications/{ledger_id}/documents/letter/pdf').status_code, 200)
         self.assertEqual(client.get('/api/v1/auto-apply/applications/999999').status_code, 404)
+
+    def test_approval_queue_idempotent_invalidation_and_disable_behavior(self):
+        job_id = self._add_job('approval-flow', email_to='jobs@approval-werke.de')
+        self._add_ready_docs(job_id)
+        self._settings(enabled=True, mode='live', require_approval=True)
+        with patch.dict(os.environ, LIVE_ENV):
+            self._plan_and_prepare()
+        (row,) = self._rows(job_id)
+        self.assertEqual(row.state, 'awaiting_approval')
+
+        # Disabling require_approval never silently sends an already-waiting row.
+        self._settings(require_approval=False)
+        with patch.dict(os.environ, LIVE_ENV):
+            self.assertIsNone(auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=FakeSmtp()))
+        self.assertEqual(self._row(row.id).state, 'awaiting_approval')
+
+        # Explicit approval is idempotent and moves the row to ready without sending directly.
+        client = self._client()
+        with patch.dict(os.environ, LIVE_ENV):
+            first = client.post(f'/api/v1/auto-apply/applications/{row.id}/approve')
+            second = client.post(f'/api/v1/auto-apply/applications/{row.id}/approve')
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        self.assertEqual(self._row(row.id).state, 'ready')
+
+        # A document edit after approval invalidates approval back to awaiting_approval instead of sending.
+        with self.factory.begin() as session:
+            digest = auto_apply._documents_fresh_digest(session, self.profile_id, job_id, 'de')
+            body = {**_letter_doc('de'), 'signature': 'Ada Edited'}
+            session.add(ApplicationDocument(
+                profile_id=self.profile_id, job_id=job_id, kind='letter', version=2, revision='rev-letter-v2',
+                language='de', body=body, findings=[], origin='user', stale_inputs=False, input_digest=digest))
+            session.flush()
+            session.add(ApplicationDocumentRender(
+                profile_id=self.profile_id, job_id=job_id, kind='letter', version=2, pages=1, pdf=b'%PDF-1.4 v2',
+                template=documents.render_key(session, self.profile_id, 'letter', body),
+                checks=[{'code': code, 'status': 'passed'} for code in (
+                    'text_extractable', 'glyphs', 'special_characters', 'name_present', 'contacts_present')]))
+        with patch.dict(os.environ, LIVE_ENV):
+            self.assertEqual(self._send(row.id, FakeSmtp()), 'awaiting_approval')
+        self.assertEqual(self._row(row.id).state, 'awaiting_approval')
+
+        # Re-approving the user-edited document pins v2 and allows sending.
+        with patch.dict(os.environ, LIVE_ENV):
+            reapproved = client.post(f'/api/v1/auto-apply/applications/{row.id}/approve')
+            self.assertEqual(reapproved.status_code, 200)
+            self.assertEqual(self._send(row.id, FakeSmtp()), 'sent')
+        self.assertEqual(self._row(row.id).state, 'sent')
+
+    def test_circuit_breaker_pauses_on_consecutive_uncertain_and_scorecard_aggregates(self):
+        self._settings(enabled=True, mode='live')
+        with self.factory.begin() as session:
+            for idx in range(3):
+                session.add(AutoApplication(
+                    profile_id=self.profile_id, vacancy_key=f'cb:{idx}', company_keys=[],
+                    mode='live', channel='email', target=f'jobs{idx}@cb-werke.de',
+                    state='uncertain', send_attempted=True, reason='smtp:timeout',
+                    updated_at=utcnow(),
+                ))
+        with self.factory.begin() as session:
+            auto_apply.acquire_authorise_lock(session)
+            reason = auto_apply.evaluate_circuit_breaker(session)
+        self.assertIsNotNone(reason)
+        self.assertIn('consecutive uncertain', reason)
+
+        client = self._client()
+        status = client.get('/api/v1/auto-apply').json()
+        self.assertTrue(status['circuit_breaker']['paused'])
+
+        # Resume clears the pause.
+        resumed = client.post('/api/v1/auto-apply/resume')
+        self.assertEqual(resumed.status_code, 200)
+        self.assertFalse(resumed.json()['circuit_breaker']['paused'])
+
+        # Scorecard returns structured aggregates without leaking secrets.
+        scorecard = client.get('/api/v1/auto-apply/scorecard', params={'days': 30})
+        self.assertEqual(scorecard.status_code, 200)
+        data = scorecard.json()
+        self.assertEqual(data['window_days'], 30)
+        self.assertEqual(data['totals']['uncertain'], 3)
 
 
 if __name__ == '__main__':

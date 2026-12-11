@@ -410,8 +410,10 @@ def run_prepare(profile_id, request, progress):
     )
     generate = pipeline.codex_generate(model=request.get('model') or None, cancelled=progress.cancelled)
     result = pipeline.prepare_documents(inputs, generate, hooks, render)
+    stage_states = {name: stats.get('state') for name, stats in (result.stages or {}).items()
+                    if isinstance(stats, dict)}
     return {'published': progress.record.get('published') or {}, 'held': sorted(progress.record.get('held') or {}),
-            'input_digest': digest, 'telemetry': result.telemetry}
+            'input_digest': digest, 'telemetry': result.telemetry, 'stage_states': stage_states}
 
 
 # --- Worker: revise ---------------------------------------------------------------

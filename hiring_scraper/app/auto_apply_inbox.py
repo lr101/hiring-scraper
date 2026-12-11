@@ -222,6 +222,7 @@ def apply_effect(session: Session, email: ApplicationEmail, *, automatic: bool) 
         email.previous_stage = ledger.state
         ledger.state, ledger.reason, ledger.updated_at = 'needs_manual', 'bounced', now
         auto_apply.append_log(ledger, 'inbox', 'The email bounced; apply another way or skip.')
+        auto_apply.evaluate_circuit_breaker(session)
     elif email.kind in EFFECT_STAGE:
         profile_id = session.scalar(select(UserProfile.id).order_by(UserProfile.id).limit(1))
         app = _journey_row(session, profile_id, email.job_id) if profile_id and email.job_id else None

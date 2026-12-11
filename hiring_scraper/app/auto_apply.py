@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email import policy as email_policy
 from email.message import EmailMessage
-from email.utils import format_datetime, make_msgid
+from email.utils import format_datetime, formataddr, make_msgid
 import hashlib
 import html
 import json
@@ -107,24 +107,25 @@ DIGEST_LEDGER_LIMIT = 100
 DIGEST_HIGH_MATCH_LIMIT = 25
 DEFAULT_DIGEST_INTERVAL_HOURS = 12
 DIGEST_FAILURE_BACKOFF = timedelta(minutes=15)
-DIGEST_REPORTABLE_STATES = ('sent', 'failed', 'uncertain', 'needs_manual')
+DIGEST_REPORTABLE_STATES = ('sent', 'failed', 'uncertain', 'needs_manual', 'awaiting_approval')
 MAX_NOTIFY_ATTEMPTS = 5
 NOTIFY_RETRY_BACKOFF = (timedelta(minutes=5), timedelta(minutes=15), timedelta(hours=1), timedelta(hours=4))
 NOTIFY_LEASE = timedelta(minutes=15)
 MAX_LOG_ENTRIES = 60
 PLAN_BATCH_LIMIT = 25
 MAX_IN_FLIGHT = 5
+CIRCUIT_BREAKER_THRESHOLD = 3
 
 ACTIVE_RADIUS_STATUSES = ('open', 'in_gots_hand', 'waiting_for_reply', 'automated_application', 'interview', 'accepted')
 ACTIVE_SHEET_STATUSES = ('planned', 'applied', 'interview', 'accepted')
-IN_FLIGHT_STATES = ('queued', 'preparing', 'ready', 'sending')
-ALL_LEDGER_STATES = ('queued', 'preparing', 'ready', 'sending', 'sent',
+IN_FLIGHT_STATES = ('queued', 'preparing', 'awaiting_approval', 'ready', 'sending')
+ALL_LEDGER_STATES = ('queued', 'preparing', 'awaiting_approval', 'ready', 'sending', 'sent',
                      'dry_run_done', 'needs_manual', 'failed', 'skipped', 'uncertain')
 TERMINAL_STAGES = frozenset({'rejected', 'closed', 'not_interested'})
 # Blocks that clear by themselves: the row waits instead of being skipped.
 TRANSIENT_REASONS = frozenset({
     'daily_limit_reached', 'sheet_stale', 'smtp_not_configured', 'profile_match_stale', 'job_match_dirty',
-    'company_active_radius', 'company_active_sheet', 'company_active_ledger',
+    'company_active_radius', 'company_active_sheet', 'company_active_ledger', 'circuit_breaker_paused',
 })
 SMTP_ERROR_CATEGORIES = frozenset({
     'auth_failed', 'connect_failed', 'recipient_refused', 'sender_refused', 'data_error', 'timeout', 'other',
@@ -301,7 +302,8 @@ def get_or_create_settings(session: Session, *, for_update: bool = False) -> Aut
 
 def settings_json(row: AutoApplySettings | None) -> dict[str, Any]:
     row = row or AutoApplySettings(enabled=False, mode='dry_run', min_score=60, manual_score=85, daily_limit=25,
-                                   form_automation=False, digest_interval_hours=DEFAULT_DIGEST_INTERVAL_HOURS,
+                                   form_automation=False, require_approval=False,
+                                   digest_interval_hours=DEFAULT_DIGEST_INTERVAL_HOURS,
                                    channels=['email', 'form'], sheet_interval_minutes=30, inbox_enabled=False)
     return {
         'enabled': bool(row.enabled),
@@ -310,6 +312,9 @@ def settings_json(row: AutoApplySettings | None) -> dict[str, Any]:
         'manual_score': int(row.manual_score),
         'daily_limit': int(row.daily_limit),
         'form_automation': bool(row.form_automation),
+        'require_approval': bool(getattr(row, 'require_approval', False)),
+        'paused_at': row.paused_at.isoformat() if getattr(row, 'paused_at', None) else None,
+        'pause_reason': getattr(row, 'pause_reason', None),
         'digest_interval_hours': int(row.digest_interval_hours or DEFAULT_DIGEST_INTERVAL_HOURS),
         'channels': list(row.channels or []),
         'sheet_url': row.sheet_url,
@@ -317,6 +322,67 @@ def settings_json(row: AutoApplySettings | None) -> dict[str, Any]:
         'inbox_enabled': bool(row.inbox_enabled),
         'updated_at': row.updated_at.isoformat() if row.updated_at else None,
     }
+
+
+def circuit_breaker_status_json(row: AutoApplySettings | None) -> dict[str, Any]:
+    paused_at = getattr(row, 'paused_at', None) if row is not None else None
+    pause_reason = getattr(row, 'pause_reason', None) if row is not None else None
+    return {
+        'paused': paused_at is not None,
+        'paused_at': paused_at.isoformat() if paused_at else None,
+        'reason': pause_reason,
+        'threshold': CIRCUIT_BREAKER_THRESHOLD,
+    }
+
+
+def evaluate_circuit_breaker(session: Session) -> str | None:
+    """Pause future live sends after consecutive bounces or uncertain outcomes; caller holds authorise lock."""
+    settings = get_or_create_settings(session, for_update=True)
+    if settings.paused_at is not None:
+        return settings.pause_reason
+    since = settings.pause_resumed_at
+    filters = [
+        AutoApplication.mode == 'live',
+        AutoApplication.send_attempted.is_(True),
+        or_(
+            AutoApplication.state.in_(('sent', 'uncertain')),
+            and_(AutoApplication.state == 'needs_manual', AutoApplication.reason == 'bounced'),
+        ),
+    ]
+    if since is not None:
+        filters.append(AutoApplication.updated_at > since)
+    recent = session.scalars(
+        select(AutoApplication)
+        .where(*filters)
+        .order_by(AutoApplication.updated_at.desc(), AutoApplication.id.desc())
+        .limit(CIRCUIT_BREAKER_THRESHOLD)
+    ).all()
+    if len(recent) < CIRCUIT_BREAKER_THRESHOLD:
+        return None
+    reason = None
+    if all(item.state == 'needs_manual' and item.reason == 'bounced' for item in recent):
+        reason = (f'Paused after {CIRCUIT_BREAKER_THRESHOLD} consecutive bounced emails. '
+                  f'Inspect mailbox settings and resume when ready.')
+    elif all(item.state == 'uncertain' for item in recent):
+        reason = (f'Paused after {CIRCUIT_BREAKER_THRESHOLD} consecutive uncertain submissions. '
+                  f'Resolve pending outcomes and resume when ready.')
+    if reason is not None:
+        now = utcnow()
+        settings.paused_at, settings.pause_reason, settings.updated_at = now, reason, now
+        LOG.warning('Auto-apply circuit breaker tripped: %s', reason)
+    return reason
+
+
+def resume_auto_apply(session: Session) -> AutoApplySettings:
+    """Clear an active circuit-breaker pause and reset the streak window."""
+    acquire_authorise_lock(session)
+    settings = get_or_create_settings(session, for_update=True)
+    now = utcnow()
+    settings.paused_at = None
+    settings.pause_reason = None
+    settings.pause_resumed_at = now
+    settings.updated_at = now
+    return settings
 
 
 def sheet_status_json(row: AutoApplySettings | None) -> dict[str, Any]:
@@ -623,6 +689,18 @@ def _company_blocker(session: Session, profile_id: int, c_keys: tuple[str, ...],
     return None
 
 
+def _match_requires_verification(explanation: dict[str, Any]) -> bool:
+    """True when language or work-authorization gates need manual verification."""
+    if explanation.get('language_review'):
+        return True
+    for condition in explanation.get('prerequisite_conditions') or ():
+        if (isinstance(condition, dict)
+                and condition.get('gate') in ('language', 'eligibility')
+                and condition.get('status') in ('unknown', 'fail')):
+            return True
+    return False
+
+
 def check_eligibility(
     session: Session,
     profile: UserProfile,
@@ -651,6 +729,13 @@ def check_eligibility(
     if not match.score_version or match.score_version != current_score_version():
         return Eligibility(False, 'match_stale_version')
     score = int(match.match_score)
+    if match.match_tier == 'unlikely':
+        return Eligibility(False, 'match_ineligible', score=score)
+    explanation = match.explanation if isinstance(match.explanation, dict) else {}
+    if explanation.get('eligible') is False:
+        return Eligibility(False, 'match_ineligible', score=score)
+    if _match_requires_verification(explanation):
+        return Eligibility(False, 'match_requires_verification', score=score)
     if score >= settings.manual_score:
         return Eligibility(False, 'very_fitting_manual', score=score)
     if score < settings.min_score:
@@ -987,9 +1072,16 @@ def _skip(row: AutoApplication, reason: str, now: datetime) -> str:
 
 # --- Documents ------------------------------------------------------------------------
 
-def _language(profile: UserProfile, job: Job) -> str:
-    variants = (profile.cv.variants or {}) if profile.cv is not None else {}
-    return auto_preparation.document_language(job.description or job.title, variants)
+_BLOCKING_FINDING_CODES = frozenset({
+    'extra_page',
+    'cv_page_limit',
+    'letter_page_limit',
+    'overflow',
+})
+
+
+def _language(profile: UserProfile, job: Job) -> str | None:
+    return auto_preparation.detect_posting_language(job.description or job.title, allow_default=False)
 
 
 def _documents_fresh_digest(session: Session, profile_id: int, job_id: int, language: str) -> str | None:
@@ -1006,31 +1098,152 @@ def _render_id(render: Any) -> str:
     return f'{render.version}:{render.template}:{created.isoformat() if created is not None else ""}'
 
 
-def _document_is_current(doc: ApplicationDocument | None, language: str, digest: str | None) -> bool:
-    return (doc is not None and doc.origin == 'ai' and not doc.stale_inputs and doc.language == language
+def _pinned_document_meta(meta: Any) -> dict[str, Any] | None:
+    """Extract only the pinned document identity fields (ignoring snapshot/audit/approval metadata)."""
+    if not isinstance(meta, dict):
+        return None
+    if not isinstance(meta.get('language'), str) or not isinstance(meta.get('input_digest'), str):
+        return None
+    if not isinstance(meta.get('cv'), dict) or not isinstance(meta.get('letter'), dict):
+        return None
+    return {
+        'language': meta['language'],
+        'input_digest': meta['input_digest'],
+        'cv': meta['cv'],
+        'letter': meta['letter'],
+    }
+
+
+def _document_is_current(doc: ApplicationDocument | None, language: str, digest: str | None, *,
+                         allow_user_origin: bool = False) -> bool:
+    allowed_origins = ('ai', 'user') if allow_user_origin else ('ai',)
+    return (doc is not None and doc.origin in allowed_origins and not doc.stale_inputs and doc.language == language
             and bool(digest) and doc.input_digest == digest)
 
 
-def verified_documents(session: Session, profile: UserProfile, job: Job) -> dict[str, Any] | None:
-    """Metadata of the current AI CV and letter with verified PDF renders, or None."""
+def _task_is_active(task: dict[str, Any] | None) -> bool:
+    return bool(task and task.get('kind') in application_preparation_queue.V2_KINDS
+                and task.get('state') in ('running', 'cancelling'))
+
+
+def _task_matches_prepare(task: dict[str, Any] | None, language: str) -> bool:
+    if not task or task.get('kind') != 'prepare':
+        return False
+    req_language = (task.get('request') or {}).get('language')
+    return not req_language or req_language == language
+
+
+def _task_is_incomplete_prepare(task: dict[str, Any] | None, language: str) -> bool:
+    """True when the latest prepare task for this language did not finish its full pipeline (incl. review)."""
+    return _task_matches_prepare(task, language) and task.get('state') in ('failed', 'partial', 'cancelled')
+
+
+def _task_used_fallback(task: dict[str, Any] | None, language: str, digest: str | None) -> bool:
+    """True when the completed prepare task for this digest published a fallback draft."""
+    if not _task_matches_prepare(task, language) or task.get('state') != 'completed' or not digest:
+        return False
+    result = task.get('result') if isinstance(task.get('result'), dict) else {}
+    if result.get('input_digest') != digest:
+        return False
+    stage_states = result.get('stage_states')
+    if isinstance(stage_states, dict) and any(state == 'fallback' for state in stage_states.values()):
+        return True
+    checkpoints = task.get('checkpoints')
+    if isinstance(checkpoints, dict):
+        for key, value in checkpoints.items():
+            if not isinstance(value, dict):
+                continue
+            if digest not in str(key) and value.get('input_digest') != digest:
+                continue
+            if value.get('fallback') is True or value.get('state') == 'fallback' or value.get('status') == 'fallback':
+                return True
+    return False
+
+
+def _document_finding_issues(kind: str, doc: ApplicationDocument) -> list[str]:
+    label = 'CV' if kind == 'cv' else 'Cover letter'
+    findings = [item for item in (doc.findings or ()) if isinstance(item, dict)]
+    issues: list[str] = []
+    high = [item for item in findings if item.get('severity') == 'high']
+    if high:
+        codes = ', '.join(dict.fromkeys(str(item.get('code') or 'finding') for item in high[:3]))
+        issues.append(f'{label} has {len(high)} high-severity finding(s) ({codes}).')
+    blocking_codes = list(dict.fromkeys(
+        str(item.get('code')) for item in findings
+        if item.get('severity') != 'high' and item.get('code') in _BLOCKING_FINDING_CODES
+    ))
+    if blocking_codes:
+        issues.append(f'{label} has blocking layout finding(s) ({", ".join(blocking_codes)}).')
+    return issues
+
+
+def _documents_quality_issues(
+    docs: dict[str, ApplicationDocument],
+    renders: dict[str, ApplicationDocumentRender],
+    *,
+    task: dict[str, Any] | None = None,
+    language: str = 'en',
+    digest: str | None = None,
+) -> list[str]:
+    issues: list[str] = []
+    if _task_used_fallback(task, language, digest):
+        issues.append('Document preparation fell back to an unverified draft.')
+    for kind in ('cv', 'letter'):
+        issues.extend(_document_finding_issues(kind, docs[kind]))
+        render = renders[kind]
+        issues.extend(application_pdf.auto_apply_pdf_issues(kind, getattr(render, 'pages', None), render.checks))
+    return issues
+
+
+def verified_documents(
+    session: Session,
+    profile: UserProfile,
+    job: Job,
+    *,
+    allow_user_origin: bool = False,
+    allow_editorial_findings: bool = False,
+) -> dict[str, Any] | None:
+    """Metadata of the current CV and letter with verified PDF renders, or None.
+
+    Unattended auto-apply requires AI-origin reviewed documents passing strict PDF and finding checks.
+    Explicit human approval may allow user-edited documents and acknowledged editorial findings,
+    while still requiring fresh inputs, no active/incomplete prepare task, and ``export_verified`` PDFs.
+    """
     language = _language(profile, job)
+    if language is None:
+        return None
+    task = application_preparation_queue.status(session, profile.id, job.id)
+    if _task_is_active(task) or _task_is_incomplete_prepare(task, language):
+        return None
     digest = _documents_fresh_digest(session, profile.id, job.id, language)
     meta: dict[str, Any] = {'language': language, 'input_digest': digest}
+    docs_map: dict[str, ApplicationDocument] = {}
+    renders_map: dict[str, ApplicationDocumentRender] = {}
     for kind in ('cv', 'letter'):
         doc = documents.latest(session, profile.id, job.id, kind)
-        if not _document_is_current(doc, language, digest):
+        if not _document_is_current(doc, language, digest, allow_user_origin=allow_user_origin):
             return None
         template = documents.render_key(session, profile.id, kind, doc.body)
         render = documents.get_render(session, profile.id, job.id, kind, doc.version, template)
-        if render is None or not application_pdf.export_verified(render.checks):
+        if render is None:
             return None
+        pdf_ok = (application_pdf.export_verified(render.checks) if allow_editorial_findings
+                  else application_pdf.auto_apply_verified(kind, getattr(render, 'pages', None), render.checks))
+        if not pdf_ok:
+            return None
+        docs_map[kind] = doc
+        renders_map[kind] = render
         meta[kind] = {'version': doc.version, 'revision': doc.revision, 'template': template,
                       'render_id': _render_id(render)}
+    if not allow_editorial_findings and _documents_quality_issues(
+        docs_map, renders_map, task=task, language=language, digest=digest,
+    ):
+        return None
     return meta
 
 
 def advance_documents(session: Session, profile: UserProfile, job: Job, row: AutoApplication) -> dict | None:
-    """Move verified documents to ready, or form_ready when website automation is off.
+    """Move verified documents to ready, awaiting_approval, or form_ready.
 
     Returns a preparation request to enqueue outside this transaction, or None.
     """
@@ -1038,10 +1251,16 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
     language = _language(profile, job)
     variants = (profile.cv.variants or {}) if profile.cv is not None else {}
     latest = {kind: documents.latest(session, profile.id, job.id, kind) for kind in ('cv', 'letter')}
+    settings = session.get(AutoApplySettings, 1)
+    approval_required = bool(settings and getattr(settings, 'require_approval', False) and row.mode == 'live')
+    has_user_edits = any(doc is not None and doc.origin != 'ai' for doc in latest.values())
+
     manual_reason = None
-    if not variants.get(language, {}).get('document'):
+    if language is None:
+        manual_reason = 'Could not determine posting language unambiguously; apply manually.'
+    elif not variants.get(language, {}).get('document'):
         manual_reason = f'No confirmed base CV in {language.upper()} to prepare documents.'
-    elif any(doc is not None and doc.origin != 'ai' for doc in latest.values()):
+    elif has_user_edits and not approval_required:
         manual_reason = 'Documents for this job were edited by hand; apply manually.'
     if manual_reason:
         row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', manual_reason, None, now
@@ -1049,15 +1268,45 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         append_log(row, 'system', manual_reason)
         return None
 
-    meta = verified_documents(session, profile, job)
+    # Always inspect an active or failed preparation task before touching rendered documents:
+    # `prepare` publishes v1 CV/letter before running the `review` stage, so rendering or
+    # sending while the task is running or partial would bypass editorial & grounding review.
+    task = application_preparation_queue.status(session, profile.id, job.id)
+    if _task_is_active(task):
+        row.state, row.updated_at = 'preparing', now
+        return None
+    if _task_matches_prepare(task, language):
+        failed_id = task.get('id')
+        if task.get('state') in ('failed', 'partial') and failed_id and (row.documents or {}).get('failed_task') != failed_id:
+            row.state, row.updated_at = 'preparing', now
+            row.documents = {'failed_task': failed_id}
+            label = ('Document preparation incomplete (review failed)' if task.get('state') == 'partial'
+                     else 'Document preparation failed')
+            record_transient_failure(row, label, fallback_state='preparing')
+            return None
+
+    meta = verified_documents(
+        session, profile, job,
+        allow_user_origin=approval_required and has_user_edits,
+        allow_editorial_findings=approval_required and has_user_edits,
+    )
     if meta is not None:
+        if row.channel == 'email' and (email_blocker := _email_posting_blocker(job)):
+            row.documents = meta
+            row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', email_blocker, None, now
+            _reset_notification(row)
+            append_log(row, 'system', email_blocker)
+            return None
         row.documents = meta
         row.next_attempt_at, row.updated_at = None, now
-        settings = session.get(AutoApplySettings, 1)
         if row.channel == 'form' and not (settings and settings.form_automation):
             row.state, row.reason = 'needs_manual', FORM_READY
             _reset_notification(row)
             append_log(row, 'system', 'Documents ready; open the apply link to complete the form.')
+        elif approval_required:
+            row.state, row.reason = 'awaiting_approval', None
+            _reset_notification(row)
+            append_log(row, 'system', f'Documents ready ({language}); awaiting your approval before sending.')
         else:
             row.state, row.reason = 'ready', None
             append_log(row, 'system', f'Documents ready ({language}).')
@@ -1070,11 +1319,15 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         # another attempt or enqueue fresh work before the retry is due.
         return None
     digest = _documents_fresh_digest(session, profile.id, job.id, language)
-    if all(_document_is_current(doc, language, digest) for doc in latest.values()):
+    if not _task_is_incomplete_prepare(task, language) and all(
+        _document_is_current(doc, language, digest, allow_user_origin=approval_required) for doc in latest.values()
+    ):
+        renders: dict[str, ApplicationDocumentRender] = {}
         for kind, doc in latest.items():  # documents are current: make sure both PDFs render
             template = documents.render_key(session, profile.id, kind, doc.body)
             render = documents.get_render(session, profile.id, job.id, kind, doc.version, template)
             if render is not None and application_pdf.export_verified(render.checks):
+                renders[kind] = render
                 continue
             status = application_preparation_queue.render_status(session, profile.id, job.id, kind, doc.version, template)
             if status is None:
@@ -1088,17 +1341,36 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
                     application_preparation_queue.enqueue_render(session, profile.id, job.id, kind, doc.version,
                                                                  template, retry=True)
                 return None
+        if len(renders) == 2:
+            issues = _documents_quality_issues(latest, renders, task=task, language=language, digest=digest)
+            if issues:
+                if approval_required:
+                    # Under approval mode, hold for explicit human review rather than ejecting from the queue.
+                    row.documents = {
+                        'language': language,
+                        'input_digest': digest,
+                        **{kind: {'version': latest[kind].version, 'revision': latest[kind].revision,
+                                  'template': documents.render_key(session, profile.id, kind, latest[kind].body),
+                                  'render_id': _render_id(renders[kind])}
+                           for kind in ('cv', 'letter')},
+                    }
+                    reason = 'Review before approving: ' + ' '.join(issues)[:1200]
+                    row.state, row.reason, row.next_attempt_at, row.updated_at = 'awaiting_approval', reason, None, now
+                else:
+                    reason = 'Prepared documents need manual review: ' + ' '.join(issues)[:1200]
+                    row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', reason, None, now
+                _reset_notification(row)
+                append_log(row, 'system', reason)
         return None
 
-    task = application_preparation_queue.status(session, profile.id, job.id)
-    if task and task.get('kind') in application_preparation_queue.V2_KINDS:
-        if task.get('state') in ('running', 'cancelling'):
-            return None
-        failed_id = task.get('id')
-        if task.get('state') in ('failed', 'partial') and failed_id and (row.documents or {}).get('failed_task') != failed_id:
-            row.documents = {'failed_task': failed_id}
-            record_transient_failure(row, 'Document preparation failed', fallback_state='preparing')
-            return None
+    if has_user_edits:
+        # Never overwrite hand-edited documents with an automatic AI prepare run.
+        reason = 'Hand-edited documents are incomplete or stale; review and apply manually.'
+        row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', reason, None, now
+        _reset_notification(row)
+        append_log(row, 'system', reason)
+        return None
+
     if not codex_runtime.status().get('enabled') or not codex_runtime.subscription_usage().get('allowed'):
         row.next_attempt_at = now + timedelta(minutes=10)  # ChatGPT unavailable: wait without burning attempts
         return None
@@ -1136,12 +1408,52 @@ def attachment_filename(kind: str, language: str, applicant_name: str) -> str:
     return _header(f'{label} - {clean_name}.pdf' if clean_name else f'{label}.pdf', 180) or f'{kind}.pdf'
 
 
+_SINGLE_PDF_RE = re.compile(
+    r'\b(?:'
+    r'in\s+einer\s+(?:einzigen\s+|gemeinsamen\s+|zusammengeh(?:ö|oe)rigen\s+)?pdf(?:-?datei)?'
+    r'|als\s+eine\s+(?:einzige\s+|gemeinsame\s+)?pdf(?:-?datei)?'
+    r'|in\s+einem\s+(?:einzigen\s+|gemeinsamen\s+)?pdf'
+    r'|in\s+einer\s+(?:einzigen\s+)?datei\s*\(\s*pdf\s*\)'
+    r'|(?:as\s+a\s+|in\s+a\s+|in\s+)?(?:single|one)\s+(?:combined\s+|merged\s+)?pdf(?:\s+file)?'
+    r')\b',
+    re.I,
+)
+_POSTING_REF_RE = re.compile(
+    r'\b(?:kennziffer|referenznummer|ref\.?-?nr\.?|stellen-?(?:id|nummer)|job-?id|reference\s+(?:number|code|id))'
+    r'\s*(?::|#|\bis\b|\blautet\b)?\s*([A-Z0-9][A-Z0-9._/-]{1,31})\b',
+    re.I,
+)
+
+
+def _email_posting_blocker(job: Job) -> str | None:
+    """Return a manual-review reason when the posting has an email instruction auto-apply cannot satisfy."""
+    if _SINGLE_PDF_RE.search(job.description or ''):
+        return 'Posting requests a single combined PDF; apply manually.'
+    return None
+
+
+def _extract_posting_reference(description: str | None) -> str | None:
+    """Extract an unambiguous alphanumeric job reference code (unique match with at least one digit)."""
+    found: dict[str, str] = {}
+    for match in _POSTING_REF_RE.finditer(description or ''):
+        code = match.group(1).strip('.,;:')
+        if any(ch.isdigit() for ch in code):
+            found.setdefault(code.casefold(), code)
+    return next(iter(found.values())) if len(found) == 1 else None
+
+
 def compose_application_email_content(*, job_title: str, language: str, letter_body: dict | None,
-                                      applicant_name: str) -> tuple[str, str]:
+                                      applicant_name: str,
+                                      job_description: str = '') -> tuple[str, str]:
     """Deterministic (subject, plain-text body) shared by email sending and sent-application previews."""
     title = _header(job_title)
     german = language == 'de'
-    subject = _header(f'Bewerbung als {title}' if german else f'Application: {title}', 200)
+    ref_code = _extract_posting_reference(job_description)
+    subject_base = f'Bewerbung als {title}' if german else f'Application: {title}'
+    if ref_code and ref_code.casefold() not in title.casefold():
+        ref_label = f'Kennziffer {ref_code}' if german else f'Ref. {ref_code}'
+        subject_base = f'{subject_base} ({ref_label})'
+    subject = _header(subject_base, 200)
     body = letter_body if isinstance(letter_body, dict) else {}
     salutation = str((body.get('salutation') or {}).get('text') or '').strip() if isinstance(body.get('salutation'), dict) else ''
     email_text = str(body.get('email_body') or '').strip()
@@ -1171,20 +1483,22 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
 def build_application_email(*, from_address: str, to_address: str, job_title: str, language: str,
                             letter_body: dict | None, applicant_name: str,
                             files: dict[str, tuple[str, bytes]], message_id: str,
-                            sent_at: datetime | None = None) -> EmailMessage:
+                            sent_at: datetime | None = None,
+                            job_description: str = '') -> EmailMessage:
     """Plain-text application email with the CV and cover letter PDFs attached."""
     clean_from, clean_to, clean_id = _header(from_address), _header(to_address), _header(message_id)
     if not clean_from or not clean_to or not clean_id:
         raise ValueError('From, To and Message-ID must be set.')
     subject, text_body = compose_application_email_content(
         job_title=job_title, language=language, letter_body=letter_body,
-        applicant_name=applicant_name,
+        applicant_name=applicant_name, job_description=job_description,
     )
     msg_date = sent_at or utcnow()
     if msg_date.tzinfo is None:
         msg_date = msg_date.replace(tzinfo=timezone.utc)
+    clean_name = _header(applicant_name, 120).replace('"', '').replace('<', '').replace('>', '').strip()
     msg = EmailMessage()
-    msg['From'] = clean_from
+    msg['From'] = formataddr((clean_name, clean_from)) if clean_name else clean_from
     msg['Reply-To'] = clean_from
     msg['To'] = clean_to
     msg['Subject'] = subject
@@ -1213,6 +1527,10 @@ def _application_message(session: Session, row: AutoApplication, profile: UserPr
                          from_address: str, *, sent_at: datetime | None = None) -> EmailMessage:
     name = _applicant_name(profile)
     meta = row.documents or {}
+    approval = meta.get('approval') if isinstance(meta.get('approval'), dict) else None
+    allow_user_origin = bool(approval and approval.get('allow_user_origin'))
+    allow_editorial = approval is not None
+    allowed_origins = ('ai', 'user') if allow_user_origin else ('ai',)
     language = meta.get('language') or 'en'
     labels = {'cv': 'cv', 'letter': 'cover_letter'}
     files: dict[str, tuple[str, bytes]] = {}
@@ -1221,7 +1539,12 @@ def _application_message(session: Session, row: AutoApplication, profile: UserPr
         info = meta.get(kind) or {}
         doc = documents.get_version(session, row.profile_id, row.job_id, kind, int(info['version']))
         render = documents.get_render(session, row.profile_id, row.job_id, kind, int(info['version']), str(info['template']))
-        if doc is None or doc.origin != 'ai' or render is None or not application_pdf.export_verified(render.checks):
+        pdf_ok = (render is not None and (
+            application_pdf.export_verified(render.checks) if allow_editorial
+            else application_pdf.auto_apply_verified(kind, getattr(render, 'pages', None), render.checks)
+        ))
+        if (doc is None or doc.origin not in allowed_origins or not pdf_ok
+                or (not allow_editorial and _document_finding_issues(kind, doc))):
             raise RuntimeError(f'Prepared {kind} is unavailable.')
         letter_body = doc.body if kind == 'letter' else letter_body
         files[key] = (attachment_filename(kind, language, name), bytes(render.pdf))
@@ -1229,7 +1552,7 @@ def _application_message(session: Session, row: AutoApplication, profile: UserPr
         from_address=from_address, to_address=row.target, job_title=job.title, language=language,
         letter_body=letter_body, applicant_name=name,
         files=files, message_id=row.message_id or make_msgid(domain=from_address.rsplit('@', 1)[-1]),
-        sent_at=sent_at,
+        sent_at=sent_at, job_description=job.description or '',
     )
 
 
@@ -1331,7 +1654,7 @@ def _load_job(session: Session, job_id: int | None) -> Job | None:
 
 def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApplySettings,
                        now: datetime) -> tuple[str | None, UserProfile | None, Job | None]:
-    """Gates, eligibility, reservation and document freshness for a ready application.
+    """Gates, eligibility, reservation, approval and document freshness for a ready application.
 
     Returns ``(outcome, profile, job)``; an outcome means the row must not be sent now.
     """
@@ -1341,6 +1664,9 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
         if not settings.enabled or settings.mode != 'live':
             row.next_attempt_at, row.updated_at = now + timedelta(minutes=5), now
             append_log(row, 'system', 'Deferred: auto-apply is off or in dry run.')
+            return 'deferred', None, None
+        if getattr(settings, 'paused_at', None) is not None:
+            _defer(row, 'circuit_breaker_paused', now)
             return 'deferred', None, None
     profile = session.get(UserProfile, row.profile_id)
     job = _load_job(session, row.job_id)
@@ -1354,7 +1680,41 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
         return _skip(row, check.reason, now), None, None
     if (check.channel, check.target, sorted(check.company_keys)) != (row.channel, row.target, sorted(row.company_keys or [])):
         return _skip(row, 'target_changed', now), None, None
-    if not row.documents or verified_documents(session, profile, job) != row.documents:
+    if row.channel == 'email' and (email_blocker := _email_posting_blocker(job)):
+        row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', email_blocker, None, now
+        _reset_notification(row)
+        append_log(row, 'system', email_blocker)
+        return 'needs_manual', None, None
+
+    meta = row.documents if isinstance(row.documents, dict) else {}
+    approval = meta.get('approval') if isinstance(meta.get('approval'), dict) else None
+    if approval is not None:
+        approved_docs = _pinned_document_meta(approval.get('documents'))
+        current = verified_documents(
+            session, profile, job,
+            allow_user_origin=bool(approval.get('allow_user_origin')),
+            allow_editorial_findings=True,
+        )
+        if (current is None or approved_docs is None or current != approved_docs
+                or approval.get('target') != row.target or approval.get('channel') != row.channel):
+            updated_meta = {k: v for k, v in meta.items() if k != 'approval'}
+            row.documents = updated_meta
+            row.state = 'awaiting_approval'
+            row.reason = 'Application changed after approval; review and approve again.'
+            row.next_attempt_at, row.updated_at = None, now
+            _reset_notification(row)
+            append_log(row, 'system', row.reason)
+            return 'awaiting_approval', None, None
+        return None, profile, job
+
+    if row.mode == 'live' and getattr(settings, 'require_approval', False):
+        row.state, row.reason, row.next_attempt_at, row.updated_at = 'awaiting_approval', None, None, now
+        _reset_notification(row)
+        append_log(row, 'system', 'Approval mode is enabled; review and approve before sending.')
+        return 'awaiting_approval', None, None
+
+    pinned = _pinned_document_meta(meta)
+    if pinned is None or verified_documents(session, profile, job) != pinned:
         row.state, row.reason, row.next_attempt_at, row.updated_at = 'preparing', 'documents_changed', None, now
         append_log(row, 'system', 'Documents changed before sending; preparing again.')
         return 'preparing', None, None
@@ -1374,6 +1734,8 @@ def _blocked_before_data(factory, ledger_id: int, claim_token: str) -> str | Non
                 settings = session.get(AutoApplySettings, 1)
                 if settings is None or not settings.enabled or settings.mode != 'live':
                     return 'gate_closed'
+                if getattr(settings, 'paused_at', None) is not None:
+                    return 'circuit_breaker_paused'
                 row = session.get(AutoApplication, ledger_id)
                 if row is None or row.state != 'sending' or row.claim_token != claim_token:
                     return 'claim_lost'
@@ -1383,12 +1745,30 @@ def _blocked_before_data(factory, ledger_id: int, claim_token: str) -> str | Non
                 if profile is None or job is None:
                     return 'job_or_profile_missing'
                 check = check_eligibility(session, profile, job, settings, mode='live', own_row=row)
-                if row.channel == 'form' and check.eligible:
-                    if (check.channel, check.target) != (row.channel, row.target):
-                        return 'target_changed'
-                    if verified_documents(session, profile, job) != row.documents:
+                if not check.eligible:
+                    return check.reason
+                if (check.channel, check.target) != (row.channel, row.target):
+                    return 'target_changed'
+                if row.channel == 'email' and _email_posting_blocker(job):
+                    return 'email_instruction_unsupported'
+                meta = row.documents if isinstance(row.documents, dict) else {}
+                approval = meta.get('approval') if isinstance(meta.get('approval'), dict) else None
+                if approval is not None:
+                    approved_docs = _pinned_document_meta(approval.get('documents'))
+                    current = verified_documents(
+                        session, profile, job,
+                        allow_user_origin=bool(approval.get('allow_user_origin')),
+                        allow_editorial_findings=True,
+                    )
+                    if (current is None or approved_docs is None or current != approved_docs
+                            or approval.get('target') != row.target or approval.get('channel') != row.channel):
+                        return 'approval_invalidated'
+                else:
+                    if getattr(settings, 'require_approval', False):
+                        return 'approval_required'
+                    if row.channel == 'form' and verified_documents(session, profile, job) != _pinned_document_meta(meta):
                         return 'documents_changed'
-                return None if check.eligible else check.reason
+                return None
             finally:
                 session.rollback()
     except Exception:  # noqa: BLE001 - fail closed
@@ -1545,6 +1925,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         reason = format_smtp_error(error)
         LOG.warning('Email send failed after DATA started for auto_application=%s: %s', ledger_id, reason)
         with factory.begin() as session:
+            acquire_authorise_lock(session)
             row = session.scalar(select(AutoApplication).where(
                 AutoApplication.id == ledger_id, AutoApplication.claim_token == claim_token).with_for_update())
             if row is not None:
@@ -1552,6 +1933,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
                 row.documents = {**(row.documents or {}), 'email_snapshot': snapshot}
                 _reset_notification(row)
                 append_log(row, 'error', f'{reason}; check your sent mail before deciding.')
+                evaluate_circuit_breaker(session)
         return 'uncertain'
     finally:
         _smtp_close(server)
@@ -1735,7 +2117,7 @@ def _high_match_digest_candidates(
         .where(
             Job.is_active.is_(True),
             ProfileJobMatch.match_score >= settings.manual_score,
-            ProfileJobMatch.match_tier.notin_(('pending', 'unscorable')),
+            ProfileJobMatch.match_tier.notin_(('pending', 'unscorable', 'unlikely')),
             ProfileJobMatch.score_version == current_score_version(),
             not_(notified),
             not_(tracked),
@@ -2017,7 +2399,7 @@ def _planner_candidates(session: Session, profile_id: int, settings: AutoApplySe
             Job.is_active.is_(True),
             ProfileJobMatch.match_score >= settings.min_score,
             ProfileJobMatch.match_score < settings.manual_score,
-            ProfileJobMatch.match_tier.notin_(('pending', 'unscorable')),
+            ProfileJobMatch.match_tier.notin_(('pending', 'unscorable', 'unlikely')),
             ProfileJobMatch.score_version == current_score_version(),
             ~blocking, ~tracked,
         )
@@ -2144,6 +2526,59 @@ def advance_preparing_once(*, session_factory=None) -> int:
     return advanced
 
 
+def _pinned_form_documents(session: Session, row: AutoApplication, applicant_name: str
+                           ) -> tuple[dict[str, tuple[str, bytes]], str, str, str]:
+    """Load the exact verified CV and letter pinned on ``row.documents`` for website submission."""
+    from hiring_scraper.app import apply_sessions
+
+    meta = row.documents if isinstance(row.documents, dict) else {}
+    approval = meta.get('approval') if isinstance(meta.get('approval'), dict) else None
+    allow_user_origin = bool(approval and approval.get('allow_user_origin'))
+    allow_editorial = approval is not None
+    allowed_origins = ('ai', 'user') if allow_user_origin else ('ai',)
+    language = meta.get('language') if isinstance(meta.get('language'), str) and meta.get('language') else 'en'
+    files: dict[str, tuple[str, bytes]] = {}
+    letter_text = ''
+    cv_summary = ''
+    for kind, key in (('cv', 'cv'), ('letter', 'cover_letter')):
+        pinned = _document_meta_entry(meta, kind)
+        if pinned is None or row.job_id is None:
+            return {}, '', '', language
+        version, template = pinned
+        doc = documents.get_version(session, row.profile_id, row.job_id, kind, version)
+        render = documents.get_render(session, row.profile_id, row.job_id, kind, version, template)
+        pdf_ok = (render is not None and (
+            application_pdf.export_verified(render.checks) if allow_editorial
+            else application_pdf.auto_apply_verified(kind, getattr(render, 'pages', None), render.checks)
+        ))
+        if (doc is None or doc.origin not in allowed_origins or not pdf_ok
+                or (not allow_editorial and _document_finding_issues(kind, doc))):
+            return {}, '', '', language
+        if kind == 'letter':
+            letter_text = apply_sessions._letter_text(doc.body)
+        else:
+            cv_summary = apply_sessions._cv_text(doc.body)
+        files[key] = (attachment_filename(kind, language, applicant_name), bytes(render.pdf))
+    return files, letter_text, cv_summary, language
+
+
+def _sanitize_form_audit(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    uploaded = [str(item)[:40] for item in (raw.get('uploaded_documents') or ()) if isinstance(item, str)][:10]
+    confirmation = str(raw.get('confirmation') or '').strip()[:500] or None
+    actions: list[dict[str, str]] = []
+    for entry in (raw.get('actions') or ())[-60:]:
+        if not isinstance(entry, dict):
+            continue
+        actions.append({
+            'at': str(entry.get('at') or '')[:40],
+            'kind': str(entry.get('kind') or '')[:24],
+            'text': str(entry.get('text') or '')[:400],
+        })
+    return {'uploaded_documents': uploaded, 'confirmation': confirmation, 'actions': actions}
+
+
 def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
     """Reserve one website attempt before opening Chromium; never retry an ambiguous outcome."""
     from hiring_scraper.app import apply_sessions, auto_apply_browser
@@ -2170,13 +2605,15 @@ def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
         if not codex_runtime.status()['enabled']:
             _defer(row, 'chatgpt_not_connected', now)
             return 'deferred'
-        details = (profile.preferences or {}).get('application_details') or {}
-        name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
-        files, letter, _language = apply_sessions._documents(session, profile.id, job.id, name)
+        name = _applicant_name(profile)
+        files, letter, cv_summary, language = _pinned_form_documents(session, row, name)
         if set(files) != {'cv', 'cover_letter'}:
             row.state, row.reason = 'preparing', 'documents_changed'
             return 'preparing'
-        context = apply_sessions._context(profile, job, letter)
+        context = {
+            **apply_sessions._context(profile, job, letter, cv_text=cv_summary, language=language),
+            'locale': 'de-DE' if language == 'de' else 'en-GB',
+        }
         claim = str(uuid.uuid4())
         row.state, row.send_attempted, row.claim_token = 'sending', True, claim
         row.sending_started_at = row.updated_at = now
@@ -2201,6 +2638,9 @@ def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
             return 'noop'
         now = utcnow()
         row.updated_at, row.claim_token = now, None
+        audit = _sanitize_form_audit(result.get('audit'))
+        if audit is not None:
+            row.documents = {**(row.documents or {}), 'form_audit': audit}
         if result.get('submitted'):
             row.state, row.sent_at, row.reason = 'sent', now, None
             _reset_notification(row)
@@ -2210,6 +2650,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
             row.state, row.reason = 'uncertain', str(result.get('reason') or 'Submission outcome unknown.')[:1500]
             _reset_notification(row)
             append_log(row, 'system', row.reason)
+            evaluate_circuit_breaker(session)
         else:
             # Keep the durable reservation even for known blockers. Arbitrary sites may
             # save an application on a step or upload before their final submit button.
@@ -2228,14 +2669,17 @@ def send_next_ready_once(*, session_factory=None, smtp_connect=None, imap_connec
         settings = session.get(AutoApplySettings, 1)
         if settings is None or not settings.enabled:
             return None
+        mode = effective_mode(settings.mode)
+        if mode == 'live' and getattr(settings, 'paused_at', None) is not None:
+            return None
         ready = AutoApplication.state == 'ready'
-        if settings.form_automation:
+        if settings.form_automation and not (mode == 'live' and getattr(settings, 'require_approval', False)):
             ready = or_(ready, and_(AutoApplication.state == 'needs_manual', AutoApplication.reason == FORM_READY,
                                     AutoApplication.send_attempted.is_(False)))
         row = session.scalar(select(AutoApplication).where(
             ready,
             AutoApplication.channel.in_(['email', 'form'] if settings.form_automation else ['email']),
-            AutoApplication.mode == effective_mode(settings.mode),
+            AutoApplication.mode == mode,
             or_(AutoApplication.next_attempt_at.is_(None), AutoApplication.next_attempt_at <= now),
         ).order_by(AutoApplication.created_at, AutoApplication.id).limit(1).with_for_update(skip_locked=True))
         if row is None:
@@ -2250,11 +2694,65 @@ def send_next_ready_once(*, session_factory=None, smtp_connect=None, imap_connec
                                      imap_connect=imap_connect)
 
 
-# --- Applicant resolution and JSON --------------------------------------------------------
+# --- Applicant approval, resolution and JSON ----------------------------------------------
+
+def approve_auto_application(session: Session, ledger_id: int) -> AutoApplication:
+    """Atomically approve an ``awaiting_approval`` live row and pin its exact document snapshot.
+
+    Never sends directly; the background worker still enforces every live gate, daily limit,
+    eligibility check, and durable vacancy receipt before transmission.
+    """
+    acquire_authorise_lock(session)
+    row = session.scalar(select(AutoApplication).where(AutoApplication.id == ledger_id).with_for_update())
+    if row is None:
+        raise HTTPException(404, 'Auto-apply record not found.')
+    meta = row.documents if isinstance(row.documents, dict) else {}
+    if row.state == 'ready' and isinstance(meta.get('approval'), dict):
+        return row  # idempotent repeat click
+    if row.state != 'awaiting_approval':
+        raise HTTPException(409, f'Only awaiting_approval entries can be approved (current state: {row.state}).')
+    if row.mode != 'live':
+        raise HTTPException(409, 'Only live auto-apply entries can be approved for sending.')
+    settings = get_or_create_settings(session)
+    profile = session.get(UserProfile, row.profile_id)
+    job = _load_job(session, row.job_id)
+    if profile is None or job is None:
+        raise HTTPException(409, 'The job or profile is no longer available.')
+    if row.channel == 'form' and not settings.form_automation:
+        raise HTTPException(409, 'Enable website automation in settings before approving website applications.')
+    check = check_eligibility(session, profile, job, settings, mode='live', own_row=row)
+    if not check.eligible and check.reason not in TRANSIENT_REASONS:
+        raise HTTPException(409, f'This application is no longer eligible ({check.reason}).')
+    if check.eligible and (check.channel, check.target) != (row.channel, row.target):
+        raise HTTPException(409, 'The application target changed; re-check this posting before sending.')
+    if row.channel == 'email' and (email_blocker := _email_posting_blocker(job)):
+        raise HTTPException(422, email_blocker)
+    approved_meta = verified_documents(
+        session, profile, job, allow_user_origin=True, allow_editorial_findings=True,
+    )
+    if approved_meta is None:
+        raise HTTPException(422, 'Prepared CV and cover letter PDFs must be current and verified before approving.')
+    latest = {kind: documents.latest(session, profile.id, job.id, kind) for kind in ('cv', 'letter')}
+    allow_user_origin = any(doc is not None and doc.origin != 'ai' for doc in latest.values())
+    now = utcnow()
+    row.documents = {
+        **approved_meta,
+        'approval': {
+            'approved_at': now.isoformat(),
+            'target': row.target,
+            'channel': row.channel,
+            'documents': approved_meta,
+            'allow_user_origin': allow_user_origin,
+        },
+    }
+    row.state, row.reason, row.next_attempt_at, row.updated_at = 'ready', None, None, now
+    append_log(row, 'user', 'Approved prepared application for sending.')
+    return row
+
 
 def resolve_auto_application(session: Session, ledger_id: int, *, resolution: str,
                              confirm_not_sent: bool = False) -> AutoApplication:
-    """Mark an uncertain/needs_manual row as sent (writes receipts) or skipped.
+    """Mark an uncertain/needs_manual/awaiting_approval row as sent (writes receipts) or skipped.
 
     Skipping keeps ``send_attempted`` and the receipts unless the applicant confirms nothing went out.
     """
@@ -2264,8 +2762,9 @@ def resolve_auto_application(session: Session, ledger_id: int, *, resolution: st
     row = session.scalar(select(AutoApplication).where(AutoApplication.id == ledger_id).with_for_update())
     if row is None:
         raise HTTPException(404, 'Auto-apply record not found.')
-    if row.state not in ('uncertain', 'needs_manual'):
-        raise HTTPException(409, f'Only uncertain or needs_manual entries can be resolved (current state: {row.state}).')
+    allowed_states = ('uncertain', 'needs_manual', 'awaiting_approval') if resolution == 'skipped' else ('uncertain', 'needs_manual')
+    if row.state not in allowed_states:
+        raise HTTPException(409, f'Cannot mark {row.state} entry as {resolution}.')
     now = utcnow()
     if resolution == 'sent':
         row.state, row.sent_at, row.claim_token, row.reason, row.updated_at = 'sent', row.sent_at or now, None, None, now
@@ -2321,12 +2820,13 @@ def latest_auto_application_for_job(session: Session, profile_id: int, job: Job)
         (AutoApplication.state == 'uncertain', 1),
         (AutoApplication.state == 'sending', 2),
         (AutoApplication.state == 'needs_manual', 3),
-        (AutoApplication.state == 'ready', 4),
-        (AutoApplication.state == 'preparing', 5),
-        (AutoApplication.state == 'queued', 6),
-        (AutoApplication.state == 'failed', 7),
-        (AutoApplication.state == 'dry_run_done', 8),
-        else_=9,
+        (AutoApplication.state == 'awaiting_approval', 4),
+        (AutoApplication.state == 'ready', 5),
+        (AutoApplication.state == 'preparing', 6),
+        (AutoApplication.state == 'queued', 7),
+        (AutoApplication.state == 'failed', 8),
+        (AutoApplication.state == 'dry_run_done', 9),
+        else_=10,
     )
     mode_priority = case((AutoApplication.mode == 'live', 0), else_=1)
     return session.scalars(
@@ -2454,6 +2954,7 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
                 language=effective_lang,
                 letter_body=letter_doc.body,
                 applicant_name=name,
+                job_description=job.description or '',
             )
             email_preview = {
                 'to': row.target,
@@ -2468,6 +2969,7 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
                 language=effective_lang,
                 letter_body=None,
                 applicant_name=name,
+                job_description=job.description or '',
             )
             email_preview = {
                 'to': row.target,
@@ -2484,6 +2986,13 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
                 'message_id': row.message_id,
                 'source': 'unavailable',
             }
+
+    form_audit = _sanitize_form_audit(meta.get('form_audit')) if row.channel == 'form' else None
+    raw_approval = meta.get('approval') if isinstance(meta.get('approval'), dict) else None
+    approval_info = ({
+        'approved_at': raw_approval.get('approved_at'),
+        'allow_user_origin': bool(raw_approval.get('allow_user_origin')),
+    } if raw_approval is not None else None)
 
     reply_filters = [ApplicationEmail.auto_application_id == row.id]
     if row.job_id is not None:
@@ -2507,6 +3016,8 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
         'receipt_recorded': receipt_recorded,
         'language': language,
         'email': email_preview,
+        'form_audit': form_audit,
+        'approval': approval_info,
         'documents': doc_items,
         'replies': [auto_apply_inbox.application_email_json(email) for email in replies],
     }
@@ -2536,3 +3047,119 @@ def get_auto_application_pdf(session: Session, ledger_id: int, kind: str) -> tup
         language = meta.get('language') if isinstance(meta.get('language'), str) and meta.get('language') else 'en'
         filename = attachment_filename(kind, language, name)
     return bytes(render.pdf), filename
+
+
+def _score_band(score: int | None) -> str:
+    if score is None:
+        return 'unknown'
+    if score < 70:
+        return '60-69'
+    if score < 80:
+        return '70-79'
+    return '80+'
+
+
+def auto_apply_scorecard(session: Session, *, days: int = 30) -> dict[str, Any]:
+    """Read-only outcome scorecard over distinct live auto-applications, inbox replies, and Journey stages."""
+    window_days = max(7, min(365, int(days)))
+    now = utcnow()
+    cutoff = now - timedelta(days=window_days)
+    profile_id = session.scalar(select(UserProfile.id).order_by(UserProfile.id).limit(1))
+
+    rows = (session.scalars(
+        select(AutoApplication).where(
+            AutoApplication.profile_id == profile_id,
+            AutoApplication.mode == 'live',
+            AutoApplication.created_at >= cutoff,
+        )
+    ).all() if profile_id is not None else [])
+
+    totals = {'sent': 0, 'uncertain': 0, 'needs_manual': 0, 'awaiting_approval': 0, 'failed': 0, 'bounced': 0}
+    by_channel = {
+        'email': {'sent': 0, 'uncertain': 0, 'needs_manual': 0, 'bounced': 0},
+        'form': {'sent': 0, 'uncertain': 0, 'needs_manual': 0, 'bounced': 0},
+    }
+    by_band: dict[str, dict[str, int]] = {
+        band: {'sent': 0, 'bounced': 0, 'interviews': 0, 'rejections': 0}
+        for band in ('60-69', '70-79', '80+')
+    }
+
+    row_by_id: dict[int, AutoApplication] = {}
+    row_by_job: dict[int, AutoApplication] = {}
+    for row in rows:
+        row_by_id[row.id] = row
+        if row.job_id is not None:
+            row_by_job.setdefault(row.job_id, row)
+        is_bounced = row.state == 'needs_manual' and row.reason == 'bounced'
+        if row.state in totals:
+            totals[row.state] += 1
+        if is_bounced:
+            totals['bounced'] += 1
+        ch = by_channel.get(row.channel)
+        if ch is not None:
+            if row.state in ch:
+                ch[row.state] += 1
+            if is_bounced:
+                ch['bounced'] += 1
+        band = _score_band(row.planned_score)
+        if band in by_band:
+            if row.state == 'sent':
+                by_band[band]['sent'] += 1
+            if is_bounced:
+                by_band[band]['bounced'] += 1
+
+    # Distinct inbox replies linked to these live auto-applications (deduplicated per application + kind).
+    confirmed_replies: dict[str, set[int]] = {k: set() for k in ('acknowledgement', 'interview', 'rejection', 'bounce')}
+    suggested_replies: dict[str, set[int]] = {k: set() for k in ('acknowledgement', 'interview', 'rejection', 'bounce')}
+    if row_by_id:
+        email_filters = [ApplicationEmail.auto_application_id.in_(sorted(row_by_id))]
+        if row_by_job:
+            email_filters.append(ApplicationEmail.job_id.in_(sorted(row_by_job)))
+        emails = session.scalars(select(ApplicationEmail).where(or_(*email_filters))).all()
+        for msg in emails:
+            target_row = (row_by_id.get(msg.auto_application_id) if msg.auto_application_id else None) or (
+                row_by_job.get(msg.job_id) if msg.job_id else None
+            )
+            if target_row is None or msg.kind not in confirmed_replies:
+                continue
+            if msg.state == 'applied' or (msg.kind == 'acknowledgement' and msg.state == 'info'):
+                confirmed_replies[msg.kind].add(target_row.id)
+                band = _score_band(target_row.planned_score)
+                if band in by_band:
+                    if msg.kind == 'interview':
+                        by_band[band]['interviews'] += 1
+                    elif msg.kind == 'rejection':
+                        by_band[band]['rejections'] += 1
+            elif msg.state == 'suggested':
+                suggested_replies[msg.kind].add(target_row.id)
+
+    # Distinct Journey outcomes in the same window comparing auto-applied vs manually applied jobs.
+    auto_job_ids = set(row_by_job)
+    journey = {
+        'auto_applied': {'applied': 0, 'interview': 0, 'accepted': 0, 'rejected': 0},
+        'manual': {'applied': 0, 'interview': 0, 'accepted': 0, 'rejected': 0},
+    }
+    if profile_id is not None:
+        apps = session.scalars(select(JobApplication).where(
+            JobApplication.profile_id == profile_id,
+            JobApplication.updated_at >= cutoff,
+            JobApplication.status.in_(('waiting_for_reply', 'automated_application', 'interview', 'accepted', 'rejected')),
+        )).all()
+        for app in apps:
+            bucket = 'auto_applied' if (app.job_id in auto_job_ids or app.status == 'automated_application') else 'manual'
+            journey[bucket]['applied'] += 1
+            if app.status in ('interview', 'accepted', 'rejected'):
+                journey[bucket][app.status] += 1
+
+    return {
+        'window_days': window_days,
+        'since': cutoff.isoformat(),
+        'totals': totals,
+        'by_channel': by_channel,
+        'by_score_band': by_band,
+        'inbox_replies': {
+            'confirmed': {k: len(v) for k, v in confirmed_replies.items()},
+            'suggested': {k: len(v) for k, v in suggested_replies.items()},
+        },
+        'journey_comparison': journey,
+    }

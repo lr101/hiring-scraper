@@ -6,7 +6,7 @@ becomes a suggestion that you confirm with one click. Code: `auto_apply_inbox.py
 parser, rules) and `app/auto_apply_inbox.py` (cursor, matching, effects, API helpers).
 
 It is **off by default**. Set the `RADIUS_APPLY_IMAP_*` variables, then switch on *Read employer
-replies* in *Settings → Auto-apply*. Until then Radius never connects to the mailbox and never
+replies* under *Auto-apply → Configuration* (`/auto-apply#settings`). Until then Radius never connects to the mailbox and never
 sends mail text to the model.
 
 ## Read-only IMAP

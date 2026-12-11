@@ -14,6 +14,7 @@ export type AutoApplicationSummary = {
   state:
     | 'queued'
     | 'preparing'
+    | 'awaiting_approval'
     | 'ready'
     | 'sending'
     | 'sent'
@@ -75,6 +76,12 @@ export type AutoApplicationReply = {
   state: string
 }
 
+export type AutoApplicationFormAudit = {
+  uploaded_documents: string[]
+  confirmation: string | null
+  actions: AutoApplicationLogEntry[]
+}
+
 export type AutoApplicationDetail = AutoApplicationSummary & {
   profile_id: number
   planned_score: number | null
@@ -82,6 +89,8 @@ export type AutoApplicationDetail = AutoApplicationSummary & {
   receipt_recorded: boolean
   language: string | null
   email: AutoApplicationEmailPreview | null
+  form_audit?: AutoApplicationFormAudit | null
+  approval?: { approved_at: string | null; allow_user_origin: boolean } | null
   documents: AutoApplicationDocumentInfo[]
   replies: AutoApplicationReply[]
 }
@@ -351,7 +360,40 @@ export default function AutoApplicationPreview({
                 <dd>{languageLabel}</dd>
               </div>
             )}
+            {detail.state === 'awaiting_approval' && (
+              <div>
+                <dt>Approval scope</dt>
+                <dd>
+                  Approving authorizes the prepared PDFs and an automated website attempt; answers to site-specific questions discovered on the employer portal cannot be previewed beforehand.
+                </dd>
+              </div>
+            )}
+            {detail.form_audit?.uploaded_documents && detail.form_audit.uploaded_documents.length > 0 && (
+              <div>
+                <dt>Uploaded</dt>
+                <dd>{detail.form_audit.uploaded_documents.join(', ')}</dd>
+              </div>
+            )}
+            {detail.form_audit?.confirmation && (
+              <div>
+                <dt>Confirmation</dt>
+                <dd>{detail.form_audit.confirmation}</dd>
+              </div>
+            )}
           </dl>
+          {detail.form_audit?.actions && detail.form_audit.actions.length > 0 && (
+            <details className="auto-apply-activity-details">
+              <summary>Form answers &amp; actions ({detail.form_audit.actions.length})</summary>
+              <ul className="auto-apply-log-list">
+                {detail.form_audit.actions.map((entry, idx) => (
+                  <li key={`${entry.at}-${idx}`}>
+                    <span className="auto-apply-log-kind">{entry.kind}</span>{' '}
+                    <span>{entry.text}</span>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
         </div>
       )}
 
