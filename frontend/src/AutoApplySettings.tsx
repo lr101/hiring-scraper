@@ -38,6 +38,10 @@ type AutoApplySettingsData = {
 type AutoApplyLiveStatus = {
   live_allowed: boolean
   smtp: { configured: boolean }
+  sent_copy?: {
+    configured: boolean
+    folder?: string | null
+  }
   notify?: {
     configured: boolean
     recipient_configured?: boolean
@@ -155,6 +159,7 @@ function extractLiveStatus(data: AutoApplyStatusResponse): AutoApplyLiveStatus {
   return {
     live_allowed: data.live_allowed ?? false,
     smtp: data.smtp,
+    sent_copy: data.sent_copy,
     notify: data.notify,
     inbox: data.inbox,
     sheet: data.sheet,
@@ -422,7 +427,7 @@ export default function AutoApplySettings() {
   }
 
   const settings = savedSettings
-  const { smtp, notify, inbox, sheet, counts } = liveStatus
+  const { smtp, sent_copy: sentCopy, notify, inbox, sheet, counts } = liveStatus
   const liveAllowed = liveStatus.live_allowed
   const notifyConfigured = Boolean(notify?.configured)
   const thresholdsDirty =
@@ -601,13 +606,18 @@ export default function AutoApplySettings() {
     <div className="settings-row">
       <div className="settings-row-label">
         <h3>Application mailbox</h3>
-        <p>Configured on the server via <code>RADIUS_APPLY_SMTP_*</code> and <code>RADIUS_APPLY_IMAP_*</code> environment variables. Credentials are never stored in the database; IMAP access is strictly read-only.</p>
+        <p>Configured on the server via <code>RADIUS_APPLY_SMTP_*</code> and <code>RADIUS_APPLY_IMAP_*</code> environment variables. Credentials are never stored in the database; inbox polling is strictly read-only, and sent application emails are saved to your Sent folder via IMAP when configured.</p>
       </div>
       <div className="settings-row-control">
         <div className="auto-apply-mailbox">
           <span className={`auto-apply-chip auto-apply-chip-${smtp.configured ? 'sent' : 'skipped'}`}>
             {smtp.configured ? 'SMTP configured' : 'SMTP not configured'}
           </span>
+          {smtp.configured && sentCopy?.configured && (
+            <span className="auto-apply-chip auto-apply-chip-sent">
+              {sentCopy.folder ? `Sent copy enabled (${sentCopy.folder})` : 'Sent copy enabled (auto)'}
+            </span>
+          )}
         </div>
         <div className="auto-apply-mailbox">
           <span className={`auto-apply-chip auto-apply-chip-${notifyConfigured ? 'sent' : 'skipped'}`}>

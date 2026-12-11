@@ -94,7 +94,15 @@ Outcomes:
 * Any error **once `DATA` started** → `uncertain`. It is never retried. You check your sent mail
   and resolve it.
 * Success → `sent`, Journey stage `automated_application` (only over an untouched row) and one
-  `applied` momentum event.
+  `applied` momentum event. Outside any lock, Radius then makes a best-effort IMAP `APPEND`
+  (with `\Seen`) so the sent application appears in your mailbox's Sent folder (e.g. GMX
+  `Gesendet` / `Sent`). This runs automatically when `RADIUS_APPLY_IMAP_HOST` is configured
+  (except Gmail/Outlook, whose SMTP servers already store sent copies) or when
+  `RADIUS_APPLY_SMTP_HOST` is a GMX host (`mail.gmx.net` / `mail.gmx.com`, inferring
+  `imap.gmx.net` / `imap.gmx.com` on port 993 with the SMTP credentials). The target folder is
+  auto-detected via IMAP `\Sent` (falling back to common names like `Gesendet` / `Sent`) unless
+  `RADIUS_APPLY_IMAP_SENT_FOLDER` is set. Set `RADIUS_APPLY_SAVE_SENT=0` to disable, or `1` to
+  force it on. An IMAP error is logged on the ledger row without changing the `sent` state.
 
 Dry run builds the same message and stops: the row becomes `dry_run_done` and SMTP is never contacted.
 
@@ -200,6 +208,8 @@ last attempt, or is older than max(2 × interval, 6 h).
 | `RADIUS_APPLY_SMTP_HOST`, `_PORT` (587), `_USER`, `_PASSWORD` or `_PASSWORD_FILE` | SMTP mailbox. |
 | `RADIUS_APPLY_FROM` | Sender address. |
 | `RADIUS_APPLY_ADDRESS_ALIASES` | Other addresses of yours (comma-separated). |
+| `RADIUS_APPLY_SAVE_SENT` | Optional (`1`/`0`): copy sent application emails to the IMAP Sent folder (auto-enabled for GMX SMTP and non-auto-saving IMAP servers). |
+| `RADIUS_APPLY_IMAP_SENT_FOLDER` | Optional explicit Sent folder name (e.g. `Gesendet` or `Sent`); auto-detected via IMAP `\Sent` when unset. |
 | `RADIUS_AUTO_APPLY_NOTIFY_TO` | Batched job-update digest recipient (one of your own addresses). |
 | `AUTO_APPLY_POLL_SECONDS`, `AUTO_APPLY_SEND_PAUSE_SECONDS` | Worker pacing (10 s, 30 s). |
 

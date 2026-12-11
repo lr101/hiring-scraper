@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email import policy as email_policy
 from email.message import EmailMessage
-from email.utils import make_msgid
+from email.utils import format_datetime, make_msgid
 import hashlib
 import html
 import json
@@ -227,6 +227,17 @@ def smtp_config() -> SmtpConfig | None:
 
 def smtp_status() -> dict[str, Any]:
     return {'configured': smtp_config() is not None}
+
+
+def sent_copy_status() -> dict[str, Any]:
+    """API-safe status for copying sent application emails to the IMAP Sent folder."""
+    from hiring_scraper.auto_apply_inbox import sent_imap_config
+
+    cfg = sent_imap_config()
+    return {
+        'configured': cfg is not None,
+        'folder': cfg.folder if cfg is not None and cfg.folder else None,
+    }
 
 
 def own_addresses(session: Session | None = None) -> frozenset[str]:
@@ -1159,7 +1170,8 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
 
 def build_application_email(*, from_address: str, to_address: str, job_title: str, language: str,
                             letter_body: dict | None, applicant_name: str,
-                            files: dict[str, tuple[str, bytes]], message_id: str) -> EmailMessage:
+                            files: dict[str, tuple[str, bytes]], message_id: str,
+                            sent_at: datetime | None = None) -> EmailMessage:
     """Plain-text application email with the CV and cover letter PDFs attached."""
     clean_from, clean_to, clean_id = _header(from_address), _header(to_address), _header(message_id)
     if not clean_from or not clean_to or not clean_id:
@@ -1168,11 +1180,15 @@ def build_application_email(*, from_address: str, to_address: str, job_title: st
         job_title=job_title, language=language, letter_body=letter_body,
         applicant_name=applicant_name,
     )
+    msg_date = sent_at or utcnow()
+    if msg_date.tzinfo is None:
+        msg_date = msg_date.replace(tzinfo=timezone.utc)
     msg = EmailMessage()
     msg['From'] = clean_from
     msg['Reply-To'] = clean_from
     msg['To'] = clean_to
     msg['Subject'] = subject
+    msg['Date'] = format_datetime(msg_date)
     msg['Message-ID'] = clean_id
     msg.set_content(text_body, charset='utf-8')
     for key in ('cv', 'cover_letter'):
@@ -1194,7 +1210,7 @@ def _email_snapshot(message: EmailMessage, filenames: dict[str, str]) -> dict[st
 
 
 def _application_message(session: Session, row: AutoApplication, profile: UserProfile, job: Job,
-                         from_address: str) -> EmailMessage:
+                         from_address: str, *, sent_at: datetime | None = None) -> EmailMessage:
     name = _applicant_name(profile)
     meta = row.documents or {}
     language = meta.get('language') or 'en'
@@ -1213,6 +1229,7 @@ def _application_message(session: Session, row: AutoApplication, profile: UserPr
         from_address=from_address, to_address=row.target, job_title=job.title, language=language,
         letter_body=letter_body, applicant_name=name,
         files=files, message_id=row.message_id or make_msgid(domain=from_address.rsplit('@', 1)[-1]),
+        sent_at=sent_at,
     )
 
 
@@ -1401,11 +1418,47 @@ def _send_failed_before_data(factory, ledger_id: int, claim_token: str | None, e
         return row.state
 
 
-def execute_email_application(ledger_id: int, *, session_factory=None, smtp_connect=None) -> str:
+def _save_sent_email_copy(factory, ledger_id: int, raw_message: bytes, *,
+                          sent_at: datetime, imap_connect=None) -> str | None:
+    """Best-effort IMAP APPEND into the Sent folder after SMTP accepted the application email.
+
+    Runs outside any database lock and never changes the ``sent`` outcome if IMAP fails.
+    """
+    from hiring_scraper.auto_apply_inbox import ImapPollError, append_sent_email, sent_imap_config
+
+    cfg = sent_imap_config()
+    if cfg is None:
+        return None
+    saved_folder: str | None = None
+    error_category: str | None = None
+    try:
+        saved_folder = append_sent_email(cfg, raw_message, sent_at=sent_at, connect=imap_connect)
+    except ImapPollError as error:
+        error_category = error.category
+    except Exception:  # noqa: BLE001 - best-effort copy must never fail a completed send
+        error_category = 'other'
+    if error_category is not None:
+        LOG.warning('Could not save sent email copy for auto_application=%s (imap:%s)', ledger_id, error_category)
+        log_text = f'Sent copy could not be saved to IMAP Sent folder (imap:{error_category}).'
+    else:
+        log_text = f'Saved a copy to Sent folder ({saved_folder}).'
+    try:
+        with factory.begin() as session:
+            row = session.scalar(select(AutoApplication).where(AutoApplication.id == ledger_id).with_for_update())
+            if row is not None:
+                append_log(row, 'system', log_text)
+    except Exception:  # noqa: BLE001 - ledger log update is best-effort
+        LOG.warning('Could not record sent-copy status for auto_application=%s', ledger_id)
+    return saved_folder
+
+
+def execute_email_application(ledger_id: int, *, session_factory=None, smtp_connect=None,
+                              imap_connect=None) -> str:
     """Send one ready email row (dry run: build only).
 
     Order: re-check and build -> SMTP connect, AUTH, MAIL, RCPT -> under the authorise lock, re-check
-    and commit ``sending`` + ``send_attempted`` + per-job receipts -> one read-only re-check -> DATA.
+    and commit ``sending`` + ``send_attempted`` + per-job receipts -> one read-only re-check -> DATA
+    -> commit ``sent`` -> best-effort IMAP APPEND to the mailbox's Sent folder.
     No network I/O happens while the lock is held.
     """
     factory = session_factory or SessionLocal
@@ -1425,7 +1478,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         cfg = smtp_config()
         from_address = cfg.from_address if cfg else 'dry-run@radius.invalid'
         try:
-            message = _application_message(session, row, profile, job, from_address)
+            message = _application_message(session, row, profile, job, from_address, sent_at=now)
             raw_message = message.as_bytes(policy=email_policy.SMTP)
             name = _applicant_name(profile)
             lang = (row.documents or {}).get('language') or 'en'
@@ -1514,6 +1567,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
             _reset_notification(row)
             append_log(row, 'system', 'Email sent.')
         mark_job_applied_on_sent(session, profile_id, job_id, now)
+    _save_sent_email_copy(factory, ledger_id, raw_message, sent_at=now, imap_connect=imap_connect)
     return 'sent'
 
 
@@ -1592,6 +1646,7 @@ def build_update_digest_email(
     msg['From'] = _header(from_address)
     msg['To'] = _header(to_address)
     msg['Subject'] = f'Radius job update: {summary}'
+    msg['Date'] = format_datetime(utcnow())
     msg['Message-ID'] = _header(message_id)
     msg['Auto-Submitted'] = 'auto-generated'
 
@@ -2164,7 +2219,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
         return row.state
 
 
-def send_next_ready_once(*, session_factory=None, smtp_connect=None) -> str | None:
+def send_next_ready_once(*, session_factory=None, smtp_connect=None, imap_connect=None) -> str | None:
     """Send at most one ready application of the current effective mode."""
     factory = session_factory or SessionLocal
     now = utcnow()
@@ -2191,7 +2246,8 @@ def send_next_ready_once(*, session_factory=None, smtp_connect=None) -> str | No
             _reset_notification(row)
     if channel == 'form':
         return execute_form_application(ledger_id, session_factory=factory)
-    return execute_email_application(ledger_id, session_factory=factory, smtp_connect=smtp_connect)
+    return execute_email_application(ledger_id, session_factory=factory, smtp_connect=smtp_connect,
+                                     imap_connect=imap_connect)
 
 
 # --- Applicant resolution and JSON --------------------------------------------------------

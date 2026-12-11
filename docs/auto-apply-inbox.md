@@ -12,9 +12,10 @@ sends mail text to the model.
 ## Read-only IMAP
 
 * TLS only: IMAPS (993) or STARTTLS on 143. Plain socket timeouts (30 s) bound every command.
-* The folder is opened with `EXAMINE`. Messages are read with `BODY.PEEK[]` (headers only above
-  5 MiB). Radius never issues `STORE`, `EXPUNGE`, `MOVE`, `COPY` or `APPEND`, and never sets
-  `\Seen`.
+* The inbox folder is opened with `EXAMINE`. Messages are read with `BODY.PEEK[]` (headers only above
+  5 MiB). Inbox polling never issues `STORE`, `EXPUNGE`, `MOVE`, `COPY` or `APPEND`, and never sets
+  `\Seen`. (Separately, after sending a live application email over SMTP, Radius can `APPEND` a
+  `\Seen` copy to your Sent folder so it appears in providers like GMX; see [auto-apply.md](auto-apply.md).)
 * Credentials come from the environment only. User and password default to the SMTP ones. Errors
   are kept as fixed categories (`connect_failed`, `tls_failed`, `auth_failed`, `folder_missing`,
   `protocol_error`, `timeout`, `db`, `other`), never as server text.

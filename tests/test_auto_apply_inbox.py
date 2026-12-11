@@ -10,7 +10,7 @@ All companies, people and addresses are invented.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 import imaplib
 import os
@@ -51,11 +51,14 @@ from hiring_scraper.auto_apply_inbox import (
     ImapConfig,
     ImapMailbox,
     ImapPollError,
+    append_sent_email,
     classify,
     classify_imap_error,
     imap_account_id,
     imap_config,
     parse_email,
+    select_sent_folder,
+    sent_imap_config,
     snippet,
     strip_quoted_history,
 )
@@ -327,6 +330,115 @@ class ImapTests(unittest.TestCase):
         self.assertEqual(imap.commands[-1], ('LOGOUT',))
         specs = {args[1] for cmd, *args in imap.commands if cmd == 'FETCH'}
         self.assertEqual(specs, {'(RFC822.SIZE)', '(BODY.PEEK[HEADER])', '(BODY.PEEK[])'})
+
+    def test_sent_imap_config_infers_gmx_and_respects_overrides(self):
+        base = {
+            'RADIUS_APPLY_IMAP_HOST': '', 'RADIUS_APPLY_IMAP_PORT': '',
+            'RADIUS_APPLY_IMAP_USER': '', 'RADIUS_APPLY_IMAP_PASSWORD': '',
+            'RADIUS_APPLY_IMAP_PASSWORD_FILE': '', 'RADIUS_APPLY_IMAP_SENT_FOLDER': '',
+            'RADIUS_APPLY_SAVE_SENT': '', 'RADIUS_APPLY_SMTP_USER': APPLY_FROM,
+            'RADIUS_APPLY_SMTP_PASSWORD': 'pw', 'RADIUS_APPLY_SMTP_PASSWORD_FILE': '',
+        }
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net'}):
+            cfg = sent_imap_config()
+            self.assertEqual((cfg.host, cfg.port, cfg.user, cfg.password, cfg.folder),
+                             ('imap.gmx.net', 993, APPLY_FROM, 'pw', ''))
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.com'}):
+            self.assertEqual(sent_imap_config().host, 'imap.gmx.com')
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net', 'RADIUS_APPLY_SAVE_SENT': '0'}):
+            self.assertIsNone(sent_imap_config())
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'smtp.fictional-mailbox.invalid'}):
+            self.assertIsNone(sent_imap_config())
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'smtp.gmail.com',
+                                     'RADIUS_APPLY_IMAP_HOST': 'imap.gmail.com'}):
+            self.assertIsNone(sent_imap_config())
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'smtp.gmail.com',
+                                     'RADIUS_APPLY_IMAP_HOST': 'imap.gmail.com', 'RADIUS_APPLY_SAVE_SENT': '1'}):
+            self.assertEqual(sent_imap_config().host, 'imap.gmail.com')
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net',
+                                     'RADIUS_APPLY_IMAP_SENT_FOLDER': 'Gesendet'}):
+            self.assertEqual(sent_imap_config().folder, 'Gesendet')
+
+    def test_select_sent_folder_handles_special_use_and_gmx_names(self):
+        gmx_de = [
+            b'(\\HasNoChildren) "/" INBOX',
+            b'(\\HasNoChildren \\Drafts) "/" Entw&APw-rfe',
+            b'(\\HasNoChildren \\Sent) "/" Gesendet',
+            b'(\\HasNoChildren \\Trash) "/" Gel&APY-scht',
+        ]
+        self.assertEqual(select_sent_folder(gmx_de), 'Gesendet')
+        self.assertEqual(select_sent_folder([
+            b'(\\Noselect \\HasChildren) "/" "[Gmail]"',
+            b'(\\HasNoChildren \\Sent) "/" "[Gmail]/Sent Mail"',
+        ]), '[Gmail]/Sent Mail')
+        self.assertEqual(select_sent_folder([
+            (b'(\\HasNoChildren \\Sent) "/" {8}', b'Gesendet'),
+        ]), 'Gesendet')
+        self.assertEqual(select_sent_folder([
+            b'(\\HasNoChildren) "." "INBOX"',
+            b'(\\HasNoChildren) "." "INBOX.Sent"',
+        ]), 'INBOX.Sent')
+        self.assertIsNone(select_sent_folder([
+            b'(\\HasNoChildren) "/" INBOX',
+            b'(\\Noselect \\Sent) "/" Ghost',
+        ]))
+
+    def test_append_sent_email_detects_gmx_sent_folder_and_appends_with_seen_flag(self):
+        class FakeSentImap:
+            def __init__(self, folders, *, append_result=('OK', [b'APPEND completed']), login_error=None):
+                self.folders = folders
+                self.append_result = append_result
+                self.login_error = login_error
+                self.calls = []
+
+            def login(self, user, password):
+                self.calls.append(('LOGIN', user))
+                if self.login_error:
+                    raise self.login_error
+                return 'OK', [b'ok']
+
+            def list(self, directory='', pattern='*'):
+                self.calls.append(('LIST', directory, pattern))
+                return 'OK', self.folders
+
+            def append(self, mailbox, flags, date_time, message):
+                self.calls.append(('APPEND', mailbox, flags, date_time, message))
+                return self.append_result
+
+            def logout(self):
+                self.calls.append(('LOGOUT',))
+                return 'BYE', [b'bye']
+
+        raw = b'From: a@gmx.de\r\nTo: jobs@kestrel-werke.de\r\nSubject: Bewerbung\r\n\r\nHallo\r\n'
+        sent_at = datetime(2026, 12, 11, 14, 30, 0, tzinfo=timezone.utc)
+        imap = FakeSentImap([b'(\\HasNoChildren) "/" INBOX', b'(\\HasNoChildren \\Sent) "/" Gesendet'])
+        cfg = ImapConfig('imap.gmx.net', 993, APPLY_FROM, 'pw', '')
+        folder = append_sent_email(cfg, raw, sent_at=sent_at, connect=lambda _cfg: imap)
+        self.assertEqual(folder, 'Gesendet')
+        self.assertEqual([call[0] for call in imap.calls], ['LOGIN', 'LIST', 'APPEND', 'LOGOUT'])
+        append_call = imap.calls[2]
+        self.assertEqual((append_call[1], append_call[2], append_call[4]), ('"Gesendet"', '(\\Seen)', raw))
+        self.assertEqual(append_call[3], '"11-Dec-2026 14:30:00 +0000"')
+
+        # Explicit non-ASCII folder skips LIST and uses RFC 3501 modified UTF-7.
+        imap_explicit = FakeSentImap([])
+        explicit_cfg = ImapConfig('imap.gmx.net', 993, APPLY_FROM, 'pw', 'Envoyés')
+        append_sent_email(explicit_cfg, raw, sent_at=sent_at, connect=lambda _cfg: imap_explicit)
+        self.assertEqual([call[0] for call in imap_explicit.calls], ['LOGIN', 'APPEND', 'LOGOUT'])
+        self.assertEqual(imap_explicit.calls[1][1], '"Envoy&AOk-s"')
+
+        # TRYCREATE maps to folder_missing without exposing server text.
+        imap_missing = FakeSentImap([], append_result=('NO', [b'[TRYCREATE] secret server text']))
+        with self.assertRaises(ImapPollError) as ctx:
+            append_sent_email(ImapConfig('imap.gmx.net', 993, APPLY_FROM, 'pw', 'Nope'), raw,
+                              connect=lambda _cfg: imap_missing)
+        self.assertEqual(ctx.exception.category, 'folder_missing')
+
+        # Auth error maps to auth_failed without exposing server text.
+        imap_auth = FakeSentImap([], login_error=imaplib.IMAP4.error('secret auth text'))
+        with self.assertRaises(ImapPollError) as ctx:
+            append_sent_email(cfg, raw, connect=lambda _cfg: imap_auth)
+        self.assertEqual(ctx.exception.category, 'auth_failed')
 
 
 # --- PostgreSQL ---------------------------------------------------------------------------------
