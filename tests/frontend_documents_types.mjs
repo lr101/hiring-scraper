@@ -161,8 +161,15 @@ assert.throws(() => parseCvDocument(groupedCv), DocumentValidationError)
 const parsedLetter = parseLetterDocument(makeSampleLetter())
 assert.equal(parsedLetter.format, 'radius-letter-v2')
 assert.equal(parsedLetter.page, 'letter')
+assert.equal(parsedLetter.email_body, undefined)
 assert.equal(isLetterDocument(parsedLetter), true)
 assert.equal(isCvDocument(parsedLetter), false)
+
+const letterWithEmail = makeSampleLetter()
+letterWithEmail.email_body = 'Excited about the role.\n\nMy CV and cover letter are attached.'
+assert.equal(parseLetterDocument(letterWithEmail).email_body, letterWithEmail.email_body)
+letterWithEmail.email_body = 'a'.repeat(2001)
+assert.throws(() => parseLetterDocument(letterWithEmail), DocumentValidationError)
 
 assert.equal(parseApplicationDocument(makeSampleCv()).format, 'radius-cv-v2')
 assert.equal(parseApplicationDocument(makeSampleLetter()).format, 'radius-letter-v2')

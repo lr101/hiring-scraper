@@ -52,9 +52,14 @@ ReviewSources = Annotated[dict[SourceId, Annotated[str, Field(max_length=13000)]
 SingleLineStr = Annotated[str, Field(max_length=200)]
 
 
-def _no_newlines(value: str, field_name: str) -> str:
+def _valid_unicode(value: str, field_name: str) -> str:
     if '\x00' in value or any(0xD800 <= ord(char) <= 0xDFFF for char in value):
         raise ValueError(f'{field_name} contains an invalid Unicode character.')
+    return value
+
+
+def _no_newlines(value: str, field_name: str) -> str:
+    _valid_unicode(value, field_name)
     if '\n' in value or '\r' in value:
         raise ValueError(f'{field_name} must not contain newline characters.')
     return value
@@ -274,11 +279,18 @@ class LetterDocument(BaseModel):
     paragraphs: list[Unit] = Field(default_factory=list, max_length=MAX_LETTER_PARAGRAPHS)
     closing: Unit
     signature: str = Field(default='', max_length=200)
+    email_body: str = Field(default='', max_length=2000)
 
     @field_validator('place_date', 'signature')
     @classmethod
     def _validate_single_line(cls, value: str) -> str:
         return _no_newlines(value, 'letter field')
+
+    @field_validator('email_body')
+    @classmethod
+    def _validate_email_body(cls, value: str) -> str:
+        _valid_unicode(value, 'email_body')
+        return value.replace('\r\n', '\n').replace('\r', '\n')
 
     @field_validator('recipient_lines')
     @classmethod

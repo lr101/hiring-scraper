@@ -29,7 +29,7 @@ _BENIGN_ACRONYMS = frozenset({
     'DE', 'EN', 'EU', 'US', 'UK', 'UN', 'CH', 'AT', 'FR', 'ES', 'JP', 'MX',
     'HR', 'IT', 'PR', 'VP', 'CEO', 'CTO', 'CFO', 'COO', 'PM', 'AM', 'DR',
     'NR', 'ST', 'STR', 'PLZ', 'TEL', 'FAX', 'GMBH', 'AG', 'KG', 'OHG', 'SE',
-    'INC', 'LLC', 'LTD', 'CO', 'CV', 'VS', 'IE', 'EG', 'ETC', 'CA', 'BZW',
+    'INC', 'LLC', 'LTD', 'CO', 'CV', 'PDF', 'VS', 'IE', 'EG', 'ETC', 'CA', 'BZW',
     'USW', 'GGF', 'VGL', 'OG', 'UG', 'II', 'III', 'IV', 'VI', 'VII', 'VIII',
     'ZAB', 'BS', 'MS', 'BA', 'MA', 'PHD', 'A1', 'A2', 'B1', 'B2', 'C1', 'C2',
     'EUR', 'USD', 'CHF', 'GBP',

@@ -1104,17 +1104,15 @@ def _header(value: Any, max_length: int | None = None) -> str:
     return collapsed[:max_length] if max_length else collapsed
 
 
-def _applicant_identity(profile: UserProfile | None) -> tuple[str, str]:
-    """(display name, phone) from profile application details, matching email composition."""
+def _applicant_name(profile: UserProfile | None) -> str:
+    """Display name from profile application details, matching email composition."""
     if profile is None:
-        return '', ''
+        return ''
     details = (profile.preferences or {}).get('application_details') or {}
     if not isinstance(details, dict):
         details = {}
     name = ' '.join(p.strip() for p in (details.get('first_name') or '', details.get('last_name') or '') if p.strip())
-    name = name or (profile.name or '').strip()
-    phone = str(details.get('phone') or '').strip()
-    return name, phone
+    return name or (profile.name or '').strip()
 
 
 def attachment_filename(kind: str, language: str, applicant_name: str) -> str:
@@ -1128,30 +1126,39 @@ def attachment_filename(kind: str, language: str, applicant_name: str) -> str:
 
 
 def compose_application_email_content(*, job_title: str, language: str, letter_body: dict | None,
-                                      applicant_name: str, applicant_phone: str) -> tuple[str, str]:
+                                      applicant_name: str) -> tuple[str, str]:
     """Deterministic (subject, plain-text body) shared by email sending and sent-application previews."""
     title = _header(job_title)
     german = language == 'de'
     subject = _header(f'Bewerbung als {title}' if german else f'Application: {title}', 200)
     body = letter_body if isinstance(letter_body, dict) else {}
     salutation = str((body.get('salutation') or {}).get('text') or '').strip() if isinstance(body.get('salutation'), dict) else ''
-    opening = next((str(p['text']).strip() for p in body.get('paragraphs') or []
-                    if isinstance(p, dict) and str(p.get('text') or '').strip()), '')
+    email_text = str(body.get('email_body') or '').strip()
     if german:
         greeting = salutation or 'Sehr geehrte Damen und Herren,'
-        summary = opening or f'hiermit bewerbe ich mich auf die Stelle als {title}.'
-        note, closing = 'Meinen Lebenslauf sowie mein Anschreiben finden Sie im Anhang.', 'Mit freundlichen Grüßen'
+        closing = 'Mit freundlichen Grüßen,'
+        fallback_body = (
+            f'Ihre Ausschreibung für die Stelle als {title} hat mich sehr angesprochen, '
+            'und ich bewerbe mich gerne um diese Position.\n\n'
+            'Meinen Lebenslauf und mein Anschreiben habe ich dieser E-Mail angehängt. '
+            'Ich freue mich auf Ihre Rückmeldung und ein persönliches Gespräch.'
+        )
     else:
         greeting = salutation or 'Dear Hiring Team,'
-        summary = opening or f'I am writing to apply for the {title} position.'
-        note, closing = 'Please find my CV and cover letter attached.', 'Kind regards'
-    signature = '\n'.join(part for part in (closing, applicant_name, applicant_phone) if part)
-    text_body = f'{greeting}\n\n{summary}\n\n{note}\n\n{signature}\n'
+        closing = 'Kind regards,'
+        fallback_body = (
+            f'I was very interested to see your opening for the {title} role and would love to apply.\n\n'
+            'I have attached my CV and cover letter for your review. '
+            'I look forward to hearing from you and learning more about the role.'
+        )
+    main_body = email_text or fallback_body
+    signature = '\n\n'.join(part for part in (closing, applicant_name) if part)
+    text_body = f'{greeting}\n\n{main_body}\n\n{signature}\n'
     return subject, text_body
 
 
 def build_application_email(*, from_address: str, to_address: str, job_title: str, language: str,
-                            letter_body: dict | None, applicant_name: str, applicant_phone: str,
+                            letter_body: dict | None, applicant_name: str,
                             files: dict[str, tuple[str, bytes]], message_id: str) -> EmailMessage:
     """Plain-text application email with the CV and cover letter PDFs attached."""
     clean_from, clean_to, clean_id = _header(from_address), _header(to_address), _header(message_id)
@@ -1159,7 +1166,7 @@ def build_application_email(*, from_address: str, to_address: str, job_title: st
         raise ValueError('From, To and Message-ID must be set.')
     subject, text_body = compose_application_email_content(
         job_title=job_title, language=language, letter_body=letter_body,
-        applicant_name=applicant_name, applicant_phone=applicant_phone,
+        applicant_name=applicant_name,
     )
     msg = EmailMessage()
     msg['From'] = clean_from
@@ -1188,7 +1195,7 @@ def _email_snapshot(message: EmailMessage, filenames: dict[str, str]) -> dict[st
 
 def _application_message(session: Session, row: AutoApplication, profile: UserProfile, job: Job,
                          from_address: str) -> EmailMessage:
-    name, phone = _applicant_identity(profile)
+    name = _applicant_name(profile)
     meta = row.documents or {}
     language = meta.get('language') or 'en'
     labels = {'cv': 'cv', 'letter': 'cover_letter'}
@@ -1204,7 +1211,7 @@ def _application_message(session: Session, row: AutoApplication, profile: UserPr
         files[key] = (attachment_filename(kind, language, name), bytes(render.pdf))
     return build_application_email(
         from_address=from_address, to_address=row.target, job_title=job.title, language=language,
-        letter_body=letter_body, applicant_name=name, applicant_phone=phone,
+        letter_body=letter_body, applicant_name=name,
         files=files, message_id=row.message_id or make_msgid(domain=from_address.rsplit('@', 1)[-1]),
     )
 
@@ -1420,7 +1427,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         try:
             message = _application_message(session, row, profile, job, from_address)
             raw_message = message.as_bytes(policy=email_policy.SMTP)
-            name, _phone = _applicant_identity(profile)
+            name = _applicant_name(profile)
             lang = (row.documents or {}).get('language') or 'en'
             snapshot = _email_snapshot(message, {
                 'cv': attachment_filename('cv', lang, name),
@@ -2304,7 +2311,7 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
     base = auto_application_json(row, notify_configured)
     profile = session.get(UserProfile, row.profile_id)
     job = row.job
-    name, phone = _applicant_identity(profile)
+    name = _applicant_name(profile)
     meta = row.documents if isinstance(row.documents, dict) else {}
     language = meta.get('language') if isinstance(meta.get('language'), str) and meta.get('language') else None
     effective_lang = language or 'en'
@@ -2391,7 +2398,6 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
                 language=effective_lang,
                 letter_body=letter_doc.body,
                 applicant_name=name,
-                applicant_phone=phone,
             )
             email_preview = {
                 'to': row.target,
@@ -2406,7 +2412,6 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
                 language=effective_lang,
                 letter_body=None,
                 applicant_name=name,
-                applicant_phone=phone,
             )
             email_preview = {
                 'to': row.target,
@@ -2471,7 +2476,7 @@ def get_auto_application_pdf(session: Session, ledger_id: int, kind: str) -> tup
         filename = _header(saved_name, 180)
     else:
         profile = session.get(UserProfile, row.profile_id)
-        name, _phone = _applicant_identity(profile)
+        name = _applicant_name(profile)
         language = meta.get('language') if isinstance(meta.get('language'), str) and meta.get('language') else 'en'
         filename = attachment_filename(kind, language, name)
     return bytes(render.pdf), filename

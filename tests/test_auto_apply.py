@@ -276,7 +276,7 @@ class ChannelTests(unittest.TestCase):
     def test_application_email_has_no_header_injection_and_attaches_both_pdfs(self):
         message = auto_apply.build_application_email(
             from_address=APPLY_FROM, to_address='jobs@kestrel-werke.de', job_title='PM\r\nBcc: x@kestrel-werke.de',
-            language='de', letter_body=_letter_doc(), applicant_name='Ada Example', applicant_phone='',
+            language='de', letter_body=_letter_doc(), applicant_name='Ada Example',
             files={'cv': ('Lebenslauf.pdf', b'%PDF-1'), 'cover_letter': ('Anschreiben.pdf', b'%PDF-2')},
             message_id='<m1@fictional-mailbox.invalid>',
         )
@@ -315,16 +315,36 @@ class ChannelTests(unittest.TestCase):
         en_letter = {
             **_letter_doc('en'),
             'salutation': {'id': 'salutation', 'text': 'Dear Hiring Team,'},
-            'paragraphs': [{'id': 'p1', 'text': 'I am excited to apply for this engineering role.'}],
+            'paragraphs': [{'id': 'p1', 'text': 'Kestrel Werke builds industrial systems for decades.'}],
+            'email_body': (
+                'I saw your opening for the Data Engineer role and would love to apply, '
+                'as building reliable data pipelines is the part of engineering I enjoy most.\n\n'
+                'I have attached my CV and cover letter and would be glad to connect.'
+            ),
         }
         subject, body = auto_apply.compose_application_email_content(
             job_title='Data Engineer', language='en', letter_body=en_letter,
-            applicant_name='Ada Müller', applicant_phone='+49 123',
+            applicant_name='Ada Müller',
         )
         self.assertEqual(subject, 'Application: Data Engineer')
         self.assertIn('Dear Hiring Team,', body)
-        self.assertIn('I am excited to apply for this engineering role.', body)
-        self.assertIn('Kind regards\nAda Müller\n+49 123', body)
+        self.assertIn('Data Engineer role', body)
+        self.assertIn('I have attached my CV and cover letter', body)
+        self.assertNotIn('Kestrel Werke builds industrial systems', body)
+        self.assertNotIn('Please find my CV and cover letter attached.', body)
+        self.assertTrue(body.endswith('Kind regards,\n\nAda Müller\n'))
+
+        # Without email_body, fallback is friendly and job-focused (never copies cover letter paragraph 1).
+        fallback_letter = {**_letter_doc('de'), 'paragraphs': [{'id': 'p1', 'text': 'Firma XYZ baut seit zehn Jahren Shops.'}]}
+        de_subject, de_body = auto_apply.compose_application_email_content(
+            job_title='Projektmanagerin', language='de', letter_body=fallback_letter,
+            applicant_name='Ada Müller',
+        )
+        self.assertEqual(de_subject, 'Bewerbung als Projektmanagerin')
+        self.assertIn('Projektmanagerin', de_body)
+        self.assertIn('Lebenslauf und mein Anschreiben', de_body)
+        self.assertNotIn('Firma XYZ baut seit zehn Jahren Shops.', de_body)
+        self.assertTrue(de_body.endswith('Mit freundlichen Grüßen,\n\nAda Müller\n'))
 
         cv_name = auto_apply.attachment_filename('cv', 'de', 'Ada Müller')
         letter_name = auto_apply.attachment_filename('letter', 'en', 'Ada Müller')
@@ -341,7 +361,7 @@ class ChannelTests(unittest.TestCase):
 
         msg = auto_apply.build_application_email(
             from_address=APPLY_FROM, to_address='jobs@kestrel-werke.de', job_title='Data Engineer',
-            language='en', letter_body=en_letter, applicant_name='Ada Müller', applicant_phone='+49 123',
+            language='en', letter_body=en_letter, applicant_name='Ada Müller',
             files={'cv': (cv_name, b'%PDF-1'), 'cover_letter': (letter_name, b'%PDF-2')},
             message_id='<m2@fictional-mailbox.invalid>',
         )
@@ -1513,8 +1533,8 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         self.assertEqual(detail['email']['source'], 'snapshot')
         self.assertEqual(detail['email']['subject'], 'Bewerbung als Produktmanager')
         self.assertIn('Sehr geehrte Damen und Herren,', detail['email']['body'])
-        self.assertIn('Mit freundlichen Grüßen', detail['email']['body'])
-        self.assertIn('Ada Example', detail['email']['body'])
+        self.assertIn('Mit freundlichen Grüßen,\n\nAda Example', detail['email']['body'])
+        self.assertNotIn('+49 000 0000000', detail['email']['body'])
         self.assertTrue(detail['email']['message_id'])
 
         docs_by_kind = {doc['kind']: doc for doc in detail['documents']}
@@ -1566,8 +1586,9 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         self.assertEqual(detail['email']['source'], 'reconstructed')
         self.assertEqual(detail['email']['to'], 'hr@retro-werke.de')
         self.assertEqual(detail['email']['subject'], 'Bewerbung als Produktmanager')
-        self.assertIn('Mit großem Interesse bewerbe ich mich auf die Stelle.', detail['email']['body'])
-        self.assertIn('+49 000 0000000', detail['email']['body'])
+        self.assertIn('Stelle als Produktmanager', detail['email']['body'])
+        self.assertIn('Lebenslauf und mein Anschreiben', detail['email']['body'])
+        self.assertNotIn('+49 000 0000000', detail['email']['body'])
         self.assertTrue(all(doc['pdf_available'] for doc in detail['documents']))
 
     def test_preview_includes_inbox_replies_and_handles_missing_pdf(self):

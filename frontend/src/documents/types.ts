@@ -145,6 +145,7 @@ export interface LetterDocument {
   paragraphs: Unit[]
   closing: Unit
   signature: string
+  email_body?: string
 }
 
 export type ApplicationDocument = CvDocument | LetterDocument
@@ -478,6 +479,7 @@ export function parseLetterDocument(value: unknown): LetterDocument {
     'paragraphs',
     'closing',
     'signature',
+    'email_body',
   ])
 
   const format = asLiteral(rec.format, 'format', [LETTER_FORMAT])
@@ -509,6 +511,10 @@ export function parseLetterDocument(value: unknown): LetterDocument {
   )
   const closing = parseUnit(rec.closing, 'closing', seenUnitIds)
   const signature = asString(rec.signature, 'signature', { noNewlines: true, maxLength: 200 })
+  const email_body =
+    rec.email_body === undefined
+      ? undefined
+      : asString(rec.email_body, 'email_body', { maxLength: 2000 })
 
   return {
     format,
@@ -524,6 +530,7 @@ export function parseLetterDocument(value: unknown): LetterDocument {
     paragraphs,
     closing,
     signature,
+    ...(email_body !== undefined && { email_body }),
   }
 }
 
