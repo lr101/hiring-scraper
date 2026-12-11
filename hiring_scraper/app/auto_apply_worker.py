@@ -101,8 +101,9 @@ def run_cycle(state: dict, *, session_factory=None, fetch_fn=None, smtp_connect=
         step('planning', lambda: auto_apply.plan_candidates_once(session_factory=factory))
         step('preparing', lambda: auto_apply.advance_preparing_once(session_factory=factory))
         if time.monotonic() >= state.get('next_send_at', 0.0):
-            outcome = step('send', lambda: auto_apply.send_next_ready_once(session_factory=factory,
-                                                                          smtp_connect=smtp_connect))
+            outcome = step('send', lambda: auto_apply.send_next_ready_once(
+                session_factory=factory, smtp_connect=smtp_connect, imap_connect=imap_connect,
+            ))
             if outcome in ('sent', 'dry_run_done', 'uncertain', 'needs_manual'):
                 pause = SEND_PAUSE_SECONDS if send_pause_seconds is None else send_pause_seconds
                 state['next_send_at'] = time.monotonic() + pause

@@ -1,13 +1,17 @@
-"""Database-free part of the inbox: read-only IMAP client, email parser and rule-based classifier.
+"""Database-free part of the inbox: read-only IMAP client, Sent-folder append, email parser and classifier.
 
 * IMAP credentials come only from ``RADIUS_APPLY_IMAP_*`` (user and password default to the SMTP
   values) and are never stored, logged or returned. Errors are kept only as fixed categories.
-* Strictly read-only: ``EXAMINE`` and ``BODY.PEEK`` only; never STORE, EXPUNGE, MOVE, COPY or APPEND.
+* Inbox polling (``ImapMailbox``) is strictly read-only: ``EXAMINE`` and ``BODY.PEEK`` only; never
+  STORE, EXPUNGE, MOVE, COPY or APPEND.
+* Outgoing sent-mail saving (``append_sent_email``) only uses ``LIST`` (when auto-detecting the
+  Sent folder) and ``APPEND`` with ``\\Seen`` on the Sent folder after SMTP accepts a message.
 * Attachments and returned messages are never read as body text; the snippet is at most 600 characters
   of the authored body.
 """
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from email import policy
@@ -39,6 +43,35 @@ _IMAP_MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 _MESSAGE_ID_RE = re.compile(r'<[^<>\s@]+@[^<>\s@]+>')
 _MSGID_TOKEN_RE = re.compile(r'<[^<>\s]+>')
 _SIZE_RE = re.compile(rb'RFC822\.SIZE\s+(\d+)', re.I)
+_LIST_ENTRY_RE = re.compile(r'^\(([^)]*)\)\s+(?:"((?:\\.|[^"\\])*)"|NIL)\s+(.*)$', re.I | re.S)
+_GMX_IMAP_HOSTS = {
+    'mail.gmx.net': 'imap.gmx.net',
+    'smtp.gmx.net': 'imap.gmx.net',
+    'mail.gmx.de': 'imap.gmx.net',
+    'smtp.gmx.de': 'imap.gmx.net',
+    'mail.gmx.com': 'imap.gmx.com',
+    'smtp.gmx.com': 'imap.gmx.com',
+}
+# Providers whose SMTP servers already store a copy in Sent automatically.
+_AUTO_SAVING_SMTP_HOSTS = frozenset({
+    'smtp.gmail.com',
+    'smtp.googlemail.com',
+    'smtp.office365.com',
+    'smtp-mail.outlook.com',
+    'smtp.live.com',
+})
+_SENT_FOLDER_NAMES = (
+    'gesendet',
+    'sent',
+    'sent mail',
+    'sent items',
+    'sent messages',
+    'gesendete objekte',
+    'gesendete elemente',
+    'gesendete nachrichten',
+    'enviados',
+    'elementos enviados',
+)
 
 
 # --- Configuration -----------------------------------------------------------------
@@ -88,6 +121,51 @@ def imap_config() -> ImapConfig | None:
         return None
     folder = ' '.join((os.environ.get('RADIUS_APPLY_IMAP_FOLDER') or 'INBOX').split())[:255] or 'INBOX'
     return ImapConfig(host, port if 1 <= port <= 65535 else 993, user, password, folder)
+
+
+def _parse_optional_bool(raw: str | None) -> bool | None:
+    value = (raw or '').strip().lower()
+    if not value:
+        return None
+    if value in ('1', 'true', 'yes', 'on'):
+        return True
+    if value in ('0', 'false', 'no', 'off'):
+        return False
+    return None
+
+
+def sent_imap_config() -> ImapConfig | None:
+    """IMAP config for copying sent application emails to the Sent folder (folder == '' means auto-detect).
+
+    Uses ``RADIUS_APPLY_IMAP_HOST`` when set, or infers GMX's IMAP server (``imap.gmx.net`` /
+    ``imap.gmx.com``) from GMX SMTP hosts. Set ``RADIUS_APPLY_SAVE_SENT=0`` to disable, or ``1``
+    to force saving even for providers whose SMTP already keeps a copy.
+    """
+    save_flag = _parse_optional_bool(os.environ.get('RADIUS_APPLY_SAVE_SENT'))
+    if save_flag is False:
+        return None
+    explicit_folder = ' '.join((os.environ.get('RADIUS_APPLY_IMAP_SENT_FOLDER') or '').split())[:255]
+    smtp_host = (os.environ.get('RADIUS_APPLY_SMTP_HOST') or '').strip().lower()
+    imap_host = (os.environ.get('RADIUS_APPLY_IMAP_HOST') or '').strip()
+    if imap_host:
+        if save_flag is None and not explicit_folder and smtp_host in _AUTO_SAVING_SMTP_HOSTS:
+            return None
+        try:
+            port = int((os.environ.get('RADIUS_APPLY_IMAP_PORT') or '993').strip())
+        except ValueError:
+            port = 993
+    elif smtp_host in _GMX_IMAP_HOSTS:
+        imap_host = _GMX_IMAP_HOSTS[smtp_host]
+        port = 993
+    else:
+        return None
+    user = ((os.environ.get('RADIUS_APPLY_IMAP_USER') or '').strip()
+            or (os.environ.get('RADIUS_APPLY_SMTP_USER') or '').strip())
+    password = (_read_secret('RADIUS_APPLY_IMAP_PASSWORD', 'RADIUS_APPLY_IMAP_PASSWORD_FILE')
+                or _read_secret('RADIUS_APPLY_SMTP_PASSWORD', 'RADIUS_APPLY_SMTP_PASSWORD_FILE'))
+    if not user or not password:
+        return None
+    return ImapConfig(imap_host, port if 1 <= port <= 65535 else 993, user, password, explicit_folder)
 
 
 def imap_account_id(cfg: ImapConfig) -> str:
@@ -152,6 +230,130 @@ def _uid_list(data: list) -> list[int]:
 
 def _since(day: date) -> str:
     return f'{day.day:02d}-{_IMAP_MONTHS[day.month - 1]}-{day.year}'
+
+
+def _quote_imap_mailbox(folder: str) -> str:
+    return '"' + folder.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def _encode_imap_utf7(value: str) -> str:
+    """Encode a Unicode mailbox name into RFC 3501 modified UTF-7."""
+    out: list[str] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        if not buf:
+            return
+        raw = ''.join(buf).encode('utf-16-be')
+        b64 = base64.b64encode(raw).decode('ascii').rstrip('=').replace('/', ',')
+        out.append(f'&{b64}-')
+        buf.clear()
+
+    for ch in value:
+        code = ord(ch)
+        if 0x20 <= code <= 0x7E:
+            flush()
+            out.append('&-' if ch == '&' else ch)
+        else:
+            buf.append(ch)
+    flush()
+    return ''.join(out)
+
+
+def _unescape_imap_quoted(value: str) -> str:
+    return re.sub(r'\\(.)', r'\1', value)
+
+
+def _parse_list_entry(item: Any) -> tuple[frozenset[str], str, str] | None:
+    """Parse one IMAP LIST entry into ``(lowercase_flags, delimiter, mailbox_name)``, or None if unselectable."""
+    if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[0], bytes) and isinstance(item[1], bytes):
+        prefix = item[0].decode('ascii', 'replace')
+        match = _LIST_ENTRY_RE.match(prefix)
+        if match is None:
+            return None
+        name = item[1].decode('ascii', 'replace')
+    elif isinstance(item, (bytes, str)):
+        line = item.decode('ascii', 'replace') if isinstance(item, bytes) else item
+        match = _LIST_ENTRY_RE.match(line.strip())
+        if match is None:
+            return None
+        raw_name = match.group(3).strip()
+        if len(raw_name) >= 2 and raw_name[0] == '"' and raw_name[-1] == '"':
+            name = _unescape_imap_quoted(raw_name[1:-1])
+        else:
+            name = raw_name
+    else:
+        return None
+    flags = frozenset(flag.lower() for flag in match.group(1).split())
+    if not name or '\\noselect' in flags or '\\nonexistent' in flags:
+        return None
+    delimiter = _unescape_imap_quoted(match.group(2)) if match.group(2) is not None else ''
+    return flags, delimiter, name
+
+
+def select_sent_folder(list_data: list[Any]) -> str | None:
+    """Pick the Sent mailbox from IMAP LIST entries: RFC 6154 ``\\Sent`` first, then common folder names."""
+    entries = [parsed for item in list_data if (parsed := _parse_list_entry(item)) is not None]
+    for flags, _delimiter, name in entries:
+        if '\\sent' in flags:
+            return name
+    for candidate in _SENT_FOLDER_NAMES:
+        for _flags, _delimiter, name in entries:
+            if name.casefold() == candidate:
+                return name
+    for candidate in _SENT_FOLDER_NAMES:
+        for _flags, delimiter, name in entries:
+            leaf = name.rsplit(delimiter, 1)[-1] if delimiter and delimiter in name else name
+            if leaf.casefold() == candidate:
+                return name
+    return None
+
+
+def append_sent_email(
+    cfg: ImapConfig,
+    raw_message: bytes,
+    *,
+    sent_at: datetime | None = None,
+    connect: Callable[[ImapConfig], Any] | None = None,
+) -> str:
+    """Save a copy of a sent RFC 5322 email into the mailbox's Sent folder via IMAP ``APPEND``.
+
+    Returns the mailbox name appended to. Raises ``ImapPollError`` with a fixed category on failure
+    (never exposes server text or credentials).
+    """
+    try:
+        conn = (connect or default_imap_connect)(cfg)
+    except Exception as error:  # noqa: BLE001
+        raise ImapPollError(classify_imap_error(error, 'connect')) from None
+    try:
+        try:
+            _ok(conn.login(cfg.user, cfg.password), 'auth_failed')
+        except Exception as error:  # noqa: BLE001
+            raise ImapPollError(classify_imap_error(error, 'auth')) from None
+        if cfg.folder:
+            folder = cfg.folder if cfg.folder.isascii() else _encode_imap_utf7(cfg.folder)
+        else:
+            try:
+                listed = _ok(conn.list('', '*'), 'protocol_error')
+            except Exception as error:  # noqa: BLE001
+                raise ImapPollError(classify_imap_error(error)) from None
+            folder = select_sent_folder(listed)
+            if not folder:
+                raise ImapPollError('folder_missing')
+        dt = sent_at or datetime.now(timezone.utc)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        internal_date = imaplib.Time2Internaldate(dt)
+        try:
+            typ, data = conn.append(_quote_imap_mailbox(folder), '(\\Seen)', internal_date, raw_message)
+        except Exception as error:  # noqa: BLE001
+            raise ImapPollError(classify_imap_error(error)) from None
+        if typ != 'OK':
+            joined = b' '.join(part for part in (data or []) if isinstance(part, bytes))
+            raise ImapPollError('folder_missing' if b'TRYCREATE' in joined.upper() else 'protocol_error')
+        return folder
+    finally:
+        _logout(conn)
 
 
 class ImapMailbox:

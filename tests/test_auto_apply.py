@@ -88,6 +88,9 @@ SMTP_ENV = {
     'RADIUS_APPLY_FROM': APPLY_FROM,
     'RADIUS_APPLY_ADDRESS_ALIASES': '',
     'RADIUS_AUTO_APPLY_NOTIFY_TO': '',
+    'RADIUS_APPLY_IMAP_HOST': '',
+    'RADIUS_APPLY_IMAP_SENT_FOLDER': '',
+    'RADIUS_APPLY_SAVE_SENT': '',
 }
 LIVE_ENV = {**SMTP_ENV, 'RADIUS_AUTO_APPLY_LIVE': '1'}
 GATE_OFF_ENV = {**SMTP_ENV, 'RADIUS_AUTO_APPLY_LIVE': ''}
@@ -282,6 +285,7 @@ class ChannelTests(unittest.TestCase):
         )
         parsed = email.message_from_bytes(message.as_bytes(policy=policy.SMTP), policy=policy.default)
         self.assertIsNone(parsed['Bcc'])
+        self.assertIsNotNone(parsed['Date'])
         self.assertEqual(parsed['Subject'], 'Bewerbung als PM Bcc: x@kestrel-werke.de')
         self.assertEqual([part.get_filename() for part in parsed.iter_attachments()],
                          ['Lebenslauf.pdf', 'Anschreiben.pdf'])
@@ -308,6 +312,94 @@ class ChannelTests(unittest.TestCase):
 
     def test_interactive_apply_tools_keep_the_manual_submission_boundary(self):
         self.assertNotIn('submit_application', [tool['name'] for tool in apply_mcp.TOOLS])
+
+    def test_sent_copy_status_and_best_effort_helper(self):
+        base = {
+            **SMTP_ENV,
+            'RADIUS_APPLY_SMTP_USER': APPLY_FROM,
+            'RADIUS_APPLY_SMTP_PASSWORD': 'not-a-real-password',
+        }
+        with patch.dict(os.environ, base):
+            self.assertEqual(auto_apply.sent_copy_status(), {'configured': False, 'folder': None})
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net'}):
+            self.assertEqual(auto_apply.sent_copy_status(), {'configured': True, 'folder': None})
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net',
+                                     'RADIUS_APPLY_IMAP_SENT_FOLDER': 'Gesendet'}):
+            self.assertEqual(auto_apply.sent_copy_status(), {'configured': True, 'folder': 'Gesendet'})
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net', 'RADIUS_APPLY_SAVE_SENT': '0'}):
+            self.assertEqual(auto_apply.sent_copy_status(), {'configured': False, 'folder': None})
+
+        class FakeRow:
+            log: list[dict[str, Any]] = []
+
+        class FakeSession:
+            def __init__(self, row):
+                self._row = row
+
+            def scalar(self, _stmt):
+                return self._row
+
+        class FakeCtx:
+            def __init__(self, row):
+                self._row = row
+
+            def __enter__(self):
+                return FakeSession(self._row)
+
+            def __exit__(self, *exc):
+                return False
+
+        class FakeFactory:
+            def __init__(self, row):
+                self._row = row
+
+            def begin(self):
+                return FakeCtx(self._row)
+
+        class FakeGmxImap:
+            def __init__(self, *, fail_login: bool = False):
+                self.fail_login = fail_login
+                self.appended: list[tuple[str, str, str, bytes]] = []
+
+            def login(self, _user, _password):
+                if self.fail_login:
+                    raise TimeoutError('secret host timeout')
+                return 'OK', [b'ok']
+
+            def list(self, _directory='', _pattern='*'):
+                return 'OK', [b'(\\HasNoChildren) "/" INBOX', b'(\\HasNoChildren \\Sent) "/" Gesendet']
+
+            def append(self, mailbox, flags, date_time, raw):
+                self.appended.append((mailbox, flags, date_time, raw))
+                return 'OK', [b'APPEND completed']
+
+            def logout(self):
+                return 'BYE', [b'bye']
+
+        row = FakeRow()
+        row.log = []
+        imap_ok = FakeGmxImap()
+        raw = b'From: applicant@fictional-mailbox.invalid\r\nTo: jobs@kestrel-werke.de\r\n\r\nHi\r\n'
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net'}):
+            folder = auto_apply._save_sent_email_copy(
+                FakeFactory(row), 42, raw, sent_at=utcnow(), imap_connect=lambda _cfg: imap_ok,
+            )
+        self.assertEqual(folder, 'Gesendet')
+        self.assertEqual(len(imap_ok.appended), 1)
+        self.assertEqual((imap_ok.appended[0][0], imap_ok.appended[0][1], imap_ok.appended[0][3]),
+                         ('"Gesendet"', '(\\Seen)', raw))
+        self.assertTrue(any('Saved a copy to Sent folder (Gesendet).' in entry['text'] for entry in row.log))
+
+        row_fail = FakeRow()
+        row_fail.log = []
+        with patch.dict(os.environ, {**base, 'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net'}):
+            folder = auto_apply._save_sent_email_copy(
+                FakeFactory(row_fail), 43, raw, sent_at=utcnow(),
+                imap_connect=lambda _cfg: FakeGmxImap(fail_login=True),
+            )
+        self.assertIsNone(folder)
+        self.assertTrue(any('imap:timeout' in entry['text'] for entry in row_fail.log))
+        self.assertFalse(any('secret host timeout' in entry['text'] for entry in row_fail.log))
 
     def test_email_preview_helpers_match_sent_email_and_sanitize_headers(self):
         from hiring_scraper.app.auto_apply_api import _content_disposition
@@ -552,9 +644,11 @@ class AutoApplyPostgresTestCase(unittest.TestCase):
         self.assertEqual((row.state, row.channel, row.mode), ('ready', 'email', 'live'), row.log)
         return row.id, job_id
 
-    def _send(self, ledger_id: int, smtp: FakeSmtp, env: dict | None = None) -> str:
+    def _send(self, ledger_id: int, smtp: FakeSmtp, env: dict | None = None, *, imap_connect=None) -> str:
         with patch.dict(os.environ, env or LIVE_ENV):
-            return auto_apply.execute_email_application(ledger_id, session_factory=self.factory, smtp_connect=smtp)
+            return auto_apply.execute_email_application(
+                ledger_id, session_factory=self.factory, smtp_connect=smtp, imap_connect=imap_connect,
+            )
 
     def _client(self) -> TestClient:
         def override_session():
@@ -837,6 +931,69 @@ class EmailSendTests(AutoApplyPostgresTestCase):
             momentum = session.scalar(select(func.count()).select_from(ApplicationMomentumEvent).where(
                 ApplicationMomentumEvent.job_id == job_id, ApplicationMomentumEvent.event_type == 'applied'))
         self.assertEqual((stage, momentum), ('automated_application', 1))
+
+    def test_sent_email_is_appended_to_gmx_sent_folder_after_smtp_data(self):
+        ledger_id, _job_id = self._ready_live_row('gmxsend', email_to='jobs@gmxsend-werke.de')
+        seen_cfg: list[Any] = []
+        appended: list[tuple[str, str, bytes]] = []
+
+        class FakeGmxImap:
+            def login(self, _user, _password):
+                return 'OK', [b'ok']
+
+            def list(self, _directory='', _pattern='*'):
+                return 'OK', [b'(\\HasNoChildren) "/" INBOX', b'(\\HasNoChildren \\Sent) "/" Gesendet']
+
+            def append(self, mailbox, flags, _date_time, raw):
+                appended.append((mailbox, flags, raw))
+                return 'OK', [b'APPEND completed']
+
+            def logout(self):
+                return 'BYE', [b'bye']
+
+        def imap_connect(cfg):
+            seen_cfg.append(cfg)
+            return FakeGmxImap()
+
+        gmx_env = {
+            **LIVE_ENV,
+            'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net',
+            'RADIUS_APPLY_SMTP_USER': APPLY_FROM,
+            'RADIUS_APPLY_SMTP_PASSWORD': 'not-a-real-password',
+        }
+        smtp = FakeSmtp()
+        self.assertEqual(self._send(ledger_id, smtp, gmx_env, imap_connect=imap_connect), 'sent')
+        self.assertEqual(len(seen_cfg), 1)
+        self.assertEqual((seen_cfg[0].host, seen_cfg[0].port, seen_cfg[0].user), ('imap.gmx.net', 993, APPLY_FROM))
+        self.assertEqual(len(appended), 1)
+        mailbox, flags, raw = appended[0]
+        self.assertEqual((mailbox, flags), ('"Gesendet"', '(\\Seen)'))
+        self.assertEqual(raw, smtp.messages[0])
+        parsed = email.message_from_bytes(raw, policy=policy.default)
+        self.assertIsNotNone(parsed['Date'])
+        self.assertEqual(parsed['To'], 'jobs@gmxsend-werke.de')
+        row = self._row(ledger_id)
+        self.assertEqual(row.state, 'sent')
+        self.assertTrue(any('Saved a copy to Sent folder (Gesendet).' in entry['text'] for entry in row.log))
+
+    def test_imap_append_failure_never_reverts_a_sent_email(self):
+        ledger_id, job_id = self._ready_live_row('gmxfail', email_to='jobs@gmxfail-werke.de')
+        gmx_env = {
+            **LIVE_ENV,
+            'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net',
+            'RADIUS_APPLY_SMTP_USER': APPLY_FROM,
+            'RADIUS_APPLY_SMTP_PASSWORD': 'not-a-real-password',
+        }
+
+        def failing_imap(_cfg):
+            raise TimeoutError('secret host timeout')
+
+        self.assertEqual(self._send(ledger_id, FakeSmtp(), gmx_env, imap_connect=failing_imap), 'sent')
+        row = self._row(ledger_id)
+        self.assertEqual(row.state, 'sent')
+        self.assertTrue(any('imap:timeout' in entry['text'] for entry in row.log))
+        self.assertFalse(any('secret host timeout' in entry['text'] for entry in row.log))
+        self.assertIn(job_id, [receipt.job_id for receipt in self._receipts()])
 
     def test_a_sent_job_is_never_sent_again(self):
         ledger_id, job_id = self._ready_live_row()
@@ -1473,11 +1630,17 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
         self.assertEqual(response.headers['cache-control'], 'no-store')
         body = response.json()
         self.assertEqual(body['smtp'], {'configured': True})
+        self.assertEqual(body['sent_copy'], {'configured': False, 'folder': None})
         self.assertEqual(body['notify'], {'configured': True, 'recipient_configured': True,
                                           'recipient_owned': True, 'last_sent_at': None})
         self.assertEqual(body['settings']['digest_interval_hours'], 12)
         for secret in (APPLY_FROM, 'secret-user', 'SECRET_PW_123', 'smtp.fictional-mailbox.invalid'):
             self.assertNotIn(secret, response.text)
+        with patch.dict(os.environ, {**env, 'RADIUS_APPLY_SMTP_HOST': 'mail.gmx.net'}):
+            gmx_response = self._client().get('/api/v1/auto-apply')
+        self.assertEqual(gmx_response.json()['sent_copy'], {'configured': True, 'folder': None})
+        for secret in (APPLY_FROM, 'secret-user', 'SECRET_PW_123', 'mail.gmx.net', 'imap.gmx.net'):
+            self.assertNotIn(secret, gmx_response.text)
         self.assertEqual(body['settings']['mode'], 'dry_run')
         self.assertFalse(body['settings']['enabled'])
 
