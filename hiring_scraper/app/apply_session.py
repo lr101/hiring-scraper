@@ -791,7 +791,7 @@ class ApplySession:
                 mcp_command=self.agent_mcp_command(),
                 on_event=self._agent_event, timeout=AGENT_SECONDS, cancelled=self._closing.is_set,
                 started=lambda process: setattr(self, '_agent_process', process),
-                model=os.environ.get('RADIUS_APPLY_MODEL') or None)
+                model=os.environ.get('RADIUS_APPLY_MODEL') or codex_runtime.selected_model() or None)
             if self.state == 'filling' and not getattr(self, '_finished', False):
                 # The turn ended without `finish` (e.g. the tools could not start). Never
                 # present an unfinished run as ready for review.

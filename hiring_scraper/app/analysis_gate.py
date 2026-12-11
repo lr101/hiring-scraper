@@ -368,7 +368,11 @@ def feedback_score_points(adjustment: float) -> float:
 def load_feedback_centroids(session, profile_ids: Iterable[int] | None = None, *,
                             max_examples: int = FEEDBACK_MAX_EXAMPLES) -> dict[int, FeedbackCentroids]:
     """Per-profile feedback centroids from Journey decisions joined to current job embeddings.
-    Auto-created rows still in ``new`` carry no decision and never match the feedback statuses."""
+
+    Auto-created ``new`` rows and untouched ``automated_application`` rows are excluded before
+    ranking so auto-apply's own mid-band selections never skew the applicant's taste centroid.
+    Employer-confirmed ``interview``/``accepted`` rows and user-progressed rows remain included.
+    """
     ranked = (
         select(
             JobApplication.profile_id.label('profile_id'),
@@ -383,7 +387,10 @@ def load_feedback_centroids(session, profile_ids: Iterable[int] | None = None, *
             SemanticSearchDocument.entity_id == JobApplication.job_id,
             SemanticSearchDocument.model_revision == EMBEDDING_MODEL_KEY,
         ))
-        .where(JobApplication.status.in_(FEEDBACK_STATUSES))
+        .where(
+            JobApplication.status.in_(FEEDBACK_STATUSES),
+            not_(and_(JobApplication.auto_created.is_(True), JobApplication.status == 'automated_application')),
+        )
     )
     if profile_ids is not None:
         ranked = ranked.where(JobApplication.profile_id.in_(list(profile_ids)))

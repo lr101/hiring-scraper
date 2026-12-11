@@ -75,6 +75,15 @@ class RenderResult:
     telemetry: dict = field(default_factory=dict)
 
 
+AUTO_APPLY_STRICT_CHECKS = frozenset({
+    'page_count',
+    'overflow',
+    'reading_order',
+    'entry_pagination',
+    'pdfium_control_chars',
+})
+
+
 def export_verified(checks: list[dict]) -> bool:
     """Require readable text and applicant details.
 
@@ -84,6 +93,39 @@ def export_verified(checks: list[dict]) -> bool:
     required = {'text_extractable', 'glyphs', 'special_characters', 'name_present', 'contacts_present'}
     passed = {check['code'] for check in checks if check.get('status') == 'passed'}
     return required <= passed
+
+
+def auto_apply_pdf_issues(kind: str, pages: int | None, checks: list[dict] | None) -> list[str]:
+    """Return blocking PDF quality issues for autonomous sending (empty when safe to send).
+
+    Unlike manual downloads, auto-apply enforces page budgets, layout/pagination integrity,
+    and PDFium control-character checks whenever those checks are present on the render.
+    """
+    check_list = list(checks or [])
+    issues: list[str] = []
+    label = 'CV' if kind == 'cv' else 'Cover letter'
+    if not export_verified(check_list):
+        issues.append(f'{label} PDF failed core readability checks.')
+    limit = PAGE_LIMITS.get(kind)
+    page_exceeded = bool(limit is not None and pages is not None and pages > limit)
+    if page_exceeded:
+        issues.append(f'{label} PDF has {pages} pages (limit {limit}).')
+    for check in check_list:
+        if not isinstance(check, dict):
+            continue
+        code = check.get('code')
+        if code not in AUTO_APPLY_STRICT_CHECKS or check.get('status') == 'passed':
+            continue
+        if code == 'page_count' and page_exceeded:
+            continue
+        detail = ' '.join(str(check.get('detail') or '').split())
+        issues.append(f'{label} PDF check {code} failed' + (f' ({detail})' if detail else '.'))
+    return issues
+
+
+def auto_apply_verified(kind: str, pages: int | None, checks: list[dict] | None) -> bool:
+    """True when a rendered PDF meets the stricter quality bar required for autonomous sending."""
+    return not auto_apply_pdf_issues(kind, pages, checks)
 
 
 def _dist() -> Path:

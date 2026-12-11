@@ -23,17 +23,28 @@ LOG = logging.getLogger(__name__)
 RETRY_SECONDS = 3600
 
 
-def document_language(posting, variants):
-    """Follow the same posting-language heuristic as the preparation page."""
+def detect_posting_language(posting, *, allow_default: bool = True) -> str | None:
+    """Detect whether a posting expects German or English without falling back to stored CV variants.
+
+    When ``allow_default`` is False, sparse or tied postings return ``None`` instead of guessing.
+    """
     text = posting or ''
     if re.search(r'(?:apply|application|cv|resume|cover letter)[^.\n]{0,90}\bin (?:german|deutsch)\b|bewerbung[^.\n]{0,90}auf deutsch', text, re.I):
-        language = 'de'
-    elif re.search(r'(?:apply|application|cv|resume|cover letter)[^.\n]{0,90}\bin english\b|bewerbung[^.\n]{0,90}auf englisch', text, re.I):
-        language = 'en'
-    else:
-        german = re.findall(r'(?<!\w)(?:wir|suchen|einen|eine|für|und|sie|ihre|aufgaben|kenntnisse|bewerbung|unser)(?!\w)', text, re.I)
-        english = re.findall(r'(?<!\w)(?:we|are|looking|for|and|you|your|the|experience|application|our)(?!\w)', text, re.I)
-        language = 'de' if len(german) > len(english) else 'en'
+        return 'de'
+    if re.search(r'(?:apply|application|cv|resume|cover letter)[^.\n]{0,90}\bin english\b|bewerbung[^.\n]{0,90}auf englisch', text, re.I):
+        return 'en'
+    german = re.findall(r'(?<!\w)(?:wir|suchen|einen|eine|für|und|sie|ihre|aufgaben|kenntnisse|bewerbung|unser)(?!\w)', text, re.I)
+    english = re.findall(r'(?<!\w)(?:we|are|looking|for|and|you|your|the|experience|application|our)(?!\w)', text, re.I)
+    if len(german) > len(english):
+        return 'de'
+    if len(english) > len(german):
+        return 'en'
+    return 'en' if allow_default else None
+
+
+def document_language(posting, variants):
+    """Follow the same posting-language heuristic as the preparation page."""
+    language = detect_posting_language(posting, allow_default=True) or 'en'
     if variants and language not in variants:
         return 'de' if 'de' in variants else 'en'
     return language
@@ -103,7 +114,9 @@ def prepare_once():
                     job = session.get(Job, row.job_id)
                     if not job:
                         continue
-                    language = document_language(job.description or job.title, profile.cv.variants or {})
+                    language = detect_posting_language(job.description or job.title, allow_default=False)
+                    if not language:
+                        continue
                     try:
                         if _queue_structured(session, profile, job, language, current):
                             return True

@@ -18,7 +18,7 @@ from hiring_scraper.auto_apply_sheet import sheet_csv_url
 
 router = APIRouter(prefix='/api/v1/auto-apply', tags=['Auto-apply'])
 
-LedgerState = Literal['queued', 'preparing', 'ready', 'sending', 'sent',
+LedgerState = Literal['queued', 'preparing', 'awaiting_approval', 'ready', 'sending', 'sent',
                       'dry_run_done', 'needs_manual', 'failed', 'skipped', 'uncertain']
 
 
@@ -31,6 +31,7 @@ class AutoApplySettingsUpdate(BaseModel):
     manual_score: int | None = Field(default=None, ge=0, le=100)
     daily_limit: int | None = Field(default=None, ge=1, le=25)
     form_automation: bool | None = None
+    require_approval: bool | None = None
     digest_interval_hours: int | None = Field(default=None, ge=1, le=168)
     channels: list[Literal['email', 'form']] | None = None
     sheet_url: str | None = Field(default=None, max_length=2000)
@@ -57,6 +58,7 @@ def _status_payload(session: Session) -> dict[str, Any]:
     return {
         'settings': auto_apply.settings_json(settings),
         'live_allowed': auto_apply.live_mode_allowed(),
+        'circuit_breaker': auto_apply.circuit_breaker_status_json(settings),
         'smtp': auto_apply.smtp_status(),
         'sent_copy': auto_apply.sent_copy_status(),
         'notify': auto_apply.notify_status(session),
@@ -199,6 +201,34 @@ def get_auto_application_pdf(
             'Content-Disposition': _content_disposition(filename, download=download),
         },
     )
+
+
+@router.post('/resume')
+def resume_auto_apply(response: Response, session: Session = Depends(get_session)) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    auto_apply.resume_auto_apply(session)
+    session.commit()
+    return _status_payload(session)
+
+
+@router.get('/scorecard')
+def get_auto_apply_scorecard(
+    response: Response,
+    days: Annotated[int, Query(ge=7, le=365)] = 30,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    return auto_apply.auto_apply_scorecard(session, days=days)
+
+
+@router.post('/applications/{ledger_id}/approve')
+def approve_auto_application(ledger_id: int, response: Response,
+                             session: Session = Depends(get_session)) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    row = auto_apply.approve_auto_application(session, ledger_id)
+    session.commit()
+    loaded = session.scalars(_ledger_query().where(AutoApplication.id == row.id)).unique().one()
+    return auto_apply.auto_application_json(loaded, auto_apply.notify_status(session)['configured'])
 
 
 @router.post('/applications/{ledger_id}/resolve')

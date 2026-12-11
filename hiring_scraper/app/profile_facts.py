@@ -26,16 +26,16 @@ def cv_career_data(source):
     return career_facts_from_tex(source)
 
 
-def _cv_source(profile):
+def _cv_source(profile, language: str | None = None):
     cv = profile.cv
     if cv is None:
         return ''
     variants = cv.variants or {}
-    canonical = variants.get('en') or variants.get('de')
+    canonical = (variants.get(language) if language else None) or variants.get('en') or variants.get('de')
     return canonical.get('text', '') if canonical else cv.extracted_text
 
 
-def profile_data(profile_or_preferences):
+def profile_data(profile_or_preferences, *, language: str | None = None):
     """Project career facts, goals and relevant logistics from a profile or preference dict."""
     preferences = (profile_or_preferences.preferences if isinstance(profile_or_preferences, UserProfile)
                    else profile_or_preferences) or {}
@@ -64,7 +64,7 @@ def profile_data(profile_or_preferences):
         cv_levels = cv_language_fallback(profile_or_preferences.cv, preferences.get('language_levels'))
         if cv_levels:
             result['cv_language_levels'] = cv_levels
-        cv_facts = cv_career_data(_cv_source(profile_or_preferences))
+        cv_facts = cv_career_data(_cv_source(profile_or_preferences, language=language))
         if cv_facts:
             result['cv_career_facts'] = cv_facts
     return result

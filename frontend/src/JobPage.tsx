@@ -304,7 +304,7 @@ export default function JobPage({ job, profileId, onApplicationSaved }: {
           )}
         </div>
         <div className="job-sent-application-controls">
-          <a className="auto-apply-inbox-link" href="/settings#auto-apply">All auto-apply activity</a>
+          <a className="auto-apply-inbox-link" href="/auto-apply">All auto-apply activity</a>
           <button
             type="button"
             className="auto-apply-secondary-btn"

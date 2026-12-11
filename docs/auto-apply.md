@@ -2,8 +2,8 @@
 
 Auto-apply submits email and website applications for well-matching jobs, with a shared maximum
 of **25 live attempts per UTC day**. It is opt-in: it starts **disabled** and in **dry run**. Website
-automation has a separate opt-in for submission, account creation and required terms/privacy consent. Settings live
-under *Settings → Auto-apply*. Code: `app/auto_apply.py` (core), `app/auto_apply_api.py` (API),
+automation has a separate opt-in for submission, account creation and required terms/privacy consent. The workspace
+and settings live in the dedicated **Auto-apply** section (`/auto-apply`). Code: `app/auto_apply.py` (core), `app/auto_apply_api.py` (API),
 `app/auto_apply_worker.py` (service `auto-apply-worker`), `auto_apply_sheet.py` (sheet parsing).
 The read-only inbox is described in [auto-apply-inbox.md](auto-apply-inbox.md).
 
@@ -38,18 +38,32 @@ Each worker cycle (back to back while there is work, every 10 s when idle):
 1. **Sheet import** when due (also while auto-apply is off).
 2. **Inbox poll** when switched on and due (every 5 minutes).
 3. **Reconcile:** `sending` rows older than 45 minutes become `uncertain`.
-4. When enabled: **plan**, **prepare**, **submit** at most one email or website application (30 s pause after a submission),
-   and send a **batched update digest** when the digest interval (default 12 h) is due.
+4. When enabled: **plan**, **prepare**, **submit** at most one email or website application (in a dedicated
+   bounded sender thread so long website runs never stall sheet imports, inbox polling or digests; 30 s pause
+   after a submission), and send a **batched update digest** when the digest interval (default 12 h) is due.
 
 ### Eligibility
 
 `check_eligibility()` is the single rule set. The planner, the preparer and both pre-send
 re-checks call it. A job must be active, unexpired, not on LinkedIn, freshly scored
-(current `score_version`, no pending rematch) and inside the score band. It must also pass the
-duplicate and activity rules above. For live email it also needs a fresh sheet and room under
-the daily limit. Autonomous websites pass the same sheet and daily-limit checks. Live `sending`,
+(current `score_version`, no pending rematch), eligible (never `match_tier = 'unlikely'`,
+`eligible = false`, or unverified language/work-authorization gates) and inside the score band.
+It must also pass the duplicate and activity rules above. For live email it also needs a fresh sheet
+and room under the daily limit. Autonomous websites pass the same sheet and daily-limit checks. Live `sending`,
 `sent` and `uncertain` attempts across both channels consume the shared budget; the maximum and
 default daily limit is 25. Existing lower configured limits are preserved during upgrade.
+
+### Approval queue and circuit breaker
+
+* **Approval queue (`require_approval`):** Optional setting (default off). When enabled, prepared live
+  applications pause in `awaiting_approval` instead of sending immediately. Approving pins the exact
+  document versions, renders, and target (`POST /api/v1/auto-apply/applications/{id}/approve`) and moves
+  the row to `ready` for the worker to send through every normal live gate and receipt boundary.
+  Hand-edited documents are allowed only through explicit approval; any post-approval change invalidates
+  the approval back to `awaiting_approval`. Disabling `require_approval` never silently sends already-waiting rows.
+* **Circuit breaker:** Three consecutive live bounced emails or three consecutive live `uncertain`
+  submissions pause future live sends while keeping inbox polling, sheet imports and digests active.
+  Inspect the cause and call `POST /api/v1/auto-apply/resume` (or **Resume sending** in Settings) to continue.
 
 Reasons that clear by themselves (`daily_limit_reached`, `sheet_stale`, `smtp_not_configured`,
 stale matches, active company blocks) defer a row. Any other reason skips it.
@@ -70,10 +84,15 @@ stale matches, active company blocks) defer a row. Any other reason skips it.
 
 The planner walks the score band (highest first) with a rotating cursor and keeps at most five
 rows in flight per mode. Each planned row records its channel, target, vacancy key and company
-keys. Preparation queues the normal AI document preparation in the job's language, waits for both
-PDFs to render and verify, then moves email and opted-in website rows to `ready`; other form rows become `form_ready`.
-Hand-edited documents, or a missing base CV in that language, mean `needs_manual`. When ChatGPT is
-unavailable the row waits without using up an attempt.
+keys. Preparation queues the normal AI document preparation (`cv` → `letter` → `review`) in the job's
+unambiguous language, waits for `review` completion and both PDFs to pass strict readability, page-limit,
+and layout checks (with zero high-severity grounding findings or fallback drafts), then moves email and
+opted-in website rows to `awaiting_approval` (when `require_approval` is on) or `ready`; other form rows
+become `form_ready`. Missing base CVs in the posting's language, ambiguous languages, single-PDF email
+instructions, fallback drafts, or strict PDF/finding failures route to `needs_manual`. Hand-edited
+documents route to `needs_manual` unless `require_approval` is enabled (in which case they wait in
+`awaiting_approval` for explicit human sign-off). When ChatGPT is unavailable the row waits without using
+up an attempt.
 
 ### Sending an email (live)
 

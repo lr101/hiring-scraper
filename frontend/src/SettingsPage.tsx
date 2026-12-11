@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import AnalysisProgress, { MatchingStatusTile } from './AnalysisProgress'
-import AutoApplySettings from './AutoApplySettings'
 import SiteHeader from './SiteHeader'
 import { getThemePreference, setThemePreference } from './theme'
 import type { ThemePreference } from './theme'
@@ -19,7 +18,6 @@ const themeOptions: { value: ThemePreference; label: string }[] = [
 const sections = [
   { id: 'matching', label: 'Matching' },
   { id: 'applications', label: 'Applications' },
-  { id: 'auto-apply', label: 'Auto-apply' },
   { id: 'sources', label: 'Job sources' },
   { id: 'appearance', label: 'Appearance' },
 ]
@@ -328,6 +326,10 @@ export default function SettingsPage() {
   const [profilesFailed, setProfilesFailed] = useState(false)
 
   useEffect(() => {
+    if (window.location.hash === '#auto-apply') {
+      window.location.replace('/auto-apply')
+      return
+    }
     const controller = new AbortController()
     fetch(`${API}/api/v1/profiles`, { cache: 'no-store', signal: controller.signal })
       .then(response => { if (!response.ok) throw new Error(); return response.json() })
@@ -384,11 +386,9 @@ export default function SettingsPage() {
         <Row id="application-model-heading" title="Application model" help="Used for new preparations and revisions. Availability depends on your subscription.">
           <ApplicationModel onSaved={() => setModelRevision(value => value + 1)} />
         </Row>
-      </section>
-
-      <section className="settings-section" id="auto-apply" aria-labelledby="auto-apply-heading">
-        <h2 id="auto-apply-heading">Auto-apply</h2>
-        <AutoApplySettings />
+        <Row title="Auto-apply" help="Review prepared applications, triage employer replies and configure automatic sending.">
+          <a className="settings-action" href="/auto-apply">Open Auto-apply <Chevron /></a>
+        </Row>
       </section>
 
       <section className="settings-section" id="sources" aria-labelledby="sources-heading">

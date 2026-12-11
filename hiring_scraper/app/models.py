@@ -1055,6 +1055,10 @@ class AutoApplySettings(Base):
     manual_score: Mapped[int] = mapped_column(Integer, nullable=False, default=85, server_default=text('85'))
     daily_limit: Mapped[int] = mapped_column(Integer, nullable=False, default=25, server_default=text('25'))
     form_automation: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    require_approval: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    pause_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pause_resumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     digest_interval_hours: Mapped[int] = mapped_column(Integer, nullable=False, default=12, server_default=text('12'))
     digest_last_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     digest_last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -1114,7 +1118,7 @@ class AutoApplication(Base):
         CheckConstraint("channel IN ('email', 'form')", name='ck_auto_applications_channel'),
         CheckConstraint("mode IN ('dry_run', 'live')", name='ck_auto_applications_mode'),
         CheckConstraint(
-            "state IN ('queued', 'preparing', 'ready', 'sending', 'sent', "
+            "state IN ('queued', 'preparing', 'awaiting_approval', 'ready', 'sending', 'sent', "
             "'dry_run_done', 'needs_manual', 'failed', 'skipped', 'uncertain')",
             name='ck_auto_applications_state',
         ),
@@ -1127,7 +1131,7 @@ class AutoApplication(Base):
         Index(
             'ix_auto_applications_active_work',
             'state', 'next_attempt_at', 'id',
-            postgresql_where=text("state IN ('queued', 'preparing', 'ready', 'sending')"),
+            postgresql_where=text("state IN ('queued', 'preparing', 'awaiting_approval', 'ready', 'sending')"),
         ),
         Index('ix_auto_applications_profile_created', 'profile_id', text('created_at DESC'), text('id DESC')),
         Index('ix_auto_applications_company_keys', 'company_keys', postgresql_using='gin'),

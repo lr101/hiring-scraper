@@ -15,7 +15,7 @@ const inboxAlert = {
   reason: 'Interview invitation: Interview invitation',
 }
 assert.equal(focusInboxHref(inboxAlert, 3), '/jobs/7?profile_id=3&from=applications')
-assert.equal(focusInboxHref({ ...inboxAlert, job_id: null }, 3), '/settings#auto-apply')
+assert.equal(focusInboxHref({ ...inboxAlert, job_id: null }, 3), '/auto-apply#inbox')
 
 const focus = { items: [item], sent_today: 1, daily_target: 3, completed: false }
 assert.equal(focusHeadline(focus), '2 applications to finish today')
