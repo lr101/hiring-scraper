@@ -215,6 +215,8 @@ app sits behind an authenticating proxy.
 | `PUT /api/v1/auto-apply` | Update settings (409 for live without the gate). |
 | `POST /api/v1/auto-apply/sheet/import` | Import the sheet now. |
 | `GET /api/v1/auto-apply/applications` | Ledger, filterable by state. |
+| `GET /api/v1/auto-apply/applications/{id}` | Sent/prepared application preview (email, attachments, receipt, replies, log). |
+| `GET /api/v1/auto-apply/applications/{id}/documents/{kind}/pdf` | Exact pinned CV or cover-letter PDF (`inline`, or `attachment` with `?download=true`). |
 | `POST /api/v1/auto-apply/applications/{id}/resolve` | Resolve `uncertain`/`needs_manual`. |
 
 Status, settings and ledger responses send `Cache-Control: no-store`.

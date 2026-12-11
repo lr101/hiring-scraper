@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import AutoApplicationPreview from './AutoApplicationPreview'
 import AutoApplyInbox, { type InboxStatusData } from './AutoApplyInbox'
 import { SkeletonBlock, SkeletonLine } from './Skeleton'
 import { sheetImportMessage } from './sheetImport'
@@ -78,6 +79,9 @@ type AutoApplicationItem = {
   sent_at: string | null
   notified_at: string | null
   notification_status: NotificationStatus | null
+  message_id?: string | null
+  has_documents?: boolean
+  log?: Array<{ at: string; kind: string; text: string }>
 }
 
 const STATE_LABELS: Record<LedgerState, string> = {
@@ -189,6 +193,7 @@ export default function AutoApplySettings() {
   const [loadingList, setLoadingList] = useState(false)
   const [resolvingId, setResolvingId] = useState<number | null>(null)
   const [confirmNotSentId, setConfirmNotSentId] = useState<number | null>(null)
+  const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
   const statusAbortRef = useRef<AbortController | null>(null)
   const pageSize = 20
   const offset = page * pageSize
@@ -383,6 +388,15 @@ export default function AutoApplySettings() {
     } finally {
       setResolvingId(null)
     }
+  }
+
+  function togglePreview(id: number) {
+    setExpandedIds(prev => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
   }
 
   function toggleChannel(channel: Channel, checked: boolean) {
@@ -790,89 +804,130 @@ export default function AutoApplySettings() {
               (formReady || (needsAction && item.channel === 'form')) && isHttpUrl(item.target)
                 ? item.target.trim()
                 : null
+            const canPreview =
+              item.channel === 'email' ||
+              Boolean(item.has_documents) ||
+              item.state === 'sent' ||
+              item.state === 'dry_run_done' ||
+              item.state === 'uncertain' ||
+              item.state === 'failed' ||
+              (item.log?.length ?? 0) > 0
+            const isExpanded = expandedIds.has(item.id)
+            const previewLabel = item.channel === 'email'
+              ? item.state === 'sent'
+                ? 'View sent email'
+                : item.state === 'dry_run_done'
+                  ? 'Preview dry run'
+                  : 'Inspect email'
+              : item.state === 'sent'
+                ? 'View application'
+                : 'Inspect details'
             return (
-              <li key={item.id} className="auto-apply-item">
-                <div className="auto-apply-item-main">
-                  <div className="auto-apply-item-title">
-                    {item.job_id ? (
-                      <a href={`/jobs/${item.job_id}`}>{item.job_title || `Job #${item.job_id}`}</a>
-                    ) : (
-                      <strong>{item.job_title || 'Job no longer available'}</strong>
-                    )}
-                    {item.company_name && <span className="auto-apply-company">{item.company_name}</span>}
-                  </div>
-                  <div className="auto-apply-item-meta">
-                    <span className={`auto-apply-chip auto-apply-chip-${item.state}`}>
-                      {formatStateLabel(item)}
-                    </span>
-                    <span className="auto-apply-tag">{item.channel}</span>
-                    <span className="auto-apply-tag">{item.mode === 'live' ? 'live' : 'dry run'}</span>
-                    {notifyLabel && <span className="auto-apply-tag">{notifyLabel}</span>}
-                    <span className="auto-apply-time">{formatDate(item.sent_at || item.updated_at)}</span>
-                  </div>
-                  {(reason || applyLink) && (
-                    <p className="auto-apply-reason">
-                      {reason}
-                      {applyLink && (
-                        <>
-                          {reason ? ' ' : null}
-                          <a href={applyLink} target="_blank" rel="noopener noreferrer">
-                            Open apply link
-                          </a>
-                        </>
+              <li key={item.id} className={`auto-apply-item${isExpanded ? ' is-expanded' : ''}`}>
+                <div className="auto-apply-item-row">
+                  <div className="auto-apply-item-main">
+                    <div className="auto-apply-item-title">
+                      {item.job_id ? (
+                        <a href={`/jobs/${item.job_id}`}>{item.job_title || `Job #${item.job_id}`}</a>
+                      ) : (
+                        <strong>{item.job_title || 'Job no longer available'}</strong>
                       )}
-                    </p>
-                  )}
-                </div>
-                {needsAction && (
+                      {item.company_name && <span className="auto-apply-company">{item.company_name}</span>}
+                    </div>
+                    <div className="auto-apply-item-meta">
+                      <span className={`auto-apply-chip auto-apply-chip-${item.state}`}>
+                        {formatStateLabel(item)}
+                      </span>
+                      <span className="auto-apply-tag">{item.channel}</span>
+                      <span className="auto-apply-tag">{item.mode === 'live' ? 'live' : 'dry run'}</span>
+                      {item.channel === 'email' && item.target && (
+                        <span className="auto-apply-target">To: <code>{item.target}</code></span>
+                      )}
+                      {notifyLabel && <span className="auto-apply-tag">{notifyLabel}</span>}
+                      <span className="auto-apply-time">{formatDate(item.sent_at || item.updated_at)}</span>
+                    </div>
+                    {(reason || applyLink) && (
+                      <p className="auto-apply-reason">
+                        {reason}
+                        {applyLink && (
+                          <>
+                            {reason ? ' ' : null}
+                            <a href={applyLink} target="_blank" rel="noopener noreferrer">
+                              Open apply link
+                            </a>
+                          </>
+                        )}
+                      </p>
+                    )}
+                  </div>
                   <div className="auto-apply-item-actions">
-                    <button
-                      type="button"
-                      disabled={resolvingId === item.id}
-                      onClick={() => void handleResolve(item.id, 'sent')}
-                    >
-                      Mark as sent
-                    </button>
-                    {item.state === 'uncertain' || item.send_attempted ? (
-                      confirmNotSentId === item.id ? (
-                        <>
+                    {canPreview && (
+                      <button
+                        type="button"
+                        className="auto-apply-secondary-btn"
+                        aria-expanded={isExpanded}
+                        aria-controls={`auto-apply-preview-${item.id}`}
+                        onClick={() => togglePreview(item.id)}
+                      >
+                        {isExpanded ? 'Hide preview' : previewLabel}
+                      </button>
+                    )}
+                    {needsAction && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={resolvingId === item.id}
+                          onClick={() => void handleResolve(item.id, 'sent')}
+                        >
+                          Mark as sent
+                        </button>
+                        {item.state === 'uncertain' || item.send_attempted ? (
+                          confirmNotSentId === item.id ? (
+                            <>
+                              <button
+                                type="button"
+                                className="auto-apply-secondary-btn"
+                                disabled={resolvingId === item.id}
+                                onClick={() => void handleResolve(item.id, 'skipped', true)}
+                              >
+                                Confirm: didn&apos;t go out
+                              </button>
+                              <button
+                                type="button"
+                                className="text-button"
+                                disabled={resolvingId === item.id}
+                                onClick={() => setConfirmNotSentId(null)}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className="auto-apply-secondary-btn"
+                              disabled={resolvingId === item.id}
+                              onClick={() => setConfirmNotSentId(item.id)}
+                            >
+                              Didn&apos;t go out — allow again?
+                            </button>
+                          )
+                        ) : (
                           <button
                             type="button"
                             className="auto-apply-secondary-btn"
                             disabled={resolvingId === item.id}
-                            onClick={() => void handleResolve(item.id, 'skipped', true)}
+                            onClick={() => void handleResolve(item.id, 'skipped', false)}
                           >
-                            Confirm: didn&apos;t go out
+                            Skip
                           </button>
-                          <button
-                            type="button"
-                            className="text-button"
-                            disabled={resolvingId === item.id}
-                            onClick={() => setConfirmNotSentId(null)}
-                          >
-                            Cancel
-                          </button>
-                        </>
-                      ) : (
-                        <button
-                          type="button"
-                          className="auto-apply-secondary-btn"
-                          disabled={resolvingId === item.id}
-                          onClick={() => setConfirmNotSentId(item.id)}
-                        >
-                          Didn&apos;t go out — allow again?
-                        </button>
-                      )
-                    ) : (
-                      <button
-                        type="button"
-                        className="auto-apply-secondary-btn"
-                        disabled={resolvingId === item.id}
-                        onClick={() => void handleResolve(item.id, 'skipped', false)}
-                      >
-                        Skip
-                      </button>
+                        )}
+                      </>
                     )}
+                  </div>
+                </div>
+                {isExpanded && (
+                  <div id={`auto-apply-preview-${item.id}`} className="auto-apply-item-preview">
+                    <AutoApplicationPreview ledgerId={item.id} />
                   </div>
                 )}
               </li>

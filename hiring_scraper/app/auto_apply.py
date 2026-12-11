@@ -54,6 +54,8 @@ from hiring_scraper.app.job_search import profile_match_index_stale
 from hiring_scraper.app.match_compute import current_score_version
 from hiring_scraper.app.models import (
     ApplicationDocument,
+    ApplicationDocumentRender,
+    ApplicationEmail,
     ApplicationMomentumEvent,
     AutoApplication,
     AutoApplyNotification,
@@ -1102,21 +1104,35 @@ def _header(value: Any, max_length: int | None = None) -> str:
     return collapsed[:max_length] if max_length else collapsed
 
 
-def build_application_email(*, from_address: str, to_address: str, job_title: str, language: str,
-                            letter_body: dict | None, applicant_name: str, applicant_phone: str,
-                            files: dict[str, tuple[str, bytes]], message_id: str) -> EmailMessage:
-    """Plain-text application email with the CV and cover letter PDFs attached."""
-    clean_from, clean_to, clean_id = _header(from_address), _header(to_address), _header(message_id)
-    if not clean_from or not clean_to or not clean_id:
-        raise ValueError('From, To and Message-ID must be set.')
+def _applicant_identity(profile: UserProfile | None) -> tuple[str, str]:
+    """(display name, phone) from profile application details, matching email composition."""
+    if profile is None:
+        return '', ''
+    details = (profile.preferences or {}).get('application_details') or {}
+    if not isinstance(details, dict):
+        details = {}
+    name = ' '.join(p.strip() for p in (details.get('first_name') or '', details.get('last_name') or '') if p.strip())
+    name = name or (profile.name or '').strip()
+    phone = str(details.get('phone') or '').strip()
+    return name, phone
+
+
+def attachment_filename(kind: str, language: str, applicant_name: str) -> str:
+    """Attachment filename used for a prepared CV or cover letter PDF."""
+    if kind == 'cv':
+        label = 'Lebenslauf' if language == 'de' else 'CV'
+    else:
+        label = 'Anschreiben' if language == 'de' else 'Cover letter'
+    clean_name = _header(applicant_name, 120)
+    return _header(f'{label} - {clean_name}.pdf' if clean_name else f'{label}.pdf', 180) or f'{kind}.pdf'
+
+
+def compose_application_email_content(*, job_title: str, language: str, letter_body: dict | None,
+                                      applicant_name: str, applicant_phone: str) -> tuple[str, str]:
+    """Deterministic (subject, plain-text body) shared by email sending and sent-application previews."""
     title = _header(job_title)
     german = language == 'de'
-    msg = EmailMessage()
-    msg['From'] = clean_from
-    msg['Reply-To'] = clean_from
-    msg['To'] = clean_to
-    msg['Subject'] = _header(f'Bewerbung als {title}' if german else f'Application: {title}', 200)
-    msg['Message-ID'] = clean_id
+    subject = _header(f'Bewerbung als {title}' if german else f'Application: {title}', 200)
     body = letter_body if isinstance(letter_body, dict) else {}
     salutation = str((body.get('salutation') or {}).get('text') or '').strip() if isinstance(body.get('salutation'), dict) else ''
     opening = next((str(p['text']).strip() for p in body.get('paragraphs') or []
@@ -1130,7 +1146,28 @@ def build_application_email(*, from_address: str, to_address: str, job_title: st
         summary = opening or f'I am writing to apply for the {title} position.'
         note, closing = 'Please find my CV and cover letter attached.', 'Kind regards'
     signature = '\n'.join(part for part in (closing, applicant_name, applicant_phone) if part)
-    msg.set_content(f'{greeting}\n\n{summary}\n\n{note}\n\n{signature}\n', charset='utf-8')
+    text_body = f'{greeting}\n\n{summary}\n\n{note}\n\n{signature}\n'
+    return subject, text_body
+
+
+def build_application_email(*, from_address: str, to_address: str, job_title: str, language: str,
+                            letter_body: dict | None, applicant_name: str, applicant_phone: str,
+                            files: dict[str, tuple[str, bytes]], message_id: str) -> EmailMessage:
+    """Plain-text application email with the CV and cover letter PDFs attached."""
+    clean_from, clean_to, clean_id = _header(from_address), _header(to_address), _header(message_id)
+    if not clean_from or not clean_to or not clean_id:
+        raise ValueError('From, To and Message-ID must be set.')
+    subject, text_body = compose_application_email_content(
+        job_title=job_title, language=language, letter_body=letter_body,
+        applicant_name=applicant_name, applicant_phone=applicant_phone,
+    )
+    msg = EmailMessage()
+    msg['From'] = clean_from
+    msg['Reply-To'] = clean_from
+    msg['To'] = clean_to
+    msg['Subject'] = subject
+    msg['Message-ID'] = clean_id
+    msg.set_content(text_body, charset='utf-8')
     for key in ('cv', 'cover_letter'):
         if key in files:
             filename, pdf = files[key]
@@ -1138,28 +1175,36 @@ def build_application_email(*, from_address: str, to_address: str, job_title: st
     return msg
 
 
+def _email_snapshot(message: EmailMessage, filenames: dict[str, str]) -> dict[str, Any]:
+    """Snapshot of the sent/previewed email (never includes sender or SMTP env values)."""
+    text_part = message.get_body(preferencelist=('plain',))
+    body_text = text_part.get_content() if text_part is not None else ''
+    return {
+        'subject': str(message['Subject'] or ''),
+        'body': body_text,
+        'attachments': dict(filenames),
+    }
+
+
 def _application_message(session: Session, row: AutoApplication, profile: UserProfile, job: Job,
                          from_address: str) -> EmailMessage:
-    details = (profile.preferences or {}).get('application_details') or {}
-    name = ' '.join(p.strip() for p in (details.get('first_name') or '', details.get('last_name') or '') if p.strip())
-    name = name or (profile.name or '').strip()
+    name, phone = _applicant_identity(profile)
     meta = row.documents or {}
     language = meta.get('language') or 'en'
-    labels = {'cv': ('cv', 'Lebenslauf' if language == 'de' else 'CV'),
-              'letter': ('cover_letter', 'Anschreiben' if language == 'de' else 'Cover letter')}
+    labels = {'cv': 'cv', 'letter': 'cover_letter'}
     files: dict[str, tuple[str, bytes]] = {}
     letter_body = None
-    for kind, (key, label) in labels.items():
+    for kind, key in labels.items():
         info = meta.get(kind) or {}
         doc = documents.get_version(session, row.profile_id, row.job_id, kind, int(info['version']))
         render = documents.get_render(session, row.profile_id, row.job_id, kind, int(info['version']), str(info['template']))
         if doc is None or doc.origin != 'ai' or render is None or not application_pdf.export_verified(render.checks):
             raise RuntimeError(f'Prepared {kind} is unavailable.')
         letter_body = doc.body if kind == 'letter' else letter_body
-        files[key] = (f'{label} - {_header(name, 120)}.pdf' if name else f'{label}.pdf', bytes(render.pdf))
+        files[key] = (attachment_filename(kind, language, name), bytes(render.pdf))
     return build_application_email(
         from_address=from_address, to_address=row.target, job_title=job.title, language=language,
-        letter_body=letter_body, applicant_name=name, applicant_phone=str(details.get('phone') or '').strip(),
+        letter_body=letter_body, applicant_name=name, applicant_phone=phone,
         files=files, message_id=row.message_id or make_msgid(domain=from_address.rsplit('@', 1)[-1]),
     )
 
@@ -1375,6 +1420,12 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         try:
             message = _application_message(session, row, profile, job, from_address)
             raw_message = message.as_bytes(policy=email_policy.SMTP)
+            name, _phone = _applicant_identity(profile)
+            lang = (row.documents or {}).get('language') or 'en'
+            snapshot = _email_snapshot(message, {
+                'cv': attachment_filename('cv', lang, name),
+                'letter': attachment_filename('letter', lang, name),
+            })
         except Exception as error:  # noqa: BLE001
             row.state, row.reason, row.updated_at = 'failed', f'Email construction failed ({type(error).__name__})', now
             append_log(row, 'error', row.reason)
@@ -1382,6 +1433,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         if row.mode != 'live':
             row.state, row.updated_at = 'dry_run_done', now
             row.reason = f'Dry run: would send email to {row.target} ({message["Subject"]}).'
+            row.documents = {**(row.documents or {}), 'email_snapshot': snapshot}
             append_log(row, 'dry_run', row.reason)
             return 'dry_run_done'
         if cfg is None:
@@ -1437,6 +1489,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
                 AutoApplication.id == ledger_id, AutoApplication.claim_token == claim_token).with_for_update())
             if row is not None:
                 row.state, row.reason, row.claim_token, row.updated_at = 'uncertain', reason, None, utcnow()
+                row.documents = {**(row.documents or {}), 'email_snapshot': snapshot}
                 _reset_notification(row)
                 append_log(row, 'error', f'{reason}; check your sent mail before deciding.')
         return 'uncertain'
@@ -1450,6 +1503,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         now = utcnow()
         if row is not None:
             row.state, row.sent_at, row.reason, row.claim_token, row.updated_at = 'sent', now, None, None, now
+            row.documents = {**(row.documents or {}), 'email_snapshot': snapshot}
             _reset_notification(row)
             append_log(row, 'system', 'Email sent.')
         mark_job_applied_on_sent(session, profile_id, job_id, now)
@@ -2171,6 +2225,7 @@ def resolve_auto_application(session: Session, ledger_id: int, *, resolution: st
 
 def auto_application_json(row: AutoApplication, notify_configured: bool = False) -> dict[str, Any]:
     job = row.job
+    docs = row.documents if isinstance(row.documents, dict) else {}
     return {
         'id': row.id,
         'job_id': row.job_id,
@@ -2184,6 +2239,8 @@ def auto_application_json(row: AutoApplication, notify_configured: bool = False)
         'reason': row.reason,
         'attempts': int(row.attempts or 0),
         'next_attempt_at': row.next_attempt_at.isoformat() if row.next_attempt_at else None,
+        'message_id': row.message_id,
+        'has_documents': bool(isinstance(docs.get('cv'), dict) or isinstance(docs.get('letter'), dict)),
         'log': list(row.log or []),
         'created_at': row.created_at.isoformat(),
         'updated_at': row.updated_at.isoformat(),
@@ -2191,3 +2248,230 @@ def auto_application_json(row: AutoApplication, notify_configured: bool = False)
         'notified_at': row.notified_at.isoformat() if row.notified_at else None,
         'notification_status': notification_status(row, notify_configured),
     }
+
+
+def latest_auto_application_for_job(session: Session, profile_id: int, job: Job) -> AutoApplication | None:
+    """Most relevant non-skipped (or send-attempted) ledger row for a job's vacancy group."""
+    _canonical, job_ids, all_keys = vacancy_scope(session, job)
+    state_priority = case(
+        (AutoApplication.state == 'sent', 0),
+        (AutoApplication.state == 'uncertain', 1),
+        (AutoApplication.state == 'sending', 2),
+        (AutoApplication.state == 'needs_manual', 3),
+        (AutoApplication.state == 'ready', 4),
+        (AutoApplication.state == 'preparing', 5),
+        (AutoApplication.state == 'queued', 6),
+        (AutoApplication.state == 'failed', 7),
+        (AutoApplication.state == 'dry_run_done', 8),
+        else_=9,
+    )
+    mode_priority = case((AutoApplication.mode == 'live', 0), else_=1)
+    return session.scalars(
+        select(AutoApplication)
+        .options(
+            joinedload(AutoApplication.job).joinedload(Job.employer_company),
+            joinedload(AutoApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
+        )
+        .where(
+            AutoApplication.profile_id == profile_id,
+            or_(AutoApplication.job_id.in_(sorted(job_ids)), AutoApplication.vacancy_key.in_(sorted(all_keys))),
+            or_(AutoApplication.state != 'skipped', AutoApplication.send_attempted.is_(True)),
+        )
+        .order_by(mode_priority, state_priority, AutoApplication.created_at.desc(), AutoApplication.id.desc())
+        .limit(1)
+    ).unique().first()
+
+
+def _document_meta_entry(meta: dict[str, Any], kind: str) -> tuple[int, str] | None:
+    info = meta.get(kind)
+    if not isinstance(info, dict):
+        return None
+    version = info.get('version')
+    template = info.get('template')
+    if not isinstance(version, int) or version <= 0 or not isinstance(template, str) or not template:
+        return None
+    return version, template
+
+
+def auto_application_detail_json(session: Session, row: AutoApplication, notify_configured: bool = False) -> dict[str, Any]:
+    """Full inspection view of an auto-application: email preview, exact PDF attachments, receipt and replies.
+
+    Reconstructs the exact email retroactively from the pinned document version when no snapshot was stored.
+    Never exposes server environment addresses or SMTP credentials.
+    """
+    from hiring_scraper.app import auto_apply_inbox
+
+    base = auto_application_json(row, notify_configured)
+    profile = session.get(UserProfile, row.profile_id)
+    job = row.job
+    name, phone = _applicant_identity(profile)
+    meta = row.documents if isinstance(row.documents, dict) else {}
+    language = meta.get('language') if isinstance(meta.get('language'), str) and meta.get('language') else None
+    effective_lang = language or 'en'
+    snapshot = meta.get('email_snapshot') if isinstance(meta.get('email_snapshot'), dict) else None
+    snapshot_attachments = snapshot.get('attachments') if snapshot and isinstance(snapshot.get('attachments'), dict) else {}
+
+    receipt_recorded = session.scalar(
+        select(AutoApplySendReceipt.job_id)
+        .where(AutoApplySendReceipt.auto_application_id == row.id)
+        .limit(1)
+    ) is not None
+
+    letter_doc: ApplicationDocument | None = None
+    doc_items: list[dict[str, Any]] = []
+    for kind, label in (('cv', 'CV'), ('letter', 'Cover letter')):
+        pinned = _document_meta_entry(meta, kind)
+        filename = (snapshot_attachments.get(kind)
+                    if isinstance(snapshot_attachments.get(kind), str) and snapshot_attachments.get(kind)
+                    else attachment_filename(kind, effective_lang, name))
+        if pinned is None or row.job_id is None:
+            doc_items.append({
+                'kind': kind,
+                'label': label,
+                'filename': filename,
+                'version': None,
+                'template': None,
+                'available': False,
+                'pdf_available': False,
+                'pdf_verified': False,
+                'pages': None,
+                'size_bytes': None,
+                'pdf_url': None,
+                'download_url': None,
+            })
+            continue
+        version, template = pinned
+        doc = documents.get_version(session, row.profile_id, row.job_id, kind, version)
+        if kind == 'letter':
+            letter_doc = doc
+        render_row = session.execute(
+            select(
+                ApplicationDocumentRender.pages,
+                ApplicationDocumentRender.checks,
+                func.octet_length(ApplicationDocumentRender.pdf),
+            ).where(
+                ApplicationDocumentRender.profile_id == row.profile_id,
+                ApplicationDocumentRender.job_id == row.job_id,
+                ApplicationDocumentRender.kind == kind,
+                ApplicationDocumentRender.version == version,
+                ApplicationDocumentRender.template == template,
+            )
+        ).one_or_none()
+        pdf_available = render_row is not None
+        pdf_verified = bool(render_row is not None and application_pdf.export_verified(render_row[1]))
+        pdf_url = f'/api/v1/auto-apply/applications/{row.id}/documents/{kind}/pdf' if pdf_available else None
+        doc_items.append({
+            'kind': kind,
+            'label': label,
+            'filename': filename,
+            'version': version,
+            'template': template,
+            'available': doc is not None,
+            'pdf_available': pdf_available,
+            'pdf_verified': pdf_verified,
+            'pages': int(render_row[0]) if render_row is not None else None,
+            'size_bytes': int(render_row[2]) if render_row is not None and render_row[2] is not None else None,
+            'pdf_url': pdf_url,
+            'download_url': f'{pdf_url}?download=true' if pdf_url else None,
+        })
+
+    email_preview: dict[str, Any] | None = None
+    if row.channel == 'email':
+        if snapshot is not None and isinstance(snapshot.get('subject'), str) and isinstance(snapshot.get('body'), str):
+            email_preview = {
+                'to': row.target,
+                'subject': snapshot['subject'],
+                'body': snapshot['body'],
+                'message_id': row.message_id,
+                'source': 'snapshot',
+            }
+        elif job is not None and letter_doc is not None:
+            subject, body_text = compose_application_email_content(
+                job_title=job.title,
+                language=effective_lang,
+                letter_body=letter_doc.body,
+                applicant_name=name,
+                applicant_phone=phone,
+            )
+            email_preview = {
+                'to': row.target,
+                'subject': subject,
+                'body': body_text,
+                'message_id': row.message_id,
+                'source': 'reconstructed',
+            }
+        elif job is not None:
+            subject, body_text = compose_application_email_content(
+                job_title=job.title,
+                language=effective_lang,
+                letter_body=None,
+                applicant_name=name,
+                applicant_phone=phone,
+            )
+            email_preview = {
+                'to': row.target,
+                'subject': subject,
+                'body': body_text,
+                'message_id': row.message_id,
+                'source': 'fallback',
+            }
+        else:
+            email_preview = {
+                'to': row.target,
+                'subject': None,
+                'body': None,
+                'message_id': row.message_id,
+                'source': 'unavailable',
+            }
+
+    reply_filters = [ApplicationEmail.auto_application_id == row.id]
+    if row.job_id is not None:
+        reply_filters.append(ApplicationEmail.job_id == row.job_id)
+    replies = session.scalars(
+        select(ApplicationEmail)
+        .options(
+            joinedload(ApplicationEmail.job).joinedload(Job.employer_company),
+            joinedload(ApplicationEmail.job).joinedload(Job.feed).joinedload(JobFeed.company),
+        )
+        .where(or_(*reply_filters))
+        .order_by(ApplicationEmail.received_at.desc(), ApplicationEmail.id.desc())
+        .limit(20)
+    ).unique().all()
+
+    return {
+        **base,
+        'profile_id': row.profile_id,
+        'planned_score': int(row.planned_score) if row.planned_score is not None else None,
+        'sending_started_at': row.sending_started_at.isoformat() if row.sending_started_at else None,
+        'receipt_recorded': receipt_recorded,
+        'language': language,
+        'email': email_preview,
+        'documents': doc_items,
+        'replies': [auto_apply_inbox.application_email_json(email) for email in replies],
+    }
+
+
+def get_auto_application_pdf(session: Session, ledger_id: int, kind: str) -> tuple[bytes, str]:
+    """Return ``(pdf_bytes, filename)`` for the exact document version pinned by an auto-application."""
+    row = session.get(AutoApplication, ledger_id)
+    if row is None:
+        raise HTTPException(404, 'Auto-apply record not found.')
+    meta = row.documents if isinstance(row.documents, dict) else {}
+    pinned = _document_meta_entry(meta, kind)
+    if pinned is None or row.job_id is None:
+        raise HTTPException(404, 'No prepared PDF is recorded for this application.')
+    version, template = pinned
+    render = documents.get_render(session, row.profile_id, row.job_id, kind, version, template)
+    if render is None:
+        raise HTTPException(404, 'The exact PDF attached to this application is no longer stored.')
+    snapshot = meta.get('email_snapshot') if isinstance(meta.get('email_snapshot'), dict) else None
+    snapshot_attachments = snapshot.get('attachments') if snapshot and isinstance(snapshot.get('attachments'), dict) else {}
+    saved_name = snapshot_attachments.get(kind)
+    if isinstance(saved_name, str) and saved_name.strip():
+        filename = _header(saved_name, 180)
+    else:
+        profile = session.get(UserProfile, row.profile_id)
+        name, _phone = _applicant_identity(profile)
+        language = meta.get('language') if isinstance(meta.get('language'), str) and meta.get('language') else 'en'
+        filename = attachment_filename(kind, language, name)
+    return bytes(render.pdf), filename

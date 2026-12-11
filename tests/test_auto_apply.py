@@ -40,6 +40,7 @@ from hiring_scraper.app.match_compute import current_score_version
 from hiring_scraper.app.models import (
     ApplicationDocument,
     ApplicationDocumentRender,
+    ApplicationEmail,
     ApplicationMomentumEvent,
     ApplicationRenderTask,
     AutoApplication,
@@ -307,6 +308,48 @@ class ChannelTests(unittest.TestCase):
 
     def test_interactive_apply_tools_keep_the_manual_submission_boundary(self):
         self.assertNotIn('submit_application', [tool['name'] for tool in apply_mcp.TOOLS])
+
+    def test_email_preview_helpers_match_sent_email_and_sanitize_headers(self):
+        from hiring_scraper.app.auto_apply_api import _content_disposition
+
+        en_letter = {
+            **_letter_doc('en'),
+            'salutation': {'id': 'salutation', 'text': 'Dear Hiring Team,'},
+            'paragraphs': [{'id': 'p1', 'text': 'I am excited to apply for this engineering role.'}],
+        }
+        subject, body = auto_apply.compose_application_email_content(
+            job_title='Data Engineer', language='en', letter_body=en_letter,
+            applicant_name='Ada Müller', applicant_phone='+49 123',
+        )
+        self.assertEqual(subject, 'Application: Data Engineer')
+        self.assertIn('Dear Hiring Team,', body)
+        self.assertIn('I am excited to apply for this engineering role.', body)
+        self.assertIn('Kind regards\nAda Müller\n+49 123', body)
+
+        cv_name = auto_apply.attachment_filename('cv', 'de', 'Ada Müller')
+        letter_name = auto_apply.attachment_filename('letter', 'en', 'Ada Müller')
+        self.assertEqual(cv_name, 'Lebenslauf - Ada Müller.pdf')
+        self.assertEqual(letter_name, 'Cover letter - Ada Müller.pdf')
+
+        inline_cd = _content_disposition(cv_name, download=False)
+        self.assertTrue(inline_cd.startswith('inline; filename="Lebenslauf - Ada M_ller.pdf"; filename*=UTF-8\'\''))
+        self.assertIn('M%C3%BCller.pdf', inline_cd)
+        attach_cd = _content_disposition('CV - "Bad"\r\nName', download=True)
+        self.assertNotIn('\r', attach_cd)
+        self.assertNotIn('\n', attach_cd)
+        self.assertTrue(attach_cd.startswith('attachment; filename="'))
+
+        msg = auto_apply.build_application_email(
+            from_address=APPLY_FROM, to_address='jobs@kestrel-werke.de', job_title='Data Engineer',
+            language='en', letter_body=en_letter, applicant_name='Ada Müller', applicant_phone='+49 123',
+            files={'cv': (cv_name, b'%PDF-1'), 'cover_letter': (letter_name, b'%PDF-2')},
+            message_id='<m2@fictional-mailbox.invalid>',
+        )
+        snap = auto_apply._email_snapshot(msg, {'cv': cv_name, 'letter': letter_name})
+        self.assertEqual(snap['subject'], subject)
+        self.assertEqual(snap['body'], body)
+        self.assertEqual(snap['attachments'], {'cv': cv_name, 'letter': letter_name})
+        self.assertNotIn(APPLY_FROM, str(snap))
 
 
 class PreparationRenderRetryTests(unittest.TestCase):
@@ -1443,6 +1486,129 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
         with patch.object(auto_apply, 'plan_candidates_once', side_effect=RuntimeError('boom')), \
                 patch.dict(os.environ, GATE_OFF_ENV):
             self.assertTrue(auto_apply_worker.run_cycle({}, session_factory=self.factory))
+
+
+class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
+    def test_sent_email_preview_pdf_and_job_detail_integration(self):
+        ledger_id, job_id = self._ready_live_row('preview-sent', email_to='jobs@kestrel-werke.de')
+        smtp = FakeSmtp()
+        self.assertEqual(self._send(ledger_id, smtp), 'sent')
+
+        fixture_pw = f'test-fixture-value-{ledger_id}'
+        env = {**LIVE_ENV, 'RADIUS_APPLY_SMTP_USER': 'fixture-user', 'RADIUS_APPLY_SMTP_PASSWORD': fixture_pw}
+        client = self._client()
+        with patch.dict(os.environ, env):
+            detail_res = client.get(f'/api/v1/auto-apply/applications/{ledger_id}')
+        self.assertEqual(detail_res.status_code, 200)
+        self.assertEqual(detail_res.headers['cache-control'], 'no-store')
+        for secret in (APPLY_FROM, 'fixture-user', fixture_pw, 'smtp.fictional-mailbox.invalid'):
+            self.assertNotIn(secret, detail_res.text)
+
+        detail = detail_res.json()
+        self.assertEqual(detail['state'], 'sent')
+        self.assertTrue(detail['receipt_recorded'])
+        self.assertTrue(detail['has_documents'])
+        self.assertEqual(detail['language'], 'de')
+        self.assertEqual(detail['email']['to'], 'jobs@kestrel-werke.de')
+        self.assertEqual(detail['email']['source'], 'snapshot')
+        self.assertEqual(detail['email']['subject'], 'Bewerbung als Produktmanager')
+        self.assertIn('Sehr geehrte Damen und Herren,', detail['email']['body'])
+        self.assertIn('Mit freundlichen Grüßen', detail['email']['body'])
+        self.assertIn('Ada Example', detail['email']['body'])
+        self.assertTrue(detail['email']['message_id'])
+
+        docs_by_kind = {doc['kind']: doc for doc in detail['documents']}
+        self.assertEqual(set(docs_by_kind), {'cv', 'letter'})
+        self.assertEqual(docs_by_kind['cv']['filename'], 'Lebenslauf - Ada Example.pdf')
+        self.assertEqual(docs_by_kind['letter']['filename'], 'Anschreiben - Ada Example.pdf')
+        for kind in ('cv', 'letter'):
+            self.assertTrue(docs_by_kind[kind]['pdf_available'])
+            self.assertTrue(docs_by_kind[kind]['pdf_verified'])
+            self.assertEqual(docs_by_kind[kind]['pages'], 1)
+            self.assertEqual(docs_by_kind[kind]['size_bytes'], len(b'%PDF-1.4 fake'))
+
+        inline_pdf = client.get(docs_by_kind['cv']['pdf_url'])
+        self.assertEqual(inline_pdf.status_code, 200)
+        self.assertEqual(inline_pdf.headers['content-type'], 'application/pdf')
+        self.assertEqual(inline_pdf.headers['cache-control'], 'no-store')
+        self.assertEqual(inline_pdf.headers['x-content-type-options'], 'nosniff')
+        self.assertTrue(inline_pdf.headers['content-disposition'].startswith('inline;'))
+        self.assertEqual(inline_pdf.content, b'%PDF-1.4 fake')
+
+        download_pdf = client.get(docs_by_kind['letter']['download_url'])
+        self.assertEqual(download_pdf.status_code, 200)
+        self.assertTrue(download_pdf.headers['content-disposition'].startswith('attachment;'))
+        self.assertIn('Anschreiben - Ada Example.pdf', download_pdf.headers['content-disposition'])
+        self.assertEqual(download_pdf.content, b'%PDF-1.4 fake')
+
+        job_res = client.get(f'/api/v1/jobs/{job_id}', params={'profile_id': self.profile_id, 'include_analysis': False})
+        self.assertEqual(job_res.status_code, 200)
+        job_auto = job_res.json()['auto_application']
+        self.assertIsNotNone(job_auto)
+        self.assertEqual(job_auto['id'], ledger_id)
+        self.assertEqual(job_auto['state'], 'sent')
+        self.assertEqual(job_auto['channel'], 'email')
+        self.assertEqual(job_auto['target'], 'jobs@kestrel-werke.de')
+
+    def test_preview_reconstructs_existing_sent_email_without_snapshot(self):
+        ledger_id, _job_id = self._ready_live_row('retro-sent', email_to='hr@retro-werke.de')
+        self.assertEqual(self._send(ledger_id, FakeSmtp()), 'sent')
+
+        # Simulate a sent row created before email_snapshot was persisted.
+        with self.factory.begin() as session:
+            row = session.get(AutoApplication, ledger_id)
+            docs = dict(row.documents or {})
+            docs.pop('email_snapshot', None)
+            row.documents = docs
+
+        client = self._client()
+        detail = client.get(f'/api/v1/auto-apply/applications/{ledger_id}').json()
+        self.assertEqual(detail['email']['source'], 'reconstructed')
+        self.assertEqual(detail['email']['to'], 'hr@retro-werke.de')
+        self.assertEqual(detail['email']['subject'], 'Bewerbung als Produktmanager')
+        self.assertIn('Mit großem Interesse bewerbe ich mich auf die Stelle.', detail['email']['body'])
+        self.assertIn('+49 000 0000000', detail['email']['body'])
+        self.assertTrue(all(doc['pdf_available'] for doc in detail['documents']))
+
+    def test_preview_includes_inbox_replies_and_handles_missing_pdf(self):
+        ledger_id, job_id = self._ready_live_row('reply-sent', email_to='jobs@reply-werke.de')
+        self.assertEqual(self._send(ledger_id, FakeSmtp()), 'sent')
+
+        with self.factory.begin() as session:
+            session.add(ApplicationEmail(
+                account_id='acc-1',
+                folder='INBOX',
+                uidvalidity=1,
+                uid=10,
+                message_id='<reply-1@reply-werke.de>',
+                from_address='jobs@reply-werke.de',
+                subject='Re: Bewerbung als Produktmanager',
+                received_at=utcnow(),
+                snippet='Vielen Dank für Ihre Bewerbung. Wir melden uns in Kürze.',
+                kind='acknowledgement',
+                job_id=job_id,
+                auto_application_id=ledger_id,
+                state='info',
+            ))
+            session.query(ApplicationDocumentRender).filter(
+                ApplicationDocumentRender.profile_id == self.profile_id,
+                ApplicationDocumentRender.job_id == job_id,
+                ApplicationDocumentRender.kind == 'cv',
+            ).delete()
+
+        client = self._client()
+        detail = client.get(f'/api/v1/auto-apply/applications/{ledger_id}').json()
+        self.assertEqual(len(detail['replies']), 1)
+        self.assertEqual(detail['replies'][0]['kind'], 'acknowledgement')
+        self.assertEqual(detail['replies'][0]['from_address'], 'jobs@reply-werke.de')
+        self.assertIn('Vielen Dank', detail['replies'][0]['snippet'])
+        docs_by_kind = {doc['kind']: doc for doc in detail['documents']}
+        self.assertFalse(docs_by_kind['cv']['pdf_available'])
+        self.assertIsNone(docs_by_kind['cv']['pdf_url'])
+        self.assertTrue(docs_by_kind['letter']['pdf_available'])
+        self.assertEqual(client.get(f'/api/v1/auto-apply/applications/{ledger_id}/documents/cv/pdf').status_code, 404)
+        self.assertEqual(client.get(f'/api/v1/auto-apply/applications/{ledger_id}/documents/letter/pdf').status_code, 200)
+        self.assertEqual(client.get('/api/v1/auto-apply/applications/999999').status_code, 404)
 
 
 if __name__ == '__main__':

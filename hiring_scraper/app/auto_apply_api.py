@@ -1,7 +1,9 @@
 """HTTP API for auto-apply settings, the sheet import, the ledger and inbox suggestions."""
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
@@ -150,6 +152,52 @@ def list_auto_applications(
     notify = auto_apply.notify_status(session)['configured']
     return {'items': [auto_apply.auto_application_json(row, notify) for row in rows],
             'total': total, 'offset': offset, 'limit': limit}
+
+
+@router.get('/applications/{ledger_id}')
+def get_auto_application(
+    ledger_id: int,
+    response: Response,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    row = session.scalars(_ledger_query().where(AutoApplication.id == ledger_id)).unique().first()
+    if row is None:
+        raise HTTPException(404, 'Auto-apply record not found.')
+    notify = auto_apply.notify_status(session)['configured']
+    return auto_apply.auto_application_detail_json(session, row, notify)
+
+
+def _content_disposition(filename: str, *, download: bool) -> str:
+    disposition = 'attachment' if download else 'inline'
+    clean = ' '.join((filename or 'document.pdf').replace('"', '').replace('\\', '').split())
+    if not clean.lower().endswith('.pdf'):
+        clean = f'{clean}.pdf'
+    ascii_fallback = re.sub(r'[^A-Za-z0-9 ._()-]+', '_', clean).strip(' ._') or 'document.pdf'
+    if not ascii_fallback.lower().endswith('.pdf'):
+        ascii_fallback = f'{ascii_fallback}.pdf'
+    if ascii_fallback == clean:
+        return f'{disposition}; filename="{ascii_fallback}"'
+    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(clean, safe="")}'
+
+
+@router.get('/applications/{ledger_id}/documents/{kind}/pdf')
+def get_auto_application_pdf(
+    ledger_id: int,
+    kind: Literal['cv', 'letter'],
+    download: bool = False,
+    session: Session = Depends(get_session),
+) -> Response:
+    pdf_bytes, filename = auto_apply.get_auto_application_pdf(session, ledger_id, kind)
+    return Response(
+        pdf_bytes,
+        media_type='application/pdf',
+        headers={
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Disposition': _content_disposition(filename, download=download),
+        },
+    )
 
 
 @router.post('/applications/{ledger_id}/resolve')
