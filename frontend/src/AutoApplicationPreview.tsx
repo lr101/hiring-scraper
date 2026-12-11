@@ -67,7 +67,7 @@ export type AutoApplicationEmailPreview = {
 
 export type AutoApplicationReply = {
   id: number
-  sender: string | null
+  from_address: string | null
   subject: string | null
   received_at: string | null
   snippet: string | null
@@ -470,7 +470,7 @@ export default function AutoApplicationPreview({
                   <span className={`auto-apply-chip auto-apply-inbox-chip-${reply.kind}`}>
                     {reply.kind}
                   </span>
-                  {reply.sender && <strong>{reply.sender}</strong>}
+                  {reply.from_address && <strong>{reply.from_address}</strong>}
                   {reply.received_at && <span className="auto-apply-time">{formatDateTime(reply.received_at)}</span>}
                 </div>
                 {reply.subject && <p className="auto-apply-reply-subject">{reply.subject}</p>}

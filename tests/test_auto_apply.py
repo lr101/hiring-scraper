@@ -1581,12 +1581,11 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
                 uidvalidity=1,
                 uid=10,
                 message_id='<reply-1@reply-werke.de>',
-                sender='jobs@reply-werke.de',
+                from_address='jobs@reply-werke.de',
                 subject='Re: Bewerbung als Produktmanager',
                 received_at=utcnow(),
                 snippet='Vielen Dank für Ihre Bewerbung. Wir melden uns in Kürze.',
                 kind='acknowledgement',
-                match_method='thread',
                 job_id=job_id,
                 auto_application_id=ledger_id,
                 state='info',
@@ -1601,6 +1600,7 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         detail = client.get(f'/api/v1/auto-apply/applications/{ledger_id}').json()
         self.assertEqual(len(detail['replies']), 1)
         self.assertEqual(detail['replies'][0]['kind'], 'acknowledgement')
+        self.assertEqual(detail['replies'][0]['from_address'], 'jobs@reply-werke.de')
         self.assertIn('Vielen Dank', detail['replies'][0]['snippet'])
         docs_by_kind = {doc['kind']: doc for doc in detail['documents']}
         self.assertFalse(docs_by_kind['cv']['pdf_available'])
