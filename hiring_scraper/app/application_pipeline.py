@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.19'
+PIPELINE_VERSION = 'application-documents-v2.20'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -1577,16 +1577,45 @@ def _snapshot_sources(doc: Document, evidence: dict[str, str], inp: PreparationI
     doc.review_sources = source_texts
 
 
+def _cv_structure(doc: CvDocument) -> dict:
+    """Compact structural summary of the CV for ATS auditing (headings, chronology, contacts)."""
+    return {
+        'contacts': [contact.kind for contact in doc.header.contacts if contact.text.strip()],
+        'sections': [
+            {
+                'id': section.id,
+                'kind': section.kind,
+                'title': section.title,
+                'layout': section.layout,
+                'entries': [
+                    {
+                        'entry_id': entry.id,
+                        'kind': entry.kind,
+                        'company': entry.locked.company,
+                        'title': entry.locked.title,
+                        'start': entry.locked.start,
+                        'end': entry.locked.end,
+                        'current': entry.locked.current,
+                    }
+                    for entry in section.entries
+                ],
+            }
+            for section in doc.sections
+        ],
+    }
+
+
 def _units(doc: Document, *, include_empty_headline: bool = False) -> list[dict]:
     context = {}
     if isinstance(doc, CvDocument):
         for section in doc.sections:
             for unit in section.units:
-                context[unit.id] = {'section': section.kind}
+                context[unit.id] = {'section': section.kind, 'section_title': section.title}
             for entry in section.entries:
                 for unit in entry.intro + entry.units:
-                    context[unit.id] = {'section': section.kind, 'entry_id': entry.id,
-                                        'company': entry.locked.company, 'title': entry.locked.title}
+                    context[unit.id] = {'section': section.kind, 'section_title': section.title,
+                                        'entry_id': entry.id, 'company': entry.locked.company,
+                                        'title': entry.locked.title}
     return [
         {**unit.model_dump(exclude={'original_text', 'ai_edited', 'reviewed_text'}), 'context': context.get(unit.id, {})}
         for unit in walk_units(doc)
@@ -1969,8 +1998,14 @@ def prepare_documents(
             applied, malformed = checkpoint.applied_patches, checkpoint.malformed_items
             resume(stats, checkpoint)
         else:
-            prompt = _prompt('review', inp, evidence, documents={k: _units(d) for k, d in docs.items()},
-                             findings=_numbered(findings), render=renders)
+            prompt = _prompt(
+                'review', inp, evidence,
+                targets=posting_targets(inp),
+                cv_structure=_cv_structure(cv),
+                documents={k: _units(d) for k, d in docs.items()},
+                findings=_numbered(findings),
+                render=renders,
+            )
             def accept_review(output):
                 reviewed, review_findings, patches, malformed = _review(
                     output, docs, ground, base, evidence, posting, company,

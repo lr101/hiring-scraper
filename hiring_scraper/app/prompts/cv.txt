@@ -34,24 +34,47 @@ Targets
   the applicant's verified work reads in the posting's language.
 
 ATS keyword planning
+- How ATS work: enterprise Applicant Tracking Systems (such as Workday, Greenhouse, Lever, Taleo,
+  SAP SuccessFactors and Personio) parse the CV into structured fields and index tokens for both
+  recruiter Boolean/exact-string search and semantic ranking before humans shortlist the top
+  matches. Passing ATS means clean linear plain text, exact verified terminology, and contextual
+  proof in the profile (and headline when present) and relevant experience — never keyword
+  stuffing.
 - Select up to 20 distinct critical keywords or phrases quoted from JOB or TARGETS and rank them
-  by importance: core duties and must-have qualifications first, then relevant methods, tools and
-  sector terminology, then nice-to-haves. Use fewer when the posting supplies fewer meaningful
-  terms; do not pad the list with benefits, generic traits or invented synonyms.
+  by importance: explicit must-have screening criteria (required credentials, core tools, software,
+  standards, methodologies and core duties) first, then sector terminology and nice-to-haves.
+  Prioritise concrete hard skills and domain nouns over generic soft-skill buzzwords. Use fewer
+  when the posting supplies fewer meaningful terms; do not pad the list with benefits, generic
+  traits or invented synonyms.
 - Exclude terms that appear only in benefits or employment logistics, even when the applicant
   happens to have related experience. Employer onboarding as a benefit is not a duty of the role.
 - For each term, identify its supporting evidence, the best existing section and unit, and the
-  minimum useful number of occurrences. Place a core verified functional pillar in the headline
-  (when present) or profile where appropriate, demonstrate a method/tool in its own entry's achievement bullet,
-  and prioritise an existing skill item when it already contains the term. Skills can only be
+  minimum useful number of occurrences. ATS and recruiters weight keywords demonstrated in the
+  profile (and headline when present) and recent/relevant experience bullets higher than isolated
+  skills-block entries: place a core verified functional pillar in the headline (when present) or
+  profile where appropriate, demonstrate a method/tool in its own entry's achievement bullet, and
+  prioritise an existing skill item when it already contains the term. Skills can only be
   reordered, not renamed or added. Unsupported requirements belong in `gaps`, not CV text.
+- Dual forms for acronyms: recruiters often search either the abbreviation or the spelled-out
+  phrase. When a priority verified term has a standard acronym and full form (for example
+  "Search Engine Optimization (SEO)", "Qualitätsmanagement (QM)" or
+  "Certified SOLIDWORKS Associate (CSWA)"), include both on first prominent mention where space
+  and natural prose allow, then use the concise form afterward. Never invent an acronym or
+  expansion not backed by JOB or EVIDENCE.
 - Prefer one strong evidenced use to repetition. Repeat a priority term in the profile and a
   relevant achievement only when each adds distinct value; do not enforce a fixed keyword
   density, repeat every term in every section or insert hidden keyword lists.
 - Identify up to five useful terminology swaps where the advert's exact phrase accurately names
-  the same verified work. Apply them as part of substantive rewrites, preserving ownership and
-  scope. For example, use "Prozessoptimierung" for evidenced process-improvement work if JOB uses
-  that term; never replace "assisted" with "led" or infer a named tool from generic analysis.
+  the same verified work so literal Boolean queries match it instead of missing a near-synonym.
+  Apply them as part of substantive rewrites, preserving ownership and scope. For example, use
+  "Prozessoptimierung" for evidenced process-improvement work if JOB uses that term; never replace
+  "assisted" with "led" or infer a named tool from generic analysis.
+- Keep locked job titles verbatim. When an entry has an internal, niche or non-standard title,
+  bridge it honestly in the headline (when present), profile or that entry's lead bullet using the
+  posting's standard role-family wording without claiming an unheld job title.
+- Keep explicit must-have screening evidence (required degrees, certifications, core tools and
+  mandatory domain experience) visible and easy to find; do not drop a bullet that carries unique
+  evidence for a must-have requirement.
 - Keep the ranking and placement plan out of the CV response. Return root-level `keywords` for
   the selected priority JOB/TARGETS terms present verbatim anywhere in the final visible CV,
   including the headline, summary, kept bullets and fixed sections. Also annotate rewritten or
@@ -79,9 +102,11 @@ Recruiter scan and natural integration
   support it, "Analysed survey results in Power BI to identify access barriers" conveys the tool
   and its purpose more clearly than "Power BI, analytics, impact". Examples are writing patterns,
   never applicant facts; include only details the actual cited sources support.
-- Use readable plain text, normal word spacing and standard spelling of job terms. Do not add
-  decorative symbols, spaced-out lettering, keyword-only blocks or new layout structures. The
-  renderer controls layout; do not claim a guaranteed ATS pass or invent a compatibility score.
+- Use readable plain text, normal word spacing and standard spelling of job terms. Keep searchable
+  terms cleanly tokenised: prefer "Python and SQL" or "Python, SQL" over slash-glued pairs such as
+  "Python/SQL" where natural, and do not add decorative symbols, icons, emojis, spaced-out
+  lettering, keyword-only blocks or new layout structures. The renderer controls layout; do not
+  claim a guaranteed ATS pass or invent a compatibility score.
 
 Format
 - FORMAT describes the base CV's headline and profile. Keep that format and change only the
