@@ -124,7 +124,9 @@ function JobFeedCard({
     {status === 'accepted' && <div className="application-outcome-banner"><span aria-hidden="true">★</span> Offer logged · checkpoint complete</div>}
     {hasFooter && <footer className="application-card-footer application-job-card-footer">
       <div className="application-card-footer-links">
-        {showStartApplication && <a className="job-prepare-button" href={applicationStartLink(job.id, profileId)}>Start application <span aria-hidden="true">→</span></a>}
+        {showStartApplication && (status === 'automated_application'
+          ? <a className="job-prepare-button" href={`${href}#sent-application`}>View sent application <span aria-hidden="true">→</span></a>
+          : <a className="job-prepare-button" href={applicationStartLink(job.id, profileId)}>Start application <span aria-hidden="true">→</span></a>)}
         {job.url && onOpenOriginal && <a className="job-original-link" href={job.url} target="_blank" rel="noreferrer"
           onClick={() => onOpenOriginal(job.id, profileId)}>
           Original post <span aria-hidden="true">↗</span>

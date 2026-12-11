@@ -1501,6 +1501,12 @@ def get_job(job_id: int, session: Session = Depends(get_session),
             data['profile_match'] = search_snapshots.profile_match(job, profile, scope)
         application = canonical_application_states_for_jobs(session, profile.id, [job]).get(job.id)
         data['application'] = application_json(application) if application else None
+        from hiring_scraper.app import auto_apply
+        auto_row = auto_apply.latest_auto_application_for_job(session, profile.id, job)
+        data['auto_application'] = (
+            auto_apply.auto_application_json(auto_row, auto_apply.notify_status(session)['configured'])
+            if auto_row is not None else None
+        )
     if promoted_priority:
         session.commit()
     return data

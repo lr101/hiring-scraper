@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import JobEvidence, { JobPostingAnalysis, languageRequirementLabel } from './JobEvidence'
 import type { AnalysisState, Enrichment, PostingAnalysis, ProfileMatch } from './JobEvidence'
 import { FitChecklists, fitCounts } from './ScoreBreakdown'
@@ -8,6 +8,7 @@ import { applicationStatuses, nextApplicationStages, saveApplication, trackJobIn
 import type { Application, ApplicationStatus } from './applications'
 import type { CityElectionResult } from './profile'
 import { applicationStartLink } from './applicationDocuments'
+import AutoApplicationPreview, { type AutoApplicationSummary } from './AutoApplicationPreview'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
@@ -26,6 +27,7 @@ export type Job = {
   enrichment: Enrichment; profile_match?: ProfileMatch
   analysis_state?: AnalysisState; analysis?: PostingAnalysis | null; analysis_refreshing?: boolean
   application?: Application | null
+  auto_application?: AutoApplicationSummary | null
   raw_metadata: Record<string, unknown>
 }
 
@@ -222,6 +224,15 @@ export default function JobPage({ job, profileId, onApplicationSaved }: {
   onApplicationSaved: (application: Application) => void
 }) {
   const [trackingError, setTrackingError] = useState('')
+  const autoApp = job.auto_application ?? null
+  const autoAppImportant =
+    autoApp !== null && (autoApp.state === 'sent' || autoApp.state === 'uncertain' || autoApp.state === 'dry_run_done')
+  const [sentPreviewOpen, setSentPreviewOpen] = useState(
+    () => autoAppImportant || window.location.hash === '#sent-application',
+  )
+  useEffect(() => {
+    setSentPreviewOpen(autoAppImportant || window.location.hash === '#sent-application')
+  }, [autoApp?.id, autoAppImportant])
   const linkCompany = !job.company_name_is_employer || job.employer_company_id != null
   const match = job.profile_match
   const placeLine = [
@@ -252,7 +263,16 @@ export default function JobPage({ job, profileId, onApplicationSaved }: {
           {style && <span>{style}</span>}
         </p>
         <div className="job-page-actions">
-          {job.is_active && !job.expired
+          {autoApp && autoApp.state === 'sent' ? <>
+            <a
+              className="job-page-primary"
+              href="#sent-application"
+              onClick={() => setSentPreviewOpen(true)}
+            >
+              {autoApp.channel === 'email' ? 'View sent email' : 'View sent application'}
+            </a>
+            <a className="job-page-secondary" href={applicationStartLink(job.id, profileId)}>Review documents</a>
+          </> : job.is_active && !job.expired
             ? <a className="job-page-primary" href={applicationStartLink(job.id, profileId)}>Start application</a>
             : <a className="job-page-secondary" href={applicationStartLink(job.id, profileId)}>Review saved drafts</a>}
           <a className="job-page-secondary" href={job.url} target="_blank" rel="noreferrer" onClick={() => { void markOriginalPostOpened() }}>
@@ -269,6 +289,34 @@ export default function JobPage({ job, profileId, onApplicationSaved }: {
       <strong>Closed</strong> This posting closed {job.closed_at ? `on ${formatDate(job.closed_at)}` : '(date unknown)'}. Details stay here for reference.
     </p>}
     <KeyFacts job={job} />
+    {autoApp && <section id="sent-application" className="job-sent-application" aria-labelledby="job-sent-application-heading">
+      <div className="job-sent-application-head">
+        <div>
+          <h2 id="job-sent-application-heading">
+            {autoApp.state === 'sent'
+              ? autoApp.channel === 'email' ? 'Auto-sent email application' : 'Auto-sent application'
+              : autoApp.state === 'dry_run_done'
+                ? 'Auto-apply dry run preview'
+                : 'Auto-apply record'}
+          </h2>
+          {autoApp.channel === 'email' && autoApp.target && (
+            <p className="job-sent-application-sub">To: <code>{autoApp.target}</code></p>
+          )}
+        </div>
+        <div className="job-sent-application-controls">
+          <a className="auto-apply-inbox-link" href="/settings#auto-apply">All auto-apply activity</a>
+          <button
+            type="button"
+            className="auto-apply-secondary-btn"
+            aria-expanded={sentPreviewOpen}
+            onClick={() => setSentPreviewOpen(prev => !prev)}
+          >
+            {sentPreviewOpen ? 'Hide preview' : 'Show preview'}
+          </button>
+        </div>
+      </div>
+      {sentPreviewOpen && <AutoApplicationPreview ledgerId={autoApp.id} compactHeader />}
+    </section>}
     <div className="job-page-body">
       <div className="job-page-main">
         {job.description ? <JobDescription blocks={job.description_blocks} text={job.description} />
