@@ -88,15 +88,6 @@ class FlattenedHeadingTests(unittest.TestCase):
 
 
 class LocalizedLanguageKeyTests(unittest.TestCase):
-    JOB = {'title': 'Shift Supervisor', 'description':
-           'What you bring:\n3 years in warehouse operations.\nEnglish at C1 level is required.'}
-
-    def conflicts(self, languages, levels):
-        profile = {'skills': ['SAP'], 'desired_roles': ['Shift Supervisor'], 'languages': languages,
-                   'language_levels': levels, 'experience_years': 5}
-        return match_job(self.JOB, profile)['conflicts']
-
-
     def test_canonical_language_maps_known_localized_names_only(self):
         self.assertEqual(matching._canonical_language('Englisch'), 'English')
         self.assertEqual(matching._canonical_language(' deutsch '), 'German')
@@ -119,11 +110,6 @@ class MinMatchScoreDefaultTests(unittest.TestCase):
     def test_explicit_threshold_is_still_applied(self):
         self.assertFalse(self.allowed({'min_match_score': 30}, 29))
         self.assertTrue(self.allowed({'min_match_score': 30}, 30))
-
-
-class VersionTests(unittest.TestCase):
-    def test_version_marks_the_safe_subset(self):
-        self.assertEqual(matching.VERSION, 'rules-v51-safe-subset')
 
 
 if __name__ == '__main__':

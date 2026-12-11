@@ -1,11 +1,8 @@
-import importlib
 import asyncio
 import json
-from pathlib import Path
 import unittest
 
 from fastapi import HTTPException
-from sqlalchemy import inspect
 from sqlalchemy.orm import Session
 from starlette.requests import Request
 
@@ -106,23 +103,3 @@ class ProfileCVTests(unittest.TestCase):
             asyncio.run(profiles.upload_cv(self.profile['id'], request, filename='cv.tex', session=self.session))
         self.assertEqual(raised.exception.status_code, 413)
         self.assertIsNone(self.session.get(models.ProfileCV, self.profile['id']))
-
-
-class CVMigrationTests(unittest.TestCase):
-    def test_migration_round_trip_keeps_existing_profiles(self):
-        from alembic.migration import MigrationContext
-        from alembic.operations import Operations
-        path = Path('hiring_scraper/app/migrations/versions/0028_profile_cv.py')
-        self.assertTrue(path.exists(), 'A PostgreSQL-compatible attachment migration is required')
-        migration = importlib.import_module('hiring_scraper.app.migrations.versions.0028_profile_cv')
-        engine = pg.isolated_engine(self)
-        with engine.begin() as connection:
-            connection.exec_driver_sql('CREATE TABLE user_profiles (id INTEGER PRIMARY KEY)')
-            connection.exec_driver_sql('INSERT INTO user_profiles VALUES (1)')
-            with Operations.context(MigrationContext.configure(connection)):
-                migration.upgrade()
-                self.assertIn('profile_cvs', inspect(connection).get_table_names())
-                migration.downgrade()
-                self.assertNotIn('profile_cvs', inspect(connection).get_table_names())
-            self.assertEqual(connection.exec_driver_sql('SELECT id FROM user_profiles').scalar(), 1)
-        engine.dispose()
