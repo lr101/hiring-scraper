@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.21'
+PIPELINE_VERSION = 'application-documents-v2.22'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -52,7 +52,25 @@ _BLOCKING_PROSE_CODES = frozenset({
     'cv_profile_first_person',
     'letter_contraction',
     'letter_forbidden_punctuation',
+    'letter_email_empty',
+    'letter_email_paragraph_count',
+    'letter_email_too_long',
+    'letter_email_boilerplate',
 })
+
+_EMAIL_GREETING_RE = re.compile(
+    r'^(?:sehr\s+geehrte\b|guten\s+tag\b|hallo\b|liebe[rs]?\s|dear\s|hi\b|hello\b)',
+    re.I,
+)
+_EMAIL_SIGNOFF_RE = re.compile(
+    r'(?:mit\s+freundlichen\s+grüßen|freundliche\s+grüße|viele\s+grüße|herzliche\s+grüße|'
+    r'beste\s+grüße|kind\s+regards|best\s+regards|warm\s+regards|sincerely)[,.!]?\s*$',
+    re.I,
+)
+_EMAIL_PHONE_RE = re.compile(
+    r'(?:\+\d[\d\s()/-]{6,}\d|(?:tel\.?|telefon|phone|mobil|handy)\s*:?\s*\+?\d[\d\s()/-]{5,}\d)',
+    re.I,
+)
 
 
 class GenerationError(Exception):
@@ -145,11 +163,17 @@ class _Paragraph(_SourcedText):
     role: Literal['motivation', 'experience', 'education', 'bring']
 
 
+class _EmailBody(_Response):
+    paragraphs: list[str]
+    sources: list[str] = Field(default_factory=list)
+
+
 class _LetterResponse(_Response):
     subject: _Text
     contact_name: str
     paragraphs: list[_Paragraph]
     closing: _Text
+    email_body: _EmailBody | None = None
 
 
 class _LetterExample(_Response):
@@ -1520,14 +1544,49 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
     allowed_all = tuple(dict.fromkeys(all_sources))
     motivation = create_model('LetterMotivation', __base__=_Text, sources=(list[Literal[allowed_all]], ...))
     fit = create_model('LetterFit', __base__=_Text, sources=(list[Literal[allowed_all]], ...))
+    email_body = create_model(
+        'LetterEmailBody', __base__=_Response,
+        paragraphs=(list[str], ...),
+        sources=(list[Literal[allowed_all]], ...),
+    )
     examples = create_model('LetterExamples', __base__=_Response, **fields)
     response = create_model(
         'LetterDraft', __base__=_LetterSlots,
         motivation=(motivation, ...),
         fit=(fit | None, ...),
         examples=(examples, ...),
+        email_body=(email_body, ...),
     )
     return groups, response
+
+
+def _email_body_grounding_findings(
+    letter: LetterDocument,
+    email_sources: list[str],
+    evidence: dict[str, str],
+    inp: PreparationInput,
+    base: CvDocument,
+) -> list[Finding]:
+    if not letter.email_body.strip():
+        return []
+    probe = letter.model_copy(update={
+        'subject': letter.subject.model_copy(update={'origin': 'source'}),
+        'salutation': letter.salutation.model_copy(update={'origin': 'source'}),
+        'closing': letter.closing.model_copy(update={'origin': 'source'}),
+        'paragraphs': [
+            Unit(
+                id='u-letter-email',
+                text=' '.join(letter.email_body.split())[:MAX_UNIT_TEXT],
+                origin='ai',
+                sources=email_sources,
+                role='motivation',
+            ),
+        ],
+    })
+    return [
+        f for f in check_document(probe, evidence, language=inp.language, profile=inp.profile, base_cv=base, job=inp.job)
+        if f.unit_id == 'u-letter-email' and f.severity == 'high'
+    ]
 
 
 def _letter_from_slots(
@@ -1540,6 +1599,11 @@ def _letter_from_slots(
         key=lambda item: item[1]['priority'],
     )
     motivation = reply.pop('motivation')
+    email_payload = reply.pop('email_body')
+    email_body = {
+        'paragraphs': email_payload['paragraphs'],
+        'sources': list(dict.fromkeys([*email_payload['sources'], 'job'])),
+    }
     paragraphs = [{
         'role': 'motivation',
         'text': motivation['text'],
@@ -1559,7 +1623,25 @@ def _letter_from_slots(
             'text': fit['text'],
             'sources': list(dict.fromkeys([*fit['sources'], 'job'])),
         })
-    return _letter_draft({**reply, 'paragraphs': paragraphs}, inp, base, cv, sparse=len(groups) < 2)
+    try:
+        letter = _letter_draft(
+            {**reply, 'paragraphs': paragraphs, 'email_body': email_body},
+            inp, base, cv, sparse=len(groups) < 2,
+        )
+    except _InvalidResponse as error:
+        if isinstance(error.candidate, LetterDocument):
+            email_grounding = _email_body_grounding_findings(error.candidate, email_body['sources'], evidence, inp, base)
+            if email_grounding:
+                codes = tuple(dict.fromkeys([*error.codes, *(f.code for f in email_grounding)]))
+                instructions = ' '.join(dict.fromkeys([str(error), *(f.suggestion for f in email_grounding)]))
+                raise _InvalidResponse(instructions, code=codes[0], codes=codes) from None
+        raise
+    email_grounding = _email_body_grounding_findings(letter, email_body['sources'], evidence, inp, base)
+    if email_grounding:
+        codes = tuple(dict.fromkeys(f.code for f in email_grounding))
+        instructions = ' '.join(dict.fromkeys(f.suggestion for f in email_grounding))
+        raise _InvalidResponse(f'Email body grounding issue: {instructions}', codes=codes)
+    return letter
 
 
 def _letter_draft(
@@ -1584,6 +1666,60 @@ def _letter_draft(
     salutation_text = _salutation(inp, company, reply.contact_name)
     if inp.language == 'de' and paragraphs:
         paragraphs[0].text = editorial.normalize_de_salutation_opening(salutation_text, paragraphs[0].text)
+    email_issues: list[_ProseIssue] = []
+    email_body_text = ''
+    if reply.email_body is not None:
+        email_paragraphs = [
+            ' '.join(str(part).split())
+            for part in reply.email_body.paragraphs
+            if isinstance(part, str) and str(part).strip()
+        ]
+        if inp.language == 'de' and email_paragraphs:
+            email_paragraphs[0] = editorial.normalize_de_salutation_opening(salutation_text, email_paragraphs[0])
+        email_body_text = '\n\n'.join(email_paragraphs)[:2000]
+        if not email_paragraphs:
+            email_issues.append(_ProseIssue(
+                'letter_email_empty',
+                'Return 1 to 2 short paragraphs in email_body.',
+                'review_format',
+                'The application email body was empty.',
+            ))
+        elif len(email_paragraphs) > 2:
+            email_issues.append(_ProseIssue(
+                'letter_email_paragraph_count',
+                f'email_body has {len(email_paragraphs)} paragraphs; keep it to 1 or 2 short paragraphs.',
+                'review_format',
+                'The application email body should have at most two short paragraphs.',
+            ))
+        email_words = len(email_body_text.split())
+        if email_words > 130:
+            email_issues.append(_ProseIssue(
+                'letter_email_too_long',
+                f'email_body has {email_words} words; keep the application email brief (around 45 to 85 words, at most 130).',
+                'review_format',
+                'The application email body is too long.',
+            ))
+        if email_paragraphs and _EMAIL_GREETING_RE.search(email_paragraphs[0]):
+            email_issues.append(_ProseIssue(
+                'letter_email_boilerplate',
+                'Do not include a greeting in email_body; the application adds the salutation automatically.',
+                'review_format',
+                'The application email body included a duplicate greeting.',
+            ))
+        if email_paragraphs and _EMAIL_SIGNOFF_RE.search(email_paragraphs[-1]):
+            email_issues.append(_ProseIssue(
+                'letter_email_boilerplate',
+                'Do not include a sign-off in email_body; the application adds the closing and applicant name automatically.',
+                'review_format',
+                'The application email body included a duplicate sign-off.',
+            ))
+        if email_body_text and _EMAIL_PHONE_RE.search(email_body_text):
+            email_issues.append(_ProseIssue(
+                'letter_email_boilerplate',
+                'Do not include a phone number in email_body.',
+                'review_format',
+                'The application email body included a phone number.',
+            ))
     title = ' '.join(str(inp.job.get('title') or '').split())
     if title:
         prefix = 'Bewerbung als ' if inp.language == 'de' else 'Application for '
@@ -1600,8 +1736,9 @@ def _letter_draft(
         paragraphs=paragraphs, closing=Unit(id='u-letter-signoff',
                                            text='Mit freundlichen Grüßen' if inp.language == 'de' else 'Kind regards,'),
         signature=name,
+        email_body=email_body_text,
     )
-    issues: list[_ProseIssue] = []
+    issues: list[_ProseIssue] = list(email_issues)
     if not (1 if sparse else 3) <= len(reply.paragraphs) <= 4:
         issues.append(_ProseIssue(
             'letter_paragraph_count',

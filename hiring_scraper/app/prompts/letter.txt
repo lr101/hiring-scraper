@@ -76,6 +76,27 @@ Modern cover letter structure and output contract
   English.
 - `contact_name`: exact named vacancy contact from JOB without titles or honorifics (full name in
   German, or first name alone if that is all English gives); empty string if unnamed or email only.
+- `email_body` (`paragraphs` + `sources`): Short, friendly, personal application email body sent to
+  the hiring manager with the CV and cover letter PDFs attached (2 short paragraphs, 3 to 4
+  sentences total, roughly 45 to 85 words). The application adds the greeting, sign off, and
+  applicant's name automatically, so NEVER include a greeting, sign off, name, phone number, email
+  address, or links inside `email_body`.
+  - Paragraph 1 (1 to 2 sentences): Mention the specific role from JOB and explain warmly and
+    naturally why this job and its work genuinely interest the applicant, with at most one brief
+    grounded connection to what the applicant enjoys or brings. Do NOT summarize, describe, or
+    praise the company, its history, or its business pitch; keep the focus on the job and why it
+    appeals to the applicant. Never copy or paraphrase the cover letter's `motivation` paragraph.
+  - Paragraph 2 (1 to 2 sentences): Reference the attached CV and cover letter naturally (in German
+    e.g. Lebenslauf und Anschreiben; in English e.g. CV and cover letter) and add a warm,
+    approachable closing sentence expressing interest in hearing back or having a personal
+    conversation.
+  - Tone: write like a real, friendly person writing directly to a hiring manager: genuine,
+    concise, easy to skim, and free of stiff boilerplate ("Anbei erhalten Sie...", "Hiermit bewerbe
+    ich mich...", "Mit großer Begeisterung habe ich...", "Please find attached...", "I hope this
+    email finds you well", "I am writing to express my strong interest in..."). Keep every claim
+    strictly grounded in EVIDENCE or EXAMPLE SLOTS and cite all supporting source id(s) plus `job`
+    in `sources`. In German, keep warm polite Sie-Form ("Sie"/"Ihr") and start paragraph 1 lowercase
+    after the comma ended salutation unless the first word is a noun, proper name, or Sie/Ihr.
 
 Strict punctuation and writing principles
 - STRICT PUNCTUATION RULE: NEVER use hyphens, dashes, or semicolons (`-`, `–`, `—`, `;`) anywhere

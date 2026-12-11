@@ -195,6 +195,18 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             LetterDocument.model_validate(ldata)
 
+    def test_letter_email_body_is_optional_normalizes_newlines_and_survives_patch(self):
+        letter = _sample_letter()
+        self.assertEqual(letter.email_body, '')
+        with_email = LetterDocument.model_validate({
+            **letter.model_dump(),
+            'email_body': 'First paragraph.\r\n\r\nSecond paragraph.',
+        })
+        self.assertEqual(with_email.email_body, 'First paragraph.\n\nSecond paragraph.')
+        patched = apply_patch(with_email, 'u-p1', 'Updated letter text.', 'user')
+        self.assertEqual(patched.email_body, 'First paragraph.\n\nSecond paragraph.')
+        self.assertNotIn('First paragraph.', [u.text for u in walk_units(with_email)])
+
     def test_finding_contract(self):
         finding = Finding(
             id='f-1',

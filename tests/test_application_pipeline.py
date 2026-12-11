@@ -100,6 +100,13 @@ def letter_reply():
                      'I also ask the floor staff what they hear when people get stuck during an activity.'},
         ],
         'closing': {'text': 'I would welcome a conversation about your upcoming exhibits.'},
+        'email_body': {
+            'paragraphs': [
+                'I saw your opening for the Designer role and would love to apply, as planning hands-on exhibits closely matches the public workshop design work I enjoy most.',
+                'I have attached my CV and cover letter for your review and would be glad to hear from you.',
+            ],
+            'sources': ['cv:work-1:b1', 'job'],
+        },
     }
 
 
@@ -125,7 +132,8 @@ def slot_letter_reply(schema, reply):
                 break
     return {'subject': reply['subject'], 'contact_name': reply['contact_name'],
             'motivation': {'text': reply['paragraphs'][0]['text'], 'sources': list(reply['paragraphs'][0]['sources'])},
-            'examples': examples, 'fit': fit, 'closing': reply['closing']}
+            'examples': examples, 'fit': fit, 'closing': reply['closing'],
+            'email_body': reply.get('email_body', letter_reply()['email_body'])}
 
 
 class PipelineTests(unittest.TestCase):
@@ -849,6 +857,7 @@ class PipelineTests(unittest.TestCase):
                 }, 'work-3': None},
                 'fit': {'text': letter_reply()['paragraphs'][2]['text'], 'sources': ['job']},
                 'closing': letter_reply()['closing'],
+                'email_body': letter_reply()['email_body'],
             }
 
         result = self.prepare(generate, self.hooks)
@@ -1609,6 +1618,7 @@ class PipelineTests(unittest.TestCase):
                 'sources': ['profile:language_levels', 'job'],
             },
             'closing': letter_reply()['closing'],
+            'email_body': letter_reply()['email_body'],
         }
         letter = pipeline._letter_from_slots(reply, response, groups, evidence, self.inp, base, base)
         self.assertEqual(letter.paragraphs[0].sources, ['cv:work-1:b1', 'job'])
@@ -2072,3 +2082,62 @@ class QuoteTests(unittest.TestCase):
     def test_quotes_the_original_wording_of_a_matched_phrase(self):
         text = 'Koordinierte rund 1.200 Lieferungen pro Monat mit Disponenten.'
         self.assertEqual(pipeline._quoted(text, ('1', '200', 'lieferungen', 'pro')), '1.200 Lieferungen pro')
+
+
+class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
+    def test_letter_prompt_guides_short_friendly_job_focused_email_without_phone(self):
+        prompt = pipeline._instructions('letter')
+        self.assertIn('`email_body`', prompt)
+        self.assertIn('Do NOT summarize, describe, or', prompt)
+        self.assertIn('praise the company', prompt)
+        self.assertIn('Reference the attached CV and cover letter', prompt)
+        self.assertIn('phone number', prompt)
+
+    def test_letter_from_slots_populates_and_validates_email_body(self):
+        inp = inputs()
+        base = CvDocument.model_validate(inp.base_cv)
+        evidence = pipeline.build_evidence(base, inp.profile)
+        groups, response = pipeline._letter_contract(base, evidence)
+        output = slot_letter_reply(response.model_json_schema(), letter_reply())
+        letter = pipeline._letter_from_slots(output, response, groups, evidence, inp, base, base)
+        self.assertIn('Designer role', letter.email_body)
+        self.assertIn('attached my CV and cover letter', letter.email_body)
+        self.assertIn('\n\n', letter.email_body)
+
+        # Ungrounded number in email_body is rejected.
+        bad_number = deepcopy(output)
+        bad_number['email_body']['paragraphs'][0] = 'With 12 years leading museum teams, I would love to apply for the Designer role.'
+        with self.assertRaises(pipeline._InvalidResponse) as ctx:
+            pipeline._letter_from_slots(bad_number, response, groups, evidence, inp, base, base)
+        self.assertIn('unsupported_number', ctx.exception.codes)
+
+        # Duplicate greeting, sign-off, phone number, empty, and overly long bodies are rejected.
+        for bad_paragraphs, expected_code in (
+            ([], 'letter_email_empty'),
+            (['One.', 'Two.', 'Three.'], 'letter_email_paragraph_count'),
+            ([' '.join(['word'] * 135)], 'letter_email_too_long'),
+            (['Dear Hiring Team, I would love to apply.', 'CV attached.'], 'letter_email_boilerplate'),
+            (['I would love to apply for the Designer role.', 'CV attached. Kind regards,'], 'letter_email_boilerplate'),
+            (['I would love to apply. Call me at +49 1575 6866959.', 'CV attached.'], 'letter_email_boilerplate'),
+        ):
+            with self.subTest(expected_code=expected_code, bad_paragraphs=bad_paragraphs):
+                bad = deepcopy(output)
+                bad['email_body']['paragraphs'] = bad_paragraphs
+                with self.assertRaises(pipeline._InvalidResponse) as err:
+                    pipeline._letter_from_slots(bad, response, groups, evidence, inp, base, base)
+                self.assertIn(expected_code, err.exception.codes)
+
+    def test_german_email_body_normalizes_lowercase_opening_after_comma_salutation(self):
+        inp = replace(inputs(), language='de')
+        base = CvDocument.model_validate({**inp.base_cv, 'language': 'de'})
+        reply = letter_reply()
+        reply['email_body'] = {
+            'paragraphs': [
+                'Die Stelle als Designerin interessiert mich sehr, weil ich gerne Workshops plane.',
+                'Meinen Lebenslauf und mein Anschreiben habe ich dieser E-Mail angehängt.',
+            ],
+            'sources': ['job'],
+        }
+        letter = pipeline._letter_draft(reply, inp, base)
+        self.assertTrue(letter.email_body.startswith('die Stelle als Designerin'))
+        self.assertIn('E-Mail angehängt.', letter.email_body)
