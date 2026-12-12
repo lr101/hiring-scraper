@@ -1921,20 +1921,26 @@ def summary(latitude: float = Query(49.0068705, ge=-90, le=90),
             session: Session = Depends(get_session), state: str | None = None, country: str | None = None) -> dict[str, Any]:
     state = search_snapshots.canonical_state(state)
     employer_country = _canonical_country(country)
-    company_page = list_companies(latitude, longitude, radius_km, None, 0, 1, session, state=state, country=employer_country)
+    if state or employer_country:
+        company_total, domain_count = session.execute(
+            select(func.count(Company.id), func.count(Company.domain)).where(
+                german_company_filter() if employer_country else Company.state == state
+            )
+        ).one()
+    else:
+        company_total, domain_count = session.execute(
+            text(
+                "SELECT count(*), count(domain) FROM companies "
+                "WHERE ST_DWithin(location_geog, ST_SetSRID(ST_MakePoint(:longitude,:latitude),4326)::geography,:radius_m,false)"
+            ).params(longitude=longitude, latitude=latitude, radius_m=radius_km * 1000)
+        ).one()
     job_page = list_jobs(latitude=latitude, longitude=longitude, radius_km=radius_km,
                          company_id=None, query=None, place=place, offset=0, limit=1,
                          location_scope='area_remote' if state or employer_country else 'area', session=session, state=state, country=employer_country)
     remote_job_page = list_jobs(latitude=latitude, longitude=longitude, radius_km=radius_km,
                                 company_id=None, query=None, place=place, offset=0, limit=1,
                                 location_scope='remote', work_style="remote", session=session, state=state, country=employer_country)
-    if state or employer_country:
-        domain_count = session.scalar(select(func.count(Company.id)).where(
-            german_company_filter() if employer_country else Company.state == state, Company.domain.is_not(None))) or 0
-    else:
-        domain_count = session.scalar(text("SELECT count(*) FROM companies WHERE domain IS NOT NULL AND ST_DWithin(location_geog, ST_SetSRID(ST_MakePoint(:longitude,:latitude),4326)::geography,:radius_m,false)")
-                                      .params(longitude=longitude, latitude=latitude, radius_m=radius_km * 1000)) or 0
-    return {"companies_in_radius": company_page["total"], "companies_with_domain": domain_count,
+    return {"companies_in_radius": int(company_total or 0), "companies_with_domain": int(domain_count or 0),
             "jobs_for_location": job_page["total"],
             "remote_jobs_in_result": remote_job_page["total"],
             "as_of": datetime.now(timezone.utc).isoformat()}

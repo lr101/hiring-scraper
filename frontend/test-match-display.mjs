@@ -255,13 +255,14 @@ try {
   globalThis.window ??= { localStorage: { getItem: () => null, setItem() {} } }
   const { default: SettingsPage } = await server.ssrLoadModule('/src/SettingsPage.tsx')
   const settings = renderToStaticMarkup(React.createElement(SettingsPage))
-  const order = ['<h1>Settings</h1>', 'aria-label="Settings sections"', 'aria-label="Status"', 'id="matching-heading"',
-    'id="applications-heading"', 'id="sources-heading"', 'id="appearance-heading"']
+  const order = ['<h1>Settings</h1>', 'aria-label="Settings sections"', 'id="ai-heading"',
+    'id="sources-heading"', 'id="appearance-heading"']
   const positions = order.map(marker => settings.indexOf(marker))
   assert.ok(positions.every(position => position >= 0), `missing settings landmark: ${order[positions.indexOf(-1)]}`)
   assert.deepEqual([...positions].sort((a, b) => a - b), positions, 'settings sections keep their order')
-  assert.match(settings, /href="#applications">Applications</)
+  assert.match(settings, /href="#ai">AI &amp; Models</)
   assert.match(settings, /role="radiogroup" aria-labelledby="theme-heading"/)
+  assert.doesNotMatch(settings, /Manage profiles|Companies &amp; jobs|Open Auto-apply/)
   assert.doesNotMatch(settings, /class="eyebrow"/)
 
   // Before the first progress response the card keeps its loading frame instead of vanishing.

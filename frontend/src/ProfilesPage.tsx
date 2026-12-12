@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { profileForLanguage } from './profile-language.js'
 import SiteHeader from './SiteHeader'
+import BaseCvStudio from './BaseCvStudio'
 import './profile-onboarding.css'
 import { readCVPhoto } from './cvPhoto'
-import { cvFormattingPrompt, cvFormattingPromptDe } from './cv-formatting-prompt.js'
 import { ProfileCardsSkeleton, ProfileEditorSkeleton } from './Skeleton'
+import { navigateTo } from './router'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 import type { DutyEvidence, SearchArea, Profile, ProfileSetupStep, StyleExemplar } from './profile'
@@ -40,10 +41,10 @@ export default function ProfilesPage() {
   const editorRoute = path.match(/^\/profile\/(new|\d+\/edit)\/?$/)
   const editRoute = path.match(/^\/profile\/(\d+)\/edit\/?$/)
   if (editorRoute) return <ProfileEditorPage profileId={editRoute ? Number(editRoute[1]) : undefined} />
-  return <ProfileOverviewPage />
+  return <ProfileEntryPage />
 }
 
-function ProfileOverviewPage() {
+function ProfileEntryPage() {
   const [profiles, setProfiles] = useState<Profile[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -60,15 +61,21 @@ function ProfileOverviewPage() {
       .finally(() => setLoading(false))
   }, [])
 
-  return <div className="app-shell"><SiteHeader active="settings" /><main id="main-content" className="content profile-overview-page">
-    <a className="back-link" href="/settings#matching">← Back to Settings</a>
-    <section className="profile-overview-heading"><div><h1>Your job profile</h1>
-      <p className="intro-copy">Your skills, your search and the details you reuse in every application. Set up once, refine as you go.</p></div>
-      </section>
+  // Radius keeps one profile: open it directly in one click without an overview detour.
+  if (!loading && !error && profiles.length === 1 && profiles[0].id) {
+    return <ProfileEditorPage profileId={profiles[0].id} initialProfile={profiles[0]} singleProfile />
+  }
+
+  return <div className="app-shell"><SiteHeader active="profiles" /><main id="main-content" className="content profile-overview-page">
+    <section className="profile-overview-heading"><div>
+      <span className="atelier-eyebrow">Profile workspace</span>
+      <h1>Your job profile</h1>
+      <p className="intro-copy">Your skills, your search, and your base CV — set up once, refine as you go.</p></div>
+    </section>
     {error && <div className="error-banner" role="alert">{error}</div>}
     {loading ? <ProfileCardsSkeleton count={1} /> : error ? null : profiles.length === 0 ? <section className="profile-welcome">
-      <div className="profile-welcome-copy"><h2>Start with where you want to go.</h2><p>A profile brings your job goals and application details together. Add what you know now; you can fill in the rest later.</p><a className="profile-create-button" href="/profile/new">Set up my profile</a><small>No CV needed to get started.</small></div>
-      <ol><li><strong>Shape your search</strong><span>Roles, skills and a place to work.</span></li><li><strong>Save the details once</strong><span>Contact details and practical preferences.</span></li><li><strong>Make applications your own</strong><span>Your CV, real examples and your voice.</span></li></ol>
+      <div className="profile-welcome-copy"><h2>Start with where you want to go.</h2><p>A profile brings your job goals, base CV, and application details together. Add what you know now; refine the rest anytime.</p><a className="profile-create-button" href="/profile/new">Set up my profile</a><small>No CV needed to get started.</small></div>
+      <ol><li><strong>Shape your search</strong><span>Roles, skills and a place to work.</span></li><li><strong>Edit &amp; confirm your base CV</strong><span>Unlock automatic CV &amp; cover letter drafting right from Profile.</span></li><li><strong>Save application details once</strong><span>Contact details and practical preferences reused across forms.</span></li></ol>
     </section> : <div className="profile-overview-grid">
       {profiles.map(profile => {
         const setup = profileSetupSections(profile)
@@ -105,13 +112,16 @@ function ProfileOverviewPage() {
   </main></div>
 }
 
-function ProfileEditorPage({ profileId }: { profileId?: number }) {
+function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }: { profileId?: number; initialProfile?: Profile; singleProfile?: boolean }) {
   const [step, setStep] = useState(profileStepFromHash)
   useEffect(() => {
     const followHash = () => setStep(profileStepFromHash())
     window.addEventListener('hashchange', followHash)
     return () => window.removeEventListener('hashchange', followHash)
   }, [])
+  useEffect(() => {
+    if (profileId && step === 'review') setStep('goals')
+  }, [profileId, step])
   const [loadFailed, setLoadFailed] = useState(false)
   const [baseline, setBaseline] = useState('')
   const allowLeave = useRef(false)
@@ -162,7 +172,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
   const [error, setError] = useState('')
   const [existingProfileId, setExistingProfileId] = useState<number | null>(null)
   const [notice, setNotice] = useState('')
-  const [loading, setLoading] = useState(Boolean(profileId))
+  const [loading, setLoading] = useState(Boolean(profileId) && !initialProfile)
   const feedback = useRef<HTMLDivElement>(null)
   useEffect(() => { if (error || notice) feedback.current?.scrollIntoView({ block: 'nearest' }) }, [error, notice])
   const requestedReturn = new URLSearchParams(window.location.search).get('return_to') ?? ''
@@ -280,7 +290,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
     try {
       await request(`/${form.id}`, { method: 'DELETE' })
       allowLeave.current = true
-      window.location.href = '/profile'
+      navigateTo('/profile', { replace: true })
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not delete this profile.') }
     finally { setBusy(false) }
   }
@@ -306,6 +316,11 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
     finally { setBusy(false) }
   }
   useEffect(() => {
+    if (initialProfile) {
+      edit(initialProfile)
+      setLoading(false)
+      return
+    }
     if (!profileId) {
       // Radius keeps one profile: "new" opens the existing one when there is one.
       request('').then(data => {
@@ -320,7 +335,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
       if (!profile) throw new Error('That profile could not be found.')
       edit(profile)
     }).catch(reason => { setError(String(reason.message)); setLoadFailed(true) }).finally(() => setLoading(false))
-  }, [profileId])
+  }, [profileId, initialProfile])
   const choices = (key: 'work_styles' | 'employment_types' | 'seniority_levels' | 'languages', label: string, values: [string,string][]) =>
     <fieldset className="profile-choices"><legend>{label} <small>{key === 'languages' ? 'Optional; omitted languages stay unknown' : 'Leave empty for any'}</small></legend>{values.map(([value,text]) =>
       <label key={value}><input type="checkbox" checked={form[key].includes(value)} onChange={() => toggle(key,value)} />{text}</label>)}</fieldset>
@@ -352,19 +367,51 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
   }
 
   const isEditing = Boolean(profileId || form.id)
-  return <div className="app-shell"><SiteHeader active="settings" /><main id="main-content" className="content profile-editor-page">
-    <a className="back-link profile-back-link" href="/profile">← All profiles</a>
-    <section className="profile-setup-hero"><div><h1>{isEditing ? 'Edit your job profile.' : 'Set up your job profile.'}</h1>
-      <p>{isEditing ? 'Update your search and the details you reuse in every application.' : 'Start with your goals. Add your skills and application details at your own pace.'}</p></div>
+  const enCv = form.cv?.languages?.en
+  const deCv = form.cv?.languages?.de
+  const unconfirmedLangs = (['en', 'de'] as const).filter(lang => form.cv?.languages?.[lang] && !form.cv.languages[lang]?.structured)
+  const photoUrl = form.id && form.photo && !removePhoto
+    ? `${API}/api/v1/profiles/${form.id}/photo?v=${encodeURIComponent(form.photo.updated_at)}`
+    : pendingPhoto?.preview
+  const openBaseCvLanguage = (lang: 'en' | 'de') => {
+    switchContentLanguage(lang)
+    navigateStep('documents')
+  }
+
+  return <div className="app-shell"><SiteHeader active="profiles" /><main id="main-content" className="content profile-editor-page">
+    {!singleProfile && !isEditing && <a className="back-link profile-back-link" href="/profile">← Back to Profile</a>}
+    <section className="profile-setup-hero">
+      <div className="profile-hero-copy">
+        <span className="atelier-eyebrow">{isEditing ? 'Direct 1-Click Profile Workspace' : 'Profile Setup'}</span>
+        <h1>{isEditing ? (form.name || 'Your job profile') : 'Set up your job profile'}</h1>
+        <p>{isEditing ? 'Manage your search goals, edit & confirm your base CV for auto-preparation, and save form details once.' : 'Start with your goals. Add your skills, base CV, and application details at your own pace.'}</p>
+      </div>
+      {isEditing && <div className="profile-hero-readiness" aria-label="Auto-preparation base CV status">
+        {(['en', 'de'] as const).map(lang => {
+          const entry = lang === 'en' ? enCv : deCv
+          const tone = !entry ? 'empty' : entry.structured ? 'ready' : 'pending'
+          return <button key={lang} type="button" className={`profile-cv-pill tone-${tone}`} onClick={() => openBaseCvLanguage(lang)}>
+            <span>{lang === 'en' ? 'English CV' : 'Deutsch CV'}</span>
+            <strong>{tone === 'ready' ? 'Auto-prep ✓' : tone === 'pending' ? 'Confirm CV →' : 'Add .tex'}</strong>
+          </button>
+        })}
+      </div>}
     </section>
+    {isEditing && unconfirmedLangs.length > 0 && step !== 'documents' && <div className="profile-autoprep-callout" role="status">
+      <div>
+        <strong>Unlock background auto-preparation in Base CV Studio</strong>
+        <p>Your {unconfirmedLangs.map(lang => lang === 'en' ? 'English' : 'German').join(' and ')} base CV {unconfirmedLangs.length > 1 ? 'are' : 'is'} uploaded but not yet confirmed. Confirm once in Profile so Radius drafts tailored applications automatically.</p>
+      </div>
+      <button type="button" className="primary-small-button" onClick={() => openBaseCvLanguage(unconfirmedLangs[0])}>Review &amp; confirm CV →</button>
+    </div>}
     <div ref={feedback}>{error && <div className="error-banner" role="alert">{error}{existingProfileId !== null && <> <a href={`/profile/${existingProfileId}/edit`}>Open your profile</a></>}</div>}
     {notice && <div className="profile-save-notice" role="status"><strong>{notice}</strong>{form.id && !returnTo && <a className="page-link" href={profileBoardLink(form)}>Explore jobs with this profile</a>}</div>}</div>
-    {loading ? <ProfileEditorSkeleton /> : loadFailed ? <div className="detail-panel"><p>This profile could not be loaded. Your saved details have not been changed.</p><a href="/profile" className="page-link">Back to profiles</a></div> : <div className="profile-workspace">
-      <aside className="profile-setup-sidebar"><nav aria-label="Profile setup"><ol>{[...setup, { id: 'review' as const, title: 'Review', ready: false, hint: '' }].map((section, index) => <li key={section.id}>
+    {loading ? <ProfileEditorSkeleton /> : loadFailed ? <div className="detail-panel"><p>This profile could not be loaded. Your saved details have not been changed.</p><a href="/profile" className="page-link">Reload profile</a></div> : <div className="profile-workspace">
+      <aside className="profile-setup-sidebar"><nav aria-label="Profile setup"><ol>{[...setup, ...(!isEditing ? [{ id: 'review' as const, title: 'Review', ready: false, hint: '' }] : [])].map((section, index) => <li key={section.id}>
         <button type="button" disabled={busy} aria-current={step === section.id ? 'step' : undefined} onClick={() => navigateStep(section.id)}>
-          <span className="profile-step-number" aria-hidden="true">{index + 1}</span><span>{section.title}<small>{section.id === 'review' ? 'Check & save' : section.ready ? 'Details added' : 'Add when ready'}</small></span>
+          <span className="profile-step-number" aria-hidden="true">{section.ready ? '✓' : index + 1}</span><span>{section.id === 'documents' ? 'Base CV & writing' : section.title}<small>{section.id === 'review' ? 'Check & save' : section.id === 'documents' && unconfirmedLangs.length > 0 ? 'Confirm CV' : section.ready ? 'Ready' : 'Add details'}</small></span>
         </button></li>)}</ol></nav>
-        <p>Only a profile name is required. You can save now and keep building later.</p>
+        {!isEditing && <p>Only a profile name is required. You can save now and keep building later.</p>}
       </aside>
       <div className="profile-editor-column">
       <form id="profile-editor-form" className="detail-panel profile-form profile-guided-form" noValidate onChangeCapture={() => setNotice('')} onSubmit={save}>
@@ -382,7 +429,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
           <div role="tabpanel" id="profile-language-panel" aria-labelledby={`profile-tab-${contentLanguage}`}>
 
         <section className="profile-step" data-profile-step="goals" hidden={step !== 'goals'} aria-labelledby="heading-goals">
-          <header className="profile-step-heading"><p>Step 1 of 5</p><h2 id="heading-goals" tabIndex={-1}>What would you like to do next?</h2><p>Give this search a name, choose roles and decide where you’d like to work.</p></header>
+          <header className="profile-step-heading">{!isEditing && <p>Step 1 of 5</p>}<h2 id="heading-goals" tabIndex={-1}>Job goals &amp; search area</h2><p>Name your search, list your target roles, and choose where you’d like to work.</p></header>
         <label>Profile name<input id="profile-name" required maxLength={120} value={form.name} onChange={event => setForm({ ...form, name: event.target.value })} placeholder="e.g. Product roles in Berlin" /></label>
         <label>{text('Roles you’re interested in', 'Gewünschte Positionen')} <small>{text('Separate with commas', 'Mit Kommas trennen')}</small><input value={rolesText} onChange={event => setRolesText(event.target.value)} placeholder="e.g. Product Manager, Product Owner" /></label>
         <details className="profile-advanced"><summary>Add a short profile summary</summary>
@@ -415,7 +462,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
 </details>
         </section>
         <section className="profile-step" data-profile-step="experience" hidden={step !== 'experience'} aria-labelledby="heading-experience">
-          <header className="profile-step-heading"><p>Step 2 of 5</p><h2 id="heading-experience" tabIndex={-1}>Start with what you know.</h2><p>Paid work, study and personal projects all count. Add only the experience you can stand behind.</p></header>
+          <header className="profile-step-heading">{!isEditing && <p>Step 2 of 5</p>}<h2 id="heading-experience" tabIndex={-1}>Experience, skills &amp; evidence</h2><p>Paid work, study and personal projects all count. Add only experience you can stand behind.</p></header>
           <details className="cv-import profile-advanced"><summary>Suggest skills from my CV text</summary><p className="muted">Paste CV text to suggest skills, then review the list below. The text is processed on this app’s server and is not saved or sent to an external AI service.</p>
           <label>CV text<textarea aria-label="CV text" maxLength={100000} value={cv} onChange={event => setCV(event.target.value)} placeholder="Paste the relevant experience and skills sections…" /></label>
           <p className="muted">Pasted text is temporary and isn’t included in Save profile. Suggest skills before leaving, or discard it when you’re finished.</p>
@@ -482,7 +529,7 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
         </fieldset>
         </section>
         <section className="profile-step" data-profile-step="details" hidden={step !== 'details'} aria-labelledby="heading-details">
-          <header className="profile-step-heading"><p>Step 3 of 5</p><h2 id="heading-details" tabIndex={-1}>Fewer forms to fill in later.</h2><p>Save your contact details and practical preferences once. Leave any answer you’re unsure about blank.</p></header>
+          <header className="profile-step-heading">{!isEditing && <p>Step 3 of 5</p>}<h2 id="heading-details" tabIndex={-1}>Application details &amp; form defaults</h2><p>Save your contact details and practical preferences once. Leave any answer you’re unsure about blank.</p></header>
         <fieldset className="profile-section"><legend>Contact details</legend>
           <p className="muted">Saved with this profile for application preparation and form filling. Enter confirmed facts only; leave unknown answers blank. Your profile name above is a label, not your applicant name.</p>
           <div className="profile-contact-grid">{(['first_name', 'last_name', 'email', 'phone', 'city', 'country'] as const).map(key => applicationField(key))}</div>
@@ -518,23 +565,34 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
         </fieldset>
         </section>
         <section className="profile-step" data-profile-step="documents" hidden={step !== 'documents'} aria-labelledby="heading-documents">
-          <header className="profile-step-heading"><p>Step 4 of 5</p><h2 id="heading-documents" tabIndex={-1}>Make each application sound like you.</h2><p>Attach a CV in either language and add examples of your work. You can come back to this before your first application.</p></header>
-        <fieldset id="profile-cv" className="profile-section profile-cv-attachment"><legend>{text('Base LaTeX CVs', 'LaTeX-Lebenslauf')}</legend>
-          <p><a href="/cv-templates/cv-en.tex" download>English starter</a> · <a href="/cv-templates/cv-de.tex" download>German starter</a>. Replace all placeholders with verified facts before uploading.</p>
-          <p>{text('Save an English and a German .tex CV. Applications automatically select the matching language. Work and study history, including responsibilities, comes directly from the marked CV.', 'Speichere einen englischen und einen deutschen .tex-Lebenslauf. Bewerbungen wählen automatisch die passende Sprache. Beruflicher Werdegang, Ausbildung und Aufgaben werden aus den markierten Einträgen übernommen.')}</p>
-          {([contentLanguage] as const).map(language => <div key={language}>
-            <label>{language === 'en' ? 'English' : 'German'} base CV<input type="file" accept=".tex" disabled={busy}
-              onChange={event => { const file = event.target.files?.[0]; if (!file) return; if (!/\.tex$/i.test(file.name) || file.size > 5 * 1024 * 1024) { setError('Choose a LaTeX .tex CV up to 5 MB.'); event.target.value = ''; return } setPendingCVs(current => ({ ...current, [language]: file })); event.target.value = ''; setError('') }} /></label>
-            {form.cv?.languages?.[language] && <div className="profile-file-chip">
-              <span>{form.cv.languages[language].filename}</span>
-              <a className="page-link" href={`${API}/api/v1/profiles/${form.id}/cv?language=${language}`}>Download</a>
-            </div>}
-            {pendingCVs[language] && <div className="profile-pending-cv"><p>{pendingCVs[language]!.name} · ready to save</p><button type="button" className="text-button" onClick={() => setPendingCVs(current => { const remaining = { ...current }; delete remaining[language]; return remaining })}>Cancel upload</button></div>}
-          </div>)}
-          {form.cv && !Object.keys(form.cv.languages ?? {}).length && <p>Replace the previous CV ({form.cv.filename}) with marked LaTeX sources.</p>}
-          {form.cv && <div className="profile-row-actions"><button type="button" className="text-button text-danger" disabled={busy} onClick={() => void removeCV()}>{text('Remove all base CVs', 'Alle Lebensläufe entfernen')}</button></div>}
-          <details><summary>{text('Prompt for formatting my existing LaTeX CV', 'Prompt zum Formatieren meines LaTeX-Lebenslaufs')}</summary><p>{text('Paste this into ChatGPT with your original CV. Review the facts before uploading both files.', 'Füge diesen Prompt mit deinem ursprünglichen Lebenslauf in ChatGPT ein. Prüfe die Fakten, bevor du beide Dateien hochlädst.')}</p><textarea aria-label="CV formatting prompt" readOnly rows={12} value={contentLanguage === 'de' ? cvFormattingPromptDe : cvFormattingPrompt} /></details>
-        </fieldset>
+          <header className="profile-step-heading">{!isEditing && <p>Step 4 of 5</p>}<h2 id="heading-documents" tabIndex={-1}>Base CV &amp; writing voice</h2><p>Edit and confirm your structured base CV directly here, add an optional photo, and shape your writing style.</p></header>
+        <BaseCvStudio
+          profileId={form.id}
+          cv={form.cv}
+          photoUrl={photoUrl}
+          language={contentLanguage}
+          pendingCVs={pendingCVs}
+          busy={busy}
+          onSwitchLanguage={switchContentLanguage}
+          onSelectPending={(lang, file) => setPendingCVs(current => ({ ...current, [lang]: file }))}
+          onCancelPending={lang => setPendingCVs(current => { const remaining = { ...current }; delete remaining[lang]; return remaining })}
+          onCvReplaced={nextCv => setStoredForm(current => ({ ...current, cv: nextCv }))}
+          onStructuredSaved={lang => setStoredForm(current => {
+            if (!current.cv) return current
+            const existing = current.cv.languages?.[lang]
+            return {
+              ...current,
+              cv: {
+                ...current.cv,
+                languages: {
+                  ...current.cv.languages,
+                  [lang]: { filename: existing?.filename ?? `cv-${lang}.tex`, structured: true },
+                },
+              },
+            }
+          })}
+          onRemoveAll={() => void removeCV()}
+        />
         <fieldset className="profile-section" id="profile-photo"><legend>{text('CV photo (optional)', 'Bewerbungsfoto (optional)')}</legend>
           <p>{text('Use a saved photo in CV previews and PDF exports in either language. Radius uses the photo locally.', 'Nutze ein gespeichertes Foto für Lebenslauf-Vorschauen und PDF-Exporte in beiden Sprachen. Radius verwendet das Foto lokal.')}</p>
           <label>{text('Profile photo', 'Profilfoto')}<input type="file" accept="image/png,.png" disabled={busy} onChange={event => {
@@ -616,9 +674,9 @@ function ProfileEditorPage({ profileId }: { profileId?: number }) {
           </div>
         </fieldset>
         <footer className="profile-flow-footer"><span className="profile-save-state">{busy ? 'Working…' : dirty ? 'Unsaved changes' : form.id ? 'All changes saved' : 'Not saved yet'}</span><div>
-          {step !== 'goals' && <button type="button" className="secondary-button" disabled={busy} onClick={() => navigateStep(stepOrder[stepOrder.indexOf(step) - 1])}>Back</button>}
-          <button className={step === 'review' ? 'primary-button' : 'secondary-button'} disabled={busy} type="submit">{busy ? 'Saving…' : returnTo ? 'Save & continue' : !form.id && step !== 'review' ? 'Save progress' : 'Save profile'}</button>
-          {step !== 'review' && <button className="primary-button" disabled={busy} type="button" onClick={() => { if (validate(step)) navigateStep(stepOrder[stepOrder.indexOf(step) + 1]) }}>Continue</button>}
+          {!isEditing && step !== 'goals' && <button type="button" className="secondary-button" disabled={busy} onClick={() => navigateStep(stepOrder[stepOrder.indexOf(step) - 1])}>Back</button>}
+          <button className={isEditing || step === 'review' ? 'primary-button' : 'secondary-button'} disabled={busy} type="submit">{busy ? 'Saving…' : returnTo ? 'Save & continue' : !form.id && step !== 'review' ? 'Save progress' : 'Save profile'}</button>
+          {!isEditing && step !== 'review' && <button className="primary-button" disabled={busy} type="button" onClick={() => { if (validate(step)) navigateStep(stepOrder[stepOrder.indexOf(step) + 1]) }}>Continue</button>}
         </div></footer>
       </form>
       {form.id && <details className="detail-panel profile-delete-section"><summary>Manage profile</summary><p>Delete this profile and its saved application context.</p><button type="button" className="profile-delete-button" disabled={busy} onClick={() => void removeProfile()}>Delete profile</button></details>}

@@ -87,7 +87,9 @@ function JobFeedCard({
     <header className="application-job-card-header">
       <div className="application-role">
         <a className="application-job-title" href={href}>{job.title}</a>
-        <small className="application-company-name">{job.company_name}{job.department ? ` · ${job.department}` : ''}</small>
+        <small className="application-company-name">
+          {[job.company_name, job.department, job.location_text || 'Location not stated', formatDate(lastUpdated)].filter(Boolean).join(' · ')}
+        </small>
         {(job.expired || job.is_active === false) && <small className="application-closed">{job.is_active === false
           ? `Posting closed${job.closed_at ? ` · ${formatDate(job.closed_at)}` : ''}` : 'Posting expired'}</small>}
       </div>
@@ -105,13 +107,9 @@ function JobFeedCard({
         {showProfileName && profileName && <span className="application-card-profile-name">{profileName}</span>}
       </div>
     </header>
-    <div className="application-job-facts">
-      <span><small>Work location</small>{job.location_text || 'Unknown (not stated)'}</span>
-      <span><small>Last updated</small>{formatDate(lastUpdated)}</span>
-    </div>
     <JobOverviewTags job={job} />
-    {profileId !== undefined && job.profile_match && <p className="application-matching-skills"><strong>Matching requirements:</strong> {matchingSkills.length ? matchingSkills.join(' · ') : matchPending ? 'Analysing…' : matchRefreshing ? 'Updating…' : 'None shown in your CV yet'}</p>}
-    {languageRequirements && <p className="application-language-requirements"><strong>Language requirements:</strong> {languageRequirements}</p>}
+    {profileId !== undefined && job.profile_match && (matchingSkills.length > 0 || matchPending || matchRefreshing) && <p className="application-matching-skills"><strong>Matches:</strong> {matchingSkills.length ? matchingSkills.join(' · ') : matchPending ? 'Analysing…' : 'Updating…'}</p>}
+    {languageRequirements && <p className="application-language-requirements"><strong>Languages:</strong> {languageRequirements}</p>}
     {nextMoves.length > 0 && profileId !== undefined && <div className="application-quick-moves" aria-label="Move this application to its next state">
       <span className="application-quick-moves-label">Next move</span>
       {nextMoves.map(nextStatus => <button type="button" key={nextStatus}

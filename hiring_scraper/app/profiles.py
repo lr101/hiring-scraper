@@ -499,9 +499,16 @@ def delete_photo(profile_id: int, session: Session = Depends(get_session)):
 
 
 def cv_metadata(cv):
-    return None if cv is None else {'filename': cv.filename, 'content_type': cv.content_type,
-                                   'size_bytes': cv.size_bytes, 'updated_at': cv.updated_at.isoformat(),
-                                   'languages': {key: {'filename': value['filename']} for key, value in (cv.variants or {}).items()}}
+    return None if cv is None else {
+        'filename': cv.filename,
+        'content_type': cv.content_type,
+        'size_bytes': cv.size_bytes,
+        'updated_at': cv.updated_at.isoformat(),
+        'languages': {
+            key: {'filename': value['filename'], 'structured': bool(value.get('document'))}
+            for key, value in (cv.variants or {}).items()
+        },
+    }
 
 
 def _cv_career_facts(cv) -> dict:
