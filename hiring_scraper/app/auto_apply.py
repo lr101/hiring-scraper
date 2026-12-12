@@ -15,7 +15,8 @@ Hard rules (see docs/auto-apply.md):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+import math
 from email import policy as email_policy
 from email.message import EmailMessage
 from email.utils import format_datetime, formataddr, make_msgid
@@ -117,9 +118,14 @@ MAX_LOG_ENTRIES = 60
 PLAN_BATCH_LIMIT = 25
 MAX_IN_FLIGHT = 5
 CIRCUIT_BREAKER_THRESHOLD = 3
+COMPANY_COOLDOWN_DAYS = 15
+COMPANY_COOLDOWN = timedelta(days=COMPANY_COOLDOWN_DAYS)
 
-ACTIVE_RADIUS_STATUSES = ('open', 'in_gots_hand', 'waiting_for_reply', 'automated_application', 'interview', 'accepted')
-ACTIVE_SHEET_STATUSES = ('planned', 'applied', 'interview', 'accepted')
+ACTIVE_ENGAGEMENT_RADIUS_STATUSES = ('open', 'in_gots_hand', 'interview', 'accepted')
+APPLIED_COOLDOWN_RADIUS_STATUSES = ('waiting_for_reply', 'automated_application', 'rejected')
+ACTIVE_RADIUS_STATUSES = (*ACTIVE_ENGAGEMENT_RADIUS_STATUSES, 'waiting_for_reply', 'automated_application')
+ACTIVE_ENGAGEMENT_SHEET_STATUSES = ('planned', 'interview', 'accepted')
+ACTIVE_SHEET_STATUSES = (*ACTIVE_ENGAGEMENT_SHEET_STATUSES, 'applied')
 IN_FLIGHT_STATES = ('queued', 'preparing', 'awaiting_approval', 'ready', 'sending')
 ALL_LEDGER_STATES = ('queued', 'preparing', 'awaiting_approval', 'ready', 'sending', 'sent',
                      'dry_run_done', 'needs_manual', 'failed', 'skipped', 'uncertain')
@@ -127,7 +133,8 @@ TERMINAL_STAGES = frozenset({'rejected', 'closed', 'not_interested'})
 # Blocks that clear by themselves: the row waits instead of being skipped.
 TRANSIENT_REASONS = frozenset({
     'daily_limit_reached', 'sheet_stale', 'smtp_not_configured', 'profile_match_stale', 'job_match_dirty',
-    'company_active_radius', 'company_active_sheet', 'company_active_ledger', 'circuit_breaker_paused',
+    'company_active_radius', 'company_active_sheet', 'company_active_ledger', 'company_cooldown',
+    'circuit_breaker_paused',
 })
 SMTP_ERROR_CATEGORIES = frozenset({
     'auth_failed', 'connect_failed', 'recipient_refused', 'sender_refused', 'data_error', 'timeout', 'other',
@@ -632,19 +639,219 @@ class Eligibility:
     score: int | None = None
 
 
-def _ledger_row_blocks_company(session: Session, profile_id: int, row: AutoApplication) -> bool:
-    """A live row in flight, uncertain, attempted-but-unresolved, or sent while its Journey stage is active."""
-    if row.state in IN_FLIGHT_STATES or row.state == 'uncertain':
+@dataclass(frozen=True)
+class _CompanyBlock:
+    reason: str
+    source: str
+    same_job: bool = False
+    recent_job_id: int | None = None
+    recent_job_title: str | None = None
+    applied_at: datetime | date | None = None
+    allow_after: datetime | date | None = None
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _within_company_cooldown_dt(applied_at: datetime | None, now: datetime) -> bool:
+    if applied_at is None:
+        return False
+    return _as_utc(now) - _as_utc(applied_at) < COMPANY_COOLDOWN
+
+
+def _within_company_cooldown_date(applied_date: date | None, now: datetime) -> bool:
+    if applied_date is None:
+        return False
+    return (_as_utc(now).date() - applied_date) < COMPANY_COOLDOWN
+
+
+def _same_company(other_job: Job | None, c_keys: set[str], employer_company_id: int | None) -> bool:
+    if other_job is None:
+        return False
+    if c_keys and c_keys.intersection(job_company_keys(other_job)):
         return True
+    return employer_company_id is not None and other_job.employer_company_id == employer_company_id
+
+
+def _block_allow_after_key(block: _CompanyBlock) -> datetime:
+    if isinstance(block.allow_after, datetime):
+        return _as_utc(block.allow_after)
+    if isinstance(block.allow_after, date):
+        return datetime(block.allow_after.year, block.allow_after.month, block.allow_after.day, tzinfo=timezone.utc)
+    return datetime.max.replace(tzinfo=timezone.utc)
+
+
+def _pick_stronger_block(current: _CompanyBlock | None, candidate: _CompanyBlock | None) -> _CompanyBlock | None:
+    if candidate is None:
+        return current
+    if current is None:
+        return candidate
+    if current.allow_after is None:
+        return current
+    if candidate.allow_after is None:
+        return candidate
+    return candidate if _block_allow_after_key(candidate) > _block_allow_after_key(current) else current
+
+
+def _journey_app_company_block(
+    app: JobApplication,
+    applied_at_event: datetime | None,
+    now: datetime,
+    *,
+    include_drafts: bool = True,
+) -> _CompanyBlock | None:
+    """Return a company block for a different-job Journey row, or None once the 15-day cooldown passes."""
+    title = app.job.title if app.job is not None else None
+    active_statuses = ACTIVE_ENGAGEMENT_RADIUS_STATUSES if include_drafts else ('interview', 'accepted')
+    if app.status in active_statuses:
+        return _CompanyBlock('company_active_radius', 'journey', recent_job_id=app.job_id, recent_job_title=title)
+    is_applied = app.status in APPLIED_COOLDOWN_RADIUS_STATUSES or (
+        app.status == 'closed'
+        and (applied_at_event is not None or app.previous_status in ('waiting_for_reply', 'automated_application', 'interview', 'accepted'))
+    )
+    if not is_applied:
+        return None
+    raw_ts = applied_at_event or app.updated_at or app.created_at
+    if raw_ts is None:
+        return None
+    ts = _as_utc(raw_ts)
+    if not _within_company_cooldown_dt(ts, now):
+        return None
+    reason = 'company_active_radius' if app.status in ('waiting_for_reply', 'automated_application') else 'company_cooldown'
+    return _CompanyBlock(reason, 'journey', recent_job_id=app.job_id, recent_job_title=title,
+                         applied_at=ts, allow_after=ts + COMPANY_COOLDOWN)
+
+
+def _sheet_row_company_block(
+    row: ExternalApplication,
+    now: datetime,
+    *,
+    include_planned: bool = True,
+) -> _CompanyBlock | None:
+    """Return a company block for a sheet row, allowing a different job 15 days after applying."""
+    active_statuses = ACTIVE_ENGAGEMENT_SHEET_STATUSES if include_planned else ('interview', 'accepted')
+    if row.status in active_statuses:
+        return _CompanyBlock('company_active_sheet', 'sheet', recent_job_id=row.matched_job_id, recent_job_title=row.title)
+    if row.status == 'applied':
+        if row.event_date is not None:
+            if _within_company_cooldown_date(row.event_date, now):
+                return _CompanyBlock('company_active_sheet', 'sheet', recent_job_id=row.matched_job_id,
+                                     recent_job_title=row.title, applied_at=row.event_date,
+                                     allow_after=row.event_date + COMPANY_COOLDOWN)
+            return None
+        if row.first_seen_at is not None:
+            ts = _as_utc(row.first_seen_at)
+            if _within_company_cooldown_dt(ts, now):
+                return _CompanyBlock('company_active_sheet', 'sheet', recent_job_id=row.matched_job_id,
+                                     recent_job_title=row.title, applied_at=ts, allow_after=ts + COMPANY_COOLDOWN)
+        return None
+    if row.status in ('rejected', 'closed') and row.event_date is not None:
+        if _within_company_cooldown_date(row.event_date, now):
+            return _CompanyBlock('company_cooldown', 'sheet', recent_job_id=row.matched_job_id,
+                                 recent_job_title=row.title, applied_at=row.event_date,
+                                 allow_after=row.event_date + COMPANY_COOLDOWN)
+    return None
+
+
+def _ledger_row_company_block(
+    row: AutoApplication,
+    mode: str,
+    now: datetime,
+    *,
+    include_in_flight: bool = True,
+) -> _CompanyBlock | None:
+    """Return a company block for a ledger row, allowing a different job 15 days after sending."""
+    title = row.job.title if row.job is not None else None
+    if row.state in IN_FLIGHT_STATES:
+        if include_in_flight and (row.mode == 'live' or row.mode == mode):
+            return _CompanyBlock('company_active_ledger', 'auto_apply', recent_job_id=row.job_id, recent_job_title=title)
+        if not include_in_flight and row.mode == 'live' and row.state == 'sending':
+            return _CompanyBlock('company_active_ledger', 'auto_apply', recent_job_id=row.job_id, recent_job_title=title)
+        return None
+    if row.mode != 'live':
+        return None
+    if row.state == 'uncertain':
+        return _CompanyBlock('company_active_ledger', 'auto_apply', recent_job_id=row.job_id, recent_job_title=title)
     if row.state == 'needs_manual':
-        return bool(row.send_attempted) and row.reason != 'bounced'
-    if row.state != 'sent' or row.job_id is None:
-        return row.state == 'sent'
-    statuses = set(session.scalars(select(JobApplication.status).where(
-        JobApplication.profile_id == profile_id,
-        JobApplication.job_id.in_(sorted(_group_job_ids(session, row.job_id))),
-    )).all())
-    return not (statuses and statuses <= TERMINAL_STAGES)
+        if not row.send_attempted or row.reason == 'bounced':
+            return None
+        raw_ts = row.sent_at or row.sending_started_at or row.updated_at or row.created_at
+        if raw_ts is None:
+            return _CompanyBlock('company_active_ledger', 'auto_apply', recent_job_id=row.job_id, recent_job_title=title)
+        ts = _as_utc(raw_ts)
+        if _within_company_cooldown_dt(ts, now):
+            return _CompanyBlock('company_active_ledger', 'auto_apply', recent_job_id=row.job_id,
+                                 recent_job_title=title, applied_at=ts, allow_after=ts + COMPANY_COOLDOWN)
+        return None
+    if row.state == 'sent':
+        raw_ts = row.sent_at or row.sending_started_at or row.updated_at or row.created_at
+        if raw_ts is None:
+            return _CompanyBlock('company_cooldown', 'auto_apply', recent_job_id=row.job_id, recent_job_title=title)
+        ts = _as_utc(raw_ts)
+        if _within_company_cooldown_dt(ts, now):
+            return _CompanyBlock('company_cooldown', 'auto_apply', recent_job_id=row.job_id,
+                                 recent_job_title=title, applied_at=ts, allow_after=ts + COMPANY_COOLDOWN)
+    return None
+
+
+def _applied_timestamps_for_jobs(session: Session, profile_id: int, job_ids: set[int]) -> dict[int, datetime]:
+    """Latest 'applied' momentum timestamp for each job_id (matching across vacancy groups)."""
+    if not job_ids:
+        return {}
+    group_rows = session.execute(
+        select(JobVacancyGroup.job_id, JobVacancyGroup.vacancy_group_id)
+        .where(JobVacancyGroup.job_id.in_(sorted(job_ids)))
+    ).all()
+    group_by_job = {int(jid): int(gid) for jid, gid in group_rows}
+    group_ids = set(group_by_job.values())
+    all_job_ids = set(job_ids)
+    sibling_to_group: dict[int, int] = dict(group_by_job)
+    if group_ids:
+        for sibling_id, gid in session.execute(
+            select(JobVacancyGroup.job_id, JobVacancyGroup.vacancy_group_id)
+            .where(JobVacancyGroup.vacancy_group_id.in_(sorted(group_ids)))
+        ).all():
+            all_job_ids.add(int(sibling_id))
+            sibling_to_group[int(sibling_id)] = int(gid)
+    events = session.execute(
+        select(ApplicationMomentumEvent.job_id, ApplicationMomentumEvent.occurred_at)
+        .where(
+            ApplicationMomentumEvent.profile_id == profile_id,
+            ApplicationMomentumEvent.event_type == 'applied',
+            ApplicationMomentumEvent.job_id.in_(sorted(all_job_ids)),
+        )
+    ).all()
+    by_job: dict[int, datetime] = {}
+    by_group: dict[int, datetime] = {}
+    for ev_job_id, occurred_at in events:
+        if ev_job_id is None or occurred_at is None:
+            continue
+        ts = _as_utc(occurred_at)
+        jid = int(ev_job_id)
+        if jid not in by_job or ts > by_job[jid]:
+            by_job[jid] = ts
+        gid = sibling_to_group.get(jid)
+        if gid is not None and (gid not in by_group or ts > by_group[gid]):
+            by_group[gid] = ts
+    result: dict[int, datetime] = {}
+    for jid in job_ids:
+        ts = by_job.get(jid)
+        gid = group_by_job.get(jid)
+        gts = by_group.get(gid) if gid is not None else None
+        if ts is not None and gts is not None:
+            result[jid] = max(ts, gts)
+        elif ts is not None:
+            result[jid] = ts
+        elif gts is not None:
+            result[jid] = gts
+    return result
+
+
+def _ledger_row_blocks_company(session: Session, profile_id: int, row: AutoApplication, *,
+                               now: datetime | None = None) -> bool:
+    """Backward-compatible wrapper around ``_ledger_row_company_block`` for live ledger rows."""
+    return _ledger_row_company_block(row, 'live', now or utcnow()) is not None
 
 
 def _sheet_role_blocks(session: Session, job: Job, job_ids: set[int], c_keys: tuple[str, ...]) -> bool:
@@ -722,36 +929,312 @@ def _ledger_row_blocks_vacancy(mode: str):
     )
 
 
-def _company_blocker(session: Session, profile_id: int, c_keys: tuple[str, ...], mode: str,
-                     own_id: int | None, *, active_apps: list[JobApplication] | None = None) -> str | None:
+def _find_company_block(
+    session: Session,
+    profile_id: int,
+    c_keys: tuple[str, ...],
+    mode: str,
+    own_id: int | None,
+    *,
+    employer_company_id: int | None = None,
+    own_claim_token: str | None = None,
+    tracked_apps: list[JobApplication] | None = None,
+    exclude_job_ids: set[int] | None = None,
+    exclude_title_key: str = '',
+    exclude_urls: set[str] | None = None,
+    include_drafts: bool = True,
+    now: datetime | None = None,
+) -> _CompanyBlock | None:
+    """Find the strongest active engagement or 15-day cooldown block for another job at the same company."""
     key_set = set(c_keys)
-    if active_apps is None:
-        active_apps = session.scalars(
+    if not key_set and employer_company_id is None:
+        return None
+    now = _as_utc(now or utcnow())
+    excluded_ids = exclude_job_ids or set()
+    excluded_urls = exclude_urls or set()
+    block: _CompanyBlock | None = None
+
+    def _is_excluded_job(other_job: Job | None, other_job_id: int | None) -> bool:
+        if other_job_id is not None and other_job_id in excluded_ids:
+            return True
+        if other_job is not None and (exclude_title_key or excluded_urls):
+            return _same_role_as_job(other_job, c_keys, exclude_title_key, excluded_urls)
+        return False
+
+    if tracked_apps is None:
+        tracked_apps = session.scalars(
             select(JobApplication)
-            .where(JobApplication.profile_id == profile_id, JobApplication.status.in_(ACTIVE_RADIUS_STATUSES))
+            .where(JobApplication.profile_id == profile_id, JobApplication.status.notin_(('new', 'not_interested')))
             .options(joinedload(JobApplication.job).joinedload(Job.employer_company),
                      joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company))
         ).unique().all()
-    if any(app.job is not None and key_set.intersection(job_company_keys(app.job)) for app in active_apps):
-        return 'company_active_radius'
-    if session.scalar(select(ExternalApplication.id).where(
-        ExternalApplication.status.in_(ACTIVE_SHEET_STATUSES),
-        ExternalApplication.company_keys.overlap(list(c_keys)),
-    ).limit(1)) is not None:
-        return 'company_active_sheet'
-    others = session.scalars(select(AutoApplication).where(
+    company_apps = [
+        app for app in tracked_apps
+        if app.status not in ('new', 'not_interested')
+        and not _is_excluded_job(app.job, app.job_id)
+        and _same_company(app.job, key_set, employer_company_id)
+    ]
+    if company_apps:
+        applied_ts = _applied_timestamps_for_jobs(session, profile_id, {app.job_id for app in company_apps})
+        for app in company_apps:
+            block = _pick_stronger_block(
+                block,
+                _journey_app_company_block(app, applied_ts.get(app.job_id), now, include_drafts=include_drafts),
+            )
+
+    if c_keys:
+        sheet_rows = session.scalars(select(ExternalApplication).where(
+            ExternalApplication.company_keys.overlap(list(c_keys)),
+        )).all()
+        for row in sheet_rows:
+            if row.matched_job_id is not None and row.matched_job_id in excluded_ids:
+                continue
+            if exclude_title_key and row.title_key == exclude_title_key:
+                continue
+            if excluded_urls and row.url_key and _dedicated_vacancy_url(row.url_key) in excluded_urls:
+                continue
+            block = _pick_stronger_block(block, _sheet_row_company_block(row, now, include_planned=include_drafts))
+
+    ledger_filters = [
         AutoApplication.profile_id == profile_id,
         AutoApplication.id != (own_id or 0),
-        AutoApplication.company_keys.overlap(list(c_keys)),
         or_(AutoApplication.mode == 'live', AutoApplication.mode == mode),
         AutoApplication.state.in_((*IN_FLIGHT_STATES, 'sent', 'uncertain', 'needs_manual')),
-    )).all()
+    ]
+    company_match = []
+    if c_keys:
+        company_match.append(AutoApplication.company_keys.overlap(list(c_keys)))
+    if employer_company_id is not None:
+        company_match.append(AutoApplication.job.has(Job.employer_company_id == employer_company_id))
+    others = session.scalars(
+        select(AutoApplication)
+        .where(*ledger_filters, or_(*company_match))
+        .options(joinedload(AutoApplication.job).joinedload(Job.employer_company),
+                 joinedload(AutoApplication.job).joinedload(Job.feed).joinedload(JobFeed.company))
+    ).unique().all()
     for other in others:
-        if other.mode == 'live' and _ledger_row_blocks_company(session, profile_id, other):
-            return 'company_active_ledger'
-        if other.mode == 'dry_run' and other.state in IN_FLIGHT_STATES:
-            return 'company_active_ledger'
-    return None
+        if _is_excluded_job(other.job, other.job_id):
+            continue
+        block = _pick_stronger_block(
+            block,
+            _ledger_row_company_block(other, mode, now, include_in_flight=include_drafts),
+        )
+
+    receipt_cutoff = now - COMPANY_COOLDOWN
+    receipt_stmt = (
+        select(AutoApplySendReceipt, Job)
+        .join(Job, AutoApplySendReceipt.job_id == Job.id)
+        .where(AutoApplySendReceipt.created_at > receipt_cutoff)
+        .options(joinedload(Job.employer_company), joinedload(Job.feed).joinedload(JobFeed.company))
+    )
+    if own_claim_token:
+        receipt_stmt = receipt_stmt.where(AutoApplySendReceipt.claim_token.is_distinct_from(own_claim_token))
+    for receipt, receipt_job in session.execute(receipt_stmt).unique().all():
+        if _is_excluded_job(receipt_job, receipt.job_id):
+            continue
+        if _same_company(receipt_job, key_set, employer_company_id):
+            ts = _as_utc(receipt.created_at)
+            if _within_company_cooldown_dt(ts, now):
+                block = _pick_stronger_block(
+                    block,
+                    _CompanyBlock('company_cooldown', 'auto_apply', recent_job_id=receipt_job.id,
+                                  recent_job_title=receipt_job.title, applied_at=ts,
+                                  allow_after=ts + COMPANY_COOLDOWN),
+                )
+    return block
+
+
+def _company_blocker(
+    session: Session,
+    profile_id: int,
+    c_keys: tuple[str, ...],
+    mode: str,
+    own_id: int | None,
+    *,
+    employer_company_id: int | None = None,
+    own_claim_token: str | None = None,
+    tracked_apps: list[JobApplication] | None = None,
+    active_apps: list[JobApplication] | None = None,
+    now: datetime | None = None,
+) -> str | None:
+    block = _find_company_block(
+        session,
+        profile_id,
+        c_keys,
+        mode,
+        own_id,
+        employer_company_id=employer_company_id,
+        own_claim_token=own_claim_token,
+        tracked_apps=tracked_apps if tracked_apps is not None else active_apps,
+        now=now,
+    )
+    return block.reason if block is not None else None
+
+
+def _format_company_block(block: _CompanyBlock, company_name: str | None, now: datetime) -> dict[str, Any]:
+    company_label = company_name or 'this company'
+    applied_iso = block.applied_at.isoformat() if block.applied_at is not None else None
+    allow_iso = block.allow_after.isoformat() if block.allow_after is not None else None
+    days_remaining: int | None = None
+    allow_date_str: str | None = None
+    applied_date_str: str | None = None
+    if isinstance(block.applied_at, datetime):
+        applied_date_str = _as_utc(block.applied_at).date().isoformat()
+    elif isinstance(block.applied_at, date):
+        applied_date_str = block.applied_at.isoformat()
+    if isinstance(block.allow_after, datetime):
+        remaining_seconds = (_as_utc(block.allow_after) - _as_utc(now)).total_seconds()
+        days_remaining = max(1, math.ceil(remaining_seconds / 86400))
+        allow_date_str = _as_utc(block.allow_after).date().isoformat()
+    elif isinstance(block.allow_after, date):
+        days_remaining = max(1, (block.allow_after - _as_utc(now).date()).days)
+        allow_date_str = block.allow_after.isoformat()
+
+    role_part = f' ({block.recent_job_title})' if block.recent_job_title else ''
+    if block.same_job:
+        message = f'You already applied to this role at {company_label}. Radius does not apply to the same job twice.'
+    elif allow_date_str is not None:
+        date_part = f' on {applied_date_str}' if applied_date_str else ''
+        day_word = 'day' if days_remaining == 1 else 'days'
+        message = (
+            f'You already applied to {company_label}{role_part}{date_part}. '
+            f'You can apply to a different role at this company after {allow_date_str} '
+            f'({days_remaining} {day_word} remaining of the {COMPANY_COOLDOWN_DAYS}-day company limit).'
+        )
+    else:
+        message = (
+            f'You already have an active application with {company_label}{role_part}. '
+            f'Wait until it is resolved before applying to another role there.'
+        )
+    return {
+        'blocked': True,
+        'reason': block.reason,
+        'same_job': block.same_job,
+        'company_name': company_name,
+        'source': block.source,
+        'recent_job_id': block.recent_job_id,
+        'recent_job_title': block.recent_job_title,
+        'applied_at': applied_iso,
+        'allow_after': allow_iso,
+        'cooldown_days': COMPANY_COOLDOWN_DAYS,
+        'days_remaining': days_remaining,
+        'message': message,
+    }
+
+
+def company_application_limit(
+    session: Session,
+    profile_id: int,
+    job: Job,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Check whether applying to ``job`` violates the same-job or 15-day same-company rule."""
+    now = _as_utc(now or utcnow())
+    _, job_ids, all_keys = vacancy_scope(session, job)
+    company_name = job_company_name(job)
+    c_keys = tuple(company_keys(company_name))
+    title_key = normalize_title(job.title)
+    job_urls = _job_dedicated_urls(job)
+
+    tracked_apps = session.scalars(
+        select(JobApplication)
+        .where(JobApplication.profile_id == profile_id, JobApplication.status.notin_(('new', 'not_interested')))
+        .options(
+            joinedload(JobApplication.job).joinedload(Job.employer_company),
+            joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
+        )
+    ).unique().all()
+
+    applied_same_job_statuses = ('waiting_for_reply', 'automated_application', 'interview', 'accepted', 'rejected')
+    for app in tracked_apps:
+        if app.status not in applied_same_job_statuses:
+            continue
+        if app.job_id in job_ids or (app.job is not None and _same_role_as_job(app.job, c_keys, title_key, job_urls)):
+            return _format_company_block(
+                _CompanyBlock('already_applied', 'journey', same_job=True, recent_job_id=app.job_id,
+                              recent_job_title=app.job.title if app.job is not None else None),
+                company_name,
+                now,
+            )
+
+    if session.scalar(select(AutoApplySendReceipt.job_id).where(
+        AutoApplySendReceipt.job_id.in_(sorted(job_ids))
+    ).limit(1)) is not None:
+        return _format_company_block(
+            _CompanyBlock('already_applied', 'auto_apply', same_job=True, recent_job_id=job.id,
+                          recent_job_title=job.title),
+            company_name,
+            now,
+        )
+    if (c_keys and title_key) or job_urls:
+        receipt_jobs = session.scalars(
+            select(Job)
+            .join(AutoApplySendReceipt, AutoApplySendReceipt.job_id == Job.id)
+            .options(joinedload(Job.employer_company), joinedload(Job.feed).joinedload(JobFeed.company))
+        ).unique().all()
+        for receipt_job in receipt_jobs:
+            if _same_role_as_job(receipt_job, c_keys, title_key, job_urls):
+                return _format_company_block(
+                    _CompanyBlock('already_applied', 'auto_apply', same_job=True, recent_job_id=receipt_job.id,
+                                  recent_job_title=receipt_job.title),
+                    company_name,
+                    now,
+                )
+
+    same_vacancy_ledger = session.scalar(select(AutoApplication).where(
+        AutoApplication.profile_id == profile_id,
+        AutoApplication.mode == 'live',
+        or_(AutoApplication.vacancy_key.in_(sorted(all_keys)), AutoApplication.job_id.in_(sorted(job_ids))),
+        or_(
+            AutoApplication.state.in_(('sending', 'sent', 'uncertain')),
+            and_(AutoApplication.state == 'needs_manual', AutoApplication.send_attempted.is_(True),
+                 AutoApplication.reason.is_distinct_from('bounced')),
+        ),
+    ).limit(1))
+    if same_vacancy_ledger is not None:
+        return _format_company_block(
+            _CompanyBlock('already_applied', 'auto_apply', same_job=True, recent_job_id=same_vacancy_ledger.job_id,
+                          recent_job_title=job.title),
+            company_name,
+            now,
+        )
+
+    apply_url = (job.raw_metadata or {}).get('apply_url')
+    sheet_urls = {u for u in (normalize_url(job.url), normalize_url(apply_url)) if u}
+    sheet_conds = [ExternalApplication.matched_job_id.in_(sorted(job_ids))]
+    if sheet_urls:
+        sheet_conds.append(ExternalApplication.url_key.in_(sorted(sheet_urls)))
+    if c_keys and title_key:
+        sheet_conds.append(and_(ExternalApplication.company_keys.overlap(list(c_keys)),
+                                ExternalApplication.title_key == title_key))
+    same_sheet = session.scalar(select(ExternalApplication).where(
+        ExternalApplication.status.in_(('applied', 'interview', 'accepted', 'rejected')),
+        or_(*sheet_conds),
+    ).limit(1))
+    if same_sheet is not None:
+        return _format_company_block(
+            _CompanyBlock('already_applied', 'sheet', same_job=True, recent_job_id=same_sheet.matched_job_id,
+                          recent_job_title=same_sheet.title, applied_at=same_sheet.event_date),
+            company_name,
+            now,
+        )
+
+    block = _find_company_block(
+        session,
+        profile_id,
+        c_keys,
+        'live',
+        None,
+        employer_company_id=job.employer_company_id,
+        tracked_apps=tracked_apps,
+        exclude_job_ids=job_ids,
+        exclude_title_key=title_key,
+        exclude_urls=job_urls,
+        include_drafts=False,
+        now=now,
+    )
+    return _format_company_block(block, company_name, now) if block is not None else None
 
 
 def _match_requires_verification(explanation: dict[str, Any]) -> bool:
@@ -885,8 +1368,18 @@ def check_eligibility(
 
     if _sheet_role_blocks(session, job, job_ids, c_keys):
         return Eligibility(False, 'in_sheet')
-    active_apps = [app for app in tracked_apps if app.status in ACTIVE_RADIUS_STATUSES]
-    if c_keys and (reason := _company_blocker(session, profile.id, c_keys, mode, own_id, active_apps=active_apps)):
+    if (c_keys or job.employer_company_id is not None) and (
+        reason := _company_blocker(
+            session,
+            profile.id,
+            c_keys,
+            mode,
+            own_id,
+            employer_company_id=job.employer_company_id,
+            own_claim_token=own_row.claim_token if own_row is not None else None,
+            tracked_apps=tracked_apps,
+        )
+    ):
         return Eligibility(False, reason)
 
     resolved = resolve_channel(job, settings, smtp_configured=mode != 'live' or smtp_config() is not None)

@@ -127,16 +127,19 @@ def _context(profile, job: Job, letter: str, *, cv_text: str = '', language: str
 
 @router.post('/profiles/{profile_id}/apply-session', status_code=201)
 def start_session(profile_id: int, request: StartRequest, session: Session = Depends(get_session)):
-    from hiring_scraper.app import codex_runtime
+    from hiring_scraper.app import auto_apply, codex_runtime
     profile = require_profile(profile_id, session)
     existing = apply_session.find(profile_id, request.job_id)
     if existing is not None:
         return existing.snapshot()
     if not codex_runtime.status()['enabled']:
         raise HTTPException(503, 'Connect ChatGPT in Radius settings before filling applications.')
-    job = session.get(Job, request.job_id)
+    job = auto_apply._load_job(session, request.job_id)
     if job is None:
         raise HTTPException(404, 'Job not found')
+    limit = auto_apply.company_application_limit(session, profile_id, job)
+    if limit is not None:
+        raise HTTPException(409, limit['message'])
     url = request.url or (job.raw_metadata or {}).get('apply_url') or job.url
     if not isinstance(url, str) or not apply_session.public_url(url):
         raise HTTPException(422, 'This job has no public application link.')
@@ -156,9 +159,15 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
 
 
 @router.get('/profiles/{profile_id}/apply-session')
-def current_session(profile_id: int, job_id: int):
+def current_session(profile_id: int, job_id: int, session: Session = Depends(get_session)):
+    from hiring_scraper.app import auto_apply
     existing = apply_session.find(profile_id, job_id)
-    return {'session': existing.snapshot() if existing else None}
+    limit = None
+    if existing is None:
+        job = auto_apply._load_job(session, job_id)
+        if job is not None:
+            limit = auto_apply.company_application_limit(session, profile_id, job)
+    return {'session': existing.snapshot() if existing else None, 'company_limit': limit}
 
 
 @router.get('/apply-sessions/{session_id}')

@@ -182,6 +182,18 @@ function formatReason(item: AutoApplicationItem): string | null {
   if (item.reason === 'circuit_breaker_paused') {
     return 'Sending paused by the safety circuit breaker.'
   }
+  if (item.reason === 'company_cooldown') {
+    return 'Recently applied to this company — another role is allowed 15 days later.'
+  }
+  if (item.reason === 'company_active_radius') {
+    return 'Active application at this company in Journey.'
+  }
+  if (item.reason === 'company_active_sheet') {
+    return 'Active application at this company in your sheet.'
+  }
+  if (item.reason === 'company_active_ledger') {
+    return 'Another application to this company is already in progress.'
+  }
   return item.reason
 }
 
