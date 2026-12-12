@@ -1725,13 +1725,13 @@ class PipelineTests(unittest.TestCase):
         issues = pipeline._letter_prose_issues(letter, base, base, 'Wren Museum')
         self.assertNotIn('letter_duplicate_employer', {issue.code for issue in issues})
 
-    def test_letter_rejects_dashes_hyphens_and_semicolons_but_allows_hyphenated_company_name(self):
+    def test_letter_rejects_dashes_and_semicolons_while_allowing_compound_hyphens(self):
         base = CvDocument.model_validate(self.inp.base_cv)
         for bad_text in (
-            'I worked on hands-on activities.',
             'My German is B2; I attend a C1 course.',
             'I solved the scheduling bottleneck — faster delivery followed.',
             'I improved onboarding – visitors stayed longer.',
+            'I improved onboarding - visitors stayed longer.',
         ):
             with self.subTest(bad_text=bad_text):
                 reply = letter_reply()
@@ -1740,11 +1740,11 @@ class PipelineTests(unittest.TestCase):
                     pipeline._letter_draft(reply, self.inp, base)
                 self.assertIn('letter_forbidden_punctuation', ctx.exception.codes)
 
-        # A literal locked hyphenated company name does not block the letter.
+        # Standard grammatical English compound hyphens and hyphenated company names are allowed.
         self.inp.job['company_name'] = 'Wren-Harbor Museum'
         ok_reply = letter_reply()
         ok_reply['paragraphs'][0]['text'] = (
-            'Wren-Harbor Museum builds participatory exhibits that help visitors explore craft materials. '
+            'Wren-Harbor Museum builds hands-on exhibits for cross-functional teams. '
             + ok_reply['paragraphs'][0]['text']
         )
         letter = pipeline._letter_draft(ok_reply, self.inp, base)
@@ -1831,9 +1831,10 @@ class PipelineTests(unittest.TestCase):
         review_prompt = pipeline._instructions('review')
         self.assertIn('Problem, Solution, Proof', letter_prompt)
         self.assertIn('IN CONTEXT', letter_prompt)
-        self.assertIn('NEVER use hyphens, dashes, or semicolons', letter_prompt)
+        self.assertIn('NEVER use en-dashes, em-dashes, semicolons, or standalone', letter_prompt)
+        self.assertIn('hands-on', letter_prompt)
         self.assertIn('visa or work authorization status', letter_prompt)
-        self.assertIn('NEVER remove or omit verified visa/work authorization status or language skills', review_prompt)
+        self.assertIn('NEVER remove or omit verified visa/work authorization status or relevant working language skills', review_prompt)
 
     def test_review_patch_rejects_cv_profile_style_regressions(self):
         result = self.run_with(review={
@@ -2195,12 +2196,12 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         prompt = pipeline._instructions('letter')
         self.assertIn('`email_body`', prompt)
         self.assertIn('Sentence 1 MUST open like a real job application email', prompt)
-        self.assertIn('gerne bewerbe ich mich auf Ihre ausgeschriebene Stelle', prompt)
-        self.assertIn('I am writing to apply for the <Role> position.', prompt)
-        self.assertIn('Do NOT summarize, describe, or', prompt)
-        self.assertIn('praise the company', prompt)
+        self.assertIn('ich bewerbe mich um die Stelle als', prompt)
+        self.assertIn('I am applying for the <Role> position.', prompt)
+        self.assertIn('Do NOT summarize, describe, or praise the company', prompt)
         self.assertIn('Reference the attached CV and cover letter', prompt)
         self.assertIn('phone number', prompt)
+        self.assertNotIn('NO bureaucratic hurdle or risk', prompt)
 
     def test_letter_from_slots_populates_and_validates_email_body(self):
         inp = inputs()
@@ -2215,21 +2216,29 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
 
         # Ungrounded number in email_body is rejected.
         bad_number = deepcopy(output)
-        bad_number['email_body']['paragraphs'][0] = 'With 12 years leading museum teams, I would love to apply for the Designer role.'
+        bad_number['email_body']['paragraphs'][0] = 'With 12 years leading museum teams, I am applying for the Designer role.'
         with self.assertRaises(pipeline._InvalidResponse) as ctx:
             pipeline._letter_from_slots(bad_number, response, groups, evidence, inp, base, base)
         self.assertIn('unsupported_number', ctx.exception.codes)
 
-        # Duplicate greeting, sign-off, phone number, abrupt non-application opening, empty, and overly long bodies are rejected.
+        # Duplicate greeting, sign-off/signature, phone, URL/email, gender tags, non-application openings, and missing attachments are rejected.
         for bad_paragraphs, expected_code in (
             ([], 'letter_email_empty'),
             (['One.', 'Two.', 'Three.'], 'letter_email_paragraph_count'),
             ([' '.join(['word'] * 135)], 'letter_email_too_long'),
-            (['Dear Hiring Team, I would love to apply.', 'CV attached.'], 'letter_email_boilerplate'),
-            (['I would love to apply for the Designer role.', 'CV attached. Kind regards,'], 'letter_email_boilerplate'),
-            (['I would love to apply. Call me at +49 1575 6866959.', 'CV attached.'], 'letter_email_boilerplate'),
+            (['Dear Hiring Team, I am applying for the Designer role.', 'CV attached.'], 'letter_email_boilerplate'),
+            (['Sehr geehrter Herr Müller, ich bewerbe mich als Designer.', 'Lebenslauf im Anhang.'], 'letter_email_boilerplate'),
+            (['I am applying for the Designer role.', 'CV attached. Kind regards,'], 'letter_email_boilerplate'),
+            (['I am applying for the Designer role.', 'CV attached. Kind regards, Ada'], 'letter_email_boilerplate'),
+            (['I am applying for the Designer role.', 'CV attached. Dara Finch'], 'letter_email_boilerplate'),
+            (['I am applying. Call me at +49 1575 6866959.', 'CV attached.'], 'letter_email_boilerplate'),
+            (['I am applying for the Designer role. See https://example.com/cv.', 'CV attached.'], 'letter_email_boilerplate'),
+            (['I am applying for the Designer (m/w/d) role.', 'CV attached.'], 'letter_email_boilerplate'),
+            (['This role excites me.', 'My CV and cover letter are attached.'], 'letter_email_opening'),
+            (['Working with people matters to me. My CV is attached.', 'I look forward to speaking.'], 'letter_email_opening'),
             (['Planning museum workshops appeals to me because hands-on learning brings people together.',
               'My CV and cover letter are attached.'], 'letter_email_opening'),
+            (['I am applying for the Designer role.', 'I look forward to speaking with you soon.'], 'letter_email_missing_attachment'),
         ):
             with self.subTest(expected_code=expected_code, bad_paragraphs=bad_paragraphs):
                 bad = deepcopy(output)
@@ -2244,27 +2253,63 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         reply = letter_reply()
         reply['email_body'] = {
             'paragraphs': [
-                'Gerne bewerbe ich mich auf Ihre ausgeschriebene Stelle als Designerin.',
+                'Ich bewerbe mich um die Stelle als Designerin.',
                 'Meinen Lebenslauf und mein Anschreiben habe ich dieser E-Mail angehängt.',
             ],
             'sources': ['job'],
         }
         letter = pipeline._letter_draft(reply, inp, base)
-        self.assertTrue(letter.email_body.startswith('gerne bewerbe ich mich'))
+        self.assertTrue(letter.email_body.startswith('ich bewerbe mich um die Stelle'))
         self.assertIn('E-Mail angehängt.', letter.email_body)
 
-        # Abrupt German motivation-only opening without stating that the applicant is applying is rejected.
-        abrupt = letter_reply()
-        abrupt['email_body'] = {
-            'paragraphs': [
-                'Die Planung und Koordination von Produktentwicklungsprojekten spricht mich an, weil dabei Anforderungen und Teamabstimmung zusammenkommen.',
-                'Lebenslauf und Anschreiben geben Ihnen einen Einblick in meine Erfahrung.',
-            ],
-            'sources': ['job'],
+        # Non-application German openings without application intent in sentence 1 are rejected.
+        for bad_opening in (
+            'Die Planung und Koordination von Produktentwicklungsprojekten spricht mich an, weil dabei Anforderungen und Teamabstimmung zusammenkommen.',
+            'Ihre Stelle klingt interessant.',
+        ):
+            with self.subTest(bad_opening=bad_opening):
+                abrupt = letter_reply()
+                abrupt['email_body'] = {
+                    'paragraphs': [
+                        bad_opening,
+                        'Lebenslauf und Anschreiben finden Sie im Anhang.',
+                    ],
+                    'sources': ['job'],
+                }
+                with self.assertRaises(pipeline._InvalidResponse) as err:
+                    pipeline._letter_draft(abrupt, inp, base)
+                self.assertIn('letter_email_opening', err.exception.codes)
+
+    def test_letter_evidence_includes_salary_and_review_receives_email_body(self):
+        inp = inputs()
+        inp.profile['application_details'] = {
+            'preferences': {
+                'salary_amount': '58000',
+                'salary_currency': 'EUR',
+                'salary_period': 'year',
+            },
         }
-        with self.assertRaises(pipeline._InvalidResponse) as err:
-            pipeline._letter_draft(abrupt, inp, base)
-        self.assertIn('letter_email_opening', err.exception.codes)
+        base = CvDocument.model_validate(inp.base_cv)
+        evidence = pipeline.build_evidence(base, inp.profile)
+        self.assertIn('profile:salary', evidence)
+        letter_ev = pipeline._letter_evidence(base, evidence)
+        self.assertEqual(letter_ev.get('profile:salary'), evidence['profile:salary'])
+
+        review_prompts = []
+
+        def fake_generate(prompt, schema):
+            if 'Tailor the CV' in prompt:
+                return cv_reply()
+            if 'Write a focused, one page cover letter' in prompt:
+                return slot_letter_reply(schema, letter_reply())
+            review_prompts.append(prompt)
+            return {'findings': [], 'patches': []}
+
+        hooks = pipeline.StageHooks(lambda _: None, lambda *_: None, lambda *_: None, lambda: False)
+        pipeline.prepare_documents(inp, fake_generate, hooks)
+        self.assertEqual(len(review_prompts), 1)
+        self.assertIn('EMAIL BODY', review_prompts[0])
+        self.assertIn('attached my CV and cover letter', review_prompts[0])
 
 
 class GermanCvQualityRegressionTests(unittest.TestCase):
@@ -2439,8 +2484,9 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             with self.subTest(bad_de=bad_de):
                 self.assertTrue(editorial.forbidden_letter_punctuation(bad_de, language='de'))
 
-        # English letters remain strictly hyphen-free outside locked hyphenated company names.
-        self.assertTrue(editorial.forbidden_letter_punctuation('I worked on hands-on prototypes.', language='en'))
+        # Standard English compound hyphens are also permitted, while dashes/semicolons/spaced hyphens are forbidden.
+        self.assertEqual(editorial.forbidden_letter_punctuation('I led hands-on, cross-functional prototypes.', language='en'), [])
+        self.assertTrue(editorial.forbidden_letter_punctuation('I led prototypes - visitors engaged longer.', language='en'))
 
     def test_cv_reorders_standalone_project_list_section_per_job(self):
         base_data = deepcopy(inputs().base_cv)
@@ -2691,10 +2737,10 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         cv_prompt = (pipeline.PROMPTS / 'cv.txt').read_text(encoding='utf-8')
         letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
         review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
-        self.assertIn('role-family ATS coverage', cv_prompt)
+        self.assertIn('role-family coverage', cv_prompt)
         self.assertIn('Wikipedia', letter_prompt)
         self.assertIn('role-family', letter_prompt)
-        self.assertIn('role-family ATS', review_prompt)
+        self.assertIn('role-family coverage', review_prompt)
         self.assertIn('Präteritum to Nominalstil', cv_prompt)
         self.assertIn('NEVER leave all `examples` slots `null`', letter_prompt)
         self.assertIn('ALWAYS emit a `patches` entry', review_prompt)
@@ -2742,11 +2788,45 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             'fit': {'text': 'Authorized to work in Germany with English C2.', 'sources': ['cv:work-1:b1', 'job']},
             'closing': {'text': 'I look forward to speaking with you.'},
             'email_body': {
-                'paragraphs': ['I am interested in this role.', 'CV and cover letter are attached.'],
+                'paragraphs': ['I am applying for this role.', 'CV and cover letter are attached.'],
                 'sources': ['cv:work-1:b1', 'job'],
             },
         }
         with self.assertRaises(pipeline._InvalidResponse) as ctx:
             pipeline._letter_from_slots(bad_output, letter_response, groups, evidence_two, inp_two, base_two, base_two)
         self.assertIn('letter_missing_examples', ctx.exception.codes)
-        self.assertIn('populate 2 distinct non-null slots inside the `examples` object', str(ctx.exception))
+        self.assertIn('populate 1 or 2 distinct non-null slots inside the `examples` object', str(ctx.exception))
+
+        # Selecting 1 strong example (instead of padding a weak second slot) is allowed.
+        one_example = deepcopy(bad_output)
+        first_slot = next(slot for slot, info in groups.items() if 'work-1' in info['entries'])
+        first_anchor = 'cv:work-1:b1'
+        one_example['motivation'] = {
+            'text': (
+                'Building clear public craft exhibits matches the participatory museum work I have led with '
+                'librarians and local educators. Wren Museum focuses on tactile visitor learning, and I bring '
+                'verified exhibit design, workshop facilitation, and hands-on prototyping experience directly '
+                'aligned with planning accessible public activities for diverse community groups.'
+            ),
+            'sources': ['cv:work-1:b1', 'job'],
+        }
+        one_example['examples'][first_slot] = {
+            'priority': 1,
+            'duty': 'Exhibit planning',
+            'anchor': first_anchor,
+            'sentences': [
+                {'text': 'During our seasonal redesign at Sedge Workshop, visitor instructions caused frequent bottlenecks at the craft tables whenever new families arrived.', 'source': first_anchor},
+                {'text': 'I redesigned the activity sequence together with library staff, simplified the opening prompts, and ran public workshop sessions so guests could explore materials independently without waiting for repeated explanations.', 'source': first_anchor},
+                {'text': 'After the revision, floor staff reported smoother transitions between stations, fewer stalled tables, and steadier participation across weekend community workshops.', 'source': first_anchor},
+                {'text': 'This hands-on facilitation experience directly supports your upcoming participatory exhibit calendar.', 'source': 'job'},
+            ],
+        }
+        one_example['fit'] = {
+            'text': (
+                'I am authorized to work in Germany and communicate fluently in English while strengthening my '
+                'German in daily project work across cross-functional museum and community workshop teams.'
+            ),
+            'sources': ['cv:work-1:b1', 'job'],
+        }
+        letter_one = pipeline._letter_from_slots(one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+        self.assertEqual(len(letter_one.paragraphs), 4)  # motivation + 1 example + fit + closing

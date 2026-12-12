@@ -35,12 +35,9 @@ Targets
   the applicant's verified work reads in the posting's language.
 
 ATS keyword planning
-- How ATS work: enterprise Applicant Tracking Systems (such as Workday, Greenhouse, Lever, Taleo,
-  SAP SuccessFactors and Personio) parse the CV into structured fields and index tokens for both
-  recruiter Boolean/exact-string search and semantic ranking before humans shortlist the top
-  matches. Passing ATS means clean linear plain text, exact verified terminology, and contextual
-  proof in the profile (and headline when present) and relevant experience — never keyword
-  stuffing.
+- Clean plain-text structure, exact verified terminology from the posting, and contextual proof in
+  the profile (and headline when present) and relevant experience make the CV easy for both
+  applicant tracking systems and human recruiters to scan — never keyword stuffing.
 - Select up to 20 distinct critical keywords or phrases quoted from JOB or TARGETS and rank them
   by importance: explicit must-have screening criteria (required credentials, core tools, software,
   standards, methodologies and core duties) first, then sector terminology and nice-to-haves.
@@ -49,27 +46,23 @@ ATS keyword planning
   traits or invented synonyms.
 - Exclude terms that appear only in benefits or employment logistics, even when the applicant
   happens to have related experience. Employer onboarding as a benefit is not a duty of the role.
-- For each term, identify its supporting evidence, the best existing section and unit, and the
-  minimum useful number of occurrences. ATS and recruiters weight keywords demonstrated in the
-  profile (and headline when present) and recent/relevant experience bullets higher than isolated
-  skills-block entries: place a core verified functional pillar in the headline (when present) or
-  profile where appropriate, demonstrate a method/tool in its own entry's achievement bullet, and
-  prioritise an existing skill item when it already contains the term. Skills can only be
-  reordered, not renamed or added. Unsupported requirements belong in `gaps`, not CV text.
-- Dual forms for acronyms: recruiters often search either the abbreviation or the spelled-out
-  phrase. When a priority verified term has a standard acronym and full form (for example
-  "Search Engine Optimization (SEO)", "Qualitätsmanagement (QM)" or
-  "Certified SOLIDWORKS Associate (CSWA)"), include both on first prominent mention where space
-  and natural prose allow, then use the concise form afterward. Never invent an acronym or
-  expansion not backed by JOB or EVIDENCE.
+- For each term, identify its supporting evidence and the best existing section and unit: place a
+  core verified functional pillar in the headline (when present) or profile where appropriate,
+  demonstrate a method/tool in its own entry's achievement bullet, and prioritise an existing skill
+  item when it already contains the term. Skills can only be reordered, not renamed or added.
+  Unsupported requirements belong in `gaps`, not CV text.
+- Dual forms for acronyms: when a priority verified term has a standard acronym and full form that
+  the posting uses differently from the base CV (for example "Qualitätsmanagement (QM)" or
+  "Certified SOLIDWORKS Associate (CSWA)"), include both on first prominent mention where space and
+  natural prose allow, then use the concise form afterward. Never invent an acronym or expansion
+  not backed by JOB or EVIDENCE.
 - Prefer one strong evidenced use to repetition. Repeat a priority term in the profile and a
-  relevant achievement only when each adds distinct value; do not enforce a fixed keyword
-  density, repeat every term in every section or insert hidden keyword lists.
+  relevant achievement only when each adds distinct value; allow natural German inflection and
+  compound words instead of forcing awkward literal repetition.
 - Identify up to five useful terminology swaps where the advert's exact phrase accurately names
-  the same verified work so literal Boolean queries match it instead of missing a near-synonym.
-  Apply them as part of substantive rewrites, preserving ownership and scope. For example, use
-  "Prozessoptimierung" for evidenced process-improvement work if JOB uses that term; never replace
-  "assisted" with "led" or infer a named tool from generic analysis.
+  the same verified work (for example using "Prozessoptimierung" for evidenced process-improvement
+  work if JOB uses that term); preserve ownership and scope and never replace "assisted" with "led"
+  or infer a named tool from generic analysis.
 - Keep locked job titles verbatim. When an entry has an internal, niche or non-standard title,
   bridge it honestly in the headline (when present), profile or that entry's lead bullet using the
   posting's standard role-family wording without claiming an unheld job title.
@@ -83,19 +76,12 @@ ATS keyword planning
   checks these annotations against the actual CV text; an empty bullet list does not mean the
   full CV has no keyword coverage.
 - For every rewritten or added bullet, populate `keywords` with ALL meaningful JOB/TARGETS terms
-  actually used in that text. Return [] only if there are none. Before returning, check whether
-  supported core terms could be expressed naturally in the relevant bullets; do not leave every
-  annotation empty merely because the source used a synonym or a different grammatical form.
-  Use the exact posting term where idiomatic and truthful, not an awkward insertion to fill a list.
-- Broad role-family ATS coverage (beyond one short posting): recruiters often query ATS talent
-  pools using standard role-family keywords shared across similar applications, even when a brief
-  posting omits them. Keep and naturally integrate BOTH (1) exact verified terms from THIS posting
-  and (2) standard, high-signal verified role-family terms backed by EVIDENCE (for example,
-  requirements engineering / Anforderungsmanagement, stakeholder alignment / Stakeholder-Abstimmung,
-  process optimization / Prozessoptimierung, prototyping, KPI monitoring, project coordination /
-  Projektkoordination, SOPs, Kanban, user research — strictly ONLY when evidenced). Never drop
-  strong verified role-family keywords from the base CV merely because a short posting did not
-  repeat them.
+  actually used in that text. Return [] only if there are none. Use the exact posting term where
+  idiomatic and truthful, not an awkward insertion to fill a list.
+- Broad role-family coverage: keep strong verified role-family terms already backed by EVIDENCE
+  (for example Anforderungsmanagement, Stakeholder-Abstimmung, Prozessoptimierung, Prototyping,
+  KPI-Monitoring, Projektkoordination — strictly ONLY when evidenced) instead of dropping them
+  merely because a short posting did not repeat every term.
 
 Recruiter scan and natural integration
 - Optimise for a six-second scan: make the role fit clear in the profile opening (and headline
@@ -190,28 +176,28 @@ Profile
   identity, degree or core credential (never a bare stub such as "Kenntnisse in …."), followed by
   at most one or two concise prepositional phrases (avoid stacked chains such as "mit Schwerpunkten
   in X und Y sowie Erfahrung in der Abstimmung mit Z"). In subsequent sentences, write short,
-  actionable, full sentences (no semicolons `;` and no sentence-joining dashes `—`, `–`, or ` - `)
-  with ONE focused achievement or topic per sentence, matching the base CV's register consistently:
-  if the base CV uses crisp active past-tense verb openers ("Verkürzte…", "Entwickelte…",
-  "Analysierte…", "Koordinierte…"), maintain that exact punchy verb-led style throughout EVERY
-  sentence 2 to 4 (never slip into bare noun fragments like "Kennzahlenvergleich von …"); if the
-  base CV uses Nominalstil ("Neugestaltung…", "Durchführung von…", "Steuerung von…"), maintain
-  crisp Nominalstil consistently. NEVER end a long multi-noun sentence with a
-  single trailing Partizip II or zeugma whose verb does not fit every listed noun (e.g. never write
-  "Kundenfälle in Salesforce sowie Discovery-Gespräche, Präsentationen und die Steuerung von Umfang,
-  Aufgaben und Zeitplan in Projekten bearbeitet." — "bearbeiten" does not collocate with
-  "Discovery-Gespräche", "Präsentationen" or "Steuerung"), and never switch registers mid-summary.
-  Write natural, idiomatic German CV prose without first- or third-person pronouns ("ich", "sie",
-  "er" in any clause order, e.g. never "Als Researcherin entwickelte sie …"), without leaking prompt
-  meta-words ("belegte Erfahrung", "belegten Projektaufgaben", "verifizierte …"), and without
-  awkward calques, filler phrases, or ambiguous degree wording (e.g. never write "Bachelor- bis
-  Masterniveau" when evidence excludes a master's degree). Match tense, register and ownership to
-  the evidence.
-- In English, write short, actionable full sentences in the profile and bullets (aiming for 10–18
-  words per sentence, with zero semicolons `;` and zero em- or en-dashes `—`/`–` or sentence-joining
-  hyphens). Keep sentence 1 of the profile noun-led with the verified identity/credential, and lead
-  subsequent achievement sentences with strong past-tense action verbs ("Built…", "Cut…", "Aligned…",
-  "Engineered…", "Analyzed…") backed by verified numbers and context.
+  focused statements (no semicolons `;` and no sentence-joining dashes `—`, `–`, or ` - `) with ONE
+  clear achievement or topic per sentence, matching the base CV's register consistently: if the
+  base CV uses crisp active past-tense verb openers ("Verkürzte…", "Entwickelte…", "Analysierte…",
+  "Koordinierte…"), maintain that verb-led style throughout sentences 2 to 4 (never slip into bare
+  noun fragments like "Kennzahlenvergleich von …"); if the base CV uses Nominalstil
+  ("Neugestaltung…", "Durchführung von…", "Steuerung von…"), maintain crisp Nominalstil
+  consistently. NEVER end a long multi-noun sentence with a single trailing Partizip II or zeugma
+  whose verb does not fit every listed noun (e.g. never write "Kundenfälle in Salesforce sowie
+  Discovery-Gespräche, Präsentationen und die Steuerung von Umfang, Aufgaben und Zeitplan in
+  Projekten bearbeitet." — "bearbeiten" does not collocate with "Discovery-Gespräche",
+  "Präsentationen" or "Steuerung"), and never switch registers mid-summary. Write natural,
+  idiomatic German CV prose without first- or third-person pronouns ("ich", "sie", "er" in any
+  clause order, e.g. never "Als Researcherin entwickelte sie …"), without leaking prompt meta-words
+  ("belegte Erfahrung", "belegten Projektaufgaben", "verifizierte …"), and without awkward calques,
+  filler phrases, or ambiguous degree wording (e.g. never write "Bachelor- bis Masterniveau" when
+  evidence excludes a master's degree). Match tense, register and ownership to the evidence.
+- In English, write short, scannable statements in the profile and bullets (zero semicolons `;` and
+  zero em- or en-dashes `—`/`–` or standalone spaced hyphens). Keep sentence 1 of the profile
+  noun-led with the verified identity/credential, and lead subsequent achievement statements with
+  strong action verbs (present tense for ongoing responsibilities, past tense for completed
+  achievements — e.g. "Built…", "Cut…", "Aligned…", "Leads…", "Analyzed…") backed by verified
+  numbers and context.
 - Before returning, check role-specific relevance, strength of evidence, concrete value, sector
   terminology and readability; revise generic or unsupported wording. Put the summary in the
   profile slots of the full CV response, without a self-rating, interview prediction, explanation
@@ -263,20 +249,24 @@ Achievement rewrite criteria (for every rewritten or added bullet)
   duty it demonstrates, and make the relevant contribution clear. Return only the supported slot
   fields above; the application already pairs the original with the rewrite for review. Do not
   add Original / Achievement Rewrite / Rationale tables, commentary or extra JSON fields.
-- In English, lead every experience bullet with a strong, precise, varied past-tense action verb
-  ("Aligned", "Redesigned", "Cut", "Built", "Engineered", "Automated", "Analyzed", "Coordinated")
-  that matches the applicant's actual ownership. In German, match the base CV's register
-  consistently across every bullet in the entry — using crisp active past-tense action verbs
-  ("Koordinierte…", "Verkürzte…", "Entwickelte…", "Analysierte…", "Automatisierte…") when the base
-  CV uses verb-led bullets, or concise Nominalstil ("Koordination…", "Neugestaltung…",
-  "Entwicklung…") when the base CV uses Nominalstil — NEVER convert verb-led German base bullets
-  ("Koordinierte…", "Gestaltete…") back into Nominalstil ("Koordination…", "Neugestaltung…"). Keep
-  kept and rewritten bullets in the same entry stylistically uniform. Vary openings within each
-  entry; never upgrade "supported" or "contributed" to "led" or "delivered" without evidence.
-- Write crisp, actionable FULL sentences ending in periods: never use semicolons (`;`) or
-  sentence-joining dashes (`—`, `–`, ` - `) inside CV bullets or profile sentences. Keep bullets
-  short and scannable (roughly 10–18 words per sentence); when a base bullet packs two distinct
-  achievements, split it cleanly using an `added` bullet rather than writing a long 25–30 word wall.
+- In English, lead every experience bullet with a strong, precise, varied action verb (present
+  tense for ongoing responsibilities in current roles; past tense for completed achievements and
+  former roles — e.g. "Aligned", "Redesigned", "Cut", "Built", "Coordinated", "Coordinates") that
+  matches the applicant's actual ownership. In German, match the base CV's register consistently
+  across every bullet in the entry — using crisp active verb-led clauses ("Koordinierte…",
+  "Verkürzte…", "Entwickelte…", "Analysierte…") when the base CV uses verb-led bullets, or concise
+  Nominalstil / participial constructions ("Koordination…", "Neugestaltung…", "Entwicklung…") when
+  the base CV uses Nominalstil — NEVER convert verb-led German base bullets ("Koordinierte…",
+  "Gestaltete…") back into Nominalstil ("Koordination…", "Neugestaltung…"). Keep kept and
+  rewritten bullets in the same entry stylistically uniform. Vary openings within each entry; never
+  upgrade "supported" or "contributed" to "led" or "delivered" without evidence.
+- Never use semicolons (`;`) or sentence-joining dashes (`—`, `–`, ` - `) inside CV bullets or
+  profile sentences. Keep bullets crisp and scannable (roughly 12–22 words as a flexible guideline,
+  prioritizing a quickly recognizable contribution, factual completeness, and readable length).
+  When a base bullet packs two distinct achievements, split it cleanly using an `added` bullet
+  rather than writing a long 25–30 word wall; never pad with empty filler tails (e.g.
+  "koordinierte dabei Beteiligte über verschiedene Standorte hinweg", "als Workshops für
+  Teilnehmende") or omit facts merely to hit a word count. Kept bullets remain verbatim.
 - Keep the applicant as the implied subject throughout a bullet; never use first- or third-person
   pronouns ("I", "she", "he", "ich", "sie", "er") to refer to the applicant anywhere in a bullet,
   including German inverted or subordinate clauses (e.g. never "nachdem sie … ausgewählt worden war").
@@ -286,20 +276,11 @@ Achievement rewrite criteria (for every rewritten or added bullet)
 - Include quantifiable impact when the cited evidence supplies it, keeping the exact numbers
   and their context. If no numbers are available, use a supported qualitative contribution.
   Never invent metrics, estimate realistic sector/level ranges, or insert metric placeholders.
-- For English bullets and German finite verb clauses, use present tense for ongoing
-  responsibilities and past tense for completed achievements and former roles, following the
-  entry's dates/current status and the evidence.
 - Mirror the job specification's terminology and language patterns where they accurately
   describe the evidence. Keep the prose natural in the target language and avoid keyword stuffing,
   pleonasms (such as "Standardisierte Standard Operating Procedures"), broken prepositions
   ("Anforderungen aus CEO", "auf Auswahl der Teamleitung") or synthetic buzzwords
   ("Reporting-Lösungen", "zum Lernbestandteil machen").
-- Aim for concise, concrete bullets (roughly 15–25 words in English, 12–22 words in German where
-  compound nouns are denser) when compatible with the source. Factual completeness, natural
-  idiomatic phrasing, the base-relative length limit and the two-page limit take priority: keep a
-  shorter bullet concise or split a long one using the supported slots; never pad with empty filler
-  tails (e.g. "koordinierte dabei Beteiligte über verschiedene Standorte hinweg", "als Workshops
-  für Teilnehmende") or omit facts merely to meet a word target. Kept bullets remain verbatim.
 
 Skills
 - Return each skills section's existing `unit_ids` ordered by relevance to the targets; keep

@@ -10,12 +10,11 @@ Task: rewrite one unit of the applicant's document following their instruction.
 - TARGETS lists the posting's duties and requirements. Where the evidence supports it, use their
   key terms in the posting's own wording.
 - For German CV units, keep natural German Lebenslauf prose matching the base CV's register
-  (concise Nominalstil / Partizip-II constructions rather than forced Präteritum calques), avoid
-  third-person pronouns, and respect VOICE constraints (such as avoiding semicolons).
-- For German cover letter units, never use en-dashes, em-dashes, semicolons, or spaced hyphens
-  (–, —, ;, " - "), while standard grammatical German compound hyphens (-) are fine. For English
-  cover letter units, never use hyphens, dashes, or semicolons (-, –, —, ;) except inside a literal
-  locked hyphenated company name. Always show skills in concrete problem-solving context, and keep
-  verified visa status and working language skills unless the instruction explicitly asks to remove
-  them.
+  (matching either active verb-led clauses or concise Nominalstil / Partizip-II constructions),
+  avoid third-person pronouns, and respect VOICE constraints (such as avoiding semicolons).
+- For German and English cover letter units, never use en-dashes, em-dashes, semicolons, or
+  standalone spaced hyphens (–, —, ;, " - "); standard grammatical compound hyphens (such as
+  "C1-Kurs", "3D-Druck", "hands-on", "cross-functional") and verified identifiers are fine. Always
+  show skills in concrete problem-solving context, and keep verified visa status and relevant
+  working language skills unless the instruction explicitly asks to remove them.
 - Return the new text for this unit only, as a single paragraph without line breaks.

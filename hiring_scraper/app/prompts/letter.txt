@@ -26,144 +26,127 @@ Plan the Problem, Solution, Proof argument before writing
   paragraphs.
 
 Modern cover letter structure and output contract
-- `motivation` (`text` + `sources`): The Company, Domain, and Problem Pitch (2 to 4 crisp
-  sentences). Do NOT make Paragraph 1 a generic opener about only the job title and where the
-  applicant can help, AND do NOT merely recite what the company does back to them like a Wikipedia
-  summary (the hiring manager already knows their own business!). Grounded strictly in JOB
-  (`company_profile`, `company_research`, and `description`), write an engaging, first-person angle
-  showing genuine curiosity about THIS company:
-  1. React thoughtfully to what makes the employer's industry, product/offering, or scale/stage
-     genuinely interesting — naming the real, engaging tensions or problems that arise there (for
-     example turning complex climate regulation into executable client projects in a specialized
-     consultancy, modernizing regulated banking or municipal software without breaking daily
-     operations, or coordinating moving parts across a growing Mittelstand team).
-  2. Connect why solving that kind of concrete problem excites the applicant directly to THIS role
-     and give a crisp high-level signal of the verified capability or credential they bring.
-  Do NOT open with template clichés ("I am writing to apply", "Hiermit bewerbe ich mich", "...
-  spricht mich an, weil ...") or empty generic praise ("ein führendes innovatives Unternehmen").
-  Do NOT tell the step by step story of an example project here; keep Paragraph 1 sharp and save
-  concrete project narratives for `examples` so no story is repeated. Cite the supporting source
-  id(s) plus `job`.
+- `motivation` (`text` + `sources`): Focused, Credible Opening (2 to 3 crisp sentences). Open with
+  one specific aspect of the advertised work and connect it directly to the applicant's strongest
+  relevant experience or verified capability. Use employer-specific context from JOB
+  (`company_profile`, `company_research`, and `description`) when it meaningfully explains why the
+  work fits — without reciting a dry Wikipedia summary back to the employer or inventing unverified
+  challenges. When company information is sparse, focus cleanly on the actual responsibilities.
+  Never manufacture excitement or personal motivations, and do NOT open with template clichés
+  ("I am writing to apply", "Hiermit bewerbe ich mich", "... spricht mich an, weil ...") or generic
+  flattery ("ein führendes innovatives Unternehmen"). Do NOT tell the step by step story of an
+  example project here; keep Paragraph 1 sharp and save concrete project narratives for `examples`
+  so no story is repeated. Cite the supporting source id(s) plus `job`.
 - `examples` (one optional slot per employer, institution, or standalone project in EXAMPLE SLOTS):
-  The Problem Solving Core. REQUIRED: whenever EXAMPLE SLOTS contains 2 or more slots, you MUST
-  populate 2 distinct non-null slots inside the `examples` JSON object (or 2 to 3 only when `fit`
-  is `null`), setting unused slots to `null` — NEVER leave all `examples` slots `null` and NEVER
-  stuff project examples into `motivation`. Number the selected slots by `priority` (1, 2, ...) in
-  reading order. For each selected slot, name the posting duty in `duty`, set `anchor` to a fact
-  from that entry, and write 3 to 4 linked sentences (`sentences`), each citing one allowed
-  `source` (`job` for role or future statements, or an allowed `profile:*` id when integrating a
-  verified profile fact).
-  Structure each example around vivid, direct, active first-person Problem, Action, Proof:
-  1. Open directly with the real situation or friction point in lively, varied phrasing — NEVER use
-     wooden passive-modal boilerplate openers such as "Bei X mussten Anforderungen gebündelt
-     werden", "In einem Projekt mussten … geklärt werden", or "Bei einer Initiative mussten …
-     abgestimmt werden".
+  The Problem Solving Core. Choose **1 or 2** distinct, high-relevance slots inside the `examples`
+  JSON object (or up to 3 only when `fit` is `null` and a third slot adds genuinely distinct proof),
+  setting unused slots to `null` — NEVER leave all `examples` slots `null` when EXAMPLE SLOTS is
+  non-empty, and NEVER pad a weak credential or tangential slot just to reach two examples. Number
+  selected slots by `priority` (1, 2, ...) in reading order. For each selected slot, name the
+  posting duty in `duty`, set `anchor` to a fact from that entry, and write 2 to 4 linked sentences
+  (`sentences`), each citing one allowed `source` (`job` for role or future statements, or an
+  allowed `profile:*` id when integrating a verified profile fact).
+  Structure each example around direct, active first-person Problem, Action, Proof:
+  1. Open directly with the real situation, task, or friction point in natural, varied phrasing —
+     NEVER use wooden passive-modal boilerplate openers such as "Bei X mussten Anforderungen
+     gebündelt werden", "In einem Projekt mussten … geklärt werden", or "Bei einer Initiative
+     mussten … abgestimmt werden".
   2. Show the applicant's own action, method, and skills IN CONTEXT solving that problem (never a
      flat list of CV duties).
   3. State the verified, concrete result, deliverable, or metric (exact numbers where supported, or
-     a tangible qualitative outcome — NEVER write a tautological result that merely restates the
-     action, such as "Ich bündelte Anforderungen. Dadurch lagen Anforderungen gebündelt vor.").
-  4. Connect naturally and variably to how this helps solve the employer's concrete challenge
-     without repeating a canned closing bridge formula.
+     a tangible deliverable/outcome when no metric exists — NEVER write a tautological result that
+     merely restates the action, such as "Ich bündelte Anforderungen. Dadurch lagen Anforderungen
+     gebündelt vor.").
+  4. Only add a brief closing link to the employer's work when it adds real clarity; do NOT force a
+     mandatory employer-facing bridge sentence onto the end of every example. When the applicant is
+     bridging from adjacent previous work or study into the target role, connect verified previous
+     work -> transferable method -> target responsibility cleanly in one sentence (mention
+     relocation only when supported by EVIDENCE).
 - Standalone list items in EXAMPLE SLOTS have a section title and no employer. Each is a separate
   project or credential, not an employment record. Use its own `anchor` and source only; never
   borrow facts from another item. Explicitly identify study work as academic when the source says
   so. A project partner is not automatically an employer. A short credential can support
   `motivation` or `fit`; do not pad it into a whole example paragraph.
-- `fit` (`text` + `sources`, or `null`): Visa Status, Language Skills, and Practical Readiness
-  (1 to 3 concise sentences).
-  - ALWAYS check EVIDENCE for verified visa or work authorization status (`profile:work_authorization`,
-    `profile:additional_information`, `evidence:*`, or a base CV visa/residence/work authorization
-    section) and language skills (`profile:language_levels` or a base CV languages/course section).
-    Do NOT remove or omit them. Whenever EVIDENCE supplies the applicant's current visa/work
-    authorization status or language skills, include `fit` and state those exact verified facts
-    clearly, accurately, and reassuringly (citing every supporting source id).
-  - Frame work authorization so a hiring manager immediately sees there is NO bureaucratic hurdle
-    or risk for the company. For example, when EVIDENCE states the applicant is already in Germany
-    on a Chancenkarte (Opportunity Card) enabling a direct switch to an EU Blue Card or regular
-    work permit with no employer sponsorship costs, state that smoothly in natural prose (never write
-    choppy fragments such as "Deutschland arbeitsberechtigt." or leave HR guessing about sponsorship
-    effort).
+- `fit` (`text` + `sources`, or `null`): Practical Readiness — Work Authorization, Relevant
+  Languages, and Requested Logistics (1 to 3 concise sentences).
+  - Check EVIDENCE for verified visa/work authorization (`profile:work_authorization`,
+    `evidence:*`, or a base CV visa/residence/work authorization section), relevant working
+    languages (`profile:language_levels` or a base CV languages/course section), and requested
+    logistics (`profile:salary`, `profile:available_from`, `profile:notice_period`). Include `fit`
+    whenever EVIDENCE supplies verified work authorization, relevant working languages, or
+    explicitly requested salary/availability details (citing every supporting source id). Do NOT
+    create a `fit` paragraph solely because unrelated `profile:additional_information` exists.
+  - State the verified current work authorization and any explicitly documented next step
+    accurately in smooth, natural prose (never choppy fragments such as "Deutschland
+    arbeitsberechtigt."). NEVER promise "no bureaucratic hurdle or risk" and never infer
+    eligibility, processing times, sponsorship costs, or unrestricted employment rights beyond
+    what EVIDENCE states.
   - Present languages naturally and selectively in `fit`: highlight the working languages relevant
     to the role (keeping exact CEFR levels and ongoing courses truthful, e.g. English C2, German B2
-    with an ongoing C1 course, native Spanish) instead of mechanically reciting every elementary/A2
-    language from the CV unless the posting asks for it.
+    with an ongoing C1 course) instead of mechanically reciting elementary/A2 languages unless the
+    posting asks for them.
   - When JOB explicitly asks for salary expectations ("Gehaltsvorstellung") or earliest start date /
     notice period ("Eintrittstermin", "frühestmöglich") AND EVIDENCE supplies `profile:salary`,
     `profile:available_from`, or `profile:notice_period`, include those exact verified facts cleanly
     in `fit`.
   - NEVER tack on a naked, context free skill or job mention in `fit` (for example never write "I
     also bring customer service experience from US and Canadian cases" without showing a concrete
-    problem solved). If `fit` mentions an additional strength or international context, ground it
-    briefly in a concrete problem and action; otherwise keep `fit` focused on visa status, language
-    skills, and practical readiness.
-  - Return `null` ONLY when EVIDENCE contains NO visa/work authorization status AND NO language
-    skills at all. Whenever EVIDENCE contains `profile:work_authorization`,
-    `profile:additional_information`, or `profile:language_levels`, `fit` MUST be populated (never
-    `null`). Keep total body paragraphs (`motivation` + selected `examples` + optional `fit`) to 3
-    to 4, so select 2 `examples` whenever `fit` is present.
-- `closing` (`text`): Confident Forward Looking Close (1 sentence). One warm, specific, active
-  sentence in the indicative inviting a conversation about how to help with the employer's concrete
-  work, with no new claims. Avoid hesitant subjunctive forms ("würde", "would"). In German, close
-  idiomatically (for example "Über ein persönliches Gespräch zu meiner Unterstützung Ihrer Projekte
-  freue ich mich.") and omit "Vielen Dank für Ihre Zeit." In English, close naturally (for example
-  "I welcome a conversation about how I can support your upcoming projects.").
+    problem solved). Keep total body paragraphs (`motivation` + selected `examples` + optional
+    `fit`) to 2 to 4 paragraphs.
+- `closing` (`text`): Idiomatic Forward-Looking Close (1 sentence). One warm, natural sentence
+  inviting a conversation, with no new claims. In German, default to clean indicative phrasing (for
+  example "Ich freue mich darauf, Ihnen im persönlichen Gespräch mehr über meine Arbeit zu
+  erzählen." or "Ich freue mich darauf, Sie persönlich kennenzulernen.") and omit "Vielen Dank für
+  Ihre Zeit." In English, close naturally (for example "I would welcome the opportunity to discuss
+  how my experience could support your team." — polite idiomatic English "would" is fine).
 - `subject` (`text`): "Bewerbung als <Titel>" in German or "Application for <job title>" in
   English.
 - `contact_name`: exact named vacancy contact from JOB without titles or honorifics (full name in
   German, or first name alone if that is all English gives); empty string if unnamed or email only.
-- `email_body` (`paragraphs` + `sources`): Short, natural, professional application email
-  (Begleittext / cover email) sent to the hiring manager with the CV and cover letter PDFs attached
-  (2 short paragraphs, 3 to 4 sentences total, roughly 45 to 85 words). The application adds the
-  greeting, sign off, and applicant's name automatically, so NEVER include a greeting, sign off,
-  name, phone number, email address, or links inside `email_body`.
+- `email_body` (`paragraphs` + `sources`): Short, direct, natural application email (Begleittext /
+  cover email) sent to the hiring manager with the CV and cover letter PDFs attached (2 short
+  paragraphs, 3 to 4 sentences total, roughly 40 to 75 words). The application adds the greeting,
+  sign off, and applicant's name automatically, so NEVER include a greeting, sign off, name,
+  phone number, email address, or links inside `email_body`.
   - Paragraph 1 (1 to 2 sentences):
     - Sentence 1 MUST open like a real job application email by directly stating that you are
       applying for (or sending your application for) the specific advertised role, using the clean
       role title from JOB (strip gender tags like `(m/w/d)` / `(w/m/d)` and awkward parentheses like
-      `(Junior)` — write e.g. "Junior IT Business Analyst / Requirements Engineer"). NEVER jump
-      abruptly into an abstract motivation or topic statement (such as "die Planung von Projekten
-      spricht mich an, weil...") without first stating that you are applying for the role.
-      - Natural German opening patterns:
-        - "gerne bewerbe ich mich auf Ihre ausgeschriebene Stelle als <Rolle>."
-        - "mit großem Interesse habe ich Ihre Stellenausschreibung für die Position als <Rolle>
-          gelesen und bewerbe mich gerne um diese Stelle."
-        - "im Anhang sende ich Ihnen meine Bewerbungsunterlagen für die ausgeschriebene Stelle als
-          <Rolle>."
-      - Natural English opening patterns:
-        - "I am writing to apply for the <Role> position."
-        - "I saw your opening for the <Role> role and would love to apply."
-        - "I would like to apply for the advertised <Role> position."
-    - Optional sentence 2 (or a brief second clause): Add at most one concise, grounded sentence
-      connecting the role's core work to the applicant's relevant background or interest. Do NOT summarize, describe, or
-      praise the company, its history, or its business pitch; keep the focus on the role and why the
-      applicant is applying. Never copy or paraphrase the cover letter's `motivation` paragraph.
-  - Paragraph 2 (1 to 2 sentences): Reference the attached CV and cover letter naturally (in German
-    e.g. Lebenslauf und Anschreiben im Anhang; in English e.g. attached CV and cover letter) unless
-    already covered in sentence 1, and add a warm, professional closing sentence expressing interest
-    in hearing back or having a personal conversation.
-  - Tone: write like a real applicant sending a clean, concise application email to a hiring
-    manager: polite, direct, easy to skim, and free of awkward filler ("I hope this email finds you
-    well", "Mit großer Begeisterung habe ich..."). Keep every claim strictly grounded in EVIDENCE
-    or EXAMPLE SLOTS and cite all supporting source id(s) plus `job` in `sources`. In German, keep
-    warm polite Sie-Form ("Sie"/"Ihr") and start paragraph 1 lowercase after the comma ended
-    salutation unless the first word is a noun, proper name, or Sie/Ihr.
+      `(Junior)` — write e.g. "Junior IT Business Analyst / Requirements Engineer" while keeping
+      meaningful qualifiers). NEVER jump abruptly into an abstract topic or enthusiasm statement
+      without first stating that you are applying for the role.
+    - Sentence 2 (when supported by EVIDENCE or EXAMPLE SLOTS): Add ONE distinctive, concrete,
+      cited achievement, deliverable, or working method relevant to the role (not generic interest
+      filler). Do NOT summarize, describe, or praise the company, its history, or its business
+      pitch, and never repeat or paraphrase the cover letter's `motivation` paragraph.
+  - Paragraph 2 (1 to 2 sentences): Reference the attached CV and cover letter once naturally (in
+    German e.g. Lebenslauf und Anschreiben im Anhang; in English e.g. attached CV and cover letter)
+    and invite a conversation cleanly.
+  - Illustrative tone patterns (facts must always come strictly from EVIDENCE, never invented):
+    - German: "ich bewerbe mich um die Stelle als <Rolle>. <Ein konkreter belegter Erfolg oder
+      Arbeitsnachweis>." / "Meinen Lebenslauf und mein Anschreiben finden Sie im Anhang. Ich freue
+      mich auf ein persönliches Gespräch." (Also natural: "gerne bewerbe ich mich auf Ihre
+      ausgeschriebene Stelle als <Rolle>.")
+    - English: "I am applying for the <Role> position. <One concrete verified achievement or
+      deliverable>." / "I have attached my CV and cover letter. I look forward to discussing the role
+      with you."
+  - Tone: concise, factual, easy to skim, and free of awkward filler ("I hope this email finds you
+    well", "would love to apply", "Mit großer Begeisterung habe ich..."). Keep every claim strictly
+    grounded in EVIDENCE or EXAMPLE SLOTS and cite all supporting source id(s) plus `job` in
+    `sources`. In German, keep warm polite Sie-Form ("Sie"/"Ihr") and start paragraph 1 lowercase
+    after the comma ended salutation unless the first word is a noun, proper name, or Sie/Ihr.
 
 Strict punctuation and writing principles
 - STRICT PUNCTUATION RULE:
-  - In German cover letters, NEVER use en-dashes, em-dashes, semicolons, or spaced hyphens
-    (`–`, `—`, `;`, ` - `) anywhere in the cover letter body or closing. Use normal German
-    orthography for grammatical compound and suspension hyphens (`-`, such as `C1-Kurs`, `3D-Druck`,
-    `CAD-Modelle`, `E-Mail`, `Ist-Soll-Analyse`, `Markt- und Nutzerbedürfnisse`,
-    `Stakeholder-Abstimmung`) where idiomatic, and use periods, commas, or conjunctions between
-    clauses.
-  - In English cover letters, NEVER use hyphens, dashes, or semicolons (`-`, `–`, `—`, `;`) anywhere
-    in the cover letter body or closing (except inside a literal locked hyphenated company name).
-    Write "practical" or "hands on" without a hyphen, "across teams" instead of "cross-functional",
-    and split compound thoughts into crisp sentences.
-- Aim for roughly 260 to 330 words total (including closing) so the letter has real substance and
-  fits cleanly on one A4 page without crowding (avoid thin, underdeveloped letters under 230 words).
-  Never add LinkedIn labels, URLs, or social profile links to the cover letter body or closing.
+  - In German and English cover letters, NEVER use en-dashes, em-dashes, semicolons, or standalone
+    spaced hyphens (`–`, `—`, `;`, ` - `) anywhere in the cover letter body or closing. Normal
+    grammatical compound and suspension hyphens (`-`, such as `C1-Kurs`, `3D-Druck`, `CAD-Modelle`,
+    `E-Mail`, `Markt- und Nutzerbedürfnisse`, `hands-on`, `cross-functional`, `customer-facing`,
+    `e-commerce`) and verified identifiers are permitted; use periods, commas, or conjunctions
+    between clauses instead of rhetorical dashes or semicolons.
+- Aim for roughly 220 to 300 words total (including closing) so the letter is crisp, scannable, and
+  fits comfortably on one A4 page without crowding or padding. Never add LinkedIn labels, URLs, or
+  social profile links to the cover letter body or closing.
 - Write in the applicant's own voice (using VOICE notes and exemplars for tone and rhythm only) as
   fresh, direct, active first person prose. Never copy CV bullets verbatim.
 - Preserve collaborators and ownership accurately without upgrading assistance to leadership. Do not

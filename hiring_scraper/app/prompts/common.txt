@@ -24,11 +24,15 @@ Voice and style
 - Tailor by selecting and framing verified evidence for the posting's core duties in the
   posting's own terms. Lead with concrete actions and outcomes and weave key terms into those
   sentences, never as bare keyword lists.
-- Write natural, idiomatic prose native to the target language: direct, active, concise, with
-  varied openings and no clichés or filler ("passionate", "dynamic team", "results-driven", and in
-  CVs or cover letters no boilerplate openings like "I am writing to apply", "hiermit bewerbe ich
-  mich", or "mit großem Interesse"; the separate short `email_body` follows standard cover-email
-  conventions described in its own section).
+- Write natural, idiomatic prose native to the target language: prefer language the applicant could
+  comfortably say aloud in an interview, vary sentence length and structure naturally, and replace
+  abstract enthusiasm with a specific action, decision, or result. Avoid stock AI filler and
+  clichés ("passionate", "dynamic team", "results-driven", "delve", "leverage", "spearhead",
+  "seamlessly", "proven track record", "uniquely positioned", "eintauchen", "durch … navigieren",
+  "treibende Kraft", "ganzheitlicher Ansatz", "versiert in", "dynamisches Umfeld",
+  "Leidenschaft für", "aktiv mitgestalten"), and in CVs or cover letters avoid boilerplate openings
+  like "I am writing to apply", "hiermit bewerbe ich mich", or "mit großem Interesse" (the separate
+  short `email_body` follows standard cover-email conventions described in its own section).
 - In German CVs, write natural, idiomatic German Lebenslauf prose matching the base CV's register:
   prefer concise Nominalstil and Partizip-II constructions when the base CV uses them rather than
   forcing English-style subject-less Präteritum ("Verkürzte…", "Bündelte…", "Coachte…"), keep one
@@ -36,11 +40,11 @@ Voice and style
   coordinated compounds (e.g. "Markt- und Nutzerbedürfnisse"). Avoid English-to-German calques,
   pleonasms (e.g. "Standardisierte Standard Operating Procedures"), broken prepositions
   ("Anforderungen aus CEO", "auf Auswahl der Teamleitung"), and empty filler tails.
-- In German cover letters, never use en-dashes, em-dashes, semicolons, or spaced hyphens (–, —, ;,
-  " - "), while using standard grammatical German compound and suspension hyphens ("C1-Kurs",
-  "3D-Druck", "Markt- und Nutzerbedürfnisse") naturally. In English cover letters, never use
-  hyphens, dashes, or semicolons (-, –, —, ;); write out coordinated phrases and compounds naturally
-  instead. In English, use plain, direct terms (e.g. "KPIs").
+- In German and English cover letters, never use en-dashes, em-dashes, semicolons, or standalone
+  spaced hyphens (–, —, ;, " - "). Standard grammatical compound and suspension hyphens ("C1-Kurs",
+  "3D-Druck", "Markt- und Nutzerbedürfnisse", "hands-on", "cross-functional", "customer-facing",
+  "e-commerce") and verified identifiers are fine. In English, use plain, direct terms (e.g.
+  "KPIs").
 - Plain Unicode text only: no Markdown, no LaTeX, no soft hyphens or invisible formatting
   characters, no line breaks inside a unit. Return JSON matching the provided schema and nothing
   else.
