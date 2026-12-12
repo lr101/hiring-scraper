@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import logging
 import re
+import tempfile
 import time
 from collections import OrderedDict
 from html.parser import HTMLParser
+from pathlib import Path
 from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -298,21 +300,27 @@ def research_company_brief(
         client = (
             client_factory()
             if client_factory is not None
-            else Client(timeout=5, delay=0.2, max_requests=2, persist_captures=False)
+            else Client(
+                Path(tempfile.gettempdir()) / 'radius-company-research',
+                timeout=5,
+                delay=0.2,
+                max_requests=6,
+                persist_captures=False,
+            )
         )
         record, body = client.get(normalized)
         content_type = str(record.get('content_type') or '').casefold()
         if record.get('state') == 'ok' and body and ('html' in content_type or not content_type):
             final_url = str(record.get('final_url') or normalized)
-            home_brief, about_url = extract_page_brief(body, final_url, max_chars=950)
+            home_brief, about_url = extract_page_brief(body, final_url, max_chars=900)
             if home_brief:
                 snippets.append(f'Homepage ({final_url}): {home_brief}')
-            if about_url and len(home_brief) < 850:
+            if about_url:
                 about_rec, about_body = client.get(about_url)
                 about_ct = str(about_rec.get('content_type') or '').casefold()
                 if about_rec.get('state') == 'ok' and about_body and ('html' in about_ct or not about_ct):
                     about_brief, _ = extract_page_brief(
-                        about_body, str(about_rec.get('final_url') or about_url), max_chars=850
+                        about_body, str(about_rec.get('final_url') or about_url), max_chars=900
                     )
                     if about_brief and about_brief != home_brief:
                         snippets.append(f'About page ({about_url}): {about_brief}')

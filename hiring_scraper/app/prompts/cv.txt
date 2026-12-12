@@ -87,6 +87,15 @@ ATS keyword planning
   supported core terms could be expressed naturally in the relevant bullets; do not leave every
   annotation empty merely because the source used a synonym or a different grammatical form.
   Use the exact posting term where idiomatic and truthful, not an awkward insertion to fill a list.
+- Broad role-family ATS coverage (beyond one short posting): recruiters often query ATS talent
+  pools using standard role-family keywords shared across similar applications, even when a brief
+  posting omits them. Keep and naturally integrate BOTH (1) exact verified terms from THIS posting
+  and (2) standard, high-signal verified role-family terms backed by EVIDENCE (for example,
+  requirements engineering / Anforderungsmanagement, stakeholder alignment / Stakeholder-Abstimmung,
+  process optimization / Prozessoptimierung, prototyping, KPI monitoring, project coordination /
+  Projektkoordination, SOPs, Kanban, user research — strictly ONLY when evidenced). Never drop
+  strong verified role-family keywords from the base CV merely because a short posting did not
+  repeat them.
 
 Recruiter scan and natural integration
 - Optimise for a six-second scan: make the role fit clear in the profile opening (and headline
@@ -181,9 +190,10 @@ Profile
   actionable, full sentences (no semicolons `;` and no sentence-joining dashes `—`, `–`, or ` - `)
   with ONE focused achievement or topic per sentence, matching the base CV's register consistently:
   if the base CV uses crisp active past-tense verb openers ("Verkürzte…", "Entwickelte…",
-  "Analysierte…", "Koordinierte…"), maintain that exact punchy verb-led style throughout sentences
-  2 to 4; if the base CV uses Nominalstil ("Neugestaltung…", "Durchführung von…", "Steuerung
-  von…"), maintain crisp Nominalstil consistently. NEVER end a long multi-noun sentence with a
+  "Analysierte…", "Koordinierte…"), maintain that exact punchy verb-led style throughout EVERY
+  sentence 2 to 4 (never slip into bare noun fragments like "Kennzahlenvergleich von …"); if the
+  base CV uses Nominalstil ("Neugestaltung…", "Durchführung von…", "Steuerung von…"), maintain
+  crisp Nominalstil consistently. NEVER end a long multi-noun sentence with a
   single trailing Partizip II or zeugma whose verb does not fit every listed noun (e.g. never write
   "Kundenfälle in Salesforce sowie Discovery-Gespräche, Präsentationen und die Steuerung von Umfang,
   Aufgaben und Zeitplan in Projekten bearbeitet." — "bearbeiten" does not collocate with

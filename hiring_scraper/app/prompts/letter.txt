@@ -28,16 +28,17 @@ Plan the Problem, Solution, Proof argument before writing
 Modern cover letter structure and output contract
 - `motivation` (`text` + `sources`): The Company, Domain, and Problem Pitch (2 to 4 crisp
   sentences). Do NOT make Paragraph 1 a generic opener about only the job title and where the
-  applicant can help. Grounded strictly in JOB (`company_profile`, `company_research`, and
-  `description`), open with a sharp, specific pitch showing genuine interest in THIS company:
-  1. Name what is compelling about the employer's industry, the concrete product/service they build
-     or what sets them apart, and (when evidenced in JOB) their scale/stage and the real, engaging
-     challenges that come with it (for example coordinating complex hardware/software workflows,
-     scaling B2B platforms, or bridging engineering and operations across a large or fast-moving
-     organisation).
-  2. Connect that specific employer/industry challenge directly to the concrete problem behind THIS
-     role and a concise high-level signal of the verified capability or credential the applicant
-     brings to help solve it.
+  applicant can help, AND do NOT merely recite what the company does back to them like a Wikipedia
+  summary (the hiring manager already knows their own business!). Grounded strictly in JOB
+  (`company_profile`, `company_research`, and `description`), write an engaging, first-person angle
+  showing genuine curiosity about THIS company:
+  1. React thoughtfully to what makes the employer's industry, product/offering, or scale/stage
+     genuinely interesting — naming the real, engaging tensions or problems that arise there (for
+     example turning complex climate regulation into executable client projects in a specialized
+     consultancy, modernizing regulated banking or municipal software without breaking daily
+     operations, or coordinating moving parts across a growing Mittelstand team).
+  2. Connect why solving that kind of concrete problem excites the applicant directly to THIS role
+     and give a crisp high-level signal of the verified capability or credential they bring.
   Do NOT open with template clichés ("I am writing to apply", "Hiermit bewerbe ich mich", "...
   spricht mich an, weil ...") or empty generic praise ("ein führendes innovatives Unternehmen").
   Do NOT tell the step by step story of an example project here; keep Paragraph 1 sharp and save
@@ -49,14 +50,18 @@ Modern cover letter structure and output contract
   order. For each selected slot, name the posting duty in `duty`, set `anchor` to a fact from that
   entry, and write 3 to 4 linked sentences (`sentences`), each citing one allowed `source` (`job` for
   role or future statements, or an allowed `profile:*` id when integrating a verified profile fact).
-  Structure each example around Problem, Skill in Context, Proof:
-  1. Name the concrete problem, friction point, or task.
+  Structure each example around vivid, direct, active first-person Problem, Action, Proof:
+  1. Open directly with the real situation or friction point in lively, varied phrasing — NEVER use
+     wooden passive-modal boilerplate openers such as "Bei X mussten Anforderungen gebündelt
+     werden", "In einem Projekt mussten … geklärt werden", or "Bei einer Initiative mussten …
+     abgestimmt werden".
   2. Show the applicant's own action, method, and skills IN CONTEXT solving that problem (never a
      flat list of CV duties).
-  3. State the verified result, deliverable, or metric (exact numbers where supported, or a concrete
-     qualitative outcome).
-  4. Connect naturally to how this directly helps solve the employer's challenge without repeating a
-     canned closing bridge formula.
+  3. State the verified, concrete result, deliverable, or metric (exact numbers where supported, or
+     a tangible qualitative outcome — NEVER write a tautological result that merely restates the
+     action, such as "Ich bündelte Anforderungen. Dadurch lagen Anforderungen gebündelt vor.").
+  4. Connect naturally and variably to how this helps solve the employer's concrete challenge
+     without repeating a canned closing bridge formula.
 - Standalone list items in EXAMPLE SLOTS have a section title and no employer. Each is a separate
   project or credential, not an employment record. Use its own `anchor` and source only; never
   borrow facts from another item. Explicitly identify study work as academic when the source says
@@ -89,10 +94,11 @@ Modern cover letter structure and output contract
     problem solved). If `fit` mentions an additional strength or international context, ground it
     briefly in a concrete problem and action; otherwise keep `fit` focused on visa status, language
     skills, and practical readiness.
-  - Return `null` ONLY when EVIDENCE contains no visa/work authorization status, no relevant
-    language skills to state, and there is no distinct closing argument. Keep total body paragraphs
-    (`motivation` + selected `examples` + optional `fit`) to 3 to 4, so select 2 `examples` whenever
-    `fit` is present.
+  - Return `null` ONLY when EVIDENCE contains NO visa/work authorization status AND NO language
+    skills at all. Whenever EVIDENCE contains `profile:work_authorization`,
+    `profile:additional_information`, or `profile:language_levels`, `fit` MUST be populated (never
+    `null`). Keep total body paragraphs (`motivation` + selected `examples` + optional `fit`) to 3
+    to 4, so select 2 `examples` whenever `fit` is present.
 - `closing` (`text`): Confident Forward Looking Close (1 sentence). One warm, specific, active
   sentence in the indicative inviting a conversation about how to help with the employer's concrete
   work, with no new claims. Avoid hesitant subjunctive forms ("würde", "would"). In German, close
@@ -137,18 +143,20 @@ Strict punctuation and writing principles
     in the cover letter body or closing (except inside a literal locked hyphenated company name).
     Write "practical" or "hands on" without a hyphen, "across teams" instead of "cross-functional",
     and split compound thoughts into crisp sentences.
-- Aim for roughly 260 to 330 words total (including closing) so the letter fits cleanly on one A4
-  page without crowding. Never add LinkedIn labels, URLs, or social profile links to the cover
-  letter body or closing.
+- Aim for roughly 260 to 330 words total (including closing) so the letter has real substance and
+  fits cleanly on one A4 page without crowding (avoid thin, underdeveloped letters under 230 words).
+  Never add LinkedIn labels, URLs, or social profile links to the cover letter body or closing.
 - Write in the applicant's own voice (using VOICE notes and exemplars for tone and rhythm only) as
   fresh, direct, active first person prose. Never copy CV bullets verbatim.
 - Preserve collaborators and ownership accurately without upgrading assistance to leadership. Do not
   invent numbers, savings, tools, proficiency, motivations, or guaranteed future results.
 - Connect examples to the employer naturally and variably. Never end two paragraphs with the same
   bridge formula (such as repeating "Diese Erfahrung passt zu ..." or "In Ihren ... möchte ich ...").
-- Mirror the posting's terminology only where supported. When experience is transferable rather than
-  with the employer's exact platform, name the tool actually used and explain the method; never
-  imply experience with an unsupported product or claim a guaranteed learning speed.
+- Mirror BOTH this posting's exact terminology AND standard, high-signal verified role-family
+  keywords commonly searched by ATS and recruiters across similar applications (strictly where
+  supported by EVIDENCE). When experience is transferable rather than with the employer's exact
+  platform, name the tool actually used and explain the method; never imply experience with an
+  unsupported product or claim a guaranteed learning speed.
 - Integrate keywords through concrete problem solving actions and outcomes, never as stacked names
   or acronym lists. Name a tool in the example that demonstrates it, then refer back naturally. In
   the opening use at most one all capital abbreviation apart from a necessary company name. Do not

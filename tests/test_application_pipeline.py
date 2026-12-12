@@ -1595,9 +1595,9 @@ class PipelineTests(unittest.TestCase):
     def test_letter_subjects_are_deterministic_for_de_and_en(self):
         base = CvDocument.model_validate(self.inp.base_cv)
         for language, title, expected in [
-            ('de', 'Ausstellungsplanerin (m/w/d)', 'Bewerbung als Ausstellungsplanerin (m/w/d)'),
+            ('de', 'Ausstellungsplanerin (m/w/d)', 'Bewerbung als Ausstellungsplanerin'),
             ('de', 'Bewerbung als Ausstellungsplanerin', 'Bewerbung als Ausstellungsplanerin'),
-            ('en', 'Workshop Designer', 'Application for Workshop Designer'),
+            ('en', 'Workshop Designer (m/w/n)', 'Application for Workshop Designer'),
             ('en', 'Application for Workshop Designer', 'Application for Workshop Designer'),
         ]:
             with self.subTest(language=language, title=title):
@@ -1605,6 +1605,22 @@ class PipelineTests(unittest.TestCase):
                 self.inp.job['title'] = title
                 letter = pipeline._letter_draft(letter_reply(), self.inp, base)
                 self.assertEqual(letter.subject.text, expected)
+
+        # When the base CV has no static headline and the tailored CV holds an AI-cleaned
+        # target_job_title, the letter subject reuses that clean title (dropping locations/years).
+        from hiring_scraper.documents.schema import Unit
+
+        no_headline_base = deepcopy(self.inp.base_cv)
+        no_headline_base['headline'] = {'id': 'u-headline', 'text': '', 'origin': 'source', 'sources': []}
+        base_empty = CvDocument.model_validate(no_headline_base)
+        cv_clean = base_empty.model_copy(deep=True)
+        cv_clean.headline = Unit(
+            id='u-headline', text='IT Business Analyst / Requirements Engineer', origin='source', sources=['job']
+        )
+        self.inp.language = 'de'
+        self.inp.job['title'] = '(Junior) IT Business Analyst / Requirements Engineer (w/m/d) - Standort Ulm'
+        letter_clean = pipeline._letter_draft(letter_reply(), self.inp, base_empty, cv_clean)
+        self.assertEqual(letter_clean.subject.text, 'Bewerbung als IT Business Analyst / Requirements Engineer')
 
     def test_letter_motivation_sources_do_not_trigger_duplicate_employer_and_fit_cites_languages(self):
         self.inp.profile['language_levels'] = {'English': 'C1', 'German': 'native'}
@@ -2479,6 +2495,30 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         # Hosted job boards are skipped and network errors degrade cleanly.
         self.assertEqual(company_research.research_company_brief('https://www.stepstone.de/job/1'), '')
 
+        # Default Client instantiation (without a custom client_factory) must pass required `out`
+        # and fetch the About page even when the homepage brief is long.
+        from unittest.mock import patch
+        long_home = (
+            b'<html><head><title>Kestrel</title></head><body><p>'
+            + (b'Precision modular industrial automation systems across Europe. ' * 25)
+            + b'</p><a href="/about-us">About us</a></body></html>'
+        )
+        seen_urls = []
+
+        def fake_client_get(self, url):
+            seen_urls.append(url)
+            if url.endswith('/about-us'):
+                return {'state': 'ok', 'content_type': 'text/html', 'final_url': url}, about_html
+            return {'state': 'ok', 'content_type': 'text/html', 'final_url': url}, long_home
+
+        company_research._CACHE.clear()
+        with patch.object(company_research.Client, 'get', fake_client_get):
+            real_client_brief = company_research.research_company_brief(
+                'https://kestrel-real.example', company_name='Kestrel'
+            )
+        self.assertIn('Independent engineering partner since 1998', real_client_brief)
+        self.assertEqual(len(seen_urls), 2)
+
         # Ephemeral company_research must not invalidate input_digest while flowing into letter prompt & grounding.
         inp_a = inputs()
         inp_a.job['company_profile'] = profile_summary
@@ -2547,3 +2587,22 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             target_title='Produktmanager Innovation (w/m/n)',
         )
         self.assertEqual(doc_fallback.headline.text, 'Produktmanager Innovation')
+
+    def test_classify_invalid_response_and_broad_ats_prompts(self):
+        from hiring_scraper.app import application_preparation_queue as queue
+
+        code, retryable, msg = queue.classify(pipeline.GenerationError('invalid_response', 'bad', retryable=True))
+        self.assertEqual((code, retryable), ('invalid_response', True))
+        self.assertEqual(msg, 'The AI service returned an invalid response.')
+
+        code_to, retryable_to, msg_to = queue.classify(pipeline.GenerationError('timeout', 'slow', retryable=True))
+        self.assertEqual((code_to, retryable_to), ('timeout', True))
+        self.assertEqual(msg_to, 'The AI service did not answer in time.')
+
+        cv_prompt = (pipeline.PROMPTS / 'cv.txt').read_text(encoding='utf-8')
+        letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
+        review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
+        self.assertIn('role-family ATS coverage', cv_prompt)
+        self.assertIn('Wikipedia', letter_prompt)
+        self.assertIn('role-family', letter_prompt)
+        self.assertIn('role-family ATS', review_prompt)

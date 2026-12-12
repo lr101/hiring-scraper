@@ -47,13 +47,19 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     company name; in German cover letters, standard grammatical compound hyphens such as `C1-Kurs`
     or `3D-Druck` are permitted, while spaced hyphens ` - ` are forbidden). Patch any forbidden
     punctuation into clean, natural phrasing using periods, commas, or conjunctions.
-  - Check that Paragraph 1 (motivation) shows genuine, grounded interest in THIS employer's
-    specific industry, product/offering, distinctive focus, or scale-related challenges (using
-    `JOB.company_profile`, `JOB.company_research`, and `JOB.description` without generic flattery or
-    unverified speculation), rather than reading like a generic role-only opener. Also check that
+  - Check that Paragraph 1 (motivation) presents an engaging, first-person perspective on why THIS
+    employer's specific industry, product/offering, distinctive focus, or scale-related challenges
+    are genuinely interesting to solve (grounded strictly in `JOB.company_profile`,
+    `JOB.company_research`, and `JOB.description`, without generic flattery or unverified
+    speculation) — rather than reading like a generic role-only opener OR a dry Wikipedia summary
+    reciting what the company does back to them.
+  - Patch repetitive passive-modal openers in example paragraphs ("Bei X mussten … gebündelt /
+    geklärt / abgestimmt werden") and tautological outcome sentences ("Ich bündelte X. Dadurch
+    lagen X gebündelt vor.") into lively, direct, active first-person storytelling. Also check that
     Paragraph 1 does not prematurely retell the same project story covered in an example paragraph,
-    and that every skill or experience mentioned is shown in concrete problem solving context rather
-    than dumped as a bare label.
+    that every skill or experience mentioned is shown in concrete problem solving context rather
+    than dumped as a bare label, and that the letter is not overly thin (< 220 words) or missing
+    verified visa/language details from EVIDENCE.
   - NEVER remove or omit verified visa/work authorization status or language skills supplied in
     EVIDENCE when reviewing or shortening a cover letter. If EVIDENCE contains Chancenkarte /
     visa details and the letter wrote a choppy fragment (such as "Deutschland arbeitsberechtigt.")
@@ -91,9 +97,12 @@ ATS audit and recruiter scan review (CV)
     term and supporting source id (or hidden bullet id), and state where to add it. A patch cannot
     introduce new sources or edit `origin == "source"` units; emit a finding when citations or
     kept units need to change.
-  - Exact-match / Boolean misses: flag where verified work is described with a near-synonym
-    instead of the posting's exact hard-skill or role-family phrase (which can miss literal
-    recruiter Boolean filters), and suggest an evidence-backed terminology swap.
+  - Exact-match / Boolean & role-family ATS coverage: flag where verified work is described with a
+    vague or non-standard phrase instead of either (a) the posting's exact hard-skill phrase or
+    (b) canonical role-family ATS keywords commonly queried by recruiters across similar
+    applications (for example if a rewrite dropped verified terms such as Anforderungsmanagement,
+    Prozessoptimierung, Stakeholder-Abstimmung, KPI-Monitoring, Prototyping, or Projektkoordination
+    that recruiters search across similar roles), and suggest an evidence-backed terminology swap.
   - Acronym and full-form gaps: flag when a critical verified term appears only as an acronym or
     only spelled out while the posting uses the other form (or recruiters commonly query both,
     e.g. "CRM" / "Customer Relationship Management", "QM" / "Qualitätsmanagement",
