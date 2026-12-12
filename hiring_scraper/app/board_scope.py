@@ -821,9 +821,16 @@ def geographic_scope(job, latitude, longitude, radius_km, place=None, country=No
         return {'eligible': text_scope, 'reason': None if text_scope else 'outside_area',
                 'unknowns': [], 'match_kind': 'in_area' if text_scope else None}
     place_key = place.strip().casefold() if place else None
+    country_wide = bool(country and place_key is None and latitude is None and longitude is None)
     for location in job.locations:
         location_country = country_code(location.country_code)
         if country and location_country and country != location_country:
+            continue
+        if country_wide:
+            if location_country == country:
+                return {'eligible': True, 'reason': None, 'unknowns': [], 'match_kind': 'in_area'}
+            if country == 'DE' and _location_state(location_country, location.latitude, location.longitude) is not None:
+                return {'eligible': True, 'reason': None, 'unknowns': [], 'match_kind': 'in_area'}
             continue
         # A partial coordinate is not evidence that the city-text fallback is safe.
         if location.latitude is not None or location.longitude is not None:

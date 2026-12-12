@@ -415,6 +415,51 @@ class GroundingChecksTests(unittest.TestCase):
         self.assertEqual(len(url_findings), 1)
         self.assertEqual(url_findings[0].severity, 'high')
 
+    def test_ongoing_language_course_cefr_is_allowed_when_backed_by_evidence_while_claimed_level_stays_flagged(self):
+        profile = {
+            **self.profile,
+            'language_levels': {'Spanish': 'native', 'English': 'C2', 'German': 'B2', 'French': 'A2'},
+        }
+        evidence = {
+            **self.evidence,
+            'profile:language_levels': 'Spanish: native, English: C2, German: B2, French: A2',
+            'cv:s-sprachen:u3': '• Deutsch – B2 (C1-Kurs laufend)',
+        }
+        good_letter = _make_letter(
+            'de',
+            [
+                Unit(
+                    id='u-p4',
+                    text='Im Arbeitsalltag kommuniziere ich auf Englisch (C2) und Deutsch (B2, laufender C1-Kurs).',
+                    origin='ai',
+                    sources=['profile:language_levels'],
+                ),
+            ],
+        )
+        good_findings = [
+            f for f in check_document(good_letter, evidence, language='de', profile=profile)
+            if f.code == 'sensitive_fact'
+        ]
+        self.assertEqual(good_findings, [])
+
+        bad_letter = _make_letter(
+            'de',
+            [
+                Unit(
+                    id='u-p4',
+                    text='Ich beherrsche Deutsch auf C1-Niveau und Englisch auf C2-Niveau.',
+                    origin='ai',
+                    sources=['profile:language_levels'],
+                ),
+            ],
+        )
+        bad_findings = [
+            f for f in check_document(bad_letter, evidence, language='de', profile=profile)
+            if f.code == 'sensitive_fact'
+        ]
+        self.assertEqual(len(bad_findings), 1)
+        self.assertEqual(bad_findings[0].severity, 'high')
+
 
 if __name__ == '__main__':
     unittest.main()

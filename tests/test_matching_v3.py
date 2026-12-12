@@ -136,12 +136,45 @@ class ScoringTests(unittest.TestCase):
         self.assertFalse(application_match_allowed(job, profile, result))
 
     def test_unanalysed_job_with_an_explicit_conflict_still_cites_it(self):
-        job = {**JOB, 'description': 'Deutsch auf Muttersprachniveau zwingend erforderlich.'}
-        profile = {**PROFILE, 'language_levels': {'German': 'B1'}}
+        job = {**JOB, 'title': 'Senior Cold Calling Specialist'}
+        profile = {**PROFILE, 'excluded_terms': ['Cold Calling']}
         result = match_job_v3(job, profile)
         self.assertTrue(result['pending'])
         self.assertFalse(result['eligible'])
         self.assertTrue(any(row['status'] == 'fail' for row in result['prerequisite_conditions']))
+
+    def test_cefr_shortfall_deducts_a_few_points_without_hard_hiding(self):
+        base = match_job_v3(JOB, {**PROFILE, 'language_levels': {'German': 'C1', 'English': 'C2'}},
+                            analysis=ANALYSIS, evidence=evidence(0.8, 0.8, 0.8, 0.8))
+        job_c1 = {**JOB, 'description': JOB['description'] + '\nAnforderungen: Deutsch (C1) erforderlich.'}
+        one_step = match_job_v3(job_c1, {**PROFILE, 'language_levels': {'German': 'B2', 'English': 'C2'}},
+                                analysis=ANALYSIS, evidence=evidence(0.8, 0.8, 0.8, 0.8))
+        two_step = match_job_v3(job_c1, {**PROFILE, 'language_levels': {'German': 'B1', 'English': 'C2'}},
+                                analysis=ANALYSIS, evidence=evidence(0.8, 0.8, 0.8, 0.8))
+        self.assertTrue(one_step['eligible'])
+        self.assertTrue(two_step['eligible'])
+        self.assertTrue(one_step['language_review'])
+        p1 = next(e['contribution'] for e in one_step['explanation'] if e['signal'] == 'penalty:language_visa_flag')
+        p2 = next(e['contribution'] for e in two_step['explanation'] if e['signal'] == 'penalty:language_visa_flag')
+        self.assertEqual(p1, -2.5)
+        self.assertEqual(p2, -3.5)
+        self.assertLess(one_step['score'], base['score'])
+        self.assertLessEqual(two_step['score'], one_step['score'])
+
+    def test_country_wide_germany_search_area_accepts_coordinate_only_german_jobs(self):
+        from hiring_scraper.app.job_search import profile_area_scope
+        berlin_coord_only = SimpleNamespace(
+            locations=[SimpleNamespace(label='', latitude=52.52, longitude=13.405, country_code='DE')],
+            is_remote=False, work_arrangement='onsite', raw_metadata={},
+            title='Product Manager', description='Work in Berlin.', location_text='',
+            date_posted=None, valid_through=None, employer_company=None, feed=None,
+        )
+        scope = profile_area_scope(
+            berlin_coord_only,
+            {'search_area': {'label': 'Germany', 'city': None, 'latitude': None, 'longitude': None, 'radius_km': 200, 'country_code': 'DE'}},
+        )
+        self.assertTrue(scope['eligible'])
+        self.assertEqual(scope['match_kind'], 'in_area')
 
 
 class RoleSourceAndSeniorityTests(unittest.TestCase):

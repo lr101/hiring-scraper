@@ -623,6 +623,7 @@ def check_document(
             prefs=prefs,
             loc_prefs=loc_prefs,
             cited_corpus=cited_corpus,
+            all_evidence_corpus='\n'.join(evidence.values()),
             add_finding=add_finding,
         )
 
@@ -654,6 +655,24 @@ def check_document(
     return findings
 
 
+_ONGOING_COURSE_BEFORE_RE = re.compile(
+    r'(?:laufend\w*|aktuell\w*|derzeit\w*|besuch\w*|teilnehm\w*|kurs(?:\s+auf)?(?:\s+niveau)?|'
+    r'ongoing|current(?:ly)?|attending|enrolled\s+in|taking|course(?:\s+at)?(?:\s+level)?)\s*$',
+    re.I,
+)
+_ONGOING_COURSE_AFTER_RE = re.compile(
+    r'^\s*(?:[-–]\s*)?(?:(?:deutsch|englisch|sprach)?kurs\w*|course\b|class\b|'
+    r'(?:[-–]\s*)?(?:niveau|level)\s*(?:kurs\w*|course\b)|(?:in\s+progress|laufend\w*)\b)',
+    re.I,
+)
+
+
+def _is_ongoing_course_cefr(text: str, start: int, end: int) -> bool:
+    before = text[max(0, start - 32):start]
+    after = text[end:min(len(text), end + 32)]
+    return bool(_ONGOING_COURSE_AFTER_RE.match(after) or _ONGOING_COURSE_BEFORE_RE.search(before))
+
+
 def _check_sensitive_facts(
     *,
     full_text: str,
@@ -662,6 +681,7 @@ def _check_sensitive_facts(
     prefs: Mapping[str, Any],
     loc_prefs: Mapping[str, Any],
     cited_corpus: str,
+    all_evidence_corpus: str = '',
     add_finding: Any,
 ) -> None:
     # 6a. Language levels (paired language + level, plus standalone CEFR codes)
@@ -693,6 +713,11 @@ def _check_sensitive_facts(
                 continue
         matched_cefr_spans.append((span_start, span_end))
         claimed = _normalize_level(lvl.group(1))
+        if _is_ongoing_course_cefr(full_text, span_start, span_end) and (
+            re.search(rf'\b{re.escape(claimed)}\b', cited_corpus)
+            or re.search(rf'\b{re.escape(claimed)}\b', all_evidence_corpus)
+        ):
+            continue
         declared = declared_languages.get(lang)
         if declared != claimed:
             add_finding(
@@ -707,6 +732,11 @@ def _check_sensitive_facts(
         if any(s <= cefr_match.start() < e for s, e in matched_cefr_spans):
             continue
         code = cefr_match.group(1)
+        if _is_ongoing_course_cefr(full_text, cefr_match.start(), cefr_match.end()) and (
+            re.search(rf'\b{code}\b', cited_corpus)
+            or re.search(rf'\b{code}\b', all_evidence_corpus)
+        ):
+            continue
         if code not in declared_languages.values() and not re.search(rf'\b{code}\b', cited_corpus):
             add_finding(
                 unit_id,

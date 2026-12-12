@@ -277,10 +277,20 @@ def _penalties(job: dict, profile: dict, enriched: dict, gate_result: dict,
     lang_visa_flags = [flag for flag in gate_result['flags'] if flag.get('gate') in {'language', 'eligibility'}]
     if lang_visa_flags:
         cap = min(5.0, W.SOFT_PENALTIES['language_visa_flag_max'])
-        first = lang_visa_flags[0]
+        cefr_gaps = [flag for flag in lang_visa_flags if flag.get('kind') == 'language_cefr' and flag.get('gap_steps')]
+        if cefr_gaps:
+            first = max(cefr_gaps, key=lambda f: int(f.get('gap_steps') or 1))
+            max_steps = max(int(f.get('gap_steps') or 1) for f in cefr_gaps)
+            # Soft point deduction for explicit CEFR/native shortfall: 2.5 raw pts for 1 step
+            # (e.g. B2 -> C1), +1.0 per extra step, +0.5 if another flag is also present, capped at 5.0.
+            amount = min(cap, 2.5 + 1.0 * max(0, max_steps - 1) + (0.5 if len(lang_visa_flags) > 1 else 0.0))
+        else:
+            first = lang_visa_flags[0]
+            soft_cap = min(2.0, cap)
+            amount = soft_cap if len(lang_visa_flags) > 1 else 0.75 * soft_cap
         penalties.append({
             'signal': 'penalty:language_visa_flag',
-            'amount': cap if len(lang_visa_flags) > 1 else 0.75 * cap,
+            'amount': amount,
             'detail': f'Language/work-authorization verification flag ({len(lang_visa_flags)}): {first["detail"][:140]}',
             'job_quote': first.get('job_quote', ''), 'profile_source': first.get('profile_source', ''),
             'profile_quote': first.get('profile_quote', ''),

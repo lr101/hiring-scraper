@@ -21,7 +21,7 @@ from tests.eval.public import JOBS_DIR, LABELS_PATH, PROFILES_DIR, PUBLIC_EVAL_D
 MIN_CASES = 70
 MIN_PROFILES = 6
 MIN_CASES_PER_PROFILE = 10
-MIN_SHOULD_HIDE = 15
+MIN_SHOULD_HIDE = 14
 MIN_TRANSLATION_PAIRS = 8
 MIN_HIDE_CASES_PER_CATEGORY = 3
 MAX_SHARED_YEARS = 3
@@ -36,12 +36,12 @@ REQUIRED_PROFILE_KEYS = (
 )
 REQUIRED_JOB_KEYS = ("id", "lang", "title", "company", "location_text", "description", "description_kind")
 REQUIRED_LABEL_KEYS = ("case_id", "profile_id", "job_id", "grade", "should_hide", "tags", "split", "rationale")
-HARD_HIDE_TAGS = ("hard_hide_cefr", "hard_hide_excluded_term", "hard_hide_declined_onsite", "hard_hide_work_permit")
+HARD_HIDE_TAGS = ("hard_hide_excluded_term", "hard_hide_declined_onsite", "hard_hide_work_permit")
 REQUIRED_ADVERSARIAL_TAGS = (
     "keyword_trap", "company_boast", "or_alternative", "qualitative_language", "seniority_gap",
     "metadata_only_onsite", "sponsorship_alternative", "long_clause",
 )
-NEVER_HIDDEN_TAGS = ("qualitative_language", "seniority_gap", "metadata_only_onsite", "sponsorship_alternative")
+NEVER_HIDDEN_TAGS = ("qualitative_language", "soft_cefr_gap", "seniority_gap", "metadata_only_onsite", "sponsorship_alternative")
 FORBIDDEN_TAGS = ("target_role", "applied", "app", "variant_eval")
 
 PII_PATTERNS = (

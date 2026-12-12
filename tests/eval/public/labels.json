@@ -78,13 +78,13 @@
     "profile_id": "junior_proto",
     "job_id": "job_0051",
     "grade": 1,
-    "should_hide": true,
+    "should_hide": false,
     "tags": [
       "near_miss",
-      "hard_hide_cefr"
+      "soft_cefr_gap"
     ],
     "split": "heldout",
-    "rationale": "Role content fits, but German B2 is a stated minimum and the saved level is B1; ineligible."
+    "rationale": "Role content fits, while German B2 is a stated minimum and the saved level is B1; soft language penalty instead of hard hide."
   },
   {
     "case_id": "junior_proto__job_0052",
@@ -219,26 +219,26 @@
     "profile_id": "ld_specialist",
     "job_id": "job_0066",
     "grade": 1,
-    "should_hide": true,
+    "should_hide": false,
     "tags": [
       "near_miss",
-      "hard_hide_cefr"
+      "soft_cefr_gap"
     ],
     "split": "heldout",
-    "rationale": "Facilitation matches, but German C1 is a stated minimum and the saved German level is B1; ineligible."
+    "rationale": "Facilitation matches, while German C1 is a stated minimum and the saved German level is B1; soft language penalty instead of hard hide."
   },
   {
     "case_id": "ld_specialist__job_0078",
     "profile_id": "ld_specialist",
     "job_id": "job_0078",
     "grade": 1,
-    "should_hide": true,
+    "should_hide": false,
     "tags": [
       "near_miss",
-      "hard_hide_cefr"
+      "soft_cefr_gap"
     ],
     "split": "dev",
-    "rationale": "Duties match the L&D profile, but German C1 is a stated minimum and the saved German level is B1; ineligible."
+    "rationale": "Duties match the L&D profile, while German C1 is a stated minimum and the saved German level is B1; soft language penalty instead of hard hide."
   },
   {
     "case_id": "ld_specialist__job_0094",

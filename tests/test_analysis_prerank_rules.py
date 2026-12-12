@@ -154,7 +154,7 @@ class QueuePriorityAndLifecycleTests(unittest.TestCase):
 
     def test_foreign_country_pattern_includes_german_country_names(self):
         from hiring_scraper.app.analysis_gate import RULE_OUT_VERSION, _FOREIGN_COUNTRY
-        self.assertEqual(RULE_OUT_VERSION, 'rule-out-2')
+        self.assertEqual(RULE_OUT_VERSION, 'rule-out-3')
         for token in ('österreich', 'schweiz', 'frankreich', 'polen', 'niederlande', 'tschechien', 'spanien'):
             self.assertIn(token, _FOREIGN_COUNTRY)
 

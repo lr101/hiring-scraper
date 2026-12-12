@@ -43,7 +43,7 @@ from hiring_scraper.app.models import Job, JobFeed, JobFilter, ScrapeFilterProgr
 
 LOG = logging.getLogger(__name__)
 
-FILTER_VERSION = 'scrape-filter-1'
+FILTER_VERSION = 'scrape-filter-2'
 RECONCILE_PAGE_SIZE = 500
 # Ingestion transactions that loaded the old spec commit well within this.
 RECHECK_WINDOW = timedelta(minutes=15)

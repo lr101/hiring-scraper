@@ -56,7 +56,7 @@ DISMISSED_APPLICATION_STATUSES = ('not_interested', 'rejected', 'closed')
 # below any configurable threshold, so it is skipped exactly like a low-similarity posting.
 RULED_OUT_SIMILARITY = -2.0
 # Bump when ``analysis_rule_out`` changes so queued postings are checked again.
-RULE_OUT_VERSION = 'rule-out-2'
+RULE_OUT_VERSION = 'rule-out-3'
 DEFAULT_ANALYSIS_COUNTRY = 'DE'
 # Below this many description characters the model has nothing to read: the posting
 # would be "Not enough text to score" anyway.
