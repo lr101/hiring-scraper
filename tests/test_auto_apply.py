@@ -11,7 +11,7 @@ All companies, people and addresses are invented.
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import email
 from email import policy
 import os
@@ -898,6 +898,206 @@ class ApplicationQualityGateTests(unittest.TestCase):
         self.assertLess(sql.index('auto_created IS true'), sql.index('anon_1.rank <='))
 
 
+class CompanyCooldownUnitTests(unittest.TestCase):
+    def test_journey_company_cooldown_15_day_boundaries(self):
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        other_job = Job(id=50, title='Backend Engineer')
+
+        # Applied 14d 23h 59m ago: still blocked.
+        waiting_recent = JobApplication(
+            profile_id=1, job_id=50, status='waiting_for_reply',
+            created_at=now - timedelta(days=14, hours=23, minutes=59),
+            updated_at=now - timedelta(days=14, hours=23, minutes=59),
+            job=other_job,
+        )
+        block = auto_apply._journey_app_company_block(waiting_recent, None, now)
+        self.assertIsNotNone(block)
+        self.assertEqual(block.reason, 'company_active_radius')
+        formatted = auto_apply._format_company_block(block, 'Orbit Werke', now)
+        self.assertEqual(formatted['days_remaining'], 1)
+        self.assertIn('15-day company limit', formatted['message'])
+
+        # Applied exactly 15 days ago: allowed for a different job at the same company.
+        waiting_old = JobApplication(
+            profile_id=1, job_id=50, status='waiting_for_reply',
+            created_at=now - timedelta(days=15),
+            updated_at=now - timedelta(days=15),
+            job=other_job,
+        )
+        self.assertIsNone(auto_apply._journey_app_company_block(waiting_old, None, now))
+
+        # Rejected 2 days ago (applied 5 days ago): still blocked under company_cooldown.
+        rejected_recent = JobApplication(
+            profile_id=1, job_id=50, status='rejected',
+            created_at=now - timedelta(days=5),
+            updated_at=now - timedelta(days=2),
+            job=other_job,
+        )
+        block_rej = auto_apply._journey_app_company_block(rejected_recent, now - timedelta(days=5), now)
+        self.assertIsNotNone(block_rej)
+        self.assertEqual(block_rej.reason, 'company_cooldown')
+        self.assertEqual(auto_apply._format_company_block(block_rej, 'Orbit Werke', now)['days_remaining'], 10)
+
+        # Rejected 2 days ago, but originally applied 15 days ago (momentum event): allowed.
+        self.assertIsNone(auto_apply._journey_app_company_block(rejected_recent, now - timedelta(days=15), now))
+
+        # Closed without applying never blocks; closed after applying blocks for 15 days.
+        closed_unapplied = JobApplication(
+            profile_id=1, job_id=50, status='closed', previous_status='open',
+            created_at=now - timedelta(days=2), updated_at=now - timedelta(days=2), job=other_job,
+        )
+        self.assertIsNone(auto_apply._journey_app_company_block(closed_unapplied, None, now))
+        closed_applied = JobApplication(
+            profile_id=1, job_id=50, status='closed', previous_status='waiting_for_reply',
+            created_at=now - timedelta(days=3), updated_at=now - timedelta(days=1), job=other_job,
+        )
+        self.assertEqual(
+            auto_apply._journey_app_company_block(closed_applied, now - timedelta(days=3), now).reason,
+            'company_cooldown',
+        )
+
+        # Active interview/accepted always blocks even after 30 days.
+        interview_old = JobApplication(
+            profile_id=1, job_id=50, status='interview',
+            created_at=now - timedelta(days=30), updated_at=now - timedelta(days=30), job=other_job,
+        )
+        self.assertEqual(auto_apply._journey_app_company_block(interview_old, None, now).reason, 'company_active_radius')
+
+        # Open draft blocks auto-apply (include_drafts=True) but not interactive apply (include_drafts=False).
+        draft_app = JobApplication(
+            profile_id=1, job_id=50, status='open',
+            created_at=now - timedelta(days=1), updated_at=now - timedelta(days=1), job=other_job,
+        )
+        self.assertEqual(
+            auto_apply._journey_app_company_block(draft_app, None, now, include_drafts=True).reason,
+            'company_active_radius',
+        )
+        self.assertIsNone(auto_apply._journey_app_company_block(draft_app, None, now, include_drafts=False))
+
+    def test_sheet_and_ledger_company_cooldown_boundaries(self):
+        now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        today = now.date()
+
+        # Sheet applied: 14 days ago blocked, 15 days ago allowed.
+        sheet_recent = ExternalApplication(
+            row_key='s1', title='Ops', company='Orbit Werke', company_keys=['orbit werke'],
+            status='applied', event_date=today - timedelta(days=14), first_seen_at=now,
+        )
+        self.assertEqual(auto_apply._sheet_row_company_block(sheet_recent, now).reason, 'company_active_sheet')
+        sheet_old = ExternalApplication(
+            row_key='s2', title='Ops', company='Orbit Werke', company_keys=['orbit werke'],
+            status='applied', event_date=today - timedelta(days=15), first_seen_at=now,
+        )
+        self.assertIsNone(auto_apply._sheet_row_company_block(sheet_old, now))
+
+        # Sheet rejected: with date < 15d blocked, >= 15d allowed, without date allowed.
+        sheet_rej_recent = ExternalApplication(
+            row_key='s3', title='Ops', company='Orbit Werke', company_keys=['orbit werke'],
+            status='rejected', event_date=today - timedelta(days=6), first_seen_at=now,
+        )
+        self.assertEqual(auto_apply._sheet_row_company_block(sheet_rej_recent, now).reason, 'company_cooldown')
+        sheet_rej_old = ExternalApplication(
+            row_key='s4', title='Ops', company='Orbit Werke', company_keys=['orbit werke'],
+            status='rejected', event_date=today - timedelta(days=15), first_seen_at=now,
+        )
+        self.assertIsNone(auto_apply._sheet_row_company_block(sheet_rej_old, now))
+        sheet_rej_nodate = ExternalApplication(
+            row_key='s5', title='Ops', company='Orbit Werke', company_keys=['orbit werke'],
+            status='rejected', event_date=None, first_seen_at=now,
+        )
+        self.assertIsNone(auto_apply._sheet_row_company_block(sheet_rej_nodate, now))
+
+        # Ledger sent: 14d blocked under company_cooldown, 15d allowed; uncertain always blocked.
+        sent_recent = AutoApplication(
+            profile_id=1, job_id=60, vacancy_key='job:60', company_keys=['orbit werke'],
+            channel='email', target='jobs@orbit-werke.de', mode='live', state='sent',
+            send_attempted=True, sent_at=now - timedelta(days=14),
+        )
+        self.assertEqual(auto_apply._ledger_row_company_block(sent_recent, 'live', now).reason, 'company_cooldown')
+        sent_old = AutoApplication(
+            profile_id=1, job_id=60, vacancy_key='job:60', company_keys=['orbit werke'],
+            channel='email', target='jobs@orbit-werke.de', mode='live', state='sent',
+            send_attempted=True, sent_at=now - timedelta(days=15),
+        )
+        self.assertIsNone(auto_apply._ledger_row_company_block(sent_old, 'live', now))
+        uncertain = AutoApplication(
+            profile_id=1, job_id=60, vacancy_key='job:60', company_keys=['orbit werke'],
+            channel='email', target='jobs@orbit-werke.de', mode='live', state='uncertain',
+            send_attempted=True, sent_at=now - timedelta(days=30),
+        )
+        self.assertEqual(auto_apply._ledger_row_company_block(uncertain, 'live', now).reason, 'company_active_ledger')
+
+        # Stronger block picks active engagement over timed cooldown, and later unlock date over earlier.
+        early = auto_apply._CompanyBlock('company_cooldown', 'journey', allow_after=now + timedelta(days=3))
+        late = auto_apply._CompanyBlock('company_cooldown', 'sheet', allow_after=now + timedelta(days=12))
+        active = auto_apply._CompanyBlock('company_active_radius', 'journey', allow_after=None)
+        self.assertEqual(auto_apply._pick_stronger_block(early, late), late)
+        self.assertEqual(auto_apply._pick_stronger_block(late, active), active)
+
+    def test_interactive_apply_session_enforces_company_limit(self):
+        from fastapi import HTTPException
+        from hiring_scraper.app import apply_sessions
+
+        fake_job = Job(id=42, title='Product Owner', url='https://orbit-werke.de/jobs/42')
+        fake_limit = {
+            'blocked': True, 'reason': 'company_cooldown', 'same_job': False,
+            'company_name': 'Orbit Werke', 'source': 'journey', 'recent_job_id': 10,
+            'recent_job_title': 'Data Analyst', 'applied_at': '2026-12-10T10:00:00+00:00',
+            'allow_after': '2026-12-25T10:00:00+00:00', 'cooldown_days': 15, 'days_remaining': 9,
+            'message': 'You already applied to Orbit Werke (Data Analyst) on 2026-12-10.',
+        }
+        with (
+            patch('hiring_scraper.app.apply_sessions.require_profile', return_value=UserProfile(id=1, name='Ada')),
+            patch('hiring_scraper.app.apply_session.find', return_value=None),
+            patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}),
+            patch.object(auto_apply, '_load_job', return_value=fake_job),
+            patch.object(auto_apply, 'company_application_limit', return_value=fake_limit),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                apply_sessions.start_session(1, apply_sessions.StartRequest(job_id=42), session=object())
+            self.assertEqual(ctx.exception.status_code, 409)
+            self.assertIn('Orbit Werke', str(ctx.exception.detail))
+
+            payload = apply_sessions.current_session(1, 42, session=object())
+            self.assertIsNone(payload['session'])
+            self.assertEqual(payload['company_limit'], fake_limit)
+
+    def test_fallback_application_email_selection_and_guards(self):
+        # Single contact email in description is used when web form fails.
+        contact_job = _job('Fragen zur Stelle? Kontakt: m.wagner@orbit-werke.de')
+        self.assertEqual(auto_apply.fallback_application_email(contact_job), 'm.wagner@orbit-werke.de')
+
+        # Prefers a recruiting mailbox when multiple addresses appear in the posting.
+        multi_job = _job('Presse: presse@orbit-werke.de. Karriere: karriere@orbit-werke.de.')
+        self.assertEqual(auto_apply.fallback_application_email(multi_job), 'karriere@orbit-werke.de')
+
+        # Never guesses between two unrelated non-recruiting mailboxes.
+        ambig_job = _job('Kontakt A: alice@orbit-werke.de. Kontakt B: bob@orbit-werke.de.')
+        self.assertIsNone(auto_apply.fallback_application_email(ambig_job))
+
+        # Uses email discovered by the browser on the employer's page (e.g. mailto or needs_user).
+        no_desc_email = _job('Bitte nutzen Sie unser Karriereportal.')
+        self.assertEqual(
+            auto_apply.fallback_application_email(
+                no_desc_email,
+                browser_texts=['Form requires account; employer page lists bewerbung@orbit-werke.de'],
+            ),
+            'bewerbung@orbit-werke.de',
+        )
+
+        # Respects explicit prohibition of email applications in the posting.
+        forbidden = _job('Bitte senden Sie keine Bewerbungen per E-Mail. Kontakt: hr@orbit-werke.de')
+        self.assertIsNone(auto_apply.fallback_application_email(forbidden))
+
+        # Never emails the applicant's own address or ignored privacy/noreply mailboxes.
+        own_job = _job('Kontakt: ada@fictional-mailbox.invalid')
+        self.assertIsNone(auto_apply.fallback_application_email(
+            own_job, own=frozenset({'ada@fictional-mailbox.invalid'}),
+        ))
+        privacy_job = _job('Datenschutz: datenschutz@orbit-werke.de, noreply@orbit-werke.de')
+        self.assertIsNone(auto_apply.fallback_application_email(privacy_job))
+
+
 # --- PostgreSQL ---------------------------------------------------------------------------------
 
 class AutoApplyPostgresTestCase(unittest.TestCase):
@@ -926,10 +1126,12 @@ class AutoApplyPostgresTestCase(unittest.TestCase):
             return profile.id
 
     def _add_job(self, slug: str, *, company: str | None = None, score: int | None = 75, email_to: str | None = None,
-                 url: str | None = None, title: str = 'Produktmanager', profile_id: int | None = None) -> int:
-        description = 'Wir suchen dich für unser Team.'
-        if email_to:
-            description += f' Bitte senden Sie Ihre Bewerbung an {email_to}.'
+                 url: str | None = None, title: str = 'Produktmanager', profile_id: int | None = None,
+                 description: str | None = None) -> int:
+        if description is None:
+            description = 'Wir suchen dich für unser Team.'
+            if email_to:
+                description += f' Bitte senden Sie Ihre Bewerbung an {email_to}.'
         with self.factory.begin() as session:
             company_row = Company(source='test', source_id=slug, name=company or f'{slug.title()} Werke')
             session.add(company_row)
@@ -1080,20 +1282,79 @@ class EligibilityTests(AutoApplyPostgresTestCase):
             session.add(app)
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(target).reason, 'company_active_radius')
+            # Rejecting the same day still keeps the 15-day company cooldown active.
             with self.factory.begin() as session:
-                session.scalar(select(JobApplication).where(JobApplication.job_id == other)).status = 'rejected'
+                row = session.scalar(select(JobApplication).where(JobApplication.job_id == other))
+                row.status = 'rejected'
+            self.assertEqual(self._check(target).reason, 'company_cooldown')
+            # After 15 days, applying to a different role at the same company is allowed again.
+            with self.factory.begin() as session:
+                row = session.scalar(select(JobApplication).where(JobApplication.job_id == other))
+                row.created_at = utcnow() - timedelta(days=15)
+                row.updated_at = utcnow() - timedelta(days=15)
             self.assertTrue(self._check(target).eligible)
+            # Even while still waiting_for_reply (no reply received), 15 days unlocks a different role.
+            with self.factory.begin() as session:
+                row = session.scalar(select(JobApplication).where(JobApplication.job_id == other))
+                row.status = 'waiting_for_reply'
+            self.assertTrue(self._check(target).eligible)
+            # Active interview still blocks regardless of age.
+            with self.factory.begin() as session:
+                row = session.scalar(select(JobApplication).where(JobApplication.job_id == other))
+                row.status = 'interview'
+            self.assertEqual(self._check(target).reason, 'company_active_radius')
+            with self.factory.begin() as session:
+                row = session.scalar(select(JobApplication).where(JobApplication.job_id == other))
+                row.status = 'rejected'
 
             with self.factory.begin() as session:
                 session.add(ExternalApplication(row_key='orbit', title='Ops', company='Orbit Werke', company_keys=orbit,
-                                                status='applied'))
+                                                status='applied', event_date=utcnow().date() - timedelta(days=10)))
             self.assertEqual(self._check(target).reason, 'company_active_sheet')
+            with self.factory.begin() as session:
+                sheet_row = session.scalar(select(ExternalApplication).where(ExternalApplication.row_key == 'orbit'))
+                sheet_row.event_date = utcnow().date() - timedelta(days=15)
+            self.assertTrue(self._check(target).eligible)
             with self.factory.begin() as session:
                 session.execute(ExternalApplication.__table__.delete())
                 session.add(AutoApplication(profile_id=self.profile_id, job_id=other, vacancy_key=f'job:{other}',
                                             company_keys=orbit, channel='email', target='jobs@orbit-werke.de',
-                                            mode='live', state='uncertain', send_attempted=True))
+                                            mode='live', state='sent', send_attempted=True,
+                                            sent_at=utcnow() - timedelta(days=5)))
+            self.assertEqual(self._check(target).reason, 'company_cooldown')
+            with self.factory.begin() as session:
+                ledger_row = session.scalar(select(AutoApplication).where(AutoApplication.job_id == other))
+                ledger_row.sent_at = utcnow() - timedelta(days=15)
+                ledger_row.updated_at = utcnow() - timedelta(days=15)
+            self.assertTrue(self._check(target).eligible)
+            with self.factory.begin() as session:
+                ledger_row = session.scalar(select(AutoApplication).where(AutoApplication.job_id == other))
+                ledger_row.state = 'uncertain'
             self.assertEqual(self._check(target).reason, 'company_active_ledger')
+            # Durable send receipt within 15 days also blocks even after ledger cleanup.
+            with self.factory.begin() as session:
+                session.execute(AutoApplication.__table__.delete())
+                session.add(AutoApplySendReceipt(job_id=other, created_at=utcnow() - timedelta(days=7)))
+            self.assertEqual(self._check(target).reason, 'company_cooldown')
+            with self.factory.begin() as session:
+                receipt = session.get(AutoApplySendReceipt, other)
+                receipt.created_at = utcnow() - timedelta(days=15)
+            self.assertTrue(self._check(target).eligible)
+
+            # Interactive company_application_limit: same job always blocked; current 'open' allowed;
+            # different job blocked within 15 days and allowed 15 days later.
+            with self.factory.begin() as session:
+                session.add(JobApplication(profile_id=self.profile_id, job_id=target, status='open', auto_created=False))
+                self.assertIsNone(auto_apply.company_application_limit(session, self.profile_id, auto_apply._load_job(session, target)))
+                same_limit = auto_apply.company_application_limit(session, self.profile_id, auto_apply._load_job(session, other))
+                self.assertIsNotNone(same_limit)
+                self.assertTrue(same_limit['same_job'])
+                row = session.scalar(select(JobApplication).where(JobApplication.job_id == other))
+                row.updated_at = utcnow() - timedelta(days=3)
+                diff_limit = auto_apply.company_application_limit(session, self.profile_id, auto_apply._load_job(session, target))
+                self.assertIsNotNone(diff_limit)
+                self.assertFalse(diff_limit['same_job'])
+                self.assertEqual(diff_limit['cooldown_days'], 15)
 
     def test_linkedin_inactive_and_stale_matches_are_excluded(self):
         linkedin = self._add_job('linked', url='https://www.linkedin.com/jobs/view/42')
@@ -1246,6 +1507,15 @@ class EligibilityTests(AutoApplyPostgresTestCase):
             session.add(JobApplication(profile_id=self.profile_id, job_id=tracked_a, status='rejected', auto_created=False))
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(tracked_b, mode='live').reason, 'already_tracked')
+            # Different role at the same company is blocked during the 15-day cooldown...
+            self.assertEqual(self._check(tracked_other, mode='live').reason, 'company_cooldown')
+        with self.factory.begin() as session:
+            row = session.scalar(select(JobApplication).where(JobApplication.job_id == tracked_a))
+            row.created_at = utcnow() - timedelta(days=15)
+            row.updated_at = utcnow() - timedelta(days=15)
+        with patch.dict(os.environ, LIVE_ENV):
+            # ...and allowed 15 days later, while the same role stays permanently blocked.
+            self.assertEqual(self._check(tracked_b, mode='live').reason, 'already_tracked')
             self.assertTrue(self._check(tracked_other, mode='live').eligible)
 
         receipt_a = self._add_job('gamma-a', company='Gamma Labs', title='ML Engineer',
@@ -1256,6 +1526,11 @@ class EligibilityTests(AutoApplyPostgresTestCase):
                                       url='https://gamma.example/jobs/2')
         with self.factory.begin() as session:
             session.add(AutoApplySendReceipt(job_id=receipt_a, claim_token=None, auto_application_id=None, created_at=utcnow()))
+        with patch.dict(os.environ, LIVE_ENV):
+            self.assertEqual(self._check(receipt_b, mode='live').reason, 'already_sent')
+            self.assertEqual(self._check(receipt_other, mode='live').reason, 'company_cooldown')
+        with self.factory.begin() as session:
+            session.get(AutoApplySendReceipt, receipt_a).created_at = utcnow() - timedelta(days=15)
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(receipt_b, mode='live').reason, 'already_sent')
             self.assertTrue(self._check(receipt_other, mode='live').eligible)
@@ -2122,6 +2397,71 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
         with self.factory.begin() as session:
             session.delete(session.get(UserProfile, self.profile_id))
         self.assertEqual({receipt.job_id for receipt in self._receipts()}, {job_id})
+
+    def test_incomplete_web_form_falls_back_to_email_when_employer_address_exists(self):
+        job_id = self._add_job(
+            'formfallback',
+            company='Solstice GmbH',
+            description='Wir suchen dich als Product Manager. Kontakt: recruiting@solstice-werke.de',
+        )
+        self._add_ready_docs(job_id)
+        self._settings(enabled=True, mode='live', form_automation=True)
+        smtp = FakeSmtp()
+        with patch.dict(os.environ, {**LIVE_ENV, **SMTP_ENV}), \
+                patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
+                patch('hiring_scraper.app.auto_apply_browser.run_application', return_value={
+                    'submitted': False, 'attempted': False, 'reason': 'CAPTCHA required on form'}):
+            self._plan_and_prepare()
+            self.assertEqual(self._rows(job_id)[0].channel, 'form')
+            outcome = auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp)
+            self.assertEqual(outcome, 'sent')
+        row = self._rows(job_id)[0]
+        self.assertEqual(row.state, 'sent')
+        self.assertEqual(row.channel, 'email')
+        self.assertEqual(row.target, 'recruiting@solstice-werke.de')
+        self.assertEqual(len(smtp.messages), 1)
+        self.assertEqual(smtp.recipients, ['recruiting@solstice-werke.de'])
+        self.assertEqual({receipt.job_id for receipt in self._receipts()}, {job_id})
+
+    def test_rerun_dry_run_in_live_queues_eligible_rows_and_is_idempotent(self):
+        job_a = self._add_job('dry-a', company='Nova Werke', email_to='jobs@nova-werke.de')
+        job_b = self._add_job('dry-b', company='Nova Werke GmbH', title='Backend Lead', email_to='jobs@nova-werke.de')
+        job_c = self._add_job('dry-c', company='Helios GmbH', email_to='jobs@helios-werke.de')
+        for jid in (job_a, job_b, job_c):
+            self._add_ready_docs(jid)
+        self._settings(enabled=True, mode='dry_run')
+        now = utcnow()
+        with self.factory.begin() as session:
+            for jid, comp, target in (
+                (job_a, ['nova werke'], 'jobs@nova-werke.de'),
+                (job_b, ['nova werke'], 'jobs@nova-werke.de'),
+                (job_c, ['helios'], 'jobs@helios-werke.de'),
+            ):
+                session.add(AutoApplication(
+                    profile_id=self.profile_id, job_id=jid, vacancy_key=f'job:{jid}',
+                    company_keys=comp, channel='email', target=target,
+                    mode='dry_run', state='dry_run_done', created_at=now, updated_at=now,
+                ))
+        client = self._client()
+        # Refused while still in dry_run mode.
+        with patch.dict(os.environ, {**LIVE_ENV, **SMTP_ENV}):
+            self.assertEqual(client.post('/api/v1/auto-apply/rerun-dry-run').status_code, 409)
+            self._settings(enabled=True, mode='live')
+            res = client.post('/api/v1/auto-apply/rerun-dry-run')
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            # job_a and job_c are queued; job_b (same company as job_a) is skipped!
+            self.assertEqual(body['queued'], 2)
+            self.assertEqual(body['skipped'], 1)
+            self.assertEqual(body['reasons'].get('company_active_ledger'), 1)
+            # Clicking a second time is idempotent.
+            res2 = client.post('/api/v1/auto-apply/rerun-dry-run')
+            self.assertEqual(res2.status_code, 200)
+            self.assertEqual(res2.json()['queued'], 0)
+        # Dry-run history rows are preserved alongside the new live queued rows.
+        self.assertEqual({r.mode for r in self._rows(job_a)}, {'dry_run', 'live'})
+        self.assertEqual({r.mode for r in self._rows(job_c)}, {'dry_run', 'live'})
+        self.assertEqual({r.mode for r in self._rows(job_b)}, {'dry_run'})
 
     def test_existing_form_ready_rows_are_automated_after_opt_in(self):
         job_id = self._add_job('legacybrowser')

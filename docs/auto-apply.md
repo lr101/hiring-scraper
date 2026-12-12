@@ -14,11 +14,16 @@ The read-only inbox is described in [auto-apply-inbox.md](auto-apply-inbox.md).
    committed. Receipts have no profile key and closed-job cleanup keeps receipted jobs, so they
    survive profile deletion and pruning. A unique index allows one live ledger row per vacancy.
    Deleting the profile also switches auto-apply off and back to dry run.
-2. **Never apply where you are already active.** A job is skipped when it (or its vacancy group)
-   is in Journey with any stage other than `new`, appears in your sheet, or belongs to a company
-   with an active Journey application, an active sheet row (`planned`, `applied`, `interview`,
-   `accepted`) or an active ledger row. Scores at or above `manual_score` (85) are left to you;
-   only `min_score` (60) to 84 is planned.
+2. **Never apply to the same company twice within 15 days.** A job is permanently skipped when it
+   (or its vacancy group) is in Journey with any stage other than `new`, appears in your sheet, or
+   has already been sent. For a *different* job at the same company, Radius blocks applying while an
+   active engagement is open (`open`, `in_gots_hand`, `interview`, `accepted`, sheet `planned` /
+   `interview` / `accepted`, or an in-flight / `uncertain` ledger row) and for **15 days** after any
+   earlier application to that company (whether waiting for a reply, sent, or rejected). Once 15 days
+   have passed since the last application and no active engagement remains, applying to a different
+   role at that company is allowed again. Interactive Apply Prep enforces the same 15-day company
+   limit as well. Scores at or above `manual_score` (85) are left to you; only `min_score` (60) to
+   84 is planned.
 3. **Nothing reaches an employer** unless `enabled`, `mode = 'live'` **and** the server
    environment sets `RADIUS_AUTO_APPLY_LIVE=1`. Without the variable, `PUT mode=live` returns 409
    and the worker leaves live rows untouched.
@@ -66,7 +71,8 @@ default daily limit is 25. Existing lower configured limits are preserved during
   Inspect the cause and call `POST /api/v1/auto-apply/resume` (or **Resume sending** in Settings) to continue.
 
 Reasons that clear by themselves (`daily_limit_reached`, `sheet_stale`, `smtp_not_configured`,
-stale matches, active company blocks) defer a row. Any other reason skips it.
+stale matches, active company blocks and the 15-day `company_cooldown`) defer a row. Any other
+reason skips it.
 
 ### Channels
 
@@ -124,6 +130,10 @@ Outcomes:
   force it on. An IMAP error is logged on the ledger row without changing the `sent` state.
 
 Dry run builds the same message and stops: the row becomes `dry_run_done` and SMTP is never contacted.
+Once you switch to **Live** mode (with `enabled`, `mode = 'live'`, and `RADIUS_AUTO_APPLY_LIVE=1`), you can
+queue all eligible dry-run applications in live mode at once via **Rerun dry-run in live**
+(`POST /api/v1/auto-apply/rerun-dry-run`). Every row is re-checked through `check_eligibility()` (including
+the 15-day same-company cooldown, daily cap, and never-apply-twice receipts) and dry-run history stays intact.
 
 ### Completing a website (live)
 
@@ -155,8 +165,12 @@ Only `submit_application` can activate a recognised final-submit control. It per
 then refuses further mutations. `confirm_submission` requires new visible text explicitly confirming
 application receipt; registration success is not sufficient. Confirmed receipt moves the ledger to
 `sent` and Journey to `automated_application`. An unclear result, browser crash or timeout becomes
-`uncertain`, retains receipts and is never automatically retried. A known blocker before submission
-becomes `needs_manual` and retains its reservation and daily slot: some websites save application
+`uncertain`, retains receipts and is never automatically retried. When the web form fails to complete
+*before* any submission attempt (`attempted = false`, e.g., CAPTCHA, account wall, or unsupported form)
+and SMTP + email channel are enabled, Radius checks for an unambiguous, non-forbidden employer email
+address (from the posting or discovered on the employer's page) and falls back to sending the application
+by email using the same verified CV and cover letter PDFs. If no valid fallback email exists, a known
+blocker becomes `needs_manual` and retains its reservation and daily slot: some websites save application
 data on intermediate steps or uploads. The daily budget therefore counts started website attempts,
 including blocked ones. Only explicit `confirm_not_sent` resolution releases a reservation.
 

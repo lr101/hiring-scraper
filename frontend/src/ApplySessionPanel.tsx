@@ -5,6 +5,20 @@ import { SkeletonBlock } from './Skeleton'
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
 type LogEntry = { seq: number; kind: 'system' | 'agent' | 'fill' | 'click' | 'upload' | 'guard'; text: string; at: number }
+type CompanyLimit = {
+  blocked: boolean
+  reason: string
+  same_job: boolean
+  company_name: string | null
+  source: string
+  recent_job_id: number | null
+  recent_job_title: string | null
+  applied_at: string | null
+  allow_after: string | null
+  cooldown_days: number
+  days_remaining: number | null
+  message: string
+}
 type Session = {
   id: string
   state: 'starting' | 'ready' | 'filling' | 'review' | 'user' | 'failed' | 'closed'
@@ -42,6 +56,7 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
   profileId: number; jobId: number; connected: boolean; closed: boolean; pdfUrls: string[]
 }) {
   const [session, setSession] = useState<Session | null>(null)
+  const [companyLimit, setCompanyLimit] = useState<CompanyLimit | null>(null)
   const [sessionChecked, setSessionChecked] = useState(false)
   const [log, setLog] = useState<LogEntry[]>([])
   const [busy, setBusy] = useState('')
@@ -78,9 +93,10 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
   // Reattach to a session that is still running (e.g. after a reload).
   useEffect(() => {
     const controller = new AbortController()
-    void applicationRequest<{ session: Session | null }>(
+    void applicationRequest<{ session: Session | null; company_limit?: CompanyLimit | null }>(
       `${API}/api/v1/profiles/${profileId}/apply-session?job_id=${jobId}`, { signal: controller.signal },
     ).then(result => {
+      setCompanyLimit(result.company_limit?.blocked ? result.company_limit : null)
       if (result.session) {
         lastSeq.current = 0
         setLog([])
@@ -245,12 +261,13 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
       <span className="visually-hidden">Checking for an active form session…</span>
       <SkeletonBlock width={210} height={42} radius={8} />
     </div> : (!session || ended) && <div className="preparation-actions">
-      <button type="button" className="primary-button" disabled={!connected || closed || Boolean(busy)} onClick={() => void start()}>
+      <button type="button" className="primary-button" disabled={!connected || closed || Boolean(busy) || Boolean(companyLimit?.blocked)} onClick={() => void start()}>
         {busy || (ended ? 'Start a new session' : 'Fill application with Codex')}
       </button>
       {!connected && <a className="settings-inline-link" href="/settings#applications">Connect ChatGPT in Settings →</a>}
       {ended && session?.message && <span className="finish-help">{session.message}</span>}
     </div>}
+    {(!session || ended) && companyLimit?.blocked && <p className="preparation-warning" role="status">{companyLimit.message}</p>}
     {error && <p className="preparation-error" role="alert">{error}</p>}
     {pollError && <p className="preparation-warning" role="status">{pollError}</p>}
 

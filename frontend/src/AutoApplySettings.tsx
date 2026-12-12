@@ -182,6 +182,18 @@ function formatReason(item: AutoApplicationItem): string | null {
   if (item.reason === 'circuit_breaker_paused') {
     return 'Sending paused by the safety circuit breaker.'
   }
+  if (item.reason === 'company_cooldown') {
+    return 'Recently applied to this company — another role is allowed 15 days later.'
+  }
+  if (item.reason === 'company_active_radius') {
+    return 'Active application at this company in Journey.'
+  }
+  if (item.reason === 'company_active_sheet') {
+    return 'Active application at this company in your sheet.'
+  }
+  if (item.reason === 'company_active_ledger') {
+    return 'Another application to this company is already in progress.'
+  }
   return item.reason
 }
 
@@ -224,6 +236,8 @@ export default function AutoApplySettings() {
   const [digestMessage, setDigestMessage] = useState('')
   const [digestError, setDigestError] = useState('')
   const [resuming, setResuming] = useState(false)
+  const [rerunningDryRun, setRerunningDryRun] = useState(false)
+  const [rerunMessage, setRerunMessage] = useState('')
   const [approvingId, setApprovingId] = useState<number | null>(null)
   const [actionError, setActionError] = useState('')
   const [scorecard, setScorecard] = useState<ScorecardData | null>(null)
@@ -476,6 +490,45 @@ export default function AutoApplySettings() {
       }
     } finally {
       setResuming(false)
+    }
+  }
+
+  async function handleRerunDryRun() {
+    setRerunningDryRun(true)
+    setActionError('')
+    setRerunMessage('')
+    try {
+      const response = await fetch(`${API}/api/v1/auto-apply/rerun-dry-run`, { method: 'POST' })
+      if (response.ok) {
+        const data = (await response.json()) as {
+          queued: number
+          skipped: number
+          total: number
+          reasons?: Record<string, number>
+          status?: AutoApplyStatusResponse
+        }
+        if (data.status) {
+          setSavedSettings(data.status.settings)
+          setLiveStatus(extractLiveStatus(data.status))
+        } else {
+          await refreshLiveStatus()
+        }
+        reloadActivity()
+        await refreshScorecard()
+        const detail = Object.entries(data.reasons ?? {})
+          .map(([reason, count]) => `${count} ${reason}`)
+          .join(', ')
+        setRerunMessage(
+          data.queued > 0
+            ? `Queued ${data.queued} dry-run ${data.queued === 1 ? 'application' : 'applications'} in live mode${data.skipped ? ` (${data.skipped} skipped${detail ? `: ${detail}` : ''})` : ''}.`
+            : `No eligible dry-run applications to queue${data.skipped ? ` (${data.skipped} skipped${detail ? `: ${detail}` : ''})` : ''}.`,
+        )
+      } else {
+        const err = (await response.json().catch(() => ({}))) as { detail?: string }
+        setActionError(err.detail || 'Could not rerun dry-run applications in live mode.')
+      }
+    } finally {
+      setRerunningDryRun(false)
     }
   }
 
@@ -780,19 +833,47 @@ export default function AutoApplySettings() {
         <div className="auto-apply-activity auto-apply-activity-top">
           <div className="auto-apply-activity-head">
             <h3>Applications</h3>
-            <button
-              type="button"
-              className="text-button"
-              disabled={loadingList}
-              onClick={() => {
-                reloadActivity()
-                void refreshLiveStatus()
-                void refreshScorecard()
-              }}
-            >
-              {loadingList ? 'Refreshing…' : 'Refresh'}
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap' }}>
+              {(counts.dry_run_done ?? 0) > 0 && (
+                <button
+                  type="button"
+                  className="auto-apply-primary-btn"
+                  disabled={
+                    rerunningDryRun ||
+                    !settings.enabled ||
+                    settings.mode !== 'live' ||
+                    !liveStatus.live_allowed ||
+                    Boolean(liveStatus.circuit_breaker?.paused)
+                  }
+                  title={
+                    !settings.enabled || settings.mode !== 'live' || !liveStatus.live_allowed
+                      ? 'Enable auto-apply in Live mode first to rerun dry-run applications.'
+                      : liveStatus.circuit_breaker?.paused
+                        ? 'Resume auto-apply from the circuit-breaker pause first.'
+                        : 'Queue all eligible dry-run applications to run in live mode.'
+                  }
+                  onClick={() => void handleRerunDryRun()}
+                >
+                  {rerunningDryRun
+                    ? 'Queuing dry-run…'
+                    : `Rerun dry-run in live (${counts.dry_run_done})`}
+                </button>
+              )}
+              <button
+                type="button"
+                className="text-button"
+                disabled={loadingList}
+                onClick={() => {
+                  reloadActivity()
+                  void refreshLiveStatus()
+                  void refreshScorecard()
+                }}
+              >
+                {loadingList ? 'Refreshing…' : 'Refresh'}
+              </button>
+            </div>
           </div>
+          {rerunMessage && <p className="settings-note" role="status">{rerunMessage}</p>}
           <div className="auto-apply-filters" role="tablist" aria-label="Filter auto-apply activity">
             {filterTabs.map(tab => (
               <button

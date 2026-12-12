@@ -643,17 +643,18 @@ class PipelineTests(unittest.TestCase):
     def test_letter_validates_full_name_and_localizes_team_greeting(self):
         self.inp.job['description'] = 'Recruiting: Morgan. Collaborate with designer Avery Frost.'
         base = CvDocument.model_validate(self.inp.base_cv)
-        for name, language, expected in [
-            ('Morgan', 'en', 'Dear Morgan,'),
-            ('Morgan', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Morgan Frost', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Morgan Alder', 'de', 'Guten Tag Morgan Alder,'),
-            ('Morgan Alder', 'en', 'Dear Morgan Alder,'),
+        for description, name, language, expected in [
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan', 'en', 'Dear Morgan,'),
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan Frost', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', '', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Kontakt: Morgan Alder', 'Morgan Alder', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Kontakt: Frau Michele Wagner', 'Michele Wagner', 'de', 'Sehr geehrte Frau Michele Wagner,'),
+            ('Ansprechpartner: Herrn Dr. Max Mustermann', 'Max Mustermann', 'de', 'Sehr geehrter Herr Dr. Max Mustermann,'),
+            ('Kontakt: Morgan Alder', 'Morgan Alder', 'en', 'Dear Morgan Alder,'),
         ]:
-            with self.subTest(name=name, language=language):
-                if name == 'Morgan Alder':
-                    self.inp.job['description'] = 'Kontakt: Morgan Alder'
+            with self.subTest(name=name, language=language, description=description):
+                self.inp.job['description'] = description
                 self.inp.language = language
                 reply = {**letter_reply(), 'contact_name': name}
                 letter = pipeline._letter_draft(reply, self.inp, base)
@@ -1167,6 +1168,76 @@ class PipelineTests(unittest.TestCase):
         }]})
         self.assertEqual(result.telemetry['applied_patches'], [])
         self.assertEqual(result.telemetry['render']['cv']['pages'], 2)
+
+    def test_review_patch_normalizes_german_salutation_opening_and_clears_resolved_findings(self):
+        from hiring_scraper.documents import editorial
+
+        self.assertEqual(
+            editorial.normalize_de_salutation_opening('Guten Tag Michele Wagner,', 'Mich reizt diese Aufgabe.'),
+            'mich reizt diese Aufgabe.',
+        )
+        self.assertEqual(
+            editorial.normalize_de_salutation_opening('Guten Tag Michele Wagner,', 'Ihre Stelle passt genau.'),
+            'Ihre Stelle passt genau.',
+        )
+        self.assertEqual(
+            editorial.normalize_de_salutation_opening('Guten Tag Michele Wagner,', 'Projekte im digitalen Umfeld.'),
+            'Projekte im digitalen Umfeld.',
+        )
+
+        # End-to-end _review() check on a German letter + CV pair.
+        self.inp = replace(self.inp, language='de')
+        de_letter = letter_reply()
+        de_letter['contact_name'] = 'Michele Wagner'
+        de_letter['paragraphs'][0]['text'] = 'an dieser Stelle reizt mich die Verbindung aus Technik und Design.'
+        review_out = {
+            'findings': [
+                {
+                    'document': 'cv', 'unit_id': 'u-base-bullet', 'category': 'coverage',
+                    'severity': 'medium', 'message': 'Tighten wording for the workshop bullet.',
+                    'suggestion': 'Planned a public workshop with librarians.',
+                },
+                {
+                    'document': 'letter', 'unit_id': 'u-letter-p1', 'category': 'style',
+                    'severity': 'medium', 'message': 'Make the opening punchier.',
+                    'suggestion': 'Mich reizt die Verbindung aus Workshops und Planung.',
+                },
+                {
+                    'document': 'cv', 'unit_id': 'u-base-bullet', 'category': 'grounding',
+                    'severity': 'high', 'message': 'Double-check workshop audience.',
+                    'suggestion': '',
+                },
+                {
+                    'document': 'cv', 'unit_id': None, 'category': 'coverage',
+                    'severity': 'medium', 'message': 'Mention overall project scope in summary.',
+                    'suggestion': '',
+                },
+            ],
+            'patches': [
+                {
+                    'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase',
+                    'text': 'Planned a public workshop with librarians.',
+                },
+                {
+                    'document': 'letter', 'unit_id': 'u-letter-p1', 'kind': 'rephrase',
+                    'text': 'Mich reizt die Verbindung aus Workshops und Planung.',
+                },
+            ],
+        }
+        result = self.run_with(letter=de_letter, review=review_out)
+        self.assertTrue(result.letter['salutation']['text'].endswith(','))
+        self.assertEqual(
+            result.letter['paragraphs'][0]['text'],
+            'mich reizt die Verbindung aus Workshops und Planung.',
+        )
+        self.assertEqual(len(result.telemetry['applied_patches']), 2)
+        messages = [f['message'] for f in result.findings]
+        # Resolved non-high style/coverage findings on auto-patched units are dropped.
+        self.assertNotIn('Tighten wording for the workshop bullet.', messages)
+        self.assertNotIn('Make the opening punchier.', messages)
+        # High-severity and document-level findings remain visible.
+        self.assertIn('Double-check workshop audience.', messages)
+        self.assertIn('Mention overall project scope in summary.', messages)
 
     @patch.object(pipeline, 'SLEEP', lambda _: None)
     def test_cv_retries_overflow_without_dropping_bullets(self):
