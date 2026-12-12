@@ -298,6 +298,7 @@ class ApplySession:
         self._closing = threading.Event()
         self._agent_process: subprocess.Popen | None = None
         self._agent_thread: threading.Thread | None = None
+        self._chooser = None
         self._agent_active = False
         self._refs: dict[str, object] = {}
         self._post_allowed_until = 0.0
@@ -315,11 +316,14 @@ class ApplySession:
             del self._log[:-MAX_LOG]
 
     def snapshot(self, after: int = 0) -> dict:
+        pending = self._chooser
         with self._lock:
             entries = [entry for entry in self._log if entry['seq'] > after]
         return {'id': self.id, 'profile_id': self.profile_id, 'job_id': self.job_id, 'state': self.state,
                 'message': self.message, 'summary': self.summary, 'needs_user': self.needs_user,
                 'page_url': self.page_url, 'page_title': self.page_title, 'job_title': self.job_title,
+                'file_request': pending[0] if pending else None,
+                'filenames': {key: value[0] for key, value in self.files.items()},
                 'agent_running': self._agent_active, 'documents': sorted(self.files),
                 'viewport': {'width': self.frame_size[0], 'height': self.frame_size[1]}, 'log': entries}
 
@@ -362,6 +366,7 @@ class ApplySession:
             raise SessionError(409, 'Codex is already filling this form.')
         if self.state in {'starting', 'closed'}:
             raise SessionError(409, 'The browser is not ready yet.')
+        self._chooser = None
         self._agent_active = True
         self.state = 'filling'
         self.message = 'Codex is filling in the form.'
@@ -448,7 +453,11 @@ class ApplySession:
 
     async def _attach(self, page):
         """Show ``page`` in the live view (new tabs replace the current one)."""
+        self._chooser = None
         self.page = page
+        if not getattr(page, '_radius_uploads', False):
+            page.on('filechooser', self._file_requested)
+            page._radius_uploads = True
         try:
             if getattr(self, '_cdp', None) is not None:
                 await self._cdp.send('Page.stopScreencast')
@@ -475,6 +484,7 @@ class ApplySession:
 
     def _navigated(self, page, frame):
         if frame == page.main_frame and page is getattr(self, 'page', None):
+            self._chooser = None
             self.page_url = frame.url
 
     def _page_closed(self, page):
@@ -494,6 +504,30 @@ class ApplySession:
             pass
 
     # --- user input (live view) -------------------------------------------------------
+
+    def _file_requested(self, chooser):
+        if chooser.page is self.page and not self._agent_active:
+            self._chooser = (secrets.token_urlsafe(16), chooser)
+
+    async def choose_file(self, token, document, data):
+        pending = self._chooser
+        if not pending or pending[0] != token or self._agent_active or pending[1].page is not self.page:
+            raise SessionError(409, 'Click the upload button in the form again.')
+        self._chooser = None
+        if document == 'cancel':
+            return
+        if document == 'device':
+            filename = 'document.pdf'
+        elif document in self.files:
+            filename, data = self.files[document]
+        else:
+            raise SessionError(422, 'Document unavailable.')
+        try:
+            await pending[1].set_files({'name': filename, 'mimeType': 'application/pdf', 'buffer': data},
+                                       timeout=8000)
+        except Exception as error:
+            raise SessionError(409, 'Could not attach the PDF. Click the upload button again.') from error
+        self.log('upload' if document != 'device' else 'system', f'File selected: {filename}')
 
     async def user_input(self, event: dict):
         if self._agent_active:

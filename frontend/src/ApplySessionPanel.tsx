@@ -15,6 +15,8 @@ type Session = {
   page_title: string
   agent_running: boolean
   documents: string[]
+  file_request?: string | null
+  filenames?: Record<string, string>
   viewport: { width: number; height: number }
   log: LogEntry[]
 }
@@ -49,6 +51,13 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
   const [wsAttempt, setWsAttempt] = useState(0)
   const [instruction, setInstruction] = useState('')
   const [actualSize, setActualSize] = useState(false)
+  const [choosing, setChoosing] = useState(false)
+  const [fileError, setFileError] = useState('')
+  const picker = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    setFileError('')
+    if (session?.file_request) picker.current?.showModal()
+  }, [session?.file_request])
   const canvas = useRef<HTMLCanvasElement>(null)
   const instructionInput = useRef<HTMLInputElement>(null)
   const endSessionButton = useRef<HTMLButtonElement>(null)
@@ -169,6 +178,19 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
     } catch (reason) { setError(message(reason)) }
   }
 
+  async function chooseFile(document: string, file?: File) {
+    if (!session?.file_request || choosing) return
+    setChoosing(true)
+    setFileError('')
+    try {
+      receive(await applicationRequest<Session>(
+        `${sessionUrl}/files/${session.file_request}/${encodeURIComponent(document)}`,
+        { method: 'POST', body: file },
+      ))
+    } catch (reason) { setFileError(message(reason)) }
+    finally { setChoosing(false) }
+  }
+
   function send(event: Record<string, unknown>) {
     if (socket.current?.readyState === WebSocket.OPEN) socket.current.send(JSON.stringify(event))
   }
@@ -239,6 +261,26 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
         <span className="apply-session-message">{session.message}</span>
       </div>
 
+      {interactive && session.file_request && <dialog ref={picker} className="apply-file-picker"
+        aria-labelledby="apply-file-title" onCancel={event => { event.preventDefault(); void chooseFile('cancel') }}>
+        <h3 id="apply-file-title">Attach a PDF to the employer’s form</h3>
+        <p>The employer may receive the file as soon as you select it.</p>
+        <fieldset disabled={choosing}>
+          {session.documents.map(key => <button key={key} type="button" onClick={() => void chooseFile(key)}>
+            {session.filenames?.[key] ?? key}
+          </button>)}
+          <label>From this device (PDF up to 10 MB)
+            <input type="file" accept=".pdf,application/pdf" onChange={event => {
+              const file = event.target.files?.[0]
+              event.target.value = ''
+              if (file) void chooseFile('device', file)
+            }} />
+          </label>
+          <button type="button" onClick={() => void chooseFile('cancel')}>Cancel</button>
+        </fieldset>
+        {choosing && <p role="status">Updating form…</p>}
+        {fileError && <p role="alert">{fileError}</p>}
+      </dialog>}
       <div className="apply-session-browser">
         <div className="apply-session-address">
           <span title={session.page_url}>{session.page_title || session.page_url}</span>

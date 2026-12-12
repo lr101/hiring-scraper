@@ -58,3 +58,16 @@ html[data-theme=dark] .apply-session-state.state-review { background: #2f4632; c
 .apply-session-log li > span { flex: 0 0 52px; color: var(--finish-muted); text-transform: uppercase; font-size: 11px; padding-top: 2px; }
 .apply-session-log li.log-guard { color: #8a4b20; }
 html[data-theme=dark] .apply-session-log li.log-guard { color: #e5b48b; }
+
+.apply-file-picker {
+  width: min(26rem, 90vw);
+  box-sizing: border-box;
+  background: var(--finish-soft);
+  color: inherit;
+  border: 1px solid var(--finish-line);
+  border-radius: 12px;
+}
+.apply-file-picker::backdrop { background: rgb(0 0 0 / 55%); }
+.apply-file-picker fieldset { display: grid; gap: 12px; min-width: 0; padding: 0; border: 0; }
+.apply-file-picker button { white-space: normal; overflow-wrap: anywhere; }
+.apply-file-picker input { display: block; width: 100%; margin-top: 6px; }
