@@ -437,13 +437,6 @@ export function CvView({
               : 'doc-cv-header-wrap'
           }
         >
-          {showPhoto ? (
-            <img
-              className="doc-cv-photo"
-              src={photoUrl ?? undefined}
-              alt={doc.header.name}
-            />
-          ) : null}
           <div className="doc-cv-header-main">
             <header className="doc-cv-header">
               <h1 className="doc-cv-name">{doc.header.name}</h1>
@@ -492,6 +485,13 @@ export function CvView({
               ? renderSection(leadingProfile, doc.language, showHidden, renderUnit)
               : null}
           </div>
+          {showPhoto ? (
+            <img
+              className="doc-cv-photo"
+              src={photoUrl ?? undefined}
+              alt={doc.header.name}
+            />
+          ) : null}
         </div>
 
         {remainingSections.map((section, index) =>

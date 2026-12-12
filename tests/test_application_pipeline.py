@@ -2313,3 +2313,51 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             bad_patch, docs, lambda d: [], base, evidence, inp.job['description'],
         )
         self.assertEqual(applied_bad, [])
+
+    def test_german_letter_allows_compound_hyphens_and_rejects_dashes_semicolons_and_spaced_hyphens(self):
+        from hiring_scraper.documents import editorial
+
+        # Standard German compound and suspension hyphens are allowed in German letters.
+        ok_de = (
+            'Im Arbeitsalltag kommuniziere ich sicher auf Englisch (C2) und Deutsch (B2, laufender C1-Kurs). '
+            'Im Studienprojekt habe ich 3D-Druck, CAD-Modelle sowie Markt- und Nutzerbedürfnisse verknüpft.'
+        )
+        self.assertEqual(editorial.forbidden_letter_punctuation(ok_de, language='de'), [])
+
+        # En-dashes, em-dashes, semicolons, and standalone spaced hyphens stay forbidden in German letters.
+        for bad_de in (
+            'Ich besitze eine Chancenkarte; der Wechsel gelingt direkt.',
+            'Ich besitze eine Chancenkarte — der Wechsel gelingt direkt.',
+            'Ich besitze eine Chancenkarte – der Wechsel gelingt direkt.',
+            'Ich besitze eine Chancenkarte - der Wechsel gelingt direkt.',
+        ):
+            with self.subTest(bad_de=bad_de):
+                self.assertTrue(editorial.forbidden_letter_punctuation(bad_de, language='de'))
+
+        # English letters remain strictly hyphen-free outside locked hyphenated company names.
+        self.assertTrue(editorial.forbidden_letter_punctuation('I worked on hands-on prototypes.', language='en'))
+
+    def test_cv_reorders_standalone_project_list_section_per_job(self):
+        base_data = deepcopy(inputs().base_cv)
+        base_data['language'] = 'de'
+        base_data['sections'].append({
+            'id': 's-studienprojekte',
+            'title': 'Studienprojekte',
+            'kind': 'list',
+            'layout': 'bullets',
+            'units': [
+                {'id': 'u-proj-1', 'lead_in': 'Whirlpool:', 'text': 'Nutzerinterviews und Prototyping.'},
+                {'id': 'u-proj-2', 'lead_in': 'John Deere:', 'text': 'Ist-/Soll-Prozessmodellierung und RACI.'},
+                {'id': 'u-proj-3', 'lead_in': 'CNC-Schneidemaschine:', 'text': '3D-Modellierung in SolidWorks.'},
+            ],
+        })
+        base = CvDocument.model_validate(base_data)
+        _, response, slot_map = pipeline._cv_contract(base)
+        self.assertIn('project_sections', response.model_json_schema()['properties'])
+        reply = cv_reply()
+        reply['project_sections'] = [
+            {'section_id': 's-studienprojekte', 'unit_ids': ['u-proj-2', 'u-proj-3', 'u-proj-1']},
+        ]
+        doc, _ = pipeline._cv_from_slots(reply, response, slot_map, base)
+        proj_section = next(s for s in doc.sections if s.id == 's-studienprojekte')
+        self.assertEqual([u.id for u in proj_section.units], ['u-proj-2', 'u-proj-3', 'u-proj-1'])

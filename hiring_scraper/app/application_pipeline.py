@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.23'
+PIPELINE_VERSION = 'application-documents-v2.24'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -586,6 +586,17 @@ def _standalone_evidence(base: CvDocument, evidence: dict[str, str]) -> list[dic
     return items
 
 
+def _is_reorderable_project_section(section) -> bool:
+    """Standalone project lists (e.g. Studienprojekte / Academic Projects) can be reordered per job."""
+    if section.kind != 'list':
+        return False
+    visible = [u for u in section.units if not u.hidden and unit_full_text(u)]
+    if len(visible) < 2:
+        return False
+    title = section.title.casefold()
+    return 'projekt' in title or 'project' in title
+
+
 def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tuple[list[dict], type[_CvSlots], dict[str, dict[str, tuple[str, Unit]]]]:
     """Build per-entry bullet slots (keep, rewrite, drop, add) and source-cited profile sentences."""
     if evidence is None:
@@ -691,8 +702,12 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
             ), ...)
         else:
             headline_field['headline'] = (_SourcedText, ...)
+    project_field: dict = {}
+    if any(_is_reorderable_project_section(s) for s in base.sections):
+        project_field['project_sections'] = (list[_Skills], Field(default_factory=list))
     response = create_model(
-        'CvDraft', __base__=_CvSlots, entries=(entries_model, ...), profile=(profile, ...), **headline_field,
+        'CvDraft', __base__=_CvSlots, entries=(entries_model, ...), profile=(profile, ...),
+        **headline_field, **project_field,
     )
     return entries_prompt, response, slot_map
 
@@ -830,6 +845,19 @@ def _cv_from_slots(
         else:
             skills[proposed.section_id] = proposed
 
+    project_section_ids = {s.id for s in base.sections if _is_reorderable_project_section(s)}
+    project_orders: dict[str, _Skills] = {}
+    for proposed in (_Skills.model_validate(section) for section in reply.get('project_sections') or []):
+        if proposed.section_id not in project_section_ids:
+            unknown('The CV response referred to an unknown project section.')
+        elif proposed.section_id in project_orders:
+            raise _InvalidResponse(
+                f'Project section {proposed.section_id} appeared more than once; return each project section at most once.',
+                code='cv_duplicate_project_section',
+            )
+        else:
+            project_orders[proposed.section_id] = proposed
+
     doc = _new_cv(base)
     used_ids = {unit.id for unit in walk_units(doc)}
 
@@ -948,6 +976,13 @@ def _cv_from_slots(
             order = dict.fromkeys(proposed.unit_ids + list(by_id))
             for _ in dict.fromkeys(key for key in proposed.unit_ids if key not in by_id):
                 unknown('The CV response referred to an unknown skill unit.')
+            section.units = [by_id[key] for key in order if key in by_id]
+        if section.id in project_orders:
+            proposed = project_orders[section.id]
+            by_id = {unit.id: unit for unit in section.units}
+            order = dict.fromkeys(proposed.unit_ids + list(by_id))
+            for _ in dict.fromkeys(key for key in proposed.unit_ids if key not in by_id):
+                unknown('The CV response referred to an unknown project unit.')
             section.units = [by_id[key] for key in order if key in by_id]
     issues.extend(_check_cv_coverage(doc, base))
     doc = CvDocument.model_validate(doc.model_dump())
@@ -1457,14 +1492,23 @@ def _letter_prose_issues(
             ))
         if unit.role != 'close':
             conditional_total += conditionals
-        if bad_punct := editorial.forbidden_letter_punctuation(unit.text, ignore_phrases=hyphen_names):
+        if bad_punct := editorial.forbidden_letter_punctuation(
+            unit.text, ignore_phrases=hyphen_names, language=letter.language,
+        ):
             shown = ', '.join(repr(ch) for ch in bad_punct)
+            retry_msg = (
+                f'{label} uses forbidden punctuation ({shown}). In German cover letters, never use '
+                'en-dashes, em-dashes, semicolons, or spaced hyphens (–, —, ;, " - "); standard '
+                'German compound hyphens inside words (e.g. C1-Kurs, 3D-Druck) are fine.'
+                if letter.language == 'de' else
+                f'{label} uses forbidden punctuation ({shown}). Never use dashes, hyphens, or semicolons (-, –, —, ;) '
+                'in English cover letter prose; rewrite with periods, commas, and natural unhyphenated phrasing.'
+            )
             issues.append(_ProseIssue(
                 'letter_forbidden_punctuation',
-                f'{label} uses forbidden punctuation ({shown}). Never use dashes, hyphens, or semicolons (-, –, —, ;) '
-                'in cover letter prose; rewrite with periods, commas, and natural unhyphenated phrasing.',
+                retry_msg,
                 'review_style',
-                f'{label} contains a forbidden dash, hyphen, or semicolon ({shown}).',
+                f'{label} contains forbidden punctuation ({shown}).',
                 unit_id=unit.id,
             ))
         if letter.language == 'de' and editorial.has_awkward_de_verb_phrase(unit.text):
@@ -2173,8 +2217,16 @@ def prepare_documents(
         entries, cv_response, slot_map = _cv_contract(base, evidence)
         skills = [{'section_id': s.id, 'title': s.title, 'units': [u.model_dump() for u in s.units]}
                   for s in base.sections if s.kind == 'skills']
+        extra_blocks: dict = {}
+        project_sections = [
+            {'section_id': s.id, 'title': s.title, 'units': [u.model_dump() for u in s.units if not u.hidden]}
+            for s in base.sections if _is_reorderable_project_section(s)
+        ]
+        if project_sections:
+            extra_blocks['project_sections'] = project_sections
         prompt = _prompt('cv', inp, evidence, targets=posting_targets(inp), format=cv_format(base),
-                         entries=entries, skills=skills, summary_evidence=_standalone_evidence(base, evidence))
+                         entries=entries, skills=skills, summary_evidence=_standalone_evidence(base, evidence),
+                         **extra_blocks)
         last_render = None
 
         def accept_cv(output: dict):

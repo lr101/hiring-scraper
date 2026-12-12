@@ -33,15 +33,19 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     return a clean `rephrase` patch in natural, concise German CV prose (matching the base CV's
     Nominalstil / Partizip-II register where appropriate) without dropping any verified fact.
 - Cover letter quality checks (`style` / `coverage`):
-  - Never use hyphens, dashes, or semicolons (`-`, `–`, `—`, `;`) anywhere in cover letter body or
-    closing prose (except inside a literal locked hyphenated company name). Patch any forbidden
-    dash, hyphen, or semicolon into clean, natural phrasing using periods, commas, or conjunctions.
+  - Never use en-dashes, em-dashes, or semicolons (`–`, `—`, `;`) in German or English cover letters
+    (and never use hyphens `-` in English cover letters except inside a literal locked hyphenated
+    company name; in German cover letters, standard grammatical compound hyphens such as `C1-Kurs`
+    or `3D-Druck` are permitted, while spaced hyphens ` - ` are forbidden). Patch any forbidden
+    punctuation into clean, natural phrasing using periods, commas, or conjunctions.
   - Check that Paragraph 1 (hook) does not prematurely retell the same project story covered in an
     example paragraph, and that every skill or experience mentioned is shown in concrete problem
     solving context rather than dumped as a bare label.
   - NEVER remove or omit verified visa/work authorization status or language skills supplied in
-    EVIDENCE when reviewing or shortening a cover letter. If EVIDENCE contains the applicant's visa
-    status or language skills and the letter omitted them, flag the omission as `coverage`.
+    EVIDENCE when reviewing or shortening a cover letter. If EVIDENCE contains Chancenkarte /
+    visa details and the letter wrote a choppy fragment (such as "Deutschland arbeitsberechtigt.")
+    instead of reassuringly explaining the easy permit switch, patch it to read smoothly and clearly
+    for the employer. Omit irrelevant elementary/A2 languages from the cover letter unless requested.
 - Preserve natural keyword integration and normal prose capitalization when reviewing letters.
   Do not restore the advert's uppercase company styling, expand concise credential references
   into uppercase formal titles, or add product/acronym lists to an already readable opening.
