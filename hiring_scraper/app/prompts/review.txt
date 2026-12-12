@@ -29,6 +29,14 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     ("über verschiedene Standorte hinweg", "als Workshops für Teilnehmende", "Reporting-Lösungen"),
     third-person applicant pronouns in any clause order ("entwickelte sie", "nachdem sie …"), and
     jarring Nominalstil/Präteritum clashes against kept source bullets in the same entry.
+  - Audit German CV profile sentences specifically for clunky sentence structure: overloaded
+    clause-final Partizip-II laundry lists or zeugmas where one trailing participle does not fit
+    every listed noun (e.g. "Kundenfälle … sowie Discovery-Gespräche, Präsentationen und die
+    Steuerung … bearbeitet."), register clashes within the summary (switching from crisp noun-led
+    Nominalstil to a clause-final participle sentence), stacked prepositional chains ("mit
+    Schwerpunkten in … sowie Erfahrung in der … mit …"), or multi-topic sentences cramming unrelated
+    duties into one "sowie … und …" list. Patch them into crisp, parallel noun-led Nominalstil with
+    one clear focus per sentence.
   - When an AI-origin German CV bullet or profile unit sounds robotic, translated, or padded,
     return a clean `rephrase` patch in natural, concise German CV prose (matching the base CV's
     Nominalstil / Partizip-II register where appropriate) without dropping any verified fact.
@@ -38,9 +46,13 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     company name; in German cover letters, standard grammatical compound hyphens such as `C1-Kurs`
     or `3D-Druck` are permitted, while spaced hyphens ` - ` are forbidden). Patch any forbidden
     punctuation into clean, natural phrasing using periods, commas, or conjunctions.
-  - Check that Paragraph 1 (hook) does not prematurely retell the same project story covered in an
-    example paragraph, and that every skill or experience mentioned is shown in concrete problem
-    solving context rather than dumped as a bare label.
+  - Check that Paragraph 1 (motivation) shows genuine, grounded interest in THIS employer's
+    specific industry, product/offering, distinctive focus, or scale-related challenges (using
+    `JOB.company_profile`, `JOB.company_research`, and `JOB.description` without generic flattery or
+    unverified speculation), rather than reading like a generic role-only opener. Also check that
+    Paragraph 1 does not prematurely retell the same project story covered in an example paragraph,
+    and that every skill or experience mentioned is shown in concrete problem solving context rather
+    than dumped as a bare label.
   - NEVER remove or omit verified visa/work authorization status or language skills supplied in
     EVIDENCE when reviewing or shortening a cover letter. If EVIDENCE contains Chancenkarte /
     visa details and the letter wrote a choppy fragment (such as "Deutschland arbeitsberechtigt.")

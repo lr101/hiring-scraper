@@ -340,14 +340,26 @@ def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple
     document, _, errors = base_cv_document(session.get(ProfileCV, profile_id), language)
     if document is None:
         raise queue.TaskError('base_cv_unavailable', errors[0] if errors else 'Attach a base CV first.')
+    from hiring_scraper.app.company_research import employer_metadata
     from hiring_scraper.app.search_snapshots import job_employer_name
 
     company = job_employer_name(job)
+    company_profile, company_website = employer_metadata(job)
+    job_payload = {
+        'title': job.title,
+        'company_name': company,
+        'location': job.location_text or '',
+        'url': job.url,
+        'description': job.description or '',
+    }
+    if company_profile:
+        job_payload['company_profile'] = company_profile
+    if company_website:
+        job_payload['company_website'] = company_website
     return {
         'base_cv': document,
         'profile': localized_preferences(profile.preferences, language),
-        'job': {'title': job.title, 'company_name': company, 'location': job.location_text or '',
-                'url': job.url, 'description': job.description or ''},
+        'job': job_payload,
         'language': language, 'mode': mode, 'today': date.today(),
         'targets': posting_targets(session, job_id),
     }, profile.source_version
@@ -424,6 +436,18 @@ def run_prepare(profile_id, request, progress):
         photo = _photo(session, profile_id)
     inputs = _preparation_input(fields)
     digest = pipeline.input_digest(inputs)
+    # Research the employer's public website outside DB locks so cover letters can show
+    # genuine, grounded understanding of the company's product, industry and scale.
+    company_website = str(inputs.job.get('company_website') or '').strip()
+    if company_website and not progress.cancelled():
+        from hiring_scraper.app.company_research import research_company_brief
+
+        research = research_company_brief(
+            company_website,
+            company_name=str(inputs.job.get('company_name') or ''),
+        )
+        if research:
+            inputs.job['company_research'] = research
     render = None
     from hiring_scraper.app import application_pdf
     if application_pdf.available():

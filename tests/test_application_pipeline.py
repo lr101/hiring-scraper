@@ -2361,3 +2361,155 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         doc, _ = pipeline._cv_from_slots(reply, response, slot_map, base)
         proj_section = next(s for s in doc.sections if s.id == 's-studienprojekte')
         self.assertEqual([u.id for u in proj_section.units], ['u-proj-2', 'u-proj-3', 'u-proj-1'])
+
+    def test_letter_sender_omits_linkedin_and_web_links_while_cv_keeps_them(self):
+        base_data = deepcopy(inputs().base_cv)
+        base_data['header']['contacts'] = [
+            {'kind': 'location', 'text': 'Karlsruhe, Deutschland'},
+            {'kind': 'email', 'text': 'applicant@example.test', 'href': 'mailto:applicant@example.test'},
+            {'kind': 'link', 'text': 'LinkedIn', 'href': 'https://www.linkedin.com/in/example'},
+            {'kind': 'link', 'text': 'Portfolio', 'href': 'https://portfolio.example.test'},
+        ]
+        inp = replace(inputs(), base_cv=base_data)
+        base = CvDocument.model_validate(base_data)
+        letter = pipeline._letter_draft(letter_reply(), inp, base)
+        self.assertEqual(
+            letter.sender.lines,
+            ['Karlsruhe, Deutschland', 'applicant@example.test'],
+        )
+        self.assertEqual(
+            [c.text for c in base.header.contacts],
+            ['Karlsruhe, Deutschland', 'applicant@example.test', 'LinkedIn', 'Portfolio'],
+        )
+
+    def test_german_cv_profile_detects_clunky_participle_tail_and_prompt_bans_zeugma(self):
+        from hiring_scraper.documents import editorial
+
+        clunky = (
+            'Kundenfälle in Salesforce sowie Discovery-Gespräche, Präsentationen und die Steuerung '
+            'von Umfang, Aufgaben und Zeitplan in Projekten bearbeitet.'
+        )
+        clean_nominal = (
+            'Durchführung von Discovery-Gesprächen und Kundenpräsentationen sowie '
+            'Steuerung von Projektumfang, Aufgaben und Zeitplan.'
+        )
+        clean_short_participle = 'Kundenfälle in Salesforce priorisiert und bearbeitet.'
+        self.assertTrue(editorial.has_clunky_de_participle_tail(clunky))
+        self.assertFalse(editorial.has_clunky_de_participle_tail(clean_nominal))
+        self.assertFalse(editorial.has_clunky_de_participle_tail(clean_short_participle))
+
+        base_data = deepcopy(inputs().base_cv)
+        base_data['language'] = 'de'
+        base_data['sections'][0]['units'] = [{
+            'id': 'u-ai-profile-1',
+            'text': clunky,
+            'origin': 'ai',
+            'sources': ['cv:work-1:b1'],
+        }]
+        doc = CvDocument.model_validate(base_data)
+        codes = [issue.code for issue in pipeline._cv_prose_issues(doc)]
+        self.assertIn('cv_de_clunky_profile_sentence', codes)
+        self.assertNotIn('cv_de_clunky_profile_sentence', pipeline._BLOCKING_PROSE_CODES)
+
+        cv_prompt = (pipeline.PROMPTS / 'cv.txt').read_text(encoding='utf-8')
+        review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
+        self.assertIn('Partizip II', cv_prompt)
+        self.assertIn('Nominalstil', cv_prompt)
+        self.assertIn('Partizip-II', review_prompt)
+
+    def test_company_research_flows_into_letter_prompt_and_grounding_without_changing_digest(self):
+        from types import SimpleNamespace
+        from hiring_scraper.app import company_research
+
+        fake_company = SimpleNamespace(
+            category='Industrial Automation',
+            employee_count=4200,
+            location_label='Karlsruhe',
+            state='Baden-Württemberg',
+            country_code='DE',
+            website_url='https://kestrel-automation.example',
+            domain='kestrel-automation.example',
+        )
+        fake_job = SimpleNamespace(
+            employer_company=fake_company,
+            feed=None,
+            raw_metadata={},
+            url='https://boards.greenhouse.io/kestrel/jobs/123',
+        )
+        profile_summary, website = company_research.employer_metadata(fake_job)
+        self.assertIn('Industrial Automation', profile_summary)
+        self.assertIn('4,200 employees', profile_summary)
+        self.assertEqual(website, 'https://kestrel-automation.example/')
+
+        home_html = (
+            b'<html><head><title>Kestrel Automation</title>'
+            b'<meta name="description" content="Modular robotics and vision systems for European factories.">'
+            b'</head><body><nav>Cookies akzeptieren Datenschutz</nav>'
+            b'<h1>Precision robotics for mid-sized manufacturing lines</h1>'
+            b'<p>Kestrel Automation builds modular vision-guided assembly cells used across 14 countries.</p>'
+            b'<a href="/about-us">About us</a></body></html>'
+        )
+        about_html = (
+            b'<html><head><title>About Kestrel</title></head><body>'
+            b'<h1>Independent engineering partner since 1998</h1>'
+            b'<p>Our interdisciplinary teams bridge mechanical design, embedded software and plant rollout.</p>'
+            b'</body></html>'
+        )
+
+        class StubClient:
+            def __init__(self):
+                self.calls = []
+
+            def get(self, url):
+                self.calls.append(url)
+                if url.endswith('/about-us'):
+                    return {'state': 'ok', 'content_type': 'text/html; charset=utf-8', 'final_url': url}, about_html
+                return {'state': 'ok', 'content_type': 'text/html; charset=utf-8', 'final_url': url}, home_html
+
+        stub = StubClient()
+        company_research._CACHE.clear()
+        brief = company_research.research_company_brief(
+            'https://kestrel-automation.example', company_name='Kestrel Automation', client_factory=lambda: stub,
+        )
+        self.assertIn('Modular robotics and vision systems', brief)
+        self.assertIn('Independent engineering partner since 1998', brief)
+        self.assertNotIn('Cookies akzeptieren', brief)
+        self.assertEqual(len(stub.calls), 2)
+
+        # Hosted job boards are skipped and network errors degrade cleanly.
+        self.assertEqual(company_research.research_company_brief('https://www.stepstone.de/job/1'), '')
+
+        # Ephemeral company_research must not invalidate input_digest while flowing into letter prompt & grounding.
+        inp_a = inputs()
+        inp_a.job['company_profile'] = profile_summary
+        digest_before = pipeline.input_digest(inp_a)
+        inp_a.job['company_research'] = brief
+        self.assertEqual(pipeline.input_digest(inp_a), digest_before)
+
+        base = CvDocument.model_validate(inp_a.base_cv)
+        evidence = pipeline.build_evidence(base, inp_a.profile)
+        letter_prompt = pipeline._prompt('letter', inp_a, evidence)
+        cv_prompt = pipeline._prompt('cv', inp_a, evidence)
+        self.assertIn('company_profile', letter_prompt)
+        self.assertIn('company_research', letter_prompt)
+        self.assertIn('Modular robotics and vision systems', letter_prompt)
+        self.assertNotIn('company_research', cv_prompt)
+
+        # Numbers & terms from company_profile / company_research pass grounding when sourced to 'job'.
+        from hiring_scraper.documents.schema import LetterDocument, Sender, Unit
+        letter_doc = LetterDocument(
+            language='en', page='a4',
+            sender=Sender(name='Ada', lines=['Karlsruhe']),
+            recipient_lines=['Kestrel Automation'],
+            place_date='Karlsruhe, 12 March 2026',
+            subject=Unit(id='u-sub', text='Application for Engineer', origin='ai', sources=['job']),
+            salutation=Unit(id='u-sal', text='Dear Kestrel Automation Hiring Team,'),
+            paragraphs=[Unit(
+                id='u-p1', role='motivation', origin='ai', sources=['job'],
+                text='Scaling modular robotics across 14 countries with 4,200 employees creates exciting coordination work.',
+            )],
+            closing=Unit(id='u-close', text='Kind regards,'),
+            signature='Ada',
+        )
+        findings = pipeline._ground(letter_doc, evidence, inp_a, base)
+        self.assertEqual([f for f in findings if f.code == 'unsupported_number'], [])

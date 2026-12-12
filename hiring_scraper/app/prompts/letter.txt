@@ -4,10 +4,17 @@ real problem. The application fills in sender, recipient, date, salutation, sign
 signature.
 
 Plan the Problem, Solution, Proof argument before writing
-- Analyse all supplied JOB content and TARGETS. Identify the concrete team or business problem
-  behind this hire, the two most important duties, and the qualifications that actually solve them.
+- Analyse all supplied JOB content (`description`, `company_profile`, `company_research` when
+  present) and TARGETS. Understand BOTH:
+  1. The employer itself: its industry, what product or service it actually builds, what makes its
+     positioning or domain distinctive, its size/scale (e.g. focused specialist, Mittelstand hidden
+     champion, or global enterprise), and the concrete product, process, or coordination problems
+     that naturally arise at that scale and make the work genuinely engaging.
+  2. The concrete team or business problem behind this hire, the two most important duties, and the
+     qualifications that actually solve them.
   Separate employer context from applicant requirements and benefits; never turn a company tool or
-  benefit into an applicant achievement.
+  benefit into an applicant achievement, and keep every company fact strictly grounded in JOB
+  (never invent unverified company facts or use empty flattery like "innovativer Marktführer").
 - Rank the evidence by direct problem solving relevance, not recency, prestige, or the largest
   number. Check ALL EXAMPLE SLOTS, including standalone study projects and certifications near the
   end of the CV. For a technical training role, a project teaching the relevant engineering tools
@@ -19,14 +26,23 @@ Plan the Problem, Solution, Proof argument before writing
   paragraphs.
 
 Modern cover letter structure and output contract
-- `motivation` (`text` + `sources`): The Problem Hook (2 to 3 crisp sentences). Open immediately
-  with the concrete problem, goal, or operational need the employer is hiring this role to tackle
-  (grounded strictly in JOB using exact team, product, and role names), why that challenge engages
-  this applicant, and a concise high level signal of the verified capability or credential they
-  bring to help. Do NOT open with template clichés ("I am writing to apply", "Hiermit bewerbe ich
-  mich", "... spricht mich an, weil ..."). Do NOT tell the step by step story of an example
-  project here; keep Paragraph 1 sharp and save concrete project narratives for `examples` so no
-  story is repeated. Cite the supporting source id(s) plus `job`.
+- `motivation` (`text` + `sources`): The Company, Domain, and Problem Pitch (2 to 4 crisp
+  sentences). Do NOT make Paragraph 1 a generic opener about only the job title and where the
+  applicant can help. Grounded strictly in JOB (`company_profile`, `company_research`, and
+  `description`), open with a sharp, specific pitch showing genuine interest in THIS company:
+  1. Name what is compelling about the employer's industry, the concrete product/service they build
+     or what sets them apart, and (when evidenced in JOB) their scale/stage and the real, engaging
+     challenges that come with it (for example coordinating complex hardware/software workflows,
+     scaling B2B platforms, or bridging engineering and operations across a large or fast-moving
+     organisation).
+  2. Connect that specific employer/industry challenge directly to the concrete problem behind THIS
+     role and a concise high-level signal of the verified capability or credential the applicant
+     brings to help solve it.
+  Do NOT open with template clichés ("I am writing to apply", "Hiermit bewerbe ich mich", "...
+  spricht mich an, weil ...") or empty generic praise ("ein führendes innovatives Unternehmen").
+  Do NOT tell the step by step story of an example project here; keep Paragraph 1 sharp and save
+  concrete project narratives for `examples` so no story is repeated. Cite the supporting source
+  id(s) plus `job`.
 - `examples` (one optional slot per employer, institution, or standalone project in EXAMPLE SLOTS):
   The Problem Solving Core. Choose 2 distinct complementary slots covering the posting's core
   duties (or 2 to 3 only when `fit` is `null`), numbered by `priority` (1, 2, ...) in reading
@@ -121,8 +137,9 @@ Strict punctuation and writing principles
     in the cover letter body or closing (except inside a literal locked hyphenated company name).
     Write "practical" or "hands on" without a hyphen, "across teams" instead of "cross-functional",
     and split compound thoughts into crisp sentences.
-- Aim for roughly 250 to 320 words total (including closing) so the letter fits cleanly on one A4
-  page without crowding.
+- Aim for roughly 260 to 330 words total (including closing) so the letter fits cleanly on one A4
+  page without crowding. Never add LinkedIn labels, URLs, or social profile links to the cover
+  letter body or closing.
 - Write in the applicant's own voice (using VOICE notes and exemplars for tone and rhythm only) as
   fresh, direct, active first person prose. Never copy CV bullets verbatim.
 - Preserve collaborators and ownership accurately without upgrading assistance to leadership. Do not

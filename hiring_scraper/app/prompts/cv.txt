@@ -170,13 +170,22 @@ Profile
   states an employer or client relationship. Leave language levels to their section and motivation
   to the letter.
 - In German, keep the first sentence noun-led and open with the applicant's verified professional
-  identity, degree or core credential (never a bare stub such as "Kenntnisse in …."). In subsequent
-  sentences, write natural, idiomatic German CV prose without first- or third-person pronouns
-  ("ich", "sie", "er" in any clause order, e.g. never "Als Researcherin entwickelte sie …"),
-  without leaking prompt meta-words ("belegte Erfahrung", "belegten Projektaufgaben",
-  "verifizierte …"), and without awkward calques, filler phrases, or ambiguous degree wording
-  (e.g. never write "Bachelor- bis Masterniveau" when evidence excludes a master's degree). Match
-  tense, register and ownership to the evidence.
+  identity, degree or core credential (never a bare stub such as "Kenntnisse in …."), followed by
+  at most one or two concise prepositional phrases (avoid stacked chains such as "mit Schwerpunkten
+  in X und Y sowie Erfahrung in der Abstimmung mit Z"). In subsequent sentences, maintain a
+  consistent, crisp Nominalstil register throughout the summary (noun-led phrases such as
+  "Neugestaltung…", "Durchführung von…", "Steuerung von…") with ONE focused achievement or topic
+  per sentence. NEVER end a long multi-noun sentence with a single trailing Partizip II or zeugma
+  whose verb does not fit every listed noun (e.g. never write "Kundenfälle in Salesforce sowie
+  Discovery-Gespräche, Präsentationen und die Steuerung von Umfang, Aufgaben und Zeitplan in
+  Projekten bearbeitet." — "bearbeiten" does not collocate with "Discovery-Gespräche",
+  "Präsentationen" or "Steuerung"), and never switch mid-summary from crisp Nominalstil to an
+  awkward clause-final participle sentence. Write natural, idiomatic German CV prose without first-
+  or third-person pronouns ("ich", "sie", "er" in any clause order, e.g. never "Als Researcherin
+  entwickelte sie …"), without leaking prompt meta-words ("belegte Erfahrung", "belegten
+  Projektaufgaben", "verifizierte …"), and without awkward calques, filler phrases, or ambiguous
+  degree wording (e.g. never write "Bachelor- bis Masterniveau" when evidence excludes a master's
+  degree). Match tense, register and ownership to the evidence.
 - Before returning, check role-specific relevance, strength of evidence, concrete value, sector
   terminology and readability; revise generic or unsupported wording. Put the summary in the
   profile slots of the full CV response, without a self-rating, interview prediction, explanation
