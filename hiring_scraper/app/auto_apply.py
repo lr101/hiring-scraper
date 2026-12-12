@@ -63,6 +63,7 @@ from hiring_scraper.app.models import (
     AutoApplyNotifiedJob,
     AutoApplySendReceipt,
     AutoApplySettings,
+    ProfileAttachment,
     ExternalApplication,
     Job,
     JobApplication,
@@ -1618,11 +1619,50 @@ def build_application_email(*, from_address: str, to_address: str, job_title: st
     msg['Date'] = format_datetime(msg_date)
     msg['Message-ID'] = clean_id
     msg.set_content(text_body, charset='utf-8')
-    for key in ('cv', 'cover_letter'):
-        if key in files:
-            filename, pdf = files[key]
-            msg.add_attachment(pdf, maintype='application', subtype='pdf', filename=_header(filename, 180) or f'{key}.pdf')
+    used_names: set[str] = set()
+    ordered_keys = [k for k in ('cv', 'cover_letter') if k in files] + [
+        k for k in files if k not in ('cv', 'cover_letter')
+    ]
+    for key in ordered_keys:
+        filename, pdf = files[key]
+        clean_filename = _header(filename, 180) or f'{key}.pdf'
+        base_lower = clean_filename.casefold()
+        if base_lower in used_names:
+            stem = Path(clean_filename).stem
+            suffix = Path(clean_filename).suffix or '.pdf'
+            idx = 2
+            while f'{stem}_{idx}{suffix}'.casefold() in used_names:
+                idx += 1
+            clean_filename = f'{stem}_{idx}{suffix}'
+        used_names.add(clean_filename.casefold())
+        msg.add_attachment(pdf, maintype='application', subtype='pdf', filename=clean_filename)
     return msg
+
+
+MAX_EMAIL_EXTRA_ATTACHMENT_BYTES = 18 * 1024 * 1024
+
+
+def _default_profile_attachments(session: Session, profile_id: int) -> tuple[dict[str, tuple[str, bytes]], dict[str, str]]:
+    """Default profile PDF attachments (Arbeitszeugnisse, certificates, etc.) bounded for email/form delivery."""
+    from hiring_scraper.app.profiles import ATTACHMENT_CATEGORY_NAMES
+    rows = session.scalars(
+        select(ProfileAttachment)
+        .where(ProfileAttachment.profile_id == profile_id, ProfileAttachment.include_by_default.is_(True))
+        .order_by(ProfileAttachment.id)
+    ).all()
+    files: dict[str, tuple[str, bytes]] = {}
+    labels: dict[str, str] = {}
+    total = 0
+    for row in rows:
+        blob = bytes(row.data)
+        if total + len(blob) > MAX_EMAIL_EXTRA_ATTACHMENT_BYTES:
+            continue
+        total += len(blob)
+        key = f'attachment_{row.id}'
+        cat_en, cat_de = ATTACHMENT_CATEGORY_NAMES.get(row.category, ('Additional document', 'Weitere Unterlagen'))
+        files[key] = (row.filename, blob)
+        labels[key] = f'{cat_de} / {cat_en}: {row.label} ({row.filename})'
+    return files, labels
 
 
 def _email_snapshot(message: EmailMessage, filenames: dict[str, str]) -> dict[str, Any]:
@@ -1661,6 +1701,8 @@ def _application_message(session: Session, row: AutoApplication, profile: UserPr
             raise RuntimeError(f'Prepared {kind} is unavailable.')
         letter_body = doc.body if kind == 'letter' else letter_body
         files[key] = (attachment_filename(kind, language, name), bytes(render.pdf))
+    extra_files, _ = _default_profile_attachments(session, row.profile_id)
+    files.update(extra_files)
     return build_application_email(
         from_address=from_address, to_address=row.target, job_title=job.title, language=language,
         letter_body=letter_body, applicant_name=name,
@@ -2672,7 +2714,7 @@ def advance_preparing_once(*, session_factory=None) -> int:
 
 
 def _pinned_form_documents(session: Session, row: AutoApplication, applicant_name: str
-                           ) -> tuple[dict[str, tuple[str, bytes]], str, str, str]:
+                           ) -> tuple[dict[str, tuple[str, bytes]], str, str, str, dict[str, str]]:
     """Load the exact verified CV and letter pinned on ``row.documents`` for website submission."""
     from hiring_scraper.app import apply_sessions
 
@@ -2688,7 +2730,7 @@ def _pinned_form_documents(session: Session, row: AutoApplication, applicant_nam
     for kind, key in (('cv', 'cv'), ('letter', 'cover_letter')):
         pinned = _document_meta_entry(meta, kind)
         if pinned is None or row.job_id is None:
-            return {}, '', '', language
+            return {}, '', '', language, {}
         version, template = pinned
         doc = documents.get_version(session, row.profile_id, row.job_id, kind, version)
         render = documents.get_render(session, row.profile_id, row.job_id, kind, version, template)
@@ -2698,13 +2740,15 @@ def _pinned_form_documents(session: Session, row: AutoApplication, applicant_nam
         ))
         if (doc is None or doc.origin not in allowed_origins or not pdf_ok
                 or (not allow_editorial and _document_finding_issues(kind, doc))):
-            return {}, '', '', language
+            return {}, '', '', language, {}
         if kind == 'letter':
             letter_text = apply_sessions._letter_text(doc.body)
         else:
             cv_summary = apply_sessions._cv_text(doc.body)
         files[key] = (attachment_filename(kind, language, applicant_name), bytes(render.pdf))
-    return files, letter_text, cv_summary, language
+    extra_files, extra_labels = _default_profile_attachments(session, row.profile_id)
+    files.update(extra_files)
+    return files, letter_text, cv_summary, language, extra_labels
 
 
 def _sanitize_form_audit(raw: Any) -> dict[str, Any] | None:
@@ -2751,8 +2795,8 @@ def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
             _defer(row, 'chatgpt_not_connected', now)
             return 'deferred'
         name = _applicant_name(profile)
-        files, letter, cv_summary, language = _pinned_form_documents(session, row, name)
-        if set(files) != {'cv', 'cover_letter'}:
+        files, letter, cv_summary, language, document_labels = _pinned_form_documents(session, row, name)
+        if not {'cv', 'cover_letter'}.issubset(files):
             row.state, row.reason = 'preparing', 'documents_changed'
             return 'preparing'
         context = {
@@ -2766,7 +2810,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
                                              created_at=now) for job_id in sorted(vacancy_scope(session, job)[1]))
         append_log(row, 'system', 'Website application reserved; starting automatic completion.')
         browser_args = {'profile_id': profile.id, 'job_id': job.id, 'url': row.target, 'title': job.title,
-                        'context': context, 'files': files}
+                        'context': context, 'files': files, 'document_labels': document_labels}
 
     try:
         result = auto_apply_browser.run_application(

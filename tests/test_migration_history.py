@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import sessionmaker
@@ -913,6 +913,24 @@ class HistoricalUpgradeTests(unittest.TestCase):
                     )).scalar_one(),
                     False,
                 )
+
+    def test_0058_profile_attachments_up_down_up(self):
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0057_auto_apply_quality_controls')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+
+            command.upgrade(self.config, '0058_profile_attachments')
+            with engine.connect() as connection:
+                self.assertTrue(inspect(connection).has_table('profile_attachments'))
+
+            command.downgrade(self.config, '0057_auto_apply_quality_controls')
+            with engine.connect() as connection:
+                self.assertFalse(inspect(connection).has_table('profile_attachments'))
+
+            command.upgrade(self.config, '0058_profile_attachments')
+            with engine.connect() as connection:
+                self.assertTrue(inspect(connection).has_table('profile_attachments'))
 
 if __name__ == '__main__':
     unittest.main()

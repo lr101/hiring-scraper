@@ -377,6 +377,8 @@ class UserProfile(Base):
     cv: Mapped[ProfileCV | None] = relationship(
         back_populates="profile", cascade="all, delete-orphan", uselist=False, lazy="selectin")
     photo: Mapped[ProfilePhoto | None] = relationship(back_populates="profile", cascade="all, delete-orphan", uselist=False)
+    attachments: Mapped[list[ProfileAttachment]] = relationship(
+        back_populates="profile", cascade="all, delete-orphan", order_by="ProfileAttachment.id", lazy="selectin")
 
     @property
     def matching_preferences(self) -> dict:
@@ -450,6 +452,29 @@ class ProfilePhoto(Base):
     data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False, deferred=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     profile: Mapped[UserProfile] = relationship(back_populates="photo")
+
+
+class ProfileAttachment(Base):
+    __tablename__ = "profile_attachments"
+    __table_args__ = (
+        CheckConstraint(
+            "category IN ('work_reference', 'certificate', 'portfolio', 'other')",
+            name="ck_profile_attachments_category",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    profile_id: Mapped[int] = mapped_column(ForeignKey("user_profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    category: Mapped[str] = mapped_column(String(32), nullable=False, default="other", server_default=text("'other'"))
+    label: Mapped[str] = mapped_column(String(120), nullable=False)
+    filename: Mapped[str] = mapped_column(String(200), nullable=False)
+    content_type: Mapped[str] = mapped_column(String(100), nullable=False, default="application/pdf", server_default=text("'application/pdf'"))
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False, deferred=True)
+    include_by_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=text("true"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    profile: Mapped[UserProfile] = relationship(back_populates="attachments")
 
 
 class JobApplication(Base):

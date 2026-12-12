@@ -274,10 +274,12 @@ _CLICK_INFO_JS = r"""
 
 class ApplySession:
     def __init__(self, *, profile_id: int, job_id: int, url: str, title: str, context: dict,
-                 files: dict[str, tuple[str, bytes]], autostart: bool = True):
+                 files: dict[str, tuple[str, bytes]], autostart: bool = True,
+                 document_labels: dict[str, str] | None = None):
         self.id = secrets.token_urlsafe(18)
         self.profile_id, self.job_id, self.start_url, self.job_title = profile_id, job_id, url, title
         self.context, self.files, self.autostart = context, files, autostart
+        self.document_labels: dict[str, str] = dict(document_labels or {})
         self.state = 'starting'
         self.message = 'Opening the application page.'
         self.summary = ''
@@ -777,7 +779,7 @@ class ApplySession:
     # --- Codex ----------------------------------------------------------------------------
 
     def agent_prompt(self, instruction: str) -> str:
-        return build_prompt(self.context, sorted(self.files), instruction)
+        return build_prompt(self.context, list(self.files), instruction, document_labels=self.document_labels)
 
     def agent_mcp_command(self) -> list[str]:
         return [sys.executable, '-m', 'hiring_scraper.app.apply_mcp', self.socket_path]
@@ -845,7 +847,9 @@ How to work:
    dead ends. Keep going until you reach the form; do not give up after the first attempt.
 3. Fill every field you have facts for: `fill` for text, `select_option` for <select>, `set_checked`
    for checkboxes/radios, `type_text` for autocomplete/combobox inputs (then `observe` and click the
-   matching suggestion), `upload_file` with document "cv" or "cover_letter" for file inputs.
+   matching suggestion), `upload_file` with document "cv", "cover_letter", or any available
+   additional document key (e.g. "attachment_<id>" for Arbeitszeugnisse, Zeugnisse, Zertifikate,
+   portfolio or weitere Unterlagen) when the form provides upload slots for them.
 4. For multi-step forms, fill the step completely, then click "Next"/"Weiter" and continue.
 5. `observe` again after each step to verify values and fix validation errors.
 6. When every step you can complete is done (or you are truly blocked), call `finish` exactly once.
@@ -884,11 +888,21 @@ Documents you can upload: {documents}
 {instruction}"""
 
 
-def build_prompt(context: dict, documents: list[str], instruction: str = '') -> str:
+def build_prompt(context: dict, documents: list[str], instruction: str = '',
+                 document_labels: dict[str, str] | None = None) -> str:
     names = {'cv': '"cv" (tailored CV PDF)', 'cover_letter': '"cover_letter" (cover letter PDF)'}
+    labels = document_labels or {}
+    rendered = []
+    for key in documents:
+        if key in names:
+            rendered.append(names[key])
+        elif key in labels:
+            rendered.append(f'"{key}" ({labels[key]})')
+        else:
+            rendered.append(f'"{key}"')
     extra = f'\nThe applicant adds: {instruction.strip()[:1000]}' if instruction.strip() else ''
     return PROMPT.format(context=json.dumps(context, ensure_ascii=False, indent=1),
-                         documents=', '.join(names[d] for d in documents if d in names) or 'none', instruction=extra)
+                         documents=', '.join(rendered) or 'none', instruction=extra)
 
 
 # --- Registry ---------------------------------------------------------------------------

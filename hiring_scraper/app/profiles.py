@@ -18,7 +18,7 @@ from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import dialect_insert, get_session
 from hiring_scraper.app.models import (
     ApplicationDocument, ApplicationDocumentRender, ApplicationRenderTask,
-    AutoApplySettings, ProfileCV, ProfilePhoto, UserProfile, hold_profiles, utcnow,
+    AutoApplySettings, ProfileAttachment, ProfileCV, ProfilePhoto, UserProfile, hold_profiles, utcnow,
 )
 from hiring_scraper.app.cv_documents import MAX_BYTES, TYPES
 from hiring_scraper.app.job_search import (
@@ -273,7 +273,8 @@ class CVPreview(BaseModel):
 def profile_json(profile):
     data = {'id': profile.id, 'name': profile.name, **profile.preferences,
             'updated_at': profile.updated_at.isoformat(), 'cv': cv_metadata(profile.cv),
-            'photo': photo_metadata(profile.photo)}
+            'photo': photo_metadata(profile.photo),
+            'attachments': [attachment_metadata(row) for row in (profile.attachments or ())]}
     data.setdefault('custom_instructions', '')
     data.setdefault('localized_content', {})
     data.setdefault('application_personalization', ApplicationPersonalization().model_dump())
@@ -494,6 +495,213 @@ def delete_photo(profile_id: int, session: Session = Depends(get_session)):
     hold_profiles(session, [profile_id], exclusive=True)
     session.execute(delete(ProfilePhoto).where(ProfilePhoto.profile_id == profile_id))
     _purge_cv_renders(session, profile_id)
+    session.commit()
+    return Response(status_code=204)
+
+
+AttachmentCategory = Literal['work_reference', 'certificate', 'portfolio', 'other']
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_ATTACHMENTS_PER_PROFILE = 15
+MAX_PROFILE_ATTACHMENTS_BYTES = 25 * 1024 * 1024
+ATTACHMENT_CATEGORY_NAMES: dict[str, tuple[str, str]] = {
+    'work_reference': ('Work reference', 'Arbeitszeugnis'),
+    'certificate': ('Certificate / degree', 'Zertifikat / Zeugnis'),
+    'portfolio': ('Portfolio / work sample', 'Arbeitsprobe / Portfolio'),
+    'other': ('Additional document', 'Weitere Unterlagen'),
+}
+
+
+class AttachmentUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    label: str | None = Field(default=None, min_length=1, max_length=120)
+    category: AttachmentCategory | None = None
+    include_by_default: bool | None = None
+
+
+def attachment_metadata(row: ProfileAttachment) -> dict[str, Any]:
+    return {
+        'id': row.id,
+        'category': row.category,
+        'label': row.label,
+        'filename': row.filename,
+        'content_type': row.content_type,
+        'size_bytes': row.size_bytes,
+        'include_by_default': bool(row.include_by_default),
+        'updated_at': row.updated_at.isoformat(),
+    }
+
+
+def _clean_attachment_filename(filename: str) -> str:
+    cleaned = Path(str(filename or '')).name.strip().replace('\x00', '').replace('\r', '').replace('\n', '')
+    cleaned = cleaned.replace('"', '').strip()
+    if not cleaned:
+        raise ValueError('Choose a PDF filename.')
+    if not cleaned.casefold().endswith('.pdf'):
+        raise ValueError('Additional documents must be PDF files (.pdf).')
+    return cleaned[:200]
+
+
+def validate_pdf(data: bytes) -> None:
+    if not data:
+        raise ValueError('Choose a non-empty PDF file.')
+    if len(data) > MAX_ATTACHMENT_BYTES:
+        raise ValueError('Choose a PDF file under 10 MiB.')
+    head = data[:32].lstrip(b'\xef\xbb\xbf \t\r\n')
+    if not head.startswith(b'%PDF-'):
+        raise ValueError('Choose a valid PDF file.')
+
+
+def store_profile_attachment(
+    session: Session,
+    profile_id: int,
+    filename: str,
+    data: bytes,
+    *,
+    category: AttachmentCategory = 'other',
+    label: str = '',
+    include_by_default: bool = True,
+) -> dict[str, Any]:
+    try:
+        clean_name = _clean_attachment_filename(filename)
+        validate_pdf(data)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    require_profile(profile_id, session)
+    hold_profiles(session, [profile_id], exclusive=True)
+    existing = list(session.scalars(
+        select(ProfileAttachment).where(ProfileAttachment.profile_id == profile_id)
+    ).all())
+    if len(existing) >= MAX_ATTACHMENTS_PER_PROFILE:
+        raise HTTPException(422, f'Save at most {MAX_ATTACHMENTS_PER_PROFILE} additional documents per profile.')
+    total_bytes = sum(int(item.size_bytes or 0) for item in existing) + len(data)
+    if total_bytes > MAX_PROFILE_ATTACHMENTS_BYTES:
+        raise HTTPException(413, 'Total additional documents for a profile must stay under 25 MiB.')
+    clean_label = ' '.join(str(label or '').split())[:120] or Path(clean_name).stem[:120] or 'Document'
+    now = utcnow()
+    row = ProfileAttachment(
+        profile_id=profile_id,
+        category=category,
+        label=clean_label,
+        filename=clean_name,
+        content_type='application/pdf',
+        size_bytes=len(data),
+        data=data,
+        include_by_default=bool(include_by_default),
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+    return attachment_metadata(row)
+
+
+@router.get('/{profile_id}/attachments')
+def list_attachments(profile_id: int, session: Session = Depends(get_session)):
+    require_profile(profile_id, session)
+    rows = session.scalars(
+        select(ProfileAttachment)
+        .where(ProfileAttachment.profile_id == profile_id)
+        .order_by(ProfileAttachment.id)
+    ).all()
+    return {'items': [attachment_metadata(row) for row in rows]}
+
+
+@router.post('/{profile_id}/attachments', status_code=201)
+async def upload_attachment(
+    profile_id: int,
+    request: Request,
+    filename: str = Query(..., min_length=1, max_length=200),
+    category: AttachmentCategory = Query('other'),
+    label: str = Query('', max_length=120),
+    include_by_default: bool = Query(True),
+    session: Session = Depends(get_session),
+):
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > MAX_ATTACHMENT_BYTES:
+            raise HTTPException(413, 'Choose a PDF file under 10 MiB.')
+        data.extend(chunk)
+    return await run_in_threadpool(
+        store_profile_attachment,
+        session,
+        profile_id,
+        filename,
+        bytes(data),
+        category=category,
+        label=label,
+        include_by_default=include_by_default,
+    )
+
+
+@router.patch('/{profile_id}/attachments/{attachment_id}')
+def update_attachment(
+    profile_id: int,
+    attachment_id: int,
+    request: AttachmentUpdateRequest,
+    session: Session = Depends(get_session),
+):
+    require_profile(profile_id, session)
+    row = session.scalar(
+        select(ProfileAttachment).where(
+            ProfileAttachment.id == attachment_id,
+            ProfileAttachment.profile_id == profile_id,
+        )
+    )
+    if row is None:
+        raise HTTPException(404, 'Attachment not found.')
+    changed = False
+    if request.label is not None:
+        row.label = request.label
+        changed = True
+    if request.category is not None:
+        row.category = request.category
+        changed = True
+    if request.include_by_default is not None:
+        row.include_by_default = request.include_by_default
+        changed = True
+    if changed:
+        row.updated_at = utcnow()
+        session.commit()
+        session.refresh(row)
+    return attachment_metadata(row)
+
+
+@router.get('/{profile_id}/attachments/{attachment_id}')
+def download_attachment(profile_id: int, attachment_id: int, session: Session = Depends(get_session)):
+    require_profile(profile_id, session)
+    row = session.scalar(
+        select(ProfileAttachment).where(
+            ProfileAttachment.id == attachment_id,
+            ProfileAttachment.profile_id == profile_id,
+        )
+    )
+    if row is None:
+        raise HTTPException(404, 'Attachment not found.')
+    safe_name = row.filename.replace('"', '').replace('\r', '').replace('\n', '')
+    return Response(
+        row.data,
+        media_type=row.content_type or 'application/pdf',
+        headers={
+            'Content-Disposition': f'inline; filename="{safe_name}"; filename*=UTF-8\'\'{quote(safe_name)}',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    )
+
+
+@router.delete('/{profile_id}/attachments/{attachment_id}', status_code=204)
+def delete_attachment(profile_id: int, attachment_id: int, session: Session = Depends(get_session)):
+    require_profile(profile_id, session)
+    row = session.scalar(
+        select(ProfileAttachment).where(
+            ProfileAttachment.id == attachment_id,
+            ProfileAttachment.profile_id == profile_id,
+        )
+    )
+    if row is None:
+        raise HTTPException(404, 'Attachment not found.')
+    session.delete(row)
     session.commit()
     return Response(status_code=204)
 

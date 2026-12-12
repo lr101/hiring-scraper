@@ -37,6 +37,17 @@ export type DutyEvidence = {
 }
 
 export type StyleExemplar = { language: 'en' | 'de'; kind: 'cover_letter' | 'cv_summary'; text: string }
+export type AttachmentCategory = 'work_reference' | 'certificate' | 'portfolio' | 'other'
+export type ProfileAttachment = {
+  id: number
+  category: AttachmentCategory
+  label: string
+  filename: string
+  content_type: string
+  size_bytes: number
+  include_by_default: boolean
+  updated_at: string
+}
 
 export type Profile = {
   duty_evidence?: DutyEvidence[]
@@ -50,6 +61,7 @@ export type Profile = {
   }
   application_details?: ApplicationDetails
   photo?: { filename: string; content_type: string; size_bytes: number; updated_at: string } | null
+  attachments?: ProfileAttachment[]
   cv?: {
     languages?: Partial<Record<'en' | 'de', { filename: string; structured?: boolean }>>
     filename: string

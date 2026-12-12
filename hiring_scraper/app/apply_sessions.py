@@ -62,11 +62,14 @@ def _cv_text(body: dict) -> str:
 
 
 def _documents(session: Session, profile_id: int, job_id: int, name: str):
-    """Latest tailored documents: the letter text and any verified cached PDFs."""
+    """Latest tailored documents plus default profile attachments (Arbeitszeugnisse, certificates, etc.)."""
+    from sqlalchemy import select
     from hiring_scraper.app.application_documents_v2 import get_render, latest, render_key
     from hiring_scraper.app.application_pdf import export_verified
     from hiring_scraper.app.auto_apply import attachment_filename
-    files, letter, language = {}, '', None
+    from hiring_scraper.app.models import ProfileAttachment
+    from hiring_scraper.app.profiles import ATTACHMENT_CATEGORY_NAMES
+    files, labels, letter, language = {}, {}, '', None
     keys = {'cv': 'cv', 'letter': 'cover_letter'}
     for kind in ('cv', 'letter'):
         row = latest(session, profile_id, job_id, kind)
@@ -80,7 +83,17 @@ def _documents(session: Session, profile_id: int, job_id: int, name: str):
         if render is not None and export_verified(render.checks):
             doc_lang = row.language or language or 'en'
             files[keys[kind]] = (attachment_filename(kind, doc_lang, name), bytes(render.pdf))
-    return files, letter, language
+    attachments = session.scalars(
+        select(ProfileAttachment)
+        .where(ProfileAttachment.profile_id == profile_id, ProfileAttachment.include_by_default.is_(True))
+        .order_by(ProfileAttachment.id)
+    ).all()
+    for att in attachments:
+        key = f'attachment_{att.id}'
+        cat_en, cat_de = ATTACHMENT_CATEGORY_NAMES.get(att.category, ('Additional document', 'Weitere Unterlagen'))
+        files[key] = (att.filename, bytes(att.data))
+        labels[key] = f'{cat_de} / {cat_en}: {att.label} ({att.filename})'
+    return files, letter, language, labels
 
 
 def _tailored_cv_text(session: Session, profile_id: int, job_id: int) -> str:
@@ -129,14 +142,14 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
         raise HTTPException(422, 'This job has no public application link.')
     details = (profile.preferences or {}).get('application_details') or {}
     name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
-    files, letter, language = _documents(session, profile_id, job.id, name)
+    files, letter, language, document_labels = _documents(session, profile_id, job.id, name)
     cv_summary = _tailored_cv_text(session, profile_id, job.id)
     context = _context(profile, job, letter, cv_text=cv_summary, language=language)
     session.rollback()
     try:
         created = apply_session.create(profile_id=profile_id, job_id=job.id, url=url, title=job.title,
                                        context={**context, 'locale': 'de-DE' if language == 'de' else 'en-GB'},
-                                       files=files)
+                                       files=files, document_labels=document_labels)
     except apply_session.SessionError as error:
         _raise(error)
     return created.snapshot()
