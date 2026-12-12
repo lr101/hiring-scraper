@@ -146,6 +146,16 @@ _OBSERVE_JS = r"""
     return r.width > 0 && r.height > 0;
   };
   const labelVisible = (el) => [...(el.labels || [])].some(shown);
+  const fileHostVisible = (el) => {
+    for (let p = el.parentElement, i = 0; p && i < 3; p = p.parentElement, i++) {
+      if (/^(form|main|body|html)$/i.test(p.tagName)) break;
+      if (shown(p)) return true;
+      const s = getComputedStyle(p);
+      const hidden = p.matches('[hidden],[aria-hidden="true"]') || s.display === 'none' || s.visibility === 'hidden';
+      if (hidden && p.querySelectorAll('input:not([type=hidden]),textarea,select,button').length > 1) return false;
+    }
+    return false;
+  };
   const textOf = (id) => clean(document.getElementById(id)?.innerText || '');
   const labelFor = (el) => {
     const parts = [];
@@ -186,7 +196,8 @@ _OBSERVE_JS = r"""
     if (tag === 'input' && type === 'hidden') continue;
     const choice = tag === 'input' && (type === 'checkbox' || type === 'radio');
     const file = tag === 'input' && type === 'file';
-    if (!(shown(el) || ((file || choice) && (labelVisible(el) || shown(el.parentElement))))) continue;
+    if (!(shown(el) || (choice && (labelVisible(el) || shown(el.parentElement))) ||
+          (file && (labelVisible(el) || fileHostVisible(el))))) continue;
     if (!el.dataset.radiusRef) el.dataset.radiusRef = prefix + (++window.__radiusRefs);
     const ref = el.dataset.radiusRef;
     const role = el.getAttribute('role') || '';
@@ -619,7 +630,10 @@ class ApplySession:
             return {'url': self.page.url, 'title': self.page_title}
         ref = str(args.get('ref') or '')
         locator = self._locator(ref)
-        await locator.scroll_into_view_if_needed(timeout=4000)
+        if name in {'upload_file', 'set_checked'}:
+            await self._scroll_control_into_view(locator)
+        else:
+            await locator.scroll_into_view_if_needed(timeout=4000)
         label = await self._label(locator)
         if name == 'scroll':
             return 'ok'
@@ -658,13 +672,87 @@ class ApplySession:
             if document not in self.files:
                 raise ToolRefused(f'No {document!r} PDF is available. Available: {sorted(self.files) or "none"}.')
             filename, data = self.files[document]
-            await locator.set_input_files({'name': filename, 'mimeType': 'application/pdf', 'buffer': data},
-                                          timeout=8000)
+            payload = {'name': filename, 'mimeType': 'application/pdf', 'buffer': data}
+            target = await self._upload_to_locator(self._refs[ref], locator, payload)
             self.log('upload', f'{label}: {filename}')
             await self._settle(4000)
+            state = await self._field_state(target)
+            return {'uploaded': filename, **state}
         else:
             raise ToolRefused(f'Unknown tool {name!r}.')
         return await self._field_state(locator)
+
+    async def _scroll_control_into_view(self, locator) -> None:
+        """Scroll a control into view without failing when the native input is visually hidden."""
+        try:
+            await locator.scroll_into_view_if_needed(timeout=1500)
+        except Exception:  # noqa: BLE001 - styled dropzones/checkboxes hide the native <input>
+            try:
+                await locator.evaluate(
+                    'el => (el.labels?.[0] || el.parentElement || el)'
+                    '.scrollIntoView({block: "center", inline: "nearest"})'
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _upload_to_locator(self, frame, locator, payload: dict):
+        """Attach a PDF to a file input (even if visually hidden) or a dropzone/upload button."""
+        is_file_input = await locator.evaluate(
+            'el => el.tagName === "INPUT" && (el.type || "").toLowerCase() === "file"'
+        )
+        if is_file_input:
+            await locator.set_input_files(payload, timeout=8000)
+            return locator
+
+        target_tag = f'radius-upload-{secrets.token_hex(6)}'
+        resolved = await locator.evaluate(
+            """(el, tag) => {
+              let target = (el.tagName === 'LABEL' && el.control && el.control.tagName === 'INPUT'
+                && (el.control.type || '').toLowerCase() === 'file') ? el.control : null;
+              if (!target) {
+                const inside = el.querySelectorAll('input[type="file"]');
+                if (inside.length === 1) target = inside[0];
+              }
+              if (!target) return false;
+              target.setAttribute('data-radius-upload-target', tag);
+              return true;
+            }""",
+            target_tag,
+        )
+        if resolved:
+            target = frame.locator(f'[data-radius-upload-target="{target_tag}"]').first
+            try:
+                await target.set_input_files(payload, timeout=8000)
+            finally:
+                try:
+                    await target.evaluate('el => el.removeAttribute("data-radius-upload-target")')
+                except Exception:  # noqa: BLE001
+                    pass
+            return target
+
+        info = await locator.evaluate(_CLICK_INFO_JS)
+        if await self._is_choice(locator) and is_consent(await self._full_label(locator)):
+            raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it.')
+        if is_final_submit(info) or re.search(
+            r'\b(submit|send|absenden|abschicken|senden|einreichen|übermitteln)\b', info.get('text') or '', re.I
+        ):
+            self.log('guard', f'Stopped before "{_preview(info.get("text") or "submit")}". You submit.')
+            raise ToolRefused('This control would submit the application. Radius never submits. '
+                              'Make sure everything is filled, then call finish.')
+        try:
+            async with self.page.expect_file_chooser(timeout=5000) as fc_info:
+                try:
+                    await locator.click(timeout=4000)
+                except Exception:  # noqa: BLE001 - overlays or zero-size wrappers; click via the DOM
+                    await locator.evaluate('el => el.click()')
+            chooser = await fc_info.value
+            await chooser.set_files(payload)
+            return locator
+        except Exception as error:  # noqa: BLE001
+            raise ToolRefused(
+                'This control is not a file input and did not open a file chooser. '
+                'Call observe to find the file input or upload option.'
+            ) from error
 
     async def _guarded_click(self, locator, label):
         info = await locator.evaluate(_CLICK_INFO_JS)
@@ -847,7 +935,8 @@ How to work:
    dead ends. Keep going until you reach the form; do not give up after the first attempt.
 3. Fill every field you have facts for: `fill` for text, `select_option` for <select>, `set_checked`
    for checkboxes/radios, `type_text` for autocomplete/combobox inputs (then `observe` and click the
-   matching suggestion), `upload_file` with document "cv", "cover_letter", or any available
+   matching suggestion), `upload_file` (works on both hidden/visible file inputs and visible upload or
+   dropzone buttons) with document "cv", "cover_letter", or any available
    additional document key (e.g. "attachment_<id>" for Arbeitszeugnisse, Zeugnisse, Zertifikate,
    portfolio or weitere Unterlagen) when the form provides upload slots for them.
 4. For multi-step forms, fill the step completely, then click "Next"/"Weiter" and continue.

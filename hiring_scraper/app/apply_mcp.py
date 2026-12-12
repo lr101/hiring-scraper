@@ -56,7 +56,7 @@ TOOLS = [
         'lazy content or reveal more fields.'),
      'inputSchema': {'type': 'object', 'properties': {
          'direction': {'type': 'string', 'enum': ['up', 'down', 'top', 'bottom']}, 'ref': _REF}}},
-    {'name': 'upload_file', 'description': 'Attach one of the applicant\'s prepared PDFs (CV, cover letter, or saved additional documents such as Arbeitszeugnisse / certificates) to a file input.',
+    {'name': 'upload_file', 'description': 'Attach one of the applicant\'s prepared PDFs (CV, cover letter, or saved additional documents such as Arbeitszeugnisse / certificates) to a file input (including hidden ones) or an upload button/dropzone.',
      'inputSchema': {'type': 'object', 'required': ['ref', 'document'], 'properties': {
          'ref': _REF, 'document': {'type': 'string', 'description': 'Document key from "Documents you can upload", e.g. "cv", "cover_letter", or "attachment_<id>".'}}}},
     {'name': 'press_key', 'description': 'Press a key on the focused element, e.g. Enter, Tab, Escape, ArrowDown.',

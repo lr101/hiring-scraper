@@ -148,6 +148,7 @@ class AutonomousBrowserTests(unittest.TestCase):
         with self.assertRaises(apply_session.ToolRefused):
             self.tool('press_key', key='Space')
         self.assertFalse(self.session.call(self.session.page.locator('input[type=checkbox]').is_checked()))
+        self.assertEqual(self.session.call(self.session.page.locator('input[name=captcha_answer]').input_value()), '')
 
     def test_submit_refused_when_file_input_exists_and_cv_not_uploaded(self):
         self.session.files = {'cv': ('CV - Ada.pdf', b'%PDF-1.4 fake')}
@@ -155,7 +156,7 @@ class AutonomousBrowserTests(unittest.TestCase):
             <input name=first value=Ada><input type=file name=resume>
             <button type=submit>Submit application</button></form>''')
         submit_ref = page['buttons'][0]['ref']
-        file_ref = [f['ref'] for f in page['fields'] if f.get('type') == 'file'][0]
+        file_ref = [f['ref'] for f in page['fields'] if f.get('kind') == 'file'][0]
         with self.assertRaises(apply_session.ToolRefused):
             self.tool('submit_application', ref=submit_ref)
         self.assertEqual(SUBMISSIONS, [])
@@ -163,4 +164,3 @@ class AutonomousBrowserTests(unittest.TestCase):
         self.tool('submit_application', ref=submit_ref)
         self.assertEqual(SUBMISSIONS, ['/submit'])
         self.assertIn('cv', self.session.audit_summary()['uploaded_documents'])
-        self.assertEqual(self.session.call(self.session.page.locator('input[name=captcha_answer]').input_value()), '')

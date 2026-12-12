@@ -1168,6 +1168,76 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.telemetry['applied_patches'], [])
         self.assertEqual(result.telemetry['render']['cv']['pages'], 2)
 
+    def test_review_patch_normalizes_german_salutation_opening_and_clears_resolved_findings(self):
+        from hiring_scraper.documents import editorial
+
+        self.assertEqual(
+            editorial.normalize_de_salutation_opening('Guten Tag Michele Wagner,', 'Mich reizt diese Aufgabe.'),
+            'mich reizt diese Aufgabe.',
+        )
+        self.assertEqual(
+            editorial.normalize_de_salutation_opening('Guten Tag Michele Wagner,', 'Ihre Stelle passt genau.'),
+            'Ihre Stelle passt genau.',
+        )
+        self.assertEqual(
+            editorial.normalize_de_salutation_opening('Guten Tag Michele Wagner,', 'Projekte im digitalen Umfeld.'),
+            'Projekte im digitalen Umfeld.',
+        )
+
+        # End-to-end _review() check on a German letter + CV pair.
+        self.inp = replace(self.inp, language='de')
+        de_letter = letter_reply()
+        de_letter['contact_name'] = 'Michele Wagner'
+        de_letter['paragraphs'][0]['text'] = 'an dieser Stelle reizt mich die Verbindung aus Technik und Design.'
+        review_out = {
+            'findings': [
+                {
+                    'document': 'cv', 'unit_id': 'u-base-bullet', 'category': 'coverage',
+                    'severity': 'medium', 'message': 'Tighten wording for the workshop bullet.',
+                    'suggestion': 'Planned a public workshop with librarians.',
+                },
+                {
+                    'document': 'letter', 'unit_id': 'u-letter-p1', 'category': 'style',
+                    'severity': 'medium', 'message': 'Make the opening punchier.',
+                    'suggestion': 'Mich reizt die Verbindung aus Workshops und Planung.',
+                },
+                {
+                    'document': 'cv', 'unit_id': 'u-base-bullet', 'category': 'grounding',
+                    'severity': 'high', 'message': 'Double-check workshop audience.',
+                    'suggestion': '',
+                },
+                {
+                    'document': 'cv', 'unit_id': None, 'category': 'coverage',
+                    'severity': 'medium', 'message': 'Mention overall project scope in summary.',
+                    'suggestion': '',
+                },
+            ],
+            'patches': [
+                {
+                    'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase',
+                    'text': 'Planned a public workshop with librarians.',
+                },
+                {
+                    'document': 'letter', 'unit_id': 'u-letter-p1', 'kind': 'rephrase',
+                    'text': 'Mich reizt die Verbindung aus Workshops und Planung.',
+                },
+            ],
+        }
+        result = self.run_with(letter=de_letter, review=review_out)
+        self.assertTrue(result.letter['salutation']['text'].endswith(','))
+        self.assertEqual(
+            result.letter['paragraphs'][0]['text'],
+            'mich reizt die Verbindung aus Workshops und Planung.',
+        )
+        self.assertEqual(len(result.telemetry['applied_patches']), 2)
+        messages = [f['message'] for f in result.findings]
+        # Resolved non-high style/coverage findings on auto-patched units are dropped.
+        self.assertNotIn('Tighten wording for the workshop bullet.', messages)
+        self.assertNotIn('Make the opening punchier.', messages)
+        # High-severity and document-level findings remain visible.
+        self.assertIn('Double-check workshop audience.', messages)
+        self.assertIn('Mention overall project scope in summary.', messages)
+
     @patch.object(pipeline, 'SLEEP', lambda _: None)
     def test_cv_retries_overflow_without_dropping_bullets(self):
         self.inp.mode = 'fast'

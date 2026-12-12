@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.27'
+PIPELINE_VERSION = 'application-documents-v2.28'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -2025,7 +2025,8 @@ def _review(
 ) -> tuple[dict, list[Finding], list[dict], int]:
     reply = _ReviewEnvelope.model_validate(output)
     docs = docs.copy()
-    findings = []
+    review_findings = []
+    patch_findings = []
     applied = []
     touched = set()
     malformed = 0
@@ -2037,14 +2038,14 @@ def _review(
             review = _ReviewFinding.model_validate({'claim': '', 'replacement': '', **item})
             unit = unit_by_id(docs[review.document], review.unit_id) if review.unit_id is not None else None
             if review.unit_id is not None and unit is None:
-                findings.append(_finding(review.document, 'review_format', 'The review referred to an unknown unit.'))
+                review_findings.append(_finding(review.document, 'review_format', 'The review referred to an unknown unit.'))
                 continue
             claim = review.claim.strip()
             replacement = ' '.join(review.replacement.split())
             if (len(replacement) > MAX_UNIT_TEXT or not unit or unit.origin != 'ai'
                     or '\x00' in replacement or re.search(r'[\ud800-\udfff]', replacement)):
                 replacement = ''
-            findings.append(_finding(
+            review_findings.append(_finding(
                 review.document, f'review_{review.category}', _plain(review.message, 500),
                 unit_id=review.unit_id, severity=review.severity, suggestion=review.suggestion,
                 claim=claim if unit and claim in unit.text else '', replacement=replacement,
@@ -2062,8 +2063,11 @@ def _review(
         doc = docs[kind]
         unit = unit_by_id(doc, proposed.unit_id)
         if unit is None:
-            findings.append(_finding(kind, 'review_format', 'The review proposed a patch for an unknown unit.'))
+            patch_findings.append(_finding(kind, 'review_format', 'The review proposed a patch for an unknown unit.'))
             continue
+        if (isinstance(doc, LetterDocument) and doc.language == 'de'
+                and doc.paragraphs and unit.id == doc.paragraphs[0].id):
+            text = editorial.normalize_de_salutation_opening(doc.salutation.text, text)
         key = (kind, unit.id)
         if text == unit.text:
             continue
@@ -2077,15 +2081,20 @@ def _review(
                 applied.append({'document': kind, 'unit_id': unit.id, 'kind': proposed.kind})
                 continue
         code = 'review_coverage' if proposed.kind == 'content' else 'review_style'
-        findings.append(_finding(kind, code, 'Review suggested a manual wording change.',
-                                 unit_id=unit.id, suggestion=text, replacement=text if unit.origin == 'ai' else ''))
-    for finding in findings:
-        if finding.claim and (finding.document, finding.unit_id) in touched:
-            edited = unit_by_id(docs[finding.document], finding.unit_id)
-            if edited and finding.claim not in edited.text:
-                finding.replacement = ''
-                finding.claim = ''
-    return docs, findings, applied, malformed
+        patch_findings.append(_finding(kind, code, 'Review suggested a manual wording change.',
+                                       unit_id=unit.id, suggestion=text, replacement=text if unit.origin == 'ai' else ''))
+    kept_findings = []
+    for finding in review_findings:
+        if (finding.document, finding.unit_id) in touched:
+            if finding.severity != 'high' and finding.code in {'review_style', 'review_coverage'}:
+                continue
+            if finding.claim:
+                edited = unit_by_id(docs[finding.document], finding.unit_id)
+                if edited and finding.claim not in edited.text:
+                    finding.replacement = ''
+                    finding.claim = ''
+        kept_findings.append(finding)
+    return docs, kept_findings + patch_findings, applied, malformed
 
 
 def _valid_review_edit(
