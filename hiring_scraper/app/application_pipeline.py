@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.26'
+PIPELINE_VERSION = 'application-documents-v2.27'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -71,6 +71,10 @@ _EMAIL_SIGNOFF_RE = re.compile(
 )
 _EMAIL_PHONE_RE = re.compile(
     r'(?:\+\d[\d\s()/-]{6,}\d|(?:tel\.?|telefon|phone|mobil|handy)\s*:?\s*\+?\d[\d\s()/-]{5,}\d)',
+    re.I,
+)
+_PROFILE_CEFR_LEAK_RE = re.compile(
+    r'\b(?:[ABC][12]\s*[-–]?\s*(?:Niveau|Kurs|level|course)|(?:Deutsch|Englisch|Spanisch|Französisch|German|English|Spanish|French)(?:kenntnisse)?\s+(?:auf\s+)?[ABC][12]\b)',
     re.I,
 )
 
@@ -1173,6 +1177,14 @@ def _cv_prose_issues(doc: CvDocument, *, forbid_semicolons: bool = False) -> lis
                         'The German CV profile sentence stacks multiple items before a clause-final participle (clunky syntax / zeugma).',
                         unit_id=unit.id,
                     ))
+                if _PROFILE_CEFR_LEAK_RE.search(unit.text):
+                    issues.append(_ProseIssue(
+                        'cv_profile_language_level',
+                        f'Profile unit {idx} mentions a language level or course; leave language levels to the Languages/Education section and use the profile slot for a career or project achievement.',
+                        'review_style',
+                        'The CV profile includes a language level or course that belongs in the Languages section.',
+                        unit_id=unit.id,
+                    ))
         elif section.kind in ('experience', 'education'):
             for entry in section.entries:
                 phrases: set[tuple[str, ...]] = set()
@@ -1758,10 +1770,19 @@ def _letter_from_slots(
             'text': fit['text'],
             'sources': list(dict.fromkeys([*fit['sources'], 'job'])),
         })
+    extra_issues: list[_ProseIssue] = []
+    if len(groups) >= 2 and (len(examples) == 0 or len(paragraphs) < 3):
+        sample_slots = ', '.join(list(groups.keys())[:6])
+        extra_issues.append(_ProseIssue(
+            'letter_missing_examples',
+            f'Selected only {len(examples)} example slot(s) in `examples`; populate 2 distinct non-null slots inside the `examples` object (choose from: {sample_slots}) with priority 1 and 2, and keep `motivation` concise (2 to 4 sentences, without putting project examples inside `motivation`).',
+            'review_format',
+            'The cover letter did not include two distinct experience or project example paragraphs.',
+        ))
     try:
         letter = _letter_draft(
             {**reply, 'paragraphs': paragraphs, 'email_body': email_body},
-            inp, base, cv, sparse=len(groups) < 2,
+            inp, base, cv, sparse=len(groups) < 2, extra_issues=extra_issues,
         )
     except _InvalidResponse as error:
         if isinstance(error.candidate, LetterDocument):
@@ -1806,7 +1827,7 @@ def _clean_letter_subject_title(inp: PreparationInput, cv: CvDocument | None, ba
 
 def _letter_draft(
     output: dict, inp: PreparationInput, base: CvDocument, cv: CvDocument | None = None,
-    *, sparse: bool = False,
+    *, sparse: bool = False, extra_issues: list[_ProseIssue] | None = None,
 ) -> LetterDocument:
     reply = _LetterResponse.model_validate(output)
     if not reply.paragraphs:
@@ -1898,11 +1919,11 @@ def _letter_draft(
         signature=name,
         email_body=email_body_text,
     )
-    issues: list[_ProseIssue] = list(email_issues)
+    issues: list[_ProseIssue] = [*email_issues, *(extra_issues or ())]
     if not (1 if sparse else 3) <= len(reply.paragraphs) <= 4:
         issues.append(_ProseIssue(
             'letter_paragraph_count',
-            f'Returned {len(reply.paragraphs)} body paragraphs; return 4–5 paragraphs total: 3–4 body paragraphs and the final closing sentence.',
+            f'Returned {len(reply.paragraphs)} body paragraphs; return 3 to 4 body paragraphs total (`motivation` + 2 distinct non-null slots in `examples` + `fit` when evidenced) plus the closing sentence.',
             'review_format',
             'The letter body should contain 3 to 4 paragraphs plus a closing sentence.',
         ))
@@ -2098,6 +2119,8 @@ def _valid_review_edit(
         'cv_third_person',
         'cv_de_compound_hyphen',
         'cv_de_awkward_verb',
+        'cv_de_clunky_profile_sentence',
+        'cv_profile_language_level',
         'cv_repeated_opening_verb',
     })
     old_cv_style = {(issue.code, issue.unit_id) for issue in old_cv_all if issue.code in _cv_no_regress}

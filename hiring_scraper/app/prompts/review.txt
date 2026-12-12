@@ -161,6 +161,10 @@ ATS audit and recruiter scan review (CV)
   findings and patches schema only.
 
 Patches (`origin == "ai"` units ONLY — never patch kept `origin == "source"` bullets or skills)
+- ALWAYS emit a `patches` entry with `kind: "rephrase"` (instead of only an advisory `findings`
+  replacement) whenever an AI-origin unit has a safe wording or punctuation fix that preserves its
+  facts and citations — especially forbidden punctuation (such as `;`, `—`, `–`, or ` - ` in cover
+  letters), clunky German syntax, language-level leaks in CV profiles, or a dry Paragraph 1 opening.
 - `rephrase`: same facts and citations, clearer or more idiomatic wording. Applies to AI-origin
   headlines, profile units, experience/education bullets, and cover-letter paragraphs. Keep each CV
   profile unit's existing sentence count and paragraph length (it may contain several summary

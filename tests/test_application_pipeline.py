@@ -2606,3 +2606,58 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertIn('Wikipedia', letter_prompt)
         self.assertIn('role-family', letter_prompt)
         self.assertIn('role-family ATS', review_prompt)
+        self.assertIn('Präteritum to Nominalstil', cv_prompt)
+        self.assertIn('NEVER leave all `examples` slots `null`', letter_prompt)
+        self.assertIn('ALWAYS emit a `patches` entry', review_prompt)
+
+    def test_letter_missing_examples_reports_available_slots_and_profile_flags_cefr_leak(self):
+        base_data = deepcopy(inputs().base_cv)
+        base_data['language'] = 'de'
+        base_data['sections'][0]['units'] = [{
+            'id': 'u-ai-profile-1',
+            'text': 'Ingenieurin für Innovation. Deutschkenntnisse auf B2-Niveau, C1-Kurs laufend.',
+            'origin': 'ai',
+            'sources': ['cv:work-1:b1'],
+        }]
+        doc = CvDocument.model_validate(base_data)
+        codes = [issue.code for issue in pipeline._cv_prose_issues(doc)]
+        self.assertIn('cv_profile_language_level', codes)
+        self.assertNotIn('cv_profile_language_level', pipeline._BLOCKING_PROSE_CODES)
+
+        # When 2+ example groups exist and the model leaves all `examples` slots null,
+        # _letter_from_slots emits an explicit `letter_missing_examples` retry error naming the slots.
+        inp_two = inputs()
+        inp_two.base_cv['sections'][1]['entries'].append({
+            'id': 'work-2',
+            'kind': 'work',
+            'locked': {
+                'company': 'Second Co',
+                'title': 'Analyst',
+                'location': 'Berlin',
+                'start': '2021-01',
+                'end': '2022-06',
+                'current': False,
+            },
+            'units': [{'id': 'u-work-2-b1', 'text': 'Built analytics dashboards for product teams.'}],
+        })
+        base_two = CvDocument.model_validate(inp_two.base_cv)
+        evidence_two = pipeline.build_evidence(base_two, inp_two.profile)
+        groups, letter_response = pipeline._letter_contract(base_two, evidence_two)
+        self.assertGreaterEqual(len(groups), 2)
+        all_null_examples = {slot: None for slot in groups}
+        bad_output = {
+            'subject': {'text': 'Application for Role'},
+            'contact_name': '',
+            'motivation': {'text': 'A strong motivation opening without examples.', 'sources': ['cv:work-1:b1', 'job']},
+            'examples': all_null_examples,
+            'fit': {'text': 'Authorized to work in Germany with English C2.', 'sources': ['cv:work-1:b1', 'job']},
+            'closing': {'text': 'I look forward to speaking with you.'},
+            'email_body': {
+                'paragraphs': ['I am interested in this role.', 'CV and cover letter are attached.'],
+                'sources': ['cv:work-1:b1', 'job'],
+            },
+        }
+        with self.assertRaises(pipeline._InvalidResponse) as ctx:
+            pipeline._letter_from_slots(bad_output, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+        self.assertIn('letter_missing_examples', ctx.exception.codes)
+        self.assertIn('populate 2 distinct non-null slots inside the `examples` object', str(ctx.exception))
