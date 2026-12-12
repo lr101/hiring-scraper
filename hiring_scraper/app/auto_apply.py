@@ -31,6 +31,7 @@ import socket
 import ssl
 import threading
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 import uuid
 
 from fastapi import HTTPException
@@ -48,7 +49,7 @@ from hiring_scraper.app import (
 )
 from hiring_scraper.app.application_deduplication import index_vacancy_identities
 from hiring_scraper.app.applications import canonical_application_states_for_jobs
-from hiring_scraper.app.board_scope import expiry, vacancy_keys
+from hiring_scraper.app.board_scope import canonical_vacancy_url, expiry, vacancy_keys
 from hiring_scraper.app.database import SessionLocal, dialect_insert
 from hiring_scraper.app.job_search import profile_match_index_stale
 from hiring_scraper.app.match_compute import current_score_version
@@ -658,15 +659,78 @@ def _sheet_role_blocks(session: Session, job: Job, job_ids: set[int], c_keys: tu
     return session.scalar(select(ExternalApplication.id).where(or_(*conditions)).limit(1)) is not None
 
 
+_GENERIC_APPLY_SEGMENTS = frozenset({'apply', 'bewerben', 'bewerbung', 'application', 'form'})
+
+
+def _dedicated_vacancy_url(url: str | None) -> str | None:
+    """Normalized host/path/query/fragment for a dedicated posting page, ignoring generic hubs."""
+    canon = canonical_vacancy_url(url)
+    if not canon:
+        return None
+    normalized = normalize_url(canon)
+    if not normalized:
+        return None
+    parsed = urlsplit(normalized)
+    last = parsed.path.rstrip('/').rsplit('/', 1)[-1].casefold()
+    if last in _GENERIC_APPLY_SEGMENTS and not parsed.query and not parsed.fragment:
+        return None
+    host = (parsed.hostname or '').removeprefix('www.')
+    netloc = f'{host}:{parsed.port}' if parsed.port is not None else host
+    query = f'?{parsed.query}' if parsed.query else ''
+    fragment = f'#{parsed.fragment}' if parsed.fragment else ''
+    return f'{netloc}{parsed.path}{query}{fragment}'
+
+
+def _job_dedicated_urls(job: Job) -> set[str]:
+    apply_url = (job.raw_metadata or {}).get('apply_url')
+    return {u for u in (_dedicated_vacancy_url(job.url), _dedicated_vacancy_url(apply_url)) if u}
+
+
+def _digest_role_keys(job: Job) -> set[str]:
+    """Role identity keys for deduplicating digest entries across feeds and vacancy groups."""
+    keys = {f'url:{url}' for url in _job_dedicated_urls(job)}
+    title_key = normalize_title(job.title)
+    if title_key:
+        for c_key in job_company_keys(job):
+            keys.add(f'role:{c_key}\0{title_key}')
+    return keys
+
+
+def _same_role_as_job(other_job: Job, c_keys: tuple[str, ...], title_key: str, job_urls: set[str]) -> bool:
+    """True when ``other_job`` is the same role by dedicated URL or normalized company + title."""
+    if job_urls and (_job_dedicated_urls(other_job) & job_urls):
+        return True
+    if not c_keys or not title_key:
+        return False
+    other_title = normalize_title(other_job.title)
+    if not other_title or other_title != title_key:
+        return False
+    return bool(set(c_keys).intersection(job_company_keys(other_job)))
+
+
+def _ledger_row_blocks_vacancy(mode: str):
+    """Existing ledger row predicate that blocks planning, preparing, or sending in ``mode``."""
+    reconsiderable = and_(
+        AutoApplication.state == 'skipped',
+        AutoApplication.send_attempted.is_(False),
+        AutoApplication.reason.is_distinct_from(USER_SKIPPED),
+    )
+    return or_(
+        and_(AutoApplication.state == 'skipped', AutoApplication.reason == USER_SKIPPED),
+        and_(or_(AutoApplication.mode == 'live', AutoApplication.mode == mode), not_(reconsiderable)),
+    )
+
+
 def _company_blocker(session: Session, profile_id: int, c_keys: tuple[str, ...], mode: str,
-                     own_id: int | None) -> str | None:
+                     own_id: int | None, *, active_apps: list[JobApplication] | None = None) -> str | None:
     key_set = set(c_keys)
-    active_apps = session.scalars(
-        select(JobApplication)
-        .where(JobApplication.profile_id == profile_id, JobApplication.status.in_(ACTIVE_RADIUS_STATUSES))
-        .options(joinedload(JobApplication.job).joinedload(Job.employer_company),
-                 joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company))
-    ).unique().all()
+    if active_apps is None:
+        active_apps = session.scalars(
+            select(JobApplication)
+            .where(JobApplication.profile_id == profile_id, JobApplication.status.in_(ACTIVE_RADIUS_STATUSES))
+            .options(joinedload(JobApplication.job).joinedload(Job.employer_company),
+                     joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company))
+        ).unique().all()
     if any(app.job is not None and key_set.intersection(job_company_keys(app.job)) for app in active_apps):
         return 'company_active_radius'
     if session.scalar(select(ExternalApplication.id).where(
@@ -745,34 +809,83 @@ def check_eligibility(
     if own_row is not None:
         all_keys.add(own_row.vacancy_key)
     own_id = own_row.id if own_row is not None else None
-    if session.scalar(select(JobApplication.id).where(
-        JobApplication.profile_id == profile.id,
-        JobApplication.job_id.in_(sorted(job_ids)),
-        JobApplication.status != 'new',
-    ).limit(1)) is not None:
+    c_keys = tuple(job_company_keys(job))
+    title_key = normalize_title(job.title)
+    job_urls = _job_dedicated_urls(job)
+
+    tracked_apps = session.scalars(
+        select(JobApplication)
+        .where(JobApplication.profile_id == profile.id, JobApplication.status != 'new')
+        .options(
+            joinedload(JobApplication.job).joinedload(Job.employer_company),
+            joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
+        )
+    ).unique().all()
+    if any(app.job_id in job_ids or (app.job is not None and _same_role_as_job(app.job, c_keys, title_key, job_urls))
+           for app in tracked_apps):
         return Eligibility(False, 'already_tracked')
+
     receipts = select(AutoApplySendReceipt.job_id).where(AutoApplySendReceipt.job_id.in_(sorted(job_ids)))
     if own_row is not None and own_row.claim_token:
         receipts = receipts.where(AutoApplySendReceipt.claim_token.is_distinct_from(own_row.claim_token))
     if session.scalar(receipts.limit(1)) is not None:
         return Eligibility(False, 'already_sent')
+    if (c_keys and title_key) or job_urls:
+        receipt_jobs_stmt = (
+            select(Job)
+            .join(AutoApplySendReceipt, AutoApplySendReceipt.job_id == Job.id)
+            .options(joinedload(Job.employer_company), joinedload(Job.feed).joinedload(JobFeed.company))
+        )
+        if own_row is not None and own_row.claim_token:
+            receipt_jobs_stmt = receipt_jobs_stmt.where(
+                AutoApplySendReceipt.claim_token.is_distinct_from(own_row.claim_token))
+        if any(_same_role_as_job(receipt_job, c_keys, title_key, job_urls)
+               for receipt_job in session.scalars(receipt_jobs_stmt).unique().all()):
+            return Eligibility(False, 'already_sent')
+
+    blocking_ledger = _ledger_row_blocks_vacancy(mode)
     same_vacancy = or_(AutoApplication.vacancy_key.in_(sorted(all_keys)), AutoApplication.job_id.in_(sorted(job_ids)))
     if session.scalar(select(AutoApplication.id).where(
         AutoApplication.profile_id == profile.id,
         AutoApplication.id != (own_id or 0),
         same_vacancy,
-        or_(
-            and_(AutoApplication.mode == 'live', or_(AutoApplication.state != 'skipped',
-                                                     AutoApplication.send_attempted.is_(True))),
-            and_(AutoApplication.mode == mode, AutoApplication.state.notin_(('skipped', 'dry_run_done'))),
-        ),
+        blocking_ledger,
     ).limit(1)) is not None:
         return Eligibility(False, 'already_in_ledger')
+    if c_keys and (title_key or job_urls):
+        same_company_rows = session.scalars(
+            select(AutoApplication)
+            .where(
+                AutoApplication.profile_id == profile.id,
+                AutoApplication.id != (own_id or 0),
+                AutoApplication.company_keys.overlap(list(c_keys)),
+                blocking_ledger,
+            )
+            .options(
+                joinedload(AutoApplication.job).joinedload(Job.employer_company),
+                joinedload(AutoApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
+            )
+        ).unique().all()
+        if any(
+            (other.job is not None and _same_role_as_job(other.job, c_keys, title_key, job_urls))
+            or (other.channel == 'form' and job_urls and _dedicated_vacancy_url(other.target) in job_urls)
+            for other in same_company_rows
+        ):
+            return Eligibility(False, 'already_in_ledger')
+    if job_urls:
+        for target in session.scalars(select(AutoApplication.target).where(
+            AutoApplication.profile_id == profile.id,
+            AutoApplication.id != (own_id or 0),
+            AutoApplication.channel == 'form',
+            blocking_ledger,
+        )):
+            if _dedicated_vacancy_url(target) in job_urls:
+                return Eligibility(False, 'already_in_ledger')
 
-    c_keys = tuple(job_company_keys(job))
     if _sheet_role_blocks(session, job, job_ids, c_keys):
         return Eligibility(False, 'in_sheet')
-    if c_keys and (reason := _company_blocker(session, profile.id, c_keys, mode, own_id)):
+    active_apps = [app for app in tracked_apps if app.status in ACTIVE_RADIUS_STATUSES]
+    if c_keys and (reason := _company_blocker(session, profile.id, c_keys, mode, own_id, active_apps=active_apps)):
         return Eligibility(False, reason)
 
     resolved = resolve_channel(job, settings, smtp_configured=mode != 'live' or smtp_config() is not None)
@@ -1982,12 +2095,36 @@ def build_form_ready_notification_email(*, from_address: str, to_address: str, i
     return msg
 
 
-def _already_applied(session: Session, profile_id: int, job_ids: set[int]) -> bool:
+def _already_applied(session: Session, profile_id: int, job_ids: set[int], *, job: Job | None = None) -> bool:
     ids = sorted(job_ids)
-    return (session.scalar(select(JobApplication.id).where(
+    if (session.scalar(select(JobApplication.id).where(
         JobApplication.profile_id == profile_id, JobApplication.job_id.in_(ids), JobApplication.status != 'new',
     ).limit(1)) is not None or session.scalar(select(AutoApplySendReceipt.job_id).where(
-        AutoApplySendReceipt.job_id.in_(ids)).limit(1)) is not None)
+        AutoApplySendReceipt.job_id.in_(ids)).limit(1)) is not None):
+        return True
+    if job is None:
+        return False
+    c_keys = tuple(job_company_keys(job))
+    title_key = normalize_title(job.title)
+    job_urls = _job_dedicated_urls(job)
+    if not ((c_keys and title_key) or job_urls):
+        return False
+    tracked_apps = session.scalars(
+        select(JobApplication)
+        .where(JobApplication.profile_id == profile_id, JobApplication.status != 'new')
+        .options(
+            joinedload(JobApplication.job).joinedload(Job.employer_company),
+            joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
+        )
+    ).unique().all()
+    if any(app.job is not None and _same_role_as_job(app.job, c_keys, title_key, job_urls) for app in tracked_apps):
+        return True
+    receipt_jobs = session.scalars(
+        select(Job)
+        .join(AutoApplySendReceipt, AutoApplySendReceipt.job_id == Job.id)
+        .options(joinedload(Job.employer_company), joinedload(Job.feed).joinedload(JobFeed.company))
+    ).unique().all()
+    return any(_same_role_as_job(receipt_job, c_keys, title_key, job_urls) for receipt_job in receipt_jobs)
 
 
 def _digest_reason(reason: str | None) -> str:
@@ -2101,6 +2238,7 @@ def _high_match_digest_candidates(
     now: datetime,
     *,
     exclude_job_ids: set[int],
+    exclude_role_keys: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], set[int], datetime | None]:
     """Top active, unnotified high-match jobs (>= manual_score) left for the applicant."""
     notified = select(AutoApplyNotifiedJob.job_id).where(AutoApplyNotifiedJob.job_id == ProfileJobMatch.job_id).exists()
@@ -2129,6 +2267,7 @@ def _high_match_digest_candidates(
     )
     items: list[dict[str, Any]] = []
     seen_jobs: set[int] = set(exclude_job_ids)
+    seen_roles: set[str] = set(exclude_role_keys or ())
     notified_ids: set[int] = set()
     oldest_at: datetime | None = None
     for job, score in session.execute(stmt).unique().all():
@@ -2139,11 +2278,14 @@ def _high_match_digest_candidates(
         if is_linkedin_url(job.url) or is_linkedin_url((job.raw_metadata or {}).get('apply_url')):
             continue
         job_ids = vacancy_scope(session, job)[1]
-        if (not job_ids or seen_jobs & job_ids or _already_applied(session, profile_id, job_ids)
+        role_keys = _digest_role_keys(job)
+        if (not job_ids or seen_jobs & job_ids or (role_keys and seen_roles & role_keys)
+                or _already_applied(session, profile_id, job_ids, job=job)
                 or session.scalar(select(AutoApplyNotifiedJob.job_id).where(
                     AutoApplyNotifiedJob.job_id.in_(sorted(job_ids))).limit(1)) is not None):
             continue
         seen_jobs |= job_ids
+        seen_roles |= role_keys
         notified_ids |= job_ids
         ts = job.first_seen_at
         if ts is not None and (oldest_at is None or ts < oldest_at):
@@ -2208,14 +2350,17 @@ def send_update_digest_once(
         seen_form_ready_jobs: set[int] = set()
         seen_section_vacancies: set[tuple[str, str]] = set()
         ledger_job_ids: set[int] = set()
+        ledger_role_keys: set[str] = set()
         oldest_pending: datetime | None = None
 
         for row in rows:
             job = _load_job(session, row.job_id)
-            job_ids = vacancy_scope(session, job)[1] if job is not None else set()
+            canonical_key, job_ids, _ = vacancy_scope(session, job) if job is not None else (row.vacancy_key, set(), set())
             ledger_job_ids |= job_ids
+            if job is not None:
+                ledger_role_keys |= _digest_role_keys(job)
             if row.state == 'needs_manual' and row.reason == FORM_READY:
-                if (not job_ids or seen_form_ready_jobs & job_ids or _already_applied(session, row.profile_id, job_ids)
+                if (not job_ids or seen_form_ready_jobs & job_ids or _already_applied(session, row.profile_id, job_ids, job=job)
                         or session.scalar(select(AutoApplyNotifiedJob.job_id).where(
                             AutoApplyNotifiedJob.job_id.in_(sorted(job_ids))).limit(1)) is not None):
                     row.notified_at, row.notify_skipped = claimed_at, True
@@ -2223,11 +2368,13 @@ def send_update_digest_once(
                 seen_form_ready_jobs |= job_ids
                 notified_job_ids |= job_ids
 
-            section_key = (row.state, row.vacancy_key)
-            if section_key in seen_section_vacancies:
+            section_keys = {(row.state, row.vacancy_key), (row.state, canonical_key)}
+            if job is not None:
+                section_keys.update((row.state, key) for key in _digest_role_keys(job))
+            if section_keys & seen_section_vacancies:
                 row.notified_at, row.notify_skipped = claimed_at, True
                 continue
-            seen_section_vacancies.add(section_key)
+            seen_section_vacancies |= section_keys
 
             score = row.planned_score
             if score is None and job is not None:
@@ -2264,7 +2411,8 @@ def send_update_digest_once(
         high_match_job_ids: set[int] = set()
         if profile is not None:
             high_matches, high_match_job_ids, oldest_high = _high_match_digest_candidates(
-                session, profile.id, settings, claimed_at, exclude_job_ids=ledger_job_ids,
+                session, profile.id, settings, claimed_at,
+                exclude_job_ids=ledger_job_ids, exclude_role_keys=ledger_role_keys,
             )
             if oldest_high is not None and (oldest_pending is None or oldest_high < oldest_pending):
                 oldest_pending = oldest_high
@@ -2380,13 +2528,10 @@ def reconcile_sending_once(*, session_factory=None) -> int:
 def _planner_candidates(session: Session, profile_id: int, settings: AutoApplySettings, mode: str,
                         cursor: tuple[int, int] | None) -> list[tuple[Job, int]]:
     """Score-band candidates after ``cursor`` (score desc, job id desc) without a blocking ledger row."""
-    reconsiderable = and_(AutoApplication.state == 'skipped', AutoApplication.send_attempted.is_(False),
-                          AutoApplication.reason.is_distinct_from(USER_SKIPPED))
     blocking = select(AutoApplication.id).where(
         AutoApplication.profile_id == profile_id,
         AutoApplication.job_id == ProfileJobMatch.job_id,
-        or_(AutoApplication.mode == 'live', AutoApplication.mode == mode),
-        not_(reconsiderable),
+        _ledger_row_blocks_vacancy(mode),
     ).exists()
     tracked = select(JobApplication.id).where(
         JobApplication.profile_id == profile_id, JobApplication.job_id == ProfileJobMatch.job_id,

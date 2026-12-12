@@ -259,6 +259,19 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(auto_apply.resolve_channel(_job(email_text), settings, smtp_configured=False).reason,
                          'smtp_not_configured')
 
+    def test_dedicated_vacancy_url_ignores_generic_hubs_and_normalizes_tracking(self):
+        self.assertIsNone(auto_apply._dedicated_vacancy_url('https://kestrel-werke.de/apply'))
+        self.assertIsNone(auto_apply._dedicated_vacancy_url('https://kestrel-werke.de/careers'))
+        self.assertIsNone(auto_apply._dedicated_vacancy_url('jobs@kestrel-werke.de'))
+        self.assertEqual(
+            auto_apply._dedicated_vacancy_url('https://www.fraunhofer.de/job/Aachen-Thesis/12345/?utm_source=x'),
+            auto_apply._dedicated_vacancy_url('http://fraunhofer.de/job/Aachen-Thesis/12345'),
+        )
+        self.assertNotEqual(
+            auto_apply._dedicated_vacancy_url('https://example.org/jobs/123?ref=one'),
+            auto_apply._dedicated_vacancy_url('https://example.org/jobs/123?ref=two'),
+        )
+
     def test_live_gate_needs_the_env_switch(self):
         with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_LIVE': ''}):
             self.assertFalse(auto_apply.live_mode_allowed())
@@ -1126,6 +1139,127 @@ class EligibilityTests(AutoApplyPostgresTestCase):
                 session.add(AutoApplication(profile_id=self.profile_id, job_id=job_id, vacancy_key=self._rows()[0].vacancy_key,
                                             channel='email', target='x@once-werke.de', mode='live', state='queued'))
 
+    def test_user_skipped_blocks_same_vacancy_group_and_live_mode(self):
+        title = 'Thesis: AI-based local quality prediction for laser powder bed fusion'
+        first = self._add_job(
+            'fr-1', company='Fraunhofer-Gesellschaft', title=title,
+            url='https://jobs.fraunhofer.de/job/Aachen-Thesis-AI/12345/?utm_source=a',
+        )
+        second = self._add_job(
+            'fr-2', company='Fraunhofer-Gesellschaft', title=title,
+            url='https://jobs.fraunhofer.de/job/Aachen-Thesis-AI/12345/?utm_source=b',
+        )
+        other_role = self._add_job(
+            'fr-other', company='Fraunhofer-Gesellschaft', title='Senior Python Engineer (m/w/d)',
+            url='https://jobs.fraunhofer.de/job/Aachen-Python/99999/',
+        )
+        self._settings(enabled=True, mode='dry_run')
+        with self.factory.begin() as session:
+            session.get(Job, other_role).is_active = False
+        with patch.dict(os.environ, GATE_OFF_ENV):
+            self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 1)
+        (row,) = self._rows()
+        with self.factory.begin() as session:
+            db_row = session.get(AutoApplication, row.id)
+            db_row.state, db_row.reason = 'needs_manual', auto_apply.FORM_READY
+        with self.factory.begin() as session:
+            auto_apply.resolve_auto_application(session, row.id, resolution='skipped')
+        with patch.dict(os.environ, GATE_OFF_ENV):
+            self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 0)
+        self.assertEqual(len(self._rows()), 1)
+        with patch.dict(os.environ, LIVE_ENV):
+            self.assertEqual(self._check(first, mode='dry_run').reason, 'already_in_ledger')
+            self.assertEqual(self._check(second, mode='dry_run').reason, 'already_in_ledger')
+            self.assertEqual(self._check(first, mode='live').reason, 'already_in_ledger')
+            self.assertEqual(self._check(second, mode='live').reason, 'already_in_ledger')
+            with self.factory.begin() as session:
+                session.get(Job, other_role).is_active = True
+            self.assertTrue(self._check(other_role, mode='dry_run').eligible)
+            self.assertTrue(self._check(other_role, mode='live').eligible)
+            # Rearming (confirm_not_sent=True) still allows re-planning.
+            with self.factory.begin() as session:
+                db_row = session.get(AutoApplication, row.id)
+                db_row.state, db_row.reason, db_row.send_attempted = 'skipped', 'rearmed', False
+            self.assertTrue(self._check(first, mode='dry_run').eligible)
+            self.assertTrue(self._check(second, mode='dry_run').eligible)
+
+    def test_dry_run_done_blocks_duplicate_dry_run_but_allows_live(self):
+        first = self._add_job(
+            'acme-1', company='Acme Robotics GmbH', title='Robotics Engineer',
+            url='https://acme.example/jobs/900?utm_source=x',
+        )
+        second = self._add_job(
+            'acme-2', company='Acme Robotics GmbH', title='Robotics Engineer',
+            url='https://acme.example/jobs/900?utm_source=y',
+        )
+        self._settings(enabled=True, mode='dry_run')
+        with patch.dict(os.environ, GATE_OFF_ENV):
+            self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 1)
+            (row,) = self._rows()
+            with self.factory.begin() as session:
+                session.get(AutoApplication, row.id).state = 'dry_run_done'
+            self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 0)
+        self.assertEqual(len(self._rows()), 1)
+        with patch.dict(os.environ, LIVE_ENV):
+            self.assertEqual(self._check(first, mode='dry_run').reason, 'already_in_ledger')
+            self.assertEqual(self._check(second, mode='dry_run').reason, 'already_in_ledger')
+            self.assertTrue(self._check(first, mode='live').eligible)
+            self.assertTrue(self._check(second, mode='live').eligible)
+
+    def test_cross_source_duplicate_blocked_by_company_title_and_dedicated_url(self):
+        title = 'Thesis: AI-based local quality prediction for laser powder bed fusion'
+        direct = self._add_job(
+            'fr-direct', company='Fraunhofer-Gesellschaft', title=title,
+            url='https://jobs.fraunhofer.de/job/Aachen-Thesis-AI/12345/',
+        )
+        board = self._add_job(
+            'fr-board', company='Fraunhofer-Gesellschaft e.V.', title=f'{title} (m/w/d)',
+            url='https://www.arbeitsagentur.de/jobsuche/jobdetail/99999',
+        )
+        by_apply_url = self._add_job(
+            'fr-ipt', company='Fraunhofer IPT', title='Masterarbeit Laser Powder Bed Fusion',
+            url='https://www.jobwoche.de/stelle/888',
+        )
+        with self.factory.begin() as session:
+            session.get(Job, by_apply_url).raw_metadata = {
+                'apply_url': 'https://jobs.fraunhofer.de/job/Aachen-Thesis-AI/12345/',
+            }
+            session.add(AutoApplication(
+                profile_id=self.profile_id, job_id=direct, vacancy_key=f'job:{direct}',
+                company_keys=auto_apply.job_company_keys(auto_apply._load_job(session, direct)),
+                channel='form', target='https://jobs.fraunhofer.de/job/Aachen-Thesis-AI/12345/',
+                mode='dry_run', state='skipped', reason=auto_apply.USER_SKIPPED,
+            ))
+        with patch.dict(os.environ, LIVE_ENV):
+            self.assertEqual(self._check(board, mode='dry_run').reason, 'already_in_ledger')
+            self.assertEqual(self._check(board, mode='live').reason, 'already_in_ledger')
+            self.assertEqual(self._check(by_apply_url, mode='dry_run').reason, 'already_in_ledger')
+            self.assertEqual(self._check(by_apply_url, mode='live').reason, 'already_in_ledger')
+
+        tracked_a = self._add_job('beta-a', company='Beta Corp GmbH', title='Data Scientist (m/w/d)',
+                                  url='https://beta.example/jobs/1')
+        tracked_b = self._add_job('beta-b', company='Beta Corp', title='Data Scientist (f/m/d)',
+                                  url='https://board.example/jobs/99')
+        tracked_other = self._add_job('beta-c', company='Beta Corp', title='Frontend Engineer',
+                                      url='https://beta.example/jobs/2')
+        with self.factory.begin() as session:
+            session.add(JobApplication(profile_id=self.profile_id, job_id=tracked_a, status='rejected', auto_created=False))
+        with patch.dict(os.environ, LIVE_ENV):
+            self.assertEqual(self._check(tracked_b, mode='live').reason, 'already_tracked')
+            self.assertTrue(self._check(tracked_other, mode='live').eligible)
+
+        receipt_a = self._add_job('gamma-a', company='Gamma Labs', title='ML Engineer',
+                                  url='https://gamma.example/jobs/1')
+        receipt_b = self._add_job('gamma-b', company='Gamma Labs GmbH', title='ML Engineer (w/m/d)',
+                                  url='https://board.example/jobs/77')
+        receipt_other = self._add_job('gamma-c', company='Gamma Labs', title='DevOps Engineer',
+                                      url='https://gamma.example/jobs/2')
+        with self.factory.begin() as session:
+            session.add(AutoApplySendReceipt(job_id=receipt_a, claim_token=None, auto_application_id=None, created_at=utcnow()))
+        with patch.dict(os.environ, LIVE_ENV):
+            self.assertEqual(self._check(receipt_b, mode='live').reason, 'already_sent')
+            self.assertTrue(self._check(receipt_other, mode='live').eligible)
+
 
 class PreparationTests(AutoApplyPostgresTestCase):
     def test_pdf_backoff_checks_do_not_starve_due_preparations(self):
@@ -1650,6 +1784,39 @@ class ReminderTests(AutoApplyPostgresTestCase):
         self.assertEqual(len(next_batch.messages), 1)
         with self.factory() as session:
             self.assertIsNotNone(session.get(AutoApplyNotifiedJob, third_job))
+
+    def test_digest_deduplicates_cross_source_roles_across_sections(self):
+        self._settings(enabled=True)
+        ledger_job = self._add_job(
+            'dig-ledger', company='Fraunhofer-Gesellschaft', title='AI Quality Prediction Thesis',
+            url='https://jobs.fraunhofer.de/job/Aachen/12345/', score=75,
+        )
+        dup_high = self._add_job(
+            'dig-high-dup', company='Fraunhofer-Gesellschaft e.V.', title='AI Quality Prediction Thesis (m/w/d)',
+            url='https://www.arbeitsagentur.de/jobsuche/jobdetail/12345', score=92,
+        )
+        tracked_a = self._add_job(
+            'dig-tr-a', company='Nova Labs GmbH', title='ML Engineer', url='https://nova.example/jobs/1', score=91,
+        )
+        tracked_b = self._add_job(
+            'dig-tr-b', company='Nova Labs', title='ML Engineer (w/m/d)', url='https://board.example/jobs/9', score=91,
+        )
+        with self.factory.begin() as session:
+            session.add(AutoApplication(
+                profile_id=self.profile_id, job_id=ledger_job, vacancy_key=f'job:{ledger_job}',
+                company_keys=['fraunhofer gesellschaft'], channel='form',
+                target='https://jobs.fraunhofer.de/job/Aachen/12345/', mode='dry_run',
+                state='needs_manual', reason=auto_apply.FORM_READY,
+            ))
+            session.add(JobApplication(profile_id=self.profile_id, job_id=tracked_a, status='waiting_for_reply',
+                                       auto_created=False))
+        smtp = FakeSmtp()
+        with patch.dict(os.environ, self.NOTIFY_ENV):
+            result = auto_apply.send_update_digest_once(
+                session_factory=self.factory, smtp_connect=smtp, respect_interval=False,
+            )
+        self.assertEqual(result['needs_attention'], 1)
+        self.assertEqual(result['high_matches'], 0, (result, dup_high, tracked_b))
 
 
 class SheetImportTests(AutoApplyPostgresTestCase):
