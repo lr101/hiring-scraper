@@ -63,7 +63,6 @@ DATASETS = {"public": public_dataset, "private": private_dataset}
 DEFAULT_DATASET = "public"
 
 HARD_HIDE_TAGS: tuple[str, ...] = (
-    "hard_hide_cefr",
     "hard_hide_excluded_term",
     "hard_hide_declined_onsite",
     "hard_hide_work_permit",

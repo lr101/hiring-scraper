@@ -420,11 +420,11 @@ class TestEvalDatasetIntegrity(unittest.TestCase):
         self.assertGreaterEqual(de_ratio, 0.40, f"German share too low: {de_ratio:.2%}")
         self.assertLessEqual(de_ratio, 0.60, f"German share too high: {de_ratio:.2%}")
 
-        # Language hard-hide category present with >= 3 cases
+        # Soft CEFR language gap category present with >= 3 cases
         self.assertGreaterEqual(
-            all_tags["hard_hide_cefr"],
+            all_tags["soft_cefr_gap"],
             MIN_HARD_HIDE_GATE_CASES,
-            "Expected at least 3 hard_hide_cefr cases",
+            "Expected at least 3 soft_cefr_gap cases",
         )
 
 

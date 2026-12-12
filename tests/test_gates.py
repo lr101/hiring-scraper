@@ -169,34 +169,51 @@ class TestGatesHardGates(unittest.TestCase):
             self.assertTrue(cond['profile_source'].strip(), 'Hard fail must cite profile_source')
             self.assertTrue(cond['profile_quote'].strip(), 'Hard fail must cite profile_quote')
 
-    def test_hard_gate_cefr_minimum_and_localized_profile_keys(self) -> None:
+    def _assert_soft_language_gap(self, res: dict, *, expected_required: str | None = None) -> None:
+        self.assertTrue(res['eligible'], 'Language shortfall must deduct points, never hard-hide')
+        self.assertEqual(res['gates']['language']['status'], 'unknown')
+        self.assertTrue(res['language_review'])
+        self.assertFalse(res['conflicts'])
+        gap_conds = [
+            c for c in res['prerequisite_conditions']
+            if c['status'] == 'unknown' and c['gate'] == 'language' and c['kind'] == 'language_cefr'
+        ]
+        self.assertTrue(gap_conds, 'Missing language_cefr prerequisite condition')
+        for cond in gap_conds:
+            self.assertTrue(cond['job_quote'].strip(), 'Language gap must cite job_quote')
+            self.assertTrue(cond['profile_source'].strip(), 'Language gap must cite profile_source')
+            self.assertTrue(cond['profile_quote'].strip(), 'Language gap must cite profile_quote')
+        if expected_required is not None:
+            self.assertTrue(any(expected_required in c['detail'] for c in gap_conds))
+
+    def test_soft_language_gap_cefr_minimum_and_localized_profile_keys(self) -> None:
         profile = _base_profile(language_levels={'Deutsch': 'B2', 'Englisch': 'C1'})
         job = _strong_po_job(
             description=_strong_po_job()['description'] + '\n- Sehr gute Deutschkenntnisse (mindestens C1) erforderlich.\n'
         )
         res = match_job_v2(job, profile)
-        self._assert_cited_hard_fail(res, 'language')
+        self._assert_soft_language_gap(res, expected_required='C1')
 
-    def test_hard_gate_shared_parenthetical_cefr_floor(self) -> None:
+    def test_soft_language_gap_shared_parenthetical_cefr_floor(self) -> None:
         profile = _base_profile(language_levels={'German': 'B2', 'English': 'C1'})
         job = _strong_po_job(
             description='Requirements:\n- Deutsch und Englisch (C1) zwingend erforderlich.\n'
         )
         res = match_job_v2(job, profile)
-        self._assert_cited_hard_fail(res, 'language')
+        self._assert_soft_language_gap(res, expected_required='C1')
 
-    def test_hard_gate_mandatory_native_and_native_level(self) -> None:
+    def test_soft_language_gap_mandatory_native_and_native_level(self) -> None:
         profile_c1 = _base_profile(language_levels={'German': 'C1', 'English': 'C1'})
         job_native_level = _strong_po_job(
             description='Requirements:\n- Native-level German required.\n'
         )
-        self._assert_cited_hard_fail(match_job_v2(job_native_level, profile_c1), 'language')
+        self._assert_soft_language_gap(match_job_v2(job_native_level, profile_c1), expected_required='C2')
 
         profile_c2 = _base_profile(language_levels={'German': 'C2', 'English': 'C1'})
         job_muttersprache = _strong_po_job(
             description='Anforderungen:\n- Deutsch als Muttersprache zwingend erforderlich.\n'
         )
-        self._assert_cited_hard_fail(match_job_v2(job_muttersprache, profile_c2), 'language')
+        self._assert_soft_language_gap(match_job_v2(job_muttersprache, profile_c2), expected_required='NATIVE')
 
     def test_hard_gate_excluded_title_term(self) -> None:
         profile = _base_profile(excluded_terms=['Cold Calling', 'Praktikum'])
@@ -359,14 +376,16 @@ class TestGatesMustNotHideCases(unittest.TestCase):
 class TestReviewRegressions(unittest.TestCase):
     def test_language_disjunction_evaluates_complete_arms(self):
         job = _strong_po_job(description='Either Spanish B2 or German C2 and French C1 is required')
-        for levels, eligible in (
-            ({'Spanish': 'C2', 'German': 'C2', 'French': 'B1'}, True),
-            ({'Spanish': 'A2', 'German': 'C2', 'French': 'B1'}, False),
-            ({'Spanish': 'A2', 'German': 'C2', 'French': 'C1'}, True),
-            ({'Spanish': 'A2', 'German': 'C2'}, True),
+        for levels, expected_status in (
+            ({'Spanish': 'C2', 'German': 'C2', 'French': 'B1'}, 'pass'),
+            ({'Spanish': 'A2', 'German': 'C2', 'French': 'B1'}, 'unknown'),
+            ({'Spanish': 'A2', 'German': 'C2', 'French': 'C1'}, 'pass'),
+            ({'Spanish': 'A2', 'German': 'C2'}, 'unknown'),
         ):
             with self.subTest(levels=levels):
-                self.assertEqual(match_job_v2(job, _base_profile(language_levels=levels))['eligible'], eligible)
+                res = match_job_v2(job, _base_profile(language_levels=levels))
+                self.assertTrue(res['eligible'])
+                self.assertEqual(res['gates']['language']['status'], expected_status)
 
     def test_language_floors_respect_polarity_and_actor(self):
         profile = _base_profile(language_levels={'English': 'B2', 'German': 'B1'})
@@ -416,7 +435,7 @@ class TestReviewRegressions(unittest.TestCase):
             ('Support English learners at C1 level.', 'pass'),
             ('Betreuen Sie Englischlernende auf Niveau C1.', 'pass'),
             ('Communication with our customers in English at C1 level.', 'unknown'),
-            ('Deutsch oder Französisch (mindestens C1)', 'fail'),
+            ('Deutsch oder Französisch (mindestens C1)', 'unknown'),
             ('German (C1) or French (B2) required.', 'pass'),
             ('Deutsch (C1) oder Französisch erforderlich.', 'unknown'),
             ('German C1 or a relevant teaching certificate is required.', 'unknown'),
@@ -479,27 +498,33 @@ class TestReviewRegressions(unittest.TestCase):
         b1_german = _base_profile(language_levels={'German': 'B1', 'English': 'C2'})
         b2_german = _base_profile(language_levels={'German': 'B2', 'English': 'C2'})
         c1_german = _base_profile(language_levels={'German': 'C1', 'English': 'C2'})
-        for text, prof, expected_eligible in (
+        for text, prof, expected_status in (
             # Leading multi-level ranges: minimum is lower bound (B2 or C1 -> B2)
-            ('B2 or C1 German is required for this role.', b1_german, False),
-            ('B2 or C1 German is required for this role.', b2_german, True),
-            ('Native or C1 German is required.', b2_german, False),
-            ('Native or C1 German is required.', c1_german, True),
-            # Equivalence / higher qualifiers must not mask as unresolved OR arm
-            ('Deutsch C1 oder vergleichbar erforderlich.', b2_german, False),
-            ('Deutsch C1 oder besser erforderlich.', b2_german, False),
-            ('German C1 or equivalent is required.', b2_german, False),
+            ('B2 or C1 German is required for this role.', b1_german, 'unknown'),
+            ('B2 or C1 German is required for this role.', b2_german, 'pass'),
+            ('Native or C1 German is required.', b2_german, 'unknown'),
+            ('Native or C1 German is required.', c1_german, 'pass'),
+            # Equivalence / higher qualifiers must still detect the CEFR shortfall
+            ('Deutsch C1 oder vergleichbar erforderlich.', b2_german, 'unknown'),
+            ('Deutsch C1 oder besser erforderlich.', b2_german, 'unknown'),
+            ('German C1 or equivalent is required.', b2_german, 'unknown'),
             # Trailing additive skill OR must not mask language requirement
-            ('Deutsch auf C1-Niveau sowie AWS oder GCP erforderlich.', b2_german, False),
+            ('Deutsch auf C1-Niveau sowie AWS oder GCP erforderlich.', b2_german, 'unknown'),
             # Level-internal OR combined with inter-language AND must stay AND
-            ('German at C2 or native level and fluent English are required.', b2_german, False),
-            ('Deutsch auf C1- oder C2-Niveau sowie fließendes Englisch erforderlich.', b2_german, False),
-            # Semicolon sentence with benefit second clause must still enforce first clause
-            ('German C1 is required; we offer language courses.', b1_german, False),
+            ('German at C2 or native level and fluent English are required.', b2_german, 'unknown'),
+            ('Deutsch auf C1- oder C2-Niveau sowie fließendes Englisch erforderlich.', b2_german, 'unknown'),
+            # Semicolon sentence with benefit second clause must still detect first clause shortfall
+            ('German C1 is required; we offer language courses.', b1_german, 'unknown'),
         ):
             with self.subTest(text=text):
                 res = match_job_v2(_strong_po_job(description=text), prof)
-                self.assertEqual(res['eligible'], expected_eligible)
+                self.assertTrue(res['eligible'])
+                self.assertEqual(res['gates']['language']['status'], expected_status)
+                if expected_status == 'unknown':
+                    self.assertTrue(any(
+                        c['kind'] == 'language_cefr' for c in res['prerequisite_conditions']
+                        if c['gate'] == 'language'
+                    ))
 
     def test_onsite_gate_vacancy_subject_benefits_header_and_german_compounds(self):
         no_onsite = _base_profile(application_preferences={'willing_to_work_onsite': False})

@@ -9,7 +9,7 @@ chosen by the target acceptance gates on DEV. HELDOUT is never used for fitting.
 """
 from __future__ import annotations
 
-VERSION = 'v3-evidence-5'
+VERSION = 'v3-evidence-6'
 
 # Share of the raw 0-100 score per component; missing components (for example a
 # posting without listed duties) are renormalised away.
@@ -51,7 +51,7 @@ SOFT_PENALTIES: dict[str, float] = {
     'work_style_mismatch': 4.0,
     'employment_type_mismatch': 8.0,
     'formal_prerequisite_max': 6.0,
-    'language_visa_flag_max': 2.0,
+    'language_visa_flag_max': 5.0,
     'total_soft_penalty_cap': 20.0,
 }
 

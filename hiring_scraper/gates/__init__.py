@@ -1,17 +1,16 @@
 """Deterministic gate evaluator over full posting context and saved profile facts.
 
 Hard fails (eligible=False) are emitted ONLY for explicit, cited incompatibilities:
-  (a) Stated CEFR minimum or unambiguous mandatory native / native-level /
-      near-native / Muttersprache above the profile's saved level for that language.
-  (b) Excluded title term matching the job title.
-  (c) Explicit mandatory on-site attendance text vs willing_to_work_onsite=False.
-  (d) Explicitly denied work authorisation for the jurisdiction bound to the
+  (a) Excluded title term matching the job title.
+  (b) Explicit mandatory on-site attendance text vs willing_to_work_onsite=False.
+  (c) Explicitly denied work authorisation for the jurisdiction bound to the
       permit phrase (with no sponsorship alternative).
 
 Every hard fail carries ``job_quote``, ``profile_source``, and ``profile_quote``.
-Qualitative language wording, metadata-only onsite, sponsorship alternatives,
-missing profile fields, and unverified formal prerequisites produce structured
-verify flags only — never hard fails.
+Language shortfalls (explicit CEFR / native-level or qualitative wording),
+metadata-only onsite, sponsorship alternatives, missing profile fields, and
+unverified formal prerequisites produce structured verify flags and bounded soft
+point deductions — never hard fails.
 """
 from __future__ import annotations
 

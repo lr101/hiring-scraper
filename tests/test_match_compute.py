@@ -621,10 +621,10 @@ class StoredExplanationReadPathTests(unittest.TestCase):
     def test_v2_snapshot_and_journey_use_uncertain_and_eligibility(self):
         from hiring_scraper.app.job_search import application_match_allowed
 
-        profile = _make_profile(preferences={'matching_defaults': {'min_match_score': 0}})
+        profile = _make_profile(preferences={'matching_defaults': {'min_match_score': 0}, 'excluded_terms': ['Cold Calling']})
         title_only = _make_job(71, description='')
         soft_conflict = _make_job(72, employment_type='part_time')
-        hidden = _make_job(73, description='Requirements:\nGerman C1 required.')
+        hidden = _make_job(73, title='Cold Calling Developer')
         scopes = {
             job.id: {'eligible': True, 'reason': None, 'unknowns': [], 'match_kind': 'area'}
             for job in (title_only, soft_conflict, hidden)

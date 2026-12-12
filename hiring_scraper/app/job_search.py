@@ -276,19 +276,35 @@ def refresh_application_matches_for_jobs(session: Session, job_ids, *, before_pu
         before_publish(session)
 
 
+def _is_country_wide_area(area: dict) -> bool:
+    if not isinstance(area, dict) or not area:
+        return False
+    if area.get("search_scope") == "country" or area.get("type") == "country":
+        return True
+    city = (area.get("city") or "").strip()
+    label = (area.get("label") or "").strip().casefold()
+    if not city and area.get("latitude") is None and area.get("longitude") is None:
+        return bool(area.get("country_code")) or label in {"de", "germany", "deutschland"}
+    return False
+
+
 def profile_area_scope(job: Job, preferences: dict) -> dict:
     """The profile's default-area scope for a job, with the unknown-location fallback."""
     area = preferences.get("search_area") or {}
-    try:
-        latitude = float(area.get("latitude", 49.0068705))
-        longitude = float(area.get("longitude", 8.4034195))
-        radius_km = float(area.get("radius_km", 15))
-    except (TypeError, ValueError):
-        latitude, longitude, radius_km = 49.0068705, 8.4034195, 15
     area_country = area.get("country_code") or "DE"
+    if _is_country_wide_area(area):
+        latitude, longitude, radius_km, city = None, None, None, None
+    else:
+        try:
+            latitude = float(area.get("latitude", 49.0068705))
+            longitude = float(area.get("longitude", 8.4034195))
+            radius_km = float(area.get("radius_km", 15))
+        except (TypeError, ValueError):
+            latitude, longitude, radius_km = 49.0068705, 8.4034195, 15
+        city = area.get("city")
     scope = geographic_scope(
         job, latitude, longitude, radius_km,
-        area.get("city"), area_country,
+        city, area_country,
     )
     if scope.get("reason") == "outside_area":
         # A posting that states no workplace is shown in Journey, flagged as

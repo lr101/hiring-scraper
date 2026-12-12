@@ -38,7 +38,7 @@
       "total": 71,
       "profiles": 6,
       "pairs": 9,
-      "should_hide": 17,
+      "should_hide": 14,
       "by_split": {
         "dev": 43,
         "heldout": 28
@@ -64,7 +64,6 @@
       "by_tag": {
         "company_boast": 1,
         "fitting": 30,
-        "hard_hide_cefr": 3,
         "hard_hide_declined_onsite": 4,
         "hard_hide_excluded_term": 7,
         "hard_hide_work_permit": 3,
@@ -76,13 +75,14 @@
         "or_alternative": 5,
         "qualitative_language": 1,
         "seniority_gap": 3,
-        "sponsorship_alternative": 2
+        "sponsorship_alternative": 2,
+        "soft_cefr_gap": 3
       }
     },
     "overall": {
       "count": 71,
       "pair_count": 9,
-      "should_hide": 17,
+      "should_hide": 14,
       "ndcg_at_10": 0.963,
       "precision_at_10": 0.5,
       "pairwise_auc": 0.8911,
@@ -155,10 +155,6 @@
       }
     },
     "hard_hide_recall": {
-      "hard_hide_cefr": {
-        "count": 3,
-        "hide_recall": 1.0
-      },
       "hard_hide_excluded_term": {
         "count": 7,
         "hide_recall": 1.0
@@ -248,10 +244,6 @@
           }
         },
         "hard_hide_recall": {
-          "hard_hide_cefr": {
-            "count": 1,
-            "hide_recall": 1.0
-          },
           "hard_hide_excluded_term": {
             "count": 2,
             "hide_recall": 1.0
@@ -341,10 +333,6 @@
           }
         },
         "hard_hide_recall": {
-          "hard_hide_cefr": {
-            "count": 2,
-            "hide_recall": 1.0
-          },
           "hard_hide_excluded_term": {
             "count": 5,
             "hide_recall": 1.0
@@ -580,13 +568,6 @@
         "count": 30,
         "mean_score": 78.0333,
         "hidden_rate": 0.0,
-        "good_hidden_rate": 0.0,
-        "hide_recall": 1.0
-      },
-      "hard_hide_cefr": {
-        "count": 3,
-        "mean_score": 69.0,
-        "hidden_rate": 1.0,
         "good_hidden_rate": 0.0,
         "hide_recall": 1.0
       },

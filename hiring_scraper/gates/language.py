@@ -819,12 +819,14 @@ def _evaluate_languages(
                 cand_lv, orig_k, orig_v = saved
                 if CEFR_RANK[cand_lv] < CEFR_RANK[exp_lv]:
                     ambiguous = req['ambiguous_floor']
-                    return 'unknown' if ambiguous else 'fail', {
+                    gap_steps = CEFR_RANK[exp_lv] - CEFR_RANK[cand_lv]
+                    return 'unknown', {
                         'kind': 'language_cefr',
                         'gate': 'language',
                         'language': lang,
                         'required_level': exp_lv,
                         'profile_level': cand_lv,
+                        **({} if ambiguous else {'gap_steps': gap_steps}),
                         'detail': (
                             f'{lang} {exp_lv} stated; verify the alternative requirement'
                             if ambiguous else f'{lang} {exp_lv} required; profile has {cand_lv}'
@@ -993,16 +995,17 @@ def _evaluate_languages(
                 met_details.append(payload)
         else:
             # OR-alternative between languages: passes if ANY arm passes;
-            # hard-fails ONLY if ALL arms explicitly hard-fail.
+            # otherwise emit a soft language verify/shortfall flag (never hard-fails).
             if any(st == 'pass' for st, _ in outcomes):
                 passed = next(p for st, p in outcomes if st == 'pass')
                 note = 'Language alternative met: ' + passed['detail']
                 met_notes.append(note)
                 met_details.append({**passed, 'detail': note})
-            elif all(st == 'fail' for st, _ in outcomes):
-                hard_fails.append({
+            elif all(p.get('kind') == 'language_cefr' and p.get('gap_steps') for _, p in outcomes):
+                flags.append({
                     'kind': 'language_cefr',
                     'gate': 'language',
+                    'gap_steps': min(int(p['gap_steps']) for _, p in outcomes),
                     'detail': 'Language alternatives unmet: ' + ' or '.join(p['detail'] for _, p in outcomes),
                     'job_source': outcomes[0][1].get('job_source', 'description'),
                     'job_quote': outcomes[0][1]['job_quote'],
