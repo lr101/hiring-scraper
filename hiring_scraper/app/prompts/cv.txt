@@ -181,8 +181,11 @@ Profile
 - Synthesize rather than repeat bullet wording. Use subject-less CV style: no "I"/"ich", no
   "she"/"he"/"Die Ingenieurin"; open noun-led (e.g. "Ingenieurin für … mit Erfahrung in …").
   Study projects remain study context; a company in a project label is a topic unless evidence
-  states an employer or client relationship. Leave language levels to their section and motivation
-  to the letter.
+  states an employer or client relationship. Conversely, NEVER refer to an actual `work` employer
+  as a project ("im Projekt mit Block X Block"); refer to work roles as employers ("bei Block X
+  Block"). Leave ALL language levels and ongoing language courses strictly to the Languages and
+  Education sections — NEVER put a language level or stub such as "Deutschkenntnisse auf B2-Niveau,
+  C1-Kurs laufend." in any CV profile sentence. Leave motivation to the letter.
 - In German, keep the first sentence noun-led and open with the applicant's verified professional
   identity, degree or core credential (never a bare stub such as "Kenntnisse in …."), followed by
   at most one or two concise prepositional phrases (avoid stacked chains such as "mit Schwerpunkten
@@ -222,8 +225,11 @@ Entries (one slot per base bullet, plus new bullets)
 - There is no limit on how many bullets you change, add or remove. For each base bullet choose:
   - Keep (return only `relevance`) when it already reads naturally, names its target's key terms in
     the posting's wording (or needs no posting keyword), and clearly conveys the verified action
-    and outcome or contribution. Never rewrite a German base bullet merely to convert Nominalstil
-    into Präteritum or to swap synonyms.
+    and outcome or contribution. Never rewrite a German base bullet merely to change register
+    (Nominalstil to Präteritum OR Präteritum to Nominalstil) or to swap synonyms: if the base
+    bullet already uses crisp active past-tense verbs ("Koordinierte…", "Gestaltete…", "Verglich…",
+    "Klärte…"), KEEP it verbatim unless you are genuinely adding a needed posting keyword or
+    meaningful framing upgrade.
   - Rewrite (return `text`, `source`, `support`, `keywords`) whenever that genuinely improves fit:
     add a posting key term for work the bullet shows, frame the result for the target duty, or add
     a verified detail from `support`. Turn activity descriptions into achievement-focused bullets
@@ -263,9 +269,10 @@ Achievement rewrite criteria (for every rewritten or added bullet)
   consistently across every bullet in the entry — using crisp active past-tense action verbs
   ("Koordinierte…", "Verkürzte…", "Entwickelte…", "Analysierte…", "Automatisierte…") when the base
   CV uses verb-led bullets, or concise Nominalstil ("Koordination…", "Neugestaltung…",
-  "Entwicklung…") when the base CV uses Nominalstil — keeping kept and rewritten bullets in the
-  same entry stylistically uniform. Vary openings within each entry; never upgrade "supported" or
-  "contributed" to "led" or "delivered" without evidence.
+  "Entwicklung…") when the base CV uses Nominalstil — NEVER convert verb-led German base bullets
+  ("Koordinierte…", "Gestaltete…") back into Nominalstil ("Koordination…", "Neugestaltung…"). Keep
+  kept and rewritten bullets in the same entry stylistically uniform. Vary openings within each
+  entry; never upgrade "supported" or "contributed" to "led" or "delivered" without evidence.
 - Write crisp, actionable FULL sentences ending in periods: never use semicolons (`;`) or
   sentence-joining dashes (`—`, `–`, ` - `) inside CV bullets or profile sentences. Keep bullets
   short and scannable (roughly 10–18 words per sentence); when a base bullet packs two distinct

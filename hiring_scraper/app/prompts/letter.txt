@@ -45,11 +45,14 @@ Modern cover letter structure and output contract
   concrete project narratives for `examples` so no story is repeated. Cite the supporting source
   id(s) plus `job`.
 - `examples` (one optional slot per employer, institution, or standalone project in EXAMPLE SLOTS):
-  The Problem Solving Core. Choose 2 distinct complementary slots covering the posting's core
-  duties (or 2 to 3 only when `fit` is `null`), numbered by `priority` (1, 2, ...) in reading
-  order. For each selected slot, name the posting duty in `duty`, set `anchor` to a fact from that
-  entry, and write 3 to 4 linked sentences (`sentences`), each citing one allowed `source` (`job` for
-  role or future statements, or an allowed `profile:*` id when integrating a verified profile fact).
+  The Problem Solving Core. REQUIRED: whenever EXAMPLE SLOTS contains 2 or more slots, you MUST
+  populate 2 distinct non-null slots inside the `examples` JSON object (or 2 to 3 only when `fit`
+  is `null`), setting unused slots to `null` — NEVER leave all `examples` slots `null` and NEVER
+  stuff project examples into `motivation`. Number the selected slots by `priority` (1, 2, ...) in
+  reading order. For each selected slot, name the posting duty in `duty`, set `anchor` to a fact
+  from that entry, and write 3 to 4 linked sentences (`sentences`), each citing one allowed
+  `source` (`job` for role or future statements, or an allowed `profile:*` id when integrating a
+  verified profile fact).
   Structure each example around vivid, direct, active first-person Problem, Action, Proof:
   1. Open directly with the real situation or friction point in lively, varied phrasing — NEVER use
      wooden passive-modal boilerplate openers such as "Bei X mussten Anforderungen gebündelt
@@ -114,11 +117,13 @@ Modern cover letter structure and output contract
   sentences total, roughly 45 to 85 words). The application adds the greeting, sign off, and
   applicant's name automatically, so NEVER include a greeting, sign off, name, phone number, email
   address, or links inside `email_body`.
-  - Paragraph 1 (1 to 2 sentences): Mention the specific role from JOB and explain warmly and
-    naturally why this job and its work genuinely interest the applicant, with at most one brief
-    grounded connection to what the applicant enjoys or brings. Do NOT summarize, describe, or
-    praise the company, its history, or its business pitch; keep the focus on the job and why it
-    appeals to the applicant. Never copy or paraphrase the cover letter's `motivation` paragraph.
+  - Paragraph 1 (1 to 2 sentences): Mention the clean role title from JOB (strip gender tags like
+    `(m/w/d)` / `(w/m/d)` and awkward parentheses like `(Junior)` — write e.g. "Junior IT Business
+    Analyst / Requirements Engineer") and explain warmly and naturally why this job and its work
+    genuinely interest the applicant, with at most one brief grounded connection to what the
+    applicant enjoys or brings. Do NOT summarize, describe, or praise the company, its history, or
+    its business pitch; keep the focus on the job and why it appeals to the applicant. Never copy
+    or paraphrase the cover letter's `motivation` paragraph.
   - Paragraph 2 (1 to 2 sentences): Reference the attached CV and cover letter naturally (in German
     e.g. Lebenslauf und Anschreiben; in English e.g. CV and cover letter) and add a warm,
     approachable closing sentence expressing interest in hearing back or having a personal
