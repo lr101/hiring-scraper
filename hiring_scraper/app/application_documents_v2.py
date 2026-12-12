@@ -253,21 +253,47 @@ _LOCALIZED_KEYS = ('summary', 'custom_instructions', 'application_personalizatio
                    'education', 'certifications')
 
 
+def _has_localized_value(value) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, dict, tuple, set)):
+        return bool(value)
+    return value is not None
+
+
 def localized_preferences(preferences: dict | None, language: str) -> dict:
-    """Saved preferences with the language's translated fields applied (as v1 does)."""
+    """Saved preferences with non-empty translated fields for ``language`` applied."""
     preferences = dict(preferences or {})
     translated = (preferences.get('localized_content') or {}).get(language) or {}
-    shared_voice = {key: value for key, value in (preferences.get('application_personalization') or {}).items()
-                    if key in {'voice_notes', 'style_exemplars'}}
+    base_personalization = dict(preferences.get('application_personalization') or {})
+    shared_voice = {key: value for key, value in base_personalization.items()
+                    if key in {'voice_notes', 'style_exemplars'} and _has_localized_value(value)}
     for key in _LOCALIZED_KEYS:
-        if key in translated:
-            preferences[key] = translated[key]
+        if key not in translated:
+            continue
+        value = translated[key]
+        if key == 'application_personalization':
+            if isinstance(value, dict):
+                merged = dict(base_personalization)
+                for subkey, subval in value.items():
+                    if _has_localized_value(subval):
+                        merged[subkey] = subval
+                preferences[key] = merged
+        elif _has_localized_value(value):
+            preferences[key] = value
     if shared_voice:
-        preferences['application_personalization'] = {
-            **(preferences.get('application_personalization') or {}), **shared_voice,
-        }
+        current_personalization = dict(preferences.get('application_personalization') or {})
+        for key, value in shared_voice.items():
+            if not _has_localized_value(current_personalization.get(key)):
+                current_personalization[key] = value
+        preferences['application_personalization'] = current_personalization
     details = dict(preferences.get('application_details') or {})
-    details['preferences'] = {**(details.get('preferences') or {}), **translated.get('application_preferences', {})}
+    translated_prefs = {
+        key: value
+        for key, value in (translated.get('application_preferences') or {}).items()
+        if _has_localized_value(value)
+    }
+    details['preferences'] = {**(details.get('preferences') or {}), **translated_prefs}
     preferences['application_details'] = details
     return preferences
 

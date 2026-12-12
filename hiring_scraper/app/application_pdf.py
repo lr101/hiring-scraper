@@ -391,7 +391,8 @@ def _check(code: str, status: str, detail: str) -> dict:
 
 def _reading_order_check(model: CvDocument | LetterDocument, text: str) -> dict:
     def normalize(value: str) -> str:
-        normalized = ' '.join(unicodedata.normalize('NFC', value).casefold().split())
+        cleaned = re.sub(r'[\u00ad\u200b\u200c\u200d\u2060\ufeff]', '', value)
+        normalized = ' '.join(unicodedata.normalize('NFC', cleaned).casefold().split())
         # pypdf inserts whitespace when a compound wraps at its existing hyphen.
         return re.sub(r'(?<=\w)([-\u2010]) (?=\w)', r'\1', normalized)
 
