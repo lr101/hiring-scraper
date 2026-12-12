@@ -147,6 +147,35 @@ class BrowserGuard(unittest.TestCase):
                     return item['ref']
         raise AssertionError(f'{label} not found')
 
+    def test_manual_file_chooser_in_embedded_form(self):
+        session = self.session
+        session._agent_active = False
+
+        async def interact():
+            page = session.page
+            await page.set_content("""<iframe srcdoc='<label>CV<input type=file hidden></label>'></iframe>""")
+            frame = page.frame_locator('iframe')
+            field = frame.locator('input')
+
+            async def prompt():
+                async with page.expect_file_chooser():
+                    await frame.locator('label').click()
+                return session.snapshot()['file_request']
+
+            first = await prompt()
+            await session.choose_file(first, 'cancel', b'')
+            self.assertEqual(await field.evaluate('el => el.files.length'), 0)
+            second = await prompt()
+            with self.assertRaises(apply_session.SessionError):
+                await session.choose_file(first, 'cv', b'')
+            await session.choose_file(second, 'cv', b'')
+            self.assertEqual(await field.evaluate('el => el.files[0].name'), 'cv.pdf')
+            await session.choose_file(await prompt(), 'device', b'%PDF-device')
+            self.assertEqual(await field.evaluate('el => el.files[0].text()'), '%PDF-device')
+            self.assertIsNone(session.snapshot()['file_request'])
+
+        session.call(interact(), timeout=30)
+
     def test_tools_fill_but_never_submit(self):
         page = self.tool('observe')
         self.assertIn('Anrede', [f['label'] for f in page['frames'][0]['fields'] if f['kind'] == 'select'][0])

@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -165,6 +165,27 @@ def current_session(profile_id: int, job_id: int):
 def session_status(session_id: str, after: int = 0):
     try:
         return apply_session.get(session_id).snapshot(after)
+    except apply_session.SessionError as error:
+        _raise(error)
+
+
+@router.post('/apply-sessions/{session_id}/files/{token}/{document}')
+async def choose_file(session_id: str, token: str, document: str, request: Request):
+    try:
+        target = apply_session.get(session_id)
+        data = bytearray()
+        if document == 'device':
+            async for chunk in request.stream():
+                if len(data) + len(chunk) > 10 * 1024 * 1024:
+                    raise HTTPException(413, 'Choose a PDF up to 10 MB.')
+                data.extend(chunk)
+            if not data.startswith(b'%PDF-'):
+                raise HTTPException(422, 'Choose a PDF file.')
+        if target.loop is None or target.loop.is_closed():
+            raise HTTPException(409, 'Browser session unavailable.')
+        future = asyncio.run_coroutine_threadsafe(target.choose_file(token, document, bytes(data)), target.loop)
+        await asyncio.wrap_future(future)
+        return target.snapshot()
     except apply_session.SessionError as error:
         _raise(error)
 
