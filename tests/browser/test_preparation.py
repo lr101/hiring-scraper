@@ -96,8 +96,8 @@ class ProductionPreparationTests(unittest.TestCase):
     def test_app_profile_details_survive_edit_and_reload(self):
         self.context.set_default_timeout(60000)
         # The production fixture has a legacy profile with no preference lists.
+        # Single-profile mode opens directly into the profile workspace.
         self.page.goto(self.origin + '/profile')
-        self.page.get_by_role('link', name='Edit profile', exact=True).click()
         self.page.get_by_role('navigation', name='Profile setup').get_by_role('button', name='Application details', exact=False).click()
         self.page.get_by_label('First name', exact=True).fill('Alex')
         self.page.get_by_label('Last name', exact=True).fill('Example')

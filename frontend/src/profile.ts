@@ -50,7 +50,13 @@ export type Profile = {
   }
   application_details?: ApplicationDetails
   photo?: { filename: string; content_type: string; size_bytes: number; updated_at: string } | null
-  cv?: { languages?: Partial<Record<'en' | 'de', { filename: string }>>; filename: string; content_type: string; size_bytes: number; updated_at: string } | null
+  cv?: {
+    languages?: Partial<Record<'en' | 'de', { filename: string; structured?: boolean }>>
+    filename: string
+    content_type: string
+    size_bytes: number
+    updated_at: string
+  } | null
   id?: number; name: string; summary: string; custom_instructions: string; skills: string[]; desired_roles: string[]; secondary_roles: string[]
   work_styles: string[]; employment_types: string[]; seniority_levels: string[]; experience_years: number | null
   languages: string[]; language_levels: Record<string, string>; excluded_terms: string[]

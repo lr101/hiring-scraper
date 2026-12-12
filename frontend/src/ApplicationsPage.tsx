@@ -435,9 +435,6 @@ export default function ApplicationsPage() {
     window.history.replaceState({}, '', url)
   }, [profilesReady, activeProfileKey, statuses, sortBy])
 
-  const sortIndex = sortModes.findIndex(item => item.value === sortBy)
-  const nextSort = sortModes[(sortIndex + 1) % sortModes.length]
-
   function filter(value: ApplicationStatus | '') {
     const nextStatuses = value ? [value] : []
     if (statuses.length === nextStatuses.length && statuses.every((status, index) => status === nextStatuses[index])) return
@@ -447,8 +444,7 @@ export default function ApplicationsPage() {
     setNotice('')
   }
 
-  function cycleSort() {
-    const nextSortBy = nextSort.value
+  function selectSort(nextSortBy: SortMode) {
     setSortBy(nextSortBy)
     resetPagination()
     activateCachedPage(activeProfileKey, statuses, nextSortBy, 0)
@@ -663,7 +659,8 @@ export default function ApplicationsPage() {
         <a href="/profile/new">Create a profile <span aria-hidden="true">→</span></a>
       </section>}
 
-      {profilesReady && profiles.length > 0 && focusProfileId !== undefined && (!focusLoaded ? <section className="journey-focus skeleton-card skeleton-focus-accent" aria-busy="true" aria-label="Loading today’s focus">
+      {profilesReady && profiles.length > 0 && <div className="journey-top-grid">
+      {focusProfileId !== undefined && (!focusLoaded ? <section className="journey-focus skeleton-card skeleton-focus-accent" aria-busy="true" aria-label="Loading today’s focus">
         <div className="skeleton-row skeleton-row-between">
           <SkeletonLine width={112} height={17} />
           <SkeletonPill width={44} height={12} />
@@ -707,7 +704,7 @@ export default function ApplicationsPage() {
         </ol>}
       </section>)}
 
-      {profilesReady && profiles.length > 0 && (!momentumLoaded ? <section className="journey-momentum-panel skeleton-card" aria-busy="true" aria-label="Loading application momentum">
+      {!momentumLoaded ? <section className="journey-momentum-panel skeleton-card" aria-busy="true" aria-label="Loading application momentum">
         <div className="skeleton-grid-2" style={{ width: '100%' }}>
           <div className="skeleton-stack">
             <SkeletonLine width={96} height={14} />
@@ -763,12 +760,13 @@ export default function ApplicationsPage() {
             </li>)}
           </ol>
         </details>
-      </section>)}
+      </section>}
+      </div>}
 
       {profilesReady && profiles.length > 0 && <section id="quest-map" className="quest-map" aria-labelledby="quest-map-heading">
         <div className="quest-map-heading">
           <div><h2 id="quest-map-heading">Choose a checkpoint</h2></div>
-          {profiles.length > 1 ? <details className="journey-profile-picker">
+          {profiles.length > 1 && <details className="journey-profile-picker">
             <summary><span>Profile scope:</span><strong>{allProfilesActive ? 'All profiles' : activeProfileIds.length
               ? `${activeProfileIds.length} selected` : 'None selected'}</strong></summary>
             <div className="journey-profile-options" role="group" aria-label="Choose profiles">
@@ -778,9 +776,7 @@ export default function ApplicationsPage() {
                 className={`application-filter-chip ${activeProfileIds.includes(profile.id) ? 'selected' : ''}`}
                 aria-pressed={activeProfileIds.includes(profile.id)} onClick={() => toggleProfile(profile.id)}>{profile.name}</button>)}
             </div>
-          </details> : <div className="journey-profile-single"><span>PROFILE</span><strong>{profiles[0].name}</strong>
-            {!activeProfileIds.includes(profiles[0].id) && <button type="button" disabled={hasSavingJob} onClick={() => toggleProfile(profiles[0].id)}>Select</button>}
-          </div>}
+          </details>}
         </div>
 
         <div className="quest-trail" ref={trailRef} role="group" aria-label="Filter applications by checkpoint">
@@ -833,9 +829,13 @@ export default function ApplicationsPage() {
         <div className="journey-results-heading">
           <div><h2 id="journey-results-heading">{resultStageHeading}</h2></div>
           <div className="journey-results-tools"><span className="journey-result-count"><strong>{currentPage ? visibleTotal : countsReady ? visibleTotal : '—'}</strong> {visibleTotal === 1 ? 'role' : 'roles'}</span>
-            <button type="button" className="application-sort-cycle" disabled={hasSavingJob} onClick={cycleSort}
-              aria-label={`Sort by ${sortModes[sortIndex].label}. Tap to switch to ${nextSort.label}.`}
-              title={`Tap to sort by ${nextSort.label}`}>Sort: {sortModes[sortIndex].label} <span aria-hidden="true">↻</span></button>
+            <label className="explore-sort-select">
+              <span className="visually-hidden">Sort roles</span>
+              <select aria-label="Sort roles" disabled={hasSavingJob} value={sortBy}
+                onChange={event => selectSort(event.target.value as SortMode)}>
+                {sortModes.map(mode => <option key={mode.value} value={mode.value}>{mode.label}</option>)}
+              </select>
+            </label>
           </div>
         </div>
         {loadingCurrentPage ? <JobCardSkeletonList count={3} label="Loading your roles…" />

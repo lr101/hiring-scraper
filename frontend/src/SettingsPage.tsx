@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
-import AnalysisProgress, { MatchingStatusTile } from './AnalysisProgress'
 import SiteHeader from './SiteHeader'
 import { getThemePreference, setThemePreference } from './theme'
 import type { ThemePreference } from './theme'
 import ChatGPTConnection from './ChatGPTConnection'
-import { SettingsTileSkeleton, SkeletonBlock, SkeletonLine } from './Skeleton'
+import { SkeletonBlock, SkeletonLine } from './Skeleton'
+import { navigateTo } from './router'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
@@ -16,29 +16,17 @@ const themeOptions: { value: ThemePreference; label: string }[] = [
 ]
 
 const sections = [
-  { id: 'matching', label: 'Matching' },
-  { id: 'applications', label: 'Applications' },
-  { id: 'sources', label: 'Job sources' },
+  { id: 'ai', label: 'AI & Models' },
+  { id: 'sources', label: 'Discovery sources' },
   { id: 'appearance', label: 'Appearance' },
 ]
 
 const sourceLinks = [
-  { href: '/discover', label: 'Companies & jobs', detail: 'Search the full directory of employers and open roles.' },
   { href: '/locations', label: 'Search areas', detail: 'Places and schedules used to discover employers and local roles.' },
-  { href: '/feeds', label: 'Job feeds', detail: 'Employer career pages, RSS feeds and job-search adapters.' },
+  { href: '/feeds', label: 'Job feeds', detail: 'Employer career pages, RSS feeds, and job-search adapters.' },
 ]
 
 const modelChoices = ['gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
-
-type Usage = {
-  connected: boolean
-  available: boolean
-  used_percent: number | null
-  resets_at: number | null
-  long_used_percent: number | null
-  long_resets_at: number | null
-  long_window_minutes: number | null
-}
 
 function Chevron() {
   return <svg className="settings-chevron" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
@@ -55,56 +43,6 @@ function Row({ title, help, children, id }: { title: string; help?: ReactNode; c
     </div>
     <div className="settings-row-control">{children}</div>
   </div>
-}
-
-function resetLabel(seconds: number | null) {
-  if (!seconds) return ''
-  const minutes = Math.max(0, Math.round((seconds * 1000 - Date.now()) / 60000))
-  if (minutes < 60) return `resets in ${minutes} min`
-  const hours = Math.round(minutes / 60)
-  return hours < 48 ? `resets in ${hours} h` : `resets in ${Math.round(hours / 24)} days`
-}
-
-function UsageMeter({ label, percent, resets }: { label: string; percent: number; resets: number | null }) {
-  const level = percent >= 90 ? 'high' : percent >= 70 ? 'warn' : 'ok'
-  return <div className="usage-meter">
-    <div className="usage-meter-label"><span>{label}</span><span><b>{Math.round(percent)}%</b> used · {resetLabel(resets)}</span></div>
-    <div className={`usage-meter-bar usage-meter-${level}`} role="meter" aria-label={`${label} used`}
-      aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(percent)}>
-      <span style={{ width: `${Math.min(100, Math.max(0, percent))}%` }} />
-    </div>
-  </div>
-}
-
-/** Subscription limits at a glance; reading them never starts a model turn. */
-function UsageTile() {
-  const [usage, setUsage] = useState<Usage | null>(null)
-  const [failed, setFailed] = useState(false)
-  useEffect(() => {
-    const controller = new AbortController()
-    fetch(`${API}/api/v1/application-preparation/usage`, { cache: 'no-store', signal: controller.signal })
-      .then(response => { if (!response.ok) throw new Error(); return response.json() })
-      .then((data: Usage) => setUsage(data))
-      .catch(() => { if (!controller.signal.aborted) setFailed(true) })
-    return () => controller.abort()
-  }, [])
-  if (!usage && !failed) {
-    return <SettingsTileSkeleton title="ChatGPT subscription" titleId="usage-heading" statusText="Checking…" subtitleText="Reading subscription limits…" rows={2} />
-  }
-  const weekly = usage?.long_window_minutes ? usage.long_window_minutes >= 10080 ? 'This week' : 'Longer window' : null
-  return <section className="usage-tile" aria-labelledby="usage-heading">
-    <div className="usage-tile-head">
-      <h2 id="usage-heading">ChatGPT subscription</h2>
-      <span>{usage?.connected ? 'Connected' : usage ? 'Not connected' : 'Unavailable'}</span>
-    </div>
-    {usage?.connected && usage.available && usage.used_percent != null ? <>
-      <UsageMeter label="Next 5 hours" percent={usage.used_percent} resets={usage.resets_at} />
-      {weekly && usage.long_used_percent != null && <UsageMeter label={weekly} percent={usage.long_used_percent} resets={usage.long_resets_at} />}
-    </> : <p className="usage-tile-empty">
-      {usage && !usage.connected ? <>Connect ChatGPT under <a href="#applications">Applications</a> to prepare documents.</>
-        : 'Usage limits are not available right now.'}
-    </p>}
-  </section>
 }
 
 type MatchingStatus = { mode: 'luna' | 'local'; ready: boolean; reason: string }
@@ -322,21 +260,11 @@ function ApplicationModel({ onSaved }: { onSaved: () => void }) {
 export default function SettingsPage() {
   const [theme, setTheme] = useState<ThemePreference>(getThemePreference)
   const [modelRevision, setModelRevision] = useState(0)
-  const [profileIds, setProfileIds] = useState<number[] | null>(null)
-  const [profilesFailed, setProfilesFailed] = useState(false)
 
   useEffect(() => {
     if (window.location.hash === '#auto-apply') {
-      window.location.replace('/auto-apply')
-      return
+      navigateTo('/auto-apply', { replace: true })
     }
-    const controller = new AbortController()
-    fetch(`${API}/api/v1/profiles`, { cache: 'no-store', signal: controller.signal })
-      .then(response => { if (!response.ok) throw new Error(); return response.json() })
-      .then((data: { items?: Array<{ id?: number }> }) => {
-        setProfileIds((data.items ?? []).map(item => item.id).filter((id): id is number => typeof id === 'number' && id >= 1))
-      }).catch(() => { if (!controller.signal.aborted) setProfilesFailed(true) })
-    return () => controller.abort()
   }, [])
 
   function chooseTheme(value: ThemePreference) {
@@ -348,51 +276,33 @@ export default function SettingsPage() {
     <SiteHeader active="settings" />
     <main id="main-content" className="content settings-page">
       <header className="settings-head">
+        <span className="atelier-eyebrow">Configuration</span>
         <h1>Settings</h1>
-        <p>How Radius finds jobs, scores them against your profile and prepares applications.</p>
+        <p>Only real preferences — Profile, Explore, Auto-apply, and live matching status live in the top bar.</p>
       </header>
 
       <nav className="settings-nav" aria-label="Settings sections">
         {sections.map(section => <a key={section.id} href={`#${section.id}`}>{section.label}</a>)}
       </nav>
 
-      <section className="settings-overview" aria-label="Status">
-        {profileIds && profileIds.length > 0
-          ? <AnalysisProgress base={API} profileIds={profileIds} />
-          : profilesFailed
-            ? <MatchingStatusTile status="Unavailable">Could not load profiles to check matching progress.</MatchingStatusTile>
-            : profileIds
-              ? <MatchingStatusTile status="No profile yet">Create a <a href="/profile">job profile</a> to start matching.</MatchingStatusTile>
-              : <SettingsTileSkeleton title="Matching" titleId="matching-status-heading" statusText="Checking…" subtitleText="Loading matching progress…" rows={2} showLegend />}
-        <UsageTile key={modelRevision} />
-      </section>
-
-      <section className="settings-section" id="matching" aria-labelledby="matching-heading">
-        <h2 id="matching-heading">Matching</h2>
-        <Row title="Job profiles" help="Roles, skills, CV and preferences that every match is scored against.">
-          <a className="settings-action" href="/profile">Manage profiles <Chevron /></a>
-        </Row>
+      <section className="settings-section" id="ai" aria-labelledby="ai-heading">
+        <span id="matching" className="settings-anchor" />
+        <span id="applications" className="settings-anchor" />
+        <h2 id="ai-heading">AI &amp; Models</h2>
         <Row id="matching-model-heading" title="Matching model"
           help="GPT-6 Luna uses your ChatGPT subscription. Local models run on your server or laptop GPU. Switching applies to new work with no automatic fallback.">
           <MatchingModel />
         </Row>
-      </section>
-
-      <section className="settings-section" id="applications" aria-labelledby="applications-heading">
-        <h2 id="applications-heading">Applications</h2>
         <Row title="ChatGPT connection" help="Your existing subscription drafts tailored CVs and cover letters. No API key needed.">
           <ChatGPTConnection refreshKey={modelRevision} />
         </Row>
         <Row id="application-model-heading" title="Application model" help="Used for new preparations and revisions. Availability depends on your subscription.">
           <ApplicationModel onSaved={() => setModelRevision(value => value + 1)} />
         </Row>
-        <Row title="Auto-apply" help="Review prepared applications, triage employer replies and configure automatic sending.">
-          <a className="settings-action" href="/auto-apply">Open Auto-apply <Chevron /></a>
-        </Row>
       </section>
 
       <section className="settings-section" id="sources" aria-labelledby="sources-heading">
-        <h2 id="sources-heading">Job sources</h2>
+        <h2 id="sources-heading">Discovery sources</h2>
         <ul className="settings-link-rows">
           {sourceLinks.map(item => <li key={item.href}><a href={item.href}>
             <span><strong>{item.label}</strong><small>{item.detail}</small></span><Chevron />
@@ -402,7 +312,7 @@ export default function SettingsPage() {
 
       <section className="settings-section" id="appearance" aria-labelledby="appearance-heading">
         <h2 id="appearance-heading">Appearance</h2>
-        <Row id="theme-heading" title="Color theme" help="Applies to this device.">
+        <Row id="theme-heading" title="Color theme" help="Warm paper light mode or deep forest dark mode on this device.">
           <div className="settings-segmented" role="radiogroup" aria-labelledby="theme-heading">
             {themeOptions.map(option => <button type="button" role="radio" key={option.value}
               aria-checked={theme === option.value} onClick={() => chooseTheme(option.value)}>{option.label}</button>)}

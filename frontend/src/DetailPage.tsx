@@ -135,16 +135,16 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
   })()
 
   return <div className="app-shell">
-    <SiteHeader active={fromApplications ? 'applications' : 'settings'} />
+    <SiteHeader active={fromApplications ? 'applications' : 'directory'} />
     <main id="main-content" className="content detail-page">
       <div className="detail-top-bar">
-        <a className="back-link" href={fromApplications ? applicationsBackHref : discoverBackHref}>← {fromApplications ? 'Back to Journey' : 'Back to Discover'}</a>
+        <a className="back-link" href={fromApplications ? applicationsBackHref : discoverBackHref}>← {fromApplications ? 'Back to Journey' : 'Back to Explore'}</a>
         {!profilesReady ? <div className="detail-profile-context" aria-hidden="true">
           <span>Profile</span>
           <SkeletonPill width={116} height={24} />
-        </div> : profiles.length > 0 && <div className="detail-profile-context">
+        </div> : (profiles.length > 1 || profileSelectionRequired) && <div className="detail-profile-context">
           <span>Profile</span>
-          {profiles.length > 1 || profileSelectionRequired ? <select aria-label="Application profile" value={profileId}
+          <select aria-label="Application profile" value={profileId}
             onChange={event => {
               setProfileId(event.target.value)
               setProfileSelectionRequired(false)
@@ -152,13 +152,13 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
             }}>
             {profileSelectionRequired && <option value="">Choose a profile</option>}
             {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
-          </select> : <strong>{profiles[0].name}</strong>}
+          </select>
         </div>}
       </div>
       {profileError && <div className="error-banner" role="alert">{profileError}</div>}
       {trackingError && <p className="tracking-error-note" role="status">{trackingError}</p>}
       {loading ? <DetailPageSkeleton kind={kind} />
-          : error ? <div className="error-banner" role="alert">{error}<a href="/discover">Return to Discover</a></div>
+          : error ? <div className="error-banner" role="alert">{error}<a href="/discover">Return to Explore</a></div>
           : kind === 'company' && record ? <CompanyPage company={record as Company} profileId={profileId ? Number(profileId) : null}
               onApplicationSaved={(jobId, application) => setRecord(current => current && 'jobs' in current
                 ? { ...current, jobs: current.jobs.map(job => job.id === jobId ? { ...job, application } : job) } : current)} />

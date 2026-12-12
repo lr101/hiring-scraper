@@ -263,7 +263,7 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       : !baseBody ? <div><ul>{base.errors.map(error => <li key={error}>{error}</li>)}</ul><a href={editHref}>Manage base CVs in your profile</a></div>
       : <details className="base-cv-review" open={baseOpen} onToggle={event => setBaseOpen(event.currentTarget.open)}>
         <summary>{base.source === 'imported' ? 'Review imported base CV' : 'Review or edit base CV'}</summary>
-        <p>Radius uses this CV as the source for future applications in this language. Review each editable section before saving.</p>
+        <p>Radius uses this CV as the source for future applications in this language. You can also edit and confirm your base CV anytime in <a href="/profile#profile-cv">Profile → Base CV Studio</a>.</p>
         <DocumentEditor value={baseBody} onChange={setBaseBody} photoUrl={photoUrl} readOnly={baseSaving} saving={baseSaving} />
         <button type="button" disabled={baseSaving || baseConflict || (!baseDirty && base.source === 'stored')} onClick={() => void saveBase()}>
           {baseSaving ? 'Saving base CV…' : base.source === 'imported' ? 'Confirm and save base CV' : 'Save base CV changes'}

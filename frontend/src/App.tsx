@@ -8,6 +8,7 @@ import SettingsPage from './SettingsPage'
 import ApplicationPreparationPage from './ApplicationPreparationPage'
 import DirectoryPage from './DirectoryPage'
 import SiteHeader from './SiteHeader'
+import { usePathname } from './router'
 
 function NotFoundPage() {
   return <div className="app-shell">
@@ -18,7 +19,7 @@ function NotFoundPage() {
         <p>The page you requested doesn’t exist or may have moved.</p>
         <div className="not-found-actions">
           <a className="primary-button" href="/">Open Journey</a>
-          <a className="page-link" href="/discover">Browse Discover</a>
+          <a className="page-link" href="/discover">Explore jobs</a>
         </div>
       </section>
     </main>
@@ -26,8 +27,8 @@ function NotFoundPage() {
 }
 
 function App() {
-  const path = window.location.pathname
-  if (/^\/profile(?:\/(?:new|\d+\/edit))?\/?$/.test(path)) return <ProfilesPage />
+  const path = usePathname()
+  if (/^\/profile(?:\/(?:new|\d+\/edit))?\/?$/.test(path)) return <ProfilesPage key={path} />
   if (path === '/applications' || path === '/applications/') return <ApplicationsPage />
   if (path === '/auto-apply' || path === '/auto-apply/') return <AutoApplyPage />
   if (path === '/discover' || path === '/discover/') return <DirectoryPage />
@@ -35,11 +36,11 @@ function App() {
   if (path === '/locations' || path === '/locations/') return <LocationsPage />
   if (path === '/feeds' || path === '/feeds/') return <FeedSourcesPage />
   const applicationPreparationMatch = path.match(/^\/jobs\/(\d+)\/apply\/?$/)
-  if (applicationPreparationMatch) return <ApplicationPreparationPage jobId={Number(applicationPreparationMatch[1])} />
+  if (applicationPreparationMatch) return <ApplicationPreparationPage key={applicationPreparationMatch[1]} jobId={Number(applicationPreparationMatch[1])} />
   const companyMatch = path.match(/^\/companies\/(\d+)\/?$/)
-  if (companyMatch) return <DetailPage kind="company" id={Number(companyMatch[1])} />
+  if (companyMatch) return <DetailPage key={`company-${companyMatch[1]}`} kind="company" id={Number(companyMatch[1])} />
   const jobMatch = path.match(/^\/jobs\/(\d+)\/?$/)
-  if (jobMatch) return <DetailPage kind="job" id={Number(jobMatch[1])} />
+  if (jobMatch) return <DetailPage key={`job-${jobMatch[1]}`} kind="job" id={Number(jobMatch[1])} />
   if (path === '/' || path === '') return <ApplicationsPage />
   return <NotFoundPage />
 }
