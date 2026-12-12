@@ -139,6 +139,52 @@ class VersionMathTests(unittest.TestCase):
         self.assertEqual(localized['application_details']['preferences'], {'start': 'sofort'})
         self.assertEqual(documents.localized_preferences(preferences, 'en')['summary'], 'English')
 
+    def test_localized_preferences_ignores_empty_localized_fields_and_merges_personalization(self):
+        preferences = {
+            'summary': 'English summary',
+            'custom_instructions': 'CV rules: no semicolons.',
+            'skills': ['Figma', 'Python'],
+            'skill_evidence': {'Figma': {'context': 'Studio', 'note': 'Prototypes'}},
+            'education': [{'level': 'bachelor', 'field': 'Design'}],
+            'certifications': ['CSWA'],
+            'application_details': {'preferences': {'employment_type': 'Permanent, full-time'}},
+            'application_personalization': {
+                'career_evidence': 'English career facts.',
+                'wording_to_avoid': 'Never claim Jira.',
+                'voice_notes': 'Concise and direct.',
+                'style_exemplars': [{'language': 'de', 'kind': 'cv_summary', 'text': 'Deutsches Beispiel.'}],
+            },
+            'localized_content': {
+                'de': {
+                    'summary': '',
+                    'custom_instructions': '',
+                    'skills': [],
+                    'skill_evidence': {},
+                    'education': [],
+                    'certifications': [],
+                    'application_preferences': {'notice_period': '', 'employment_type': ''},
+                    'application_personalization': {
+                        'career_evidence': '',
+                        'wording_to_avoid': '',
+                        'voice_notes': '',
+                        'style_exemplars': [],
+                    },
+                },
+            },
+        }
+        localized = documents.localized_preferences(preferences, 'de')
+        self.assertEqual(localized['summary'], 'English summary')
+        self.assertEqual(localized['custom_instructions'], 'CV rules: no semicolons.')
+        self.assertEqual(localized['skills'], ['Figma', 'Python'])
+        self.assertEqual(localized['skill_evidence'], {'Figma': {'context': 'Studio', 'note': 'Prototypes'}})
+        self.assertEqual(localized['education'], [{'level': 'bachelor', 'field': 'Design'}])
+        self.assertEqual(localized['certifications'], ['CSWA'])
+        self.assertEqual(localized['application_details']['preferences']['employment_type'], 'Permanent, full-time')
+        self.assertEqual(localized['application_personalization']['career_evidence'], 'English career facts.')
+        self.assertEqual(localized['application_personalization']['wording_to_avoid'], 'Never claim Jira.')
+        self.assertEqual(localized['application_personalization']['voice_notes'], 'Concise and direct.')
+        self.assertEqual(len(localized['application_personalization']['style_exemplars']), 1)
+
 class QueuePolicyTests(unittest.TestCase):
     def test_backoff_is_two_then_ten_minutes_for_three_attempts(self):
         self.assertEqual(queue.MAX_ATTEMPTS, 3)

@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.22'
+PIPELINE_VERSION = 'application-documents-v2.23'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -50,6 +50,8 @@ Generate = Callable[[str, dict], dict]
 _BLOCKING_PROSE_CODES = frozenset({
     'cv_headline_too_long',
     'cv_profile_first_person',
+    'cv_third_person',
+    'cv_forbidden_semicolon',
     'letter_contraction',
     'letter_forbidden_punctuation',
     'letter_email_empty',
@@ -339,23 +341,25 @@ def _instructions(stage: str, prompts_dir: Path | None = None) -> str:
 
 def _voice(inp: PreparationInput) -> dict:
     settings = inp.profile.get('application_personalization')
-    if not isinstance(settings, dict):
-        return {}
     voice = {}
-    notes = settings.get('voice_notes')
-    if isinstance(notes, str) and notes.strip():
-        voice['notes'] = notes[:1500]
-    avoid = settings.get('wording_to_avoid')
-    if isinstance(avoid, (str, list)) and avoid:
-        voice['wording_to_avoid'] = avoid
-    examples = settings.get('style_exemplars')
-    if isinstance(examples, list):
-        voice['exemplars'] = [
-            {'kind': item.get('kind'), 'text': item['text']}
-            for item in examples
-            if isinstance(item, dict) and item.get('language') == inp.language
-            and isinstance(item.get('text'), str) and item['text'].strip()
-        ][:3]
+    if isinstance(settings, dict):
+        notes = settings.get('voice_notes')
+        if isinstance(notes, str) and notes.strip():
+            voice['notes'] = notes[:1500]
+        avoid = settings.get('wording_to_avoid')
+        if isinstance(avoid, (str, list)) and avoid:
+            voice['wording_to_avoid'] = avoid
+        examples = settings.get('style_exemplars')
+        if isinstance(examples, list):
+            voice['exemplars'] = [
+                {'kind': item.get('kind'), 'text': item['text']}
+                for item in examples
+                if isinstance(item, dict) and item.get('language') == inp.language
+                and isinstance(item.get('text'), str) and item['text'].strip()
+            ][:3]
+    instructions = inp.profile.get('custom_instructions')
+    if isinstance(instructions, str) and instructions.strip():
+        voice['custom_instructions'] = instructions.strip()[:2000]
     return voice
 
 
@@ -485,7 +489,11 @@ def _generate(
         _backoff((5, 20)[attempt - 1], cancelled)
 
 
+_INVISIBLE_FORMAT_RE = re.compile(r'[\u00ad\u200b\u200c\u200d\u2060\ufeff]')
+
+
 def _plain(text: str, limit: int = MAX_UNIT_TEXT) -> str:
+    text = _INVISIBLE_FORMAT_RE.sub('', text)
     text = ' '.join(text.split())
     if not text or len(text) > limit:
         raise _InvalidResponse(f'Each rewritten text must contain 1 to {limit} characters.', code='unit_text_length')
@@ -749,9 +757,39 @@ def _check_cv_coverage(doc: CvDocument, base: CvDocument, *, restore: bool = Fal
     return issues
 
 
+def _forbids_cv_semicolons(profile: dict | None) -> bool:
+    if not isinstance(profile, dict):
+        return False
+    settings = profile.get('application_personalization') if isinstance(profile.get('application_personalization'), dict) else {}
+    parts = [
+        str(profile.get('custom_instructions') or ''),
+        str(settings.get('wording_to_avoid') or ''),
+        str(settings.get('voice_notes') or ''),
+    ]
+    blob = '\n'.join(parts)
+    return bool(re.search(r'\b(?:no\s+semicolons?|semicolons?|keine\s+semikol(?:a|ons?)|semikolon)\b', blob, re.I))
+
+
+_JOB_TITLE_GENDER_TAG_RE = re.compile(
+    r'\s*(?:'
+    r'[\(\[]\s*(?:all\s+genders|gn|d(?:iv)?/[mfw]/[mfw]|[mfw]/[mfw]/(?:d(?:iv)?|x)|[mfw]/d/[mfw]|d/[mfw]/x)\s*[\)\]]'
+    r'|(?:[,–—/-]\s*|\s+)(?:all\s+genders|[mfw]/[mfw]/(?:d(?:iv)?|x)|d/[mfw]/[mfw])\b'
+    r')',
+    re.I,
+)
+
+
+def _target_job_headline(title: str) -> str:
+    """Clean target posting job title for use directly beneath the applicant's name."""
+    cleaned = _INVISIBLE_FORMAT_RE.sub('', str(title or ''))
+    cleaned = _JOB_TITLE_GENDER_TAG_RE.sub(' ', cleaned)
+    cleaned = ' '.join(cleaned.split()).strip(' -–—,|/:;')
+    return cleaned[:MAX_UNIT_TEXT]
+
+
 def _cv_from_slots(
     output: dict, response: type[_CvSlots], slot_map: dict[str, dict[str, tuple[str, Unit]]],
-    base: CvDocument,
+    base: CvDocument, *, forbid_semicolons: bool = False, target_title: str = '',
 ) -> tuple[CvDocument, list[Finding]]:
     reply = response.model_validate(output).model_dump(by_alias=True)
     findings: list[Finding] = []
@@ -812,6 +850,13 @@ def _cv_from_slots(
             doc.headline.origin = 'source'
         else:
             doc.headline.original_text = original_headline.text
+    elif not doc.headline.hidden and not doc.headline.text.strip():
+        clean_title = _target_job_headline(target_title)
+        if clean_title:
+            doc.headline = Unit(
+                id=doc.headline.id, text=clean_title, origin='source',
+                sources=['job'], hidden=False, lead_in='',
+            )
     profile = next((s for s in doc.sections if s.kind == 'profile'), None)
     if profile is not None:
         written = [_SourcedText.model_validate(sentence) for sentence in reply['profile'].values() if sentence is not None]
@@ -885,6 +930,13 @@ def _cv_from_slots(
                         position = next((index + 1 for index, built in enumerate(built_units)
                                          if built.id == after), len(built_units))
                     built_units.insert(position, unit)
+                if not built_units and dropped:
+                    restored = dropped.pop(0).model_copy(update={'hidden': False})
+                    built_units.append(restored)
+                    findings = [
+                        f for f in findings
+                        if not (f.unit_id == restored.id and f.message == 'This bullet was left out as less relevant for this posting.')
+                    ]
                 entry.units = [
                     *built_units,
                     *dropped,
@@ -900,7 +952,8 @@ def _cv_from_slots(
     issues.extend(_check_cv_coverage(doc, base))
     doc = CvDocument.model_validate(doc.model_dump())
     findings.extend(_gap_findings(reply['gaps'], doc))
-    issues.extend(issue for issue in _cv_prose_issues(doc) if issue.code in _BLOCKING_PROSE_CODES)
+    issues.extend(issue for issue in _cv_prose_issues(doc, forbid_semicolons=forbid_semicolons)
+                  if issue.code in _BLOCKING_PROSE_CODES)
     if issues:
         codes = tuple(dict.fromkeys(issue.code for issue in issues))
         message = ' '.join(dict.fromkeys(issue.retry_message for issue in issues))
@@ -970,7 +1023,7 @@ def _supported_competency(unit: Unit, evidence: dict[str, str], posting: str) ->
             and editorial.supports_competency(unit.text, (evidence[key] for key in unit.sources), posting))
 
 
-def _cv_prose_issues(doc: CvDocument) -> list[_ProseIssue]:
+def _cv_prose_issues(doc: CvDocument, *, forbid_semicolons: bool = False) -> list[_ProseIssue]:
     issues: list[_ProseIssue] = []
     if not doc.headline.hidden and doc.headline.origin == 'ai':
         limit = _headline_limit(doc.headline.original_text or '')
@@ -990,6 +1043,14 @@ def _cv_prose_issues(doc: CvDocument) -> list[_ProseIssue]:
         if section.kind == 'profile':
             profile_units = [unit for unit in section.units if not unit.hidden and unit.origin == 'ai']
             for idx, unit in enumerate(profile_units, 1):
+                if forbid_semicolons and ';' in unit.text:
+                    issues.append(_ProseIssue(
+                        'cv_forbidden_semicolon',
+                        f'Profile unit {idx} contains a semicolon; follow the applicant rule forbidding semicolons and use periods, commas or colons instead.',
+                        'review_style',
+                        'The CV profile contains a semicolon despite the applicant preference against semicolons.',
+                        unit_id=unit.id,
+                    ))
                 if editorial.has_first_person(unit.text):
                     issues.append(_ProseIssue(
                         'cv_profile_first_person',
@@ -1062,6 +1123,14 @@ def _cv_prose_issues(doc: CvDocument) -> list[_ProseIssue]:
                 for unit in entry.units:
                     if unit.hidden or unit.origin != 'ai':
                         continue
+                    if forbid_semicolons and ';' in unit.text:
+                        issues.append(_ProseIssue(
+                            'cv_forbidden_semicolon',
+                            f'Entry {entry.id} contains a semicolon; follow the applicant rule forbidding semicolons and use periods, commas or colons instead.',
+                            'review_style',
+                            'A CV bullet contains a semicolon despite the applicant preference against semicolons.',
+                            unit_id=unit.id,
+                        ))
                     current = editorial.sentence_phrases(unit_full_text(unit))
                     if phrases & current:
                         issues.append(_ProseIssue(
@@ -1091,9 +1160,9 @@ def _cv_prose_issues(doc: CvDocument) -> list[_ProseIssue]:
                     if doc.language == 'de' and editorial.has_awkward_de_verb_phrase(unit.text):
                         issues.append(_ProseIssue(
                             'cv_de_awkward_verb',
-                            f'Entry {entry.id} uses an awkward German verb-noun construction such as "Leitete die Koordination"; replace it with a direct active verb.',
+                            f'Entry {entry.id} uses an awkward German calque, tautology or verb-noun construction (e.g. "auf Auswahl der Teamleitung", "Standardisierte Standard Operating Procedures", "Anforderungen aus CEO", "Leitete die Koordination"); rewrite in natural German CV prose.',
                             'review_style',
-                            'A CV bullet uses a redundant German verb-noun construction.',
+                            'A CV bullet uses an awkward German phrasing or calque.',
                             unit_id=unit.id,
                         ))
     for verb, count, unit_id in editorial.repeated_opening_verbs(doc):
@@ -1840,6 +1909,7 @@ def _high(findings: list[Finding]) -> set[tuple]:
 def _review(
     output: dict, docs: dict[DocumentKind, Document], ground: Callable[[Document], list[Finding]],
     base: CvDocument, evidence: dict[str, str], posting: str, company: str = '',
+    *, forbid_semicolons: bool = False,
 ) -> tuple[dict, list[Finding], list[dict], int]:
     reply = _ReviewEnvelope.model_validate(output)
     docs = docs.copy()
@@ -1887,7 +1957,8 @@ def _review(
             continue
         if proposed.kind in ('rephrase', 'shorten') and unit.origin == 'ai' and not unit.hidden and key not in touched:
             candidate = apply_patch(doc, unit.id, text, 'ai')
-            if (_valid_review_edit(candidate, docs, unit, base, evidence, posting, company)
+            if (_valid_review_edit(candidate, docs, unit, base, evidence, posting, company,
+                                   forbid_semicolons=forbid_semicolons)
                     and not _high(ground(candidate)) - _high(ground(doc))):
                 docs[kind] = candidate
                 touched.add(key)
@@ -1908,14 +1979,15 @@ def _review(
 def _valid_review_edit(
     candidate: Document, docs: dict[DocumentKind, Document], unit: Unit,
     base: CvDocument, evidence: dict[str, str], posting: str, company: str,
+    *, forbid_semicolons: bool = False,
 ) -> bool:
     if isinstance(candidate, CvDocument):
+        expected_sentences = len(editorial.sentences(unit.text))
         for section in candidate.sections:
             if section.kind == 'profile' and any(
-                u.id == unit.id and len(editorial.sentences(u.text)) != 1 for u in section.units
+                u.id == unit.id and len(editorial.sentences(u.text)) != expected_sentences
+                for u in section.units
             ):
-                return False
-            if any(u.id == unit.id for entry in section.entries for u in entry.units):
                 return False
 
     cv = candidate if isinstance(candidate, CvDocument) else docs['cv']
@@ -1923,8 +1995,8 @@ def _valid_review_edit(
     def blocking_keys(issues):
         return {(issue.code, issue.unit_id) for issue in issues if issue.code in _BLOCKING_PROSE_CODES}
 
-    old_cv_all = _cv_prose_issues(docs['cv'])
-    new_cv_all = _cv_prose_issues(cv)
+    old_cv_all = _cv_prose_issues(docs['cv'], forbid_semicolons=forbid_semicolons)
+    new_cv_all = _cv_prose_issues(cv, forbid_semicolons=forbid_semicolons)
     if blocking_keys(new_cv_all) - blocking_keys(old_cv_all):
         return False
     _cv_no_regress = frozenset({
@@ -1966,6 +2038,10 @@ def _valid_review_edit(
         before = {(f.unit_id, f.message) for f in _qualifier_findings(docs['cv'], evidence)}
         after = {(f.unit_id, f.message) for f in _qualifier_findings(candidate, evidence)}
         if after - before:
+            return False
+        before_details = {f.unit_id for f in _detail_findings(docs['cv'], evidence)}
+        after_details = {f.unit_id for f in _detail_findings(candidate, evidence)}
+        if after_details - before_details:
             return False
         for section in candidate.sections:
             if section.kind == 'skills':
@@ -2083,6 +2159,8 @@ def prepare_documents(
         stats.update(state='fallback' if fallback else 'resumed',
                      attempts=checkpoint.attempts, seconds=checkpoint.seconds)
 
+    forbid_semicolons = _forbids_cv_semicolons(inp.profile)
+
     started, key, stats = start('cv')
     checkpoint = _load(hooks, key, _CvCheckpoint)
     cv_state = 'completed'
@@ -2102,7 +2180,12 @@ def prepare_documents(
         def accept_cv(output: dict):
             nonlocal last_render
             doc, findings = accept_grounded(
-                lambda reply: _cv_from_slots(reply, cv_response, slot_map, base), output,
+                lambda reply: _cv_from_slots(
+                    reply, cv_response, slot_map, base,
+                    forbid_semicolons=forbid_semicolons,
+                    target_title=str(inp.job.get('title') or ''),
+                ),
+                output,
             )
             stats['keywords'] = keyword_coverage(output, doc)
             telemetry, render_findings = _render('cv', doc, render)
@@ -2138,7 +2221,7 @@ def prepare_documents(
             renders['cv'], render_findings = _render('cv', cv, render)
         cv_findings = (
             draft_findings
-            + _issues_to_findings('cv', _cv_prose_issues(cv))
+            + _issues_to_findings('cv', _cv_prose_issues(cv, forbid_semicolons=forbid_semicolons))
             + _detail_findings(cv, evidence)
             + _qualifier_findings(cv, evidence)
             + ground(cv)
@@ -2217,6 +2300,7 @@ def prepare_documents(
             def accept_review(output):
                 reviewed, review_findings, patches, malformed = _review(
                     output, docs, ground, base, evidence, posting, company,
+                    forbid_semicolons=forbid_semicolons,
                 )
                 checked = {}
                 for kind, doc in reviewed.items():
@@ -2243,7 +2327,7 @@ def prepare_documents(
                 if isinstance(doc, CvDocument):
                     final_findings[kind] = (
                         draft_findings
-                        + _issues_to_findings('cv', _cv_prose_issues(doc))
+                        + _issues_to_findings('cv', _cv_prose_issues(doc, forbid_semicolons=forbid_semicolons))
                         + _detail_findings(doc, evidence)
                         + _qualifier_findings(doc, evidence)
                         + final_findings[kind]

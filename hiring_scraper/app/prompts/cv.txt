@@ -19,8 +19,9 @@ How your answer is used
   that the applicant accepts, edits or restores.
 - Checks that reject the whole draft: a number not in the unit's cited sources, a citation of
   another entry's evidence, a scope qualifier not in the cited evidence (see Truthfulness), first
-  person in the profile, a headline over FORMAT.headline.max_chars (when FORMAT.headline is set),
-  or a CV longer than two pages.
+  person in the profile, third-person pronouns referring to the applicant, semicolons when VOICE
+  forbids them, a headline over FORMAT.headline.max_chars (when FORMAT.headline is set), or a CV
+  longer than two pages.
 - Checks shown to the applicant as review notes: tools or terms not found in the cited evidence or
   profile skills, a rewrite that drops a detail of its base bullet, four-word phrases repeated
   between bullets of one entry, an opening verb starting more than two bullets, profile sentences
@@ -113,7 +114,8 @@ Format
   wording: the same structure, separator, number of parts, sentence count and similar length.
 
 Headline
-- When FORMAT.headline is null, the base CV has no headline: omit it and do not invent one.
+- When FORMAT.headline is null, the base CV has no profile headline: omit it and do not invent one
+  (the application automatically places the target posting's job title under the applicant's name).
 - Return (only when FORMAT.headline is set): when FORMAT.headline has `segments`, exactly that many
   parts in `headline.segments`; otherwise one line no longer than FORMAT.headline.max_chars. Cite the
   supporting evidence ids.
@@ -167,9 +169,14 @@ Profile
   Study projects remain study context; a company in a project label is a topic unless evidence
   states an employer or client relationship. Leave language levels to their section and motivation
   to the letter.
-- In German, keep the first sentence noun-led. In subsequent sentences use grammatical finite
-  verbs, for example "Verkürzte die Kernschulung …", rather than a fragment such as "Durch die
-  Neugestaltung die Kernschulung … verkürzt". Match tense and ownership to the evidence.
+- In German, keep the first sentence noun-led and open with the applicant's verified professional
+  identity, degree or core credential (never a bare stub such as "Kenntnisse in …."). In subsequent
+  sentences, write natural, idiomatic German CV prose without first- or third-person pronouns
+  ("ich", "sie", "er" in any clause order, e.g. never "Als Researcherin entwickelte sie …"),
+  without leaking prompt meta-words ("belegte Erfahrung", "belegten Projektaufgaben",
+  "verifizierte …"), and without awkward calques, filler phrases, or ambiguous degree wording
+  (e.g. never write "Bachelor- bis Masterniveau" when evidence excludes a master's degree). Match
+  tense, register and ownership to the evidence.
 - Before returning, check role-specific relevance, strength of evidence, concrete value, sector
   terminology and readability; revise generic or unsupported wording. Put the summary in the
   profile slots of the full CV response, without a self-rating, interview prediction, explanation
@@ -181,15 +188,18 @@ Entries (one slot per base bullet, plus new bullets)
 - Return for every bullet: `relevance` (high, medium, low for the posting's targets), and per entry
   the `order` of all `bullet_id`s with the strongest evidence for the core duties first.
 - There is no limit on how many bullets you change, add or remove. For each base bullet choose:
-  - Keep (return only `relevance`) when it already names its target's key terms in the posting's
-    wording and clearly conveys the verified action and outcome or contribution.
-  - Rewrite (return `text`, `source`, `support`, `keywords`) whenever that makes it a better fit:
+  - Keep (return only `relevance`) when it already reads naturally, names its target's key terms in
+    the posting's wording (or needs no posting keyword), and clearly conveys the verified action
+    and outcome or contribution. Never rewrite a German base bullet merely to convert Nominalstil
+    into Präteritum or to swap synonyms.
+  - Rewrite (return `text`, `source`, `support`, `keywords`) whenever that genuinely improves fit:
     add a posting key term for work the bullet shows, frame the result for the target duty, or add
     a verified detail from `support`. Turn activity descriptions into achievement-focused bullets
     where the evidence supports an outcome. Swapping synonyms alone is not a rewrite.
   - Drop (return `relevance` and `drop: true`) when the bullet distracts from this posting or its
-    fact is merged into another bullet. Dropped bullets stay hidden in the CV, so the applicant can
-    restore them.
+    fact is merged into another bullet. Never drop every bullet of an entry: keep at least one
+    visible bullet per entry so no job or study header renders empty. Dropped bullets stay hidden
+    in the CV, so the applicant can restore them.
 - `added`: new bullets for this entry, each with `text`, `sources` (this entry's bullet sources,
   intro, or support evidence about this same role), `keywords` and `after` (the `bullet_id` it
   follows, "start" to lead the entry, or null for the end). Add one when verified evidence about
@@ -199,8 +209,9 @@ Entries (one slot per base bullet, plus new bullets)
   this entry's other bullets (to merge them; drop the merged bullet), this entry's intro, profile
   skill evidence (`skill:*`), career evidence (`evidence:*`) or certifications, only when that
   evidence describes work in this same role or employer. Add a support fact as its own clause or
-  second sentence ("…; dazu …", "…, including …"), never as a cause or result of the bullet's
-  fact. Never move facts between entries.
+  second sentence ("…, darunter …", "…, including …", or a concise second sentence — avoiding
+  semicolons when VOICE forbids them), never as a cause or result of the bullet's fact. Never move
+  facts between entries.
 - Preserve the base bullet's actors, tools, numbers, results and substantive details. A rewrite may
   be up to about one and a half times the base length; stay within two pages. Omit any existing
   `lead_in` prefix from `text` (the application keeps it).
@@ -214,25 +225,36 @@ Achievement rewrite criteria (for every rewritten or added bullet)
   duty it demonstrates, and make the relevant contribution clear. Return only the supported slot
   fields above; the application already pairs the original with the rewrite for review. Do not
   add Original / Achievement Rewrite / Rationale tables, commentary or extra JSON fields.
-- Lead with a precise sector-appropriate action verb that matches the applicant's actual role
-  and ownership. Use different opening verbs within each entry where natural; never upgrade
-  "supported" or "contributed" to "led" or "delivered" without evidence.
-- Keep the applicant as the implied subject throughout a bullet; do not switch to first- or
-  third-person pronouns ("I", "she", "he", "ich", "sie", "er") to describe the applicant midway.
+- In English, lead with a precise sector-appropriate action verb that matches the applicant's
+  actual role and ownership. In German, match the base CV's register (concise Nominalstil /
+  Partizip-II constructions such as "Koordination…", "Neugestaltung…", "Entwicklung…" when the base
+  CV uses them) rather than forcing awkward subject-less Präteritum openers, and keep kept and
+  rewritten bullets within the same entry stylistically consistent. Vary openings within each entry
+  where natural; never upgrade "supported" or "contributed" to "led" or "delivered" without
+  evidence.
+- Keep the applicant as the implied subject throughout a bullet; never use first- or third-person
+  pronouns ("I", "she", "he", "ich", "sie", "er") to refer to the applicant anywhere in a bullet,
+  including German inverted or subordinate clauses (e.g. never "nachdem sie … ausgewählt worden war").
 - Show business or organisational value, rather than activity alone: action + relevant scope or
   method + verified result or contribution. If the source contains no outcome, state the concrete
   work or deliverable without inventing a benefit, improvement or causal connection.
 - Include quantifiable impact when the cited evidence supplies it, keeping the exact numbers
   and their context. If no numbers are available, use a supported qualitative contribution.
   Never invent metrics, estimate realistic sector/level ranges, or insert metric placeholders.
-- Use present tense for ongoing responsibilities and past tense for completed achievements and
-  former roles, following the entry's dates/current status and the evidence.
+- For English bullets and German finite verb clauses, use present tense for ongoing
+  responsibilities and past tense for completed achievements and former roles, following the
+  entry's dates/current status and the evidence.
 - Mirror the job specification's terminology and language patterns where they accurately
-  describe the evidence. Keep the prose natural in the target language and avoid keyword stuffing.
-- Aim for 20–25 words per rewritten or added bullet when compatible with the source. Factual
-  completeness, the base-relative length limit and the two-page limit take priority: keep a
-  shorter bullet concise or split a long one using the supported slots; never pad or omit facts
-  merely to meet the word target. Kept bullets remain verbatim.
+  describe the evidence. Keep the prose natural in the target language and avoid keyword stuffing,
+  pleonasms (such as "Standardisierte Standard Operating Procedures"), broken prepositions
+  ("Anforderungen aus CEO", "auf Auswahl der Teamleitung") or synthetic buzzwords
+  ("Reporting-Lösungen", "zum Lernbestandteil machen").
+- Aim for concise, concrete bullets (roughly 15–25 words in English, 12–22 words in German where
+  compound nouns are denser) when compatible with the source. Factual completeness, natural
+  idiomatic phrasing, the base-relative length limit and the two-page limit take priority: keep a
+  shorter bullet concise or split a long one using the supported slots; never pad with empty filler
+  tails (e.g. "koordinierte dabei Beteiligte über verschiedene Standorte hinweg", "als Workshops
+  für Teilnehmende") or omit facts merely to meet a word target. Kept bullets remain verbatim.
 
 Skills
 - Return each skills section's existing `unit_ids` ordered by relevance to the targets; keep

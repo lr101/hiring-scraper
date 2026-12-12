@@ -1040,15 +1040,27 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             response.model_validate(draft)
 
-    def test_review_leaves_rewritten_bullet_edits_as_suggestions(self):
+    def test_review_auto_applies_safe_bullet_rephrase_and_leaves_content_or_regressing_edits_manual(self):
         result = self.run_with(review={'findings': [], 'patches': [{
             'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase',
-            'text': 'Directed a public workshop with librarians.',
+            'text': 'Planned a public workshop with librarians.',
         }]})
         bullet = result.cv['sections'][1]['entries'][0]['units'][0]
+        self.assertEqual(bullet['text'], 'Planned a public workshop with librarians.')
+        self.assertEqual(result.telemetry['applied_patches'], [
+            {'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase'},
+        ])
+
+        # Fresh state: rephrases that add an unsupported qualifier stay as manual suggestions.
+        self.setUp()
+        manual = self.run_with(review={'findings': [], 'patches': [{
+            'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase',
+            'text': 'Designed a technical software workshop with librarians.',
+        }]})
+        bullet = manual.cv['sections'][1]['entries'][0]['units'][0]
         self.assertEqual(bullet['text'], 'Designed a public workshop with librarians.')
-        self.assertEqual(result.telemetry['applied_patches'], [])
-        self.assertTrue(any(f['unit_id'] == bullet['id'] for f in result.findings))
+        self.assertEqual(manual.telemetry['applied_patches'], [])
+        self.assertTrue(any(f['unit_id'] == bullet['id'] for f in manual.findings))
 
     def test_unknown_entry_or_dropped_bullet_is_rejected_by_cv_schema(self):
         base = CvDocument.model_validate(self.inp.base_cv)
@@ -1858,9 +1870,10 @@ class CvFormatTests(unittest.TestCase):
                 self.assertNotIn('u-headline', [u['id'] for u in pipeline._units(doc)])
                 self.assertIn('u-headline', [u['id'] for u in pipeline._units(doc, include_empty_headline=True)])
 
-    def test_prepare_documents_without_base_headline_does_not_create_one(self):
+    def test_prepare_documents_without_base_headline_uses_cleaned_target_job_title(self):
         inp = inputs(mode='full')
         inp.base_cv['headline']['text'] = ''
+        inp.job['title'] = 'Digital Product Owner (m/w/d)'
         no_headline_cv = cv_reply()
         no_headline_cv.pop('headline')
         no_headline_cv['profile']['first'] = {
@@ -1882,9 +1895,15 @@ class CvFormatTests(unittest.TestCase):
         hooks = pipeline.StageHooks(lambda _: None, lambda *_: None, lambda _: None, lambda: False)
         result = pipeline.prepare_documents(inp, fake_generate, hooks)
         self.assertNotIn('headline', seen_schemas[0]['properties'])
-        self.assertEqual(result.cv['headline']['text'], '')
+        self.assertEqual(result.cv['headline']['text'], 'Digital Product Owner')
         self.assertEqual(result.cv['headline']['origin'], 'source')
-        self.assertNotIn('"u-headline"', seen_prompts[2])
+        self.assertEqual(result.cv['headline']['sources'], ['job'])
+
+        # Clean stripping of diverse German/English gender tags.
+        self.assertEqual(pipeline._target_job_headline('Projektleiter (w/m/d) für Produktentwicklung'),
+                         'Projektleiter für Produktentwicklung')
+        self.assertEqual(pipeline._target_job_headline('Product Lead (all genders)'), 'Product Lead')
+        self.assertEqual(pipeline._target_job_headline('Vehicle Test Engineer (f/m/d)'), 'Vehicle Test Engineer')
 
 
 class TailoringContractTests(unittest.TestCase):
@@ -2141,3 +2160,156 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         letter = pipeline._letter_draft(reply, inp, base)
         self.assertTrue(letter.email_body.startswith('die Stelle als Designerin'))
         self.assertIn('E-Mail angehängt.', letter.email_body)
+
+
+class GermanCvQualityRegressionTests(unittest.TestCase):
+    def test_voice_passes_custom_instructions_to_prompt(self):
+        inp = replace(inputs(), profile={
+            **inputs().profile,
+            'custom_instructions': 'CV rules: no semicolons. Put VP briefing bullet first.',
+        })
+        voice = pipeline._voice(inp)
+        self.assertEqual(voice['custom_instructions'], 'CV rules: no semicolons. Put VP briefing bullet first.')
+
+    def test_plain_strips_soft_hyphens_and_reading_order_ignores_soft_hyphens(self):
+        from hiring_scraper.app.application_pdf import _reading_order_check
+
+        cleaned = pipeline._plain('Coach\u00adte etwa 15 Studierende\u200b für Präsentationen.')
+        self.assertEqual(cleaned, 'Coachte etwa 15 Studierende für Präsentationen.')
+
+        doc = CvDocument.model_validate({
+            **inputs().base_cv,
+            'language': 'de',
+            'headline': {'id': 'u-headline', 'text': ''},
+            'sections': [{
+                'id': 's-work',
+                'title': 'Berufserfahrung',
+                'kind': 'experience',
+                'entries': [{
+                    'id': 'work-1',
+                    'kind': 'work',
+                    'locked': {'company': 'Institut', 'title': 'Koordinatorin', 'location': 'Berlin', 'start': '2021-01', 'end': '2022-01', 'current': False},
+                    'units': [{'id': 'u-b1', 'text': 'Coach\u00adte etwa 15 Studierende für Projektpräsentationen.', 'origin': 'ai'}],
+                }],
+            }],
+        })
+        check = _reading_order_check(doc, 'Berufserfahrung Institut Koordinatorin Coachte etwa 15 Studierende für Projektpräsentationen.')
+        self.assertEqual(check['status'], 'passed')
+
+    def test_cv_never_leaves_entry_empty_when_all_bullets_dropped(self):
+        base_data = deepcopy(inputs().base_cv)
+        base_data['sections'][1]['entries'][0]['units'].append(
+            {'id': 'u-visit', 'text': 'Surveyed visiting teachers about exhibition access.'},
+        )
+        base = CvDocument.model_validate(base_data)
+        _, response, slot_map = pipeline._cv_contract(base)
+        reply = cv_reply()
+        reply['entries']['work-1'] = {
+            'order': ['u-base-bullet', 'u-visit'],
+            'bullets': {
+                'u-base-bullet': {'relevance': 'low', 'drop': True},
+                'u-visit': {'relevance': 'low', 'drop': True},
+            },
+            'added': [],
+        }
+        doc, findings = pipeline._cv_from_slots(reply, response, slot_map, base)
+        visible = [u for u in doc.sections[1].entries[0].units if not u.hidden]
+        hidden = [u for u in doc.sections[1].entries[0].units if u.hidden]
+        self.assertEqual([u.id for u in visible], ['u-base-bullet'])
+        self.assertEqual([u.id for u in hidden], ['u-visit'])
+        self.assertFalse(any(f.unit_id == 'u-base-bullet' and 'left out' in f.message for f in findings))
+
+    def test_german_third_person_and_calque_detection_without_plural_false_positives(self):
+        from hiring_scraper.documents import editorial
+
+        self.assertTrue(editorial.has_third_person_applicant(
+            'Als Researcherin entwickelte sie eine Datenpipeline in Python und MATLAB.', 'de',
+        ))
+        self.assertTrue(editorial.has_third_person_applicant(
+            'Entwickelte einen Prototyp, nachdem sie für das Programm ausgewählt worden war.', 'de',
+        ))
+        # Accusative plural "sie" referring to students must NOT be flagged.
+        self.assertFalse(editorial.has_third_person_applicant(
+            'Coachte etwa 15 Studierende für Projektpräsentationen und unterstützte sie bei Bewerbungsgesprächen.', 'de',
+        ))
+        for bad in (
+            'Informierte auf Auswahl der Teamleitung den neuen Vice President über Kundenprobleme.',
+            'Standardisierte Standard Operating Procedures (SOPs) für die Dokumentation.',
+            'Bündelte Anforderungen aus CEO, HR, Vertrieb und Operations.',
+            'Verkürzte die Schulung und machte echte Kundentickets früh zum Lernbestandteil.',
+        ):
+            with self.subTest(bad=bad):
+                self.assertTrue(editorial.has_awkward_de_verb_phrase(bad))
+
+    def test_cv_forbids_semicolons_when_requested_in_profile(self):
+        inp = replace(inputs(), profile={
+            **inputs().profile,
+            'custom_instructions': 'CV rules: max 2 pages, no semicolons.',
+        })
+        self.assertTrue(pipeline._forbids_cv_semicolons(inp.profile))
+        base = CvDocument.model_validate(inp.base_cv)
+        _, response, slot_map = pipeline._cv_contract(base)
+        reply = cv_reply()
+        reply['entries']['work-1']['bullets']['u-base-bullet']['text'] = (
+            'Designed a public workshop with librarians; new visitors joined early.'
+        )
+        with self.assertRaises(pipeline._InvalidResponse) as ctx:
+            pipeline._cv_from_slots(reply, response, slot_map, base, forbid_semicolons=True)
+        self.assertIn('cv_forbidden_semicolon', ctx.exception.codes)
+
+    def test_review_auto_applies_rephrase_on_multi_sentence_profile_preserving_sentence_count(self):
+        base_data = deepcopy(inputs().base_cv)
+        base_data['language'] = 'de'
+        base_data['sections'][0]['units'] = [{
+            'id': 'u-ai-profile-1',
+            'text': (
+                'Ausstellungsplanerin mit Erfahrung in Besucherforschung. '
+                'Entwicklung von Prototypen für Workshops. '
+                'Koordination interdisziplinärer Projekte.'
+            ),
+            'origin': 'ai',
+            'sources': ['cv:work-1:b1'],
+        }]
+        inp = replace(inputs(), base_cv=base_data, language='de')
+        base = CvDocument.model_validate(base_data)
+        evidence = pipeline.build_evidence(base, inp.profile)
+        doc = base.model_copy(deep=True)
+        doc.sections[0].units[0].origin = 'ai'
+        doc.sections[0].units[0].sources = ['cv:work-1:b1']
+        letter = pipeline._letter_draft(letter_reply(), inp, base)
+        docs = {'cv': doc, 'letter': letter}
+
+        # Valid 3-sentence rephrase on 3-sentence profile unit auto-applies.
+        good_patch = {
+            'findings': [],
+            'patches': [{
+                'document': 'cv',
+                'unit_id': doc.sections[0].units[0].id,
+                'kind': 'rephrase',
+                'text': (
+                    'Ausstellungsplanerin mit Fokus auf Besucherforschung. '
+                    'Entwicklung praxisnaher Prototypen für Workshops. '
+                    'Abstimmung interdisziplinärer Projektteams.'
+                ),
+            }],
+        }
+        reviewed, _, applied, _ = pipeline._review(
+            good_patch, docs, lambda d: [], base, evidence, inp.job['description'],
+        )
+        self.assertEqual(len(applied), 1)
+        self.assertIn('Abstimmung interdisziplinärer Projektteams.', reviewed['cv'].sections[0].units[0].text)
+
+        # Changing sentence count (3 -> 2) is rejected as unsafe.
+        bad_patch = {
+            'findings': [],
+            'patches': [{
+                'document': 'cv',
+                'unit_id': doc.sections[0].units[0].id,
+                'kind': 'rephrase',
+                'text': 'Ausstellungsplanerin mit Fokus auf Besucherforschung. Abstimmung interdisziplinärer Projektteams.',
+            }],
+        }
+        _, _, applied_bad, _ = pipeline._review(
+            bad_patch, docs, lambda d: [], base, evidence, inp.job['description'],
+        )
+        self.assertEqual(applied_bad, [])

@@ -136,6 +136,19 @@ _DE_THIRD_PERSON_SUBJ_RE = re.compile(
     r'übernahm|verantwortete|steuerte|prüfte|analysierte|gestaltete|organisierte|'
     r'unterstützte|definierte|präzisierte|strukturierte|konzipierte|plante)\b', re.I,
 )
+_DE_THIRD_PERSON_INV_RE = re.compile(
+    r'\b(?:entwickelte|koordinierte|leitete|erstellte|gestaltete|analysierte|konzipierte|'
+    r'strukturierte|baute|steuerte|übernahm|verantwortete|präsentierte|pitchte|'
+    r'standardisierte|automatisierte|optimierte|verkürzte)\s+(?:sie|er)\s+'
+    r'(?:ein(?:e[nrms]?)?|den|die|das|für|in|im|am|an|mit|bei)\b',
+    re.I,
+)
+_DE_THIRD_PERSON_SUBORD_RE = re.compile(
+    r'\b(?:nachdem|als|bevor|obwohl|weil)\s+(?:sie|er)\b[^.!?]{0,140}\b'
+    r'(?:war|wurde|hatte|konnte|sollte|übernahm|entwickelte|koordinierte|leitete|'
+    r'erstellte|gestaltete|analysierte|baute|führte)\b',
+    re.I,
+)
 _EN_PAST_VERB_OPENERS = frozenset(
     'led built designed developed managed coordinated created delivered gathered analyzed '
     'analysed tracked organized organised translated supported worked provided produced '
@@ -173,9 +186,16 @@ _DE_COMPOUND_HEAD_SUFFIXES = (
 )
 _DE_COORD_RE = re.compile(r'\b([A-ZÄÖÜ][a-zäöüß]{1,})\s+(und|oder|sowie)\s+([A-ZÄÖÜ][a-zäöüß]{5,})\b')
 
-# Awkward German verb-noun constructions
+# Awkward German verb-noun constructions, calques and pleonasms in CV prose
 _DE_AWKWARD_VERB_RE = re.compile(
-    r'\b(?:leitete\s+(?:ich\s+)?die\s+koordination|führte\s+(?:ich\s+)?die\s+koordination\s+durch)\b',
+    r'\b(?:'
+    r'leitete\s+(?:ich\s+)?die\s+koordination|'
+    r'führte\s+(?:ich\s+)?die\s+koordination\s+durch|'
+    r'auf\s+auswahl\s+(?:der|des|von)|'
+    r'standardisierte\s+standard\s+operating\s+procedures|'
+    r'anforderungen\s+aus\s+(?:ceo|geschäftsführer(?:in)?|vp|vice\s+president)|'
+    r'zum\s+lernbestandteil'
+    r')\b',
     re.I,
 )
 
@@ -241,7 +261,12 @@ def has_third_person_applicant(text: str, language: DocumentLanguage) -> bool:
     """Detect third-person pronouns referring to the applicant in CV prose (e.g. 'die sie koordinierte')."""
     cleaned = _QUOTED_SPAN.sub(' ', text)
     if language == 'de':
-        return bool(_DE_THIRD_PERSON_REL_RE.search(cleaned) or _DE_THIRD_PERSON_SUBJ_RE.search(cleaned))
+        return bool(
+            _DE_THIRD_PERSON_REL_RE.search(cleaned)
+            or _DE_THIRD_PERSON_SUBJ_RE.search(cleaned)
+            or _DE_THIRD_PERSON_INV_RE.search(cleaned)
+            or _DE_THIRD_PERSON_SUBORD_RE.search(cleaned)
+        )
     return bool(_EN_THIRD_PERSON_RE.search(cleaned))
 
 
