@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.28'
+PIPELINE_VERSION = 'application-documents-v2.29'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -58,6 +58,7 @@ _BLOCKING_PROSE_CODES = frozenset({
     'letter_email_paragraph_count',
     'letter_email_too_long',
     'letter_email_boilerplate',
+    'letter_email_opening',
 })
 
 _EMAIL_GREETING_RE = re.compile(
@@ -71,6 +72,11 @@ _EMAIL_SIGNOFF_RE = re.compile(
 )
 _EMAIL_PHONE_RE = re.compile(
     r'(?:\+\d[\d\s()/-]{6,}\d|(?:tel\.?|telefon|phone|mobil|handy)\s*:?\s*\+?\d[\d\s()/-]{5,}\d)',
+    re.I,
+)
+_EMAIL_OPENING_RE = re.compile(
+    r'\b(?:bewerb\w*|stellenausschreibung|ausschreibung|stellenanzeige|stelle|position|vakanz|anbei|anhang|'
+    r'apply\w*|application|opening|role|vacancy|posting|attached|attaching|enclos\w*)\b',
     re.I,
 )
 _PROFILE_CEFR_LEAK_RE = re.compile(
@@ -1912,6 +1918,13 @@ def _letter_draft(
                 'Do not include a phone number in email_body.',
                 'review_format',
                 'The application email body included a phone number.',
+            ))
+        if email_paragraphs and not _EMAIL_OPENING_RE.search(email_paragraphs[0]):
+            email_issues.append(_ProseIssue(
+                'letter_email_opening',
+                'Paragraph 1 of email_body must open like a real job application email by directly stating that you are applying for (or sending your application for) the advertised role.',
+                'review_format',
+                'The application email opening did not state that the applicant is applying for the role.',
             ))
     title = _clean_letter_subject_title(inp, cv, base)
     if title:

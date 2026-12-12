@@ -195,6 +195,12 @@ job. Digests run while auto-apply is enabled and SMTP is configured; live mode i
 The recipient must equal `RADIUS_APPLY_FROM`, an address in `RADIUS_APPLY_ADDRESS_ALIASES`, or your
 profile email; otherwise digests stay off (log code `notify_to_not_owned`).
 
+The overview summarizes the last 24 hours: newly discovered postings (including how many remain
+active, meet `min_score`, and reach `manual_score`), completed company discoveries and feed scans,
+confirmed live auto-sends by channel, and employer inbox replies (when any arrived). Daily limit
+usage resets at midnight UTC and includes uncertain attempts, and queue counts show the current
+auto-apply backlog. These figures add context to existing updates and never trigger an email alone.
+
 Each batched email groups new updates since the previous digest into up to four sections:
 
 * **Applied** (`sent` email and website applications)
