@@ -222,12 +222,17 @@ _QUALIFIER_STEMS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 # German non-noun words that MUST start lowercase after a comma-ended salutation
 _DE_LOWERCASE_OPENERS = frozenset(
-    'an bei mit für in als durch nach seit über von zu zur zum ich mein meine meinem meinen '
-    'meiner meines der die das den dem ein eine einen einem einer eines diese dieser dieses '
-    'diesem diesen was wie wenn weil während besonders gerade schon bereits aktuell derzeit '
-    'gern gerne viele sowohl nicht direkt aus seitdem warum wo obwohl damit dabei dafür dort '
-    'hier heute oft stets im am vom beim ins ans aufs um vor unter neben hinter zwischen '
-    'trotz wegen statt ohne gegen bis seitens zudem außerdem darüber hinaus'.split()
+    'an bei mit für in als durch nach seit über von zu zur zum ich mich mir mein meine meinem meinen '
+    'meiner meines es man wir uns unser unsere unserem unseren unserer unseres der die das den dem '
+    'ein eine einen einem einer eines diese dieser dieses diesem diesen welche welcher welches '
+    'welchem welchen jeder jede jedes jedem jeden alle aller allem allen alles einige mehrere wenige '
+    'beide beides beiden solche solcher solches solchem solchen was wie wenn weil während besonders '
+    'insbesondere speziell genau gerade schon bereits aktuell derzeit tatsächlich persönlich '
+    'fachlich inhaltlich beruflich methodisch sehr ganz so auch noch nur immer nun jetzt dann gern '
+    'gerne viele sowohl nicht direkt aus seitdem warum wo obwohl damit dabei dafür daraus darin '
+    'darauf darunter davon dazu deshalb deswegen daher jedoch allerdings dennoch indem sobald '
+    'solange sofern falls ob dass dort hier heute oft stets im am vom beim ins ans aufs um vor unter '
+    'neben hinter zwischen trotz wegen statt ohne gegen bis seitens zudem außerdem darüber hinaus'.split()
 )
 
 # Cliché two-word ending starters that should not repeat across paragraphs

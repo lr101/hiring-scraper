@@ -255,6 +255,77 @@ class BrowserGuard(unittest.TestCase):
         time.sleep(1)
         self.assertEqual(SUBMISSIONS, [])
 
+    def test_hidden_file_input_and_dropzone_button_uploads_and_hidden_checkbox(self):
+        self.session.call(self.session.page.set_content('''<form id="application" method="post" action="/submitted">
+          <div class="dropzone" style="width:320px;height:80px">
+            <span style="display:none"><input id="cv-hidden" type="file" name="cv" style="display:none"></span>
+            <span>Lebenslauf hochladen</span>
+          </div>
+          <div style="margin-top:12px">
+            <button id="dynamic-upload" type="button">Datei vom Gerät wählen</button>
+            <span id="dynamic-result"></span>
+          </div>
+          <label style="display:inline-block;margin-top:12px">
+            <input type="checkbox" name="permit" style="display:none">
+            <span>Arbeitserlaubnis vorhanden</span>
+          </label>
+          <section hidden>
+            <div class="step-upload"><input type="file" name="hidden_step_cv"></div>
+            <button type="button">Weiter</button>
+          </section>
+          <input type="text" name="first" value="Mara">
+          <input type="text" name="last" value="Feldmann">
+          <button type="submit">Bewerbung absenden</button>
+        </form>
+        <script>
+          document.getElementById('dynamic-upload').addEventListener('click', () => {
+            const input = document.createElement('input');
+            input.type = 'file';
+            input.style.display = 'none';
+            document.body.appendChild(input);
+            input.addEventListener('change', () => {
+              document.getElementById('dynamic-result').textContent = input.files[0]?.name || '';
+              input.remove();
+            });
+            input.click();
+          });
+        </script>'''))
+        page = self.tool('observe')
+        field_names = [f.get('name') for f in page['frames'][0]['fields']]
+        self.assertIn('cv', field_names)
+        self.assertNotIn('hidden_step_cv', field_names)
+
+        # 1. Hidden <input type="file"> inside a visible dropzone uploads directly.
+        cv_ref = next(f['ref'] for f in page['frames'][0]['fields'] if f.get('name') == 'cv')
+        upload_res = self.tool('upload_file', ref=cv_ref, document='cv')
+        self.assertEqual(upload_res['uploaded'], 'cv.pdf')
+        self.assertEqual(
+            self.session.call(self.session.page.evaluate(
+                "() => [...document.getElementById('cv-hidden').files].map(f => f.name)"
+            )),
+            ['cv.pdf'],
+        )
+
+        # 2. Styled upload button that dynamically opens a file chooser works via expect_file_chooser.
+        btn_ref = next(b['ref'] for b in page['frames'][0]['buttons'] if 'Datei vom Gerät wählen' in b['text'])
+        dyn_res = self.tool('upload_file', ref=btn_ref, document='cv')
+        self.assertEqual(dyn_res['uploaded'], 'cv.pdf')
+        self.assertEqual(
+            self.session.call(self.session.page.text_content('#dynamic-result')),
+            'cv.pdf',
+        )
+
+        # 3. Styled hidden checkbox toggles without failing scroll_into_view_if_needed.
+        permit_ref = next(f['ref'] for f in page['frames'][0]['fields'] if f.get('name') == 'permit')
+        self.tool('set_checked', ref=permit_ref, checked=True)
+        self.assertTrue(self.session.call(self.session.page.is_checked('input[name=permit]')))
+
+        # 4. upload_file refuses final submit controls and never submits.
+        submit_ref = next(b['ref'] for b in page['frames'][0]['buttons'] if 'Bewerbung absenden' in b['text'])
+        with self.assertRaises(apply_session.ToolRefused):
+            self.tool('upload_file', ref=submit_ref, document='cv')
+        self.assertEqual(SUBMISSIONS, [])
+
     def test_user_can_submit_after_taking_over(self):
         self.session.take_over()
         self.session._agent_active = False

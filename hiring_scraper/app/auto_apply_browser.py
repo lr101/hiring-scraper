@@ -102,9 +102,9 @@ _SENSITIVE_AUDIT_LABEL = re.compile(
 
 
 def _field_requires_cv_upload(field: dict) -> bool:
-    if field.get('type') != 'file':
+    if (field.get('kind') or field.get('type')) != 'file':
         return False
-    haystack = ' '.join(str(field.get(k) or '') for k in ('label', 'group', 'name', 'placeholder'))
+    haystack = ' '.join(str(field.get(k) or '') for k in ('label', 'group', 'name', 'placeholder', 'context'))
     if field.get('required'):
         return not (_OPTIONAL_ATTACHMENT_FIELD.search(haystack) and not _CV_FILE_FIELD.search(haystack))
     return bool(_CV_FILE_FIELD.search(haystack)) and not bool(_OPTIONAL_ATTACHMENT_FIELD.search(haystack))
@@ -301,7 +301,7 @@ class AutonomousApplySession(apply_session.ApplySession):
             key = str(args.get('key') or '').casefold()
             if 'enter' in key or 'space' in key:
                 raise apply_session.ToolRefused('Enter and Space can implicitly activate controls. Use explicit tools instead.')
-        if name in {'fill', 'type_text', 'select_option', 'set_checked'}:
+        if name in {'fill', 'type_text', 'select_option', 'set_checked', 'upload_file'}:
             locator = self._locator(str(args.get('ref') or ''))
             await self._check_not_captcha(locator)
             if name in {'fill', 'type_text'} and await locator.get_attribute('type') == 'password':
