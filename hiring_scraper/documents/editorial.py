@@ -233,18 +233,32 @@ _NON_VERB_OPENERS = frozenset(
     'at by for from in into of on over through to under with'.split()
 )
 _FORBIDDEN_LETTER_PUNCT = re.compile(r'[-–—\u2010\u2011\u2212;]')
+_FORBIDDEN_DE_LETTER_PUNCT = re.compile(
+    r'[–—\u2212;]|(?:\s[-‐‑]\s)|(?:^[-‐‑]\s)|(?:\s[-‐‑]$)',
+)
 
 
-def forbidden_letter_punctuation(text: str, ignore_phrases: Iterable[str] = ()) -> list[str]:
-    """Return forbidden dash, hyphen, or semicolon characters found in cover letter prose."""
+def forbidden_letter_punctuation(
+    text: str,
+    ignore_phrases: Iterable[str] = (),
+    *,
+    language: DocumentLanguage = 'en',
+) -> list[str]:
+    """Return forbidden dash, hyphen, or semicolon characters found in cover letter prose.
+
+    In German cover letters, grammatical compound and suspension hyphens (e.g. 'C1-Kurs',
+    '3D-Druck', 'Markt- und Nutzerbedürfnisse') are permitted while en/em dashes, semicolons,
+    and standalone spaced hyphens remain forbidden.
+    """
+    pattern = _FORBIDDEN_DE_LETTER_PUNCT if language == 'de' else _FORBIDDEN_LETTER_PUNCT
     cleaned = text
     for phrase in sorted(
-        {p.strip() for p in ignore_phrases if p and _FORBIDDEN_LETTER_PUNCT.search(p)},
+        {p.strip() for p in ignore_phrases if p and pattern.search(p)},
         key=len,
         reverse=True,
     ):
         cleaned = re.sub(rf'(?<!\w){re.escape(phrase)}(?!\w)', ' ', cleaned, flags=re.I)
-    return list(dict.fromkeys(_FORBIDDEN_LETTER_PUNCT.findall(cleaned)))
+    return list(dict.fromkeys(m.group(0).strip() or m.group(0) for m in pattern.finditer(cleaned)))
 
 
 

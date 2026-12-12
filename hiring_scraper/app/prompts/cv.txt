@@ -260,6 +260,13 @@ Skills
 - Return each skills section's existing `unit_ids` ordered by relevance to the targets; keep
   every item. Used: the items are reordered only.
 
+Project sections (when `PROJECT SECTIONS` is present)
+- Return every listed project section in `project_sections` (do not return an empty list when
+  `PROJECT SECTIONS` is provided), with its existing `unit_ids` ordered from most to least relevant
+  for the posting's targets (for example, placing a CAD/hardware project first for an engineering
+  role, a process-mapping project first for a process/operations role, or a product/research project
+  first for a product role); keep every item. Used: the items are reordered only.
+
 Gaps
 - Return in `gaps` each must-have (and notable nice-to-have) key term from TARGETS that no
   evidence supports, as a short term with its `need`. Never write unsupported terms into the CV.

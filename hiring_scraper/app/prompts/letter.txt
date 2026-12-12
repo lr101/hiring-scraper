@@ -49,14 +49,25 @@ Modern cover letter structure and output contract
 - `fit` (`text` + `sources`, or `null`): Visa Status, Language Skills, and Practical Readiness
   (1 to 3 concise sentences).
   - ALWAYS check EVIDENCE for verified visa or work authorization status (`profile:work_authorization`,
-    `profile:additional_information`, or a base CV visa/residence/work authorization section) and
-    language skills (`profile:language_levels` or a base CV languages/course section). Do NOT remove
-    or omit them. Whenever EVIDENCE supplies the applicant's current visa/work authorization status
-    or language skills, include `fit` and state those exact verified facts clearly, accurately, and
-    confidently (citing every supporting source id). Keep exact CEFR levels and ongoing courses
-    truthful (for example stating current B2 German and an ongoing C1 course when both are in
-    EVIDENCE).
-  - Include verified availability or notice period from EVIDENCE when helpful or requested in JOB.
+    `profile:additional_information`, `evidence:*`, or a base CV visa/residence/work authorization
+    section) and language skills (`profile:language_levels` or a base CV languages/course section).
+    Do NOT remove or omit them. Whenever EVIDENCE supplies the applicant's current visa/work
+    authorization status or language skills, include `fit` and state those exact verified facts
+    clearly, accurately, and reassuringly (citing every supporting source id).
+  - Frame work authorization so a hiring manager immediately sees there is NO bureaucratic hurdle
+    or risk for the company. For example, when EVIDENCE states the applicant is already in Germany
+    on a Chancenkarte (Opportunity Card) enabling a direct switch to an EU Blue Card or regular
+    work permit with no employer sponsorship costs, state that smoothly in natural prose (never write
+    choppy fragments such as "Deutschland arbeitsberechtigt." or leave HR guessing about sponsorship
+    effort).
+  - Present languages naturally and selectively in `fit`: highlight the working languages relevant
+    to the role (keeping exact CEFR levels and ongoing courses truthful, e.g. English C2, German B2
+    with an ongoing C1 course, native Spanish) instead of mechanically reciting every elementary/A2
+    language from the CV unless the posting asks for it.
+  - When JOB explicitly asks for salary expectations ("Gehaltsvorstellung") or earliest start date /
+    notice period ("Eintrittstermin", "frühestmöglich") AND EVIDENCE supplies `profile:salary`,
+    `profile:available_from`, or `profile:notice_period`, include those exact verified facts cleanly
+    in `fit`.
   - NEVER tack on a naked, context free skill or job mention in `fit` (for example never write "I
     also bring customer service experience from US and Canadian cases" without showing a concrete
     problem solved). If `fit` mentions an additional strength or international context, ground it
@@ -99,18 +110,17 @@ Modern cover letter structure and output contract
     after the comma ended salutation unless the first word is a noun, proper name, or Sie/Ihr.
 
 Strict punctuation and writing principles
-- STRICT PUNCTUATION RULE: NEVER use hyphens, dashes, or semicolons (`-`, `–`, `—`, `;`) anywhere
-  in the cover letter body or closing. Use periods, commas, or conjunctions instead. Rephrase
-  hyphenated compounds into clean, natural wording:
-  - In German, write "Erfahrung im Kundenservice" instead of "Kundenservice-Erfahrung", "Deutschkurs
-    auf Niveau C1" instead of "C1-Kurs", "Entwurfsstände" instead of "Design-Iterationen",
-    "klickbaren Prototyp" instead of "High-Fidelity-Prototyp", "Gespräche zur Anforderungsklärung"
-    instead of "Discovery-Gespräche", and "Marktbedürfnisse und Nutzerbedürfnisse" instead of
-    "Markt- und Nutzerbedürfnisse".
-  - In English, write "practical" or "hands on" without a hyphen, "across teams" instead of
-    "cross-functional", and split compound thoughts into crisp sentences instead of using dashes or
-    semicolons.
-  - Only keep a hyphen if it is literally part of a locked proper company name.
+- STRICT PUNCTUATION RULE:
+  - In German cover letters, NEVER use en-dashes, em-dashes, semicolons, or spaced hyphens
+    (`–`, `—`, `;`, ` - `) anywhere in the cover letter body or closing. Use normal German
+    orthography for grammatical compound and suspension hyphens (`-`, such as `C1-Kurs`, `3D-Druck`,
+    `CAD-Modelle`, `E-Mail`, `Ist-Soll-Analyse`, `Markt- und Nutzerbedürfnisse`,
+    `Stakeholder-Abstimmung`) where idiomatic, and use periods, commas, or conjunctions between
+    clauses.
+  - In English cover letters, NEVER use hyphens, dashes, or semicolons (`-`, `–`, `—`, `;`) anywhere
+    in the cover letter body or closing (except inside a literal locked hyphenated company name).
+    Write "practical" or "hands on" without a hyphen, "across teams" instead of "cross-functional",
+    and split compound thoughts into crisp sentences.
 - Aim for roughly 250 to 320 words total (including closing) so the letter fits cleanly on one A4
   page without crowding.
 - Write in the applicant's own voice (using VOICE notes and exemplars for tone and rhythm only) as

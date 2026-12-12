@@ -34,9 +34,11 @@ Voice and style
   coordinated compounds (e.g. "Markt- und Nutzerbedürfnisse"). Avoid English-to-German calques,
   pleonasms (e.g. "Standardisierte Standard Operating Procedures"), broken prepositions
   ("Anforderungen aus CEO", "auf Auswahl der Teamleitung"), and empty filler tails.
-- In cover letters (German and English), never use hyphens, dashes, or semicolons (-, –, —, ;);
-  write out coordinated phrases and compounds naturally instead. In English, use plain, direct
-  terms (e.g. "KPIs").
+- In German cover letters, never use en-dashes, em-dashes, semicolons, or spaced hyphens (–, —, ;,
+  " - "), while using standard grammatical German compound and suspension hyphens ("C1-Kurs",
+  "3D-Druck", "Markt- und Nutzerbedürfnisse") naturally. In English cover letters, never use
+  hyphens, dashes, or semicolons (-, –, —, ;); write out coordinated phrases and compounds naturally
+  instead. In English, use plain, direct terms (e.g. "KPIs").
 - Plain Unicode text only: no Markdown, no LaTeX, no soft hyphens or invisible formatting
   characters, no line breaks inside a unit. Return JSON matching the provided schema and nothing
   else.
