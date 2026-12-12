@@ -567,6 +567,85 @@ def application_emails(job: Job) -> list[str]:
     return list(accepted.values())
 
 
+_RECRUITING_EMAIL_LOCAL_RE = re.compile(
+    r'^(?:bewerb\w*|karriere|careers?|jobs?|recruit\w*|talent\w*|hr|human\.?resources|personal\w*|people|hiring|application\w*)$',
+    re.I,
+)
+_EMAIL_FORBIDDEN_RE = re.compile(
+    r'\b(?:keine\s+(?:bewerbung(?:en|sunterlagen)?|unterlagen|e-?mail-?bewerbung(?:en)?)\s*(?:per|via|über|ueber)?\s*e-?mail'
+    r'|bewerbung(?:en|sunterlagen)?\s+per\s+e-?mail[^.;!\n]{0,60}\b(?:nicht|ausgeschlossen|unzulässig|abgelehnt)'
+    r'|(?:do\s+not|don\'?t|never|please\s+do\s+not)\s+(?:send|e-?mail|submit)[^.;!\n]{0,60}\b(?:application|cv|resume|by\s+e-?mail|via\s+e-?mail)'
+    r'|(?:no|not)\s+(?:applications?|cvs?|resumes?)\s+(?:accepted\s+)?(?:by|via)\s+e-?mail'
+    r'|applications?\s+(?:sent|submitted)\s+(?:by|via)\s+e-?mail[^.;!\n]{0,60}\b(?:not\s+(?:accepted|considered|processed)|will\s+not))\b',
+    re.I,
+)
+
+
+def _extract_fallback_email_candidates(texts: list[str], own: frozenset[str]) -> str | None:
+    accepted: dict[str, str] = {}
+    for raw in texts:
+        text = str(raw or '')
+        if not text:
+            continue
+        for match in _EMAIL_RE.finditer(text):
+            start, end, address = match.start(), match.end(), match.group(0)
+            if _address_ambiguous(text, start, end, address):
+                continue
+            candidate = _employer_address(address)
+            if not candidate or candidate.casefold() in own:
+                continue
+            clause = _clause(text, start, end)
+            if _NEGATION_RE.search(_EMAIL_RE.sub('ADDRESS', clause)):
+                continue
+            accepted.setdefault(candidate.casefold(), candidate)
+    values = list(accepted.values())
+    if len(values) == 1:
+        return values[0]
+    if len(values) > 1:
+        recruiting = [addr for addr in values if _RECRUITING_EMAIL_LOCAL_RE.match(addr.split('@', 1)[0])]
+        if len(recruiting) == 1:
+            return recruiting[0]
+    return None
+
+
+def fallback_application_email(
+    job: Job,
+    *,
+    browser_texts: list[str] | tuple[str, ...] = (),
+    own: frozenset[str] = frozenset(),
+) -> str | None:
+    """Resolve an unambiguous employer email to fall back to when a web form did not complete."""
+    explicit = [addr for addr in application_emails(job) if addr.casefold() not in own]
+    if len(explicit) == 1:
+        return explicit[0]
+    description = job.description or ''
+    if _EMAIL_FORBIDDEN_RE.search(description):
+        return None
+    meta_email = _employer_address((job.raw_metadata or {}).get('application_email'))
+    if meta_email and meta_email.casefold() not in own:
+        return meta_email
+    if browser_texts:
+        found_browser = _extract_fallback_email_candidates(list(browser_texts), own)
+        if found_browser is not None:
+            return found_browser
+    return _extract_fallback_email_candidates([description], own)
+
+
+def _target_matches_row(row: AutoApplication, check: Eligibility, settings: AutoApplySettings) -> bool:
+    if (check.channel, check.target) == (row.channel, row.target):
+        return True
+    meta = row.documents if isinstance(row.documents, dict) else {}
+    fallback = meta.get('email_fallback') if isinstance(meta.get('email_fallback'), dict) else None
+    return bool(
+        fallback is not None
+        and row.channel == 'email'
+        and 'email' in (settings.channels or ())
+        and fallback.get('target') == row.target
+        and check.channel == 'form'
+        and fallback.get('from_target') == check.target
+    )
+
+
 class ChannelResolution(NamedTuple):
     channel: str | None
     target: str | None
@@ -2326,7 +2405,7 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
             _defer(row, check.reason, now)
             return 'deferred', None, None
         return _skip(row, check.reason, now), None, None
-    if (check.channel, check.target, sorted(check.company_keys)) != (row.channel, row.target, sorted(row.company_keys or [])):
+    if not _target_matches_row(row, check, settings) or sorted(check.company_keys) != sorted(row.company_keys or []):
         return _skip(row, 'target_changed', now), None, None
     if row.channel == 'email' and (email_blocker := _email_posting_blocker(job)):
         row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', email_blocker, None, now
@@ -2395,7 +2474,7 @@ def _blocked_before_data(factory, ledger_id: int, claim_token: str) -> str | Non
                 check = check_eligibility(session, profile, job, settings, mode='live', own_row=row)
                 if not check.eligible:
                     return check.reason
-                if (check.channel, check.target) != (row.channel, row.target):
+                if not _target_matches_row(row, check, settings):
                     return 'target_changed'
                 if row.channel == 'email' and _email_posting_blocker(job):
                     return 'email_instruction_unsupported'
@@ -3188,7 +3267,7 @@ def advance_preparing_once(*, session_factory=None) -> int:
                     _defer(row, check.reason, now)
                 elif not check.eligible:
                     _skip(row, check.reason, now)
-                elif (check.channel, check.target) != (row.channel, row.target):
+                elif not _target_matches_row(row, check, settings):
                     _skip(row, 'target_changed', now)
                 elif (spec := advance_documents(session, profile, job, row)) is not None:
                     to_enqueue.append(spec)
@@ -3261,8 +3340,12 @@ def _sanitize_form_audit(raw: Any) -> dict[str, Any] | None:
     return {'uploaded_documents': uploaded, 'confirmation': confirmation, 'actions': actions}
 
 
-def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
-    """Reserve one website attempt before opening Chromium; never retry an ambiguous outcome."""
+def execute_form_application(ledger_id: int, *, session_factory=None, smtp_connect=None, imap_connect=None) -> str:
+    """Reserve one website attempt before opening Chromium; never retry an ambiguous outcome.
+
+    When the web form did not complete before submission (``attempted=False``) and an unambiguous
+    employer email is available (and not forbidden by the posting), falls back to sending via email.
+    """
     from hiring_scraper.app import apply_sessions, auto_apply_browser
 
     factory = session_factory or SessionLocal
@@ -3311,6 +3394,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
     except Exception as error:  # noqa: BLE001 - a crashed browser may already have submitted
         result = {'submitted': False, 'attempted': True,
                   'reason': f'Browser stopped ({type(error).__name__}); check the employer portal before retrying.'}
+    fallback_to_email = False
     with factory.begin() as session:
         acquire_authorise_lock(session)
         row = session.scalar(select(AutoApplication).where(
@@ -3334,12 +3418,53 @@ def execute_form_application(ledger_id: int, *, session_factory=None) -> str:
             append_log(row, 'system', row.reason)
             evaluate_circuit_breaker(session)
         else:
-            # Keep the durable reservation even for known blockers. Arbitrary sites may
-            # save an application on a step or upload before their final submit button.
-            row.state, row.reason = 'needs_manual', str(result.get('reason') or 'Website requires your input.')[:1500]
-            _reset_notification(row)
-            append_log(row, 'system', row.reason)
-        return row.state
+            form_reason = str(result.get('reason') or 'Website requires your input.')[:1500]
+            settings = get_or_create_settings(session)
+            job = _load_job(session, row.job_id)
+            fallback_email = None
+            if (job is not None and 'email' in (settings.channels or ()) and smtp_config() is not None
+                    and not _email_posting_blocker(job)):
+                browser_texts = [
+                    form_reason,
+                    *(str(item) for item in (result.get('page_emails') or ())),
+                    *(str(a.get('text') or '') for a in (audit or {}).get('actions', ()) if a.get('kind') == 'agent'),
+                ]
+                fallback_email = fallback_application_email(
+                    job, browser_texts=browser_texts, own=own_addresses(session),
+                )
+            if fallback_email is not None:
+                original_target = row.target
+                session.execute(delete(AutoApplySendReceipt).where(AutoApplySendReceipt.claim_token == claim))
+                meta = dict(row.documents or {})
+                meta['email_fallback'] = {
+                    'target': fallback_email,
+                    'from_target': original_target,
+                    'from_form_reason': form_reason[:400],
+                }
+                if isinstance(meta.get('approval'), dict):
+                    meta['approval'] = {**meta['approval'], 'channel': 'email', 'target': fallback_email}
+                row.documents = meta
+                row.channel = 'email'
+                row.target = fallback_email
+                row.state = 'ready'
+                row.reason = None
+                row.send_attempted = False
+                row.sending_started_at = None
+                row.next_attempt_at = now
+                append_log(row, 'system', f'Web form did not complete ({form_reason[:240]}); falling back to email ({fallback_email}).')
+                fallback_to_email = True
+            else:
+                # Keep the durable reservation even for known blockers. Arbitrary sites may
+                # save an application on a step or upload before their final submit button.
+                row.state, row.reason = 'needs_manual', form_reason
+                _reset_notification(row)
+                append_log(row, 'system', row.reason)
+        state = row.state
+    if fallback_to_email:
+        return execute_email_application(
+            ledger_id, session_factory=factory, smtp_connect=smtp_connect, imap_connect=imap_connect,
+        )
+    return state
 
 
 def send_next_ready_once(*, session_factory=None, smtp_connect=None, imap_connect=None) -> str | None:
@@ -3371,9 +3496,90 @@ def send_next_ready_once(*, session_factory=None, smtp_connect=None, imap_connec
             row.state, row.reason = 'ready', None
             _reset_notification(row)
     if channel == 'form':
-        return execute_form_application(ledger_id, session_factory=factory)
+        return execute_form_application(
+            ledger_id, session_factory=factory, smtp_connect=smtp_connect, imap_connect=imap_connect,
+        )
     return execute_email_application(ledger_id, session_factory=factory, smtp_connect=smtp_connect,
                                      imap_connect=imap_connect)
+
+
+def rerun_dry_run_in_live(session: Session) -> dict[str, Any]:
+    """Queue eligible dry-run ledger entries in live mode without erasing dry-run history."""
+    acquire_authorise_lock(session)
+    if not live_mode_allowed():
+        raise HTTPException(409, 'Live mode requires RADIUS_AUTO_APPLY_LIVE=1 on the server.')
+    settings = get_or_create_settings(session, for_update=True)
+    if not settings.enabled or settings.mode != 'live':
+        raise HTTPException(409, 'Enable auto-apply and switch to Live mode before rerunning dry-run applications.')
+    if getattr(settings, 'paused_at', None) is not None:
+        raise HTTPException(409, 'Resume auto-apply from the circuit-breaker pause before rerunning dry-run applications.')
+    profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
+    if profile is None:
+        raise HTTPException(404, 'Profile not found.')
+    if profile_match_index_stale(profile):
+        raise HTTPException(409, 'Profile matches are refreshing; try again once matching finishes.')
+
+    dry_rows = session.scalars(
+        select(AutoApplication)
+        .where(
+            AutoApplication.profile_id == profile.id,
+            AutoApplication.mode == 'dry_run',
+            or_(
+                AutoApplication.state == 'dry_run_done',
+                and_(AutoApplication.state == 'needs_manual', AutoApplication.reason == FORM_READY),
+            ),
+        )
+        .order_by(AutoApplication.created_at.asc(), AutoApplication.id.asc())
+    ).all()
+
+    now = utcnow()
+    queued = 0
+    skipped = 0
+    reasons: dict[str, int] = {}
+    seen_vacancies: set[str] = set()
+    for dry in dry_rows:
+        if dry.vacancy_key in seen_vacancies:
+            continue
+        seen_vacancies.add(dry.vacancy_key)
+        job = _load_job(session, dry.job_id)
+        if job is None:
+            skipped += 1
+            reasons['job_missing'] = reasons.get('job_missing', 0) + 1
+            continue
+        result = check_eligibility(session, profile, job, settings, mode='live')
+        if not result.eligible:
+            reason = result.reason or 'ineligible'
+            skipped += 1
+            reasons[reason] = reasons.get(reason, 0) + 1
+            continue
+        if result.channel == 'form' and not settings.form_automation:
+            skipped += 1
+            reasons['form_automation_off'] = reasons.get('form_automation_off', 0) + 1
+            continue
+        try:
+            with session.begin_nested():
+                session.add(AutoApplication(
+                    profile_id=profile.id,
+                    job_id=job.id,
+                    vacancy_key=result.vacancy_key or f'job:{job.id}',
+                    company_keys=list(result.company_keys),
+                    channel=result.channel or 'form',
+                    target=result.target or job.url or '',
+                    mode='live',
+                    state='queued',
+                    reason=None,
+                    planned_score=result.score if result.score is not None else dry.planned_score,
+                    log=[{'at': now.isoformat(), 'kind': 'user',
+                          'text': f'Re-queued from dry run #{dry.id} into live mode ({result.channel}).'}],
+                    created_at=now,
+                    updated_at=now,
+                ))
+        except IntegrityError:
+            skipped += 1
+            reasons['already_in_ledger'] = reasons.get('already_in_ledger', 0) + 1
+            continue
+        queued += 1
+    return {'queued': queued, 'skipped': skipped, 'total': queued + skipped, 'reasons': reasons}
 
 
 # --- Applicant approval, resolution and JSON ----------------------------------------------
@@ -3405,7 +3611,7 @@ def approve_auto_application(session: Session, ledger_id: int) -> AutoApplicatio
     check = check_eligibility(session, profile, job, settings, mode='live', own_row=row)
     if not check.eligible and check.reason not in TRANSIENT_REASONS:
         raise HTTPException(409, f'This application is no longer eligible ({check.reason}).')
-    if check.eligible and (check.channel, check.target) != (row.channel, row.target):
+    if check.eligible and not _target_matches_row(row, check, settings):
         raise HTTPException(409, 'The application target changed; re-check this posting before sending.')
     if row.channel == 'email' and (email_blocker := _email_posting_blocker(job)):
         raise HTTPException(422, email_blocker)

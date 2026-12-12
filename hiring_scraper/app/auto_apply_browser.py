@@ -371,8 +371,21 @@ def run_application(*, authorise, **kwargs) -> dict:
             return {'submitted': False, 'attempted': True,
                     'reason': 'Browser application timed out; check status.',
                     'audit': session.audit_summary()}
+        page_emails: list[str] = []
+        if not session.submitted and not session.submission_attempted and session.state != 'closed':
+            try:
+                raw = session.call(session.page.evaluate(
+                    "() => [...document.querySelectorAll('a[href^=\"mailto:\"]')]"
+                    ".map(a => (a.getAttribute('href') || '').replace(/^mailto:/i, '').split('?')[0].trim())"
+                    ".filter(Boolean).slice(0, 10)"
+                ), timeout=5)
+                if isinstance(raw, list):
+                    page_emails = [str(item)[:254] for item in raw if isinstance(item, str)]
+            except Exception:  # noqa: BLE001 - best-effort only
+                page_emails = []
         return {'submitted': session.submitted, 'attempted': session.submission_attempted,
                 'reason': session.confirmation or '; '.join(session.needs_user) or session.summary or session.message,
+                'page_emails': page_emails,
                 'audit': session.audit_summary()}
     finally:
         session.close()

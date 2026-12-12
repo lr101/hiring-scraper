@@ -211,6 +211,14 @@ def resume_auto_apply(response: Response, session: Session = Depends(get_session
     return _status_payload(session)
 
 
+@router.post('/rerun-dry-run')
+def rerun_dry_run_in_live(response: Response, session: Session = Depends(get_session)) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    summary = auto_apply.rerun_dry_run_in_live(session)
+    session.commit()
+    return {**summary, 'status': _status_payload(session)}
+
+
 @router.get('/scorecard')
 def get_auto_apply_scorecard(
     response: Response,

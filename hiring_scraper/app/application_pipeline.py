@@ -1344,13 +1344,25 @@ def _salutation(inp: PreparationInput, company: str, proposed_name: str) -> str:
     description = str(inp.job.get('description') or '')
     description = ' '.join(unescape(re.sub(r'<[^>]*>', ' ', description)).split())
     description = re.sub(r'\S+@\S+', ' ', description)
-    more_words = '+' if inp.language == 'de' else '*'
-    if (name and len(name) <= 200 and re.fullmatch(rf'{_NAME_WORD}(?: {_NAME_WORD}){more_words}', name)
+    if inp.language == 'de':
+        bare_name = re.sub(r'^(?:Frau|Herrn?)\s+', '', name, flags=re.I).strip()
+        bare_name = re.sub(r'^(?:(?:Prof\.?|Dr\.?)\s+)+', '', bare_name, flags=re.I).strip()
+        if (bare_name and len(bare_name) <= 200
+                and re.fullmatch(rf'{_NAME_WORD}(?: {_NAME_WORD})*', bare_name)
+                and bare_name.split()[0].casefold() not in {'mr', 'ms', 'mrs', 'miss', 'mx', 'dr', 'prof', 'frau', 'herr', 'herrn'}):
+            match = re.search(
+                rf'(?<!\w)(Frau|Herrn?)\s+((?:(?:Prof\.?|Dr\.?)\s+){{0,2}}{re.escape(bare_name)})(?!\w)',
+                description,
+            )
+            if match:
+                honorific = 'Sehr geehrte Frau' if match.group(1) == 'Frau' else 'Sehr geehrter Herr'
+                person = ' '.join(match.group(2).split())
+                return f'{honorific} {person},'
+        return 'Sehr geehrte Damen und Herren,'
+    if (name and len(name) <= 200 and re.fullmatch(rf'{_NAME_WORD}(?: {_NAME_WORD})*', name)
             and name.split()[0].casefold() not in {'mr', 'ms', 'mrs', 'miss', 'mx', 'dr', 'prof', 'frau', 'herr'}
             and re.search(rf'(?<!\w){re.escape(name)}(?!\w)', description)):
-        return f'Guten Tag {name},' if inp.language == 'de' else f'Dear {name},'
-    if inp.language == 'de':
-        return 'Sehr geehrte Damen und Herren,'
+        return f'Dear {name},'
     short = editorial.LEGAL_SUFFIX.sub('', company).rstrip(' ,.')
     return f'Dear {short + " " if short else ""}Hiring Team,'
 

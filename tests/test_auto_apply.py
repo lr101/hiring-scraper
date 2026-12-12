@@ -1062,6 +1062,41 @@ class CompanyCooldownUnitTests(unittest.TestCase):
             self.assertIsNone(payload['session'])
             self.assertEqual(payload['company_limit'], fake_limit)
 
+    def test_fallback_application_email_selection_and_guards(self):
+        # Single contact email in description is used when web form fails.
+        contact_job = _job('Fragen zur Stelle? Kontakt: m.wagner@orbit-werke.de')
+        self.assertEqual(auto_apply.fallback_application_email(contact_job), 'm.wagner@orbit-werke.de')
+
+        # Prefers a recruiting mailbox when multiple addresses appear in the posting.
+        multi_job = _job('Presse: presse@orbit-werke.de. Karriere: karriere@orbit-werke.de.')
+        self.assertEqual(auto_apply.fallback_application_email(multi_job), 'karriere@orbit-werke.de')
+
+        # Never guesses between two unrelated non-recruiting mailboxes.
+        ambig_job = _job('Kontakt A: alice@orbit-werke.de. Kontakt B: bob@orbit-werke.de.')
+        self.assertIsNone(auto_apply.fallback_application_email(ambig_job))
+
+        # Uses email discovered by the browser on the employer's page (e.g. mailto or needs_user).
+        no_desc_email = _job('Bitte nutzen Sie unser Karriereportal.')
+        self.assertEqual(
+            auto_apply.fallback_application_email(
+                no_desc_email,
+                browser_texts=['Form requires account; employer page lists bewerbung@orbit-werke.de'],
+            ),
+            'bewerbung@orbit-werke.de',
+        )
+
+        # Respects explicit prohibition of email applications in the posting.
+        forbidden = _job('Bitte senden Sie keine Bewerbungen per E-Mail. Kontakt: hr@orbit-werke.de')
+        self.assertIsNone(auto_apply.fallback_application_email(forbidden))
+
+        # Never emails the applicant's own address or ignored privacy/noreply mailboxes.
+        own_job = _job('Kontakt: ada@fictional-mailbox.invalid')
+        self.assertIsNone(auto_apply.fallback_application_email(
+            own_job, own=frozenset({'ada@fictional-mailbox.invalid'}),
+        ))
+        privacy_job = _job('Datenschutz: datenschutz@orbit-werke.de, noreply@orbit-werke.de')
+        self.assertIsNone(auto_apply.fallback_application_email(privacy_job))
+
 
 # --- PostgreSQL ---------------------------------------------------------------------------------
 
@@ -1091,10 +1126,12 @@ class AutoApplyPostgresTestCase(unittest.TestCase):
             return profile.id
 
     def _add_job(self, slug: str, *, company: str | None = None, score: int | None = 75, email_to: str | None = None,
-                 url: str | None = None, title: str = 'Produktmanager', profile_id: int | None = None) -> int:
-        description = 'Wir suchen dich für unser Team.'
-        if email_to:
-            description += f' Bitte senden Sie Ihre Bewerbung an {email_to}.'
+                 url: str | None = None, title: str = 'Produktmanager', profile_id: int | None = None,
+                 description: str | None = None) -> int:
+        if description is None:
+            description = 'Wir suchen dich für unser Team.'
+            if email_to:
+                description += f' Bitte senden Sie Ihre Bewerbung an {email_to}.'
         with self.factory.begin() as session:
             company_row = Company(source='test', source_id=slug, name=company or f'{slug.title()} Werke')
             session.add(company_row)
@@ -1470,6 +1507,15 @@ class EligibilityTests(AutoApplyPostgresTestCase):
             session.add(JobApplication(profile_id=self.profile_id, job_id=tracked_a, status='rejected', auto_created=False))
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(tracked_b, mode='live').reason, 'already_tracked')
+            # Different role at the same company is blocked during the 15-day cooldown...
+            self.assertEqual(self._check(tracked_other, mode='live').reason, 'company_cooldown')
+        with self.factory.begin() as session:
+            row = session.scalar(select(JobApplication).where(JobApplication.job_id == tracked_a))
+            row.created_at = utcnow() - timedelta(days=15)
+            row.updated_at = utcnow() - timedelta(days=15)
+        with patch.dict(os.environ, LIVE_ENV):
+            # ...and allowed 15 days later, while the same role stays permanently blocked.
+            self.assertEqual(self._check(tracked_b, mode='live').reason, 'already_tracked')
             self.assertTrue(self._check(tracked_other, mode='live').eligible)
 
         receipt_a = self._add_job('gamma-a', company='Gamma Labs', title='ML Engineer',
@@ -1480,6 +1526,11 @@ class EligibilityTests(AutoApplyPostgresTestCase):
                                       url='https://gamma.example/jobs/2')
         with self.factory.begin() as session:
             session.add(AutoApplySendReceipt(job_id=receipt_a, claim_token=None, auto_application_id=None, created_at=utcnow()))
+        with patch.dict(os.environ, LIVE_ENV):
+            self.assertEqual(self._check(receipt_b, mode='live').reason, 'already_sent')
+            self.assertEqual(self._check(receipt_other, mode='live').reason, 'company_cooldown')
+        with self.factory.begin() as session:
+            session.get(AutoApplySendReceipt, receipt_a).created_at = utcnow() - timedelta(days=15)
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(receipt_b, mode='live').reason, 'already_sent')
             self.assertTrue(self._check(receipt_other, mode='live').eligible)
@@ -2346,6 +2397,71 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
         with self.factory.begin() as session:
             session.delete(session.get(UserProfile, self.profile_id))
         self.assertEqual({receipt.job_id for receipt in self._receipts()}, {job_id})
+
+    def test_incomplete_web_form_falls_back_to_email_when_employer_address_exists(self):
+        job_id = self._add_job(
+            'formfallback',
+            company='Solstice GmbH',
+            description='Wir suchen dich als Product Manager. Kontakt: recruiting@solstice-werke.de',
+        )
+        self._add_ready_docs(job_id)
+        self._settings(enabled=True, mode='live', form_automation=True)
+        smtp = FakeSmtp()
+        with patch.dict(os.environ, {**LIVE_ENV, **SMTP_ENV}), \
+                patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
+                patch('hiring_scraper.app.auto_apply_browser.run_application', return_value={
+                    'submitted': False, 'attempted': False, 'reason': 'CAPTCHA required on form'}):
+            self._plan_and_prepare()
+            self.assertEqual(self._rows(job_id)[0].channel, 'form')
+            outcome = auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp)
+            self.assertEqual(outcome, 'sent')
+        row = self._rows(job_id)[0]
+        self.assertEqual(row.state, 'sent')
+        self.assertEqual(row.channel, 'email')
+        self.assertEqual(row.target, 'recruiting@solstice-werke.de')
+        self.assertEqual(len(smtp.messages), 1)
+        self.assertEqual(smtp.recipients, ['recruiting@solstice-werke.de'])
+        self.assertEqual({receipt.job_id for receipt in self._receipts()}, {job_id})
+
+    def test_rerun_dry_run_in_live_queues_eligible_rows_and_is_idempotent(self):
+        job_a = self._add_job('dry-a', company='Nova Werke', email_to='jobs@nova-werke.de')
+        job_b = self._add_job('dry-b', company='Nova Werke GmbH', title='Backend Lead', email_to='jobs@nova-werke.de')
+        job_c = self._add_job('dry-c', company='Helios GmbH', email_to='jobs@helios-werke.de')
+        for jid in (job_a, job_b, job_c):
+            self._add_ready_docs(jid)
+        self._settings(enabled=True, mode='dry_run')
+        now = utcnow()
+        with self.factory.begin() as session:
+            for jid, comp, target in (
+                (job_a, ['nova werke'], 'jobs@nova-werke.de'),
+                (job_b, ['nova werke'], 'jobs@nova-werke.de'),
+                (job_c, ['helios'], 'jobs@helios-werke.de'),
+            ):
+                session.add(AutoApplication(
+                    profile_id=self.profile_id, job_id=jid, vacancy_key=f'job:{jid}',
+                    company_keys=comp, channel='email', target=target,
+                    mode='dry_run', state='dry_run_done', created_at=now, updated_at=now,
+                ))
+        client = self._client()
+        # Refused while still in dry_run mode.
+        with patch.dict(os.environ, {**LIVE_ENV, **SMTP_ENV}):
+            self.assertEqual(client.post('/api/v1/auto-apply/rerun-dry-run').status_code, 409)
+            self._settings(enabled=True, mode='live')
+            res = client.post('/api/v1/auto-apply/rerun-dry-run')
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            # job_a and job_c are queued; job_b (same company as job_a) is skipped!
+            self.assertEqual(body['queued'], 2)
+            self.assertEqual(body['skipped'], 1)
+            self.assertEqual(body['reasons'].get('company_active_ledger'), 1)
+            # Clicking a second time is idempotent.
+            res2 = client.post('/api/v1/auto-apply/rerun-dry-run')
+            self.assertEqual(res2.status_code, 200)
+            self.assertEqual(res2.json()['queued'], 0)
+        # Dry-run history rows are preserved alongside the new live queued rows.
+        self.assertEqual({r.mode for r in self._rows(job_a)}, {'dry_run', 'live'})
+        self.assertEqual({r.mode for r in self._rows(job_c)}, {'dry_run', 'live'})
+        self.assertEqual({r.mode for r in self._rows(job_b)}, {'dry_run'})
 
     def test_existing_form_ready_rows_are_automated_after_opt_in(self):
         job_id = self._add_job('legacybrowser')

@@ -130,6 +130,10 @@ Outcomes:
   force it on. An IMAP error is logged on the ledger row without changing the `sent` state.
 
 Dry run builds the same message and stops: the row becomes `dry_run_done` and SMTP is never contacted.
+Once you switch to **Live** mode (with `enabled`, `mode = 'live'`, and `RADIUS_AUTO_APPLY_LIVE=1`), you can
+queue all eligible dry-run applications in live mode at once via **Rerun dry-run in live**
+(`POST /api/v1/auto-apply/rerun-dry-run`). Every row is re-checked through `check_eligibility()` (including
+the 15-day same-company cooldown, daily cap, and never-apply-twice receipts) and dry-run history stays intact.
 
 ### Completing a website (live)
 
@@ -161,8 +165,12 @@ Only `submit_application` can activate a recognised final-submit control. It per
 then refuses further mutations. `confirm_submission` requires new visible text explicitly confirming
 application receipt; registration success is not sufficient. Confirmed receipt moves the ledger to
 `sent` and Journey to `automated_application`. An unclear result, browser crash or timeout becomes
-`uncertain`, retains receipts and is never automatically retried. A known blocker before submission
-becomes `needs_manual` and retains its reservation and daily slot: some websites save application
+`uncertain`, retains receipts and is never automatically retried. When the web form fails to complete
+*before* any submission attempt (`attempted = false`, e.g., CAPTCHA, account wall, or unsupported form)
+and SMTP + email channel are enabled, Radius checks for an unambiguous, non-forbidden employer email
+address (from the posting or discovered on the employer's page) and falls back to sending the application
+by email using the same verified CV and cover letter PDFs. If no valid fallback email exists, a known
+blocker becomes `needs_manual` and retains its reservation and daily slot: some websites save application
 data on intermediate steps or uploads. The daily budget therefore counts started website attempts,
 including blocked ones. Only explicit `confirm_not_sent` resolution releases a reservation.
 

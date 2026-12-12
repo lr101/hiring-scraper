@@ -643,17 +643,18 @@ class PipelineTests(unittest.TestCase):
     def test_letter_validates_full_name_and_localizes_team_greeting(self):
         self.inp.job['description'] = 'Recruiting: Morgan. Collaborate with designer Avery Frost.'
         base = CvDocument.model_validate(self.inp.base_cv)
-        for name, language, expected in [
-            ('Morgan', 'en', 'Dear Morgan,'),
-            ('Morgan', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Morgan Frost', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Morgan Alder', 'de', 'Guten Tag Morgan Alder,'),
-            ('Morgan Alder', 'en', 'Dear Morgan Alder,'),
+        for description, name, language, expected in [
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan', 'en', 'Dear Morgan,'),
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan Frost', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', '', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Kontakt: Morgan Alder', 'Morgan Alder', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Kontakt: Frau Michele Wagner', 'Michele Wagner', 'de', 'Sehr geehrte Frau Michele Wagner,'),
+            ('Ansprechpartner: Herrn Dr. Max Mustermann', 'Max Mustermann', 'de', 'Sehr geehrter Herr Dr. Max Mustermann,'),
+            ('Kontakt: Morgan Alder', 'Morgan Alder', 'en', 'Dear Morgan Alder,'),
         ]:
-            with self.subTest(name=name, language=language):
-                if name == 'Morgan Alder':
-                    self.inp.job['description'] = 'Kontakt: Morgan Alder'
+            with self.subTest(name=name, language=language, description=description):
+                self.inp.job['description'] = description
                 self.inp.language = language
                 reply = {**letter_reply(), 'contact_name': name}
                 letter = pipeline._letter_draft(reply, self.inp, base)
