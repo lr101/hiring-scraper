@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.25'
+PIPELINE_VERSION = 'application-documents-v2.26'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -1795,6 +1795,15 @@ def _letter_sender_lines(contacts: list) -> list[str]:
     return lines
 
 
+def _clean_letter_subject_title(inp: PreparationInput, cv: CvDocument | None, base: CvDocument) -> str:
+    """Use the AI-cleaned target job title from the CV headline when available, else clean JOB.title."""
+    if cv is not None and not _has_base_headline(base) and cv.headline.origin == 'source':
+        cleaned = _target_job_headline(cv.headline.text)
+        if cleaned:
+            return cleaned
+    return _target_job_headline(str(inp.job.get('title') or ''))
+
+
 def _letter_draft(
     output: dict, inp: PreparationInput, base: CvDocument, cv: CvDocument | None = None,
     *, sparse: bool = False,
@@ -1871,7 +1880,7 @@ def _letter_draft(
                 'review_format',
                 'The application email body included a phone number.',
             ))
-    title = ' '.join(str(inp.job.get('title') or '').split())
+    title = _clean_letter_subject_title(inp, cv, base)
     if title:
         prefix = 'Bewerbung als ' if inp.language == 'de' else 'Application for '
         subject_text = title if title.casefold().startswith(prefix.casefold()) else f'{prefix}{title}'

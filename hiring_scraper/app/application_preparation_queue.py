@@ -94,10 +94,15 @@ def classify(error: BaseException) -> tuple[str, bool, str]:
     pipeline = sys.modules.get('hiring_scraper.app.application_pipeline')
     render = sys.modules.get('hiring_scraper.app.application_pdf')
     if pipeline is not None and isinstance(error, getattr(pipeline, 'GenerationError', ())):
+        code = str(getattr(error, 'code', None) or 'generation_failed')[:64]
         retryable = bool(getattr(error, 'retryable', False))
-        message = ('The AI service did not answer in time.' if retryable
-                   else 'The AI service could not prepare these documents.')
-        return str(getattr(error, 'code', None) or 'generation_failed')[:64], retryable, message
+        if code == 'invalid_response':
+            message = 'The AI service returned an invalid response.'
+        elif retryable:
+            message = 'The AI service did not answer in time.'
+        else:
+            message = 'The AI service could not prepare these documents.'
+        return code, retryable, message
     if render is not None and isinstance(error, getattr(render, 'RenderUnavailable', ())):
         return 'render_unavailable', False, 'PDF rendering is not available on this server.'
     if render is not None and isinstance(error, getattr(render, 'RenderFailed', ())):
