@@ -438,7 +438,10 @@ def check_document(
     }
     declared_languages = _extract_declared_languages(prof, evidence)
     skills_corpus = _collect_profile_skills_corpus(prof, evidence, target_lang)
-    job_corpus = '\n'.join(str((job or {}).get(key) or '') for key in ('title', 'company_name', 'description'))
+    job_corpus = '\n'.join(
+        str((job or {}).get(key) or '')
+        for key in ('title', 'company_name', 'company_profile', 'company_research', 'description')
+    )
 
     app_details = prof.get('application_details') if isinstance(prof.get('application_details'), Mapping) else {}
     prefs = app_details.get('preferences') if isinstance(app_details.get('preferences'), Mapping) else {}

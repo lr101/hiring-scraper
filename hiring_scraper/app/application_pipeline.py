@@ -39,7 +39,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.24'
+PIPELINE_VERSION = 'application-documents-v2.25'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -297,6 +297,7 @@ def _resolve_prompts_dir(prompts_dir: Path | None = None) -> Path:
 
 
 def _input_digest(inp: PreparationInput, base: CvDocument, evidence: dict) -> str:
+    job_for_digest = {key: value for key, value in inp.job.items() if key != 'company_research'}
     payload = {
         'version': PIPELINE_VERSION,
         'base_cv': base.model_dump(),
@@ -306,7 +307,7 @@ def _input_digest(inp: PreparationInput, base: CvDocument, evidence: dict) -> st
             'language_levels', 'application_details', 'experiences', 'cv_career_facts',
             'skills', 'certifications', 'skill_evidence', 'localized_content',
         )},
-        'job': inp.job,
+        'job': job_for_digest,
         'language': inp.language,
     }
     resolved = _resolve_prompts_dir(inp.prompts_dir).resolve()
@@ -389,6 +390,12 @@ def _prompt(stage: str, inp: PreparationInput, evidence: dict, **blocks) -> str:
     language = {'en': 'English', 'de': 'German'}[inp.language]
     job = {key: inp.job.get(key) or '' for key in ('title', 'company_name', 'location', 'description')}
     job['description'] = str(job['description'])[:12000]
+    company_profile = str(inp.job.get('company_profile') or '').strip()
+    if company_profile:
+        job['company_profile'] = company_profile[:600]
+    company_research = str(inp.job.get('company_research') or '').strip()
+    if company_research and stage in ('letter', 'review', 'revise'):
+        job['company_research'] = company_research[:2000]
     return '\n\n'.join([
         _instructions(stage, inp.prompts_dir),
         f'Target language: {language} ({inp.language})',
@@ -702,6 +709,8 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
             ), ...)
         else:
             headline_field['headline'] = (_SourcedText, ...)
+    else:
+        headline_field['target_job_title'] = (str, Field(default='', max_length=120))
     project_field: dict = {}
     if any(_is_reorderable_project_section(s) for s in base.sections):
         project_field['project_sections'] = (list[_Skills], Field(default_factory=list))
@@ -787,8 +796,11 @@ def _forbids_cv_semicolons(profile: dict | None) -> bool:
 
 _JOB_TITLE_GENDER_TAG_RE = re.compile(
     r'\s*(?:'
-    r'[\(\[]\s*(?:all\s+genders|gn|d(?:iv)?/[mfw]/[mfw]|[mfw]/[mfw]/(?:d(?:iv)?|x)|[mfw]/d/[mfw]|d/[mfw]/x)\s*[\)\]]'
-    r'|(?:[,–—/-]\s*|\s+)(?:all\s+genders|[mfw]/[mfw]/(?:d(?:iv)?|x)|d/[mfw]/[mfw])\b'
+    r'[\(\[]\s*(?:all\s+genders?|gn|div(?:ers)?/[mfw]/[mfw]|'
+    r'[mfw]/[mfw]/(?:d(?:iv)?|x|n|gn)|[mfw]/(?:d(?:iv)?|x|n)/[mfw]|'
+    r'(?:d(?:iv)?|x|n)/[mfw]/[mfw]|m/w|w/m|m/f|f/m)\s*[\)\]]'
+    r'|(?:[,–—/-]\s*|\s+)(?:all\s+genders?|[mfw]/[mfw]/(?:d(?:iv)?|x|n|gn)|'
+    r'(?:d(?:iv)?|x|n)/[mfw]/[mfw]|[mfw]/(?:d(?:iv)?|x|n)/[mfw])\b'
     r')',
     re.I,
 )
@@ -879,7 +891,8 @@ def _cv_from_slots(
         else:
             doc.headline.original_text = original_headline.text
     elif not doc.headline.hidden and not doc.headline.text.strip():
-        clean_title = _target_job_headline(target_title)
+        ai_title = str(reply.get('target_job_title') or '').strip()
+        clean_title = _target_job_headline(ai_title or target_title)
         if clean_title:
             doc.headline = Unit(
                 id=doc.headline.id, text=clean_title, origin='source',
@@ -1150,6 +1163,14 @@ def _cv_prose_issues(doc: CvDocument, *, forbid_semicolons: bool = False) -> lis
                         f'Profile unit {idx} uses an awkward verb-noun phrase such as "Leitete die Koordination"; use a direct active verb instead.',
                         'review_style',
                         'The CV profile uses a redundant German verb-noun construction.',
+                        unit_id=unit.id,
+                    ))
+                if doc.language == 'de' and editorial.has_clunky_de_participle_tail(unit.text):
+                    issues.append(_ProseIssue(
+                        'cv_de_clunky_profile_sentence',
+                        f'Profile unit {idx} stacks multiple items before a clause-final participle; rewrite in crisp, parallel German Nominalstil with one clear focus.',
+                        'review_style',
+                        'The German CV profile sentence stacks multiple items before a clause-final participle (clunky syntax / zeugma).',
                         unit_id=unit.id,
                     ))
         elif section.kind in ('experience', 'education'):
@@ -1758,6 +1779,22 @@ def _letter_from_slots(
     return letter
 
 
+def _letter_sender_lines(contacts: list) -> list[str]:
+    """Keep direct contact lines (location, email, phone) in cover-letter headers; drop web/social links."""
+    lines: list[str] = []
+    for contact in contacts:
+        if getattr(contact, 'kind', '') == 'link':
+            continue
+        text = str(getattr(contact, 'text', '') or '').strip()
+        href = str(getattr(contact, 'href', '') or '').strip()
+        if not text or 'linkedin' in text.casefold() or 'linkedin' in href.casefold():
+            continue
+        lines.append(text)
+        if len(lines) >= 10:
+            break
+    return lines
+
+
 def _letter_draft(
     output: dict, inp: PreparationInput, base: CvDocument, cv: CvDocument | None = None,
     *, sparse: bool = False,
@@ -1843,7 +1880,7 @@ def _letter_draft(
         subject = _ai('u-letter-subject', _SourcedText(text=reply.subject.text, sources=['job']))
     letter = LetterDocument(
         language=inp.language, page='a4',
-        sender={'name': name, 'lines': [c.text for c in base.header.contacts[:10]]},
+        sender={'name': name, 'lines': _letter_sender_lines(base.header.contacts)},
         recipient_lines=[line for line in (company, city) if line], place_date=_date_line(inp, base),
         subject=subject,
         salutation=Unit(id='u-letter-salutation', text=salutation_text),
@@ -1890,7 +1927,8 @@ def _snapshot_sources(doc: Document, evidence: dict[str, str], inp: PreparationI
     source_texts = {source: evidence[source][:13000] for source in ids if source in evidence}
     if 'job' in ids:
         source_texts['job'] = '\n'.join(
-            str(inp.job[key]).strip() for key in ('title', 'company_name', 'location', 'description')
+            str(inp.job[key]).strip()
+            for key in ('title', 'company_name', 'location', 'company_profile', 'company_research', 'description')
             if inp.job.get(key)
         )[:13000]
     doc.review_sources = source_texts

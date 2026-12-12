@@ -199,6 +199,17 @@ _DE_AWKWARD_VERB_RE = re.compile(
     re.I,
 )
 
+# Overloaded German clause-final Partizip-II laundry lists / zeugmas in CV profiles
+_DE_TRAILING_PARTICIPLE_RE = re.compile(
+    r'\b(?:'
+    r'bearbeitet|durchgeführt|umgesetzt|erstellt|koordiniert|gesteuert|'
+    r'begleitet|betreut|verantwortet|entwickelt|organisiert|geleitet|'
+    r'geplant|ausgearbeitet|vorbereitet|dokumentiert|analysiert|aufgebaut'
+    r')\s*[.!?]?\s*$',
+    re.I,
+)
+_DE_LIST_COORD_RE = re.compile(r',|\b(?:sowie|und)\b', re.I)
+
 # High-signal scope qualifiers that must be grounded in cited evidence
 _QUALIFIER_STEMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('technical', re.compile(r'\b(?:technical|technisch(?:e[nrms]?)?)\b', re.I)),
@@ -639,6 +650,25 @@ def missing_german_compound_hyphens(text: str) -> list[str]:
 def has_awkward_de_verb_phrase(text: str) -> bool:
     """Detect redundant German verb-noun constructions such as 'Leitete die Koordination'."""
     return bool(_DE_AWKWARD_VERB_RE.search(text))
+
+
+def has_clunky_de_participle_tail(text: str) -> bool:
+    """Detect overloaded German CV profile sentences ending with a clause-final Partizip II.
+
+    Example flagged: "Kundenfälle in Salesforce sowie Discovery-Gespräche, Präsentationen
+    und die Steuerung von Umfang, Aufgaben und Zeitplan in Projekten bearbeitet."
+    """
+    for sentence in sentences(text):
+        if not _DE_TRAILING_PARTICIPLE_RE.search(sentence):
+            continue
+        token_count = len(words(sentence))
+        if token_count < 10:
+            continue
+        coords = _DE_LIST_COORD_RE.findall(sentence)
+        has_sowie = bool(re.search(r'\bsowie\b', sentence, re.I))
+        if (has_sowie and len(coords) >= 2) or len(coords) >= 3:
+            return True
+    return False
 
 
 def added_unsupported_qualifiers(unit: Unit, evidence: dict[str, str], entry_header: str = '') -> set[str]:
