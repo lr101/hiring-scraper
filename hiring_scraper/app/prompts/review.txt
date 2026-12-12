@@ -42,29 +42,45 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     return a clean `rephrase` patch in natural, concise German CV prose (matching the base CV's
     Nominalstil / Partizip-II register where appropriate) without dropping any verified fact.
 - Cover letter quality checks (`style` / `coverage`):
-  - Never use en-dashes, em-dashes, or semicolons (`–`, `—`, `;`) in German or English cover letters
-    (and never use hyphens `-` in English cover letters except inside a literal locked hyphenated
-    company name; in German cover letters, standard grammatical compound hyphens such as `C1-Kurs`
-    or `3D-Druck` are permitted, while spaced hyphens ` - ` are forbidden). Patch any forbidden
-    punctuation into clean, natural phrasing using periods, commas, or conjunctions.
-  - Check that Paragraph 1 (motivation) presents an engaging, first-person perspective on why THIS
-    employer's specific industry, product/offering, distinctive focus, or scale-related challenges
-    are genuinely interesting to solve (grounded strictly in `JOB.company_profile`,
-    `JOB.company_research`, and `JOB.description`, without generic flattery or unverified
-    speculation) — rather than reading like a generic role-only opener OR a dry Wikipedia summary
-    reciting what the company does back to them.
+  - Never use en-dashes, em-dashes, semicolons, or standalone spaced hyphens (`–`, `—`, `;`, ` - `)
+    in German or English cover letters; standard grammatical compound hyphens (such as `C1-Kurs`,
+    `3D-Druck`, `hands-on`, `cross-functional`, `e-commerce`) and verified identifiers are permitted.
+    Patch any forbidden punctuation into clean, natural phrasing using periods, commas, or
+    conjunctions.
+  - Check that Paragraph 1 (`motivation`) opens credibly with a specific aspect of the advertised
+    work connected to the applicant's relevant experience (using grounded employer context from
+    `JOB` when helpful, or focusing directly on the responsibilities when company info is sparse) —
+    without reciting a dry Wikipedia summary, manufacturing fake excitement, or speculating beyond
+    `JOB`.
+  - Contextual anti-AI-tell and rhythm audit (`style`): flag or patch visibly generated filler
+    wording when used instead of concrete facts — e.g. German *"eintauchen"*, *"durch … navigieren"*,
+    *"treibende Kraft"*, *"ganzheitlicher Ansatz"*, *"versiert in"*, *"dynamisches Umfeld"*,
+    *"Leidenschaft für"*, *"aktiv mitgestalten"*, or English *"delve"*, *"leverage my expertise"*,
+    *"proven track record"*, *"uniquely positioned"*, *"spearhead"*, *"seamlessly"*. Also check for
+    monotonous rhythm (consecutive long sentences, repeated paragraph shapes, or predictable
+    closing bridges) and prefer natural phrasing the applicant could comfortably say aloud in an
+    interview. Treat these as contextual editorial signals, not mechanical bans on legitimate
+    technical vocabulary.
   - Patch repetitive passive-modal openers in example paragraphs ("Bei X mussten … gebündelt /
     geklärt / abgestimmt werden") and tautological outcome sentences ("Ich bündelte X. Dadurch
-    lagen X gebündelt vor.") into lively, direct, active first-person storytelling. Also check that
+    lagen X gebündelt vor.") into direct, active first-person prose. One or two strong examples
+    (220–300 words total) are ideal; do not ask to pad a weak second example. Also check that
     Paragraph 1 does not prematurely retell the same project story covered in an example paragraph,
-    that every skill or experience mentioned is shown in concrete problem solving context rather
-    than dumped as a bare label, and that the letter is not overly thin (< 220 words) or missing
-    verified visa/language details from EVIDENCE.
-  - NEVER remove or omit verified visa/work authorization status or language skills supplied in
-    EVIDENCE when reviewing or shortening a cover letter. If EVIDENCE contains Chancenkarte /
-    visa details and the letter wrote a choppy fragment (such as "Deutschland arbeitsberechtigt.")
-    instead of reassuringly explaining the easy permit switch, patch it to read smoothly and clearly
-    for the employer. Omit irrelevant elementary/A2 languages from the cover letter unless requested.
+    that every skill or experience mentioned is shown in concrete context rather than dumped as a
+    bare label, and that verified work authorization / relevant working languages from EVIDENCE are
+    not omitted.
+  - NEVER remove or omit verified visa/work authorization status or relevant working language skills
+    supplied in EVIDENCE when reviewing or shortening a cover letter. Ensure work authorization is
+    stated accurately without choppy fragments ("Deutschland arbeitsberechtigt.") AND without
+    over-promising zero bureaucratic hurdles or inferring legal rights/sponsorship costs beyond
+    EVIDENCE. Omit irrelevant elementary/A2 languages from the cover letter unless requested.
+- Application email audit (`EMAIL BODY`, when present):
+  - Review `EMAIL BODY` alongside the cover letter and emit document-level findings
+    (`document: "letter"`, `unit_id: null`) if it contains an unsupported claim (`grounding`),
+    missing application intent in sentence 1, missing attachment reference, leaked gender tags
+    (`(m/w/d)`), duplicate greeting/sign-off, verbatim repetition of the cover letter opening, or
+    stiff/AI-filler wording (`style`). Keep `EMAIL BODY` outside `patches` (report actionable
+    wording suggestions in `findings`).
 - Preserve natural keyword integration and normal prose capitalization when reviewing letters.
   Do not restore the advert's uppercase company styling, expand concise credential references
   into uppercase formal titles, or add product/acronym lists to an already readable opening.
@@ -81,11 +97,9 @@ Findings (anchor to `unit_id`, or `null` for document-level)
   backed by the same citations when available (empty strings otherwise).
 
 ATS audit and recruiter scan review (CV)
-- How ATS screen the CV: enterprise ATS (such as Workday, Greenhouse, Lever, Taleo, SAP
-  SuccessFactors and Personio) parse the CV into structured fields and index tokens for both
-  recruiter Boolean/exact-string queries and semantic ranking before humans shortlist the top
-  matches. Audit the CV across keyword matching, contextual placement and observable parsing
-  integrity.
+- Audit the CV for clean linear plain-text parsing, accurate verified terminology, and recruiter
+  scannability. Prioritise missing critical supported evidence before speculative synonym swaps or
+  acronym expansions, and respect natural German inflection and compound words.
 - Keyword coverage audit (`coverage`): compare the visible CV against TARGETS and JOB,
   prioritising explicit `must`-have requirements, hard skills, tools, software, standards,
   certifications and core duties (ignoring employer benefits/perks and company-context-only tools
@@ -97,17 +111,13 @@ ATS audit and recruiter scan review (CV)
     term and supporting source id (or hidden bullet id), and state where to add it. A patch cannot
     introduce new sources or edit `origin == "source"` units; emit a finding when citations or
     kept units need to change.
-  - Exact-match / Boolean & role-family ATS coverage: flag where verified work is described with a
-    vague or non-standard phrase instead of either (a) the posting's exact hard-skill phrase or
-    (b) canonical role-family ATS keywords commonly queried by recruiters across similar
-    applications (for example if a rewrite dropped verified terms such as Anforderungsmanagement,
-    Prozessoptimierung, Stakeholder-Abstimmung, KPI-Monitoring, Prototyping, or Projektkoordination
-    that recruiters search across similar roles), and suggest an evidence-backed terminology swap.
-  - Acronym and full-form gaps: flag when a critical verified term appears only as an acronym or
-    only spelled out while the posting uses the other form (or recruiters commonly query both,
-    e.g. "CRM" / "Customer Relationship Management", "QM" / "Qualitätsmanagement",
-    "CSWA" / "Certified SOLIDWORKS Associate"), and suggest showing both forms on first mention
-    where space and readability allow.
+  - Exact terminology & role-family coverage: flag where verified work is described with vague
+    wording instead of the posting's exact supported hard-skill phrase (or a clear verified
+    role-family term when a core skill was dropped), and suggest an evidence-backed terminology swap
+    only when it genuinely improves clarity or match quality.
+  - Acronym and full-form gaps: flag only when a critical must-have verified term appears in a form
+    that would genuinely miss the posting's own wording (e.g. "QM" / "Qualitätsmanagement",
+    "CSWA" / "Certified SOLIDWORKS Associate") and space/readability cleanly allow showing both.
   - Unsupported must-have gaps: check FINDINGS first so you never duplicate gaps already reported
     by the CV stage. Only if a clear explicit `must`-have requirement (tool, certification,
     degree, mandatory domain skill or required language level) has no support in EVIDENCE and is

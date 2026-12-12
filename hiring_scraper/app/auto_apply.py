@@ -54,6 +54,7 @@ from hiring_scraper.app.board_scope import canonical_vacancy_url, expiry, vacanc
 from hiring_scraper.app.database import SessionLocal, dialect_insert
 from hiring_scraper.app.job_search import profile_match_index_stale
 from hiring_scraper.app.match_compute import current_score_version
+from hiring_scraper.documents import editorial
 from hiring_scraper.app.models import (
     ApplicationDocument,
     ApplicationDocumentRender,
@@ -2135,35 +2136,43 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
                                       job_description: str = '') -> tuple[str, str]:
     """Deterministic (subject, plain-text body) shared by email sending and sent-application previews."""
     title = _header(job_title)
+    clean_name = _header(applicant_name, 120)
     german = language == 'de'
     ref_code = _extract_posting_reference(job_description)
-    subject_base = f'Bewerbung als {title}' if german else f'Application: {title}'
+    prefix = 'Bewerbung als ' if german else 'Application for '
+    ref_suffix = ''
     if ref_code and ref_code.casefold() not in title.casefold():
         ref_label = f'Kennziffer {ref_code}' if german else f'Ref. {ref_code}'
-        subject_base = f'{subject_base} ({ref_label})'
-    subject = _header(subject_base, 200)
+        ref_suffix = f' ({ref_label})'
+    name_suffix = f' – {clean_name}' if clean_name and clean_name.casefold() not in title.casefold() else ''
+    # Reserve space for prefix, reference number, and applicant name before truncating the title.
+    reserved = len(prefix) + len(ref_suffix) + len(name_suffix)
+    title_budget = max(20, 200 - reserved)
+    trimmed_title = title[:title_budget].rstrip()
+    subject = _header(f'{prefix}{trimmed_title}{ref_suffix}{name_suffix}', 200)
     body = letter_body if isinstance(letter_body, dict) else {}
     salutation = str((body.get('salutation') or {}).get('text') or '').strip() if isinstance(body.get('salutation'), dict) else ''
     email_text = str(body.get('email_body') or '').strip()
+    prose_title = editorial.clean_job_title_for_prose(title) or title
     if german:
         greeting = salutation or 'Sehr geehrte Damen und Herren,'
-        closing = 'Mit freundlichen Grüßen,'
-        opener = 'gerne' if greeting.rstrip().endswith(',') else 'Gerne'
+        closing = 'Mit freundlichen Grüßen'
+        opener = 'ich' if greeting.rstrip().endswith(',') else 'Ich'
         fallback_body = (
-            f'{opener} bewerbe ich mich auf Ihre ausgeschriebene Stelle als {title}.\n\n'
-            'Meinen Lebenslauf und mein Anschreiben habe ich dieser E-Mail angehängt. '
-            'Ich freue mich auf Ihre Rückmeldung und ein persönliches Gespräch.'
+            f'{opener} bewerbe mich um die Stelle als {prose_title}.\n\n'
+            'Meinen Lebenslauf und mein Anschreiben finden Sie im Anhang. '
+            'Ich freue mich auf ein persönliches Gespräch.'
         )
     else:
         greeting = salutation or 'Dear Hiring Team,'
         closing = 'Kind regards,'
         fallback_body = (
-            f'I am writing to apply for the {title} position.\n\n'
-            'I have attached my CV and cover letter for your review. '
-            'I look forward to hearing from you and discussing the role in more detail.'
+            f'I am applying for the {prose_title} position.\n\n'
+            'I have attached my CV and cover letter. '
+            'I look forward to discussing the role with you.'
         )
     main_body = email_text or fallback_body
-    signature = '\n\n'.join(part for part in (closing, applicant_name) if part)
+    signature = '\n'.join(part for part in (closing, clean_name) if part)
     text_body = f'{greeting}\n\n{main_body}\n\n{signature}\n'
     return subject, text_body
 

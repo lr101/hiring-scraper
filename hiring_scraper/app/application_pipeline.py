@@ -39,12 +39,21 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.29'
+PIPELINE_VERSION = 'application-documents-v2.30'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
 Document = CvDocument | LetterDocument
 Generate = Callable[[str, dict], dict]
+
+_EMAIL_BLOCKING_CODES = frozenset({
+    'letter_email_empty',
+    'letter_email_paragraph_count',
+    'letter_email_too_long',
+    'letter_email_boilerplate',
+    'letter_email_opening',
+    'letter_email_missing_attachment',
+})
 
 # Editorial signals feed review. Only the constraints below can reject prose.
 _BLOCKING_PROSE_CODES = frozenset({
@@ -54,29 +63,35 @@ _BLOCKING_PROSE_CODES = frozenset({
     'cv_forbidden_semicolon',
     'letter_contraction',
     'letter_forbidden_punctuation',
-    'letter_email_empty',
-    'letter_email_paragraph_count',
-    'letter_email_too_long',
-    'letter_email_boilerplate',
-    'letter_email_opening',
+    *_EMAIL_BLOCKING_CODES,
 })
 
 _EMAIL_GREETING_RE = re.compile(
-    r'^(?:sehr\s+geehrte\b|guten\s+tag\b|hallo\b|liebe[rs]?\s|dear\s|hi\b|hello\b)',
+    r'^(?:sehr\s+geehrte\w*\b|guten\s+tag\b|hallo\b|liebe[rs]?\s|dear\s|hi\b|hello\b)',
     re.I,
 )
 _EMAIL_SIGNOFF_RE = re.compile(
-    r'(?:mit\s+freundlichen\s+grüßen|freundliche\s+grüße|viele\s+grüße|herzliche\s+grüße|'
-    r'beste\s+grüße|kind\s+regards|best\s+regards|warm\s+regards|sincerely)[,.!]?\s*$',
+    r'(?:mit\s+freundlichen\s+grüßen|freundliche\s+grüße|freundliche\s+grüsse|viele\s+grüße|'
+    r'herzliche\s+grüße|beste\s+grüße|kind\s+regards|best\s+regards|warm\s+regards|sincerely)'
+    r'(?:[,.!]?\s*(?:[^\n.!?]{1,60})?)?\s*$',
     re.I,
 )
 _EMAIL_PHONE_RE = re.compile(
     r'(?:\+\d[\d\s()/-]{6,}\d|(?:tel\.?|telefon|phone|mobil|handy)\s*:?\s*\+?\d[\d\s()/-]{5,}\d)',
     re.I,
 )
-_EMAIL_OPENING_RE = re.compile(
-    r'\b(?:bewerb\w*|stellenausschreibung|ausschreibung|stellenanzeige|stelle|position|vakanz|anbei|anhang|'
-    r'apply\w*|application|opening|role|vacancy|posting|attached|attaching|enclos\w*)\b',
+_EMAIL_URL_OR_ADDR_RE = re.compile(
+    r'(?:https?://\S+|www\.\S+|\b[\w.+-]+@[\w-]+\.[\w.-]+\b|linkedin\.com/\S*)',
+    re.I,
+)
+_EMAIL_OPENING_INTENT_RE = re.compile(
+    r'\b(?:bewerb\w*|bewerbungsunterlagen|anbei|im\s+anhang|'
+    r'apply\w*|application|submitting\s+my\s+application|attached\s+my|attaching\s+my|enclos\w*\s+my)\b',
+    re.I,
+)
+_EMAIL_ATTACHMENT_RE = re.compile(
+    r'\b(?:lebenslauf|anschreiben|unterlagen|anhang|angehängt\w*|beigefügt\w*|anbei|'
+    r'cv|resum[eé]|cover\s+letter|attach\w*|enclos\w*)\b',
     re.I,
 )
 _PROFILE_CEFR_LEAK_RE = re.compile(
@@ -804,24 +819,9 @@ def _forbids_cv_semicolons(profile: dict | None) -> bool:
     return bool(re.search(r'\b(?:no\s+semicolons?|semicolons?|keine\s+semikol(?:a|ons?)|semikolon)\b', blob, re.I))
 
 
-_JOB_TITLE_GENDER_TAG_RE = re.compile(
-    r'\s*(?:'
-    r'[\(\[]\s*(?:all\s+genders?|gn|div(?:ers)?/[mfw]/[mfw]|'
-    r'[mfw]/[mfw]/(?:d(?:iv)?|x|n|gn)|[mfw]/(?:d(?:iv)?|x|n)/[mfw]|'
-    r'(?:d(?:iv)?|x|n)/[mfw]/[mfw]|m/w|w/m|m/f|f/m)\s*[\)\]]'
-    r'|(?:[,–—/-]\s*|\s+)(?:all\s+genders?|[mfw]/[mfw]/(?:d(?:iv)?|x|n|gn)|'
-    r'(?:d(?:iv)?|x|n)/[mfw]/[mfw]|[mfw]/(?:d(?:iv)?|x|n)/[mfw])\b'
-    r')',
-    re.I,
-)
-
-
 def _target_job_headline(title: str) -> str:
     """Clean target posting job title for use directly beneath the applicant's name."""
-    cleaned = _INVISIBLE_FORMAT_RE.sub('', str(title or ''))
-    cleaned = _JOB_TITLE_GENDER_TAG_RE.sub(' ', cleaned)
-    cleaned = ' '.join(cleaned.split()).strip(' -–—,|/:;')
-    return cleaned[:MAX_UNIT_TEXT]
+    return editorial.clean_job_title_for_prose(title, max_length=MAX_UNIT_TEXT)
 
 
 def _cv_from_slots(
@@ -1548,12 +1548,10 @@ def _letter_prose_issues(
         ):
             shown = ', '.join(repr(ch) for ch in bad_punct)
             retry_msg = (
-                f'{label} uses forbidden punctuation ({shown}). In German cover letters, never use '
-                'en-dashes, em-dashes, semicolons, or spaced hyphens (–, —, ;, " - "); standard '
-                'German compound hyphens inside words (e.g. C1-Kurs, 3D-Druck) are fine.'
-                if letter.language == 'de' else
-                f'{label} uses forbidden punctuation ({shown}). Never use dashes, hyphens, or semicolons (-, –, —, ;) '
-                'in English cover letter prose; rewrite with periods, commas, and natural unhyphenated phrasing.'
+                f'{label} uses forbidden punctuation ({shown}). Never use en-dashes, em-dashes, '
+                'semicolons, or standalone spaced hyphens (–, —, ;, " - ") in cover letter prose; '
+                'standard grammatical compound hyphens (e.g. C1-Kurs, 3D-Druck, hands-on, '
+                'cross-functional) are fine.'
             )
             issues.append(_ProseIssue(
                 'letter_forbidden_punctuation',
@@ -1596,6 +1594,7 @@ _LETTER_STATUS_KEYS = (
     'profile:language_levels',
     'profile:work_authorization',
     'profile:additional_information',
+    'profile:salary',
     'profile:notice_period',
     'profile:available_from',
 )
@@ -1789,13 +1788,13 @@ def _letter_from_slots(
             'sources': list(dict.fromkeys([*fit['sources'], 'job'])),
         })
     extra_issues: list[_ProseIssue] = []
-    if len(groups) >= 2 and (len(examples) == 0 or len(paragraphs) < 3):
+    if len(groups) >= 1 and len(examples) == 0:
         sample_slots = ', '.join(list(groups.keys())[:6])
         extra_issues.append(_ProseIssue(
             'letter_missing_examples',
-            f'Selected only {len(examples)} example slot(s) in `examples`; populate 2 distinct non-null slots inside the `examples` object (choose from: {sample_slots}) with priority 1 and 2, and keep `motivation` concise (2 to 4 sentences, without putting project examples inside `motivation`).',
+            f'Selected 0 example slots in `examples`; populate 1 or 2 distinct non-null slots inside the `examples` object (choose from: {sample_slots}) with priority 1 (and 2 when a second strong example adds value), and keep `motivation` concise without putting project examples inside `motivation`.',
             'review_format',
-            'The cover letter did not include two distinct experience or project example paragraphs.',
+            'The cover letter did not include an experience or project example paragraph.',
         ))
     try:
         letter = _letter_draft(
@@ -1894,7 +1893,7 @@ def _letter_draft(
         if email_words > 130:
             email_issues.append(_ProseIssue(
                 'letter_email_too_long',
-                f'email_body has {email_words} words; keep the application email brief (around 45 to 85 words, at most 130).',
+                f'email_body has {email_words} words; keep the application email brief (around 40 to 75 words, at most 130).',
                 'review_format',
                 'The application email body is too long.',
             ))
@@ -1912,6 +1911,13 @@ def _letter_draft(
                 'review_format',
                 'The application email body included a duplicate sign-off.',
             ))
+        if email_paragraphs and name and re.search(rf'(?:^|[\s,.!?:]){re.escape(name)}[.!]?\s*$', email_paragraphs[-1], re.I):
+            email_issues.append(_ProseIssue(
+                'letter_email_boilerplate',
+                'Do not include the applicant name or signature in email_body; the application adds it automatically.',
+                'review_format',
+                'The application email body included a duplicate signature.',
+            ))
         if email_body_text and _EMAIL_PHONE_RE.search(email_body_text):
             email_issues.append(_ProseIssue(
                 'letter_email_boilerplate',
@@ -1919,12 +1925,34 @@ def _letter_draft(
                 'review_format',
                 'The application email body included a phone number.',
             ))
-        if email_paragraphs and not _EMAIL_OPENING_RE.search(email_paragraphs[0]):
+        if email_body_text and _EMAIL_URL_OR_ADDR_RE.search(email_body_text):
+            email_issues.append(_ProseIssue(
+                'letter_email_boilerplate',
+                'Do not include email addresses or URLs in email_body.',
+                'review_format',
+                'The application email body included an email address or URL.',
+            ))
+        if email_body_text and editorial._JOB_TITLE_GENDER_TAG_RE.search(email_body_text):
+            email_issues.append(_ProseIssue(
+                'letter_email_boilerplate',
+                'Strip gender tags such as (m/w/d) from the role title in email_body prose.',
+                'review_format',
+                'The application email body contained a gender tag such as (m/w/d).',
+            ))
+        first_email_sentence = editorial.sentences(email_paragraphs[0])[0] if email_paragraphs else ''
+        if first_email_sentence and not _EMAIL_OPENING_INTENT_RE.search(first_email_sentence):
             email_issues.append(_ProseIssue(
                 'letter_email_opening',
-                'Paragraph 1 of email_body must open like a real job application email by directly stating that you are applying for (or sending your application for) the advertised role.',
+                'Sentence 1 of email_body must open like a real job application email by directly stating that you are applying for (or sending your application for) the advertised role.',
                 'review_format',
-                'The application email opening did not state that the applicant is applying for the role.',
+                'The application email opening sentence did not state that the applicant is applying for the role.',
+            ))
+        if email_body_text and not _EMAIL_ATTACHMENT_RE.search(email_body_text):
+            email_issues.append(_ProseIssue(
+                'letter_email_missing_attachment',
+                'Mention the attached CV and cover letter once naturally in email_body.',
+                'review_format',
+                'The application email body did not mention the attached documents.',
             ))
     title = _clean_letter_subject_title(inp, cv, base)
     if title:
@@ -1945,24 +1973,24 @@ def _letter_draft(
         email_body=email_body_text,
     )
     issues: list[_ProseIssue] = [*email_issues, *(extra_issues or ())]
-    if not (1 if sparse else 3) <= len(reply.paragraphs) <= 4:
+    if not (1 if sparse else 2) <= len(reply.paragraphs) <= 4:
         issues.append(_ProseIssue(
             'letter_paragraph_count',
-            f'Returned {len(reply.paragraphs)} body paragraphs; return 3 to 4 body paragraphs total (`motivation` + 2 distinct non-null slots in `examples` + `fit` when evidenced) plus the closing sentence.',
+            f'Returned {len(reply.paragraphs)} body paragraphs; return 2 to 4 body paragraphs total (`motivation` + 1 to 2 distinct non-null slots in `examples` + optional `fit`) plus the closing sentence.',
             'review_format',
-            'The letter body should contain 3 to 4 paragraphs plus a closing sentence.',
+            'The letter body should contain 2 to 4 paragraphs plus a closing sentence.',
         ))
     if reply.paragraphs[0].role != 'motivation' or any(p.role == 'motivation' for p in reply.paragraphs[1:]):
         issues.append(_ProseIssue(
             'letter_motivation_position',
-            'Open with one employer-focused motivation paragraph (Paragraph 1, role="motivation"), then give relevant examples.',
+            'Open with one focused opening paragraph (Paragraph 1, role="motivation"), then give 1 or 2 relevant examples.',
             'review_format',
             'The letter should open with a single motivation paragraph.',
         ))
     if not (0 if sparse else 150) <= body_words <= 450:
         issues.append(_ProseIssue(
             'letter_word_count',
-            f'Body has {body_words} words; keep the body between 150 and 450 words, ideally 270 to 310 (English) or 260 to 320 (German).',
+            f'Body has {body_words} words; keep the body between 150 and 450 words, ideally 220 to 300 words including the closing.',
             'review_format',
             'The letter body length is outside the 150 to 450 word range.',
         ))
@@ -2412,7 +2440,11 @@ def prepare_documents(
         if isinstance(letter_outcome, _Fallback):
             letter = letter_outcome.candidate
             letter_non_prose_findings = _issues_to_findings(
-                'letter', [issue for issue in letter_outcome.issues if issue.code not in _BLOCKING_PROSE_CODES],
+                'letter',
+                [
+                    issue for issue in letter_outcome.issues
+                    if issue.code not in _BLOCKING_PROSE_CODES or issue.code in _EMAIL_BLOCKING_CODES
+                ],
             )
             stats['error'] = 'invalid_response'
             letter_state = 'fallback'
@@ -2445,14 +2477,16 @@ def prepare_documents(
             applied, malformed = checkpoint.applied_patches, checkpoint.malformed_items
             resume(stats, checkpoint)
         else:
-            prompt = _prompt(
-                'review', inp, evidence,
-                targets=posting_targets(inp),
-                cv_structure=_cv_structure(cv),
-                documents={k: _units(d) for k, d in docs.items()},
-                findings=_numbered(findings),
-                render=renders,
-            )
+            review_blocks: dict[str, Any] = {
+                'targets': posting_targets(inp),
+                'cv_structure': _cv_structure(cv),
+                'documents': {k: _units(d) for k, d in docs.items()},
+                'findings': _numbered(findings),
+                'render': renders,
+            }
+            if letter.email_body.strip():
+                review_blocks['email_body'] = {'text': letter.email_body}
+            prompt = _prompt('review', inp, evidence, **review_blocks)
             def accept_review(output):
                 reviewed, review_findings, patches, malformed = _review(
                     output, docs, ground, base, evidence, posting, company,

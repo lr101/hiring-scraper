@@ -301,7 +301,7 @@ class ChannelTests(unittest.TestCase):
         parsed = email.message_from_bytes(message.as_bytes(policy=policy.SMTP), policy=policy.default)
         self.assertIsNone(parsed['Bcc'])
         self.assertIsNotNone(parsed['Date'])
-        self.assertEqual(parsed['Subject'], 'Bewerbung als PM Bcc: x@kestrel-werke.de')
+        self.assertEqual(parsed['Subject'], 'Bewerbung als PM Bcc: x@kestrel-werke.de – Ada Example')
         self.assertEqual([part.get_filename() for part in parsed.iter_attachments()],
                          ['Lebenslauf.pdf', 'Anschreiben.pdf'])
         self.assertIn('Sehr geehrte Damen und Herren,', parsed.get_body(('plain',)).get_content())
@@ -433,33 +433,45 @@ class ChannelTests(unittest.TestCase):
             job_title='Data Engineer', language='en', letter_body=en_letter,
             applicant_name='Ada Müller',
         )
-        self.assertEqual(subject, 'Application: Data Engineer')
+        self.assertEqual(subject, 'Application for Data Engineer – Ada Müller')
         self.assertIn('Dear Hiring Team,', body)
         self.assertIn('Data Engineer role', body)
         self.assertIn('I have attached my CV and cover letter', body)
         self.assertNotIn('Kestrel Werke builds industrial systems', body)
         self.assertNotIn('Please find my CV and cover letter attached.', body)
-        self.assertTrue(body.endswith('Kind regards,\n\nAda Müller\n'))
+        self.assertTrue(body.endswith('Kind regards,\nAda Müller\n'))
 
-        # Without email_body, fallback is friendly and job-focused (never copies cover letter paragraph 1).
+        # Without email_body, fallback is concise, cleans (m/w/d) and (Junior) in prose, and keeps them in subject.
         fallback_letter = {**_letter_doc('de'), 'paragraphs': [{'id': 'p1', 'text': 'Firma XYZ baut seit zehn Jahren Shops.'}]}
         de_subject, de_body = auto_apply.compose_application_email_content(
-            job_title='Projektmanagerin', language='de', letter_body=fallback_letter,
+            job_title='(Junior) Projektmanagerin (m/w/d)', language='de', letter_body=fallback_letter,
             applicant_name='Ada Müller',
         )
-        self.assertEqual(de_subject, 'Bewerbung als Projektmanagerin')
-        self.assertIn('gerne bewerbe ich mich auf Ihre ausgeschriebene Stelle als Projektmanagerin.', de_body)
+        self.assertEqual(de_subject, 'Bewerbung als (Junior) Projektmanagerin (m/w/d) – Ada Müller')
+        self.assertIn('ich bewerbe mich um die Stelle als Junior Projektmanagerin.', de_body)
+        self.assertNotIn('(m/w/d)', de_body)
         self.assertIn('Lebenslauf und mein Anschreiben', de_body)
         self.assertNotIn('Firma XYZ baut seit zehn Jahren Shops.', de_body)
-        self.assertTrue(de_body.endswith('Mit freundlichen Grüßen,\n\nAda Müller\n'))
+        self.assertTrue(de_body.endswith('Mit freundlichen Grüßen\nAda Müller\n'))
 
         en_fallback_subject, en_fallback_body = auto_apply.compose_application_email_content(
-            job_title='Product Manager', language='en', letter_body=_letter_doc('en'),
+            job_title='Product Manager (all genders)', language='en', letter_body=_letter_doc('en'),
             applicant_name='Ada Müller',
         )
-        self.assertEqual(en_fallback_subject, 'Application: Product Manager')
-        self.assertIn('I am writing to apply for the Product Manager position.', en_fallback_body)
+        self.assertEqual(en_fallback_subject, 'Application for Product Manager (all genders) – Ada Müller')
+        self.assertIn('I am applying for the Product Manager position.', en_fallback_body)
+        self.assertNotIn('(all genders)', en_fallback_body)
         self.assertIn('attached my CV and cover letter', en_fallback_body)
+        self.assertTrue(en_fallback_body.endswith('Kind regards,\nAda Müller\n'))
+
+        # Long titles truncate without dropping reference number or applicant name.
+        long_subject, _ = auto_apply.compose_application_email_content(
+            job_title='Senior ' + ('Platform ' * 30) + 'Engineer', language='en',
+            letter_body=_letter_doc('en'), applicant_name='Ada Müller',
+            job_description='Please quote Reference number 2026-ENG-99 in your application.',
+        )
+        self.assertLessEqual(len(long_subject), 200)
+        self.assertTrue(long_subject.endswith('(Ref. 2026-ENG-99) – Ada Müller'))
 
         cv_name = auto_apply.attachment_filename('cv', 'de', 'Ada Müller')
         letter_name = auto_apply.attachment_filename('letter', 'en', 'Ada Müller')
@@ -702,10 +714,10 @@ class ApplicationQualityGateTests(unittest.TestCase):
             job_title='Produktmanager', language='de', letter_body=letter,
             applicant_name='Ada Example', job_description=desc,
         )
-        self.assertEqual(subject, 'Bewerbung als Produktmanager (Kennziffer 2026-PM-42)')
+        self.assertEqual(subject, 'Bewerbung als Produktmanager (Kennziffer 2026-PM-42) – Ada Example')
         self.assertIn('Rolle als Produktmanager spricht mich sehr an.', body)
         self.assertIn('über ein persönliches Gespräch freue ich mich sehr.', body)
-        self.assertTrue(body.endswith('Mit freundlichen Grüßen,\n\nAda Example\n'))
+        self.assertTrue(body.endswith('Mit freundlichen Grüßen\nAda Example\n'))
         msg = auto_apply.build_application_email(
             from_address=APPLY_FROM, to_address='jobs@kestrel-werke.de', job_title='Produktmanager',
             language='de', letter_body=letter, applicant_name='Ada Example',
@@ -2618,9 +2630,9 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         self.assertEqual(detail['language'], 'de')
         self.assertEqual(detail['email']['to'], 'jobs@kestrel-werke.de')
         self.assertEqual(detail['email']['source'], 'snapshot')
-        self.assertEqual(detail['email']['subject'], 'Bewerbung als Produktmanager')
+        self.assertEqual(detail['email']['subject'], 'Bewerbung als Produktmanager – Ada Example')
         self.assertIn('Sehr geehrte Damen und Herren,', detail['email']['body'])
-        self.assertIn('Mit freundlichen Grüßen,\n\nAda Example', detail['email']['body'])
+        self.assertIn('Mit freundlichen Grüßen\nAda Example', detail['email']['body'])
         self.assertNotIn('+49 000 0000000', detail['email']['body'])
         self.assertTrue(detail['email']['message_id'])
 
@@ -2672,7 +2684,7 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         detail = client.get(f'/api/v1/auto-apply/applications/{ledger_id}').json()
         self.assertEqual(detail['email']['source'], 'reconstructed')
         self.assertEqual(detail['email']['to'], 'hr@retro-werke.de')
-        self.assertEqual(detail['email']['subject'], 'Bewerbung als Produktmanager')
+        self.assertEqual(detail['email']['subject'], 'Bewerbung als Produktmanager – Ada Example')
         self.assertIn('Stelle als Produktmanager', detail['email']['body'])
         self.assertIn('Lebenslauf und mein Anschreiben', detail['email']['body'])
         self.assertNotIn('+49 000 0000000', detail['email']['body'])

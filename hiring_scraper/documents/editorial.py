@@ -248,8 +248,33 @@ _NON_VERB_OPENERS = frozenset(
     'in im am an auf aus bei für mit nach über unter von vor zu zum zur '
     'at by for from in into of on over through to under with'.split()
 )
-_FORBIDDEN_LETTER_PUNCT = re.compile(r'[-–—\u2010\u2011\u2212;]')
-_FORBIDDEN_DE_LETTER_PUNCT = re.compile(
+_INVISIBLE_TITLE_RE = re.compile(r'[\u00ad\u200b-\u200d\u2060\ufeff]')
+_JOB_TITLE_GENDER_TAG_RE = re.compile(
+    r'\s*(?:'
+    r'[\(\[]\s*(?:all\s+genders?|gn|div(?:ers)?/[mfw]/[mfw]|'
+    r'[mfw]/[mfw]/(?:d(?:iv)?|x|n|gn)|[mfw]/(?:d(?:iv)?|x|n)/[mfw]|'
+    r'(?:d(?:iv)?|x|n)/[mfw]/[mfw]|m/w|w/m|m/f|f/m)\s*[\)\]]'
+    r'|(?:[,–—/-]\s*|\s+)(?:all\s+genders?|[mfw]/[mfw]/(?:d(?:iv)?|x|n|gn)|'
+    r'(?:d(?:iv)?|x|n)/[mfw]/[mfw]|[mfw]/(?:d(?:iv)?|x|n)/[mfw])\b'
+    r')',
+    re.I,
+)
+_PAREN_QUALIFIER_RE = re.compile(
+    r'\(\s*(Junior|Senior|Lead|Principal|Associate|Intern|Working\s+Student|Werkstudent(?:in)?|Trainee)\s*\)',
+    re.I,
+)
+
+
+def clean_job_title_for_prose(title: str, *, max_length: int = 300) -> str:
+    """Strip gender tags and awkward qualifier parentheses for running prose or CV headlines."""
+    cleaned = _INVISIBLE_TITLE_RE.sub('', str(title or ''))
+    cleaned = _JOB_TITLE_GENDER_TAG_RE.sub(' ', cleaned)
+    cleaned = _PAREN_QUALIFIER_RE.sub(r' \1 ', cleaned)
+    cleaned = ' '.join(cleaned.split()).strip(' -–—,|/:;')
+    return cleaned[:max_length]
+
+
+_FORBIDDEN_LETTER_PUNCT = re.compile(
     r'[–—\u2212;]|(?:\s[-‐‑]\s)|(?:^[-‐‑]\s)|(?:\s[-‐‑]$)',
 )
 
@@ -260,13 +285,15 @@ def forbidden_letter_punctuation(
     *,
     language: DocumentLanguage = 'en',
 ) -> list[str]:
-    """Return forbidden dash, hyphen, or semicolon characters found in cover letter prose.
+    """Return forbidden dash, spaced-hyphen, or semicolon characters found in cover letter prose.
 
-    In German cover letters, grammatical compound and suspension hyphens (e.g. 'C1-Kurs',
-    '3D-Druck', 'Markt- und Nutzerbedürfnisse') are permitted while en/em dashes, semicolons,
-    and standalone spaced hyphens remain forbidden.
+    Standard grammatical compound and suspension hyphens (e.g. 'C1-Kurs', '3D-Druck',
+    'Markt- und Nutzerbedürfnisse', 'hands-on', 'cross-functional', 'e-commerce') are permitted
+    in both German and English, while en/em dashes, semicolons, and standalone spaced hyphens
+    remain forbidden.
     """
-    pattern = _FORBIDDEN_DE_LETTER_PUNCT if language == 'de' else _FORBIDDEN_LETTER_PUNCT
+    _ = language
+    pattern = _FORBIDDEN_LETTER_PUNCT
     cleaned = text
     for phrase in sorted(
         {p.strip() for p in ignore_phrases if p and pattern.search(p)},
