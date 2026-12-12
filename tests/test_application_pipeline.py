@@ -2513,3 +2513,37 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         )
         findings = pipeline._ground(letter_doc, evidence, inp_a, base)
         self.assertEqual([f for f in findings if f.code == 'unsupported_number'], [])
+
+    def test_cv_without_base_headline_uses_ai_target_job_title_and_strips_gender_tags(self):
+        base_data = deepcopy(inputs().base_cv)
+        base_data['headline'] = {'id': 'u-headline', 'text': '', 'origin': 'source', 'sources': []}
+        base = CvDocument.model_validate(base_data)
+        _, response, slot_map = pipeline._cv_contract(base)
+        schema = pipeline._all_required(response.model_json_schema())
+        self.assertIn('target_job_title', schema['properties'])
+        self.assertIn('target_job_title', schema['required'])
+        self.assertNotIn('headline', schema['properties'])
+
+        reply = cv_reply()
+        reply.pop('headline', None)
+        reply['profile']['first']['sources'] = ['cv:work-1:b1']
+        reply['target_job_title'] = 'Product Owner Digitalisierung'
+        doc, _ = pipeline._cv_from_slots(
+            reply, response, slot_map, base,
+            target_title='Product Owner Digitalisierung (m/w/n) - Remote / Karlsruhe (Ref. 123)',
+        )
+        self.assertEqual(doc.headline.text, 'Product Owner Digitalisierung')
+        self.assertEqual(doc.headline.origin, 'source')
+
+        # Safety net still strips (m/w/n), (m/w/d), (all genders) if leaked or when falling back.
+        reply_leaked = dict(reply, target_job_title='Junior Product Manager (m/w/n)')
+        doc_leaked, _ = pipeline._cv_from_slots(reply_leaked, response, slot_map, base)
+        self.assertEqual(doc_leaked.headline.text, 'Junior Product Manager')
+
+        reply_fallback = dict(reply)
+        reply_fallback.pop('target_job_title', None)
+        doc_fallback, _ = pipeline._cv_from_slots(
+            reply_fallback, response, slot_map, base,
+            target_title='Produktmanager Innovation (w/m/n)',
+        )
+        self.assertEqual(doc_fallback.headline.text, 'Produktmanager Innovation')

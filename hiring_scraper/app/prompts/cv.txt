@@ -114,8 +114,13 @@ Format
   wording: the same structure, separator, number of parts, sentence count and similar length.
 
 Headline
-- When FORMAT.headline is null, the base CV has no profile headline: omit it and do not invent one
-  (the application automatically places the target posting's job title under the applicant's name).
+- When FORMAT.headline is null, the base CV has no static profile headline: return
+  `target_job_title` containing ONLY the clean role title from JOB.title that the applicant is
+  applying to. Strip all gender tags (`(m/w/d)`, `(m/w/n)`, `(w/m/d)`, `(f/m/d)`, `(d/m/w)`,
+  `(all genders)`, `(gn)`), location names, remote/hybrid/full-time/part-time tags, reference or
+  requisition numbers, employer names, and ALL-CAPS shouting, leaving just the crisp job title
+  (for example `"Product Owner Digitalisierung"` or `"Junior Product Manager"`). Do not invent a
+  pillar tagline.
 - Return (only when FORMAT.headline is set): when FORMAT.headline has `segments`, exactly that many
   parts in `headline.segments`; otherwise one line no longer than FORMAT.headline.max_chars. Cite the
   supporting evidence ids.
@@ -172,20 +177,28 @@ Profile
 - In German, keep the first sentence noun-led and open with the applicant's verified professional
   identity, degree or core credential (never a bare stub such as "Kenntnisse in …."), followed by
   at most one or two concise prepositional phrases (avoid stacked chains such as "mit Schwerpunkten
-  in X und Y sowie Erfahrung in der Abstimmung mit Z"). In subsequent sentences, maintain a
-  consistent, crisp Nominalstil register throughout the summary (noun-led phrases such as
-  "Neugestaltung…", "Durchführung von…", "Steuerung von…") with ONE focused achievement or topic
-  per sentence. NEVER end a long multi-noun sentence with a single trailing Partizip II or zeugma
-  whose verb does not fit every listed noun (e.g. never write "Kundenfälle in Salesforce sowie
-  Discovery-Gespräche, Präsentationen und die Steuerung von Umfang, Aufgaben und Zeitplan in
-  Projekten bearbeitet." — "bearbeiten" does not collocate with "Discovery-Gespräche",
-  "Präsentationen" or "Steuerung"), and never switch mid-summary from crisp Nominalstil to an
-  awkward clause-final participle sentence. Write natural, idiomatic German CV prose without first-
-  or third-person pronouns ("ich", "sie", "er" in any clause order, e.g. never "Als Researcherin
-  entwickelte sie …"), without leaking prompt meta-words ("belegte Erfahrung", "belegten
-  Projektaufgaben", "verifizierte …"), and without awkward calques, filler phrases, or ambiguous
-  degree wording (e.g. never write "Bachelor- bis Masterniveau" when evidence excludes a master's
-  degree). Match tense, register and ownership to the evidence.
+  in X und Y sowie Erfahrung in der Abstimmung mit Z"). In subsequent sentences, write short,
+  actionable, full sentences (no semicolons `;` and no sentence-joining dashes `—`, `–`, or ` - `)
+  with ONE focused achievement or topic per sentence, matching the base CV's register consistently:
+  if the base CV uses crisp active past-tense verb openers ("Verkürzte…", "Entwickelte…",
+  "Analysierte…", "Koordinierte…"), maintain that exact punchy verb-led style throughout sentences
+  2 to 4; if the base CV uses Nominalstil ("Neugestaltung…", "Durchführung von…", "Steuerung
+  von…"), maintain crisp Nominalstil consistently. NEVER end a long multi-noun sentence with a
+  single trailing Partizip II or zeugma whose verb does not fit every listed noun (e.g. never write
+  "Kundenfälle in Salesforce sowie Discovery-Gespräche, Präsentationen und die Steuerung von Umfang,
+  Aufgaben und Zeitplan in Projekten bearbeitet." — "bearbeiten" does not collocate with
+  "Discovery-Gespräche", "Präsentationen" or "Steuerung"), and never switch registers mid-summary.
+  Write natural, idiomatic German CV prose without first- or third-person pronouns ("ich", "sie",
+  "er" in any clause order, e.g. never "Als Researcherin entwickelte sie …"), without leaking prompt
+  meta-words ("belegte Erfahrung", "belegten Projektaufgaben", "verifizierte …"), and without
+  awkward calques, filler phrases, or ambiguous degree wording (e.g. never write "Bachelor- bis
+  Masterniveau" when evidence excludes a master's degree). Match tense, register and ownership to
+  the evidence.
+- In English, write short, actionable full sentences in the profile and bullets (aiming for 10–18
+  words per sentence, with zero semicolons `;` and zero em- or en-dashes `—`/`–` or sentence-joining
+  hyphens). Keep sentence 1 of the profile noun-led with the verified identity/credential, and lead
+  subsequent achievement sentences with strong past-tense action verbs ("Built…", "Cut…", "Aligned…",
+  "Engineered…", "Analyzed…") backed by verified numbers and context.
 - Before returning, check role-specific relevance, strength of evidence, concrete value, sector
   terminology and readability; revise generic or unsupported wording. Put the summary in the
   profile slots of the full CV response, without a self-rating, interview prediction, explanation
@@ -234,13 +247,19 @@ Achievement rewrite criteria (for every rewritten or added bullet)
   duty it demonstrates, and make the relevant contribution clear. Return only the supported slot
   fields above; the application already pairs the original with the rewrite for review. Do not
   add Original / Achievement Rewrite / Rationale tables, commentary or extra JSON fields.
-- In English, lead with a precise sector-appropriate action verb that matches the applicant's
-  actual role and ownership. In German, match the base CV's register (concise Nominalstil /
-  Partizip-II constructions such as "Koordination…", "Neugestaltung…", "Entwicklung…" when the base
-  CV uses them) rather than forcing awkward subject-less Präteritum openers, and keep kept and
-  rewritten bullets within the same entry stylistically consistent. Vary openings within each entry
-  where natural; never upgrade "supported" or "contributed" to "led" or "delivered" without
-  evidence.
+- In English, lead every experience bullet with a strong, precise, varied past-tense action verb
+  ("Aligned", "Redesigned", "Cut", "Built", "Engineered", "Automated", "Analyzed", "Coordinated")
+  that matches the applicant's actual ownership. In German, match the base CV's register
+  consistently across every bullet in the entry — using crisp active past-tense action verbs
+  ("Koordinierte…", "Verkürzte…", "Entwickelte…", "Analysierte…", "Automatisierte…") when the base
+  CV uses verb-led bullets, or concise Nominalstil ("Koordination…", "Neugestaltung…",
+  "Entwicklung…") when the base CV uses Nominalstil — keeping kept and rewritten bullets in the
+  same entry stylistically uniform. Vary openings within each entry; never upgrade "supported" or
+  "contributed" to "led" or "delivered" without evidence.
+- Write crisp, actionable FULL sentences ending in periods: never use semicolons (`;`) or
+  sentence-joining dashes (`—`, `–`, ` - `) inside CV bullets or profile sentences. Keep bullets
+  short and scannable (roughly 10–18 words per sentence); when a base bullet packs two distinct
+  achievements, split it cleanly using an `added` bullet rather than writing a long 25–30 word wall.
 - Keep the applicant as the implied subject throughout a bullet; never use first- or third-person
   pronouns ("I", "she", "he", "ich", "sie", "er") to refer to the applicant anywhere in a bullet,
   including German inverted or subordinate clauses (e.g. never "nachdem sie … ausgewählt worden war").

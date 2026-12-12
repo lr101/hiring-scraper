@@ -709,6 +709,8 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
             ), ...)
         else:
             headline_field['headline'] = (_SourcedText, ...)
+    else:
+        headline_field['target_job_title'] = (str, Field(default='', max_length=120))
     project_field: dict = {}
     if any(_is_reorderable_project_section(s) for s in base.sections):
         project_field['project_sections'] = (list[_Skills], Field(default_factory=list))
@@ -794,8 +796,11 @@ def _forbids_cv_semicolons(profile: dict | None) -> bool:
 
 _JOB_TITLE_GENDER_TAG_RE = re.compile(
     r'\s*(?:'
-    r'[\(\[]\s*(?:all\s+genders|gn|d(?:iv)?/[mfw]/[mfw]|[mfw]/[mfw]/(?:d(?:iv)?|x)|[mfw]/d/[mfw]|d/[mfw]/x)\s*[\)\]]'
-    r'|(?:[,–—/-]\s*|\s+)(?:all\s+genders|[mfw]/[mfw]/(?:d(?:iv)?|x)|d/[mfw]/[mfw])\b'
+    r'[\(\[]\s*(?:all\s+genders?|gn|div(?:ers)?/[mfw]/[mfw]|'
+    r'[mfw]/[mfw]/(?:d(?:iv)?|x|n|gn)|[mfw]/(?:d(?:iv)?|x|n)/[mfw]|'
+    r'(?:d(?:iv)?|x|n)/[mfw]/[mfw]|m/w|w/m|m/f|f/m)\s*[\)\]]'
+    r'|(?:[,–—/-]\s*|\s+)(?:all\s+genders?|[mfw]/[mfw]/(?:d(?:iv)?|x|n|gn)|'
+    r'(?:d(?:iv)?|x|n)/[mfw]/[mfw]|[mfw]/(?:d(?:iv)?|x|n)/[mfw])\b'
     r')',
     re.I,
 )
@@ -886,7 +891,8 @@ def _cv_from_slots(
         else:
             doc.headline.original_text = original_headline.text
     elif not doc.headline.hidden and not doc.headline.text.strip():
-        clean_title = _target_job_headline(target_title)
+        ai_title = str(reply.get('target_job_title') or '').strip()
+        clean_title = _target_job_headline(ai_title or target_title)
         if clean_title:
             doc.headline = Unit(
                 id=doc.headline.id, text=clean_title, origin='source',
