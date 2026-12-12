@@ -8,9 +8,9 @@ import { ProfileCardsSkeleton, ProfileEditorSkeleton } from './Skeleton'
 import { navigateTo } from './router'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
-import type { DutyEvidence, SearchArea, Profile, ProfileSetupStep, StyleExemplar } from './profile'
+import type { AttachmentCategory, DutyEvidence, SearchArea, Profile, ProfileAttachment, ProfileSetupStep, StyleExemplar } from './profile'
 import { profileBoardLink, profileDraftFingerprint, profileSetupSections, selectedLanguageLevels, skillEvidenceKey, updateProfileLanguage } from './profile'
-const empty = (): Profile => ({ duty_evidence: [], localized_content: {}, application_personalization: {}, application_details: { preferences: {} }, cv: null, photo: null, name: '', summary: '', custom_instructions: '', skills: [], desired_roles: [], secondary_roles: [], work_styles: [], employment_types: [],
+const empty = (): Profile => ({ duty_evidence: [], localized_content: {}, application_personalization: {}, application_details: { preferences: {} }, cv: null, photo: null, attachments: [], name: '', summary: '', custom_instructions: '', skills: [], desired_roles: [], secondary_roles: [], work_styles: [], employment_types: [],
   seniority_levels: [], experience_years: null, languages: [], language_levels: {}, excluded_terms: [], skill_evidence: {}, search_area: null,
   education: [], certifications: [], matching_defaults: { min_match_score: 0, include_unknown: true, low_afd_vote_share_weight: 0 } })
 const terms = (value: string) => value.split(',').map(term => term.trim()).filter(Boolean)
@@ -168,6 +168,9 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
   const [pendingCVs, setPendingCVs] = useState<Partial<Record<'en' | 'de', File>>>({})
   const [pendingPhoto, setPendingPhoto] = useState<{ file: File; preview: string } | null>(null)
   const [removePhoto, setRemovePhoto] = useState(false)
+  const [attachmentCategory, setAttachmentCategory] = useState<AttachmentCategory>('work_reference')
+  const [attachmentLabel, setAttachmentLabel] = useState('')
+  const [attachmentBusy, setAttachmentBusy] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [existingProfileId, setExistingProfileId] = useState<number | null>(null)
@@ -234,9 +237,10 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
       delete payload.id
       delete payload.cv
       delete payload.photo
+      delete payload.attachments
       const saved = await request(id ? `/${id}` : '', { method: id ? 'PUT' : 'POST',
         headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
-      setStoredForm(current => ({ ...current, id: saved.id, cv: saved.cv, photo: saved.photo }))
+      setStoredForm(current => ({ ...current, id: saved.id, cv: saved.cv, photo: saved.photo, attachments: saved.attachments ?? [] }))
       if (!id && saved.id) window.history.replaceState({}, '', `/profile/${saved.id}/edit${returnTo ? `?return_to=${encodeURIComponent(returnTo)}` : ''}#profile-${step}`)
       if (pendingPhoto) {
         saved.photo = await request(`/${saved.id}/photo?filename=${encodeURIComponent(pendingPhoto.file.name)}`, {
@@ -283,6 +287,70 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
       setForm(current => ({ ...current, cv: null })); setPendingCVs({}); setNotice('CV removed from this profile.')
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not remove the CV.') }
     finally { setBusy(false) }
+  }
+  async function uploadAttachment(file: File) {
+    if (!form.id) return
+    if (!file.name.toLowerCase().endsWith('.pdf')) {
+      setError(text('Additional documents must be PDF files (.pdf).', 'Weitere Unterlagen müssen PDF-Dateien (.pdf) sein.'))
+      return
+    }
+    setAttachmentBusy(true); setError(''); setNotice('')
+    try {
+      const params = new URLSearchParams({
+        filename: file.name,
+        category: attachmentCategory,
+        label: attachmentLabel.trim(),
+        include_by_default: 'true',
+      })
+      const created: ProfileAttachment = await request(`/${form.id}/attachments?${params}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/pdf' },
+        body: file,
+      })
+      setStoredForm(current => ({ ...current, attachments: [...(current.attachments ?? []), created] }))
+      setAttachmentLabel('')
+      setNotice(text(`Attached "${created.label}".`, `„${created.label}“ wurde hinzugefügt.`))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : text('Could not upload this PDF.', 'PDF konnte nicht hochgeladen werden.'))
+    } finally {
+      setAttachmentBusy(false)
+    }
+  }
+  async function updateAttachment(att: ProfileAttachment, patch: Partial<Pick<ProfileAttachment, 'include_by_default' | 'category' | 'label'>>) {
+    if (!form.id) return
+    setAttachmentBusy(true); setError(''); setNotice('')
+    try {
+      const updated: ProfileAttachment = await request(`/${form.id}/attachments/${att.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      })
+      setStoredForm(current => ({
+        ...current,
+        attachments: (current.attachments ?? []).map(item => item.id === att.id ? updated : item),
+      }))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : text('Could not update document.', 'Dokument konnte nicht aktualisiert werden.'))
+    } finally {
+      setAttachmentBusy(false)
+    }
+  }
+  async function removeAttachment(att: ProfileAttachment) {
+    if (!form.id) return
+    setAttachmentBusy(true); setError(''); setNotice('')
+    try {
+      const response = await fetch(`${API}/api/v1/profiles/${form.id}/attachments/${att.id}`, { method: 'DELETE' })
+      if (!response.ok) throw new Error(text('Could not remove document.', 'Dokument konnte nicht entfernt werden.'))
+      setStoredForm(current => ({
+        ...current,
+        attachments: (current.attachments ?? []).filter(item => item.id !== att.id),
+      }))
+      setNotice(text(`Removed "${att.label}".`, `„${att.label}“ wurde entfernt.`))
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : text('Could not remove document.', 'Dokument konnte nicht entfernt werden.'))
+    } finally {
+      setAttachmentBusy(false)
+    }
   }
   async function removeProfile() {
     if (!form.id || busy || !window.confirm(`Delete “${form.name}”? This cannot be undone.`)) return
@@ -611,6 +679,69 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
             {pendingPhoto && <button type="button" className="text-button" disabled={busy} onClick={() => setPendingPhoto(null)}>{text('Cancel upload', 'Upload abbrechen')}</button>}
           </div>}
           {removePhoto && form.photo && <p>{text('Photo will be removed when you save.', 'Das Foto wird beim Speichern entfernt.')} <button type="button" className="text-button" disabled={busy} onClick={() => setRemovePhoto(false)}>{text('Undo', 'Rückgängig')}</button></p>}
+        </fieldset>
+        <fieldset className="profile-section" id="profile-attachments">
+          <legend>{text('Additional documents — Arbeitszeugnisse, certificates & more', 'Weitere Unterlagen — Arbeitszeugnisse, Zeugnisse & Zertifikate')}</legend>
+          <p>{text(
+            'Attach PDFs such as German work references (Arbeitszeugnisse), degree/ZAB evaluations, certificates or portfolios. Included PDFs are offered automatically in application forms and email applications.',
+            'Füge PDFs wie Arbeitszeugnisse, Abschlusszeugnisse, ZAB-Bewertungen, Zertifikate oder Arbeitsproben hinzu. Aktivierte Dokumente werden automatisch bei Online-Formularen und E-Mail-Bewerbungen angeboten.'
+          )}</p>
+          {!form.id ? (
+            <p className="muted">{text('Save this profile once before uploading additional PDF documents.', 'Speichere das Profil einmal, bevor du weitere PDF-Unterlagen hochlädst.')}</p>
+          ) : <>
+            <div className="profile-area-grid">
+              <label>{text('Category', 'Kategorie')}
+                <select value={attachmentCategory} disabled={busy || attachmentBusy} onChange={event => setAttachmentCategory(event.target.value as AttachmentCategory)}>
+                  <option value="work_reference">{text('Work reference (Arbeitszeugnis)', 'Arbeitszeugnis')}</option>
+                  <option value="certificate">{text('Certificate / degree', 'Zertifikat / Abschlusszeugnis')}</option>
+                  <option value="portfolio">{text('Portfolio / work sample', 'Arbeitsprobe / Portfolio')}</option>
+                  <option value="other">{text('Other document (Weitere Unterlagen)', 'Weitere Unterlagen')}</option>
+                </select>
+              </label>
+              <label>{text('Document label (optional)', 'Bezeichnung (optional)')}
+                <input maxLength={120} value={attachmentLabel} disabled={busy || attachmentBusy}
+                  placeholder={text('e.g. Arbeitszeugnis Acme GmbH, CSWA Certificate', 'z. B. Arbeitszeugnis Muster GmbH, ZAB-Bewertung')}
+                  onChange={event => setAttachmentLabel(event.target.value)} />
+              </label>
+              <label>{text('Upload PDF', 'PDF hochladen')}
+                <input type="file" accept="application/pdf,.pdf" disabled={busy || attachmentBusy} onChange={event => {
+                  const file = event.target.files?.[0]
+                  event.target.value = ''
+                  if (file) void uploadAttachment(file)
+                }} />
+              </label>
+            </div>
+            <small>{text('PDF up to 10 MiB each (max 15 files / 25 MiB total per profile). Uploaded immediately.', 'PDF bis 10 MiB je Datei (max. 15 Dateien / 25 MiB gesamt). Wird direkt gespeichert.')}</small>
+            {(storedForm.attachments ?? []).length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                {(storedForm.attachments ?? []).map(att => {
+                  const categoryName = att.category === 'work_reference' ? text('Arbeitszeugnis', 'Arbeitszeugnis')
+                    : att.category === 'certificate' ? text('Certificate / degree', 'Zertifikat / Zeugnis')
+                    : att.category === 'portfolio' ? text('Portfolio', 'Arbeitsprobe')
+                    : text('Weitere Unterlagen', 'Weitere Unterlagen')
+                  const sizeLabel = att.size_bytes >= 1024 * 1024
+                    ? `${(att.size_bytes / (1024 * 1024)).toFixed(1)} MB`
+                    : `${Math.max(1, Math.round(att.size_bytes / 1024))} KB`
+                  return <div key={att.id} className="profile-pending-cv">
+                    <p><strong>{att.label}</strong> · {categoryName} · {att.filename} ({sizeLabel})</p>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, margin: 0 }}>
+                        <input type="checkbox" checked={att.include_by_default} disabled={busy || attachmentBusy}
+                          onChange={event => void updateAttachment(att, { include_by_default: event.target.checked })} />
+                        {text('Include in applications', 'Bei Bewerbungen beifügen')}
+                      </label>
+                      <a className="settings-inline-link" href={`${API}/api/v1/profiles/${form.id}/attachments/${att.id}`} target="_blank" rel="noopener noreferrer">
+                        {text('Open PDF ↗', 'Öffnen ↗')}
+                      </a>
+                      <button type="button" className="text-button text-danger" disabled={busy || attachmentBusy} onClick={() => void removeAttachment(att)}>
+                        {text('Remove', 'Entfernen')}
+                      </button>
+                    </div>
+                  </div>
+                })}
+              </div>
+            )}
+          </>}
         </fieldset>
         <fieldset className="profile-section" id="profile-personalization"><legend>{text('About me for applications', 'Über mich für Bewerbungen')}</legend>
           <p className="muted">{text('Save verified examples and preferences for application preparation.', 'Speichere geprüfte Beispiele und Wünsche für die Bewerbungsvorbereitung.')}</p>

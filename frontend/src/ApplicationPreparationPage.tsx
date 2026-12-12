@@ -375,6 +375,24 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       </div>
     </section>}
 
+    {(profile.attachments ?? []).length > 0 && <section className="application-finish-card" aria-label="Additional profile documents">
+      <div className="preparation-doc-header">
+        <strong>Additional documents ({(profile.attachments ?? []).filter(a => a.include_by_default).length} included)</strong>
+        <a className="settings-inline-link" href={editHref.replace('#profile-cv', '#profile-attachments')}>Manage in profile ↗</a>
+      </div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
+        {(profile.attachments ?? []).map(att => (
+          <div key={att.id} className="profile-pending-cv" style={{ marginTop: 0 }}>
+            <p>
+              <strong>{att.label}</strong> · {att.category === 'work_reference' ? 'Arbeitszeugnis' : att.category === 'certificate' ? 'Certificate / Zeugnis' : att.category === 'portfolio' ? 'Portfolio' : 'Weitere Unterlagen'}
+              {' · '}{att.filename}{!att.include_by_default ? ' (not included by default)' : ''}
+            </p>
+            <a className="settings-inline-link" href={`${root}/attachments/${att.id}`} target="_blank" rel="noopener noreferrer">Open PDF ↗</a>
+          </div>
+        ))}
+      </div>
+    </section>}
+
     {postingUrl && <ApplySessionPanel profileId={profile.id!} jobId={job.id} connected={connected} closed={closed}
       pdfUrls={[cv, letter].flatMap((draft, index) => draft.draft ? [
         `${documentsUrl}/${KINDS[index]}/pdf${query}&version=${draft.draft.saved.version}&revision=${draft.draft.saved.revision}`,
