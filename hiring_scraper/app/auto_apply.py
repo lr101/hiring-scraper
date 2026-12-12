@@ -64,6 +64,7 @@ from hiring_scraper.app.models import (
     AutoApplyNotifiedJob,
     AutoApplySendReceipt,
     AutoApplySettings,
+    DiscoveryRun,
     ProfileAttachment,
     ExternalApplication,
     Job,
@@ -74,6 +75,7 @@ from hiring_scraper.app.models import (
     JobVacancyIdentity,
     MatchDirtyJob,
     ProfileJobMatch,
+    ScanRun,
     UserProfile,
     hold_profiles,
     utcnow,
@@ -2146,9 +2148,9 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
     if german:
         greeting = salutation or 'Sehr geehrte Damen und Herren,'
         closing = 'Mit freundlichen Grüßen,'
+        opener = 'gerne' if greeting.rstrip().endswith(',') else 'Gerne'
         fallback_body = (
-            f'Ihre Ausschreibung für die Stelle als {title} hat mich sehr angesprochen, '
-            'und ich bewerbe mich gerne um diese Position.\n\n'
+            f'{opener} bewerbe ich mich auf Ihre ausgeschriebene Stelle als {title}.\n\n'
             'Meinen Lebenslauf und mein Anschreiben habe ich dieser E-Mail angehängt. '
             'Ich freue mich auf Ihre Rückmeldung und ein persönliches Gespräch.'
         )
@@ -2156,9 +2158,9 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
         greeting = salutation or 'Dear Hiring Team,'
         closing = 'Kind regards,'
         fallback_body = (
-            f'I was very interested to see your opening for the {title} role and would love to apply.\n\n'
+            f'I am writing to apply for the {title} position.\n\n'
             'I have attached my CV and cover letter for your review. '
-            'I look forward to hearing from you and learning more about the role.'
+            'I look forward to hearing from you and discussing the role in more detail.'
         )
     main_body = email_text or fallback_body
     signature = '\n\n'.join(part for part in (closing, applicant_name) if part)
@@ -2753,6 +2755,88 @@ def _digest_reason(reason: str | None) -> str:
     return _header(reason, 300)
 
 
+def _digest_overview(session: Session, profile_id: int, settings: AutoApplySettings, now: datetime) -> list[str]:
+    since = now - timedelta(hours=24)
+    discovered, active = session.execute(
+        select(func.count(), func.count().filter(Job.is_active)).where(Job.first_seen_at.between(since, now))
+    ).one()
+    matched_new, high_new = session.execute(
+        select(
+            func.count().filter(ProfileJobMatch.match_score >= settings.min_score),
+            func.count().filter(ProfileJobMatch.match_score >= settings.manual_score),
+        )
+        .select_from(Job)
+        .join(ProfileJobMatch, and_(ProfileJobMatch.job_id == Job.id, ProfileJobMatch.profile_id == profile_id))
+        .where(
+            Job.is_active.is_(True),
+            Job.first_seen_at.between(since, now),
+            ProfileJobMatch.score_version == current_score_version(),
+            ProfileJobMatch.match_tier.notin_(('pending', 'unscorable', 'unlikely')),
+        )
+    ).one()
+    companies_checked = int(session.scalar(
+        select(func.count(func.distinct(DiscoveryRun.company_id))).where(
+            DiscoveryRun.status != 'running',
+            DiscoveryRun.finished_at.between(since, now),
+        )
+    ) or 0)
+    feeds_scanned = int(session.scalar(
+        select(func.count(func.distinct(ScanRun.feed_id))).where(
+            ScanRun.status != 'running',
+            ScanRun.finished_at.between(since, now),
+        )
+    ) or 0)
+    sends = dict(session.execute(
+        select(AutoApplication.channel, func.count()).where(
+            AutoApplication.profile_id == profile_id, AutoApplication.mode == 'live',
+            AutoApplication.state == 'sent', AutoApplication.sent_at.between(since, now),
+        ).group_by(AutoApplication.channel)
+    ).all())
+    inbox_counts = dict(session.execute(
+        select(ApplicationEmail.kind, func.count()).where(
+            ApplicationEmail.received_at.between(since, now),
+        ).group_by(ApplicationEmail.kind)
+    ).all())
+    counts = ledger_counts(session, profile_id, settings)
+    queue_parts = [
+        f'{counts["queued"]} queued',
+        f'{counts["preparing"]} preparing',
+        f'{counts["ready"]} ready',
+        f'{counts["awaiting_approval"]} awaiting approval',
+        f'{counts["needs_manual"]} needs manual',
+    ]
+    if counts['uncertain']:
+        queue_parts.append(f'{counts["uncertain"]} uncertain')
+    if counts['failed']:
+        queue_parts.append(f'{counts["failed"]} failed')
+    overview = [
+        f'New postings in the last 24 hours: {discovered} ({active} still active, '
+        f'{matched_new} matching >= {settings.min_score}, {high_new} high matches >= {settings.manual_score})',
+        f'Discovery & scans in the last 24 hours: {companies_checked} companies checked, {feeds_scanned} feeds scanned',
+        f'Confirmed auto-sends in the last 24 hours: {sum(sends.values())} '
+        f'({sends.get("email", 0)} by email, {sends.get("form", 0)} via website)',
+        f'Live attempts today (UTC): {counts["sent_today"]}/{counts["daily_limit"]} including uncertain attempts',
+        f'Auto-apply ({settings.mode.replace("_", " ")}): {", ".join(queue_parts)}',
+    ]
+    if inbox_counts:
+        labels = (
+            ('interview', 'interview', 'interviews'),
+            ('acknowledgement', 'acknowledgement', 'acknowledgements'),
+            ('rejection', 'rejection', 'rejections'),
+            ('bounce', 'bounce', 'bounces'),
+            ('other', 'other', 'other'),
+        )
+        reply_bits = [
+            f'{inbox_counts[kind]} {singular if inbox_counts[kind] == 1 else plural}'
+            for kind, singular, plural in labels
+            if inbox_counts.get(kind)
+        ]
+        overview.append(
+            f'Inbox replies in the last 24 hours: {sum(inbox_counts.values())} ({", ".join(reply_bits)})'
+        )
+    return overview
+
+
 def build_update_digest_email(
     *,
     from_address: str,
@@ -2762,6 +2846,7 @@ def build_update_digest_email(
     needs_attention: list[dict[str, Any]],
     high_matches: list[dict[str, Any]],
     message_id: str,
+    overview: list[str] | None = None,
 ) -> EmailMessage:
     """Batched job update email to the applicant's own address: applied, failed, attention, high matches."""
     parts = []
@@ -2789,8 +2874,11 @@ def build_update_digest_email(
         ('Needs your attention', 'Applications paused for your input or manual completion:', needs_attention),
         ('High match scores', 'Strong matches left for you to apply personally:', high_matches),
     ]
-    lines = ['Here is your batched Radius job update:', '']
-    html_sections = ['<p>Here is your batched Radius job update:</p>']
+    lines = ['Radius job update', '']
+    html_sections = ['<h2>Radius job update</h2>']
+    if overview:
+        lines.extend([*overview, ''])
+        html_sections.append('<ul>' + ''.join(f'<li>{html.escape(line)}</li>' for line in overview) + '</ul>')
 
     for heading, subtitle, items in sections:
         if not items:
@@ -2800,7 +2888,9 @@ def build_update_digest_email(
         for index, item in enumerate(items, start=1):
             title = _header(item.get('title') or 'Untitled role', 300)
             company = _header(item.get('company') or 'Unknown company', 300)
-            meta_bits = []
+            meta_bits = [_header(item['location'], 120)] if item.get('location') else []
+            if item.get('sent_at'):
+                meta_bits.append(item['sent_at'].astimezone(timezone.utc).strftime('sent %Y-%m-%d %H:%M UTC'))
             if item.get('score') is not None:
                 meta_bits.append(f'match score: {int(item["score"])}')
             if item.get('channel'):
@@ -2908,6 +2998,7 @@ def _high_match_digest_candidates(
             'title': job.title,
             'company': job_company_name(job),
             'score': int(score),
+            'location': job.location_text,
             'apply_url': _public_job_link(job),
         })
     return items, notified_ids, oldest_at
@@ -3005,9 +3096,11 @@ def send_update_digest_once(
                 'score': score,
                 'channel': row.channel,
                 'reason': row.reason,
+                'location': job.location_text if job else None,
                 'apply_url': apply_url,
             }
             if row.state == 'sent':
+                entry['sent_at'] = row.sent_at
                 entry['apply_url'] = ''
                 applied.append(entry)
             elif row.state in ('failed', 'uncertain'):
@@ -3048,6 +3141,7 @@ def send_update_digest_once(
             from_address=cfg.from_address, to_address=to_address,
             applied=applied, failed=failed, needs_attention=needs_attention,
             high_matches=high_matches, message_id=message_id,
+            overview=_digest_overview(session, profile.id, settings, claimed_at) if profile else None,
         )
 
     server = None

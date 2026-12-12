@@ -49,12 +49,14 @@ from hiring_scraper.app.models import (
     AutoApplySendReceipt,
     AutoApplySettings,
     Company,
+    DiscoveryRun,
     ExternalApplication,
     Job,
     JobApplication,
     JobFeed,
     ProfileCV,
     ProfileJobMatch,
+    ScanRun,
     UserProfile,
     utcnow,
 )
@@ -446,10 +448,18 @@ class ChannelTests(unittest.TestCase):
             applicant_name='Ada Müller',
         )
         self.assertEqual(de_subject, 'Bewerbung als Projektmanagerin')
-        self.assertIn('Projektmanagerin', de_body)
+        self.assertIn('gerne bewerbe ich mich auf Ihre ausgeschriebene Stelle als Projektmanagerin.', de_body)
         self.assertIn('Lebenslauf und mein Anschreiben', de_body)
         self.assertNotIn('Firma XYZ baut seit zehn Jahren Shops.', de_body)
         self.assertTrue(de_body.endswith('Mit freundlichen Grüßen,\n\nAda Müller\n'))
+
+        en_fallback_subject, en_fallback_body = auto_apply.compose_application_email_content(
+            job_title='Product Manager', language='en', letter_body=_letter_doc('en'),
+            applicant_name='Ada Müller',
+        )
+        self.assertEqual(en_fallback_subject, 'Application: Product Manager')
+        self.assertIn('I am writing to apply for the Product Manager position.', en_fallback_body)
+        self.assertIn('attached my CV and cover letter', en_fallback_body)
 
         cv_name = auto_apply.attachment_filename('cv', 'de', 'Ada Müller')
         letter_name = auto_apply.attachment_filename('letter', 'en', 'Ada Müller')
@@ -1968,7 +1978,20 @@ class ReminderTests(AutoApplyPostgresTestCase):
         high_job = self._add_job('highjob', company='Epsilon GmbH', title='Principal Engineer', score=92)
         now = utcnow()
         with self.factory.begin() as session:
+            sent_job_row = session.get(Job, sent_job)
+            session.get(Job, failed_job).first_seen_at = now - timedelta(days=2)
+            session.get(Job, high_job).location_text = 'Berlin & <Remote>'
             session.add_all([
+                DiscoveryRun(company_id=sent_job_row.employer_company_id, started_at=now - timedelta(hours=2),
+                             finished_at=now - timedelta(hours=1), status='completed', jobs_found=4),
+                ScanRun(feed_id=sent_job_row.feed_id, started_at=now - timedelta(hours=2),
+                        finished_at=now - timedelta(hours=1), status='completed', item_count=4),
+                ApplicationEmail(account_id='acc1', folder='INBOX', uidvalidity=1, uid=101,
+                                 from_address='hr@alpha.de', subject='Interview invite',
+                                 received_at=now - timedelta(hours=3), kind='interview', state='suggested'),
+                ApplicationEmail(account_id='acc1', folder='INBOX', uidvalidity=1, uid=102,
+                                 from_address='hr@beta.de', subject='Application received',
+                                 received_at=now - timedelta(hours=2), kind='acknowledgement', state='info'),
                 AutoApplication(profile_id=self.profile_id, job_id=sent_job, vacancy_key=f'job:{sent_job}',
                                 channel='email', target='jobs@alpha.de', mode='live', state='sent',
                                 send_attempted=True, sent_at=now, planned_score=76),
@@ -1994,6 +2017,19 @@ class ReminderTests(AutoApplyPostgresTestCase):
         self.assertIn('1 needs attention', digest['Subject'])
         self.assertIn('1 high match', digest['Subject'])
         plain = digest.get_body(preferencelist=('plain',)).get_content()
+        rich = digest.get_body(preferencelist=('html',)).get_content()
+        self.assertIn('New postings in the last 24 hours: 4 (4 still active, 4 matching >= 60, 1 high matches >= 85)', plain)
+        self.assertIn('New postings in the last 24 hours: 4 (4 still active, 4 matching &gt;= 60, 1 high matches &gt;= 85)', rich)
+        for expected in ('Discovery & scans in the last 24 hours: 1 companies checked, 1 feeds scanned',
+                         'Confirmed auto-sends in the last 24 hours: 1 (1 by email, 0 via website)',
+                         'Live attempts today (UTC): 1/',
+                         '0 awaiting approval, 1 needs manual, 1 uncertain, 1 failed',
+                         'Inbox replies in the last 24 hours: 2 (1 interview, 1 acknowledgement)',
+                         now.strftime('sent %Y-%m-%d %H:%M UTC')):
+            self.assertIn(expected, plain)
+            self.assertIn(expected.replace('&', '&amp;'), rich)
+        self.assertIn('Berlin & <Remote>', plain)
+        self.assertIn('Berlin &amp; &lt;Remote&gt;', rich)
         for expected in ('Applied (1)', 'Backend Engineer', 'Failed / Check status (2)', 'Platform Engineer',
                          'Data Engineer', 'Needs your attention (1)', 'CAPTCHA required',
                          'High match scores (1)', 'Principal Engineer', 'match score: 92'):

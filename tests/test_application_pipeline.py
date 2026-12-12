@@ -2194,6 +2194,9 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
     def test_letter_prompt_guides_short_friendly_job_focused_email_without_phone(self):
         prompt = pipeline._instructions('letter')
         self.assertIn('`email_body`', prompt)
+        self.assertIn('Sentence 1 MUST open like a real job application email', prompt)
+        self.assertIn('gerne bewerbe ich mich auf Ihre ausgeschriebene Stelle', prompt)
+        self.assertIn('I am writing to apply for the <Role> position.', prompt)
         self.assertIn('Do NOT summarize, describe, or', prompt)
         self.assertIn('praise the company', prompt)
         self.assertIn('Reference the attached CV and cover letter', prompt)
@@ -2217,7 +2220,7 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
             pipeline._letter_from_slots(bad_number, response, groups, evidence, inp, base, base)
         self.assertIn('unsupported_number', ctx.exception.codes)
 
-        # Duplicate greeting, sign-off, phone number, empty, and overly long bodies are rejected.
+        # Duplicate greeting, sign-off, phone number, abrupt non-application opening, empty, and overly long bodies are rejected.
         for bad_paragraphs, expected_code in (
             ([], 'letter_email_empty'),
             (['One.', 'Two.', 'Three.'], 'letter_email_paragraph_count'),
@@ -2225,6 +2228,8 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
             (['Dear Hiring Team, I would love to apply.', 'CV attached.'], 'letter_email_boilerplate'),
             (['I would love to apply for the Designer role.', 'CV attached. Kind regards,'], 'letter_email_boilerplate'),
             (['I would love to apply. Call me at +49 1575 6866959.', 'CV attached.'], 'letter_email_boilerplate'),
+            (['Planning museum workshops appeals to me because hands-on learning brings people together.',
+              'My CV and cover letter are attached.'], 'letter_email_opening'),
         ):
             with self.subTest(expected_code=expected_code, bad_paragraphs=bad_paragraphs):
                 bad = deepcopy(output)
@@ -2239,14 +2244,27 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         reply = letter_reply()
         reply['email_body'] = {
             'paragraphs': [
-                'Die Stelle als Designerin interessiert mich sehr, weil ich gerne Workshops plane.',
+                'Gerne bewerbe ich mich auf Ihre ausgeschriebene Stelle als Designerin.',
                 'Meinen Lebenslauf und mein Anschreiben habe ich dieser E-Mail angehängt.',
             ],
             'sources': ['job'],
         }
         letter = pipeline._letter_draft(reply, inp, base)
-        self.assertTrue(letter.email_body.startswith('die Stelle als Designerin'))
+        self.assertTrue(letter.email_body.startswith('gerne bewerbe ich mich'))
         self.assertIn('E-Mail angehängt.', letter.email_body)
+
+        # Abrupt German motivation-only opening without stating that the applicant is applying is rejected.
+        abrupt = letter_reply()
+        abrupt['email_body'] = {
+            'paragraphs': [
+                'Die Planung und Koordination von Produktentwicklungsprojekten spricht mich an, weil dabei Anforderungen und Teamabstimmung zusammenkommen.',
+                'Lebenslauf und Anschreiben geben Ihnen einen Einblick in meine Erfahrung.',
+            ],
+            'sources': ['job'],
+        }
+        with self.assertRaises(pipeline._InvalidResponse) as err:
+            pipeline._letter_draft(abrupt, inp, base)
+        self.assertIn('letter_email_opening', err.exception.codes)
 
 
 class GermanCvQualityRegressionTests(unittest.TestCase):

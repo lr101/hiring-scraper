@@ -112,29 +112,42 @@ Modern cover letter structure and output contract
   English.
 - `contact_name`: exact named vacancy contact from JOB without titles or honorifics (full name in
   German, or first name alone if that is all English gives); empty string if unnamed or email only.
-- `email_body` (`paragraphs` + `sources`): Short, friendly, personal application email body sent to
-  the hiring manager with the CV and cover letter PDFs attached (2 short paragraphs, 3 to 4
-  sentences total, roughly 45 to 85 words). The application adds the greeting, sign off, and
-  applicant's name automatically, so NEVER include a greeting, sign off, name, phone number, email
-  address, or links inside `email_body`.
-  - Paragraph 1 (1 to 2 sentences): Mention the clean role title from JOB (strip gender tags like
-    `(m/w/d)` / `(w/m/d)` and awkward parentheses like `(Junior)` — write e.g. "Junior IT Business
-    Analyst / Requirements Engineer") and explain warmly and naturally why this job and its work
-    genuinely interest the applicant, with at most one brief grounded connection to what the
-    applicant enjoys or brings. Do NOT summarize, describe, or praise the company, its history, or
-    its business pitch; keep the focus on the job and why it appeals to the applicant. Never copy
-    or paraphrase the cover letter's `motivation` paragraph.
+- `email_body` (`paragraphs` + `sources`): Short, natural, professional application email
+  (Begleittext / cover email) sent to the hiring manager with the CV and cover letter PDFs attached
+  (2 short paragraphs, 3 to 4 sentences total, roughly 45 to 85 words). The application adds the
+  greeting, sign off, and applicant's name automatically, so NEVER include a greeting, sign off,
+  name, phone number, email address, or links inside `email_body`.
+  - Paragraph 1 (1 to 2 sentences):
+    - Sentence 1 MUST open like a real job application email by directly stating that you are
+      applying for (or sending your application for) the specific advertised role, using the clean
+      role title from JOB (strip gender tags like `(m/w/d)` / `(w/m/d)` and awkward parentheses like
+      `(Junior)` — write e.g. "Junior IT Business Analyst / Requirements Engineer"). NEVER jump
+      abruptly into an abstract motivation or topic statement (such as "die Planung von Projekten
+      spricht mich an, weil...") without first stating that you are applying for the role.
+      - Natural German opening patterns:
+        - "gerne bewerbe ich mich auf Ihre ausgeschriebene Stelle als <Rolle>."
+        - "mit großem Interesse habe ich Ihre Stellenausschreibung für die Position als <Rolle>
+          gelesen und bewerbe mich gerne um diese Stelle."
+        - "im Anhang sende ich Ihnen meine Bewerbungsunterlagen für die ausgeschriebene Stelle als
+          <Rolle>."
+      - Natural English opening patterns:
+        - "I am writing to apply for the <Role> position."
+        - "I saw your opening for the <Role> role and would love to apply."
+        - "I would like to apply for the advertised <Role> position."
+    - Optional sentence 2 (or a brief second clause): Add at most one concise, grounded sentence
+      connecting the role's core work to the applicant's relevant background or interest. Do NOT summarize, describe, or
+      praise the company, its history, or its business pitch; keep the focus on the role and why the
+      applicant is applying. Never copy or paraphrase the cover letter's `motivation` paragraph.
   - Paragraph 2 (1 to 2 sentences): Reference the attached CV and cover letter naturally (in German
-    e.g. Lebenslauf und Anschreiben; in English e.g. CV and cover letter) and add a warm,
-    approachable closing sentence expressing interest in hearing back or having a personal
-    conversation.
-  - Tone: write like a real, friendly person writing directly to a hiring manager: genuine,
-    concise, easy to skim, and free of stiff boilerplate ("Anbei erhalten Sie...", "Hiermit bewerbe
-    ich mich...", "Mit großer Begeisterung habe ich...", "Please find attached...", "I hope this
-    email finds you well", "I am writing to express my strong interest in..."). Keep every claim
-    strictly grounded in EVIDENCE or EXAMPLE SLOTS and cite all supporting source id(s) plus `job`
-    in `sources`. In German, keep warm polite Sie-Form ("Sie"/"Ihr") and start paragraph 1 lowercase
-    after the comma ended salutation unless the first word is a noun, proper name, or Sie/Ihr.
+    e.g. Lebenslauf und Anschreiben im Anhang; in English e.g. attached CV and cover letter) unless
+    already covered in sentence 1, and add a warm, professional closing sentence expressing interest
+    in hearing back or having a personal conversation.
+  - Tone: write like a real applicant sending a clean, concise application email to a hiring
+    manager: polite, direct, easy to skim, and free of awkward filler ("I hope this email finds you
+    well", "Mit großer Begeisterung habe ich..."). Keep every claim strictly grounded in EVIDENCE
+    or EXAMPLE SLOTS and cite all supporting source id(s) plus `job` in `sources`. In German, keep
+    warm polite Sie-Form ("Sie"/"Ihr") and start paragraph 1 lowercase after the comma ended
+    salutation unless the first word is a noun, proper name, or Sie/Ihr.
 
 Strict punctuation and writing principles
 - STRICT PUNCTUATION RULE:

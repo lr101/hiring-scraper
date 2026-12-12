@@ -25,8 +25,10 @@ Voice and style
   posting's own terms. Lead with concrete actions and outcomes and weave key terms into those
   sentences, never as bare keyword lists.
 - Write natural, idiomatic prose native to the target language: direct, active, concise, with
-  varied openings and no clichés or filler ("passionate", "dynamic team", "results-driven",
-  "I am writing to apply", "hiermit bewerbe ich mich", "mit großem Interesse").
+  varied openings and no clichés or filler ("passionate", "dynamic team", "results-driven", and in
+  CVs or cover letters no boilerplate openings like "I am writing to apply", "hiermit bewerbe ich
+  mich", or "mit großem Interesse"; the separate short `email_body` follows standard cover-email
+  conventions described in its own section).
 - In German CVs, write natural, idiomatic German Lebenslauf prose matching the base CV's register:
   prefer concise Nominalstil and Partizip-II constructions when the base CV uses them rather than
   forcing English-style subject-less Präteritum ("Verkürzte…", "Bündelte…", "Coachte…"), keep one
