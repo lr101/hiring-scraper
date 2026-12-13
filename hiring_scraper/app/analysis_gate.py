@@ -8,13 +8,14 @@ import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import lru_cache
 
 from sqlalchemy import Integer, and_, case, cast, exists, func, literal_column, not_, or_, select, union
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from hiring_scraper.app.job_location_scope import germany_bounds
 from hiring_scraper.app.models import (
-    Job, JobAnalysis, JobAnalysisQueue, JobApplication, JobLocation, SemanticSearchDocument, UserProfile, utcnow,
+    Job, JobAnalysis, JobAnalysisQueue, JobApplication, JobFeed, JobLocation, SemanticSearchDocument, UserProfile, utcnow,
 )
 from hiring_scraper.job_analysis import VERSION as ANALYSIS_VERSION
 from hiring_scraper.matching_v3.profile_text import profile_roles, profile_sources
@@ -99,6 +100,7 @@ def _role_words(text: str) -> list[str]:
             if len(word) > 1 and word not in _TITLE_NOISE]
 
 
+@lru_cache(maxsize=512)
 def _role_variants(role: str) -> list[list[str]]:
     original = _role_words(role)
     variants = [original]
@@ -322,7 +324,7 @@ def load_feedback_centroids(session, profile_ids: Iterable[int] | None = None, *
     return {profile_id: feedback_centroids(rows) for profile_id, rows in examples.items()}
 
 
-def fresh_job_clause(max_days: int | None = None):
+def recent_publication_clause(max_days: int | None = None):
     days = max_age_days() if max_days is None else max(0, int(max_days))
     cutoff_ts = utcnow() - timedelta(days=days)
     has_iso = and_(Job.date_posted.is_not(None), Job.date_posted.op('~')(ISO_DATE_PREFIX_PG))
@@ -332,6 +334,21 @@ def fresh_job_clause(max_days: int | None = None):
         and_(has_iso, func.left(Job.date_posted, 10) >= cutoff_text),
         and_(no_iso, Job.first_seen_at >= cutoff_ts),
     )
+
+
+def fresh_job_clause(max_days: int | None = None):
+    days = max_age_days() if max_days is None else max(0, int(max_days))
+    changed = Job.raw_metadata['verified_change_date'].as_string()
+    cutoff = func.to_char(literal_column('current_date') - cast(days, Integer), 'YYYY-MM-DD')
+    verified_edit = and_(
+        Job.raw_metadata['source'].as_string() == 'arbeitsagentur',
+        Job.raw_metadata['detail_state'].as_string() == 'ok',
+        changed.between(cutoff, func.to_char(literal_column('current_date'), 'YYYY-MM-DD')),
+    )
+    # Only read large JSON payloads for older listings on the relevant feeds.
+    regional_feeds = select(JobFeed.id).where(JobFeed.provider == 'arbeitsagentur').correlate(None)
+    return case((recent_publication_clause(days), True),
+                (Job.feed_id.in_(regional_feeds), func.coalesce(verified_edit, False)), else_=False)
 
 
 def user_intent_job_exists(job_id_col=Job.id):

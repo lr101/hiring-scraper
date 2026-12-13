@@ -384,10 +384,12 @@ class UserProfile(Base):
         }
         if localized_roles:
             preferences['localized_content'] = localized_roles
-        from hiring_scraper.app.tex_cv import cv_language_fallback, cv_career_fallback
+        from hiring_scraper.app.tex_cv import cv_language_fallback, cv_career_fallback, cv_matching_sources
         cv_facts = cv_career_fallback(self.cv)
         if cv_facts:
             preferences['cv_career_facts'] = cv_facts
+        if additional := cv_matching_sources(self.cv):
+            preferences['cv_matching_sources'] = additional
         levels = dict(preferences.get('language_levels') or {})
         cv_levels = cv_language_fallback(self.cv, levels)
         if cv_levels:
@@ -756,6 +758,7 @@ class JobSearchResult(Base):
     title_sort: Mapped[str] = mapped_column(Text, nullable=False)
     company_sort: Mapped[str] = mapped_column(Text, nullable=False)
     remote_sort: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    projection: Mapped[dict | None] = mapped_column(JSON, nullable=True, deferred=True)
 
 
 def _lock_job_source_rows(connection, job_ids) -> None:

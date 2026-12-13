@@ -225,12 +225,12 @@ class FairProfileSchedulingTests(unittest.TestCase):
 
     def test_queued_pairs_round_robin_across_profiles(self):
         profiles = [SimpleNamespace(id=pid) for pid in (1, 2, 3)]
-        inputs = {pid: {'digest': f'd{pid}', 'preferences': {}} for pid in (1, 2, 3)}
-        backlog = {
-            1: [(SimpleNamespace(id=job_id), f'q{job_id}') for job_id in range(100, 110)],
-            2: [(SimpleNamespace(id=200), 'q200'), (SimpleNamespace(id=201), 'q201')],
-            3: [(SimpleNamespace(id=300), 'q300')],
-        }
+        inputs = {pid: {'digest': f'd{pid}', 'preferences': {}, 'title_roles': [], 'embed_hash': None} for pid in (1, 2, 3)}
+        from hiring_scraper.app.models import utcnow
+        def row(i):
+            return SimpleNamespace(id=i, title='Example', date_posted=None, first_seen_at=utcnow(),
+                                   queued_at=f'q{i}', similarity=None, intent=False)
+        backlog = {1: [row(i) for i in range(100, 110)], 2: [row(200), row(201)], 3: [row(300)]}
         calls = iter([backlog[1], backlog[2], backlog[3]])
         session = mock.Mock()
         units_result = mock.Mock()

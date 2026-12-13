@@ -24,7 +24,7 @@ from hiring_scraper.app.models import (
     DiscoveryRun, Job, JobAnalysisQueue, JobApplication, JobLocationScopeDirty, JobSearchResult, JobSearchSnapshot,
     MatchDirtyJob, MatchEvidenceQueue, ProfileJobMatch, ScanRun, utcnow,
 )
-from hiring_scraper.app.search_snapshots import SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS
+from hiring_scraper.app.search_snapshots import SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS, SEARCH_SNAPSHOT_FALLBACK
 
 LOG = logging.getLogger(__name__)
 
@@ -522,6 +522,12 @@ def _cleanup_search_snapshots(now: datetime, snapshot_limit: int, result_limit: 
             (False, now - timedelta(hours=snapshot_hours())),
         ):
             expired = (snapshot.c.is_prewarmed.is_(prewarmed), snapshot.c.created_at < cutoff)
+            if prewarmed:
+                newer = snapshot.alias()
+                expired += (or_(snapshot.c.created_at < now - SEARCH_SNAPSHOT_FALLBACK,
+                                snapshot.c.payload['criteria'].as_string().is_(None),
+                                select(1).where(newer.c.criteria_hash == snapshot.c.criteria_hash,
+                                                newer.c.created_at > snapshot.c.created_at).exists()),)
             page = select(snapshot.c.key).where(*expired).order_by(
                 snapshot.c.created_at, snapshot.c.key,
             ).limit(snapshot_limit - len(keys))

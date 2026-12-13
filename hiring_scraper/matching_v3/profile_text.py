@@ -5,7 +5,7 @@ def _text(value) -> str:
     return value.strip() if isinstance(value, str) else ''
 
 
-def profile_sources(profile: dict) -> tuple[tuple[str, str], ...]:
+def profile_sources(profile: dict, *, compact_skills: bool = False) -> tuple[tuple[str, str], ...]:
     sources: list[tuple[str, str]] = []
     cv_facts = profile.get('cv_career_facts') or {}
     for kind in ('experiences', 'education'):
@@ -30,13 +30,25 @@ def profile_sources(profile: dict) -> tuple[tuple[str, str], ...]:
         if quote:
             reference = _text(entry.get('reference'))
             sources.append((f'duty_evidence[{index}]', f'{reference}: {quote}' if reference else quote))
+    # Multiple skills can share a single reference. Keep unrelated contexts separate.
+    grouped: dict[tuple[str, str], list[str]] = {}
+    named_notes = set()
     for name, evidence in (profile.get('skill_evidence') or {}).items():
-        note = evidence.get('note') if isinstance(evidence, dict) else None
-        if isinstance(note, str) and note.strip():
-            sources.append((f'skill_evidence.{name}', f'{name}: {note.strip()}'))
+        if isinstance(evidence, dict) and (note := _text(evidence.get('note'))):
+            if not compact_skills:
+                sources.append((f'skill_evidence.{name}', f'{name}: {note}'))
+                continue
+            grouped.setdefault((_text(evidence.get('context')), note), []).append(name)
+            named_notes.add((f'skill_evidence.{name}.note', note))
+    for (_, note), names in grouped.items():
+        for start in range(0, len(names), 4):
+            group = ', '.join(names[start:start + 4])
+            sources.append((f'skill_evidence.{group}', f'{group}: {note}'))
     for row in profile.get('content_sources') or []:
         if isinstance(row, (list, tuple)) and len(row) == 2 and _text(row[1]):
-            sources.append((str(row[0]), _text(row[1])))
+            pair = (str(row[0]), _text(row[1]))
+            if pair not in named_notes:
+                sources.append(pair)
     for entry in profile.get('education') or []:
         if isinstance(entry, dict):
             parts = [_text(entry.get(key)) for key in ('level', 'field', 'status') if _text(entry.get(key))]

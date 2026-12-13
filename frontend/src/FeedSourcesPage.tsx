@@ -95,9 +95,15 @@ function editorValues(items: Feed[]) {
 
 export default function FeedSourcesPage() {
   const query = new URLSearchParams(window.location.search)
-  const initialCompanyId = query.get('company_id') ?? ''
+  const companyId = query.get('company_id') ?? ''
   const [feeds, setFeeds] = useState<Feed[]>([])
-  const [companyId] = useState(initialCompanyId)
+  const [feedTotal, setFeedTotal] = useState(0)
+  const pageSize = 100
+  const page = Math.min(1_000_000, Math.max(1, Number.parseInt(query.get('page') ?? '', 10) || 1))
+  const offset = (page - 1) * pageSize
+  const scope = companyId ? `company_id=${encodeURIComponent(companyId)}&` : ''
+  const feedsUrl = apiUrl(`/api/v1/feeds?${scope}limit=${pageSize}&offset=${offset}`)
+  const pageUrl = (number: number) => `/feeds?${scope}page=${number}`
   const [companyName, setCompanyName] = useState('')
   const [websiteUrl, setWebsiteUrl] = useState('')
   const [feedUrl, setFeedUrl] = useState('')
@@ -116,8 +122,8 @@ export default function FeedSourcesPage() {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [showAddForm, setShowAddForm] = useState(Boolean(initialCompanyId))
-  const hasAutoOpenedAddRef = useRef(Boolean(initialCompanyId))
+  const [showAddForm, setShowAddForm] = useState(Boolean(companyId))
+  const hasAutoOpenedAddRef = useRef(Boolean(companyId))
   const [editingFeedId, setEditingFeedId] = useState<number | null>(null)
   const dirtyFeedIdsRef = useRef<Set<number>>(new Set())
   const [busyFeedId, setBusyFeedId] = useState<number | null>(null)
@@ -153,19 +159,24 @@ export default function FeedSourcesPage() {
   }
 
   const loadFeeds = useCallback(async (savedFeedId: number | null = null) => {
-    const response = await fetch(apiUrl('/api/v1/feeds'))
+    const response = await fetch(feedsUrl)
     if (!response.ok) throw new Error(await responseError(response, 'Could not load job feeds.'))
     const payload = await response.json()
     if (savedFeedId !== null) dirtyFeedIdsRef.current.delete(savedFeedId)
     setFeeds(payload.items)
+    setFeedTotal(payload.total ?? payload.items.length)
     setFeedsLoaded(true)
     syncEditorValues(payload.items)
-  }, [syncEditorValues])
+  }, [syncEditorValues, feedsUrl])
 
   useEffect(() => {
     let cancelled = false
+    setLoading(true)
+    setFeedsLoaded(false)
+    setFeeds([])
+    setError('')
     Promise.all([
-      fetch(apiUrl('/api/v1/feeds')).then(async response => {
+      fetch(feedsUrl).then(async response => {
         if (!response.ok) throw new Error(await responseError(response, 'Could not load job feeds.'))
         return response.json()
       }),
@@ -173,14 +184,15 @@ export default function FeedSourcesPage() {
         if (!response.ok) throw new Error(await responseError(response, 'Could not load this company.'))
         return response.json()
       }) : Promise.resolve(null),
-    ]).then(([feedPayload, company]: [{ items: Feed[] }, Company | null]) => {
+    ]).then(([feedPayload, company]: [{ items: Feed[]; total?: number }, Company | null]) => {
       if (cancelled) return
       setFeeds(feedPayload.items)
+      setFeedTotal(feedPayload.total ?? feedPayload.items.length)
       setFeedsLoaded(true)
       if (!hasAutoOpenedAddRef.current) {
         hasAutoOpenedAddRef.current = true
         const scoped = companyId ? feedPayload.items.filter(feed => String(feed.company_id) === companyId) : feedPayload.items
-        if (scoped.length === 0) setShowAddForm(true)
+        if (page === 1 && scoped.length === 0) setShowAddForm(true)
       }
       const values = editorValues(feedPayload.items)
       setEditedCareerPages(values.careerPages)
@@ -197,19 +209,20 @@ export default function FeedSourcesPage() {
       if (!cancelled) setError(reason instanceof Error ? reason.message : 'Could not load job feeds.')
     }).finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
-  }, [companyId])
+  }, [companyId, feedsUrl, page])
 
   useEffect(() => {
     if (!feeds.some(feed => feed.enabled && feed.status === 'pending')) return
     const timer = window.setInterval(() => {
-      void fetch(apiUrl('/api/v1/feeds')).then(async response => {
+      void fetch(feedsUrl).then(async response => {
         if (!response.ok) throw new Error(await responseError(response, 'Could not refresh feed status.'))
         const payload = await response.json()
         setFeeds(payload.items)
+        setFeedTotal(payload.total ?? payload.items.length)
       }).catch(reason => setError(reason instanceof Error ? reason.message : 'Could not refresh feed status.'))
     }, 4000)
     return () => window.clearInterval(timer)
-  }, [feeds, loadFeeds])
+  }, [feeds, feedsUrl])
 
   async function createFeed(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -338,7 +351,9 @@ export default function FeedSourcesPage() {
             <h2>{companyId ? 'Company sources' : 'Saved sources'}</h2>
           </div>
           <div className="feed-list-heading-meta">
-            <span className="section-count">{loading ? <SkeletonPill width={56} height={16} /> : `${visibleFeeds.length} ${visibleFeeds.length === 1 ? 'feed' : 'feeds'}`}</span>
+            <span className="section-count">{loading ? <SkeletonPill width={56} height={16} /> : `${feedTotal} ${feedTotal === 1 ? 'feed' : 'feeds'}`}</span>
+            {page > 1 && <a className="page-link" href={pageUrl(page - 1)}>Previous</a>}
+            {offset + pageSize < feedTotal && <a className="page-link" href={pageUrl(page + 1)}>Next</a>}
             {companyId && <a className="page-link" href="/feeds">All feeds</a>}
           </div>
         </div>

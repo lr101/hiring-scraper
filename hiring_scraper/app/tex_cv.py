@@ -182,3 +182,59 @@ def cv_career_fallback(cv):
     canonical = variants.get('en') or variants.get('de')
     source = canonical.get('text', '') if canonical else cv.extracted_text
     return json.loads(_career_facts_cached(source or ''))
+
+
+_PROJECT_TITLES = {'academic projects', 'studienprojekte', 'projects', 'projekte'}
+_MATCH_SECTION_TITLES = _PROJECT_TITLES | {
+    'certifications and training', 'zertifikate und weiterbildung',
+    'certifications', 'zertifikate', 'publication', 'publications', 'publikation', 'publikationen',
+}
+
+
+@lru_cache(maxsize=8)
+def _matching_sections(source, language):
+    from hiring_scraper.documents import import_marked_tex
+    from hiring_scraper.documents.text import unit_full_text
+
+    try:
+        doc = import_marked_tex(source, language=language)
+    except (ImportError, ValueError):
+        # Older marked CVs can have valid history in an unsupported page layout.
+        return ()
+    rows = []
+    for section in doc.sections:
+        if section.kind not in ('profile', 'skills') and section.title.casefold() not in _MATCH_SECTION_TITLES:
+            continue
+        for unit in section.units:
+            if not unit.hidden and (text := unit_full_text(unit)):
+                label = section.title or section.kind
+                if label.casefold() in _PROJECT_TITLES:
+                    project, _, evidence = text.partition(': ')
+                    if evidence and len(project) <= 100:
+                        label, text = f'{label} — {project}', evidence
+                kind = 'project' if section.title.casefold() in _PROJECT_TITLES else 'section'
+                rows.append((f'{kind}.{language}.{unit.id}', label, text))
+                if len(rows) == 60:
+                    return tuple(rows)
+    return tuple(rows)
+
+
+def cv_matching_sources(cv):
+    if cv is None:
+        return ()
+    variants = cv.variants or {'en': {'text': cv.extracted_text}}
+    rows = []
+    for language in ('en', 'de'):
+        source = (variants.get(language) or {}).get('text')
+        if not source:
+            continue
+        if language == 'de' and variants.get('en'):
+            # Translations are evidence only. Work history and dates stay canonical.
+            for kind, entries in career_facts_from_tex(source).items():
+                for index, entry in enumerate(entries):
+                    key = f'cv.de.{kind}[{index}]'
+                    rows.append((key, '', f"{entry['title']}: {entry['description']}"))
+        rows.extend(_matching_sections(source, language))
+    # Keep projects in both languages and translated duties ahead of repeat skill lists.
+    rows.sort(key=lambda row: 0 if row[0].startswith('project.') else 1 if row[0].startswith('cv.') else 2)
+    return tuple(rows)

@@ -10,21 +10,25 @@ import signal
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import date, timedelta
 from urllib.request import Request, urlopen
 
 from sqlalchemy import and_, delete, exists, func, not_, or_, select, text, true, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.orm import lazyload, selectinload
+from sqlalchemy.orm import aliased, lazyload, selectinload
 
-from hiring_scraper.app import laptop_gpu, scrape_filter, source_changes
+from hiring_scraper.app import laptop_gpu, matching_budget, scrape_filter, source_changes
 from hiring_scraper.app.analysis_gate import (
+    AGE_PENALTY_PER_DAY,
     RULED_OUT_SIMILARITY,
+    TITLE_BOOST,
+    title_role_fit,
     analysis_rule_out,
     current_profile_set_hash,
     explore_every,
     feedback_adjustment,
     fresh_job_clause,
+    recent_publication_clause,
     load_feedback_centroids,
     min_similarity,
     potentially_german_workplace_clause,
@@ -64,6 +68,7 @@ POLL_SECONDS = max(1.0, float(os.getenv('JOB_ANALYSIS_POLL_SECONDS', '5')))
 EVIDENCE_PAIRS_PER_CYCLE = max(1, int(os.getenv('JOB_ANALYSIS_EVIDENCE_PAIRS', '6')))
 PRERANK_BATCH_SIZE = max(50, int(os.getenv('JOB_ANALYSIS_PRERANK_BATCH', '500')))
 CANDIDATE_WINDOW = 400
+RECENT_EDIT_EVERY = 10
 _SCORED_PICKS = 0
 MAX_RETRY_HOURS = 24
 _DEFAULT_AREA = (49.0068705, 8.4034195, 15.0)
@@ -189,7 +194,7 @@ def _in_scope(job, areas) -> bool:
                for lat, lon, radius, city, country in areas)
 
 
-def next_jobs_to_analyse(session, profiles, limit: int = 1) -> list[Job]:
+def next_jobs_to_analyse(session, profiles, limit: int = 1, *, priority_only: bool = False) -> list[Job]:
     now = utcnow()
     ready = or_(JobAnalysisQueue.retry_at.is_(None), JobAnalysisQueue.retry_at <= now)
     order_priority = (JobAnalysisQueue.similarity.desc().nulls_last(), Job.id.desc())
@@ -223,6 +228,8 @@ def next_jobs_to_analyse(session, profiles, limit: int = 1) -> list[Job]:
 
     profile_hash = current_profile_set_hash(session)
     threshold = min_similarity()
+    if priority_only:
+        threshold = max(threshold, PRIORITY_SCORE)
     if profile_hash is None:
         if threshold >= 0.0:
             return found
@@ -248,11 +255,12 @@ def next_jobs_to_analyse(session, profiles, limit: int = 1) -> list[Job]:
         orders = {False: (prerank_order(), Job.id.desc()), True: (prerank_order(explore=True), Job.id.desc())}
     areas = _areas(profiles)
 
-    def take(explore: bool, count: int) -> None:
+    def take(explore: bool, count: int, *, prefer_edits: bool = False) -> None:
         if count <= 0:
             return
         wanted = len(found) + count
-        ordered = scored_base.order_by(*orders[explore])
+        published = recent_publication_clause()
+        ordered = scored_base.order_by(published.asc() if prefer_edits else published.desc(), *orders[explore])
         if areas:
             for job in session.scalars(ordered.where(_nearby_condition(areas)).limit(CANDIDATE_WINDOW)):
                 if job.id not in seen and _in_scope(job, areas):
@@ -267,7 +275,19 @@ def next_jobs_to_analyse(session, profiles, limit: int = 1) -> list[Job]:
                 if len(found) >= wanted:
                     return
 
-    slots = [_next_slot_explores() if True in orders else False for _ in range(limit - len(found))]
+    if priority_only:
+        take(False, limit - len(found))
+        return found[:limit]
+
+    slots = []
+    edits = 0
+    for _ in range(limit - len(found)):
+        explore = _next_slot_explores()
+        if _SCORED_PICKS % RECENT_EDIT_EVERY == 0:
+            edits += 1
+        else:
+            slots.append(explore and True in orders)
+    take(False, edits, prefer_edits=True)
     take(False, slots.count(False))
     take(True, slots.count(True))
     take(False, limit - len(found))
@@ -375,6 +395,35 @@ def reconcile_queues() -> None:
         session.commit()
 
 
+def with_role_history(source, previous):
+    if (previous is None or previous.version != UNITS_VERSION
+            or previous.payload.get('units') != source['units']):
+        return source
+    # Carry only exact revisions with the same ordered evidence, across successive role edits.
+    compatible = [previous.source_hash, *previous.payload.get('role_revisions', [])]
+    return {**source, 'role_revisions': list(dict.fromkeys(compatible))[:4]}
+
+
+def reusable_duties(existing, analysis_hash, source, provider):
+    if (existing is not None and existing.version == EVIDENCE_VERSION
+            and existing.analysis_hash == analysis_hash and payload_provider(existing.payload) == provider
+            and existing.units_hash in source.get('role_revisions', [])):
+        return dict(existing.payload)
+    return None
+
+
+def refresh_role(previous, analysis, title, source, embed_fn, rerank_fn):
+    roles = source['roles']
+    if not roles or not title:
+        return {**previous, 'role': None}
+    old = (previous.get('role') or {}).get('role')
+    if old in roles and title_role_fit(title, [(old, 1.0)]) >= title_role_fit(title, [(r, 1.0) for r in roles]):
+        return previous
+    field = {k: analysis.get(k) for k in ('occupation', 'industry')}
+    result = _evidence(field, title, {'units': [], 'roles': roles}, b'', embed_fn, rerank_fn)
+    return {**previous, 'role': result['role']}
+
+
 def refresh_profile_units_once(*, embed_fn=embed) -> bool:
     with SessionLocal() as session:
         profiles = _profiles(session)
@@ -409,7 +458,8 @@ def refresh_profile_units_once(*, embed_fn=embed) -> bool:
             return True
         if needs_units and vectors is not None:
             row = session.get(ProfileEvidenceUnits, profile_id) or ProfileEvidenceUnits(profile_id=profile_id)
-            row.version, row.source_hash, row.payload, row.vectors = UNITS_VERSION, digest, source, vectors
+            payload = with_role_history(source, row) if row.version else source
+            row.version, row.source_hash, row.payload, row.vectors = UNITS_VERSION, digest, payload, vectors
             row.updated_at = utcnow()
             session.merge(row)
             queue_evidence(session, profile_id=profile_id)
@@ -673,9 +723,9 @@ def analysis_parallel(*, analyse=analyse_lines) -> int:
     return llm_parallel()
 
 
-def analyse_next_jobs(limit: int, *, analyse=analyse_lines) -> list[int]:
+def analyse_next_jobs(limit: int, *, analyse=analyse_lines, priority_only: bool = False) -> list[int]:
     with SessionLocal() as session:
-        job_ids = [job.id for job in next_jobs_to_analyse(session, _profiles(session), limit)]
+        job_ids = [job.id for job in next_jobs_to_analyse(session, _profiles(session), limit, priority_only=priority_only)]
     return _run_parallel(lambda job_id: analyse_job(job_id, analyse=analyse), job_ids, limit)
 
 
@@ -751,33 +801,77 @@ def analyse_job(job_id: int, *, analyse=analyse_lines) -> int:
     return job_id
 
 
-def _queued_pairs(session, limit: int, job_ids: list[int] | None = None) -> list[tuple[int, int, object]]:
+PRIORITY_SCORE = 0.88
+_EVIDENCE_CURSORS: dict[int, int] = {}
+
+
+def rank_evidence(rows, roles, now, *, priority_only):
+    ranked = []
+    for row in rows:
+        try:
+            posted = date.fromisoformat((row.date_posted or '')[:10])
+        except ValueError:
+            posted = row.first_seen_at.date()
+        age = max(0, (now.date() - posted).days)
+        fit = title_role_fit(row.title, roles)
+        similarity = row.similarity
+        if similarity is None or not math.isfinite(similarity):
+            similarity = min_similarity()
+        score = similarity + TITLE_BOOST * fit - AGE_PENALTY_PER_DAY * min(age, 60)
+        if priority_only and not row.intent and score < PRIORITY_SCORE and not (fit >= .85 and age <= 14):
+            continue
+        ranked.append((row.intent, score, row))
+    ranked.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [row for _, _, row in ranked]
+
+
+def _queued_pairs(session, limit: int, job_ids: list[int] | None = None, *, priority_only=False):
     profiles = _profiles(session)
     units = dict(session.execute(select(ProfileEvidenceUnits.profile_id, ProfileEvidenceUnits.source_hash).where(
         ProfileEvidenceUnits.version == UNITS_VERSION)).all())
     now = utcnow()
-    per_profile: list[list[tuple[int, int, object]]] = []
+    per_profile = []
     for profile in profiles:
-        if units.get(profile.id) != _profile_inputs(profile)['digest']:
+        inputs = _profile_inputs(profile)
+        if units.get(profile.id) != inputs['digest']:
             continue
-        query = (select(Job, MatchEvidenceQueue.queued_at)
-                 .join(MatchEvidenceQueue, MatchEvidenceQueue.job_id == Job.id)
-                 .where(MatchEvidenceQueue.profile_id == profile.id,
-                        or_(MatchEvidenceQueue.retry_at.is_(None), MatchEvidenceQueue.retry_at <= now),
-                        scrape_filter.visible_clause(Job.id))
-                 .options(selectinload(Job.locations)).order_by(Job.id.desc()))
+        queue = MatchEvidenceQueue
+        query = (select(queue.job_id, queue.queued_at).where(
+            queue.profile_id == profile.id, or_(queue.retry_at.is_(None), queue.retry_at <= now),
+            scrape_filter.visible_clause(queue.job_id)))
         if job_ids is not None:
-            query = query.where(Job.id.in_(job_ids))
+            query = query.where(queue.job_id.in_(job_ids))
+        elif profile.id in _EVIDENCE_CURSORS:
+            query = query.where(queue.job_id < _EVIDENCE_CURSORS[profile.id])
+        # The cursor only rotates attention. The committed queue remains the source of truth.
+        window = query.order_by(queue.job_id.desc()).limit(CANDIDATE_WINDOW).subquery()
+        doc, cv = aliased(SemanticSearchDocument), aliased(SemanticSearchDocument)
+        similarity = (1 - doc.embedding.cosine_distance(cv.embedding)).label('similarity')
         areas = _areas([profile])
-        rows = ([(job, queued_at) for job, queued_at in session.execute(
-            query.where(_nearby_condition(areas)).limit(CANDIDATE_WINDOW)) if _in_scope(job, areas)]
-            if areas else [])
-        if len(rows) < limit:
-            seen = {job.id for job, _ in rows}
-            rows += [(job, queued_at) for job, queued_at in session.execute(query.limit(limit + len(seen)))
-                     if job.id not in seen]
-        if rows:
-            per_profile.append([(profile.id, job.id, queued_at) for job, queued_at in rows[:limit]])
+        candidates = (select(Job.id, Job.title, Job.date_posted, Job.first_seen_at, window.c.queued_at,
+                             similarity, user_intent_job_exists().label('intent'))
+                      .select_from(window).join(Job, Job.id == window.c.job_id)
+                      .outerjoin(doc, and_(doc.entity_type == 'job', doc.entity_id == Job.id,
+                                           doc.model_revision == EMBEDDING_MODEL_KEY))
+                      .outerjoin(cv, and_(cv.entity_type == 'profile', cv.entity_id == profile.id,
+                                          cv.model_revision == EMBEDDING_MODEL_KEY,
+                                          cv.content_hash == inputs['embed_hash'])))
+        if areas:
+            candidates = candidates.order_by(_nearby_condition(areas).desc())
+        rows = list(session.execute(candidates.order_by(Job.id.desc())))
+        if job_ids is None:
+            if len(rows) == CANDIDATE_WINDOW:
+                _EVIDENCE_CURSORS[profile.id] = min(row.id for row in rows)
+            else:
+                _EVIDENCE_CURSORS.pop(profile.id, None)
+        ranked = rank_evidence(rows, inputs['title_roles'], now, priority_only=priority_only)
+        if ranked:
+            selected = ranked[:limit]
+            if not priority_only and len(ranked) > limit and limit > 1:
+                oldest = min(rows, key=lambda row: (row.queued_at, row.id))
+                if oldest not in selected and not selected[-1].intent:
+                    selected[-1] = oldest
+            per_profile.append([(profile.id, row.id, row.queued_at) for row in selected])
     return interleave(per_profile, limit)
 
 
@@ -808,10 +902,11 @@ def evidence_parallel(*, rerank_fn=rerank) -> int:
 
 
 def refresh_evidence_once(*, limit: int = EVIDENCE_PAIRS_PER_CYCLE, job_ids: list[int] | None = None,
-                          embed_fn=embed, rerank_fn=rerank) -> int:
+                          embed_fn=embed, rerank_fn=rerank, priority_only=False) -> int:
     workers = evidence_parallel(rerank_fn=rerank_fn)
     with SessionLocal() as session:
-        pairs = _queued_pairs(session, max(limit, 2 * workers), job_ids)
+        size = 1 if priority_only else max(limit, 2 * workers)
+        pairs = _queued_pairs(session, size, job_ids, priority_only=priority_only)
     per_pair = max(1, workers // max(1, len(pairs))) if rerank_fn is rerank and not _luna_selected(False) else 1
     return len(_run_parallel(lambda pair: _evidence_pair(*pair, embed_fn=embed_fn, rerank_fn=rerank_fn,
                                                          rerank_workers=per_pair),
@@ -838,8 +933,10 @@ def _evidence_pair(profile_id: int, job_id: int, queued_at, *, embed_fn, rerank_
         inputs = (analysis.result_hash, unit_row.source_hash)
         payload_in, title = dict(analysis.payload), job.title or ''
         source, vectors = dict(unit_row.payload), bytes(unit_row.vectors)
+        reusable = reusable_duties(existing, inputs[0], source, active_provider(injected=rerank_fn is not rerank))
     try:
-        evidence = _evidence(payload_in, title, source, vectors, embed_fn, rerank_fn, rerank_workers)
+        evidence = (_evidence(payload_in, title, source, vectors, embed_fn, rerank_fn, rerank_workers)
+                    if reusable is None else refresh_role(reusable, payload_in, title, source, embed_fn, rerank_fn))
     except OSError:
         raise
     except Exception as error:
@@ -932,7 +1029,7 @@ def laptop_serving() -> bool:
     return not remote_matching.use_luna() and laptop_gpu.serving()
 
 
-def run_evidence_cycle() -> bool:
+def run_evidence_cycle(budget=matching_budget.Budget()) -> bool:
     def cycle() -> bool:
         worked = _STAGES['profile units'].run(refresh_profile_units_once)
         if STOP.is_set():
@@ -940,27 +1037,30 @@ def run_evidence_cycle() -> bool:
         worked = bool(refresh_prerank_scores_once()) or worked
         if STOP.is_set():
             return worked
-        return _STAGES['evidence'].run(refresh_evidence_once) or worked
+        if budget.mode == 'paused':
+            return worked
+        return _STAGES['evidence'].run(lambda: refresh_evidence_once(priority_only=budget.mode == 'priority')) or worked
     return _exclusive(cycle)
 
 
-def run_cycle(*, with_evidence: bool = True) -> bool:
+def run_cycle(*, with_evidence: bool = True, budget=matching_budget.Budget()) -> bool:
     reset_backoff_on_route_change()
-    worked = run_evidence_cycle() if with_evidence else False
-    if STOP.is_set():
+    worked = run_evidence_cycle(budget) if with_evidence else False
+    if STOP.is_set() or budget.mode == 'paused':
         return worked
     analysed: list[int] = []
     limit = analysis_parallel()
 
     def analyse_step() -> bool:
-        done = analyse_next_jobs(limit)
+        done = analyse_next_jobs(1, priority_only=True) if budget.mode == 'priority' else analyse_next_jobs(limit)
         analysed.extend(done)
         return bool(done)
 
     if _STAGES['job analysis'].run(analyse_step):
         worked = True
         if with_evidence and not STOP.is_set():
-            _exclusive(lambda: _STAGES['evidence'].run(lambda: refresh_evidence_once(limit=50, job_ids=analysed)))
+            _exclusive(lambda: _STAGES['evidence'].run(lambda: refresh_evidence_once(
+                limit=50, job_ids=analysed, priority_only=budget.mode == 'priority')))
     return worked
 
 
@@ -1006,10 +1106,20 @@ def install_stop_handlers(stop: threading.Event = STOP, logger: logging.Logger =
 
 
 def run_forever(*, prune_interval: float = PRUNE_INTERVAL_SECONDS) -> None:
+    monitor = matching_budget.Monitor()
+    last_status = None
+    heartbeat = 0.0
     next_prune = time.monotonic() + prune_interval
     while not STOP.is_set():
         try:
-            worked = run_cycle(with_evidence=not laptop_serving())
+            now = time.monotonic()
+            budget = monitor.check(_luna_selected(False), now)
+            backoff = [name for name, stage in _STAGES.items() if stage.paused_until > now]
+            if now >= heartbeat or last_status != (budget, backoff):
+                matching_budget.publish(budget, backoff, utcnow())
+                heartbeat = now + matching_budget.HEARTBEAT_SECONDS
+                last_status = (budget, backoff)
+            worked = run_cycle(with_evidence=not laptop_serving(), budget=budget)
             if not STOP.is_set() and time.monotonic() >= next_prune:
                 prune_expired_queue_rows()
                 next_prune = time.monotonic() + prune_interval

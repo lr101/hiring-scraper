@@ -261,13 +261,24 @@ def profile_units(profile: dict) -> list[dict[str, str]]:
 
     units: list[dict[str, str]] = []
     seen: set[str] = set()
-    for source, text in profile_sources(profile):
-        for sentence, _scope in scoped_sentences(structured_text(text)):
+    additional = profile.get('cv_matching_sources') or ()
+    rows = [(key, '', value) for key, value in profile_sources(profile, compact_skills=bool(additional))]
+    rows.extend(additional)
+    for source, label, text in rows:
+        cleaned = structured_text(text)
+        # Keep each short skill note with the names it qualifies.
+        sentences = ([(cleaned, None)] if additional and source.startswith('skill_evidence.')
+                     and len(cleaned) <= MAX_UNIT_CHARS
+                     else scoped_sentences(cleaned))
+        for sentence, _scope in sentences:
             sentence = _clean(sentence)
             if len(sentence) < 3:
                 continue
-            for start in range(0, len(sentence), MAX_UNIT_CHARS):
-                piece = sentence[start:start + MAX_UNIT_CHARS]
+            # Lead with the duty for retrieval, retaining its context for the reranker.
+            suffix = f' ({_clean(label)[:128]})' if label else ''
+            width = MAX_UNIT_CHARS - len(suffix)
+            for start in range(0, len(sentence), width):
+                piece = sentence[start:start + width] + suffix
                 key = piece.casefold()
                 if key in seen:
                     continue

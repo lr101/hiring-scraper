@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.orm import Session, joinedload, selectinload
 
-from hiring_scraper.app import search_snapshots
+from hiring_scraper.app import matching_budget, search_snapshots
 from hiring_scraper.app.application_deduplication import index_vacancy_identities
 from hiring_scraper.app.applications import (
     APPLIED_STATUSES, APPLICATION_STATUSES, ApplicationRequest, ApplicationStatus, application_json,
@@ -295,12 +295,15 @@ def analysis_progress(session, profile_ids) -> dict[str, Any]:
         .where(active, MatchEvidence.profile_id.in_(ids))).one()
     pending = session.execute(
         select(func.count().filter(or_(MatchEvidenceQueue.retry_at.is_(None), MatchEvidenceQueue.retry_at <= now)),
-               func.count().filter(MatchEvidenceQueue.retry_at > now))
+               func.count().filter(MatchEvidenceQueue.retry_at > now),
+               func.min(MatchEvidenceQueue.queued_at))
         .select_from(MatchEvidenceQueue).join(Job, Job.id == MatchEvidenceQueue.job_id)
         .where(active, MatchEvidenceQueue.profile_id.in_(ids))).one()
     matches = {'done': int(scored[0]), 'queued': int(pending[0]), 'retrying': int(pending[1]),
                'last_hour': int(scored[1])}
-    return {'profile_ids': ids, 'postings': postings, 'matches': matches, 'checked_at': now.isoformat()}
+    return {'profile_ids': ids, 'postings': postings, 'matches': matches, 'checked_at': now.isoformat(),
+            'worker': matching_budget.health(now),
+            'oldest_match_at': pending[2].isoformat() if pending[2] else None}
 
 
 @router.get('/api/v1/analysis-progress')
