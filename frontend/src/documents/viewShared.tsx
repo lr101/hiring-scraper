@@ -121,7 +121,6 @@ export function safeContactHref(contact: Contact): string | null {
   return null
 }
 
-/** `YYYY-MM` reads as `MM/YYYY`; a bare year stays as it is. */
 function formatEntryDate(value: string): string {
   const match = /^(\d{4})-(\d{2})$/.exec(value)
   return match ? `${match[2]}/${match[1]}` : value

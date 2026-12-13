@@ -4,8 +4,7 @@ Radius ranks jobs either with GPT-6 Luna through your ChatGPT subscription (defa
 with two small local models; you switch by hand (see [Choosing the matching model](#choosing-the-matching-model)).
 The local models run on CPU in their own containers, served by
 [llama.cpp](https://github.com/ggml-org/llama.cpp), and start only with the
-`local-models` compose profile; with **Local models** selected in Settings nothing
-leaves the machine and no subscription quota is used.
+`local-models` Compose profile. Local matching uses no ChatGPT quota. Other features, including application preparation, can still send data to ChatGPT.
 
 | Container | Model | Size | Job |
 |---|---|---|---|
@@ -45,15 +44,7 @@ the server image is pinned by digest (`compose.yaml`).
    fit (job title versus desired and past roles) and field fit. Personal traits
    ("strukturierte Arbeitsweise", "communication skills") are not scored, since no CV
    line can prove them; the job page lists them for the cover letter instead.
-4. **Scoring** (`matching_v3`, no inference). Five components in [0, 1] (duties,
-   mandatory requirements, preferred requirements, role, field) form an exact additive
-   ledger; bounded penalties (work style, employment type, unverified formal
-   prerequisites, at most two points for language or work-permit flags) follow, then a
-   monotone calibration fitted on the DEV split of the evaluation set. At most 28
-   items per posting are scored, mandatory and formal requirements first; the job
-   page names any requirement left unchecked. Eligibility gates (CEFR minimums,
-   excluded titles, mandatory on-site, denied work permits) are unchanged and still
-   hide a job only for an explicit, cited incompatibility.
+4. **Scoring** combines duties, required and preferred qualifications, role and field. A CEFR shortfall lowers the score and stays visible. Language and work authorization flags together cost at most five points before calibration. Explicit exclusions, mandatory on-site conflicts and confirmed permit conflicts can hide a role.
 
 A job that has not been analysed yet is **pending**: it is stored with a `pending`
 flag, shows "Analysing job…" in search and never creates a Journey card. After a job
@@ -84,17 +75,6 @@ needs to run.
 
 Switching applies to new and still-queued work; stored analyses and evidence keep
 their results.
-
-Results record their model (`provider: "luna"` in the analysis and evidence), and Luna
-evidence is scored with its own calibration (`LUNA_CALIBRATION_KNOTS`, fitted on the
-DEV split), so scores from both paths share the same bands. On the 71-case public set
-Luna and the local models are within noise of each other: overall pairwise AUC 0.916
-vs 0.893 and band error 0.016 vs 0.025, held-out AUC 0.711 vs 0.732; hard hides are
-identical. Per job the two can differ by about 10 points.
-
-Cost: each Luna call carries about 10k input tokens (half cached) and 150–260 output
-tokens; one posting needs one analysis call plus one evidence call per profile. 129
-calls used about 1% of a Plus plan's five-hour window and under 1% of its week.
 
 ## Laptop GPU (optional)
 
@@ -155,27 +135,7 @@ from the CPU in the last digits; the evaluation fixtures stay recorded on the CP
 
 ## Throughput and priorities
 
-On four laptop cores the LLM needs about 25–50 s per posting and the reranker about
-40–60 s per profile and posting (eight candidate lines per item). The worker therefore analyses jobs inside a
-profile's search area (and remote jobs) first, newest first, and computes their
-evidence immediately; the rest of the inventory follows in the background. Each step
-is published per job or pair, so a restart or model outage loses at most the item in
-flight. When the selected model is unavailable, that stage backs off (up to five minutes)
-while the others continue; matching and Journey keep serving the stored results. A
-posting the LLM rejects as too long is retried with fewer lines, and an item that
-fails is retried later with backoff instead of being dropped.
-
-Every analysis output has its own identity (`result_hash`, from the model version and
-the output). Pair evidence refers to item positions of exactly that output, so a new
-model or prompt never attaches old evidence to different items. A result is published
-only for the request revision the worker started from: a posting or CV edit during
-inference re-queues the work instead of being acknowledged by the older result. Only
-one analysis worker runs at a time (PostgreSQL advisory lock).
-
-Both model containers have `cpu_shares: 256` so the API and crawlers stay responsive,
-memory limits of 4.5 GB and 1.5 GB, and no extra Linux capabilities. The worker calls them one at a time, so they
-share the same cores without competing (the laptop GPU, when used, runs calls in parallel; see above). Tune with `LLM_THREADS`,
-`LLM_MEMORY_LIMIT` and `LLM_RERANKER_MEMORY_LIMIT` in `.env`.
+The worker prioritizes postings using location, freshness, title and semantic similarity. Some postings age out before analysis. Check progress in Settings. A model outage leaves work queued. Posting and CV edits invalidate work computed from older inputs.
 
 ## Local development
 

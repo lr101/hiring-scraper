@@ -1,4 +1,3 @@
-"""Germany scope follows employer membership independently of job location."""
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -172,7 +171,6 @@ class GermanySearchTests(unittest.TestCase):
             session.add_all([abroad, unknown, local])
         with self.factory() as session:
             from hiring_scraper.app.search_snapshots import result_scope
-            # The Romanian role is out; a posting that states no workplace stays, flagged unknown.
             for job_id, expected, kind in ((abroad.id, False, None), (unknown.id, True, 'location_unknown'),
                                            (local.id, True, 'work_location')):
                 with self.subTest(job=job_id):

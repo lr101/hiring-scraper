@@ -25,7 +25,6 @@ def page(start, count):
 
 
 class FeedClient:
-    """Replace only external HTTP; parsing, pagination and persistence remain real."""
     def __init__(self, responses):
         self.responses = responses
         self.requests = []

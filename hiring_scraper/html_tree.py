@@ -1,4 +1,3 @@
-"""The parsed HTML tree career pages are read from, and the lines a reader sees in it."""
 from __future__ import annotations
 
 import re
@@ -41,17 +40,12 @@ class _Element:
                 yield from child.walk()
 
     def text(self, limit: int | None = None) -> str:
-        """Visible text, or only its first ``limit`` characters (a walk that stops there)."""
         return _gather_text(self, limit)
 
 # Browsers stop nesting at a fixed depth (Chromium: 512) and attach deeper
 # elements as siblings. Unclosed tags in broken markup would otherwise nest
 # without bound, and every reader that keeps per-element text grows with depth.
 MAX_DEPTH = 512
-# A page is read up to this many elements (about 27 MB of tree); the rest is
-# ignored and the parser reports ``truncated`` so readers treat the page as
-# partial. Real career pages stay far below: of 4 205 captured pages the
-# largest had 31 000 elements, the 99th percentile 4 100.
 MAX_NODES = 60_000
 
 class _TreeParser(HTMLParser):
@@ -59,8 +53,6 @@ class _TreeParser(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.root = _Element("document", {})
         self.stack = [self.root]
-        # Open tags below the depth cap: they have no element on the stack, so
-        # their end tags must not close a retained ancestor of the same name.
         self.overflow: list[str] = []
         self.nodes = 0
         self.truncated = False
@@ -106,12 +98,6 @@ class _TreeParser(HTMLParser):
             self.stack[-1].children.append(data)
 
 def _gather_text(node: _Element, limit: int | None = None, skip=None) -> str:
-    """The cleaned text of ``node``'s visible strings, in document order.
-
-    One walk and one clean: cleaning at every level re-copies the subtree
-    (depth x size); whitespace collapse makes the result the same. With
-    ``limit`` the walk stops once that many characters are certain.
-    """
     values: list[str] = []
     size = 0
     pending: list[_Element | str] = [node]
@@ -136,13 +122,6 @@ def _clean_text(value: str) -> str:
     value = re.sub(r"[\u00ad\u200b-\u200f\u2060\ufeff]", "", value)
     return " ".join(value.split())
 
-# Reading facts from what a page shows rather than from how it is marked up.
-# Career sites put the town, hours and contract type in short lines near the
-# title ("Standort" over "Mannheim, hybrid", "Vollzeit | Essen | Hybrid", a
-# span beside a map icon). Those lines are found by layout and accepted by
-# content: a place must be a real municipality, an employment type must be the
-# whole fact, not a word inside a sentence.
-# Search filters list roles as options ("Prophylaxe (w/m/d)"); they are controls, not postings.
 _FORM_CONTROLS = frozenset({"select", "option", "optgroup", "textarea"})
 
 _BLOCK_TAGS = frozenset({
@@ -152,7 +131,6 @@ _BLOCK_TAGS = frozenset({
 })
 
 def _lines(node: _Element, *, after: _Element | None = None) -> list[str]:
-    """The visible text of ``node`` as the lines a reader sees, optionally after one element."""
     lines: list[list[str]] = [[]]
     active = after is None
 
@@ -182,7 +160,6 @@ def _lines(node: _Element, *, after: _Element | None = None) -> list[str]:
 _SCREEN_READER_ONLY = re.compile(r"(?:^|\s)(?:sr-only|screen-reader-text|visually-hidden|[\w-]*-visually-hidden|visuallyhidden)(?:\s|$)")
 
 def _visible_text(node: _Element, limit: int | None = None) -> str:
-    """Rendered text without screen-reader-only labels ("All Locations")."""
     return _gather_text(node, limit, skip=lambda element: bool(
         _SCREEN_READER_ONLY.search(element.attrs.get("class", ""))))
 

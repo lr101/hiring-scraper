@@ -1,24 +1,3 @@
-"""Bounded background cleanup of expired postings, history, caches and queues.
-
-Every category runs in its own short transaction guarded by a non-blocking
-advisory lock (``pg_try_advisory_xact_lock(85793011, 10)``), so only one
-process cleans at a time and no transaction holds locks for long.
-
-Hard invariants:
-- Never delete ``application_momentum_events`` or any job referenced by one.
-- Never delete a job with a ``JobApplication`` where ``auto_created IS FALSE``
-  or ``status <> 'new'``.
-- Never delete a job with a user-edited/accepted ``ApplicationDocument``
-  (``origin <> 'ai'``) or an active/held preparation or render task.
-- Never delete a vacancy-group anchor job while surviving siblings share its
-  ``vacancy_group_id``.
-- Never delete a job referenced by ``auto_applications``,
-  ``auto_apply_send_receipts``, or ``auto_apply_notified_jobs`` (which also
-  preserves their vacancy identity rows).
-- Never delete active jobs.
-- Keep semantic vectors of jobs with user feedback statuses
-  (``analysis_gate.FEEDBACK_STATUSES``).
-"""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -167,7 +146,6 @@ def email_snippet_days() -> int:
 
 
 def reset_cursors() -> None:
-    """Reset in-memory keyset sweep cursors (intended for tests)."""
     with _CURSOR_LOCK:
         _CURSORS.clear()
 
@@ -179,7 +157,6 @@ def _try_cleanup_lock(session) -> bool:
 
 
 def _page(session, name, order, predicates, limit):
-    """Read an index range before checking any cross-table retention predicates."""
     statement = select(*order).where(*predicates)
     with _CURSOR_LOCK:
         cursor = _CURSORS.get(name)
@@ -189,8 +166,6 @@ def _page(session, name, order, predicates, limit):
 
 
 def _remember_page(name, page, limit):
-    # Advance only after commit. Wrap so rows skipped for contention or
-    # newly eligible for deletion get another pass.
     with _CURSOR_LOCK:
         if len(page) == limit:
             _CURSORS[name] = tuple(page[-1])
@@ -208,10 +183,6 @@ def _run_page(name, order, predicates, limit, consume):
     return count
 
 
-# Protection predicates shared by candidate selection and locked recheck.
-
-# An automatic New entry nobody touched, also after closing the posting moved it to
-# Closed (``applications.close_job_applications`` keeps ``previous_status='new'``).
 _UNTOUCHED_AUTOMATIC = """(ja.auto_created IS TRUE AND (ja.status = 'new'
         OR (ja.status = 'closed' AND ja.previous_status IS NOT DISTINCT FROM 'new')))"""
 
@@ -305,7 +276,6 @@ def _closed_job_query(vectors: bool, *, lock: bool):
 
 
 def _jobs_with_available_children(session, model, ids):
-    """Exclude jobs whose existing child rows are in use by another writer."""
     table = model.__table__
     key = list(table.primary_key.columns)
     locked = (
@@ -362,8 +332,6 @@ _DELETE_DISCOVERY_JOB_COMPANIES_SQL = text("""
     DELETE FROM discovery_job_companies t USING victims v WHERE t.id = v.id
 """).bindparams(bindparam('ids', type_=ARRAY(Integer)))
 
-# A document may be saved before its first PDF exists. Retain the newest
-# available render for each stream, even if it is for an older version.
 _NEWER_RENDER_SQL = """
     SELECT 1 FROM application_document_renders newer
      WHERE newer.profile_id = r.profile_id AND newer.job_id = r.job_id AND newer.kind = r.kind
@@ -457,8 +425,6 @@ def _cleanup_application_documents(now: datetime, limit: int) -> int | None:
         ).order_by(*key).with_for_update(skip_locked=True), params))
         if not victims:
             return 0
-        # A concurrent PDF request can have inserted a task just before the
-        # document lock landed. Check again in a fresh snapshot.
         return session.execute(delete(documents).where(
             tuple_(*key).in_(victims), text(_DOC_RETENTION_SQL),
         ), params).rowcount
@@ -487,16 +453,12 @@ def _cleanup_closed_jobs(now: datetime, limit: int, *, vectors: bool = False) ->
             ids = _jobs_with_available_children(session, model, ids)
         if not ids:
             return 0
-        # A fresh READ COMMITTED snapshot includes changes committed just
-        # before the locks landed. Job locks fence new direct child rows.
-        # Document locks also fence PDF requests, whose FK points to a version.
         safe_ids = list(session.scalars(_closed_job_query(vectors, lock=False), {**params, 'ids': ids}))
         if not safe_ids:
             return 0
         if vectors:
             return session.execute(_DELETE_JOB_VECTORS_SQL, {'ids': safe_ids}).rowcount
         deleted_ids = list(session.scalars(delete(Job).where(Job.id.in_(safe_ids)).returning(Job.id)))
-        # Cascading location deletes trigger scope marks without a job FK.
         session.execute(delete(JobLocationScopeDirty).where(JobLocationScopeDirty.job_id.in_(deleted_ids)))
         source_changes.jobs_changed(session, deleted_ids)
         return len(deleted_ids)
@@ -510,7 +472,6 @@ def _cleanup_scan_runs(now: datetime, limit: int) -> int | None:
     cutoff = now - timedelta(days=scan_run_days())
 
     def prune(session, page):
-        # The current scan supplies the last response; keep N-1 prior responses.
         return session.execute(_DELETE_SCAN_RUNS_SQL, {
             'ids': [row.id for row in page], 'cutoff': cutoff,
             'keep_offset': feed_worker.GONE_FEED_CONSECUTIVE_SCANS - 2,
@@ -541,8 +502,6 @@ def _cleanup_discovery_runs(now: datetime, limit: int) -> int | None:
         ).with_for_update(skip_locked=True)))
         if not ids:
             return 0
-        # Locking the run fences new references. Recheck in a fresh snapshot
-        # before deleting so SET NULL never detaches a newly attached task.
         return session.execute(delete(run).where(run.c.id.in_(ids), ~referenced)).rowcount
 
     return _run_page('discovery_runs', (DiscoveryRun.finished_at, DiscoveryRun.id), (
@@ -573,9 +532,6 @@ def _cleanup_search_snapshots(now: datetime, snapshot_limit: int, result_limit: 
                 break
         if not keys:
             return 0, 0
-        # Expire the criteria before draining potentially large result sets.
-        # The API rejects old cursor IDs without criteria, and fallback lookup
-        # excludes empty criteria hashes. Parent locks fence new result rows.
         session.execute(update(snapshot).where(
             snapshot.c.key.in_(keys),
             or_(snapshot.c.criteria_hash != '', snapshot.c.payload['criteria'].is_not(None)),
@@ -612,7 +568,6 @@ def _cleanup_inactive_queue(model, limit, *protections):
     key = tuple(table.primary_key.columns)
 
     def prune(session, page):
-        # Lock jobs before queue rows so a reopen cannot lose freshly queued work.
         locked = list(session.scalars(select(Job.id).where(
             Job.id.in_(sorted({row.job_id for row in page})), Job.is_active.is_(False),
         ).order_by(Job.id).with_for_update(read=True, skip_locked=True)))
@@ -645,7 +600,6 @@ def _cleanup_job_analysis_queue(limit: int) -> int | None:
 
 
 def _cleanup_email_snippets(now: datetime, limit: int) -> int | None:
-    """Clear inbox email snippets older than 180 days; keep row metadata."""
     cutoff = now - timedelta(days=email_snippet_days())
 
     def prune(session, page):
@@ -691,14 +645,11 @@ CATEGORIES: tuple[str, ...] = (
 
 
 def is_busy(counts: dict[str, int]) -> bool:
-    """Whether any category deleted a full batch or has more rows to sweep."""
     job_limit = job_batch_size()
     flat_limit = flat_batch_size()
     snap_limit = snapshot_batch_size(flat_limit)
     with _CURSOR_LOCK:
         if _CURSORS:
-            # A sweep read a full page and has more to read: keep the short
-            # interval so whole-table queue sweeps finish in hours, not days.
             return True
     for category, deleted in counts.items():
         if category == 'jobs':
@@ -713,7 +664,6 @@ def is_busy(counts: dict[str, int]) -> bool:
 
 
 def cleanup_once(now: datetime | None = None, *, should_stop: Callable[[], bool] | None = None) -> dict[str, int]:
-    """Run one bounded batch per category; return deleted row counts per category."""
     now = now or utcnow()
     job_limit = job_batch_size()
     flat_limit = flat_batch_size()

@@ -1,4 +1,3 @@
-"""Work-authorization, jurisdiction binding, and sponsorship gate for v2."""
 from __future__ import annotations
 
 import re
@@ -170,7 +169,6 @@ _POST_PERMIT_PREP = re.compile(
 
 
 def normalize_jurisdictions(value: str, *, strict_codes: bool = False) -> frozenset[str]:
-    """Normalize country/region names and ISO codes to canonical jurisdiction codes."""
     if not value or not isinstance(value, str):
         return frozenset()
     patterns = _JURISDICTION_TEXT_PATTERNS if strict_codes else _JURISDICTION_FIELD_PATTERNS
@@ -178,7 +176,6 @@ def normalize_jurisdictions(value: str, *, strict_codes: bool = False) -> frozen
 
 
 def authorization_jurisdictions(text: str, hit: re.Match) -> frozenset[str]:
-    """Extract jurisdictions grammatically bound to a single work-authorization phrase."""
     before = text[max(0, hit.start() - 90):hit.start()]
     after = text[hit.end():min(len(text), hit.end() + 90)]
     found: set[str] = set()
@@ -191,7 +188,6 @@ def authorization_jurisdictions(text: str, hit: re.Match) -> frozenset[str]:
     return frozenset(found)
 
 
-# All 27 EU member states.
 _EU_MEMBER_CODES: frozenset[str] = frozenset({
     'AT', 'BE', 'BG', 'CY', 'CZ', 'DE', 'DK', 'EE', 'ES', 'FI', 'FR', 'GR', 'HR', 'HU',
     'IE', 'IT', 'LT', 'LU', 'LV', 'MT', 'NL', 'PL', 'PT', 'RO', 'SE', 'SI', 'SK',
@@ -284,7 +280,6 @@ def _sponsorship_matches_jurisdiction(
     *,
     role_restricted: bool = False,
 ) -> bool:
-    """Return True if a sponsorship offer scoped to ``offer_jurs`` applies to ``target_jurs``."""
     if role_restricted:
         return False
     if offer_jurs:
@@ -301,7 +296,6 @@ def _sponsorship_matches_jurisdiction(
 def _extract_sponsorship_offers_from_sentences(
     sentences: Sequence[tuple[str, str]],
 ) -> list[dict[str, Any]]:
-    """Extract non-negated sponsorship offers with their bound jurisdiction and role-scope metadata."""
     offers: list[dict[str, Any]] = []
     for sentence, _ in sentences:
         for hit in _SPONSORSHIP_OFFER.finditer(sentence):
@@ -313,9 +307,6 @@ def _extract_sponsorship_offers_from_sentences(
             suffix = sentence[hit.end():min(len(sentence), hit.end() + 45)]
             if _SPONSORSHIP_SUFFIX_NEG_RE.search(suffix):
                 continue
-            # Bind offer to jurisdictions mentioned in the same sponsorship clause.
-            # Stop before a preceding semicolon/period, or before a comma if an unrelated
-            # authorization requirement preceded the comma (e.g. "German permit required, sponsorship for Canada").
             clause_start = max(
                 sentence.rfind(';', 0, hit.start()) + 1,
                 sentence.rfind('.', 0, hit.start()) + 1,
@@ -326,8 +317,6 @@ def _extract_sponsorship_offers_from_sentences(
             semi_end = sentence.find(';', hit.end())
             clause = sentence[clause_start:semi_end] if semi_end != -1 else sentence[clause_start:]
             explicit_location = _SPONSORSHIP_LOCATION.match(suffix)
-            # An offer scoped to a location must establish its own jurisdiction.
-            # Never borrow one from a preceding permit condition.
             jurisdiction_text = sentence[hit.end():semi_end if semi_end != -1 else len(sentence)] if explicit_location else clause
             offer_jurs = normalize_jurisdictions(jurisdiction_text, strict_codes=True)
             role_restricted = bool(
@@ -347,7 +336,6 @@ def _extract_sponsorship_offers_from_sentences(
 
 
 def _extract_sponsorship_offers(text: str) -> list[dict[str, Any]]:
-    """Extract non-negated sponsorship offers with their bound jurisdiction and role-scope metadata."""
     if not _SPONSORSHIP_OFFER.search(text):
         return []
     return _extract_sponsorship_offers_from_sentences(list(scoped_sentences(structured_text(text))))
@@ -358,7 +346,6 @@ def has_sponsorship_alternative(
     *,
     target_jurisdictions: frozenset[str] | None = None,
 ) -> bool:
-    """Return True when ``text`` offers visa/permit sponsorship matching ``target_jurisdictions``."""
     if not text:
         return False
     offers = _extract_sponsorship_offers(text)
@@ -386,7 +373,6 @@ def _condition_waived(text: str, hit: re.Match) -> bool:
 
 
 def _is_employer_permit_offer(arm: str) -> bool:
-    """Return True when the clause is an employer offer to help obtain a permit, not an existing-permit requirement."""
     if has_sponsorship_alternative(arm):
         return True
     hit = _EMPLOYER_PERMIT_ASSISTANCE.search(arm)
@@ -401,7 +387,6 @@ def _is_employer_permit_offer(arm: str) -> bool:
 
 
 def _has_existing_permit_condition(arm: str, scope: str, hit: re.Match) -> bool:
-    """Require an affirmative existing-permit condition (must already hold/have right to work in X)."""
     if _is_other_actor_subject(arm):
         return False
     if _is_employer_permit_offer(arm) or _PERMIT_OBTAINABLE_RE.search(arm, hit.end()):
@@ -410,8 +395,6 @@ def _has_existing_permit_condition(arm: str, scope: str, hit: re.Match) -> bool:
         return False
     if _EXISTING_PERMIT_CUE.search(arm):
         return True
-    # Inside an explicit requirements section, bare phrases like "Valid work permit for Germany" or
-    # "Right to work in the UK" count unless informational/offer-like.
     if scope == 'requirements':
         if _PERMIT_INFO_OFFER_RE.search(arm):
             return False
@@ -428,13 +411,10 @@ _NON_BARE_JURISDICTION_ARM_RE = re.compile(
 
 
 def _split_eligibility_or_arms(text: str) -> list[str]:
-    """Split a clause on top-level OR conjunctions without splitting inside jurisdiction lists."""
     working, protected = mask_parens(text)
     parts = [p.strip() for p in _ELIGIBILITY_OR_SPLIT_RE.split(working) if p.strip()]
     if len(parts) <= 1:
         return [text]
-    # Merge back bare jurisdiction OR pairs like 'Germany or Switzerland' inside one permit phrase,
-    # while keeping distinct status alternatives like 'or EU citizenship' separate.
     merged: list[str] = [parts[0]]
     for part in parts[1:]:
         if (
@@ -500,16 +480,12 @@ def _evaluate_authorization(
             effective_scope = 'requirements' if (force_req or scope == 'requirements') else scope
             or_arms = _split_eligibility_or_arms(sentence)
 
-            # Collect jurisdictions from requirement arms so any sponsorship OR arm is
-            # checked against the same jurisdiction & role scope.
             arm_req_jurs: set[str] = set()
             for a in or_arms:
                 if (ah := AUTHORIZATION_CONDITION.search(a)) and not _is_employer_permit_offer(a):
                     arm_req_jurs.update(authorization_jurisdictions(a, ah))
             sentence_req_jurs = frozenset(arm_req_jurs)
 
-            # Pure employer permit-assistance offer (e.g. "We can help employees obtain
-            # a German work permit") has no existing-permit requirement -> never fail.
             if len(or_arms) == 1 and _is_employer_permit_offer(sentence):
                 continue
 
@@ -554,7 +530,6 @@ def _evaluate_authorization(
                 hit = AUTHORIZATION_CONDITION.search(arm)
                 if not hit:
                     if len(or_arms) > 1:
-                        # Unresolved non-permit OR arm (e.g. "or EU citizenship") -> unknown, never drop.
                         arm_outcomes.append((
                             'unknown',
                             {
@@ -584,7 +559,6 @@ def _evaluate_authorization(
                 authorized_scope = (req_jurs <= profile_jurisdictions) if and_joined else bool(overlap)
                 denied_scope = bool(req_jurs) and req_jurs <= profile_jurisdictions
 
-                # Bind sponsorship alternatives to the same role and jurisdiction.
                 explicit_no_spons = sentence_no_spons or any(
                     (not ns_jurs)
                     or bool(ns_jurs & req_jurs)
@@ -606,8 +580,6 @@ def _evaluate_authorization(
                     )
                 )
 
-                # Unset ``sponsorship_required`` with ``authorized_to_work=True`` means no
-                # sponsorship is needed: being authorized already covers the requirement.
                 authorized = bool(req_jurs) and authorized_scope and auth_flag is True and spons_req is not True
                 denied = (not sponsorship_for_req) and denied_scope and auth_flag is False
 

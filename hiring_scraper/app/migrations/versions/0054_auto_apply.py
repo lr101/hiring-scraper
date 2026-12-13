@@ -210,7 +210,6 @@ def upgrade() -> None:
     op.create_index('ix_application_emails_auto_application_id', 'application_emails', ['auto_application_id'])
     op.create_index('ix_application_emails_job_id', 'application_emails', ['job_id'])
 
-    # Sheet rows count toward momentum once per row key, matched to a Radius job or not.
     op.alter_column('application_momentum_events', 'job_id', existing_type=sa.Integer(), nullable=True)
     op.add_column('application_momentum_events',
                   sa.Column('source', sa.String(24), nullable=False, server_default=sa.text("'radius'")))

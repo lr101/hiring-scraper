@@ -84,7 +84,6 @@ export default function AutoApplyInbox({ inboxStatus, onChanged, standalone = fa
       })
       .then(data => setItems(data.items ?? []))
       .catch(() => {
-        // Keep the previous list on abort or a transient error.
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoading(false)

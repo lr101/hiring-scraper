@@ -1,4 +1,3 @@
-"""Check named-volume permissions using the production UID without Docker."""
 import importlib.util
 import os
 from pathlib import Path

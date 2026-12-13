@@ -1,4 +1,3 @@
-"""Local multilingual embedding service and asynchronous search indexer."""
 from __future__ import annotations
 
 import hashlib
@@ -36,17 +35,12 @@ MODEL_DIR = Path(os.getenv("SEMANTIC_MODEL_DIR", "/opt/models/multilingual-e5-sm
 INDEX_BATCH_SIZE = max(2, int(os.getenv("SEMANTIC_INDEX_BATCH_SIZE", "32")))
 INDEX_POLL_SECONDS = max(1, float(os.getenv("SEMANTIC_INDEX_POLL_SECONDS", "2")))
 QUEUE_LEASE_SECONDS = 15 * 60
-# Backfill probes this many ids per query and at most this many windows per batch.
 BACKFILL_WINDOW = max(100, int(os.getenv("SEMANTIC_BACKFILL_WINDOW", "5000")))
 BACKFILL_MAX_WINDOWS = 40
-# The 512-token E5 model reads roughly the first 2,000-2,500 characters.
-# Tokenizing a 12k-character description only to truncate it wastes CPU.
 JOB_TEXT_CHARS = 2_500
 _backfill_cursor: dict[str, int] = {"company": 0, "job": 0}
-# Entity types whose cursor was resumed from the database in this process.
 _backfill_loaded: set[str] = set()
 _embedder: LocalE5 | None = None
-# Set on application shutdown so the indexer stops between batches.
 _stop = threading.Event()
 
 
@@ -60,8 +54,6 @@ class EmbedBatchRequest(BaseModel):
 
 
 class LocalE5:
-    """Small CPU ONNX runtime for the pinned multilingual E5 model."""
-
     def __init__(self) -> None:
         self.tokenizer = Tokenizer.from_file(str(self._model_file("tokenizer.json")))
         self._inference_lock = threading.Lock()
@@ -90,9 +82,6 @@ class LocalE5:
     def encode(self, texts: list[str]) -> list[list[float]]:
         vectors = []
         for start in range(0, len(texts), INFERENCE_BATCH_SIZE):
-            # Attention memory grows with batch size and the square of token
-            # length. Bound native runs, including simultaneous HTTP/indexer
-            # requests, and release the lock between batches for query access.
             with self._inference_lock:
                 vectors.extend(self._encode_batch(texts[start:start + INFERENCE_BATCH_SIZE]))
         return vectors
@@ -131,11 +120,6 @@ def _company_text(company: Company) -> str:
 
 
 def _job_text(job: Job) -> str:
-    """Passage text bounded to what the model reads.
-
-    Short facts keep their place after the description; the description is cut
-    so that the facts still fit within ``JOB_TEXT_CHARS``.
-    """
     facts = []
     for label, value in (("location", job.location_text),
                          ("employment type", job.employment_type), ("schedule", job.schedule),
@@ -171,7 +155,6 @@ def _claim_refreshes() -> tuple[str, list[tuple[str, int]]] | None:
         if not rows:
             return None
         keys = [(row[0], row[1]) for row in rows]
-        # One statement leases the whole batch instead of one UPDATE per row.
         session.execute(update(SemanticSearchRefresh).where(
             tuple_(SemanticSearchRefresh.entity_type, SemanticSearchRefresh.entity_id).in_(keys),
         ).values(lease_token=token, lease_until=now + timedelta(seconds=QUEUE_LEASE_SECONDS))
@@ -180,7 +163,6 @@ def _claim_refreshes() -> tuple[str, list[tuple[str, int]]] | None:
 
 
 def _delete_refreshes(session, rows: list[tuple[str, int]], token: str) -> None:
-    """Remove this lease's queue rows in one statement."""
     if not rows:
         return
     session.execute(delete(SemanticSearchRefresh).where(
@@ -190,11 +172,6 @@ def _delete_refreshes(session, rows: list[tuple[str, int]], token: str) -> None:
 
 
 def _resume_backfill_cursor(session, entity_type: str) -> None:
-    """Resume the scan from the persisted cursor once per process.
-
-    Without the runtime column (a database not yet upgraded) the scan keeps its
-    in-memory cursor, which only costs a rescan after restarts.
-    """
     if entity_type in _backfill_loaded:
         return
     _backfill_loaded.add(entity_type)
@@ -224,7 +201,6 @@ def _persist_backfill_cursor(entity_type: str, cursor: int) -> None:
                 set_={"backfill_cursor": cursor, "updated_at": now},
             ))
     except DBAPIError as error:
-        # The cursor is an optimization; never fail an indexed batch over it.
         log_worker_failure(LOG, "Could not persist semantic backfill cursor", error)
 
 
@@ -236,13 +212,6 @@ def _backfill_complete(session, entity_type: str) -> bool:
 
 
 def _scan_backfill(session, entity_type: str, limit: int) -> tuple[list[int], int, bool]:
-    """Find unindexed rows after the backfill cursor, one bounded id window at a time.
-
-    Returns ``(ids, next_cursor, pass_finished)``. Each query only probes
-    ``BACKFILL_WINDOW`` ids, so its cost no longer grows with the inventory.
-    Inserts and edits after migration are queued by database triggers; this scan
-    only covers rows that predate the current model revision.
-    """
     model = Company if entity_type == "company" else Job
     cursor = _backfill_cursor[entity_type]
     max_id = int(session.scalar(select(func.max(model.id))) or 0)
@@ -271,11 +240,6 @@ def _scan_backfill(session, entity_type: str, limit: int) -> tuple[list[int], in
 
 
 def _find_unindexed() -> tuple[list[tuple[str, int]], dict[str, tuple[int, bool]]]:
-    """Backfill both entity types in every batch instead of starving jobs.
-
-    Entity types whose backfill is complete are skipped entirely. The returned
-    cursors are committed only after the batch has been embedded and saved.
-    """
     found: dict[str, list[int]] = {"company": [], "job": []}
     progress: dict[str, tuple[int, bool]] = {}
     with SessionLocal() as session:
@@ -288,7 +252,6 @@ def _find_unindexed() -> tuple[list[tuple[str, int]], dict[str, tuple[int, bool]
             ids, cursor, finished = _scan_backfill(session, kind, share)
             found[kind], progress[kind] = ids, (cursor, finished)
             budget -= len(ids)
-        # Give capacity unused by one type to the other in the same batch.
         for kind in pending:
             if budget <= 0:
                 break
@@ -379,8 +342,6 @@ def _save_vectors(rows: list[tuple[str, int]], token: str | None,
     now = utcnow()
     embeddings = dict(zip(rows, vectors))
     for kind in ("company", "job"):
-        # Publish one source type per transaction. Holding company and job row
-        # locks together would compete with ingestion's employer resolution.
         keys = sorted(key for key in embeddings if key[0] == kind and key in payloads)
         if not keys:
             continue
@@ -389,7 +350,6 @@ def _save_vectors(rows: list[tuple[str, int]], token: str | None,
             existing = _existing_document_versions(session, keys)
             values = []
             for key, (_, digest) in current_payloads.items():
-                # An edit during embedding has already queued the new source.
                 if digest != payloads[key][1] or existing.get(key) == (digest, MODEL_KEY):
                     continue
                 values.append({
@@ -470,8 +430,6 @@ def process_index_batch() -> bool:
 
 
 def _index_loop(stop: threading.Event | None = None) -> None:
-    """Index until ``stop`` is set; each batch commits atomically, so stopping
-    between batches never leaves a half-saved batch (leases expire otherwise)."""
     stop = stop or _stop
     while not stop.is_set():
         try:
@@ -505,8 +463,6 @@ def start_model_and_indexer() -> None:
 
 @app.on_event("shutdown")
 def stop_indexer() -> None:
-    # Uvicorn turns SIGTERM/SIGINT into this event; the indexer finishes its
-    # current batch transaction and exits instead of being killed mid-write.
     _stop.set()
 
 

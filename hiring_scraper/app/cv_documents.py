@@ -1,4 +1,3 @@
-"""Bounded CV text extraction, run in a short-lived process for uploaded files."""
 from io import BytesIO
 import json
 import sys
@@ -13,13 +12,12 @@ TYPES = {'.pdf': 'application/pdf', '.docx': 'application/vnd.openxmlformats-off
 
 def extract_text(data, extension):
     if extension in {'.txt', '.tex'}:
-        # LaTeX uploads are source data for the brief, never compiled or expanded.
         text = data.decode('utf-8-sig')
         if '\x00' in text:
             raise ValueError('Use a UTF-8 text file.')
     elif extension == '.docx':
         from hiring_scraper.app.cv_templates import template_paragraphs
-        template_paragraphs(data)  # Reject unsafe external content before storage/rendering.
+        template_paragraphs(data)
         with ZipFile(BytesIO(data)) as archive:
             if sum(info.file_size for info in archive.infolist()) > 10 * 1024 * 1024:
                 raise ValueError('The expanded DOCX is too large. Export a smaller CV.')
@@ -70,7 +68,6 @@ def main():
             raise ValueError('CV files must be 5 MB or smaller.')
         print(json.dumps({'text': extract_text(data, sys.argv[1])}))
     except ValueError as error:
-        # Only our own validation messages are exposed; library failures are generic.
         allowed = ('Use a ', 'The expanded ', 'This DOCX ', 'This file ', 'Upload a ', 'The CV ', 'No readable ', 'Choose a ', 'CV files ')
         message = str(error) if str(error).startswith(allowed) else 'Could not read this CV. Try a text-based PDF, DOCX, UTF-8 TXT or TEX.'
         print(json.dumps({'error': message}))

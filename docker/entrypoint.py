@@ -1,4 +1,3 @@
-"""Bootstrap the database, then supervise the app as an unprivileged user."""
 from __future__ import annotations
 
 import os
@@ -20,7 +19,6 @@ BOOTSTRAP_ENV_FILE = Path("/run/app-bootstrap.env")
 
 
 def _prepare_codex_state() -> None:
-    """Make the mounted private runtime writable before dropping to the app UID."""
     configured = os.environ.get("RADIUS_CODEX_STATE_DIR")
     if not configured:
         return
@@ -28,15 +26,10 @@ def _prepare_codex_state() -> None:
     if not root.is_absolute() or root == Path('/') or root.is_symlink():
         raise RuntimeError("RADIUS_CODEX_STATE_DIR must be an absolute private directory")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Named volumes can start root-owned. Repair existing native auth/cache
-    # files too, without following links outside this dedicated runtime tree.
     repair_owner = os.geteuid() == 0
     for directory, directories, files in os.walk(root, followlinks=False):
         for path in [Path(directory), *(Path(directory) / name for name in directories + files)]:
             if path.is_symlink():
-                # The native CLI creates PATH helper aliases in CODEX_HOME/tmp.
-                # Keep those disposable links without touching their targets.
-                # The cache root and all persistent state must remain real paths.
                 temporary = root / 'home' / 'tmp'
                 if path != temporary and path.is_relative_to(temporary):
                     continue
@@ -51,8 +44,6 @@ def _drop_privileges() -> None:
         try:
             os.setgroups([])
         except PermissionError:
-            # Rootless Docker may disable setgroups in its user namespace. It
-            # is safe to continue only when there are no supplementary groups.
             if os.getgroups():
                 raise
         os.setgid(APP_GID)
@@ -154,11 +145,6 @@ def _ensure_application_role(migration_url: str, application_password: str) -> N
 
 
 def _ensure_profile_vote_weight(migration_url: str) -> None:
-    """Apply the additive profile field without advancing Alembic's revision.
-
-    Keeping the revision unchanged lets a previous application image start
-    against this database during a binary rollback.
-    """
     engine = create_engine(migration_url)
     try:
         with engine.begin() as connection:
@@ -184,11 +170,6 @@ def _ensure_profile_vote_weight(migration_url: str) -> None:
 
 
 def _ensure_preparation_retry_schema(migration_url: str) -> None:
-    """Add the preparation queue's retry column without advancing Alembic's revision.
-
-    Older images ignore the nullable column, so a binary rollback still starts;
-    their claims leave it NULL, which newer images treat as "claim now".
-    """
     engine = create_engine(migration_url)
     try:
         with engine.begin() as connection:
@@ -205,14 +186,12 @@ def _ensure_preparation_retry_schema(migration_url: str) -> None:
 
 
 def ensure_rollback_safe_schema(migration_url: str) -> None:
-    """Every additive step applied after Alembic (entrypoint, dev migrate and tests)."""
     _ensure_profile_vote_weight(migration_url)
     _ensure_preparation_retry_schema(migration_url)
     _ensure_runtime_schema(migration_url)
 
 
 def _ensure_runtime_schema(migration_url: str) -> None:
-    """Hot-path indexes and additive queue columns (see database.RUNTIME_INDEXES)."""
     from hiring_scraper.app.database import ensure_runtime_schema
 
     ensure_runtime_schema(migration_url)
@@ -273,13 +252,7 @@ WORKER_MODULES = (
     "application_preparation_worker",
     "auto_apply_worker",
 )
-# PostgreSQL's default max_connections is 100 (3 reserved for superusers).
-# Every process sizes its pool to the threads that actually hold sessions, so
-# the whole stack stays well below that limit (about 80 at the defaults) while
-# no worker waits on its own pool (DatabasePoolTimeout).
-# Single-lane workers process one item at a time with short nested sessions.
 WORKER_POOL = {"HIRING_DB_POOL_SIZE": "3", "HIRING_DB_MAX_OVERFLOW": "2"}
-# Inference lane + render lane threads, each with short sessions.
 PREPARATION_POOL = {"HIRING_DB_POOL_SIZE": "3", "HIRING_DB_MAX_OVERFLOW": "0"}
 API_POOL = {"HIRING_DB_POOL_SIZE": "30", "HIRING_DB_MAX_OVERFLOW": "10"}
 API_COMMAND = ["uvicorn", "hiring_scraper.app.api:app", "--host", "0.0.0.0", "--port", "8000"]
@@ -301,15 +274,12 @@ def _bounded_int(name: str, default: int, low: int, high: int) -> int:
 
 
 def _discovery_pool() -> dict[str, str]:
-    """One connection per concurrent crawl/homepage task plus the claim loop."""
-    # Mirrors the clamps in hiring_scraper.app.discovery_worker.
     crawl_workers = _bounded_int("CAREER_DISCOVERY_WORKERS", 8, 1, 32)
     homepage_slots = min(_bounded_int("HOMEPAGE_RESOLUTION_SLOTS", 1, 0, 4), crawl_workers - 1)
     return {"HIRING_DB_POOL_SIZE": str(crawl_workers + homepage_slots + 1), "HIRING_DB_MAX_OVERFLOW": "2"}
 
 
 def _worker_pool(module: str) -> dict[str, str]:
-    # Single-lane workers run one item at a time; a small pool keeps the stack under max_connections.
     small = {"application_preparation_worker", "job_analysis_worker", "auto_apply_worker"}
     if module in small:
         return PREPARATION_POOL
@@ -319,11 +289,9 @@ def _worker_pool(module: str) -> dict[str, str]:
 
 
 def _process_environment(module: str | None) -> dict[str, str]:
-    """Per-process database identity and commit mode (see app/database.py)."""
     if module is None:
         return {"DB_APPLICATION_NAME": "radius-api"}
     if module == "auto_apply_worker":
-        # Auto-apply commits 'sending' durably before every live email send (v1 never submits forms).
         return {
             "DB_APPLICATION_NAME": f"radius-{module}",
             "DB_SYNCHRONOUS_COMMIT": "on",

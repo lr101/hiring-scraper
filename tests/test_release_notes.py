@@ -1,5 +1,3 @@
-"""Exercise release validation using real temporary project files."""
-
 import subprocess
 import sys
 import tempfile

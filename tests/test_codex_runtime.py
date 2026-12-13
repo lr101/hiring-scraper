@@ -27,7 +27,6 @@ class CodexRuntimeTests(unittest.TestCase):
         self.env.start()
 
     def tearDown(self):
-        # Unblock any pending test login before deleting its private directory.
         (self.root/'allow-login').touch()
         time.sleep(.08)
         self.env.stop(); self.folder.cleanup()
@@ -55,7 +54,6 @@ class CodexRuntimeTests(unittest.TestCase):
 
     def test_parallel_inference_slots_keep_account_mutations_exclusive(self):
         runtime = self.module(); self.connect()
-        # A second generation lease must coexist, while sign-in/disconnect stays exclusive.
         with runtime._generation_lease(self.root):
             with runtime._generation_lease(self.root):
                 with self.assertRaises(HTTPException):
@@ -293,20 +291,17 @@ class CodexRuntimeTests(unittest.TestCase):
             self.assertEqual(runtime.generate('CV 1', {'type': 'object'}), {'answer': 'prepared'})
             self.assertEqual(runtime.generate('CV 2', {'type': 'object'}), {'answer': 'prepared'})
             self.assertEqual(status_calls, 1)
-            # Modifying home/auth.json busts the cached fingerprint.
             auth = self.root / 'home' / 'auth.json'
             auth.parent.mkdir(parents=True, exist_ok=True)
             auth.write_text('{"auth_mode":"chatgpt","token":"rotated"}', encoding='utf-8')
             self.assertEqual(runtime.generate('CV 3', {'type': 'object'}), {'answer': 'prepared'})
             self.assertEqual(status_calls, 2)
-            # Auth failure during generate invalidates cache so next call re-checks status.
             (self.root / 'fixture.json').write_text(json.dumps({'fail': True, 'stderr': 'ERROR: HTTP 401 Unauthorized'}))
             with self.assertRaises(HTTPException):
                 runtime.generate('CV 4', {'type': 'object'})
             (self.root / 'fixture.json').unlink()
             self.assertEqual(runtime.generate('CV 5', {'type': 'object'}), {'answer': 'prepared'})
             self.assertEqual(status_calls, 3)
-            # Logout removes auth.json and invalidates cache immediately without spawning status.
             runtime.logout()
             self.assertFalse(runtime._connected(self.root))
             self.assertEqual(status_calls, 3)

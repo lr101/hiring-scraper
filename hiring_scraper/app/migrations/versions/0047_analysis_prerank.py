@@ -34,7 +34,6 @@ _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
 
 
 def _ensure_concurrent_index(bind: sa.Connection, index_name: str, create_sql: str) -> None:
-    """Create an index concurrently, rebuilding it if a prior run left it INVALID."""
     row = bind.execute(
         sa.text("""
             SELECT i.indisvalid
@@ -87,7 +86,6 @@ def _apply_ddl() -> None:
     _add_columns()
     op.execute('GRANT SELECT, INSERT, UPDATE, DELETE ON job_analysis_queue TO hiring_app')
     op.execute('GRANT SELECT, INSERT, UPDATE, DELETE ON semantic_search_documents TO hiring_app')
-    # Reuse purge_semantic_document() from 0024 so deleted profiles drop their vectors.
     op.execute('DROP TRIGGER IF EXISTS user_profiles_semantic_purge ON user_profiles')
     op.execute("""
         CREATE TRIGGER user_profiles_semantic_purge
@@ -112,8 +110,6 @@ def upgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name == 'postgresql':
         _run_short_ddl(_apply_ddl)
-        # Commit column/trigger DDL first, then build indexes concurrently so
-        # job_analysis_queue never blocks concurrent writers.
         with op.get_context().autocommit_block():
             autocommit_bind = op.get_bind()
             for index_name, create_sql in _CONCURRENT_INDEXES:

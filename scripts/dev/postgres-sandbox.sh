@@ -1,14 +1,4 @@
 #!/usr/bin/env bash
-# Run the PostgreSQL checks against a throwaway cluster owned by this shell.
-#
-# Needs PostgreSQL server binaries (initdb, pg_ctl) with PostGIS and pgvector
-# installed; no root, Docker or existing server is required. The cluster lives
-# in a private temporary directory, listens only on 127.0.0.1 with a random
-# password, and is deleted on exit. Extra arguments replace the default command.
-#
-#   scripts/dev/postgres-sandbox.sh                         # full test suite + migration check
-#   scripts/dev/postgres-sandbox.sh bash scripts/ci/check.sh  # host quality checks
-#   scripts/dev/postgres-sandbox.sh uv run python -m unittest discover -s tests -p test_seed.py
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
@@ -53,7 +43,6 @@ psql -X -q -d postgres -c 'CREATE ROLE hiring_app NOLOGIN'
 printf 'Disposable PostgreSQL %s on 127.0.0.1:%s\n' "$("$bindir/postgres" --version | awk '{print $3}')" "$port"
 
 if [[ $# -gt 0 ]]; then
-    # Commands get a disposable test database, e.g. scripts/ci/check.sh or one test module.
     createdb --template=template0 radius_test
     export TEST_POSTGRES_URL="postgresql+psycopg://postgres@127.0.0.1:$port/radius_test"
     export DATABASE_URL="$TEST_POSTGRES_URL"

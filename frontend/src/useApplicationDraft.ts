@@ -48,7 +48,6 @@ export function useApplicationDraft(url: string) {
 
   const receive = useCallback((incoming: SavedDocument | null) => {
     if (!incoming) {
-      // A deleted CV can remove all saved versions. Preserve unsaved text.
       if (state.current && !hasEdits(state.current) && !inFlight.current) replace(null)
       return
     }
@@ -101,7 +100,6 @@ export function useApplicationDraft(url: string) {
         language: snapshot.body.language, origin: 'user',
         stale_inputs: previous.stale_inputs || Boolean(snapshot.held?.stale_inputs),
       }
-      // A user can keep typing during the PUT. Acknowledge only the sent snapshot.
       replace({
         ...current, saved,
         dismissed: current.dismissed.filter(id => !snapshot.dismissed.includes(id)),

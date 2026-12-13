@@ -1,4 +1,3 @@
-"""Exercise autonomous actions against a fictional website, without contacting employers."""
 import os
 from pathlib import Path
 import shutil

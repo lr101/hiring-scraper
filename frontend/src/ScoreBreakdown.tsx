@@ -1,6 +1,5 @@
 import type { ProfileMatch, ScoreContribution } from './JobEvidence'
 
-// Two decimals, as stored: the rows then add up exactly to the points total.
 const points = new Intl.NumberFormat('en', { maximumFractionDigits: 2 })
 const signedFormat = new Intl.NumberFormat('en', { maximumFractionDigits: 2, signDisplay: 'exceptZero' })
 const signed = { format: (value: number) => signedFormat.format(value).replace('-', '\u2212') }
@@ -47,7 +46,6 @@ function StatusIcon({ strength }: { strength: Strength }) {
   </svg>
 }
 
-/** Earned against possible points per component, on one shared scale. */
 function PointsTable({ rows, scale }: { rows: ScoreContribution[]; scale: number }) {
   return <table className="score-points">
     <caption className="visually-hidden">Points per part of the match</caption>
@@ -78,9 +76,7 @@ function PointsTable({ rows, scale }: { rows: ScoreContribution[]; scale: number
   </table>
 }
 
-/** Items the CV shows, out of all items: the same numbers wherever they appear. */
 function checklistCount(items: ChecklistItem[], total?: number | null, supported?: number | null) {
-  // Long postings are stored with a shortened item list; the counts come from the full score.
   const complete = total == null || total <= items.length
   return complete
     ? { complete, shown: items.filter(item => item.strength !== 'none').length, count: items.length }
@@ -123,7 +119,6 @@ function requirementItems(match: ProfileMatch, modality: 'must' | 'nice'): Check
     .map(row => ({ text: row.job_quote || row.requirement, strength: row.strength!, quote: row.evidence_quote, source: row.evidence_source }))
 }
 
-/** The posting's duties and requirements, each marked against the CV. */
 export function FitChecklists({ match }: { match: ProfileMatch }) {
   const parts = (match.explanation ?? []).filter(isComponent)
   const part = (signal: string) => parts.find(row => row.signal === signal)
@@ -145,7 +140,6 @@ export function FitChecklists({ match }: { match: ProfileMatch }) {
   </div>
 }
 
-/** Supported and total items per scored part, for a one-line summary. */
 export function fitCounts(match: ProfileMatch) {
   const parts = (match.explanation ?? []).filter(isComponent)
   const groups: [string, ChecklistItem[]][] = [

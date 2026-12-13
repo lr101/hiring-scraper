@@ -1,4 +1,3 @@
-"""Foreign-only postings are recognised only from positive evidence of a workplace abroad."""
 import unittest
 from types import SimpleNamespace
 
@@ -31,7 +30,6 @@ class WorkplaceOutsideCountryTests(unittest.TestCase):
                 self.assertTrue(workplace_outside_country(job(label), 'DE'))
 
     def test_us_states_and_ambiguous_abbreviations_do_not_false_positive_as_countries(self):
-        # US states must resolve to US rather than CA (Canada), IN (India), or DE (Germany).
         self.assertEqual(location_text_countries('San Francisco, CA'), {'US'})
         self.assertEqual(location_text_countries('Los Angeles, CA 90001'), {'US'})
         self.assertEqual(location_text_countries('Indianapolis, IN'), {'US'})
@@ -39,13 +37,11 @@ class WorkplaceOutsideCountryTests(unittest.TestCase):
         self.assertEqual(location_text_countries('Wilmington, DE'), {'US'})
         self.assertTrue(workplace_outside_country(job('Wilmington, DE'), 'DE'))
         self.assertTrue(workplace_outside_country(job('Newark, DE, USA'), 'DE'))
-        # Ambiguous English/IT words must not trigger IT/IN/AT/NO country codes.
         for label in ('IT Manager, Berlin', 'IT-Standort, Berlin', 'Office (in Berlin)',
                       'Work IN Berlin', 'No location', 'Working AT HQ'):
             with self.subTest(label=label):
                 self.assertEqual(location_text_countries(label), set())
                 self.assertFalse(workplace_outside_country(job(label), 'DE'))
-        # Real country codes in delimiter slots still match.
         self.assertEqual(location_text_countries('Milan, IT'), {'IT'})
         self.assertEqual(location_text_countries('Vienna, AT'), {'AT'})
         self.assertEqual(location_text_countries('Oslo, NO'), {'NO'})

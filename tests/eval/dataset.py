@@ -1,4 +1,3 @@
-"""Shared loader for evaluation datasets (profiles/, jobs/, labels.json)."""
 from __future__ import annotations
 
 import json
@@ -16,17 +15,14 @@ def _load_dir(directory: Path) -> dict[str, dict]:
 
 
 def load_profiles(profiles_dir: Path) -> dict[str, dict]:
-    """Load candidate profiles keyed by profile_id."""
     return _load_dir(profiles_dir)
 
 
 def load_jobs(jobs_dir: Path) -> dict[str, dict]:
-    """Load job postings keyed by job_id."""
     return _load_dir(jobs_dir)
 
 
 def load_labels(labels_path: Path) -> list[dict]:
-    """Load ground-truth case labels from labels.json."""
     rows = json.loads(labels_path.read_text(encoding="utf-8"))
     if not isinstance(rows, list):
         raise ValueError(f"{labels_path} must contain a JSON list")
@@ -40,11 +36,6 @@ def load_cases(
     jobs_dir: Path,
     labels_path: Path,
 ) -> list[dict]:
-    """Return evaluation cases compatible with ``tests.eval.run``.
-
-    Each case holds id, profile_id, profile, job_id, job, grade, should_hide, rationale,
-    tags, lang, split, pair_id (the job's translation-pair id, or None) and a nested ``label`` dict.
-    """
     if split not in VALID_SPLITS:
         raise ValueError(f"Invalid split {split!r}; expected 'all', 'dev', or 'heldout'")
     profiles = load_profiles(profiles_dir)

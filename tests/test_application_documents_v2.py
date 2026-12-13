@@ -1,4 +1,3 @@
-"""PostgreSQL checks for versioned application documents, the v2 queue and the render lane."""
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -49,8 +48,6 @@ class ApplicationDocumentsV2Tests(unittest.TestCase):
             return documents.save_version(session, 1, 2, 'letter', letter(**changes),
                                           expected_version=expected, origin=origin)
 
-    # --- storage ---------------------------------------------------------------
-
     def test_compare_and_set_versions_conflict_and_prune_to_twenty(self):
         self.assertEqual(self.save(0), 1)
         with self.assertRaises(documents.VersionConflict):
@@ -61,7 +58,7 @@ class ApplicationDocumentsV2Tests(unittest.TestCase):
             versions = [row['version'] for row in documents.list_versions(session, 1, 2, 'letter')]
         self.assertEqual(versions, list(range(25, 5, -1)))
         with self.assertRaises(documents.VersionConflict):
-            self.save(3)  # pruned and stale: the max check still rejects it
+            self.save(3)
 
     def test_revert_copies_an_old_version_and_job_deletion_cascades(self):
         self.save(0, paragraph='First draft.')
@@ -234,8 +231,6 @@ class ApplicationDocumentsV2Tests(unittest.TestCase):
         with self.sessions() as session:
             self.assertEqual(documents.latest(session, 1, 2, 'letter').version, 1)
 
-    # --- queue -----------------------------------------------------------------
-
     def test_one_active_task_per_job_and_retry_waits_for_next_attempt(self):
         task = queue.enqueue_task(1, 2, 'prepare', {'job_id': 2, 'language': 'en'})
         self.assertEqual(queue.enqueue_task(1, 2, 'prepare', {'job_id': 2, 'language': 'en'})['id'], task['id'])
@@ -249,7 +244,7 @@ class ApplicationDocumentsV2Tests(unittest.TestCase):
         with self.sessions() as session:
             record = queue.status(session, 1, 2)
             self.assertEqual((record['state'], record['stage'], record['attempts']), ('running', 'retry_wait', 1))
-        self.assertFalse(queue.process_once(busy))  # not claimable before next_attempt_at
+        self.assertFalse(queue.process_once(busy))
         for attempt in (2, 3):
             with self.sessions.begin() as session:
                 session.get(ApplicationPreparationTask, (1, 2)).next_attempt_at = utcnow() - timedelta(seconds=1)
@@ -301,7 +296,7 @@ class ApplicationDocumentsV2Tests(unittest.TestCase):
         with patch.object(documents, '_fresh_digest', return_value='digest'):
             documents._publish_stage(1, 2, progress, 'digest', {'language': 'en'}, 'draft', None,
                                      [('letter', letter(paragraph='AI one.'), [])])
-            self.save(2, paragraph='User edit.')  # the user saves while the review stage runs
+            self.save(2, paragraph='User edit.')
             documents._publish_stage(1, 2, progress, 'digest', {'language': 'en'}, 'review', None,
                                      [('letter', letter(paragraph='AI reviewed.'), [])])
         with self.sessions() as session:
@@ -310,8 +305,6 @@ class ApplicationDocumentsV2Tests(unittest.TestCase):
         self.assertEqual((current.version, current.origin), (3, 'user'))
         self.assertEqual(record['published'], {'letter': 2})
         self.assertEqual(record['held']['letter']['body']['paragraphs'][0]['text'], 'AI reviewed.')
-
-    # --- render lane -------------------------------------------------------------
 
     def test_removing_portrait_purges_cached_cv_and_fences_a_claimed_render(self):
         from hiring_scraper.documents.import_tex import import_marked_tex

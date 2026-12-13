@@ -40,7 +40,6 @@ export async function getTodaysFocus(api: string, profileId: number): Promise<To
   return data
 }
 
-/** Ready documents go straight to review; everything else opens the role. */
 export function focusHref(item: FocusItem, profileId: number): string {
   const query = new URLSearchParams({ profile_id: String(profileId) })
   if (item.documents_ready) return `/jobs/${item.job_id}/apply?${query}`

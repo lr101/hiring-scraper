@@ -1,17 +1,3 @@
-"""Auto-apply core: settings, sheet import, eligibility, documents, email sending and reminders.
-
-Hard rules (see docs/auto-apply.md):
-
-* Never send the same application twice. A per-job send receipt and ``send_attempted`` are
-  committed under the authorise advisory lock before SMTP ``DATA``; an error once ``DATA`` has
-  started marks the row ``uncertain`` for the applicant to resolve. Receipts have no profile key and
-  cleanup keeps receipted jobs, so they survive profile deletion and pruning.
-* Never apply where the applicant is already active (Journey, sheet, active company block), and
-  never auto-apply at or above ``manual_score``.
-* Nothing reaches an employer unless ``enabled``, ``mode = 'live'`` and ``RADIUS_AUTO_APPLY_LIVE=1``.
-* Website automation needs a separate opt-in. Email and website attempts share a daily cap of 25.
-* Sheet notes are dropped by the parser and never stored, logged or returned.
-"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -98,7 +84,7 @@ from hiring_scraper.auto_apply_sheet import (
 LOG = logging.getLogger(__name__)
 
 LOCK_NAMESPACE = 85793011
-AUTHORISE_LOCK_KEY = 12  # also taken by Journey writes (journey.set_job_application)
+AUTHORISE_LOCK_KEY = 12
 SHEET_LOCK_KEY = 13
 
 SENDING_LEASE = timedelta(minutes=45)
@@ -133,7 +119,6 @@ IN_FLIGHT_STATES = ('queued', 'preparing', 'awaiting_approval', 'ready', 'sendin
 ALL_LEDGER_STATES = ('queued', 'preparing', 'awaiting_approval', 'ready', 'sending', 'sent',
                      'dry_run_done', 'needs_manual', 'failed', 'skipped', 'uncertain')
 TERMINAL_STAGES = frozenset({'rejected', 'closed', 'not_interested'})
-# Blocks that clear by themselves: the row waits instead of being skipped.
 TRANSIENT_REASONS = frozenset({
     'daily_limit_reached', 'sheet_stale', 'smtp_not_configured', 'profile_match_stale', 'job_match_dirty',
     'company_active_radius', 'company_active_sheet', 'company_active_ledger', 'company_cooldown',
@@ -145,11 +130,8 @@ SMTP_ERROR_CATEGORIES = frozenset({
 
 
 def acquire_authorise_lock(session: Session) -> None:
-    """The advisory lock serialising send authorisation, Journey writes, sheet publish and the inbox."""
     session.execute(text('SELECT pg_advisory_xact_lock(:ns, :key)'), {'ns': LOCK_NAMESPACE, 'key': AUTHORISE_LOCK_KEY})
 
-
-# --- Environment: live gate, SMTP and the applicant's own addresses ------------------
 
 def live_mode_allowed() -> bool:
     return (os.environ.get('RADIUS_AUTO_APPLY_LIVE') or '').strip() == '1'
@@ -171,7 +153,6 @@ _IGNORED_LOCAL_PREFIXES = (
 
 
 def clean_address(value: Any) -> str | None:
-    """A syntactically valid ``local@domain`` address (RFC 5322 atext local part), else None."""
     if not isinstance(value, str):
         return None
     address = value.strip()
@@ -188,7 +169,6 @@ def clean_address(value: Any) -> str | None:
 
 
 def _employer_address(value: Any) -> str | None:
-    """An address a job may name for applications (no placeholder, privacy or no-reply mailboxes)."""
     address = clean_address(value)
     if address is None:
         return None
@@ -222,7 +202,6 @@ def _read_secret(direct_key: str, file_key: str) -> str | None:
 
 
 def smtp_config() -> SmtpConfig | None:
-    """SMTP settings from the environment only (never stored, logged or returned)."""
     host = (os.environ.get('RADIUS_APPLY_SMTP_HOST') or '').strip()
     from_address = clean_address(os.environ.get('RADIUS_APPLY_FROM'))
     if not host or not from_address:
@@ -243,7 +222,6 @@ def smtp_status() -> dict[str, Any]:
 
 
 def sent_copy_status() -> dict[str, Any]:
-    """API-safe status for copying sent application emails to the IMAP Sent folder."""
     from hiring_scraper.auto_apply_inbox import sent_imap_config
 
     cfg = sent_imap_config()
@@ -254,7 +232,6 @@ def sent_copy_status() -> dict[str, Any]:
 
 
 def own_addresses(session: Session | None = None) -> frozenset[str]:
-    """The applicant's own addresses (casefolded): RADIUS_APPLY_FROM, the aliases and the profile email."""
     found = {(os.environ.get('RADIUS_APPLY_FROM') or '').strip().casefold()}
     found.update(alias.strip().casefold() for alias in (os.environ.get('RADIUS_APPLY_ADDRESS_ALIASES') or '').split(','))
     if session is not None:
@@ -268,7 +245,6 @@ def own_addresses(session: Session | None = None) -> frozenset[str]:
 
 
 def notify_to_address(session: Session | None = None, *, log: bool = False) -> str | None:
-    """``RADIUS_AUTO_APPLY_NOTIFY_TO`` when it is valid and one of the applicant's own addresses."""
     raw = os.environ.get('RADIUS_AUTO_APPLY_NOTIFY_TO')
     if not raw or not raw.strip():
         return None
@@ -285,7 +261,6 @@ def notify_to_address(session: Session | None = None, *, log: bool = False) -> s
 
 
 def notify_status(session: Session) -> dict[str, Any]:
-    """API-safe digest status: booleans and timestamp only, never an address."""
     raw = (os.environ.get('RADIUS_AUTO_APPLY_NOTIFY_TO') or '').strip()
     owned = notify_to_address(session) is not None
     settings = session.get(AutoApplySettings, 1)
@@ -297,8 +272,6 @@ def notify_status(session: Session) -> dict[str, Any]:
         'last_sent_at': last_sent,
     }
 
-
-# --- Settings -----------------------------------------------------------------------
 
 def get_or_create_settings(session: Session, *, for_update: bool = False) -> AutoApplySettings:
     stmt = select(AutoApplySettings).where(AutoApplySettings.id == 1)
@@ -348,7 +321,6 @@ def circuit_breaker_status_json(row: AutoApplySettings | None) -> dict[str, Any]
 
 
 def evaluate_circuit_breaker(session: Session) -> str | None:
-    """Pause future live sends after consecutive bounces or uncertain outcomes; caller holds authorise lock."""
     settings = get_or_create_settings(session, for_update=True)
     if settings.paused_at is not None:
         return settings.pause_reason
@@ -386,7 +358,6 @@ def evaluate_circuit_breaker(session: Session) -> str | None:
 
 
 def resume_auto_apply(session: Session) -> AutoApplySettings:
-    """Clear an active circuit-breaker pause and reset the streak window."""
     acquire_authorise_lock(session)
     settings = get_or_create_settings(session, for_update=True)
     now = utcnow()
@@ -411,7 +382,6 @@ def sheet_status_json(row: AutoApplySettings | None) -> dict[str, Any]:
 
 
 def sheet_is_stale(settings: AutoApplySettings, now: datetime | None = None) -> bool:
-    """With a sheet configured: never imported, last attempt failed, or older than max(2x interval, 6 h)."""
     if not settings.sheet_url:
         return False
     imported = settings.sheet_last_import_at
@@ -424,7 +394,6 @@ def sheet_is_stale(settings: AutoApplySettings, now: datetime | None = None) -> 
 
 
 def live_sends_today(session: Session, profile_id: int, *, ignore_ledger_id: int | None = None) -> int:
-    """Live email and website attempts since UTC midnight, including uncertain sends."""
     day_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     stmt = select(func.count()).select_from(AutoApplication).where(
         AutoApplication.profile_id == profile_id,
@@ -454,8 +423,6 @@ def ledger_counts(session: Session, profile_id: int | None, settings: AutoApplyS
 def append_log(row: AutoApplication, kind: str, message: str) -> None:
     row.log = [*(row.log or []), {'at': utcnow().isoformat(), 'kind': kind, 'text': str(message)[:500]}][-MAX_LOG_ENTRIES:]
 
-
-# --- Channel and company -----------------------------------------------------------
 
 def job_company_name(job: Job) -> str | None:
     feed_company = job.feed.company if job.feed is not None else None
@@ -497,18 +464,12 @@ _NEGATION_RE = re.compile(
     re.I,
 )
 _CONTACT_SPLIT_RE = re.compile(r'\b(?:fragen|r(?:ü|ue)ckfragen|ansprechpartner(?:in)?|kontakt|questions?|contact)\b', re.I)
-# Dots in addresses, URLs, host names and numbers never end a clause.
 _CLAUSE_MASK_RE = re.compile(
     _EMAIL_RE.pattern + r'|\bhttps?://\S+|\bwww\.\S+|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b|\d[.,]\d', re.I,
 )
 
 
 def _address_ambiguous(description: str, start: int, end: int, address: str) -> bool:
-    """An address glued to surrounding text, or without a known registrable domain, is never guessed.
-
-    ``jobs@acme.de.Send your CV`` matches as ``jobs@acme.de.Send``: an unknown or title-case top-level
-    label after lower-case labels means the next sentence was glued on.
-    """
     before = description[start - 1] if start > 0 else ''
     after = description[end:end + 2]
     domain = address.rsplit('@', 1)[1]
@@ -523,7 +484,6 @@ def _address_ambiguous(description: str, start: int, end: int, address: str) -> 
 
 
 def _clause(description: str, start: int, end: int) -> str:
-    """The clause around ``description[start:end]``: same line, between sentence punctuation or contact words."""
     line_start = description.rfind('\n', 0, start) + 1
     line_end = description.find('\n', end)
     line = description[line_start:line_end if line_end != -1 else len(description)]
@@ -550,10 +510,6 @@ def _clause_allows(clause: str) -> bool:
 
 
 def application_emails(job: Job) -> list[str]:
-    """Addresses the posting asks applications to be sent to (intent wording in the same, non-negated clause).
-
-    Any ambiguous address in the description means no email channel at all.
-    """
     description = job.description or ''
     found = [(m.start(), m.end(), m.group(0)) for m in _EMAIL_RE.finditer(description)]
     if any(_address_ambiguous(description, start, end, address) for start, end, address in found):
@@ -565,7 +521,6 @@ def application_emails(job: Job) -> list[str]:
             accepted.setdefault(candidate.casefold(), candidate)
     meta_email = _employer_address((job.raw_metadata or {}).get('application_email'))
     if meta_email and meta_email.casefold() not in accepted:
-        # Metadata counts only with the same evidence in the description.
         return list(accepted.values()) if accepted else []
     return list(accepted.values())
 
@@ -617,7 +572,6 @@ def fallback_application_email(
     browser_texts: list[str] | tuple[str, ...] = (),
     own: frozenset[str] = frozenset(),
 ) -> str | None:
-    """Resolve an unambiguous employer email to fall back to when a web form did not complete."""
     explicit = [addr for addr in application_emails(job) if addr.casefold() not in own]
     if len(explicit) == 1:
         return explicit[0]
@@ -656,7 +610,6 @@ class ChannelResolution(NamedTuple):
 
 
 def resolve_channel(job: Job, settings: AutoApplySettings, smtp_configured: bool) -> ChannelResolution:
-    """One resolver for planning, preparing and the send re-checks."""
     allowed = set(settings.channels or ())
     apply_url = (job.raw_metadata or {}).get('apply_url') or job.url
     if is_linkedin_url(job.url) or is_linkedin_url(apply_url):
@@ -675,7 +628,6 @@ def resolve_channel(job: Job, settings: AutoApplySettings, smtp_configured: bool
 
 
 def vacancy_scope(session: Session, job: Job) -> tuple[str, set[int], set[str]]:
-    """(canonical vacancy key, job ids of the vacancy group, every vacancy key the group may be stored under)."""
     group_ids: set[int] = set()
     group_id = job.vacancy_group_id or session.scalar(
         select(JobVacancyGroup.vacancy_group_id).where(JobVacancyGroup.job_id == job.id))
@@ -707,8 +659,6 @@ def _group_job_ids(session: Session, job_id: int) -> set[int]:
     return {int(job_id), *session.scalars(
         select(JobVacancyGroup.job_id).where(JobVacancyGroup.vacancy_group_id == group_id)).all()}
 
-
-# --- Eligibility (one function for planning, preparing and both send re-checks) ----------
 
 @dataclass(frozen=True)
 class Eligibility:
@@ -783,7 +733,6 @@ def _journey_app_company_block(
     *,
     include_drafts: bool = True,
 ) -> _CompanyBlock | None:
-    """Return a company block for a different-job Journey row, or None once the 15-day cooldown passes."""
     title = app.job.title if app.job is not None else None
     active_statuses = ACTIVE_ENGAGEMENT_RADIUS_STATUSES if include_drafts else ('interview', 'accepted')
     if app.status in active_statuses:
@@ -811,7 +760,6 @@ def _sheet_row_company_block(
     *,
     include_planned: bool = True,
 ) -> _CompanyBlock | None:
-    """Return a company block for a sheet row, allowing a different job 15 days after applying."""
     active_statuses = ACTIVE_ENGAGEMENT_SHEET_STATUSES if include_planned else ('interview', 'accepted')
     if row.status in active_statuses:
         return _CompanyBlock('company_active_sheet', 'sheet', recent_job_id=row.matched_job_id, recent_job_title=row.title)
@@ -843,7 +791,6 @@ def _ledger_row_company_block(
     *,
     include_in_flight: bool = True,
 ) -> _CompanyBlock | None:
-    """Return a company block for a ledger row, allowing a different job 15 days after sending."""
     title = row.job.title if row.job is not None else None
     if row.state in IN_FLIGHT_STATES:
         if include_in_flight and (row.mode == 'live' or row.mode == mode):
@@ -878,7 +825,6 @@ def _ledger_row_company_block(
 
 
 def _applied_timestamps_for_jobs(session: Session, profile_id: int, job_ids: set[int]) -> dict[int, datetime]:
-    """Latest 'applied' momentum timestamp for each job_id (matching across vacancy groups)."""
     if not job_ids:
         return {}
     group_rows = session.execute(
@@ -932,7 +878,6 @@ def _applied_timestamps_for_jobs(session: Session, profile_id: int, job_ids: set
 
 def _ledger_row_blocks_company(session: Session, profile_id: int, row: AutoApplication, *,
                                now: datetime | None = None) -> bool:
-    """Backward-compatible wrapper around ``_ledger_row_company_block`` for live ledger rows."""
     return _ledger_row_company_block(row, 'live', now or utcnow()) is not None
 
 
@@ -953,7 +898,6 @@ _GENERIC_APPLY_SEGMENTS = frozenset({'apply', 'bewerben', 'bewerbung', 'applicat
 
 
 def _dedicated_vacancy_url(url: str | None) -> str | None:
-    """Normalized host/path/query/fragment for a dedicated posting page, ignoring generic hubs."""
     canon = canonical_vacancy_url(url)
     if not canon:
         return None
@@ -977,7 +921,6 @@ def _job_dedicated_urls(job: Job) -> set[str]:
 
 
 def _digest_role_keys(job: Job) -> set[str]:
-    """Role identity keys for deduplicating digest entries across feeds and vacancy groups."""
     keys = {f'url:{url}' for url in _job_dedicated_urls(job)}
     title_key = normalize_title(job.title)
     if title_key:
@@ -987,7 +930,6 @@ def _digest_role_keys(job: Job) -> set[str]:
 
 
 def _same_role_as_job(other_job: Job, c_keys: tuple[str, ...], title_key: str, job_urls: set[str]) -> bool:
-    """True when ``other_job`` is the same role by dedicated URL or normalized company + title."""
     if job_urls and (_job_dedicated_urls(other_job) & job_urls):
         return True
     if not c_keys or not title_key:
@@ -999,7 +941,6 @@ def _same_role_as_job(other_job: Job, c_keys: tuple[str, ...], title_key: str, j
 
 
 def _ledger_row_blocks_vacancy(mode: str):
-    """Existing ledger row predicate that blocks planning, preparing, or sending in ``mode``."""
     reconsiderable = and_(
         AutoApplication.state == 'skipped',
         AutoApplication.send_attempted.is_(False),
@@ -1027,7 +968,6 @@ def _find_company_block(
     include_drafts: bool = True,
     now: datetime | None = None,
 ) -> _CompanyBlock | None:
-    """Find the strongest active engagement or 15-day cooldown block for another job at the same company."""
     key_set = set(c_keys)
     if not key_set and employer_company_id is None:
         return None
@@ -1211,7 +1151,6 @@ def company_application_limit(
     *,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
-    """Check whether applying to ``job`` violates the same-job or 15-day same-company rule."""
     now = _as_utc(now or utcnow())
     _, job_ids, all_keys = vacancy_scope(session, job)
     company_name = job_company_name(job)
@@ -1320,7 +1259,6 @@ def company_application_limit(
 
 
 def _match_requires_verification(explanation: dict[str, Any]) -> bool:
-    """True when language or work-authorization gates need manual verification."""
     if explanation.get('language_review'):
         return True
     for condition in explanation.get('prerequisite_conditions') or ():
@@ -1340,7 +1278,6 @@ def check_eligibility(
     mode: str,
     own_row: AutoApplication | None = None,
 ) -> Eligibility:
-    """Every rule a job must pass. ``own_row`` is the ledger row being re-checked (its receipts are its own)."""
     if not job.is_active:
         return Eligibility(False, 'job_inactive')
     if expiry(job)['expired']:
@@ -1475,13 +1412,10 @@ def check_eligibility(
     return Eligibility(True, None, resolved.channel, resolved.target, vacancy_key, c_keys, score)
 
 
-# --- Sheet import -------------------------------------------------------------------
-
 _SHEET_TO_RADIUS_STAGE = {
     'planned': 'open', 'applied': 'waiting_for_reply', 'interview': 'interview',
     'accepted': 'accepted', 'rejected': 'rejected', 'closed': 'closed',
 }
-# Sheet sync never lowers a stage set in Radius or by the inbox.
 STAGE_RANK = {'new': 0, 'open': 1, 'in_gots_hand': 1, 'waiting_for_reply': 2, 'automated_application': 2,
               'interview': 3, 'accepted': 4}
 _SHEET_IMPORT_INFLIGHT = threading.Lock()
@@ -1497,7 +1431,6 @@ def sheet_allowed_source_stages(target_stage: str) -> tuple[str, ...]:
 
 def record_momentum_once_returning_id(session: Session, profile_id: int, job: Job, event_type: str, *,
                                       occurred_at: datetime, is_legacy: bool = False) -> int | None:
-    """Insert a momentum event once per vacancy; return its id, or None when one already existed."""
     if session.scalar(select(ApplicationMomentumEvent.id).where(
         ApplicationMomentumEvent.profile_id == profile_id,
         ApplicationMomentumEvent.job_id.in_(sorted(_group_job_ids(session, job.id))),
@@ -1513,7 +1446,6 @@ def record_momentum_once_returning_id(session: Session, profile_id: int, job: Jo
 
 def _record_sheet_momentum_once(session: Session, profile_id: int, row: SheetRow, job: Job | None,
                                 event_type: str, *, occurred_at: datetime, is_legacy: bool) -> None:
-    """Once per sheet row key, whether the row is matched to a Radius job now or later."""
     existing = session.scalar(select(ApplicationMomentumEvent).where(
         ApplicationMomentumEvent.profile_id == profile_id,
         ApplicationMomentumEvent.event_type == event_type,
@@ -1545,7 +1477,7 @@ def sync_sheet_row_momentum(session: Session, profile: UserProfile, row: SheetRo
     elif job is not None:
         occurred_at, is_legacy = now, True
     else:
-        return  # an unmatched row without a date does not count
+        return
     events = []
     if row.status in ('applied', 'interview', 'rejected', 'accepted'):
         events.append('applied')
@@ -1558,11 +1490,6 @@ def sync_sheet_row_momentum(session: Session, profile: UserProfile, row: SheetRo
 
 def _upsert_job_application(session: Session, profile_id: int, job_id: int, stage: str, now: datetime,
                             allowed_from: tuple[str, ...] | None = None) -> None:
-    """Upsert an auto-created Journey row; never overwrite an explicit decision.
-
-    An explicit decision is ``auto_created = false``, ``previous_status`` set, or a status other than
-    ``new``. With ``allowed_from`` (sheet sync), auto-created rows may also advance from those stages.
-    """
     stmt = dialect_insert(session)(JobApplication).values(
         profile_id=profile_id, job_id=job_id, status=stage, previous_status=None, auto_created=True,
         created_at=now, updated_at=now,
@@ -1603,29 +1530,23 @@ def sync_matched_job_from_sheet(session: Session, profile: UserProfile, job: Job
 
 
 def _match_sheet_rows(session_factory, rows: list[SheetRow], batch_size: int) -> dict[str, int | None]:
-    """Look up indexed URL/title candidates outside the publication locks."""
     from hiring_scraper.app.sheet_matching import match_rows
     return match_rows(session_factory, rows, batch_size)
 
 
 def _record_sheet_failure(factory, target_url: str, start_generation: int, message: str) -> None:
-    """Record a failed import only if the URL and generation are still the ones this import started with."""
     try:
         with factory.begin() as session:
             settings = get_or_create_settings(session, for_update=True)
             if settings.sheet_url == target_url and int(settings.sheet_generation or 0) == start_generation:
                 settings.sheet_last_attempt_at = settings.updated_at = utcnow()
                 settings.sheet_last_error = message
-    except Exception:  # noqa: BLE001
+    except Exception:
         LOG.warning('Could not record the sheet import failure')
 
 
 def import_sheet_now(*, session_factory=None, sheet_url: str | None = None, fetch_fn=None,
                      match_batch_size: int = SHEET_MATCH_BATCH_SIZE) -> dict[str, Any]:
-    """Fetch and match without locks, then publish in one short transaction.
-
-    A failure keeps the last good rows. A fetch that started before a newer publish is discarded.
-    """
     factory = session_factory or SessionLocal
     if not _SHEET_IMPORT_INFLIGHT.acquire(blocking=False):
         return {'imported': 0, 'matched': 0, 'coalesced': True, 'message': 'import already running'}
@@ -1638,7 +1559,7 @@ def import_sheet_now(*, session_factory=None, sheet_url: str | None = None, fetc
                                  int(session.scalar(select(func.count()).select_from(ExternalApplication)) or 0))
         if not target_url:
             raise ValueError('No Google Sheet URL is configured.')
-        sheet_csv_url(target_url)  # validate before any network call
+        sheet_csv_url(target_url)
         try:
             rows = parse_sheet_csv((fetch_fn or fetch_sheet_csv)(target_url))
             if not rows and previous_count > 3:
@@ -1695,7 +1616,7 @@ def import_sheet_now(*, session_factory=None, sheet_url: str | None = None, fetc
                 settings.sheet_last_error = None
                 settings.sheet_row_count = len(rows)
                 payload = sheet_status_json(settings)
-        except Exception as error:  # noqa: BLE001 - keep the last good rows, record the failure
+        except Exception as error:
             message = f'{type(error).__name__}: {str(error)[:400]}'
             _record_sheet_failure(factory, target_url, start_generation, message)
             raise RuntimeError(message) from error
@@ -1705,10 +1626,7 @@ def import_sheet_now(*, session_factory=None, sheet_url: str | None = None, fetc
         _SHEET_IMPORT_INFLIGHT.release()
 
 
-# --- Journey on send, retries ---------------------------------------------------------
-
 def mark_job_applied_on_sent(session: Session, profile_id: int, job_id: int | None, now: datetime) -> None:
-    """Journey stage ``automated_application`` (only over an untouched row) plus one applied momentum event."""
     job = session.get(Job, job_id) if job_id is not None else None
     if job is None:
         return
@@ -1718,7 +1636,6 @@ def mark_job_applied_on_sent(session: Session, profile_id: int, job_id: int | No
 
 
 def _reset_notification(row: AutoApplication) -> None:
-    """Clear previous notification markers so a new reportable outcome appears in the next batch."""
     row.notified_at = None
     row.notify_skipped = False
     row.notify_attempts = 0
@@ -1727,7 +1644,6 @@ def _reset_notification(row: AutoApplication) -> None:
 
 
 def record_transient_failure(row: AutoApplication, reason: str, *, fallback_state: str) -> None:
-    """Retry after 10 min, 1 h, 6 h; ``failed`` after three attempts."""
     now = utcnow()
     row.attempts = int(row.attempts or 0) + 1
     row.reason = reason[:500]
@@ -1759,8 +1675,6 @@ def _skip(row: AutoApplication, reason: str, now: datetime) -> str:
     return 'skipped'
 
 
-# --- Documents ------------------------------------------------------------------------
-
 _BLOCKING_FINDING_CODES = frozenset({
     'extra_page',
     'cv_page_limit',
@@ -1778,7 +1692,7 @@ def _documents_fresh_digest(session: Session, profile_id: int, job_id: int, lang
         from hiring_scraper.app.application_pipeline import PreparationInput, input_digest
         fields, _ = documents.snapshot_inputs(session, profile_id, job_id, language)
         return input_digest(PreparationInput(**fields))
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -1788,7 +1702,6 @@ def _render_id(render: Any) -> str:
 
 
 def _pinned_document_meta(meta: Any) -> dict[str, Any] | None:
-    """Extract only the pinned document identity fields (ignoring snapshot/audit/approval metadata)."""
     if not isinstance(meta, dict):
         return None
     if not isinstance(meta.get('language'), str) or not isinstance(meta.get('input_digest'), str):
@@ -1823,12 +1736,10 @@ def _task_matches_prepare(task: dict[str, Any] | None, language: str) -> bool:
 
 
 def _task_is_incomplete_prepare(task: dict[str, Any] | None, language: str) -> bool:
-    """True when the latest prepare task for this language did not finish its full pipeline (incl. review)."""
     return _task_matches_prepare(task, language) and task.get('state') in ('failed', 'partial', 'cancelled')
 
 
 def _task_used_fallback(task: dict[str, Any] | None, language: str, digest: str | None) -> bool:
-    """True when the completed prepare task for this digest published a fallback draft."""
     if not _task_matches_prepare(task, language) or task.get('state') != 'completed' or not digest:
         return False
     result = task.get('result') if isinstance(task.get('result'), dict) else {}
@@ -1892,12 +1803,6 @@ def verified_documents(
     allow_user_origin: bool = False,
     allow_editorial_findings: bool = False,
 ) -> dict[str, Any] | None:
-    """Metadata of the current CV and letter with verified PDF renders, or None.
-
-    Unattended auto-apply requires AI-origin reviewed documents passing strict PDF and finding checks.
-    Explicit human approval may allow user-edited documents and acknowledged editorial findings,
-    while still requiring fresh inputs, no active/incomplete prepare task, and ``export_verified`` PDFs.
-    """
     language = _language(profile, job)
     if language is None:
         return None
@@ -1932,10 +1837,6 @@ def verified_documents(
 
 
 def advance_documents(session: Session, profile: UserProfile, job: Job, row: AutoApplication) -> dict | None:
-    """Move verified documents to ready, awaiting_approval, or form_ready.
-
-    Returns a preparation request to enqueue outside this transaction, or None.
-    """
     now = utcnow()
     language = _language(profile, job)
     variants = (profile.cv.variants or {}) if profile.cv is not None else {}
@@ -1957,9 +1858,6 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         append_log(row, 'system', manual_reason)
         return None
 
-    # Always inspect an active or failed preparation task before touching rendered documents:
-    # `prepare` publishes v1 CV/letter before running the `review` stage, so rendering or
-    # sending while the task is running or partial would bypass editorial & grounding review.
     task = application_preparation_queue.status(session, profile.id, job.id)
     if _task_is_active(task):
         row.state, row.updated_at = 'preparing', now
@@ -2004,15 +1902,13 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
     row.state, row.updated_at = 'preparing', now
     if (row.next_attempt_at is not None and row.next_attempt_at > now
             and (row.reason or '').startswith('PDF render failed for ')):
-        # Inspect completed PDFs above even during backoff, but do not spend
-        # another attempt or enqueue fresh work before the retry is due.
         return None
     digest = _documents_fresh_digest(session, profile.id, job.id, language)
     if not _task_is_incomplete_prepare(task, language) and all(
         _document_is_current(doc, language, digest, allow_user_origin=approval_required) for doc in latest.values()
     ):
         renders: dict[str, ApplicationDocumentRender] = {}
-        for kind, doc in latest.items():  # documents are current: make sure both PDFs render
+        for kind, doc in latest.items():
             template = documents.render_key(session, profile.id, kind, doc.body)
             render = documents.get_render(session, profile.id, job.id, kind, doc.version, template)
             if render is not None and application_pdf.export_verified(render.checks):
@@ -2034,7 +1930,6 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
             issues = _documents_quality_issues(latest, renders, task=task, language=language, digest=digest)
             if issues:
                 if approval_required:
-                    # Under approval mode, hold for explicit human review rather than ejecting from the queue.
                     row.documents = {
                         'language': language,
                         'input_digest': digest,
@@ -2053,7 +1948,6 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         return None
 
     if has_user_edits:
-        # Never overwrite hand-edited documents with an automatic AI prepare run.
         reason = 'Hand-edited documents are incomplete or stale; review and apply manually.'
         row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', reason, None, now
         _reset_notification(row)
@@ -2061,23 +1955,19 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         return None
 
     if not codex_runtime.status().get('enabled') or not codex_runtime.subscription_usage().get('allowed'):
-        row.next_attempt_at = now + timedelta(minutes=10)  # ChatGPT unavailable: wait without burning attempts
+        row.next_attempt_at = now + timedelta(minutes=10)
         return None
     append_log(row, 'system', f'Queueing automatic document preparation ({language}).')
     return {'profile_id': profile.id, 'job_id': job.id, 'language': language,
             'revisions': {kind: doc.revision for kind, doc in latest.items() if doc is not None}}
 
 
-# --- Email building and SMTP --------------------------------------------------------------
-
 def _header(value: Any, max_length: int | None = None) -> str:
-    """Whitespace and newlines collapsed (no header injection)."""
     collapsed = ' '.join(str(value or '').split())
     return collapsed[:max_length] if max_length else collapsed
 
 
 def _applicant_name(profile: UserProfile | None) -> str:
-    """Display name from profile application details, matching email composition."""
     if profile is None:
         return ''
     details = (profile.preferences or {}).get('application_details') or {}
@@ -2088,7 +1978,6 @@ def _applicant_name(profile: UserProfile | None) -> str:
 
 
 def attachment_filename(kind: str, language: str, applicant_name: str) -> str:
-    """Attachment filename used for a prepared CV or cover letter PDF."""
     if kind == 'cv':
         label = 'Lebenslauf' if language == 'de' else 'CV'
     else:
@@ -2115,14 +2004,12 @@ _POSTING_REF_RE = re.compile(
 
 
 def _email_posting_blocker(job: Job) -> str | None:
-    """Return a manual-review reason when the posting has an email instruction auto-apply cannot satisfy."""
     if _SINGLE_PDF_RE.search(job.description or ''):
         return 'Posting requests a single combined PDF; apply manually.'
     return None
 
 
 def _extract_posting_reference(description: str | None) -> str | None:
-    """Extract an unambiguous alphanumeric job reference code (unique match with at least one digit)."""
     found: dict[str, str] = {}
     for match in _POSTING_REF_RE.finditer(description or ''):
         code = match.group(1).strip('.,;:')
@@ -2134,7 +2021,6 @@ def _extract_posting_reference(description: str | None) -> str | None:
 def compose_application_email_content(*, job_title: str, language: str, letter_body: dict | None,
                                       applicant_name: str,
                                       job_description: str = '') -> tuple[str, str]:
-    """Deterministic (subject, plain-text body) shared by email sending and sent-application previews."""
     title = _header(job_title)
     clean_name = _header(applicant_name, 120)
     german = language == 'de'
@@ -2145,7 +2031,6 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
         ref_label = f'Kennziffer {ref_code}' if german else f'Ref. {ref_code}'
         ref_suffix = f' ({ref_label})'
     name_suffix = f' – {clean_name}' if clean_name and clean_name.casefold() not in title.casefold() else ''
-    # Reserve space for prefix, reference number, and applicant name before truncating the title.
     reserved = len(prefix) + len(ref_suffix) + len(name_suffix)
     title_budget = max(20, 200 - reserved)
     trimmed_title = title[:title_budget].rstrip()
@@ -2182,7 +2067,6 @@ def build_application_email(*, from_address: str, to_address: str, job_title: st
                             files: dict[str, tuple[str, bytes]], message_id: str,
                             sent_at: datetime | None = None,
                             job_description: str = '') -> EmailMessage:
-    """Plain-text application email with the CV and cover letter PDFs attached."""
     clean_from, clean_to, clean_id = _header(from_address), _header(to_address), _header(message_id)
     if not clean_from or not clean_to or not clean_id:
         raise ValueError('From, To and Message-ID must be set.')
@@ -2226,7 +2110,6 @@ MAX_EMAIL_EXTRA_ATTACHMENT_BYTES = 18 * 1024 * 1024
 
 
 def _default_profile_attachments(session: Session, profile_id: int) -> tuple[dict[str, tuple[str, bytes]], dict[str, str]]:
-    """Default profile PDF attachments (Arbeitszeugnisse, certificates, etc.) bounded for email/form delivery."""
     from hiring_scraper.app.profiles import ATTACHMENT_CATEGORY_NAMES
     rows = session.scalars(
         select(ProfileAttachment)
@@ -2249,7 +2132,6 @@ def _default_profile_attachments(session: Session, profile_id: int) -> tuple[dic
 
 
 def _email_snapshot(message: EmailMessage, filenames: dict[str, str]) -> dict[str, Any]:
-    """Snapshot of the sent/previewed email (never includes sender or SMTP env values)."""
     text_part = message.get_body(preferencelist=('plain',))
     body_text = text_part.get_content() if text_part is not None else ''
     return {
@@ -2295,7 +2177,6 @@ def _application_message(session: Session, row: AutoApplication, profile: UserPr
 
 
 def classify_smtp_error(error: BaseException) -> tuple[str, int | None]:
-    """A fixed category and the numeric SMTP code; server text is never kept."""
     code = getattr(error, 'smtp_code', None)
     code = code if isinstance(code, int) else None
     if isinstance(error, (smtplib.SMTPAuthenticationError, smtplib.SMTPNotSupportedError)):
@@ -2319,7 +2200,6 @@ def format_smtp_error(error: BaseException) -> str:
 
 
 def _smtp_connect(cfg: SmtpConfig):
-    """Connect (TLS), EHLO and one AUTH attempt (PLAIN, else LOGIN). Plain socket timeouts bound every step."""
     context = ssl.create_default_context()
     if cfg.port == 465:
         server = smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=SMTP_TIMEOUT_SECONDS, context=context)
@@ -2357,25 +2237,21 @@ def _smtp_close(server) -> None:
         return
     try:
         server.quit()
-    except Exception:  # noqa: BLE001
+    except Exception:
         try:
             server.close()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
 def _smtp_rset(server) -> None:
     try:
         server.rset()
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
 
-# --- Email channel ------------------------------------------------------------------------
-
 class _AbortBeforeData(Exception):
-    """The read-only re-check right before DATA failed; ``reason`` is a fixed code."""
-
     def __init__(self, reason: str):
         super().__init__(reason)
         self.reason = reason
@@ -2392,13 +2268,9 @@ def _load_job(session: Session, job_id: int | None) -> Job | None:
 
 def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApplySettings,
                        now: datetime) -> tuple[str | None, UserProfile | None, Job | None]:
-    """Gates, eligibility, reservation, approval and document freshness for a ready application.
-
-    Returns ``(outcome, profile, job)``; an outcome means the row must not be sent now.
-    """
     if row.mode == 'live':
         if not live_mode_allowed():
-            return 'noop', None, None  # gated off on this server: leave live rows untouched
+            return 'noop', None, None
         if not settings.enabled or settings.mode != 'live':
             row.next_attempt_at, row.updated_at = now + timedelta(minutes=5), now
             append_log(row, 'system', 'Deferred: auto-apply is off or in dry run.')
@@ -2460,7 +2332,6 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
 
 
 def _blocked_before_data(factory, ledger_id: int, claim_token: str) -> str | None:
-    """One read-only snapshot right before DATA: gates, our claim, and the full eligibility rules."""
     if not live_mode_allowed():
         return 'live_env_off'
     try:
@@ -2509,13 +2380,12 @@ def _blocked_before_data(factory, ledger_id: int, claim_token: str) -> str | Non
                 return None
             finally:
                 session.rollback()
-    except Exception:  # noqa: BLE001 - fail closed
+    except Exception:
         LOG.warning('Pre-DATA re-check failed for auto_application=%s', ledger_id)
         return 'recheck_failed'
 
 
 def _send_failed_before_data(factory, ledger_id: int, claim_token: str | None, error: BaseException) -> str:
-    """Nothing was transmitted: drop this attempt's receipts and put the row back to ``ready``."""
     with factory.begin() as session:
         acquire_authorise_lock(session)
         if claim_token:
@@ -2538,10 +2408,6 @@ def _send_failed_before_data(factory, ledger_id: int, claim_token: str | None, e
 
 def _save_sent_email_copy(factory, ledger_id: int, raw_message: bytes, *,
                           sent_at: datetime, imap_connect=None) -> str | None:
-    """Best-effort IMAP APPEND into the Sent folder after SMTP accepted the application email.
-
-    Runs outside any database lock and never changes the ``sent`` outcome if IMAP fails.
-    """
     from hiring_scraper.auto_apply_inbox import ImapPollError, append_sent_email, sent_imap_config
 
     cfg = sent_imap_config()
@@ -2553,7 +2419,7 @@ def _save_sent_email_copy(factory, ledger_id: int, raw_message: bytes, *,
         saved_folder = append_sent_email(cfg, raw_message, sent_at=sent_at, connect=imap_connect)
     except ImapPollError as error:
         error_category = error.category
-    except Exception:  # noqa: BLE001 - best-effort copy must never fail a completed send
+    except Exception:
         error_category = 'other'
     if error_category is not None:
         LOG.warning('Could not save sent email copy for auto_application=%s (imap:%s)', ledger_id, error_category)
@@ -2565,20 +2431,13 @@ def _save_sent_email_copy(factory, ledger_id: int, raw_message: bytes, *,
             row = session.scalar(select(AutoApplication).where(AutoApplication.id == ledger_id).with_for_update())
             if row is not None:
                 append_log(row, 'system', log_text)
-    except Exception:  # noqa: BLE001 - ledger log update is best-effort
+    except Exception:
         LOG.warning('Could not record sent-copy status for auto_application=%s', ledger_id)
     return saved_folder
 
 
 def execute_email_application(ledger_id: int, *, session_factory=None, smtp_connect=None,
                               imap_connect=None) -> str:
-    """Send one ready email row (dry run: build only).
-
-    Order: re-check and build -> SMTP connect, AUTH, MAIL, RCPT -> under the authorise lock, re-check
-    and commit ``sending`` + ``send_attempted`` + per-job receipts -> one read-only re-check -> DATA
-    -> commit ``sent`` -> best-effort IMAP APPEND to the mailbox's Sent folder.
-    No network I/O happens while the lock is held.
-    """
     factory = session_factory or SessionLocal
     connect = smtp_connect or _smtp_connect
     with factory.begin() as session:
@@ -2604,7 +2463,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
                 'cv': attachment_filename('cv', lang, name),
                 'letter': attachment_filename('letter', lang, name),
             })
-        except Exception as error:  # noqa: BLE001
+        except Exception as error:
             row.state, row.reason, row.updated_at = 'failed', f'Email construction failed ({type(error).__name__})', now
             append_log(row, 'error', row.reason)
             return 'failed'
@@ -2617,7 +2476,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         if cfg is None:
             _defer(row, 'smtp_not_configured', now)
             return 'deferred'
-        row.message_id = message['Message-ID']  # persisted before contacting SMTP
+        row.message_id = message['Message-ID']
         prepared = (row.target, dict(row.documents or {}))
 
     server = None
@@ -2655,7 +2514,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         code, response = server.data(raw_message)
         if code != 250:
             raise smtplib.SMTPDataError(code, response)
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:
         if not data_started:
             if server is not None:
                 _smtp_rset(server)
@@ -2691,11 +2550,8 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
     return 'sent'
 
 
-# --- Reminder digests for form-only jobs ------------------------------------------------------
-
 def build_form_ready_notification_email(*, from_address: str, to_address: str, items: list[dict[str, Any]],
                                         message_id: str) -> EmailMessage:
-    """Digest to the applicant's own address: title, company, score and apply link only."""
     count = len(items)
     msg = EmailMessage()
     msg['From'] = _header(from_address)
@@ -2857,7 +2713,6 @@ def build_update_digest_email(
     message_id: str,
     overview: list[str] | None = None,
 ) -> EmailMessage:
-    """Batched job update email to the applicant's own address: applied, failed, attention, high matches."""
     parts = []
     if applied:
         parts.append(f'{len(applied)} applied')
@@ -2953,7 +2808,6 @@ def _high_match_digest_candidates(
     exclude_job_ids: set[int],
     exclude_role_keys: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], set[int], datetime | None]:
-    """Top active, unnotified high-match jobs (>= manual_score) left for the applicant."""
     notified = select(AutoApplyNotifiedJob.job_id).where(AutoApplyNotifiedJob.job_id == ProfileJobMatch.job_id).exists()
     tracked = select(JobApplication.id).where(
         JobApplication.profile_id == profile_id, JobApplication.job_id == ProfileJobMatch.job_id,
@@ -3019,11 +2873,6 @@ def send_update_digest_once(
     smtp_connect=None,
     respect_interval: bool = False,
 ) -> dict[str, int]:
-    """Send ONE batched update email covering applied, failed/uncertain, needs_manual, and high matches.
-
-    When ``respect_interval`` is True (used by the worker), batches are sent at most once every
-    ``digest_interval_hours`` (default 12 h) and never fire single-job drip emails immediately.
-    """
     empty = {'sent': 0, 'applied': 0, 'failed': 0, 'needs_attention': 0, 'high_matches': 0}
     cfg = smtp_config()
     if cfg is None:
@@ -3145,7 +2994,7 @@ def send_update_digest_once(
             claimed_rows.append(row.id)
         notified_job_ids |= high_match_job_ids
         message_id = f'<radius-notify.{uuid.uuid4()}@{cfg.from_address.rsplit("@", 1)[1]}>'
-        session.add(AutoApplyNotification(message_id=message_id, sent_at=claimed_at))  # the inbox ignores it
+        session.add(AutoApplyNotification(message_id=message_id, sent_at=claimed_at))
         message = build_update_digest_email(
             from_address=cfg.from_address, to_address=to_address,
             applied=applied, failed=failed, needs_attention=needs_attention,
@@ -3161,7 +3010,7 @@ def send_update_digest_once(
         if code != 250:
             raise smtplib.SMTPDataError(code, response)
         error = None
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         error = exc
     finally:
         _smtp_close(server)
@@ -3206,7 +3055,6 @@ def send_update_digest_once(
 
 def send_form_ready_notifications_once(*, session_factory=None, smtp_connect=None,
                                        respect_interval: bool = False) -> int:
-    """Send one batched job update digest and return the total items included."""
     return send_update_digest_once(
         session_factory=session_factory, smtp_connect=smtp_connect, respect_interval=respect_interval,
     )['sent']
@@ -3222,10 +3070,7 @@ def notification_status(row: AutoApplication, notify_configured: bool) -> str | 
     return 'failed' if int(row.notify_attempts or 0) >= MAX_NOTIFY_ATTEMPTS else 'pending'
 
 
-# --- Worker steps -------------------------------------------------------------------------
-
 def reconcile_sending_once(*, session_factory=None) -> int:
-    """``sending`` rows older than 45 minutes become ``uncertain`` (never retried automatically)."""
     factory = session_factory or SessionLocal
     now = utcnow()
     with factory.begin() as session:
@@ -3244,7 +3089,6 @@ def reconcile_sending_once(*, session_factory=None) -> int:
 
 def _planner_candidates(session: Session, profile_id: int, settings: AutoApplySettings, mode: str,
                         cursor: tuple[int, int] | None) -> list[tuple[Job, int]]:
-    """Score-band candidates after ``cursor`` (score desc, job id desc) without a blocking ledger row."""
     blocking = select(AutoApplication.id).where(
         AutoApplication.profile_id == profile_id,
         AutoApplication.job_id == ProfileJobMatch.job_id,
@@ -3276,7 +3120,6 @@ def _planner_candidates(session: Session, profile_id: int, settings: AutoApplySe
 
 
 def plan_candidates_once(*, session_factory=None) -> int:
-    """Queue eligible jobs (at most 5 in flight), walking the score band with a rotating cursor."""
     factory = session_factory or SessionLocal
     planned = 0
     with factory.begin() as session:
@@ -3298,7 +3141,7 @@ def plan_candidates_once(*, session_factory=None) -> int:
             cursor = (int(settings.planner_cursor_score), int(settings.planner_cursor_job_id))
         candidates = _planner_candidates(session, profile.id, settings, mode, cursor)
         if not candidates and cursor is not None:
-            candidates = _planner_candidates(session, profile.id, settings, mode, None)  # wrap around
+            candidates = _planner_candidates(session, profile.id, settings, mode, None)
         last = None
         if candidates:
             index_vacancy_identities(session, [job.id for job, _ in candidates])
@@ -3311,7 +3154,7 @@ def plan_candidates_once(*, session_factory=None) -> int:
             elif result.reason == 'ambiguous_channel':
                 state, reason, text_ = 'needs_manual', 'ambiguous_channel', 'No unambiguous email or form; apply manually.'
             else:
-                continue  # not persisted; re-evaluated on a later pass
+                continue
             try:
                 with session.begin_nested():
                     session.add(AutoApplication(
@@ -3322,7 +3165,7 @@ def plan_candidates_once(*, session_factory=None) -> int:
                         created_at=now, updated_at=now,
                     ))
             except IntegrityError:
-                continue  # the unique live index already holds this vacancy
+                continue
             if state == 'queued':
                 planned += 1
                 budget -= 1
@@ -3334,7 +3177,6 @@ def plan_candidates_once(*, session_factory=None) -> int:
 
 
 def advance_preparing_once(*, session_factory=None) -> int:
-    """Advance up to five queued/preparing rows toward ready (or form_ready)."""
     factory = session_factory or SessionLocal
     now = utcnow()
     to_enqueue: list[dict] = []
@@ -3352,8 +3194,6 @@ def advance_preparing_once(*, session_factory=None) -> int:
         if not live_mode_allowed():
             filters.append(AutoApplication.mode == 'dry_run')
         rows = session.scalars(select(AutoApplication).where(*filters)
-                               # Due work comes first; otherwise rotate PDF checks
-                               # by the last visit so waiting rows cannot monopolise a batch.
                                .order_by(case((due, 0), else_=1),
                                          case((due, AutoApplication.created_at), else_=AutoApplication.updated_at),
                                          AutoApplication.id)
@@ -3390,7 +3230,6 @@ def advance_preparing_once(*, session_factory=None) -> int:
 
 def _pinned_form_documents(session: Session, row: AutoApplication, applicant_name: str
                            ) -> tuple[dict[str, tuple[str, bytes]], str, str, str, dict[str, str]]:
-    """Load the exact verified CV and letter pinned on ``row.documents`` for website submission."""
     from hiring_scraper.app import apply_sessions
 
     meta = row.documents if isinstance(row.documents, dict) else {}
@@ -3444,11 +3283,6 @@ def _sanitize_form_audit(raw: Any) -> dict[str, Any] | None:
 
 
 def execute_form_application(ledger_id: int, *, session_factory=None, smtp_connect=None, imap_connect=None) -> str:
-    """Reserve one website attempt before opening Chromium; never retry an ambiguous outcome.
-
-    When the web form did not complete before submission (``attempted=False``) and an unambiguous
-    employer email is available (and not forbidden by the posting), falls back to sending via email.
-    """
     from hiring_scraper.app import apply_sessions, auto_apply_browser
 
     factory = session_factory or SessionLocal
@@ -3494,7 +3328,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
     try:
         result = auto_apply_browser.run_application(
             **browser_args, authorise=lambda: _blocked_before_data(factory, ledger_id, claim))
-    except Exception as error:  # noqa: BLE001 - a crashed browser may already have submitted
+    except Exception as error:
         result = {'submitted': False, 'attempted': True,
                   'reason': f'Browser stopped ({type(error).__name__}); check the employer portal before retrying.'}
     fallback_to_email = False
@@ -3557,8 +3391,6 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
                 append_log(row, 'system', f'Web form did not complete ({form_reason[:240]}); falling back to email ({fallback_email}).')
                 fallback_to_email = True
             else:
-                # Keep the durable reservation even for known blockers. Arbitrary sites may
-                # save an application on a step or upload before their final submit button.
                 row.state, row.reason = 'needs_manual', form_reason
                 _reset_notification(row)
                 append_log(row, 'system', row.reason)
@@ -3571,7 +3403,6 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
 
 
 def send_next_ready_once(*, session_factory=None, smtp_connect=None, imap_connect=None) -> str | None:
-    """Send at most one ready application of the current effective mode."""
     factory = session_factory or SessionLocal
     now = utcnow()
     with factory.begin() as session:
@@ -3607,7 +3438,6 @@ def send_next_ready_once(*, session_factory=None, smtp_connect=None, imap_connec
 
 
 def rerun_dry_run_in_live(session: Session) -> dict[str, Any]:
-    """Queue eligible dry-run ledger entries in live mode without erasing dry-run history."""
     acquire_authorise_lock(session)
     if not live_mode_allowed():
         raise HTTPException(409, 'Live mode requires RADIUS_AUTO_APPLY_LIVE=1 on the server.')
@@ -3685,21 +3515,14 @@ def rerun_dry_run_in_live(session: Session) -> dict[str, Any]:
     return {'queued': queued, 'skipped': skipped, 'total': queued + skipped, 'reasons': reasons}
 
 
-# --- Applicant approval, resolution and JSON ----------------------------------------------
-
 def approve_auto_application(session: Session, ledger_id: int) -> AutoApplication:
-    """Atomically approve an ``awaiting_approval`` live row and pin its exact document snapshot.
-
-    Never sends directly; the background worker still enforces every live gate, daily limit,
-    eligibility check, and durable vacancy receipt before transmission.
-    """
     acquire_authorise_lock(session)
     row = session.scalar(select(AutoApplication).where(AutoApplication.id == ledger_id).with_for_update())
     if row is None:
         raise HTTPException(404, 'Auto-apply record not found.')
     meta = row.documents if isinstance(row.documents, dict) else {}
     if row.state == 'ready' and isinstance(meta.get('approval'), dict):
-        return row  # idempotent repeat click
+        return row
     if row.state != 'awaiting_approval':
         raise HTTPException(409, f'Only awaiting_approval entries can be approved (current state: {row.state}).')
     if row.mode != 'live':
@@ -3743,10 +3566,6 @@ def approve_auto_application(session: Session, ledger_id: int) -> AutoApplicatio
 
 def resolve_auto_application(session: Session, ledger_id: int, *, resolution: str,
                              confirm_not_sent: bool = False) -> AutoApplication:
-    """Mark an uncertain/needs_manual/awaiting_approval row as sent (writes receipts) or skipped.
-
-    Skipping keeps ``send_attempted`` and the receipts unless the applicant confirms nothing went out.
-    """
     if resolution not in ('sent', 'skipped'):
         raise HTTPException(422, 'Resolution must be "sent" or "skipped".')
     acquire_authorise_lock(session)
@@ -3804,7 +3623,6 @@ def auto_application_json(row: AutoApplication, notify_configured: bool = False)
 
 
 def latest_auto_application_for_job(session: Session, profile_id: int, job: Job) -> AutoApplication | None:
-    """Most relevant non-skipped (or send-attempted) ledger row for a job's vacancy group."""
     _canonical, job_ids, all_keys = vacancy_scope(session, job)
     state_priority = case(
         (AutoApplication.state == 'sent', 0),
@@ -3848,11 +3666,6 @@ def _document_meta_entry(meta: dict[str, Any], kind: str) -> tuple[int, str] | N
 
 
 def auto_application_detail_json(session: Session, row: AutoApplication, notify_configured: bool = False) -> dict[str, Any]:
-    """Full inspection view of an auto-application: email preview, exact PDF attachments, receipt and replies.
-
-    Reconstructs the exact email retroactively from the pinned document version when no snapshot was stored.
-    Never exposes server environment addresses or SMTP credentials.
-    """
     from hiring_scraper.app import auto_apply_inbox
 
     base = auto_application_json(row, notify_configured)
@@ -4015,7 +3828,6 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
 
 
 def get_auto_application_pdf(session: Session, ledger_id: int, kind: str) -> tuple[bytes, str]:
-    """Return ``(pdf_bytes, filename)`` for the exact document version pinned by an auto-application."""
     row = session.get(AutoApplication, ledger_id)
     if row is None:
         raise HTTPException(404, 'Auto-apply record not found.')
@@ -4051,7 +3863,6 @@ def _score_band(score: int | None) -> str:
 
 
 def auto_apply_scorecard(session: Session, *, days: int = 30) -> dict[str, Any]:
-    """Read-only outcome scorecard over distinct live auto-applications, inbox replies, and Journey stages."""
     window_days = max(7, min(365, int(days)))
     now = utcnow()
     cutoff = now - timedelta(days=window_days)
@@ -4099,7 +3910,6 @@ def auto_apply_scorecard(session: Session, *, days: int = 30) -> dict[str, Any]:
             if is_bounced:
                 by_band[band]['bounced'] += 1
 
-    # Distinct inbox replies linked to these live auto-applications (deduplicated per application + kind).
     confirmed_replies: dict[str, set[int]] = {k: set() for k in ('acknowledgement', 'interview', 'rejection', 'bounce')}
     suggested_replies: dict[str, set[int]] = {k: set() for k in ('acknowledgement', 'interview', 'rejection', 'bounce')}
     if row_by_id:
@@ -4124,7 +3934,6 @@ def auto_apply_scorecard(session: Session, *, days: int = 30) -> dict[str, Any]:
             elif msg.state == 'suggested':
                 suggested_replies[msg.kind].add(target_row.id)
 
-    # Distinct Journey outcomes in the same window comparing auto-applied vs manually applied jobs.
     auto_job_ids = set(row_by_job)
     journey = {
         'auto_applied': {'applied': 0, 'interview': 0, 'accepted': 0, 'rejected': 0},

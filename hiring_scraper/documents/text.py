@@ -1,11 +1,9 @@
-"""Plain-text projections for structured CVs and cover letters."""
 from __future__ import annotations
 
 from hiring_scraper.documents.schema import CvDocument, Entry, LetterDocument, Section, Unit
 
 
 def unit_full_text(unit: Unit) -> str:
-    """Return plain Unicode text for a unit including its optional lead-in."""
     lead = unit.lead_in.strip()
     body = unit.text.strip()
     if lead and body:
@@ -68,7 +66,6 @@ def _section_block(section: Section, language: str) -> str:
 
 
 def cv_text(doc: CvDocument) -> str:
-    """Project a ``CvDocument`` to readable plain text in reading order, skipping hidden units."""
     blocks: list[str] = []
     header_lines: list[str] = [doc.header.name.strip()]
     if not doc.headline.hidden:
@@ -93,7 +90,6 @@ def cv_text(doc: CvDocument) -> str:
 
 
 def letter_text(doc: LetterDocument) -> str:
-    """Project a ``LetterDocument`` to readable plain text in reading order, skipping hidden units."""
     blocks: list[str] = []
     sender_lines = [doc.sender.name.strip(), *(line.strip() for line in doc.sender.lines if line.strip())]
     if sender_lines:

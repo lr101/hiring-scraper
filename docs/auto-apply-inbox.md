@@ -1,13 +1,6 @@
 # Application inbox
 
-The inbox reads replies to your applications from a dedicated mailbox. It moves a Journey stage,
-or marks an auto-apply email as bounced, only when the evidence is unambiguous. Everything else
-becomes a suggestion that you confirm with one click. Code: `auto_apply_inbox.py` (IMAP client,
-parser, rules) and `app/auto_apply_inbox.py` (cursor, matching, effects, API helpers).
-
-It is **off by default**. Set the `RADIUS_APPLY_IMAP_*` variables, then switch on *Read employer
-replies* under *Auto-apply → Configuration* (`/auto-apply#settings`). Until then Radius never connects to the mailbox and never
-sends mail text to the model.
+Enable **Read employer replies** in Auto-apply to poll a dedicated mailbox. Polling is off by default. Saving sent copies uses a separate IMAP connection and can run with polling off.
 
 ## Read-only IMAP
 
@@ -19,22 +12,10 @@ sends mail text to the model.
 * Credentials come from the environment only. User and password default to the SMTP ones. Errors
   are kept as fixed categories (`connect_failed`, `tls_failed`, `auth_failed`, `folder_missing`,
   `protocol_error`, `timeout`, `db`, `other`), never as server text.
-* The account id is the first 32 hex characters of `sha256(lower(host):port:lower(user))`. The
-  user name is never stored.
-
-## Cursor
-
-One row per `(account_id, folder)` in `auto_apply_inbox_state` holds `uidvalidity` and `last_uid`.
-
-* Each poll (every 5 minutes) runs `UID SEARCH <last_uid+1>:*` and handles up to 50 messages.
-* Each message is stored and committed together with the cursor advance, before the next fetch.
-* On the first run, or when `UIDVALIDITY` changes, the poll runs `SEARCH SINCE <30 days ago>`
-  instead. Messages already stored for the account (same Message-ID) are skipped.
-* A transient IMAP or database error stops the poll before that UID; the next poll retries it.
-
-Stored identity is unique on `(account_id, folder, uidvalidity, uid)`.
 
 ## What gets stored
+
+For interview and rejection checks, the model receives the application context, subject and first 4,000 characters of the message body.
 
 `application_emails` keeps sender, subject, date and a snippet. The snippet is at most 600
 characters of the authored text, with quoted history, attachments and returned messages left
@@ -83,18 +64,6 @@ Everything else with a target is stored as a suggestion. That includes domain ma
 applications, messages without a Message-ID, a model that is unavailable or unsure, and anything
 malformed.
 
-## Classification
-
-Rules decide the kind on ASCII-folded German, English and Spanish text. Conditional, hypothetical
-or process wording ("if you are selected", "sollte Ihr Profil passen") and negated invitations
-are never clear decisions. A message with both a rejection and an interview signal is `other`.
-The model (`codex_runtime.generate`, 90 s timeout) is asked only to confirm a rule-based
-rejection or interview. Its answer is never stored.
-
-DSNs are parsed with the standard library: a bounce needs every recipient block to show
-`Action: failed` with a `5.x.x` status. Delays, unknown formats and plain-text bounce notices are
-not automatic bounces.
-
 ## Effects and Undo
 
 * **Rejection / interview:** the canonical Journey row moves to `rejected` / `interview`. An
@@ -116,14 +85,4 @@ All writes take the authorise advisory lock that Journey writes and auto-apply s
 | `RADIUS_APPLY_IMAP_PORT` | 993 (IMAPS) or 143 (STARTTLS). |
 | `RADIUS_APPLY_IMAP_USER`, `_PASSWORD` or `_PASSWORD_FILE` | Default to the SMTP values. |
 | `RADIUS_APPLY_IMAP_FOLDER` | Default `INBOX`. |
-| `RADIUS_APPLY_ADDRESS_ALIASES` | Your other addresses (mail from them is ignored). |
-
-## API
-
-| Endpoint | Purpose |
-|---|---|
-| `GET /api/v1/auto-apply/inbox?view=suggestions\|all` | Suggestions and applied effects, or everything. |
-| `POST /api/v1/auto-apply/inbox/{id}` with `{"action": "confirm"\|"dismiss"\|"undo"}` | Act on one email. |
-
-Responses send `Cache-Control: no-store`. Inbox status (enabled, folder, last poll, last error
-category, counts) is part of `GET /api/v1/auto-apply`.
+| `RADIUS_APPLY_ADDRESS_ALIASES` | Your other addresses (mail from them is excluded from matching). |

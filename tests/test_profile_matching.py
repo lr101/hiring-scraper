@@ -102,7 +102,6 @@ class ProfileMatchingTests(unittest.TestCase):
         self.assertEqual(result['experience_years']['value'], 3)
         self.assertIn('German', [row['value'] for row in result['languages']])
 
-
     def test_cv_import_suggests_aliases_and_never_executes_embedded_content(self):
         result = self.engine().extract_profile_skills('Kenntnisse: JS, Postgres, Buchhaltung. <script>Java</script>')
         self.assertEqual(set(result), {'JavaScript', 'PostgreSQL', 'Accounting'})
@@ -130,7 +129,6 @@ class ProfileMatchingTests(unittest.TestCase):
         body = '<script type="application/ld+json">' + json.dumps(posting) + '</script>'
         self.assertEqual(engine.detail_updates(job, body, url), {})
 
-
     def test_employer_history_is_not_inferred_as_required_experience(self):
         result = self.engine().enrich_job({'title': 'Junior Developer',
             'description': 'We have 20 years of experience. Your role uses Python.'})
@@ -147,7 +145,6 @@ class ProfileMatchingTests(unittest.TestCase):
         result = self.engine().detail_updates(job, body, url)
         self.assertTrue(result, 'Verified detail refresh must replace outdated content')
         self.assertIn('Java', result['description'])
-
 
     def test_malformed_structured_url_is_ignored(self):
         body = '<script type="application/ld+json">{"@type":"JobPosting","url":{"bad":true},"title":"Developer"}</script>'
@@ -243,5 +240,3 @@ class QuantifiedScriptingRequirementTests(unittest.TestCase):
                 signals = enrich_job({'title': 'Administrator', 'description': description})
                 self.assertEqual(signals['requirements'], [])
                 self.assertEqual(signals.get('deferred_requirements', []), [])
-
-

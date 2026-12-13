@@ -1,12 +1,3 @@
-"""Readable job description text, shared by every source adapter and the job page.
-
-Sources deliver descriptions as HTML, as plain text with line breaks, or as text
-that an upstream feed already flattened. Stored descriptions keep the source's
-own structure as plain text: one heading per line, ``- `` bullets and a blank
-line between blocks. That keeps them searchable and quotable for matching
-(``requirements.structured_text`` reads the same shape) and lets the job page
-render sections and lists without trusting source HTML.
-"""
 from __future__ import annotations
 
 import html
@@ -27,8 +18,6 @@ _TRACKING_TAG = re.compile(r"(?:(?:## |- )?#?LI-[A-Za-z0-9]{1,12}\s*)+", re.I)
 
 
 class _TextBlocks(HTMLParser):
-    """Linearize HTML into heading, paragraph and bullet lines."""
-
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.lines: list[str] = []
@@ -111,7 +100,6 @@ class _TextBlocks(HTMLParser):
 
 
 def _short_label(text: str) -> bool:
-    """A bold-only paragraph that reads like a section label ("Your profile:")."""
     words = text.split()
     return 0 < len(words) <= 8 and len(text) <= 70 and not re.search(r"[.!?]$", text)
 
@@ -122,20 +110,17 @@ def _tidy(text: str) -> str:
         line = re.sub(r"[ \t  -​  　]+", " ", line).strip()
         line = re.sub(r"[­​-‏⁠﻿]", "", line)
         lines.append(line)
-    # Recruiter tracking tags ("#LI-JT1", "#LI-Remote") are not posting text.
     lines = [line for line in lines if not _TRACKING_TAG.fullmatch(line)]
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
-    # A heading directly followed by its list or paragraph needs no blank line.
     return re.sub(r"^(## [^\n]+)\n\n", r"\1\n", text, flags=re.M)
 
 
 def description_text(value) -> str | None:
-    """Source HTML or text as structured plain text, bounded in size."""
     if not isinstance(value, str) or not value.strip():
         return None
     source = value
     if not _TAG.search(source) and re.search(r"&lt;\s*/?\s*(?:p|br|li|ul|div|h[1-6]|strong)\b", source, re.I):
-        source = html.unescape(source)  # HTML escaped once more by an XML or JSON feed.
+        source = html.unescape(source)
     if _TAG.search(source):
         parser = _TextBlocks()
         parser.feed(source)
@@ -148,15 +133,12 @@ def description_text(value) -> str | None:
 
 
 def description_preview(value, limit: int = 280) -> str:
-    """One-line teaser without heading or bullet markers."""
     if not isinstance(value, str):
         return ""
     text = re.sub(r"^(?:## |- )", "", value, flags=re.M)
     text = " ".join(text.split())
     return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
 
-
-# Display blocks -------------------------------------------------------------
 
 _INLINE_BULLET = re.compile(r"\s+[•▪◦‣]\s+")
 
@@ -179,7 +161,6 @@ def _heading_line(line: str) -> str | None:
 
 
 def _heading_section(heading: str) -> str:
-    """duties, requirements, optional, benefits or neutral, as the matcher reads it."""
     from hiring_scraper.requirements import scoped_sentences
     scopes = [scope for _, scope in scoped_sentences(heading)]
     scope = scopes[0] if scopes else "neutral"
@@ -187,7 +168,6 @@ def _heading_section(heading: str) -> str:
 
 
 def _recover_flat_structure(text: str) -> str:
-    """Older rows and some feeds stored the whole posting on one line."""
     if "\n" in text.strip() or len(text) < 400:
         return text
     from hiring_scraper.requirements import _FLAT_SECTION_HEADING, _recovered_heading
@@ -199,7 +179,6 @@ def _recover_flat_structure(text: str) -> str:
 
 
 def description_blocks(value) -> list[dict]:
-    """Headings, paragraphs and lists for the job page, in source order."""
     text = description_text(value)
     if not text:
         return []
@@ -237,7 +216,6 @@ def description_blocks(value) -> list[dict]:
     end_paragraph()
     for block in blocks:
         if block["type"] == "paragraph" and len(block["text"]) > 900 and "\n" not in block["text"]:
-            # Very long single paragraphs are flattened sources; split on sentences.
             sentences = re.split(r"(?<=[.!?])\s+(?=[A-ZÄÖÜ])", block["text"])
             chunks, current = [], ""
             for sentence in sentences:

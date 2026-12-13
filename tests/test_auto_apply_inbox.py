@@ -1,13 +1,3 @@
-"""Read-only application inbox tests, organised around the rules in docs/auto-apply-inbox.md.
-
-* The server never changes the mailbox (EXAMINE and BODY.PEEK only).
-* An automatic status change needs a reply in the thread of a sent email (or a standard DSN of
-  one), a reliable Message-ID, no auto-reply/bulk markers, a confirming model check, and happens
-  at most once per (account, Message-ID). Everything else is a one-click suggestion.
-* The cursor commits per message; a transient error stops before that UID and the next poll retries.
-
-All companies, people and addresses are invented.
-"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -119,13 +109,11 @@ def dsn(original_id: str, *, status: str = '5.1.1', action: str = 'failed',
 
 
 class FakeImap:
-    """A strict IMAP double: mutating commands and non-read-only selects fail the test."""
-
     def __init__(self, messages: dict[int, bytes], *, uidvalidity: int = 7, old: set[int] = frozenset(),
                  fail_uids: set[int] = frozenset(), huge: set[int] = frozenset()):
         self.messages = dict(messages)
         self.uidvalidity = uidvalidity
-        self.old = set(old)  # older than the SINCE window
+        self.old = set(old)
         self.fail_uids = set(fail_uids)
         self.huge = set(huge)
         self.commands: list[tuple] = []
@@ -150,7 +138,7 @@ class FakeImap:
         if command == 'SEARCH':
             if args[1].startswith('UID '):
                 start = int(args[1].split()[1].split(':')[0])
-                found = [uid for uid in uids if uid >= start] or uids[-1:]  # n:* includes the highest UID
+                found = [uid for uid in uids if uid >= start] or uids[-1:]
             elif args[1] == 'SINCE':
                 found = [uid for uid in uids if uid not in self.old]
             else:
@@ -184,8 +172,6 @@ def model(kind: str, *, confidence: float = 0.95, current: bool = True):
     fn.calls = calls
     return fn
 
-
-# --- Pure: parsing, markers, DSN, classification, IMAP ----------------------------------------
 
 class ParsingTests(unittest.TestCase):
     def test_message_id_and_thread_ids(self):
@@ -427,21 +413,17 @@ class ImapTests(unittest.TestCase):
         self.assertEqual([call[0] for call in imap_explicit.calls], ['LOGIN', 'APPEND', 'LOGOUT'])
         self.assertEqual(imap_explicit.calls[1][1], '"Envoy&AOk-s"')
 
-        # TRYCREATE maps to folder_missing without exposing server text.
         imap_missing = FakeSentImap([], append_result=('NO', [b'[TRYCREATE] secret server text']))
         with self.assertRaises(ImapPollError) as ctx:
             append_sent_email(ImapConfig('imap.gmx.net', 993, APPLY_FROM, 'pw', 'Nope'), raw,
                               connect=lambda _cfg: imap_missing)
         self.assertEqual(ctx.exception.category, 'folder_missing')
 
-        # Auth error maps to auth_failed without exposing server text.
         imap_auth = FakeSentImap([], login_error=imaplib.IMAP4.error('secret auth text'))
         with self.assertRaises(ImapPollError) as ctx:
             append_sent_email(cfg, raw, connect=lambda _cfg: imap_auth)
         self.assertEqual(ctx.exception.category, 'auth_failed')
 
-
-# --- PostgreSQL ---------------------------------------------------------------------------------
 
 class InboxPostgresTestCase(unittest.TestCase):
     def setUp(self):
@@ -477,7 +459,6 @@ class InboxPostgresTestCase(unittest.TestCase):
             return job.id
 
     def _sent(self, slug: str = 'lead', *, stage: str = 'automated_application') -> tuple[int, int, str]:
-        """A live email Radius sent: (job id, ledger id, its Message-ID)."""
         job_id = self._job(slug, stage=stage)
         message_id = f'<sent-{slug}@fictional-mailbox.invalid>'
         with self.factory.begin() as session:
@@ -536,10 +517,8 @@ class AutomaticEffectTests(InboxPostgresTestCase):
         self.assertEqual(self._stage(job_id), 'automated_application')
         self.assertEqual(self._effects(), 1, 'undo keeps the permanent effects log')
 
-        # The same message again (copy, new UID): not stored twice.
         self._poll(FakeImap({1: reply, 2: reply}), agree)
         self.assertEqual(len(self._emails()), 1)
-        # Even if the stored row is gone, the effects log blocks a second automatic change.
         with self.factory.begin() as session:
             session.execute(ApplicationEmail.__table__.delete())
         self._poll(FakeImap({1: reply, 2: reply, 3: reply}), agree)
@@ -589,7 +568,7 @@ class AutomaticEffectTests(InboxPostgresTestCase):
             2: mail(in_reply_to=sent_id, message_id='<a2@lumen-werke.de>', headers=[('Precedence', 'bulk')]),
             3: mail(in_reply_to=sent_id, message_id='<a3@lumen-werke.de>', headers=[('List-Id', '<l.lumen-werke.de>')]),
             4: mail(in_reply_to=sent_id, message_id=None),
-            5: mail(message_id='<a5@lumen-werke.de>'),  # same employer domain, not a reply
+            5: mail(message_id='<a5@lumen-werke.de>'),
         }
         self._poll(FakeImap(messages), agree)
         emails = self._emails()
@@ -685,7 +664,6 @@ class CursorTests(InboxPostgresTestCase):
         self.assertEqual(self._poll(imap)['stored'], 50)
         self.assertEqual(self._cursor().last_uid, 50)
         self.assertEqual(self._poll(imap)['stored'], 5)
-        # A new UIDVALIDITY renumbers the same messages: they are read again but not stored twice.
         renumbered = FakeImap({uid + 100: raw for uid, raw in imap.messages.items() if uid <= 3}, uidvalidity=8)
         self._poll(renumbered)
         self.assertEqual(len(self._emails()), 55)

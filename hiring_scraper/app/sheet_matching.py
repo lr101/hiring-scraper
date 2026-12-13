@@ -1,8 +1,3 @@
-"""Indexed sheet-to-job candidates, without loading inventory ORM objects.
-
-Only job-local title and URL keys are materialized. Company names are read live,
-so changing a company or feed cannot leave a stale denormalized company key.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -22,7 +17,6 @@ def _key(kind: str, value: str) -> str:
 
 
 def refresh_keys(connection, rows) -> None:
-    """Replace changed keys in the source transaction; rows contain no descriptions."""
     wanted = set()
     ids = []
     for row in rows:
@@ -47,7 +41,6 @@ def refresh_keys(connection, rows) -> None:
 
 
 def refresh_jobs(session, jobs) -> None:
-    """Called by the existing source-change declaration while its jobs are reserved."""
     for start in range(0, len(jobs), 500):
         refresh_keys(session.connection(), [
             {'id': job.id, 'title': job.title, 'url': job.url,
@@ -55,7 +48,6 @@ def refresh_jobs(session, jobs) -> None:
 
 
 def backfill_keys(connection, *, batch_size: int = 500) -> None:
-    """One-time migration backfill, projecting only the three matching inputs."""
     last_id = 0
     while True:
         rows = connection.execute(select(
@@ -68,11 +60,6 @@ def backfill_keys(connection, *, batch_size: int = 500) -> None:
 
 
 def refresh_pending(session_factory, batch_size: int) -> None:
-    """Reconcile trigger-marked writes in short transactions before looking up keys.
-
-    Reserve source rows in ID order, like ingestion. A concurrent writer either
-    publishes its current keys before this read or leaves a durable mark behind.
-    """
     last_id = 0
     while True:
         with session_factory.begin() as session:
@@ -88,7 +75,6 @@ def refresh_pending(session_factory, batch_size: int) -> None:
 
 
 def match_rows(session_factory, rows: list[SheetRow], batch_size: int) -> dict[str, int | None]:
-    """URL first, then exact company/title candidates; active then oldest wins."""
     batch_size = max(1, int(batch_size))
     if not rows:
         return {}
@@ -98,8 +84,6 @@ def match_rows(session_factory, rows: list[SheetRow], batch_size: int) -> dict[s
         if row.url_key:
             by_url.setdefault(_key('url', row.url_key), []).append(row.row_key)
     found: dict[str, tuple[bool, int]] = {}
-    # An old worker may commit another change after reconciliation. Its keys
-    # are ineligible until repaired, rather than matching the previous URL/title.
     clean = ~select(1).where(JobSheetMatchDirty.job_id == Job.id).exists()
 
     def keep(row_key, job_id, active):
@@ -124,7 +108,7 @@ def match_rows(session_factory, rows: list[SheetRow], batch_size: int) -> dict[s
         by_pair: dict[tuple[str, str], list[str]] = {}
         for row in rows:
             if row.row_key in found:
-                continue  # URL matches take precedence over even active company/title matches.
+                continue
             if title := row.title_key or normalize_title(row.title):
                 for company in row.company_keys:
                     by_pair.setdefault((_key('title', title), company), []).append(row.row_key)

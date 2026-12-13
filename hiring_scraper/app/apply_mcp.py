@@ -1,9 +1,3 @@
-"""Stdio MCP server that exposes an apply session's browser tools to ``codex exec``.
-
-Codex starts this as ``python -m hiring_scraper.app.apply_mcp <socket>``. Each tool
-call is forwarded as one JSON line over the session's private Unix socket; the
-session executes it in its browser and enforces the never-submit guard.
-"""
 from __future__ import annotations
 
 import json

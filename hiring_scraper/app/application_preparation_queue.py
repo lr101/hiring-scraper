@@ -1,20 +1,3 @@
-"""PostgreSQL preparation queue shared by the API and preparation worker.
-
-Two lanes share one worker process:
-
-* **Inference lane** (``application_preparation_tasks``): at most one active
-  task per (profile, job), for preparation or a unit revision.
-* **Render lane** (``application_render_tasks``): one row per document version
-  and template. PDF exports are claimed by their own worker thread, so a
-  render never waits behind a model call that runs for minutes.
-
-Leases are short (``LEASE``) and renewed while the owner makes progress:
-``Progress.cancelled()`` renews at most every ``RENEW_EVERY`` seconds and every
-checkpoint or stage update renews too. Every update is fenced on the task id
-and the lease token, so a worker whose lease expired cannot overwrite the
-replacement's state. Transient failures wait ``BACKOFF`` before the next
-attempt (the task stays active but is not claimable until ``next_attempt_at``).
-"""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -36,9 +19,8 @@ LOG = logging.getLogger(__name__)
 ACTIVE = ('running', 'cancelling')
 V2_KINDS = ('prepare', 'revise')
 LEASE = timedelta(minutes=6)
-RENEW_EVERY = 60.0  # seconds between lease renewals from cancelled()
+RENEW_EVERY = 60.0
 RETENTION = timedelta(days=7)
-# Delay before attempt n + 1 after attempt n failed transiently; len + 1 attempts in total.
 BACKOFF = (timedelta(minutes=2), timedelta(minutes=10))
 MAX_ATTEMPTS = len(BACKOFF) + 1
 MAX_ACTIVE = 8
@@ -48,8 +30,6 @@ RENDER_BACKOFF = (timedelta(seconds=15), timedelta(minutes=1))
 
 
 class TaskError(Exception):
-    """A typed task failure raised by worker code; ``message`` is shown to the user."""
-
     def __init__(self, code: str, message: str, *, retryable: bool = False):
         super().__init__(code)
         self.code = code
@@ -58,15 +38,12 @@ class TaskError(Exception):
 
 
 def retry_delay(attempts: int, schedule=BACKOFF) -> timedelta | None:
-    """Delay before the next attempt after ``attempts`` failed ones, or None when exhausted."""
     if attempts < 1 or attempts > len(schedule):
         return None
     return schedule[attempts - 1]
 
 
 class RenewalClock:
-    """Throttle lease renewals to at most one per ``interval`` seconds."""
-
     def __init__(self, interval: float = RENEW_EVERY, clock=time.monotonic):
         self.interval = interval
         self.clock = clock
@@ -84,11 +61,6 @@ class RenewalClock:
 
 
 def classify(error: BaseException) -> tuple[str, bool, str]:
-    """Return ``(error_code, retryable, user message)`` without logging document text.
-
-    Pipeline and render modules are looked up only if already imported: an
-    error can only be one of their types once the module is loaded.
-    """
     if isinstance(error, TaskError):
         return error.code, error.retryable, error.message
     pipeline = sys.modules.get('hiring_scraper.app.application_pipeline')
@@ -142,12 +114,6 @@ def _check_capacity(session):
 
 
 def enqueue_task(profile_id, job_id, kind, request, *, extra=None, automatic=False):
-    """Queue a v2 ``prepare`` or ``revise`` task; one active task per (profile, job).
-
-    Re-posting the same request while it is active returns the active task.
-    A failed or cancelled task with the same request resumes its checkpoints
-    (they are keyed by input digest, so changed inputs never reuse them).
-    """
     if kind not in V2_KINDS:
         raise ValueError(f'Unknown task kind: {kind!r}')
     with SessionLocal.begin() as session:
@@ -208,7 +174,6 @@ def has_active(session):
 def _claim():
     now = utcnow()
     with SessionLocal.begin() as session:
-        # The state index bounds this to active rows; retention keeps the table small.
         candidate = session.scalars(select(Task).where(
             Task.state.in_(ACTIVE), or_(Task.lease_until.is_(None), Task.lease_until <= now),
             or_(Task.next_attempt_at.is_(None), Task.next_attempt_at <= now),
@@ -222,7 +187,6 @@ def _claim():
         record = candidate.record
         attempts = int(record.get('attempts') or 0)
         if record.get('kind') in V2_KINDS and attempts >= MAX_ATTEMPTS:
-            # The previous owner's lease expired without finishing (crash or hang).
             _store(candidate, state=_failure_state(record), stage='failed', failed_stage=record.get('stage'),
                    error_code='lease_expired', error='Preparation stopped responding. Try again.')
             candidate.lease_token = candidate.lease_until = candidate.next_attempt_at = None
@@ -235,8 +199,6 @@ def _claim():
 
 
 class Progress:
-    """The claimed task's handle: fenced updates, checkpoints and lease renewal."""
-
     def __init__(self, key, token, checkpoints, *, task_id=None, record=None, clock=time.monotonic):
         self.key = key
         self.token = token
@@ -307,16 +269,10 @@ class Progress:
         return self.checkpoints.get(name)
 
     def fenced(self, session):
-        """Lock and return the task row inside the caller's transaction, or None if no longer owned.
-
-        Publishers call this after holding jobs and profiles, so a worker whose
-        lease expired or whose task was cancelled cannot publish.
-        """
         row = session.get(Task, self.key, with_for_update=True, populate_existing=True)
         return row if self._owns(row) and row.state == 'running' else None
 
     def store(self, session, row, **changes):
-        """Update a row returned by :meth:`fenced` in the caller's transaction (renews the lease)."""
         _store(row, **changes)
         row.lease_until = utcnow() + LEASE
         self.record.update(changes)
@@ -324,7 +280,6 @@ class Progress:
 
 
 def process_once(run):
-    """Claim one inference task and run ``run(profile_id, request, progress)``."""
     claimed = _claim()
     if claimed is None:
         return False
@@ -339,7 +294,7 @@ def process_once(run):
         detail = error.detail if isinstance(error.detail, str) else 'Could not prepare this application.'
         code = 'cancelled' if error.status_code == 409 and detail == 'Preparation cancelled.' else f'http_{error.status_code}'
         progress._update(finish=True, state='failed', stage='failed', error=detail, error_code=code)
-    except Exception as error:  # noqa: BLE001 - every failure must finish the task
+    except Exception as error:
         code, retryable, message = classify(error)
         attempts = int(record.get('attempts') or 1)
         delay = retry_delay(attempts) if retryable else None
@@ -409,10 +364,7 @@ def prune_finished(
     batch_size: int = 500,
     session=None,
 ) -> tuple[int, int]:
-    """Delete up to ``batch_size`` expired finished preparation and failed render tasks."""
     if session is None:
-        # The preparation worker also runs its legacy hourly housekeeping.
-        # Use the same retention and non-blocking lock as the match worker.
         from hiring_scraper.app.cleanup import _try_cleanup_lock, flat_batch_size, task_days
 
         with SessionLocal.begin() as owned_session:
@@ -431,10 +383,7 @@ def prune_finished(
     return int(prep.rowcount or 0), int(renders.rowcount or 0)
 
 
-# --- Render lane -----------------------------------------------------------------
-
 def render_failure_detail(code):
-    """Safe, actionable render errors shared by PDF downloads and auto-apply."""
     return {
         'render_verification_failed': 'The PDF did not pass its readability checks. Review the name, contact details and text before retrying.',
         'document_too_large': 'The document is too large to export as a PDF. Shorten it and try again.',
@@ -449,11 +398,6 @@ def render_status(session, profile_id, job_id, kind, version, template):
 
 
 def enqueue_render(session, profile_id, job_id, kind, version, template, *, retry=False):
-    """Queue a render in the caller's transaction; idempotent per version and template.
-
-    A failed render is re-queued only when ``retry`` is true, so polling a
-    broken document does not loop. The caller commits.
-    """
     from hiring_scraper.app.database import dialect_insert
     now = utcnow()
     insert = dialect_insert(session)
@@ -473,7 +417,6 @@ def enqueue_render(session, profile_id, job_id, kind, version, template, *, retr
 def _claim_render():
     now = utcnow()
     with SessionLocal.begin() as session:
-        # available_at is NULL once failed, so this index range holds only due work.
         row = session.scalars(select(RenderTask).where(RenderTask.available_at <= now)
                               .order_by(RenderTask.available_at).limit(1)
                               .with_for_update(skip_locked=True)).first()
@@ -501,8 +444,6 @@ def _finish_render(key, token, result=None, *, retry_at=None, error_code=None):
         if result is not None:
             if key[2] == 'cv' and not hold_profiles(session, [key[0]]):
                 return False
-            # The PDF FK points to the document. Take that lock before the
-            # render task so cascading CV deletion and version pruning agree.
             document = session.get(ApplicationDocument, key[:4],
                                    with_for_update={'read': True, 'key_share': True})
             if document is None:
@@ -535,7 +476,6 @@ def _finish_render(key, token, result=None, *, retry_at=None, error_code=None):
 
 
 def process_render_once(render):
-    """Claim one render and run ``render(profile_id, kind, body) -> RenderResult``."""
     from hiring_scraper.app.application_pdf import export_verified
 
     claimed = _claim_render()
@@ -546,7 +486,7 @@ def process_render_once(render):
         result = render(key[0], key[2], body)
         if not export_verified(result.checks):
             raise TaskError('render_verification_failed', 'The PDF did not pass its readability checks.')
-    except Exception as error:  # noqa: BLE001 - every failure must finish the task
+    except Exception as error:
         code, retryable, _ = classify(error)
         delay = retry_delay(attempts, RENDER_BACKOFF) if retryable else None
         LOG.warning('Document render attempt %s failed (%s)', attempts, code)

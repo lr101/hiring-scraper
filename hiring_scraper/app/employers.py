@@ -1,4 +1,3 @@
-"""Resolve hiring organizations found in job feeds to known companies."""
 from __future__ import annotations
 
 import hashlib
@@ -20,7 +19,7 @@ _THIRD_PARTY_COMPANY_HOSTS = {
 
 
 class EmployerUpsertDeferred(RuntimeError):
-    """Retry the enclosing job refresh when an employer is being initialized."""
+    pass
 
 
 def hiring_organization(job_data: dict) -> dict[str, str]:
@@ -69,9 +68,7 @@ def _company_identity(name: str, domain: str | None) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-
 def _try_employer_upsert_lock(session: Session, identity: str) -> bool:
-    """Serialize this employer's secondary writes without waiting or deadlocking."""
     transaction = session.get_transaction()
     lock_state = session.info.get("employer_upsert_locks")
     if lock_state is not None and lock_state[0] is transaction and identity in lock_state[1]:
@@ -120,7 +117,6 @@ def _is_german_job(job_data: dict, feed: JobFeed) -> bool:
 
 
 def _register_direct_feed(session: Session, company: Company, url: str, now: datetime) -> bool:
-    """Attach a recognized public ATS board without mistaking its host for the employer."""
     from hiring_scraper.ats import identify
 
     identified = identify(url)
@@ -166,11 +162,6 @@ def _register_direct_feed(session: Session, company: Company, url: str, now: dat
 
 def upsert_job_employer(session: Session, feed: JobFeed, job_data: dict,
                         now: datetime | None = None) -> Company | None:
-    """Associate a posting with its employer and queue any next discovery step.
-
-    Employer identity comes from job structured data or an explicit RSS company
-    field. A job-board source itself is never treated as the hiring company.
-    """
     organization = hiring_organization(job_data)
     name = organization.get("name", "").strip()
     if not name or len(name) < 2:
@@ -194,19 +185,12 @@ def upsert_job_employer(session: Session, feed: JobFeed, job_data: dict,
     source = "job_feed_employer"
     source_id = _company_identity(name, domain)
     normalized_name = " ".join(name.casefold().split())
-    # The employer lookup matches either normalized name or domain. Lock both
-    # keys before lookup so separate first-time identities cannot create two
-    # rows while neither transaction can see the other's uncommitted insert.
     lock_identities = sorted({source_id, f"name:{normalized_name}"})
     if any(not _try_employer_upsert_lock(session, identity) for identity in lock_identities):
-        # Roll back the containing job refresh so the retry can persist both
-        # the job association and any employer/feed details from this posting.
         raise EmployerUpsertDeferred("Another worker is updating this employer; retry the job refresh")
     company = _find_company(session, name, domain)
     if company is not None and not _try_employer_upsert_lock(
             session, f"company:{company.id}"):
-        # Different source identities can still resolve to this same canonical
-        # company (for example, a corporate URL and an ATS-hosted URL).
         raise EmployerUpsertDeferred("Another worker is updating this employer; retry the job refresh")
     is_new = False
     website_added = False
@@ -223,8 +207,6 @@ def upsert_job_employer(session: Session, feed: JobFeed, job_data: dict,
             company = session.get(Company, company_id)
             is_new = True
         else:
-            # Another worker may have inserted this employer after _find_company
-            # ran. Reuse the winner rather than aborting the whole feed refresh.
             company = session.scalar(select(Company).where(
                 Company.source == source, Company.source_id == source_id))
             if company is None:

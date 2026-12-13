@@ -1,4 +1,3 @@
-"""Evidence-based area eligibility and verified vacancy identity for the board."""
 from datetime import date, datetime, time, timezone
 from functools import lru_cache
 import json
@@ -37,10 +36,7 @@ _COUNTRIES = {
 _TEXT_COUNTRY_CODES = {'DE', 'US', 'UK', 'GB', 'FR', 'CH', 'AT', 'ES', 'CA', 'AU', 'NL', 'IT',
                        'BE', 'PL', 'IE', 'IN', 'CN', 'JP', 'BR', 'PT', 'SE', 'DK', 'NO', 'FI',
                        'MX', 'NZ'}
-# Two-letter country codes that also occur as common words or job terms ("IT Manager",
-# "Work IN Berlin", "AT headquarters", "NO remote") require an explicit delimiter slot.
 _AMBIGUOUS_WORD_COUNTRY_CODES = {'IT', 'IN', 'AT', 'NO'}
-# Well-known US cities paired with state abbreviations that collide with ISO country codes.
 _US_STATE_CITY_PREFIXES = {
     'CA': frozenset({
         'alameda', 'anaheim', 'berkeley', 'burbank', 'campbell', 'carlsbad', 'costa mesa',
@@ -120,7 +116,6 @@ _CITY_NAME_GROUPS = (
 
 
 def german_location_text_names(state=None):
-    """Return German state and common city names used for bounded SQL candidates."""
     if state:
         return tuple(dict.fromkeys((state, *(
             alias for alias, canonical in _STATE_TEXT_ALIASES.items() if canonical == state
@@ -147,8 +142,6 @@ def _location_word_variants(value):
 
 @lru_cache(maxsize=4096)
 def _cached_location_word_variants(value):
-    # The same workplace labels and static aliases occur across many jobs.
-    # Immutable results keep the bounded process-local cache safe to share.
     source = value.casefold().replace('ß', 'ss')
     transliterated = source.translate(str.maketrans({'ä': 'ae', 'ö': 'oe', 'ü': 'ue'}))
     return frozenset((_location_words(source), _location_words(transliterated)))
@@ -156,7 +149,6 @@ def _cached_location_word_variants(value):
 
 @lru_cache(maxsize=1)
 def _german_state_features():
-    """Load the bundled BKG state boundaries used to classify workplace points."""
     try:
         source = files(__package__).joinpath('german_states.json').read_text(encoding='utf-8')
         return tuple(json.loads(source).get('features', ()))
@@ -166,7 +158,6 @@ def _german_state_features():
 
 @lru_cache(maxsize=1)
 def german_state_bounds():
-    """Return WGS84 bounding boxes keyed by canonical German state name."""
     bounds = {}
     for feature in _german_state_features():
         properties = feature.get('properties', {})
@@ -200,7 +191,6 @@ def _location_state(location_country, latitude, longitude):
 
 @lru_cache(maxsize=4096)
 def location_text_names(target):
-    """Return configured city names and their common feed spelling aliases."""
     target_variants = _location_word_variants(target)
     names = {target}
     for group in _CITY_NAME_GROUPS:
@@ -211,7 +201,6 @@ def location_text_names(target):
 
 
 def location_text_matches(value, target):
-    """Match a whole city or region name in a feed's free-text work location."""
     value_variants = _location_word_variants(value)
     target_variants = {variant for name in location_text_names(target)
                        for variant in _location_word_variants(name)}
@@ -235,7 +224,6 @@ def location_text_matches(value, target):
 
 
 def _work_location_text_evidence(job):
-    """Return independent text/code pairs for each listed work location."""
     locations = list(job.locations or ())
     raw_values = []
     if isinstance(job.location_text, str):
@@ -261,7 +249,6 @@ def _work_location_text_evidence(job):
 
 
 def location_text_countries(value):
-    """Return countries named in a work-location string, including short country codes."""
     words = _location_words(value)
     codes = {code for name, code in _COUNTRIES.items() if location_text_matches(words, name)}
     if isinstance(value, str):
@@ -306,10 +293,7 @@ def location_text_countries(value):
     return codes
 
 
-# WGS84 city centroids for German cities and major tech/industrial employer hubs.
-# Used when an ATS feed provides a city name without source coordinates.
 _GERMAN_CITY_CENTROIDS: dict[str, tuple[float, float]] = {
-    # Baden-Württemberg
     'karlsruhe': (49.0068705, 8.4034195),
     'stuttgart': (48.7758459, 9.1829321),
     'mannheim': (49.4874592, 8.4660395),
@@ -342,7 +326,6 @@ _GERMAN_CITY_CENTROIDS: dict[str, tuple[float, float]] = {
     'goeppingen': (48.7025000, 9.6527780),
     'goppingen': (48.7025000, 9.6527780),
     'ravensburg': (47.7819440, 9.6136110),
-    # Bayern
     'muenchen': (48.1351253, 11.5819806),
     'munchen': (48.1351253, 11.5819806),
     'munich': (48.1351253, 11.5819806),
@@ -372,18 +355,15 @@ _GERMAN_CITY_CENTROIDS: dict[str, tuple[float, float]] = {
     'unterfoehring': (48.1916670, 11.6458330),
     'unterfohring': (48.1916670, 11.6458330),
     'ottobrunn': (48.0644440, 11.6638890),
-    # Berlin & Brandenburg
     'berlin': (52.5200066, 13.4049540),
     'potsdam': (52.3905689, 13.0644729),
     'cottbus': (51.7563108, 14.3328679),
     'brandenburg an der havel': (52.4125287, 12.5316444),
     'frankfurt oder': (52.3471400, 14.5506200),
     'frankfurt an der oder': (52.3471400, 14.5506200),
-    # Bremen & Hamburg
     'bremen': (53.0792962, 8.8016937),
     'bremerhaven': (53.5395845, 8.5809419),
     'hamburg': (53.5510846, 9.9936819),
-    # Hessen
     'frankfurt': (50.1109221, 8.6821267),
     'frankfurt am main': (50.1109221, 8.6821267),
     'wiesbaden': (50.0782184, 8.2397608),
@@ -400,12 +380,10 @@ _GERMAN_CITY_CENTROIDS: dict[str, tuple[float, float]] = {
     'ruesselsheim': (49.9950000, 8.4119440),
     'russelsheim': (49.9950000, 8.4119440),
     'bad vilbel': (50.1783330, 8.7361110),
-    # Mecklenburg-Vorpommern
     'rostock': (54.0924406, 12.0991466),
     'schwerin': (53.6355022, 11.4012499),
     'greifswald': (54.0865463, 13.3923414),
     'stralsund': (54.3091154, 13.0818090),
-    # Niedersachsen
     'hannover': (52.3758916, 9.7320104),
     'hanover': (52.3758916, 9.7320104),
     'braunschweig': (52.2688736, 10.5267696),
@@ -419,7 +397,6 @@ _GERMAN_CITY_CENTROIDS: dict[str, tuple[float, float]] = {
     'salzgitter': (52.1544215, 10.4150226),
     'lueneburg': (53.2464212, 10.4115179),
     'luneburg': (53.2464212, 10.4115179),
-    # Nordrhein-Westfalen
     'koeln': (50.9375310, 6.9602786),
     'koln': (50.9375310, 6.9602786),
     'cologne': (50.9375310, 6.9602786),
@@ -462,7 +439,6 @@ _GERMAN_CITY_CENTROIDS: dict[str, tuple[float, float]] = {
     'witten': (51.4439000, 7.3531000),
     'halle westf': (52.0602780, 8.3602780),
     'halle westfalen': (52.0602780, 8.3602780),
-    # Rheinland-Pfalz & Saarland
     'mainz': (49.9928617, 8.2472526),
     'ludwigshafen': (49.4774100, 8.4451800),
     'ludwigshafen am rhein': (49.4774100, 8.4451800),
@@ -472,7 +448,6 @@ _GERMAN_CITY_CENTROIDS: dict[str, tuple[float, float]] = {
     'worms': (49.6341372, 8.3507182),
     'saarbruecken': (49.2401572, 6.9969327),
     'saarbrucken': (49.2401572, 6.9969327),
-    # Sachsen & Sachsen-Anhalt
     'dresden': (51.0504088, 13.7372621),
     'leipzig': (51.3396955, 12.3730747),
     'chemnitz': (50.8278450, 12.9213697),
@@ -484,7 +459,6 @@ _GERMAN_CITY_CENTROIDS: dict[str, tuple[float, float]] = {
     'halle saale': (51.4969802, 11.9688029),
     'halle an der saale': (51.4969802, 11.9688029),
     'dessau rosslau': (51.8386400, 12.2455500),
-    # Schleswig-Holstein
     'kiel': (54.3232927, 10.1227652),
     'luebeck': (53.8654673, 10.6865593),
     'lubeck': (53.8654673, 10.6865593),
@@ -493,7 +467,6 @@ _GERMAN_CITY_CENTROIDS: dict[str, tuple[float, float]] = {
     'neumunster': (54.0713600, 9.9900200),
     'oldenburg in holstein': (54.2933330, 10.8858330),
     'oldenburg holstein': (54.2933330, 10.8858330),
-    # Thüringen
     'erfurt': (50.9847679, 11.0298799),
     'jena': (50.9270540, 11.5892372),
     'gera': (50.8848400, 12.0798100),
@@ -503,10 +476,6 @@ _GERMAN_CITY_CENTROIDS: dict[str, tuple[float, float]] = {
 
 
 def resolve_german_city_centroid(label, country=None):
-    """Return a WGS84 (latitude, longitude) centroid for a known German city label, or None.
-
-    Never overrides an explicit foreign country code or foreign country named in ``label``.
-    """
     if not isinstance(label, str) or not label.strip():
         return None
     explicit_country = country_code(country)
@@ -516,16 +485,11 @@ def resolve_german_city_centroid(label, country=None):
     if text_countries and 'DE' not in text_countries:
         return None
     full_variants = _location_word_variants(label)
-    # Check full phrase first so disambiguated names ("Frankfurt (Oder)", "Halle Westfalen",
-    # "Oldenburg in Holstein") resolve accurately before splitting on separators.
     for variant in full_variants:
         if variant in _GERMAN_CITY_CENTROIDS:
             return _GERMAN_CITY_CENTROIDS[variant]
-    # Try leading locality segment before "," or " - " or "(" (e.g. "München, Bayern, Germany",
-    # "Stuttgart - Hybrid", "Frankfurt am Main (DE)").
     primary = label.split(' - ', 1)[0].split(',', 1)[0].split('(', 1)[0].strip()
     if primary:
-        # Guard ambiguous city stems when a more specific disambiguator appears later in label.
         has_oder = any(p in f' {v} ' for v in full_variants for p in (' frankfurt oder ', ' frankfurt an der oder '))
         has_westf = any(p in f' {v} ' for v in full_variants for p in (' halle westf ', ' halle westfalen '))
         has_holstein = any(p in f' {v} ' for v in full_variants for p in (' oldenburg in holstein ', ' oldenburg holstein '))
@@ -542,7 +506,6 @@ def resolve_german_city_centroid(label, country=None):
 
 
 def location_text_states(value):
-    """Return German states explicitly named in a work-location string."""
     phrases_by_state = {state: [state] for state in GERMAN_STATES}
     for phrase, state in _STATE_TEXT_ALIASES.items():
         phrases_by_state[state].append(phrase)
@@ -592,11 +555,6 @@ def _location_text_is_unspecified(value):
 
 
 def vacancy_text_scope(job, *, place=None, state=None, country=None):
-    """Use meaningful vacancy locations as authoritative scope evidence.
-
-    None signals that the location is missing or generic, so callers may use
-    their existing employer-location fallback.
-    """
     evidence = _work_location_text_evidence(job)
     meaningful = [(value, code, latitude, longitude) for value, code, latitude, longitude in evidence
                   if not _location_text_is_unspecified(value)]
@@ -614,9 +572,6 @@ def vacancy_text_scope(job, *, place=None, state=None, country=None):
             eligible_values.append(value)
             if location_text_matches(value, place):
                 return True
-        # A different city name can still be within a configured radius. Let
-        # precise work-location coordinates decide that case; without them the
-        # meaningful text rules the job out of this city.
         if eligible_values and any(location.latitude is not None and location.longitude is not None
                for location in job.locations):
             return None
@@ -709,14 +664,11 @@ REMOTE_SCOPE_METADATA_FIELDS = (
 
 
 def _remote_scope(job):
-    """Office addresses do not establish applicant permission to work remotely."""
     if not fully_remote(job):
         return set(), False
     raw = job.raw_metadata or {}
     for key in _REMOTE_COUNTRY_REQUIREMENT_FIELDS:
         values = raw.get(key)
-        # Producers use missing/null fields and empty country lists for absent scope.
-        # Other present values must parse, including falsey malformed objects/scalars.
         if values is None or isinstance(values, list) and not values:
             continue
         values = values if isinstance(values, list) else [values]
@@ -736,10 +688,6 @@ def _remote_scope(job):
 
 
 def workplace_outside_country(job, country) -> bool:
-    """True only when the posting states where the work happens and none of it is in
-    ``country``: every listed workplace is abroad, or a remote posting is restricted to
-    other countries. Missing or generic locations are never evidence of being abroad.
-    Same rules as ``geographic_scope`` for a country search."""
     country = country_code(country)
     if not country:
         return False
@@ -755,9 +703,6 @@ def workplace_outside_country(job, country) -> bool:
             return False
         if country == 'DE' and (location_text_states(value) or _location_state(location_country, latitude, longitude)):
             return False
-        # An unrecognised place name (a small German town missing from the gazetteer) is
-        # not evidence of being abroad; only a named foreign country, a foreign country
-        # code or coordinates are.
         abroad = (bool(text_countries) or bool(location_country)
                   or (country == 'DE' and latitude is not None and longitude is not None))
         if not abroad:
@@ -773,7 +718,6 @@ UNKNOWN_WORK_LOCATION = 'Work location not stated in the posting'
 
 
 def states_work_location(job):
-    """Whether the posting names any workplace: meaningful text, a country code or coordinates."""
     if any(not _location_text_is_unspecified(value) for value, *_ in _work_location_text_evidence(job)):
         return True
     return any(country_code(location.country_code) or location.latitude is not None or location.longitude is not None
@@ -781,11 +725,6 @@ def states_work_location(job):
 
 
 def employer_in_scope(job, *, country=None, state=None):
-    """The employer (or source feed) is in the searched country/state.
-
-    Never evidence of the workplace; it only decides whether a posting that
-    states no work location at all is worth showing as "location unknown".
-    """
     feed_company = job.feed.company if job.feed is not None else None
     companies = [company for company in (job.employer_company, feed_company) if company is not None]
     if state:
@@ -800,7 +739,6 @@ def employer_in_scope(job, *, country=None, state=None):
 
 
 def unknown_location_scope(job, *, country=None, state=None):
-    """Keep a posting without any stated workplace, flagged as location unknown."""
     if fully_remote(job) or states_work_location(job) or not employer_in_scope(job, country=country, state=state):
         return None
     return {'eligible': True, 'reason': None, 'unknowns': [UNKNOWN_WORK_LOCATION], 'match_kind': 'location_unknown'}
@@ -832,7 +770,6 @@ def geographic_scope(job, latitude, longitude, radius_km, place=None, country=No
             if country == 'DE' and _location_state(location_country, location.latitude, location.longitude) is not None:
                 return {'eligible': True, 'reason': None, 'unknowns': [], 'match_kind': 'in_area'}
             continue
-        # A partial coordinate is not evidence that the city-text fallback is safe.
         if location.latitude is not None or location.longitude is not None:
             if location.latitude is not None and location.longitude is not None and latitude is not None and longitude is not None:
                 if haversine_m(latitude, longitude, location.latitude, location.longitude) <= radius_km * 1000:
@@ -882,7 +819,6 @@ def vacancy_keys(job):
         employer_id = company.id
     requisition = (job.raw_metadata or {}).get('requisition_id')
     if requisition not in (None, '') and isinstance(requisition, (str, int)):
-        # Company identity keeps existing Greenhouse language-variant behavior.
         keys.append(('requisition', job.feed.provider, 'company', job.feed.company_id, str(requisition)))
         if job.feed.tenant:
             keys.append(('requisition', job.feed.provider, 'tenant', job.feed.tenant, str(requisition)))
@@ -895,11 +831,6 @@ def vacancy_keys(job):
         if len(title) >= 8 and title not in _GENERIC_VACANCY_TITLES:
             if location:
                 keys.append(('employer-vacancy', employer_id, title, location, job.date_posted[:10]))
-            # Boards format one place differently ("80331 München, Bayern" vs
-            # "München") and often stamp a repost a few days apart. Two
-            # overlapping weekly grids make postings at most three days apart
-            # always share a key and postings more than six days apart never
-            # do, so months-old reposts stay separate.
             place = _vacancy_place(job)
             posted = _posted_day(job.date_posted)
             if place and posted is not None:
@@ -929,7 +860,6 @@ def _posted_day(value):
 
 
 def _locality(label):
-    """Normalized city of one place label, ignoring postal codes and regions."""
     if not isinstance(label, str):
         return ''
     for part in re.split(r'[,;/|()]', label):

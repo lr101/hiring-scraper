@@ -1,8 +1,3 @@
-"""Versioned, evidence-backed job signals and an explainable local matching baseline.
-
-Scores express overlap with a user's interests, never a probability of being hired.
-Skill mentions are not automatically treated as mandatory qualifications.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -32,7 +27,6 @@ _COMPANY_ACTOR_RE = re.compile(
 
 
 def other_actor(text):
-    """A sentence whose subject is a team, manager or the employer, not the applicant."""
     return bool(_OTHER_ACTOR.search(text) or _COMPANY_ACTOR_RE.match(text))
 
 SKILLS = {
@@ -134,7 +128,6 @@ LANGUAGE_PATTERNS = {
     'Italian': re.compile(r'\b(?:italian|italienisch(?:kenntnis(?:se)?)?)\b', re.I),
     'Dutch': re.compile(r'\b(?:dutch|niederländisch(?:kenntnis(?:se)?)?)\b', re.I),
     'Portuguese': re.compile(r'\b(?:portuguese|portugiesisch(?:kenntnis(?:se)?)?)\b', re.I),
-    # English "polish" is also a common verb; keep the demonym capitalized.
     'Polish': re.compile(r'\b(?:Polish|Polnisch|polnisch(?:e[nrs]?|kenntnis(?:se)?)?)\b'),
     'Russian': re.compile(r'\b(?:russian|russisch(?:kenntnis(?:se)?)?)\b', re.I),
     'Turkish': re.compile(r'\b(?:turkish|türkisch(?:kenntnis(?:se)?)?)\b', re.I),
@@ -211,7 +204,6 @@ LANGUAGE_EXPECTED_FOLLOWING = re.compile(
 
 
 def _qualitative_language_level(text: str) -> tuple[str, list[str]] | None:
-    """Return a conservative CEFR floor and the wording's estimated range."""
     for pattern, minimum, maximum in LANGUAGE_QUALITATIVE_LEVELS:
         if pattern.search(text):
             return minimum, [minimum, maximum]
@@ -242,7 +234,6 @@ def _merge_language_modalities(first: str | None, second: str | None) -> str | N
 
 
 def _language_modifier_segments(before: str, after: str, *, has_next_language: bool) -> tuple[str, str]:
-    """Keep modifiers on their side of a language list's conjunction boundary."""
     separator = r'\b(?:and|und|or|oder)\b|,'
     before = before[-70:]
     after = after[:70]
@@ -305,7 +296,6 @@ def _language_modifier_evidence(text: str) -> bool:
 
 
 def _shared_language_requirement(clause: str, language_hits: list[tuple[str, re.Match]]) -> bool:
-    """Recognize a requirement attached to a plain list of languages only."""
     if len(language_hits) < 2:
         return False
     for (_, left), (_, right) in zip(language_hits, language_hits[1:]):
@@ -323,7 +313,6 @@ def _shared_language_requirement(clause: str, language_hits: list[tuple[str, re.
 def plain_text(value) -> str:
     if not isinstance(value, str):
         return ''
-    # Bound parser input while retaining late job content after large navigation blocks.
     chunks = [value] if len(value) <= 240000 else [value[:120000], value[-120000:]]
     parts = []
     for chunk in chunks:
@@ -336,7 +325,6 @@ def plain_text(value) -> str:
 
 @lru_cache(maxsize=4096)
 def _canonical_language(name) -> str:
-    """Map a localized profile language name ('Englisch') to the matcher's English name."""
     text = str(name).strip()
     return next((canonical for canonical, pattern in LANGUAGE_PATTERNS.items() if pattern.fullmatch(text)), text)
 
@@ -346,7 +334,6 @@ def _pattern(term: str):
 
 
 def _evidence(value, text, match, source):
-    # Excerpts widen to whole words so display text never starts or ends mid-word.
     start, end = max(0, match.start() - 50), min(len(text), match.end() + 70)
     while 0 < start < match.start() and not text[start - 1].isspace():
         start -= 1
@@ -401,9 +388,6 @@ def _quantified_scripting_lists(text: str):
 
 
 def _requirement_clauses(sentence: str) -> list[str]:
-    """Keep shared wording together, but separate independently qualified clauses."""
-    # Keep this measured one-of list intact: its commas cannot create independent
-    # requirements or detach an optional qualifier from the end of the clause.
     protected = {}
     for index, match in reversed(list(enumerate(_quantified_scripting_lists(sentence)))):
         marker = f'\ue000q{index}\ue001'
@@ -446,8 +430,6 @@ def _requirement_clauses(sentence: str) -> list[str]:
                            if (match := pattern.search(part))), key=lambda match: match.start())
             return bool(hits and _direct_language_requirement(part[:hits[0].start()], part[hits[-1].end():]))
 
-        # Group language-list members from their trailing qualifier before
-        # an earlier independent scope can absorb an unqualified member.
         for index in range(len(parts) - 2, -1, -1):
             member = re.sub(r'\b(?:A1|A2|B1|B2|C1|C2)\b', '', parts[index], flags=re.I).strip()
             following = parts[index + 1]
@@ -455,8 +437,6 @@ def _requirement_clauses(sentence: str) -> list[str]:
             if (any(pattern.fullmatch(member) for pattern in LANGUAGE_PATTERNS.values()) and
                     following_scoped and any(pattern.search(following) for pattern in LANGUAGE_PATTERNS.values())):
                 parts[index:index + 2] = [parts[index] + ' and ' + following]
-        # Group a qualified language list from its final shared requirement
-        # suffix before the left-to-right scope pass can detach early items.
         if (has_language_requirement(parts[-1]) and
                 not (OPTIONAL.search(parts[-1]) or NON_REQUIREMENT.search(parts[-1]))):
             chain_start = len(parts) - 1
@@ -505,8 +485,6 @@ def _requirement_clauses(sentence: str) -> list[str]:
         clauses.append(current)
         return clauses
 
-    # Resolve clause boundaries before splitting coordinated lists: their trailing
-    # qualifier must stay with the whole list when deciding the outer scope.
     barriers = re.split(r'\b(?:but|aber|jedoch)\b|\s+[-–]\s+(?=(?:gute|good|fluent|fließende)\s+(?:englisch|english|deutsch|german))', sentence, flags=re.I)
     clauses = [clause for barrier in barriers for clause in split_scoped(barrier, None)]
     parts = [part for clause in clauses for part in split_scoped(clause, r'\b(?:and|und)\b')]
@@ -522,8 +500,6 @@ def _required_context(sentence: str, *, explicit: bool = False, duties: bool = F
     if (polarity is None and OPTIONAL.search(sentence)) or NON_REQUIREMENT.search(sentence):
         return False
     if duties:
-        # Requirements can be a deliverable ("gather requirements"), while
-        # explicit applicant cues such as "Python required" still apply here.
         sentence = re.sub(
             r'\b(?:gather(?:ing)?|collect(?:ing)?|analy[sz](?:e|ing)|document(?:ing)?|'
             r'manag(?:e|ing)|defin(?:e|ing)|erheben|erfassen|sammeln|analysieren|dokumentieren)\s+'
@@ -557,7 +533,6 @@ def _experience_years(match) -> int | float | None:
 
 
 def _is_experience_match(match) -> bool:
-    """Ignore bare durations unless the wording explicitly signals experience."""
     context = any(match.group(name) for name in
                   ('range_context', 'minimum_context', 'adjective_context', 'reverse_term'))
     explicit_minimum = any(match.group(name) for name in ('marker', 'plus', 'reverse_marker'))
@@ -565,7 +540,6 @@ def _is_experience_match(match) -> bool:
 
 
 def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[dict], list[dict], list[dict]]:
-    """Extract stated requirements from the sentence containing the evidence."""
     experience = None
     languages = []
     qualifications = []
@@ -632,9 +606,6 @@ def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[d
                                    not re.fullmatch(r'A1|A2|B1|B2|C1|C2', level_value) else level_value)
                     info = {'level': level_value, 'inferred': False, 'range': None} if level_value else None
                     if not info:
-                        # Remove the language token while keeping its localized
-                        # modifiers adjacent, so phrases like “strong English
-                        # language skills” retain the “strong language skills” cue.
                         nearby = f'{modifier_before} {modifier_after}'
                         estimate = None if non_language_tail else _qualitative_language_level(nearby)
                         if estimate:
@@ -691,8 +662,6 @@ def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[d
                     direct_language_requirement = _direct_language_requirement(modifier_before, modifier_after)
                     if (index + 1 < len(language_hits) and
                             re.fullmatch(r'\s*[.!?,;:)]*\s*', modifier_after)):
-                        # A requirement verb before the first language cannot
-                        # borrow the empty segment created by the next list item.
                         direct_language_requirement = _direct_language_requirement('', modifier_after)
                     language_signal = bool(level or language_fluency or applicant_language or
                                            modality_requirement or
@@ -746,9 +715,6 @@ def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[d
                             deferred.append({**_evidence(match.group(1), clause, match, source),
                                              'kind': 'scripting_alternative', 'clause_key': clause_key(clause)})
                     for name, aliases in SKILLS.items():
-                        # General skill evidence still uses the original text. Defer
-                        # hard list-member interpretation when some alternatives
-                        # (such as bash/Perl) are outside our skill vocabulary.
                         found = next((hit for alias in aliases for hit in _pattern(alias).finditer(clause)
                                       if not any(start <= hit.start() and hit.end() <= end
                                                  for start, end in alternative_spans)), None)
@@ -851,7 +817,6 @@ def enrich_job(job: dict) -> dict:
 
 
 def profile_content_sources(profile: dict) -> tuple[tuple[str, str], ...]:
-    """Project only career facts, so contacts and drafting preferences cannot affect ranking."""
     sources = [('summary', profile.get('summary') or '')]
     for index, entry in enumerate((profile.get('application_details') or {}).get('experiences') or []):
         sources.append((f'experience.{index}', entry.get('description') or ''))
@@ -866,14 +831,11 @@ def profile_content_sources(profile: dict) -> tuple[tuple[str, str], ...]:
         note = evidence.get('note') if isinstance(evidence, dict) else None
         if isinstance(note, str) and note.strip():
             sources.append((f'skill_evidence.{name}.note', note))
-    # Saved profiles pass this compact projection instead of personal details.
     sources.extend(tuple(row) for row in profile.get('content_sources') or [])
     return tuple(dict.fromkeys((source, text) for source, text in sources if text))
 
 
 def _credential_evidence(text, hit, certifications):
-    # Only explicit, current, same-scope saved credentials clear a license gate.
-    # A career aspiration or employment near licensed colleagues cannot do so.
     phrase = text[:hit.end()].split(':')[-1]
     suffix = re.match(r'\s+in\s+(.+?)(?=\s+(?:is |are )?(?:required|mandatory)|[.;]|$)', text[hit.end():], re.I)
     if suffix:
@@ -910,7 +872,6 @@ def _identity_url(url: str) -> str:
 
 
 def detail_updates(job: dict, body: bytes | str, page_url: str) -> dict:
-    """Hydrate only an unambiguous JSON-LD posting matching both URL and title."""
     doc = Document()
     doc.feed(body.decode('utf-8', errors='replace') if isinstance(body, bytes) else body)
     candidates = []
@@ -955,11 +916,6 @@ def detail_updates(job: dict, body: bytes | str, page_url: str) -> dict:
 
 
 def _html_detail_updates(job: dict, body: bytes | str, page_url: str) -> dict:
-    """Fallback to a single matching job heading in main/article, with role sections.
-
-    Shared overview/fragment URLs, unrelated roles and site navigation cannot supply
-    a description. Explicit 'other jobs' sections terminate the role text.
-    """
     from hiring_scraper.html_jobs import _TreeParser, _Element
     parsed_url = urlsplit(page_url)
     if parsed_url.fragment or urlsplit(job['url']).fragment:
@@ -998,7 +954,6 @@ def _html_detail_updates(job: dict, body: bytes | str, page_url: str) -> dict:
         if not verified and len(text) <= len(plain_text(job.get('description'))):
             continue
         raw = dict(job.get('raw_metadata') or {})
-        # Any old detail-specific structured fields are invalid after a new HTML snapshot.
         raw['detail_requirements'] = {}
         if 'detail_listing_description' not in raw:
             raw['detail_listing_description'] = job.get('description')

@@ -1,17 +1,3 @@
-"""Deterministic gate evaluator over full posting context and saved profile facts.
-
-Hard fails (eligible=False) are emitted ONLY for explicit, cited incompatibilities:
-  (a) Excluded title term matching the job title.
-  (b) Explicit mandatory on-site attendance text vs willing_to_work_onsite=False.
-  (c) Explicitly denied work authorisation for the jurisdiction bound to the
-      permit phrase (with no sponsorship alternative).
-
-Every hard fail carries ``job_quote``, ``profile_source``, and ``profile_quote``.
-Language shortfalls (explicit CEFR / native-level or qualitative wording),
-metadata-only onsite, sponsorship alternatives, missing profile fields, and
-unverified formal prerequisites produce structured verify flags and bounded soft
-point deductions — never hard fails.
-"""
 from __future__ import annotations
 
 from typing import Any
@@ -66,7 +52,6 @@ __all__ = [
 
 
 def evaluate_gates(job: dict, profile: dict, enriched: dict) -> dict[str, Any]:
-    """Run the single deterministic gate evaluator over full posting context + profile facts."""
     raw = job.get('raw_metadata') or {}
     parsed_texts = parse_job_requirement_texts(job_requirement_texts(job))
 

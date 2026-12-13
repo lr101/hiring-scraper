@@ -1,4 +1,3 @@
-"""Saved portraits survive edits and are kept out of profile prose."""
 import asyncio
 import base64
 import json
@@ -106,7 +105,6 @@ class ProfilePhotoTests(unittest.TestCase):
         self.assertIsNone(profile.photo)
         with Session(self.engine) as other_session:
             profiles.store_profile_photo(other_session, self.profile_id, 'other-tab.png', self.png)
-        # This tab still has a cached empty relationship when its upload arrives.
         self.assertIsNone(profile.photo)
         self.upload(filename='this-tab.png')
         self.assertEqual(profiles.list_profiles(self.session)['items'][0]['photo']['filename'], 'this-tab.png')

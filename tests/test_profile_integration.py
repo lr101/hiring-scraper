@@ -147,7 +147,6 @@ class ProfileIntegrationTests(unittest.TestCase):
             scores = session.scalars(select(models.ProfileJobMatch).where(models.ProfileJobMatch.profile_id == profile.id)).all()
             self.assertEqual(len(scores), 1)
             score = scores[0].match_score
-            # These inputs are read only while drafting applications, never by the matcher.
             profiles.update_profile(profile.id, profiles.ProfileRequest(name='Renamed', skills=['Python'],
                 matching_defaults={'min_match_score': 0},
                 custom_instructions='Use direct prose.', application_details={'email': 'new@example.org'},
@@ -173,7 +172,6 @@ class ProfileIntegrationTests(unittest.TestCase):
             {'application_personalization': {'career_evidence': career_evidence}},
         ]:
             with self.subTest(content=list(content)), Session(self.engine) as session:
-                # Radius keeps one profile: start each case from a fresh one.
                 for existing in session.scalars(select(models.UserProfile.id)).all():
                     profiles.delete_profile(existing, session)
                 saved = profiles.create_profile(profiles.ProfileRequest(name='Developer',
@@ -198,8 +196,6 @@ class ProfileIntegrationTests(unittest.TestCase):
                                              offset=0, limit=40, session=session)
                 self.assertIn(job.id, {item['id'] for item in page['items']})
                 match = next(item['profile_match'] for item in page['items'] if item['id'] == job.id)
-                # Documented core duties can produce a strong local score
-                # despite a different title.
                 self.assertGreaterEqual(match['score'], 30)
                 self.assertTrue(any(duty['status'] == 'direct' for duty in match['duty_evidence']['duties']))
 
@@ -314,7 +310,6 @@ class ProfileIntegrationTests(unittest.TestCase):
             items = profiles.list_profiles(session)['items']
             self.assertEqual([(item['id'], item['name'], item['skills']) for item in items],
                              [(created['id'], 'Only profile', ['Python'])])
-            # Once the profile is deleted, a new one can be created again.
             profiles.delete_profile(created['id'], session)
             replacement = profiles.create_profile(profiles.ProfileRequest(name='Replacement'), session)
             self.assertEqual([item['id'] for item in profiles.list_profiles(session)['items']], [replacement['id']])
@@ -370,7 +365,6 @@ class ProfileIntegrationTests(unittest.TestCase):
         from pydantic import ValidationError
         profiles = self.profile_api()
         valid={'id':'role-1','company':'Example','title':'Engineer','start':'2021-03','end':'2022','current':False}
-        # A valid control prevents unsupported-field rejection from masking the date assertions.
         profiles.ProfileRequest(name='Engineer', application_details={'experiences':[valid]})
         for entries in [[{**valid,'start':'2021-13'}], [{**valid,'end':'2020'}],
                         [{**valid,'current':True}], [valid,valid], [valid,{**valid,'id':'role-2'}]]:

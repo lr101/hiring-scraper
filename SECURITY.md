@@ -17,7 +17,7 @@ If that option is unavailable, contact the
 [maintainer](https://github.com/lr101) through a private contact method listed on
 their profile. If no private method is listed, open an issue asking only for a
 private security contact, without vulnerability details. Maintainers should enable
-private reporting as described in [the maintainer checklist](docs/maintaining.md).
+private reporting as described in [the repository settings guide](docs/ci.md#repository-settings).
 
 Include the affected version or commit, reproduction steps using sanitized data,
 impact, and any suggested mitigation. Allow maintainers time to investigate and

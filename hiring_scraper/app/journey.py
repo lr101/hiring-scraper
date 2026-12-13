@@ -1,8 +1,3 @@
-"""Journey: per-profile application stages, the application list and momentum.
-
-Stage changes record momentum events once per vacancy, so weekly goals,
-streaks and rewards never double count an application.
-"""
 from __future__ import annotations
 
 import os
@@ -119,15 +114,9 @@ def get_application_momentum(session: Session = Depends(get_session)) -> dict[st
 def set_job_application(profile_id: int, job_id: int, request: ApplicationRequest,
                         session: Session = Depends(get_session)) -> dict[str, Any]:
     require_profile(profile_id, session)
-    # Index in its own transaction before taking row locks, then release the
-    # identity union guard before holding the profile like a publisher does.
     index_vacancy_identities(session, [job_id])
     session.commit()
-    # Serialize briefly with auto-apply send authorisation (same advisory lock key).
     session.execute(text('SELECT pg_advisory_xact_lock(85793011, 12)'))
-    # Serialize tracking with source closure before reading the posting state.
-    # Only application state changes; NO KEY UPDATE serializes source closure
-    # and allows a concurrent match-index foreign-key check to finish.
     job = session.scalar(select(Job).where(Job.id == job_id).with_for_update(key_share=True)
                          .execution_options(populate_existing=True))
     if job is None:
@@ -137,8 +126,6 @@ def set_job_application(profile_id: int, job_id: int, request: ApplicationReques
     canonical_application = canonical_application_states_for_jobs(session, profile_id, [job]).get(job.id)
     previous_status = canonical_application.status if canonical_application else None
     requested_status = request.status
-    # Opening a retained source copy can submit its default New state. Keep an
-    # existing decision unless the request explicitly undoes it.
     if (canonical_application is not None and canonical_application.job_id != job.id
             and request.status == 'new' and request.action != 'undo'
             and previous_status != 'new'):
@@ -153,7 +140,6 @@ def set_job_application(profile_id: int, job_id: int, request: ApplicationReques
         else:
             target_status = 'rejected' if request.status in APPLIED_STATUSES else 'closed'
         request = request.model_copy(update={'status': target_status})
-    # Atomic upsert makes repeat saves and simultaneous requests safe on both stores.
     insert = dialect_insert(session)
     now = utcnow()
     statement = insert(JobApplication).values(profile_id=profile_id, job_id=target_job_id,
@@ -230,8 +216,6 @@ def list_job_applications(profile_id: int,
 
 
 def _analysis_backlog(session, profile_ids) -> int:
-    """Active postings still waiting for the local models (gated analysis work, or pair
-    evidence for the selected profiles). Closed, gated-out and retrying postings are excluded."""
     from sqlalchemy import union
     from hiring_scraper.app.analysis_gate import eligible_analysis_queue_statement
     from hiring_scraper.app.models import MatchEvidenceQueue
@@ -246,10 +230,6 @@ def _analysis_backlog(session, profile_ids) -> int:
 
 
 def analysis_progress(session, profile_ids) -> dict[str, Any]:
-    """Local model progress over active postings: gated postings read by the LLM,
-    postings skipped by the automatic gates (age, workplace, similarity or rule-out), queued
-    postings the current pace will not reach before they age out, and profile matches scored
-    by the reranker."""
     from sqlalchemy import exists
     from hiring_scraper.app.analysis_gate import (
         eligible_analysis_queue_statement, fresh_job_clause, max_age_days, min_similarity, user_intent_job_exists,
@@ -274,8 +254,6 @@ def analysis_progress(session, profile_ids) -> dict[str, Any]:
                                    JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES)))
         .select_from(JobAnalysis).join(Job, Job.id == JobAnalysis.job_id).where(active)).one()
     has_analysis = exists().where(JobAnalysis.job_id == JobAnalysisQueue.job_id)
-    # Unscored postings are undecided: the pre-ranker classifies workplaces
-    # once, rather than a UI poll rechecking the entire ingestion backlog.
     awaiting_prerank = and_(
         JobAnalysisQueue.priority.is_(False),
         ~user_intent_job_exists(JobAnalysisQueue.job_id),
@@ -305,8 +283,6 @@ def analysis_progress(session, profile_ids) -> dict[str, Any]:
         'awaiting_prerank': awaiting_count,
         'last_hour': last_hour_count,
         'last_day': last_day_count,
-        # The queue is read best-first; at the last day's pace only about this many more
-        # postings fit in the freshness window, so the lower-ranked rest likely ages out unread.
         'out_of_reach': max(0, queued_count - last_day_count * max_days) if last_day_count else 0,
     }
 
@@ -361,9 +337,6 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
         if not selected_statuses or any(value not in APPLICATION_STATUSES for value in selected_statuses):
             raise HTTPException(status_code=422, detail='statuses contains an unknown application state')
 
-    # Reads never scan the inventory or match synchronously: the profile match
-    # worker backfills stale profiles and drains changed jobs, while saved
-    # application stages stay usable and the page reports pending work.
     from hiring_scraper.app.models import MatchDirtyJob
     matching_pending = (any(profile_match_index_stale(profile) for profile in profiles)
                         or session.scalar(select(MatchDirtyJob.job_id).limit(1)) is not None)
@@ -375,15 +348,12 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
     applications = [application for application in canonical_states
                     if not selected_statuses or application.status in selected_statuses]
     total = len(applications)
-    # Stored ranks remain usable while bounded worker pages rebuild them.
-    # Matching card details below is limited to the requested page.
     order = {
         'posted': lambda row: (row.posted_rank, row.match_rank, row.discovered_rank, row.id),
         'discovered': lambda row: (row.discovered_rank, row.match_rank, row.posted_rank, row.id),
         'match': lambda row: (row.match_rank, row.discovered_rank, row.posted_rank, row.id),
     }[sort]
     applications = sorted(applications, key=order, reverse=True)[offset:offset + limit]
-    # Bind only this page's stable job IDs, regardless of the full Journey size.
     jobs = session.scalars(select(Job).where(Job.id.in_({row.job_id for row in applications})).options(
         joinedload(Job.feed).joinedload(JobFeed.company), joinedload(Job.employer_company),
         selectinload(Job.locations))).unique().all() if applications else []
@@ -423,22 +393,13 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
             cards[pair] = card
         else:
             fallback_pairs.append(pair)
-    # One ranking score drives pagination and display: the stored match score the
-    # page was ordered by. Cards that cannot show it faithfully are flagged pending;
-    # the page is never re-sorted by a different (freshly computed) score.
     ranks = {(row.profile_id, row.job_id): row.match_rank for row in applications}
     fallback_pairs_ranked = [pair for pair in fallback_pairs if ranks[pair] >= 0]
     for pair in fallback_pairs:
         if ranks[pair] < 0:
-            # No stored score (outside the indexed scope or not indexed yet): ranked
-            # last and shown without a score card rather than an out-of-order score.
             cards[pair] = None
     fallback_pairs = fallback_pairs_ranked
     for pair in fallback_pairs:
-        # No faithful stored explanation for the rank this page was ordered by:
-        # show that rank as a neutral, refreshing card. Freshly computed evidence
-        # (tier, skills) could contradict the displayed score, so the worker's
-        # rematch supplies it instead.
         matching_pending = True
         card = {'score': ranks[pair], 'refreshing': True}
         stored = getattr(snapshots.get(pair), 'match', None)
@@ -455,7 +416,6 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
         item['profile_name'] = profiles_by_id[application.profile_id].name
         item['profile_match'] = cards[(application.profile_id, application.job_id)]
         items.append(item)
-    # Postings the local models still have to read; they join Journey once analysed.
     analysis_backlog = _analysis_backlog(session, selected_ids)
     return {'profile_ids': selected_ids, 'items': items, 'counts': counts,
             'total': total,

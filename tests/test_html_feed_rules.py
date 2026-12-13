@@ -1,4 +1,3 @@
-"""Career-page rules both feed workers apply when they save postings."""
 import unittest
 from unittest.mock import patch
 

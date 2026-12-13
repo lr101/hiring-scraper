@@ -1,4 +1,3 @@
-"""PostgreSQL tests for bounded background cleanup and its protection invariants."""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -148,7 +147,6 @@ class CleanupTests(unittest.TestCase):
             recent_job = self._make_job(session, 'recent-closed', is_active=False, closed_days_ago=5)
             active_job = self._make_job(session, 'active', is_active=True)
 
-            # Attach derived rows + untouched auto-created 'new' application + AI-only doc
             session.add_all([
                 JobApplication(profile_id=self.profile_id, job_id=old_job.id, status='new', auto_created=True),
                 JobAnalysis(
@@ -204,7 +202,6 @@ class CleanupTests(unittest.TestCase):
                 )),
                 0,
             )
-            # Triggered job_location_scope_dirty mark must be cleaned in the same transaction.
             self.assertEqual(
                 session.scalar(select(func.count()).select_from(JobLocationScopeDirty).where(
                     JobLocationScopeDirty.job_id == old_id,
@@ -216,24 +213,20 @@ class CleanupTests(unittest.TestCase):
 
     def test_all_protection_rules_keep_old_closed_jobs(self):
         with self.factory.begin() as session:
-            # 1. User-set stage (auto_created=False, even if status='new')
             j_user_new = self._make_job(session, 'user-new')
             session.add(JobApplication(profile_id=self.profile_id, job_id=j_user_new.id, status='new', auto_created=False))
 
-            # 2. Non-'new' stage (e.g. not_interested, rejected, closed, open)
             j_not_interested = self._make_job(session, 'not-interested')
             session.add(JobApplication(profile_id=self.profile_id, job_id=j_not_interested.id, status='not_interested', auto_created=False))
             j_auto_closed = self._make_job(session, 'auto-closed')
             session.add(JobApplication(profile_id=self.profile_id, job_id=j_auto_closed.id, status='closed', auto_created=True))
 
-            # 3. Momentum event (even without a JobApplication row)
             j_momentum = self._make_job(session, 'momentum')
             session.add(ApplicationMomentumEvent(
                 profile_id=self.profile_id, job_id=j_momentum.id, event_type='applied',
                 occurred_at=self.now - timedelta(days=50),
             ))
 
-            # 4. User-edited ApplicationDocument
             j_user_doc = self._make_job(session, 'user-doc')
             session.add(ApplicationDocument(
                 profile_id=self.profile_id, job_id=j_user_doc.id, kind='cv', version=1,
@@ -241,7 +234,6 @@ class CleanupTests(unittest.TestCase):
                 created_at=self.now - timedelta(days=40),
             ))
 
-            # 5. Running preparation task
             j_running_prep = self._make_job(session, 'running-prep')
             session.add(ApplicationPreparationTask(
                 profile_id=self.profile_id, job_id=j_running_prep.id,
@@ -249,7 +241,6 @@ class CleanupTests(unittest.TestCase):
                 state='running', updated_at=self.now - timedelta(days=40),
             ))
 
-            # 6. Held preparation task (finished state, non-empty held dict)
             j_held_prep = self._make_job(session, 'held-prep')
             session.add(ApplicationPreparationTask(
                 profile_id=self.profile_id, job_id=j_held_prep.id,
@@ -257,7 +248,6 @@ class CleanupTests(unittest.TestCase):
                 state='completed', updated_at=self.now - timedelta(days=40),
             ))
 
-            # 7. Queued render task
             j_render_task = self._make_job(session, 'render-task')
             session.add(ApplicationDocument(
                 profile_id=self.profile_id, job_id=j_render_task.id, kind='cv', version=1,
@@ -270,7 +260,6 @@ class CleanupTests(unittest.TestCase):
                 template='classic-serif-v1', state='queued', available_at=self.now, updated_at=self.now,
             ))
 
-            # 8. Vacancy anchor with surviving active sibling
             j_anchor = self._make_job(session, 'vacancy-anchor')
             j_sibling = self._make_job(session, 'vacancy-sibling', is_active=True)
             session.add_all([
@@ -279,9 +268,7 @@ class CleanupTests(unittest.TestCase):
                 JobVacancyIdentity(key_hash='hash-shared-vacancy', vacancy_group_id=j_anchor.id),
             ])
 
-            # 9. Control: old closed untouched job SHOULD be deleted
             j_deletable = self._make_job(session, 'deletable')
-            # 10. Closing moved an untouched automatic New entry to Closed: still untouched.
             j_closed_from_new = self._make_job(session, 'closed-from-new')
             session.add(JobApplication(profile_id=self.profile_id, job_id=j_closed_from_new.id, status='closed',
                                        previous_status='new', auto_created=True))
@@ -296,7 +283,7 @@ class CleanupTests(unittest.TestCase):
 
         counts = cleanup.cleanup_once(now=self.now)
         self.assertEqual(counts['jobs'], 2)
-        self.assertEqual(counts['application_preparation_tasks'], 0)  # held & running tasks kept
+        self.assertEqual(counts['application_preparation_tasks'], 0)
 
         with self.factory() as session:
             self.assertIsNone(session.get(Job, deletable_id))
@@ -306,18 +293,17 @@ class CleanupTests(unittest.TestCase):
             self.assertIsNotNone(session.get(JobVacancyGroup, sibling_id))
             self.assertIsNotNone(session.get(JobVacancyIdentity, 'hash-shared-vacancy'))
 
-        # Once the surviving sibling is gone, the anchor itself becomes eligible on a later pass.
         with self.factory.begin() as session:
             sib = session.get(Job, sibling_id)
             sib.is_active = False
             sib.closed_at = self.now - timedelta(days=45)
         counts_pass1 = cleanup.cleanup_once(now=self.now)
-        self.assertEqual(counts_pass1['jobs'], 1)  # sibling deleted first
+        self.assertEqual(counts_pass1['jobs'], 1)
         with self.factory() as session:
             self.assertIsNone(session.get(Job, sibling_id))
             self.assertIsNotNone(session.get(Job, anchor_id))
         counts_pass2 = cleanup.cleanup_once(now=self.now)
-        self.assertEqual(counts_pass2['jobs'], 1)  # anchor now deleted cleanly
+        self.assertEqual(counts_pass2['jobs'], 1)
         with self.factory() as session:
             self.assertIsNone(session.get(Job, anchor_id))
 
@@ -350,14 +336,10 @@ class CleanupTests(unittest.TestCase):
 
     def test_receipted_and_notified_jobs_and_vacancy_identities_survive_cleanup(self):
         with self.factory.begin() as session:
-            # 1. Closed job referenced only by auto_apply_send_receipts (no auto_applications row).
             j_receipt = self._make_job(session, 'receipted-job')
-            # 2. Closed vacancy anchor whose closed sibling holds a send receipt.
             j_anchor = self._make_job(session, 'receipted-anchor')
             j_sibling = self._make_job(session, 'receipted-sibling')
-            # 3. Closed job referenced only by auto_apply_notified_jobs.
             j_notified = self._make_job(session, 'notified-job')
-            # 4. Control: unreferenced closed job is still pruned.
             j_control = self._make_job(session, 'receipted-control')
 
             session.add_all([
@@ -432,7 +414,6 @@ class CleanupTests(unittest.TestCase):
             if updated or 'FOR UPDATE OF j SKIP LOCKED' not in statement:
                 return
             updated = True
-            # Updating existing child columns needs no FK key-share on jobs.
             with self.factory.begin() as writer:
                 application = writer.scalar(select(JobApplication).where(JobApplication.job_id == job_id))
                 application.auto_created = False
@@ -465,20 +446,17 @@ class CleanupTests(unittest.TestCase):
                 ))
             session.flush()
             template = documents.render_key(session, self.profile_id, 'cv', body)
-            # v1 old render -> pruned
             session.add(ApplicationDocumentRender(
                 profile_id=self.profile_id, job_id=job_id, kind='cv', version=1,
                 template=template, pdf=b'%PDF-old-v1', pages=1,
                 checks=checks,
                 created_at=self.now - timedelta(days=10),
             ))
-            # v2 older photo/template render -> pruned
             session.add(ApplicationDocumentRender(
                 profile_id=self.profile_id, job_id=job_id, kind='cv', version=2,
                 template='older-template-key', pdf=b'%PDF-old-tpl', pages=1, checks=[],
                 created_at=self.now - timedelta(days=10),
             ))
-            # v2 latest render (even though > 7 days old) -> MUST BE KEPT
             session.add(ApplicationDocumentRender(
                 profile_id=self.profile_id, job_id=job_id, kind='cv', version=2,
                 template=template, pdf=b'%PDF-latest-v2', pages=1, checks=[],
@@ -492,7 +470,6 @@ class CleanupTests(unittest.TestCase):
             self.assertIsNone(session.get(ApplicationDocumentRender, (self.profile_id, job_id, 'cv', 1, template)))
             self.assertIsNone(session.get(ApplicationDocumentRender, (self.profile_id, job_id, 'cv', 2, 'older-template-key')))
             self.assertIsNotNone(session.get(ApplicationDocumentRender, (self.profile_id, job_id, 'cv', 2, template)))
-            # Requesting the pruned v1 PDF regenerates it on demand (202 + queued ApplicationRenderTask).
             resp = documents.document_pdf(self.profile_id, 'cv', job_id, version=1, revision=None, session=session)
             self.assertEqual(resp.status_code, 202)
             task = session.get(ApplicationRenderTask, (self.profile_id, job_id, 'cv', 1, template))
@@ -512,13 +489,6 @@ class CleanupTests(unittest.TestCase):
             job = self._make_job(session, 'doc-versions', is_active=True)
             job_id = job.id
             body = _sample_cv_body()
-            # Versions 1..6 (with CLEANUP_DOCUMENT_KEEP_VERSIONS=3 -> newest 3 are v4, v5, v6)
-            # v1: old AI -> PRUNE
-            # v2: old USER -> KEEP
-            # v3: old AI referenced by a queued render task -> KEEP
-            # v4: old AI (within newest 3) -> KEEP
-            # v5: old AI (within newest 3) -> KEEP
-            # v6: latest AI -> KEEP
             specs = [
                 (1, 'ai', 20),
                 (2, 'user', 20),
@@ -534,13 +504,11 @@ class CleanupTests(unittest.TestCase):
                     created_at=self.now - timedelta(days=age_days),
                 ))
             session.flush()
-            # Reference v3 from a recent render task so v3 is protected
             session.add(ApplicationRenderTask(
                 profile_id=self.profile_id, job_id=job_id, kind='cv', version=3,
                 template='classic-serif-v1', state='queued', available_at=self.now, updated_at=self.now,
             ))
 
-            # Separate letter stream: v1 old AI, v2 recent AI (5d old) -> with keep=1, v1 pruned, v2 kept
             for version, age_days in ((1, 20), (2, 5)):
                 session.add(ApplicationDocument(
                     profile_id=self.profile_id, job_id=job_id, kind='letter', version=version,
@@ -553,7 +521,7 @@ class CleanupTests(unittest.TestCase):
                 ))
 
         counts = cleanup.cleanup_once(now=self.now)
-        self.assertEqual(counts['application_documents'], 1)  # only cv v1 (default keep=3 keeps letter v1..v2 too)
+        self.assertEqual(counts['application_documents'], 1)
         with self.factory() as session:
             remaining_cv = list(session.scalars(select(ApplicationDocument.version).where(
                 ApplicationDocument.profile_id == self.profile_id,
@@ -562,10 +530,9 @@ class CleanupTests(unittest.TestCase):
             ).order_by(ApplicationDocument.version)))
             self.assertEqual(remaining_cv, [2, 3, 4, 5, 6])
 
-        # With CLEANUP_DOCUMENT_KEEP_VERSIONS=1, letter v1 is pruned while latest (v2) is kept.
         with patch.dict(os.environ, {'CLEANUP_DOCUMENT_KEEP_VERSIONS': '1'}):
             counts2 = cleanup.cleanup_once(now=self.now)
-        self.assertEqual(counts2['application_documents'], 3)  # cv v4, v5 + letter v1
+        self.assertEqual(counts2['application_documents'], 3)
         with self.factory() as session:
             remaining_cv = list(session.scalars(select(ApplicationDocument.version).where(
                 ApplicationDocument.profile_id == self.profile_id,
@@ -614,7 +581,6 @@ class CleanupTests(unittest.TestCase):
 
     def test_scan_and_discovery_history_pruned_while_feed_is_gone_history_kept(self):
         with self.factory.begin() as session:
-            # Enabled feed with 8 old 404 runs: newest (GONE_FEED_CONSECUTIVE_SCANS - 1) = 5 must survive!
             keep_n = feed_worker.GONE_FEED_CONSECUTIVE_SCANS - 1
             for i in range(keep_n + 3):
                 ts = self.now - timedelta(days=30 - i)
@@ -622,13 +588,11 @@ class CleanupTests(unittest.TestCase):
                     feed_id=self.feed_id, started_at=ts, finished_at=ts + timedelta(minutes=1),
                     status='error', http_status=404,
                 ))
-            # Running scan (old started_at, finished_at=None) must survive
             running_scan = ScanRun(
                 feed_id=self.feed_id, started_at=self.now - timedelta(days=20),
                 finished_at=None, status='running',
             )
             session.add(running_scan)
-            # Disabled feed with old 404 runs -> all pruned
             disabled_feed = JobFeed(
                 company_id=self.company_id, provider='rss', feed_url='https://acme.example.test/disabled.xml',
                 status='gone', enabled=False,
@@ -643,7 +607,6 @@ class CleanupTests(unittest.TestCase):
                     status='gone', http_status=410,
                 ))
 
-            # Discovery history: old finished campaign + active campaign + resumable failed Germany map
             old_campaign = DiscoveryJob(
                 label='Old Berlin', latitude=52.52, longitude=13.405, radius_km=15,
                 status='completed', stage='career_page_discovery',
@@ -699,18 +662,16 @@ class CleanupTests(unittest.TestCase):
             old_run_id, referenced_run_id, running_disc_run_id = old_run.id, referenced_run.id, running_disc_run.id
 
         counts = cleanup.cleanup_once(now=self.now)
-        self.assertEqual(counts['scan_runs'], 6)  # 3 from enabled feed + 3 from disabled feed
+        self.assertEqual(counts['scan_runs'], 6)
         self.assertEqual(counts['discovery_job_companies'], 1)
         self.assertEqual(counts['discovery_runs'], 1)
 
         with self.factory() as session:
-            # Enabled feed kept exactly GONE_FEED_CONSECUTIVE_SCANS - 1 HTTP runs + 1 running run
             http_runs = session.scalars(select(ScanRun).where(
                 ScanRun.feed_id == self.feed_id, ScanRun.http_status.is_not(None),
             )).all()
             self.assertEqual(len(http_runs), keep_n)
             self.assertIsNotNone(session.get(ScanRun, running_scan_id))
-            # And _feed_is_gone still recognizes the feed as gone!
             feed = session.get(JobFeed, self.feed_id)
             probe_run = ScanRun(feed_id=self.feed_id, started_at=self.now, status='running')
             session.add(probe_run)
@@ -718,12 +679,10 @@ class CleanupTests(unittest.TestCase):
             self.assertTrue(feed_worker._feed_is_gone(session, feed, probe_run, 404, self.now))
             session.rollback()
 
-            # Disabled feed runs all pruned
             self.assertEqual(
                 session.scalar(select(func.count()).select_from(ScanRun).where(ScanRun.feed_id == disabled_feed_id)),
                 0,
             )
-            # Campaign summary rows are kept
             self.assertIsNotNone(session.get(DiscoveryJob, old_campaign_id))
             self.assertIsNotNone(session.get(DiscoveryJob, active_campaign_id))
             self.assertEqual(
@@ -745,7 +704,6 @@ class CleanupTests(unittest.TestCase):
 
     def test_closed_job_vectors_without_feedback_are_pruned(self):
         with self.factory.begin() as session:
-            # Closed jobs for vector pruning (> 7 days, < 30 days so job itself is kept)
             j_closed_plain = self._make_job(session, 'closed-plain', is_active=False, closed_days_ago=10)
             j_closed_feedback = self._make_job(session, 'closed-feedback', is_active=False, closed_days_ago=10)
             session.add(JobApplication(
@@ -798,7 +756,6 @@ class CleanupTests(unittest.TestCase):
                 match_tier='recommended', match_uncertain=False,
             ))
 
-            # Snapshots
             old_prewarm = JobSearchSnapshot(
                 key='old-prewarm', generation=1, payload={}, criteria_hash='h1',
                 created_at=self.now - timedelta(hours=1), is_prewarmed=True,
@@ -818,7 +775,6 @@ class CleanupTests(unittest.TestCase):
                 posted_rank=0.0, discovered_rank=0.0, title_sort='a', company_sort='a', remote_sort=False,
             ))
 
-            # Orphans & inactive queue rows
             session.add_all([
                 JobLocationScopeDirty(job_id=888888, change_xid='1'),
                 JobLocationScopeDirty(job_id=active_job.id, change_xid='1'),
@@ -874,7 +830,7 @@ class CleanupTests(unittest.TestCase):
             counts2 = cleanup.cleanup_once(now=self.now)
             self.assertEqual(counts2['jobs'], 2)
             self.assertEqual(counts2['scan_runs'], 2)
-            self.assertTrue(cleanup.is_busy(counts2))  # jobs still hit batch size 2
+            self.assertTrue(cleanup.is_busy(counts2))
 
             counts3 = cleanup.cleanup_once(now=self.now)
             self.assertEqual(counts3['jobs'], 1)
@@ -909,7 +865,6 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(first['job_search_results'], 2)
             self.assertTrue(cleanup.is_busy(first))
             with self.factory() as session:
-                # The API rejects an explicit snapshot ID when criteria are absent.
                 self.assertEqual(session.get(JobSearchSnapshot, key).payload, {})
                 self.assertEqual(session.scalar(select(func.count()).select_from(JobSearchResult)), 3)
             self.assertEqual(cleanup.cleanup_once(now=self.now)['job_search_results'], 2)
@@ -948,7 +903,6 @@ class CleanupTests(unittest.TestCase):
         with self.factory() as session:
             self.assertIsNotNone(session.get(Job, job_id))
 
-        # After the lock is released, cleanup proceeds normally.
         counts_after = cleanup.cleanup_once(now=self.now)
         self.assertEqual(counts_after['jobs'], 1)
 
@@ -970,23 +924,19 @@ class ProfileMatchWorkerCleanupScheduleTests(unittest.TestCase):
                 patch.object(cleanup, 'cleanup_once', side_effect=[idle_counts, busy_counts, idle_counts]) as run_cleanup, \
                 patch.dict(os.environ, {'CLEANUP_INTERVAL_SECONDS': '900', 'CLEANUP_BUSY_SECONDS': '30'}):
             state: dict = {}
-            # First cycle runs cleanup immediately and schedules next run +900s.
             profile_match_worker.run_cycle(state)
             self.assertEqual(run_cleanup.call_count, 1)
             self.assertEqual(state['next_cleanup_attempt'], 1000.0)
 
-            # Before 900s elapse, cleanup is not called.
             clock[0] = 999.0
             profile_match_worker.run_cycle(state)
             self.assertEqual(run_cleanup.call_count, 1)
 
-            # At 1000s, cleanup runs and returns a full batch -> reschedules in 30s.
             clock[0] = 1000.0
             profile_match_worker.run_cycle(state)
             self.assertEqual(run_cleanup.call_count, 2)
             self.assertEqual(state['next_cleanup_attempt'], 1030.0)
 
-            # At 1029s, still rate-limited; at 1030s, drains again.
             clock[0] = 1029.0
             profile_match_worker.run_cycle(state)
             self.assertEqual(run_cleanup.call_count, 2)
@@ -1006,7 +956,6 @@ class ProfileMatchWorkerCleanupScheduleTests(unittest.TestCase):
                 self.assertLogs(profile_match_worker.LOG, level='ERROR'):
             state: dict = {}
             should_pause = profile_match_worker.run_cycle(state)
-            # Matching succeeded with index work, so worker does not stall on cleanup failure.
             self.assertFalse(should_pause)
             self.assertEqual(idx.call_count, 1)
             self.assertEqual(dirty.call_count, 1)

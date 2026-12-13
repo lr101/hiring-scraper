@@ -141,7 +141,6 @@ def import_fixture(company_path: Path, career_path: Path) -> dict[str, int]:
             by_source_id[source_id] = company
         session.flush()
         seeded_company_ids = [company.id for company in by_source_id.values()]
-        # Lock existing job rows (id order) before any queue row, as the match worker does.
         reserve_job_source_rows(session, session.scalars(select(Job.id).join(JobFeed, Job.feed_id == JobFeed.id)
                                                          .where(JobFeed.company_id.in_(seeded_company_ids))).all())
         written_feed_ids: set[int] = set()
@@ -218,7 +217,6 @@ def import_fixture(company_path: Path, career_path: Path) -> dict[str, int]:
         if session.scalar(select(LocationCache).where(LocationCache.query_key == "karlsruhe")) is None:
             session.add(LocationCache(query_key="karlsruhe", results=[KARLSRUHE], cached_at=observed_at))
         session.flush()
-        # Declare after the source writes, so queue rows are locked after job rows.
         source_changes.companies_changed(session, seeded_company_ids)
         source_changes.feeds_changed(session, written_feed_ids)
         if touched_job_ids:

@@ -16,8 +16,6 @@ def flatten(suite):
 
 
 def main() -> int:
-    # Match `python -m unittest`: repository modules are importable from the
-    # working directory even though this entry point lives in ci/.
     sys.path.insert(0, str(Path.cwd()))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--start-directory', type=Path, default=Path('tests/browser'))
@@ -34,7 +32,6 @@ def main() -> int:
     if loader.errors:
         print('\n'.join(loader.errors), file=sys.stderr)
         return 1
-    # Adjacent tests stay ordered by module/class so class fixtures remain shared.
     tests = sorted(flatten(suite), key=lambda test: test.id())
     selected = tests[args.shard - 1::args.shards]
     if not selected:

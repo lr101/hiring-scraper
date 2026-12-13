@@ -3,7 +3,6 @@ import * as helpers from '../frontend/src/profile.ts'
 assert.equal(typeof helpers.profileSetupSections, 'function', 'Profile setup needs readiness hints')
 const { profileSetupSections } = helpers
 
-// Missing setup hints must follow actual saved facts, including German-only profiles.
 const blank = { name: 'My search', skills: [], desired_roles: [], education: [], experience_years: null }
 assert.deepEqual(profileSetupSections(blank).map(section => section.ready), [false, false, false, false])
 const german = { ...blank, localized_content: { de: { desired_roles: ['Product Owner'], skills: ['Research'] } },

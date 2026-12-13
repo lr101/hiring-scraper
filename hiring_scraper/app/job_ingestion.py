@@ -1,4 +1,3 @@
-"""Shared helpers to skip rewriting unchanged jobs across ingestion paths."""
 from __future__ import annotations
 
 import hashlib
@@ -73,7 +72,6 @@ def job_source_content_hash(
     *,
     hiring_org: dict[str, str] | None = None,
 ) -> str:
-    """Stable SHA-256 digest of all normalized source fields, locations, and enrichment version."""
     payload = {
         "enrichment_version": MATCHING_VERSION,
         "fields": {name: fields.get(name) for name in JOB_CONTENT_FIELDS},
@@ -117,7 +115,7 @@ class PreparedFeedJob:
     needs_employer: bool
     content_hash: str
     adopted: bool
-    action: str  # 'skip' | 'touch_last_seen' | 'reset_missing' | 'update' | 'create'
+    action: str
 
 
 def prepare_feed_job(
@@ -130,7 +128,6 @@ def prepare_feed_job(
     *,
     adopted: bool = False,
 ) -> PreparedFeedJob:
-    """Compute normalized incoming values and hash without mutating the ORM row."""
     external_id = str(data["id"])
     old_locations = list(existing_job.locations) if existing_job is not None else []
     prepared_data = preserve_verified_detail(existing_job, data) if existing_job is not None else data
@@ -188,7 +185,6 @@ def apply_feed_job(
     location_builder: Callable[[dict[str, Any], list[JobLocation]], list[dict]],
     now: datetime,
 ) -> tuple[Job, bool, bool, datetime | None]:
-    """Apply a prepared job write. Returns ``(job, touched, was_closed, old_closed_at)``."""
     job = plan.existing_job
     if plan.action == "skip":
         assert job is not None

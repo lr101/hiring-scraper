@@ -1,4 +1,3 @@
-"""Evidence-based crawl tiers and deterministic schedules bounded by each cadence."""
 from __future__ import annotations
 
 import hashlib
@@ -11,7 +10,6 @@ from hiring_scraper.app.models import Job, JobFeed
 
 
 def parse_employee_count(value):
-    """Read explicit counts or conservative range lower bounds; reject estimates."""
     if isinstance(value, bool) or value is None:
         return None
     text = str(value).strip()
@@ -57,11 +55,6 @@ def _successful_complete(result):
 
 
 def refresh_company_rank(session, company, now, discovery_result=None, *, fresh_employer_evidence=False):
-    """Persist rank from jobs and reliable evidence without treating errors as absence.
-
-    ``irrelevant=True`` is reserved for a completed, evidenced nonemployer check.
-    Empty results only reduce cadence. Fresh employer evidence reactivates a pause.
-    """
     now = _aware(now)
     result = discovery_result or {}
     evidence = dict(company.size_evidence or {})
@@ -88,7 +81,6 @@ def refresh_company_rank(session, company, now, discovery_result=None, *, fresh_
         if expiry and expiry < now:
             continue
         has_active = True
-        # A malformed explicit posting date is unknown, not newly posted.
         posted = _date(date_posted) if date_posted else _aware(first_seen_at)
         if posted and now - timedelta(days=30) <= posted <= now:
             recent = True
@@ -148,8 +140,6 @@ def _next_due(company, key, now):
     if company.crawl_paused:
         return None
     interval = max(1, company.crawl_interval_days or 7)
-    # Spreading within the final fifth preserves a minimum delay and never misses
-    # the promised maximum daily / three-day / weekly / monthly revisit cadence.
     fraction = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], 'big') / (2 ** 64 - 1)
     return _aware(now) + timedelta(days=interval * (0.8 + 0.2 * fraction))
 

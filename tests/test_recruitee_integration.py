@@ -107,7 +107,6 @@ class RecruiteeIntegrationTests(unittest.TestCase):
             self.assertGreater(company.next_discovery_at.replace(tzinfo=None), utcnow().replace(tzinfo=None))
 
     def manually_rediscover(self, expected_jobs):
-        # Isolate the explicit campaign from an independently ranked homepage revisit.
         with self.factory.begin() as session:
             company=session.get(Company,self.company_id)
             company.next_discovery_at=utcnow()+timedelta(days=1)

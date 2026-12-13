@@ -1,11 +1,3 @@
-"""Work location and employment type stated in the short lines around a posting.
-
-Career sites put the town, hours and contract type near the title in endlessly
-varied markup ("Standort" over "Mannheim, hybrid", "Vollzeit | Essen | Hybrid",
-a town beside a map icon). These lines are found by layout and accepted by
-content: a place must be a real municipality (see places.py), an employment type
-must be the whole fact, not a word inside a sentence.
-"""
 from __future__ import annotations
 
 import re
@@ -61,26 +53,18 @@ _EMPLOYMENT_FACT_LINE = re.compile(
 )
 
 def _employment_fact(value: str) -> str | None:
-    """The employment type a fact states outright ("Vollzeit (40h)", "Festanstellung, Vollzeit / Teilzeit")."""
     value = _clean_text(value).strip(" .:;|·•")
     if not value or len(value) > 80 or not _EMPLOYMENT_FACT_LINE.fullmatch(value):
         return None
     return _employment(value)
 
-# A training format names the position itself: it opens the title ("Ausbildung
-# Mechatroniker", "(Zweit-)Ausbildung …"), or the title says who is trained
-# ("Ausbildung zum …", "Azubi", "Praktikant"). "Koordinator Ausbildung" or
-# "Ausbildungsmarketing" is a job about training.
 _TITLE_START = r"^[\W\d]*(?:\([\w-]+\)\s*|top\s+|neu:?\s+)?"
 _TITLE_DUAL = re.compile(_TITLE_START + r"dual(?:es|er)?\s+stud|dual(?:er|e)?\s+student|dual\s+studierende|"
                          r"duales?\s+studium\s+(?:im|in|zum|zur|als|bachelor|b\.\s?(?:a|sc|eng))", re.I)
-# Mid-title, only wording that names the trainee counts ("Ausbildung zum Koch", "Azubi",
-# "Praktikant"): "Personalreferent Ausbildung für Bonn" or "Werkstudentenprogramm" do not.
 _TITLE_APPRENTICESHIP = re.compile(
     _TITLE_START + r"(?:berufs)?ausbildung(?:s(?:platz|plätze|stelle|stellen|start))?(?![a-zäöüß])|"
     r"(?:berufs)?ausbildung\s+(?:zum|zur|als)\b|\bazubi(?:s)?\b|\bauszubildende[rn]?\b|"
     r"\blehrling\b|apprenticeship", re.I)
-# "Werkstudentenbetreuer" or "Pflichtpraktikantenprogramm" are jobs about trainees.
 _TITLE_WORKING_STUDENT = re.compile(
     r"\bwerkstudent(?:in|en|innen|\*in|:in|/in)?(?![a-zäöüß])|\bworking students?\b|"
     r"\bstudentische (?:aushilfe|hilfskraft|mitarbeit)", re.I)
@@ -90,7 +74,6 @@ _TITLE_INTERNSHIP = re.compile(
 
 
 def _title_employment(title: str) -> str | None:
-    """Training formats a title names ("Ausbildung zum …", "Werkstudent …") outrank any page text."""
     lowered = title.casefold()
     if _TITLE_DUAL.search(lowered):
         return "dual_study"
@@ -108,7 +91,6 @@ def _title_employment(title: str) -> str | None:
 
 
 def _hours_in_text(text: str) -> str | None:
-    """Only hours are safe to read from running text: "abgeschlossene Ausbildung" is a requirement."""
     lowered = text.casefold()
     if re.search(r"\b(?:in\s+)?(?:vollzeit|full[- ]?time)\b|\bvoll-\s*(?:oder|und|/|,)\s*teilzeit", lowered):
         return "full-time"
@@ -124,7 +106,6 @@ _PLACE_SHAPED = re.compile(
 _NOT_A_PLACE = frozenset({"plz", "ort", "standort", "standorte", "location", "locations", "stadt", "region", "city"})
 
 def _place_label(value: str | None, *, labeled: bool = True) -> str | None:
-    """A location value checked against real places; run-on card lines keep their trailing town."""
     if not value:
         return None
     value = _MORE_LOCATIONS.sub("", value)
@@ -133,9 +114,6 @@ def _place_label(value: str | None, *, labeled: bool = True) -> str | None:
         return "; ".join(places)
     if not labeled:
         return None
-    # The markup says this is a location, so a value shaped like one stays even when
-    # it is outside Germany ("Princeton, NJ", "UK - Remote"): it is what scopes the
-    # posting out of German searches. Prose and dates are not places.
     clean = _clean_text(value).strip(" ,.;:|·•-–—")
     if _PLACE_SHAPED.fullmatch(clean) and clean.casefold() not in _NOT_A_PLACE:
         return clean
@@ -149,11 +127,6 @@ def _split_label(line: str, pattern: re.Pattern, following: str | None) -> str |
     return value or (following or "")
 
 def _read_facts(lines: list[str], *, unlabeled_lines: int = 15) -> tuple[str | None, str | None, str | None]:
-    """(labeled location, unlabeled location, employment type) stated in a run of short lines.
-
-    A labeled fact wins over an unlabeled one; an unlabeled line counts only
-    within the first ``unlabeled_lines``, where a page shows its summary.
-    """
     labeled_place = labeled_employment = place = employment = None
     for index, raw in enumerate(lines):
         if len(raw) > 200:
@@ -179,14 +152,8 @@ def _read_facts(lines: list[str], *, unlabeled_lines: int = 15) -> tuple[str | N
     return labeled_place, place, labeled_employment or employment
 
 def _summary_lines(root: _Element, heading: _Element) -> list[str]:
-    """The short lines around a posting's title, up to where its running text starts.
-
-    Lines sharing the title's header block come first, so facts printed just
-    above the title ("Vollzeit / Teilzeit", "Lingen") count as well.
-    """
     title = heading.text()
     lines: list[str] = []
-    # Up to four short lines right above the title inside its article ("Vollzeit / Teilzeit", "Lingen").
     container = next((parent for parent in _ancestors(heading) if parent.tag in {"article", "main", "section"}), None)
     if container is not None:
         every, after = _lines(container), _lines(container, after=heading)
@@ -202,7 +169,6 @@ def _summary_lines(root: _Element, heading: _Element) -> list[str]:
     return lines
 
 def _title_variants(title: str, page_title: str, lines: list[str]) -> list[str]:
-    """The title as shown, plus fuller copies when responsive markup cut it short."""
     variants = [title]
     stem = title[:30].casefold()
     for candidate in (page_title, *lines[:12]):

@@ -1,4 +1,3 @@
-"""Project a structured CvDocument to flowing marked LaTeX for matcher compatibility."""
 from __future__ import annotations
 
 import json
@@ -33,12 +32,10 @@ _LANGUAGE_SECTION_TITLES = frozenset({
 
 
 def escape_tex(text: str) -> str:
-    """Escape plain Unicode text for safe inclusion in LaTeX."""
     return _TEX_ESCAPE_RE.sub(lambda m: _TEX_ESCAPES[m.group(1)], text)
 
 
 def _alpha_index(index: int, *, upper: bool = False) -> str:
-    """Convert 1-based positive integer to alphabetic suffix (1->a, 26->z, 27->aa)."""
     if index < 1:
         raise ValueError('Index must be >= 1')
     base = ord('A') if upper else ord('a')
@@ -79,7 +76,6 @@ def _entry_date_tex(entry: Entry, language: str) -> str:
 
 
 def facts_from_document(doc: CvDocument) -> dict[str, list[dict[str, Any]]]:
-    """Derive career facts directly from a ``CvDocument`` matching ``career_facts_from_tex``."""
     experiences: list[dict[str, Any]] = []
     education: list[dict[str, Any]] = []
     for section in doc.sections:
@@ -110,13 +106,6 @@ def facts_from_document(doc: CvDocument) -> dict[str, list[dict[str, Any]]]:
 
 
 def project_tex(doc: CvDocument) -> str:
-    """Project a ``CvDocument`` to flowing marked LaTeX without absolute coordinates.
-
-    Emits ``% radius:profile`` and ``% radius:entry`` / ``% radius:responsibilities`` /
-    ``% radius:end`` blocks with one single-line ``\\newcommand{\\Radius...}{...}`` per
-    visible bullet so ``hiring_scraper.app.tex_cv.parse_tex_cv`` and
-    ``career_facts_from_tex`` parse it directly.
-    """
     paper = 'letterpaper' if doc.page == 'letter' else 'a4paper'
     lines: list[str] = [
         f'\\documentclass[10pt,{paper}]{{article}}',

@@ -1,4 +1,3 @@
-"""State campaigns and employer-scoped results against a real SQLite store."""
 import json
 import tempfile
 import unittest

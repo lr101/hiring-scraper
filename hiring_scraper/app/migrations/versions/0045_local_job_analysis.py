@@ -22,7 +22,6 @@ _user_profiles = sa.table(
 
 
 def upgrade():
-    # Section vectors served only the retired static matchers.
     op.execute('DROP TABLE IF EXISTS match_semantic_documents')
     op.create_table(
         'job_analyses',
@@ -78,10 +77,7 @@ def upgrade():
     )
     op.create_index('ix_match_evidence_queue_job_id', 'match_evidence_queue', ['job_id'])
     op.create_index('ix_match_evidence_queue_queued_at', 'match_evidence_queue', ['queued_at'])
-    # Every active posting needs a first analysis.
     op.execute("INSERT INTO job_analysis_queue (job_id, queued_at) SELECT id, now() FROM jobs WHERE is_active")
-    # Static keyword scores are retired: hide them until the local models have
-    # analysed each job. User-set Journey stages and user-created rows stay.
     op.execute(sa.delete(_profile_match_progress))
     op.execute(sa.delete(_profile_job_matches))
     op.execute(
@@ -107,7 +103,6 @@ def downgrade():
     op.drop_table('profile_evidence_units')
     op.drop_index('ix_job_analyses_status', table_name='job_analyses')
     op.drop_table('job_analyses')
-    # Restore the (empty) section-vector cache so earlier downgrades can drop it.
     op.create_table('match_semantic_documents',
         sa.Column('id', sa.Integer(), primary_key=True),
         sa.Column('job_id', sa.Integer(), sa.ForeignKey('jobs.id', ondelete='CASCADE'), unique=True),

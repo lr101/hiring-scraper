@@ -1,4 +1,3 @@
-"""Verify real identity decisions; only network boundaries use local doubles."""
 import unittest
 from hiring_scraper import website_discovery as websites
 
@@ -342,7 +341,6 @@ class WebsiteDiscoveryTests(unittest.TestCase):
         self.assertEqual(results, [{'url': 'https://northstar.de/', 'title': 'Northstar'}])
         self.assertEqual(parse_qs(urlsplit(requests[0].full_url).query)['country'], ['DE'])
         self.assertEqual(requests[0].get_header('X-subscription-token'), 'test-token')
-        # The default transport must refuse redirects, so auth cannot leak to another host.
         from http.server import BaseHTTPRequestHandler, HTTPServer
         from threading import Thread
         from urllib.request import Request

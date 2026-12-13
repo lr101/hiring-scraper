@@ -56,7 +56,6 @@ function isActiveGermanyInventoryJob(job: DiscoveryJob) {
 
 function dateTime(value: string | null) {
   if (!value) return 'Not scheduled'
-  // SQLite serializes UTC datetimes without an offset; interpret those as UTC.
   const withTimezone = /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) ? value : `${value}Z`
   const date = new Date(withTimezone)
   return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat('en', {

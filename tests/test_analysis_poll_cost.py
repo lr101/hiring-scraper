@@ -1,4 +1,3 @@
-"""UI polls must not regex-scan the inventory to count a small eligible queue."""
 import unittest
 
 from sqlalchemy import event, text
@@ -63,7 +62,6 @@ class AnalysisPollCostTests(unittest.TestCase):
         with Session(self.engine) as session:
             session.execute(text(f"SET LOCAL work_mem = '{work_mem}'"))
             if unscored:
-                # Rolled back when this measurement's session closes.
                 session.execute(text('UPDATE job_analysis_queue SET similarity = NULL WHERE job_id > 100'))
                 session.execute(text('ANALYZE job_analysis_queue'))
             event.listen(self.engine, 'before_cursor_execute', capture)

@@ -1,4 +1,3 @@
-"""Read explicit history markers as data; never execute uploaded TeX."""
 import json
 import re
 from functools import lru_cache
@@ -6,7 +5,6 @@ from functools import lru_cache
 
 @lru_cache(maxsize=128)
 def _tex_language_pairs(source):
-    """Read explicit language sections only; never execute or infer from duties."""
     from hiring_scraper.matching import LANGUAGE_PATTERNS, LANGUAGE_LEVEL
     if not isinstance(source, str) or len(source) > 100000:
         return ()
@@ -17,8 +15,6 @@ def _tex_language_pairs(source):
                'footnotesize', 'normalsize', 'quad', 'qquad', 'hfill', 'hspace',
                'vspace', 'par', 'noindent', 'textbar'}
     for index, heading in enumerate(sections):
-        # A heading inside a conditional or macro/group cannot establish visible
-        # text without executing TeX. Keep this data-only fallback conservative.
         prefix = source[:heading.start()]
         depth = 0
         for command in re.findall(r'\\(?:if[A-Za-z]*|fi)\b', prefix):
@@ -35,7 +31,7 @@ def _tex_language_pairs(source):
         text = re.sub(r'(?<!\\)%[^\n]*', '', source[heading.end():end])
         commands = set(re.findall(r'\\([A-Za-z]+)', text))
         if commands - allowed:
-            continue  # Hidden conditionals/macros cannot establish a fact.
+            continue
         text = re.sub(r'\\[A-Za-z]+\*?(?:\[[^\]]*\])?', ' ', text)
         text = re.sub(r'[{}~\\|&]', ' ', text)
         hits = sorted((hit.start(), hit.end(), name) for name, pattern in LANGUAGE_PATTERNS.items()
@@ -64,9 +60,6 @@ def cv_language_fallback(cv, declared_levels):
     return {name: level for name, level in _parsed_languages(source or '').items() if name.casefold() not in declared}
 
 
-# ``UserProfile.matching_preferences`` reads the CV facts on every access (each match
-# batch, pre-rank pass and filter check). The single profile's CV changes rarely, so
-# parse each CV text once; callers get their own copy.
 @lru_cache(maxsize=8)
 def _parsed_languages_cached(source: str) -> tuple:
     return tuple(parse_tex_languages(source).items())
@@ -163,7 +156,6 @@ def parse_tex_cv(source):
 
 
 def history_facts(history):
-    """Translation-invariant identity; titles, places and descriptions may translate."""
     return {kind: sorted((row['id'], row['company'], row['start'], row['end'] or '', row['current'])
                          for row in history[kind]) for kind in ('experiences', 'education')}
 
@@ -180,7 +172,6 @@ def _career_facts_json(source):
 
 
 def career_facts_from_tex(source):
-    """Explicit work/study records only; return a fresh projection of cached data."""
     return json.loads(_career_facts_json(source))
 
 

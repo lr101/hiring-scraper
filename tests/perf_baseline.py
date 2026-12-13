@@ -1,16 +1,3 @@
-"""Committed performance and memory baselines.
-
-A measurement may not move more than ``TOLERANCE`` (15 %) from its committed
-value in either direction. A regression fails, and so does an unexplained
-improvement: then the baseline no longer describes the code and must be
-updated deliberately, with the reason in the commit.
-
-The metrics count work rather than wall-clock time, which varies far more than
-15 % between machines: PostgreSQL buffers touched, ``tracemalloc`` peak bytes,
-Chromium processes. They were identical on CPython 3.13 (browser jobs) and
-3.14 (quality image), so one value serves both. Run ``scripts/ci/perf.py`` to see every metric against its
-baseline, and ``scripts/ci/perf.py --update`` to rewrite the baselines.
-"""
 from __future__ import annotations
 
 import json
@@ -32,7 +19,6 @@ def _load() -> dict:
 
 
 def check(name: str, value: float, unit: str) -> str | None:
-    """Record ``value`` and return a failure message when it is outside the tolerance."""
     value = round(float(value), 1)
     data = _load()
     baseline = data["metrics"].get(name, {}).get("value")
@@ -55,6 +41,5 @@ def check(name: str, value: float, unit: str) -> str | None:
 
 
 def assert_within_baselines(testcase, measurements: dict[str, tuple[float, str]]) -> None:
-    """Check every ``name: (value, unit)`` and fail once with all drifted metrics."""
     failures = [failure for name, (value, unit) in measurements.items() if (failure := check(name, value, unit))]
     testcase.assertEqual(failures, [], "\n".join(failures))

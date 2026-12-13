@@ -1,4 +1,3 @@
-"""Regressions for contracts observed in the Bonn live benchmark."""
 import json
 import unittest
 from hiring_scraper.ats import identify, parse_feed

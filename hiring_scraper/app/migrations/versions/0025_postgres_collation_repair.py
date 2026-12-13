@@ -16,13 +16,10 @@ def upgrade() -> None:
 
     database_name = bind.scalar(sa.text("SELECT current_database()"))
     database_identifier = bind.dialect.identifier_preparer.quote(database_name)
-    # REINDEX CONCURRENTLY must run outside a transaction. Rebuild the full
-    # database because a libc provider change can affect any text index.
     with op.get_context().autocommit_block():
         op.execute(f"REINDEX DATABASE CONCURRENTLY {database_identifier}")
         op.execute(f"ALTER DATABASE {database_identifier} REFRESH COLLATION VERSION")
 
 
 def downgrade() -> None:
-    # The repaired indexes and refreshed version are safe to keep on downgrade.
     pass

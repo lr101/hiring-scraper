@@ -183,8 +183,6 @@
   flex: none;
 }
 
-/* The sheet keeps its paper width so lines wrap as in the PDF; narrow screens
-   shrink the whole page instead of reflowing it. */
 .doc-editor-sheet {
   flex: none;
   box-shadow: 0 4px 18px rgb(24 34 28 / 12%), 0 1px 3px rgb(24 34 28 / 8%);
@@ -201,8 +199,6 @@
   }
 
 }
-
-/* ---------- Page Guides Overlay ---------- */
 
 .doc-editor-page-guides {
   position: absolute;
@@ -244,8 +240,6 @@
   border-color: #e6b8ad;
   color: #9e2f1d;
 }
-
-/* ---------- Inline Unit Wrapper & Editable Text ---------- */
 
 .doc-editor-unit {
   position: relative;
@@ -293,8 +287,6 @@
   pointer-events: none;
 }
 
-/* ---------- Finding Underlines & Badge/Popover ---------- */
-
 .doc-editor-unit--finding-high .doc-editor-editable {
   text-decoration-line: underline;
   text-decoration-style: wavy;
@@ -319,7 +311,6 @@
   text-underline-offset: 2px;
 }
 
-/* Tools sit in the left margin for bullets or right-aligned above blocks so finding badges never overlap text on the previous line. */
 .doc-editor-unit-tools {
   position: absolute;
   left: -26px;
@@ -371,7 +362,6 @@
   pointer-events: auto;
 }
 
-/* Touch screens keep :hover on the last tapped element, so tools follow focus there. */
 @media (hover: hover) {
   .doc-editor-unit:hover > .doc-editor-unit-tools .doc-editor-unit-action {
     opacity: 1;
@@ -379,8 +369,6 @@
   }
 }
 
-/* On touch screens the scaled-up badge would cover the line above and catch taps meant for
-   the text; the underline marks the unit and the badge appears once the unit is tapped. */
 @media (hover: none) {
   .doc-editor-unit:not(.doc-editor-unit--active):not(:focus-within) > .doc-editor-unit-tools .doc-editor-finding-badge {
     visibility: hidden;
@@ -690,7 +678,6 @@
   }
 }
 
-/* AI prompt and suggestion open next to the section that was clicked. */
 .doc-editor-ai-popover {
   width: 320px;
 }
@@ -727,7 +714,6 @@
   font-style: italic;
 }
 
-/* Phone: findings and AI prompts open as a bottom sheet outside the scaled page. */
 .doc-editor-popover-sheet {
   position: fixed;
   left: 0;

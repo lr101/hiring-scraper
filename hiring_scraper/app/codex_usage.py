@@ -1,4 +1,3 @@
-"""Strict subscription quota interpretation; unknown windows never grant access."""
 import math
 import time
 
@@ -18,7 +17,6 @@ def evaluate(payload, limit_percent=100):
     result = {'available': False, 'allowed': False, 'reason': 'usage_unavailable',
               'used_percent': None, 'resets_at': None, 'window_minutes': 300,
               'limit_percent': limit_percent,
-              # The longest window (usually weekly); informational, the five-hour window gates use.
               'long_used_percent': None, 'long_resets_at': None, 'long_window_minutes': None}
     if not isinstance(payload, dict):
         return result
@@ -42,10 +40,8 @@ def evaluate(payload, limit_percent=100):
         if identifier in ('codex', 'luna', 'codex-luna', 'gpt-6-luna'):
             applicable.append(bucket)
         elif identifier.startswith('gpt-') and 'luna' not in identifier:
-            # Explicit limits for another model cannot describe Luna usage.
             continue
         else:
-            # An undocumented pool might also constrain this model.
             return result
     if not applicable:
         result['reason'] = 'five_hour_window_unavailable'

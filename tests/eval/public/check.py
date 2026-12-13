@@ -1,13 +1,3 @@
-"""Validate the public composite evaluation dataset.
-
-Usage:
-    python -m tests.eval.public.check
-
-Checks schema, counts, splits (stable group hash, no cross-split near-duplicates), the label
-policy, that no personal contact details or URLs are present, and, when the private real-CV set
-exists on this machine, that no public profile shares >= 4 calendar years or any 6-word run with
-a private profile. Only pass/fail and counts are printed for the private comparison, never text.
-"""
 from __future__ import annotations
 
 import re
@@ -92,7 +82,6 @@ def _profile_texts(profile: dict) -> list[str]:
 
 
 def compare_with_private(public_profiles: dict[str, dict], public_jobs: dict[str, dict]) -> tuple[dict | None, list[str]]:
-    """Compare against the private set when present; returns (summary counts, errors)."""
     if not private_dataset.is_available():
         return None, []
     errors: list[str] = []
@@ -133,11 +122,6 @@ def compare_with_private(public_profiles: dict[str, dict], public_jobs: dict[str
 
 
 def validate_translation_pairs(jobs: dict[str, dict], labels: list[dict]) -> list[str]:
-    """Each ``pair_id`` names exactly one DE job and one EN job (a faithful translation).
-
-    For every profile that labels one member, the other member must carry the same
-    grade, should_hide and tags, and both must sit in the same split.
-    """
     errors: list[str] = []
     members: dict[str, list[str]] = defaultdict(list)
     for jid, job in jobs.items():

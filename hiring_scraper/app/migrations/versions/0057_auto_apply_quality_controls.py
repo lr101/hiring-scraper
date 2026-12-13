@@ -42,4 +42,3 @@ def downgrade() -> None:
         "CREATE INDEX ix_auto_applications_active_work ON auto_applications (state, next_attempt_at, id) "
         "WHERE state IN ('queued', 'preparing', 'ready', 'sending')"
     )
-    # Keep additive settings columns for rolling upgrades.

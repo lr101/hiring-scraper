@@ -1,4 +1,3 @@
-"""Validate profile portraits before storing them."""
 import binascii
 from io import BytesIO
 import struct
@@ -7,14 +6,12 @@ from PIL import Image, UnidentifiedImageError
 
 
 def validate_png(data: bytes) -> None:
-    """Check PNG framing, dimensions and decoded pixels."""
     if (len(data) < 45 or len(data) > 2 * 1024 * 1024 or not data.startswith(b'\x89PNG\r\n\x1a\n')
             or data[8:16] != b'\x00\x00\x00\rIHDR'):
         raise ValueError('Choose a valid PNG photo under 2 MiB.')
     width, height = struct.unpack('!II', data[16:24])
     if not (1 <= width <= 4096 and 1 <= height <= 4096):
         raise ValueError('Use a PNG photo no larger than 4096 pixels per side.')
-    # Validate complete chunk framing and checksums before saving it.
     offset, image_data, ended = 8, False, False
     while offset < len(data):
         if offset + 12 > len(data):
@@ -41,6 +38,6 @@ def validate_png(data: bytes) -> None:
         with Image.open(BytesIO(data), formats=['PNG']) as image:
             image.verify()
         with Image.open(BytesIO(data), formats=['PNG']) as image:
-            image.load()  # Verify compressed pixels as well as chunk checksums.
+            image.load()
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
         raise ValueError('The PNG photo is truncated or corrupt.') from None

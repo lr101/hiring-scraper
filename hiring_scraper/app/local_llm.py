@@ -1,13 +1,3 @@
-"""Clients for the local llama.cpp model servers (job analysis LLM and reranker).
-
-Calls go to the homelab containers, or to the laptop GPU while it is enabled in
-Settings and online (see ``laptop_gpu``).
-
-Both servers are started with ``--alias <model key>``; every response is checked
-against the pinned key, so a swapped model can never write mislabeled analyses.
-Network or server failures raise ``OSError`` so workers back off and retry; a
-rejected input raises ``ModelRequestRejected``.
-"""
 from __future__ import annotations
 
 import json
@@ -33,28 +23,22 @@ def rerank_url() -> str:
 
 
 def llm_parallel() -> int:
-    """Postings to analyse at once: the laptop's slots, else one."""
     return laptop_gpu.endpoint('llm')[1]
 
 
 def rerank_parallel() -> int:
-    """Profile/posting pairs to check at once: the laptop's slots, else one."""
     return laptop_gpu.endpoint('reranker')[1]
 
 
 class ModelRequestRejected(ValueError):
-    """The server is up but refused this input (for example, longer than its context).
-
-    Item-specific, unlike ``OSError``: the worker retries that item later or with a
-    shorter prompt instead of pausing the whole stage.
-    """
+    pass
 
 
 def _post(base: str, path: str, payload: dict, timeout: float) -> dict:
     try:
         return _send(f'{base}{path}', payload, timeout)
     except OSError:
-        laptop_gpu.mark_unreachable(base)  # The next call goes to the homelab server.
+        laptop_gpu.mark_unreachable(base)
         raise
 
 
@@ -69,12 +53,10 @@ def _send(url: str, payload: dict, timeout: float) -> dict:
             raise ModelRequestRejected(f'Local model server rejected the request (HTTP {error.code})') from error
         raise OSError(f'Local model server returned HTTP {error.code}') from error
     except (URLError, TimeoutError, ValueError, HTTPException) as error:
-        # HTTPException: the server restarted or died mid-response (an outage, not bad input).
         raise OSError(f'Local model server unavailable: {error}') from error
 
 
 def analyse_lines(lines: list[str]) -> str:
-    """Run the grammar-constrained job analysis and return the raw line format."""
     payload = _post(llm_url(), '/v1/chat/completions', {
         'model': LLM_MODEL_KEY,
         'messages': prompt_messages(lines),
@@ -92,14 +74,11 @@ def analyse_lines(lines: list[str]) -> str:
     except (KeyError, IndexError, TypeError) as error:
         raise OSError('Local LLM server returned an incomplete response') from error
     if choice.get('finish_reason') == 'length':
-        # The grammar requires a closing END; truncated output is still parsed
-        # line by line, so keep the grounded items that did arrive.
         content = str(content or '')
     return str(content or '')
 
 
 def rerank(query: str, documents: list[str]) -> list[float]:
-    """Relevance probabilities in [0, 1] for each document, in input order."""
     if not documents:
         return []
     payload = _post(rerank_url(), '/v1/rerank', {

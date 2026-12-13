@@ -275,7 +275,6 @@ export default function ApplicationsPage() {
       return requestApplicationPage(profileKey, selectedStatuses, sort, selectedOffset)
     }).then(page => {
       if (generation === cacheGenerationRef.current) {
-        // Pages change while matching or local analysis is still running: do not cache them.
         if (page.matchingPending || (page.analysisBacklog ?? 0) > 0) pageCacheRef.current.clear()
         else cacheApplicationResults(pageCacheRef.current, key, page)
       }
@@ -368,7 +367,6 @@ export default function ApplicationsPage() {
     return () => window.clearTimeout(timer)
   }, [refreshingMatches, loading, error, hasSavingJob, queryKey, reloadKey])
 
-  // Background match updates and new jobs can arrive after the current page loads.
   useEffect(() => {
     if (!profilesReady || !activeProfileKey || hasSavingJob || loading) return
     const timer = window.setInterval(() => {
@@ -408,7 +406,7 @@ export default function ApplicationsPage() {
           setNoticeKind('milestone')
         }
       }
-    }).catch(() => { /* Momentum is optional; application tracking remains available. */ })
+    }).catch(() => { })
       .finally(() => { if (active) setMomentumLoaded(true) })
     return () => { active = false }
   }, [momentumRefreshKey])
@@ -418,7 +416,7 @@ export default function ApplicationsPage() {
     let active = true
     setFocusLoaded(false)
     getTodaysFocus(API, focusProfileId).then(value => { if (active) setFocus(value) })
-      .catch(() => { if (active) setFocus(null) /* Focus is optional; the full Journey remains. */ })
+      .catch(() => { if (active) setFocus(null) })
       .finally(() => { if (active) setFocusLoaded(true) })
     return () => { active = false }
   }, [focusProfileId, focusRefreshKey, momentumRefreshKey])
@@ -483,8 +481,6 @@ export default function ApplicationsPage() {
         [application.status]: cachedPage.counts[application.status] + 1,
       } : cachedPage.counts
 
-      // Any membership change shifts offsets across every page of this query.
-      // Keep the visible optimistic update in state, and fetch fresh pages on navigation.
       if (previouslySelected !== nowSelected) {
         pageCacheRef.current.delete(cacheKey)
         continue

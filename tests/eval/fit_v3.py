@@ -23,7 +23,6 @@ IDENTITY = ((0.0, 0.0), (100.0, 100.0))
 
 
 def case_rows(dataset: str, split: str) -> list[dict]:
-    """Component values, fixed penalty total and visibility per labelled case."""
     _ACTIVE_DATASET[0] = dataset
     rows = []
     for case in get_dataset(dataset).load_cases(split=split):
@@ -44,7 +43,6 @@ def raw_scores(rows: list[dict], weights: dict[str, float]) -> list[float]:
 
 
 def ranking_quality(rows: list[dict], weights: dict[str, float]) -> float:
-    """Mean per-profile pairwise AUC over visible cases (grades as relevance)."""
     scores = raw_scores(rows, weights)
     by_profile: dict[str, tuple[list, list]] = {}
     for row, score in zip(rows, scores):
@@ -62,11 +60,9 @@ def fit_weights(rows: list[dict], samples: int, seed: int = 7) -> dict[str, floa
     for _ in range(samples):
         draw = [rng.gammavariate(1.0, 1.0) for _ in NAMES]
         total = sum(draw)
-        # Keep every component meaningful: no single signal may dominate or vanish.
         candidate = {name: max(0.04, value / total) for name, value in zip(NAMES, draw)}
         norm = sum(candidate.values())
         candidate = {name: round(value / norm, 3) for name, value in candidate.items()}
-        # Duty and requirement evidence must carry the score; role and field only refine it.
         if max(candidate.values()) > 0.35 or candidate['duties'] + candidate['must'] + candidate['nice'] < 0.45:
             continue
         quality = ranking_quality(rows, candidate)
@@ -76,8 +72,7 @@ def fit_weights(rows: list[dict], samples: int, seed: int = 7) -> dict[str, floa
 
 
 def pava(points: list[tuple[float, float]]) -> list[tuple[float, float, float]]:
-    """Isotonic regression of y on x as strictly increasing blocks (x_min, x_max, mean y)."""
-    blocks: list[list[float]] = []  # [x_min, x_max, y_sum, count]
+    blocks: list[list[float]] = []
     for x, y in sorted(points):
         blocks.append([x, x, y, 1.0])
         while len(blocks) > 1 and blocks[-2][2] / blocks[-2][3] >= blocks[-1][2] / blocks[-1][3]:
@@ -89,9 +84,6 @@ def pava(points: list[tuple[float, float]]) -> list[tuple[float, float, float]]:
 
 
 def ramp_through_blocks(blocks: list[tuple[float, float, float]]) -> list[tuple[float, float]]:
-    """Monotone curve without flat stretches: pass through the midpoint between
-    neighbouring blocks (in x and in mean y) instead of holding each block's mean, so
-    cases pooled into one block still get distinct scores."""
     if len(blocks) == 1:
         return [(blocks[0][0], blocks[0][2]), (blocks[0][1] + 1e-6, blocks[0][2] + 1e-6)]
     points = [(blocks[0][0], blocks[0][2] - (blocks[1][2] - blocks[0][2]) / 2)]
@@ -101,8 +93,6 @@ def ramp_through_blocks(blocks: list[tuple[float, float, float]]) -> list[tuple[
     return points
 
 
-# Fixed low-end ramp (a design choice, not fitted): jobs with little evidence spread over
-# 0-27 instead of sharing one score. Fitted knots start above its last point.
 LOW_RAMP: tuple[tuple[float, float], ...] = (
     (-8.0, 0.0), (-2.0, 4.0), (0.0, 10.0), (1.0, 14.0), (2.0, 17.0), (3.0, 20.0), (5.0, 23.0), (7.5, 27.0),
 )
@@ -111,14 +101,6 @@ BLENDS = (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7)
 
 def fit_knots(rows: list[dict], weights: dict[str, float], count: int = 10,
               blend: float = 0.0, top_margin: float = 2.0) -> tuple[tuple[float, float], ...]:
-    """Monotone knots that spread each grade across its score band, in raw-score order.
-
-    Every visible DEV case gets a desired score inside its grade's band (ordered by
-    raw score within the grade); isotonic regression of those desired scores on the
-    raw score gives a monotone map, sampled at raw-score quantiles above the fixed
-    low ramp. ``blend`` mixes in the straight line from the ramp's end to (100, 100),
-    which guarantees a minimum slope so distinct raw scores stay apart (no plateaus).
-    """
     scores = raw_scores(rows, weights)
     visible = sorted(((score, row['grade']) for row, score in zip(rows, scores) if row['visible']))
     desired: list[tuple[float, float]] = []
@@ -126,7 +108,6 @@ def fit_knots(rows: list[dict], weights: dict[str, float], count: int = 10,
         members = [score for score, row_grade in visible if row_grade == grade]
         for index, score in enumerate(members):
             fraction = (index + 0.5) / len(members)
-            # top_margin lifts strong cases clear of the band edge (strong >= 80 target).
             margin = top_margin if grade == max(GRADE_SCORE_BANDS) else 2.0
             desired.append((score, low + margin + fraction * (high - low - margin - 2)))
     fitted = ramp_through_blocks(pava(desired))
@@ -151,14 +132,13 @@ def fit_knots(rows: list[dict], weights: dict[str, float], count: int = 10,
         if x <= knots[-1][0] + 1.0 or x >= 100.0:
             continue
         y = (1 - blend) * max(interpolate(x), y0) + blend * line(x)
-        y = max(y, knots[-1][1] + 0.1)  # strictly increasing
+        y = max(y, knots[-1][1] + 0.1)
         knots.append((x, round(min(99.5, y), 2)))
     knots.append((100.0, 100.0))
     return tuple(knots)
 
 
 def dev_plateau(rows: list[dict], weights: dict[str, float], knots) -> tuple[float, float]:
-    """(max share of visible DEV cases on one integer score, its small-sample limit)."""
     scores = [round(calibrate(raw, knots, W.CALIBRATION_TAIL_SLOPE))
               for row, raw in zip(rows, raw_scores(rows, weights)) if row['visible']]
     share = max(Counter(scores).values()) / len(scores) if scores else 0.0
@@ -166,7 +146,6 @@ def dev_plateau(rows: list[dict], weights: dict[str, float], knots) -> tuple[flo
 
 
 def dev_gate_failures(knots) -> list[str]:
-    """Target acceptance gates (tests.test_eval_regression) on the DEV split only."""
     from tests.eval.run import MATCHERS, MATCHER_VERSIONS, _v3, evaluate, register_matcher
     from tests.test_eval_regression import check_target_gates
     name = '_fit_v3_candidate'
@@ -180,8 +159,6 @@ def dev_gate_failures(knots) -> list[str]:
 
 
 def choose_knots(rows: list[dict], weights: dict[str, float]) -> tuple[tuple[tuple[float, float], ...], dict]:
-    """Search a small grid on DEV only: the candidate with the fewest DEV target-gate
-    failures wins; ties go to the simplest one (fewest knots, least blending)."""
     best = None
     for count in (10, 16, 24):
         for top_margin in (2.0, 6.0, 10.0):

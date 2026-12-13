@@ -1,4 +1,3 @@
-"""GPT-6 Luna or the local models, switched by hand, with no automatic fallback."""
 import json
 import os
 import tempfile
@@ -92,7 +91,6 @@ class EvidenceMappingTests(unittest.TestCase):
                  'role': {'index': 0, 'support': 0.8}, 'domain': {'line': 1, 'support': 0.6}}
         evidence = luna.evidence_from_reply(reply, ANALYSIS, 'Product Owner', SOURCE)
         self.assertEqual(evidence['provider'], 'luna')
-        # Personal traits are not scored, so only the duty and the experience claim appear.
         self.assertEqual([row['ref'] for row in evidence['items']], ['d0', 'r0'])
         self.assertEqual(evidence['items'][1]['support'], 1.0)
         self.assertEqual(evidence['items'][1]['source'], 'cv.experiences[0]')
@@ -104,7 +102,7 @@ class EvidenceMappingTests(unittest.TestCase):
                  'domain': {'line': -1, 'support': 0.1}}
         evidence = luna.evidence_from_reply(reply, ANALYSIS, 'Product Owner', SOURCE)
         self.assertEqual(evidence['items'][0]['support'], 0.0)
-        self.assertEqual(evidence['items'][1]['support'], 0.0)  # r0 missing from the reply
+        self.assertEqual(evidence['items'][1]['support'], 0.0)
 
     def test_invalid_role_or_domain_index_gives_no_support_instead_of_index_zero(self):
         for role, domain in (({'index': 5, 'support': 0.9}, {'line': 7, 'support': 0.9}),
@@ -119,7 +117,7 @@ class EvidenceMappingTests(unittest.TestCase):
     def test_domain_must_cite_a_work_line_like_the_local_reranker(self):
         reply = {'items': [], 'role': {'index': 0, 'support': 0.8}, 'domain': {'line': 0, 'support': 0.9}}
         evidence = luna.evidence_from_reply(reply, ANALYSIS, 'Product Owner', SOURCE)
-        self.assertEqual(evidence['domain']['support'], 0.0)  # line 0 is a skill note, not work
+        self.assertEqual(evidence['domain']['support'], 0.0)
         reply['domain'] = {'line': 1, 'support': 0.9}
         evidence = luna.evidence_from_reply(reply, ANALYSIS, 'Product Owner', SOURCE)
         self.assertEqual((evidence['domain']['support'], evidence['domain']['source']), (0.9, 'cv.experiences[0]'))
@@ -169,7 +167,7 @@ class WorkerModelSelectionTests(unittest.TestCase):
                 mock.patch.object(luna, 'analyse_lines', side_effect=fake):
             payload = worker._analyse(lines, ['title'] + ['duty'] * 39, worker.analyse_lines)
         self.assertEqual(payload['provider'], 'luna')
-        self.assertEqual(payload['lines'], lines)  # Full lines stored; only the prompt was cut.
+        self.assertEqual(payload['lines'], lines)
         self.assertEqual([row['text'] for row in payload['duties']], ['Run discovery interviews'])
         self.assertEqual(seen[0], 40)
         self.assertLessEqual(seen[-1], 20)
@@ -183,7 +181,6 @@ class WorkerModelSelectionTests(unittest.TestCase):
         self.assertNotIsInstance(raised.exception, OSError)
 
     def test_unreachable_luna_raises_os_error_instead_of_falling_back(self):
-        # OSError pauses the stage and keeps the job queued (see _Stage.run).
         with mock.patch.object(luna, 'use_luna', return_value=True), \
                 mock.patch.object(luna, 'analyse_lines', side_effect=luna.LunaUnavailable('rate limited')), \
                 mock.patch.object(worker, 'analyse_lines') as local_llm:
@@ -218,8 +215,6 @@ class CalibrationTests(unittest.TestCase):
 
 
 class LunaEvaluationTests(unittest.TestCase):
-    """Recorded Luna outputs on the public set stay within the local baseline's gates."""
-
     def test_luna_meets_the_local_regression_gates(self):
         from tests.eval import run
         from tests.test_eval_regression import MIN_PAIR_COUNT, check_regression_gates

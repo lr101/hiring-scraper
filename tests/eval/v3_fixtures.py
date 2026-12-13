@@ -35,7 +35,6 @@ EVAL_DIR = Path(__file__).resolve().parent
 
 
 def eval_provider() -> str:
-    """Which recorded model outputs to use: the local models (default) or GPT-6 Luna."""
     return 'luna' if os.getenv('RADIUS_EVAL_PROVIDER', 'local').strip().lower() == 'luna' else 'local'
 
 

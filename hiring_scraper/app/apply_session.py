@@ -1,21 +1,3 @@
-"""Server-side apply sessions: Codex fills an employer's form in a Radius-owned browser.
-
-One session = one headless Chromium page on a dedicated asyncio thread. The user
-watches a JPEG screencast in Radius and can take over with mouse and keyboard.
-Codex runs as ``codex exec`` with a single MCP server (``apply_mcp``) that forwards
-its tool calls over a private Unix socket to the session. Every action goes through
-these tools, so the session can log it and enforce the invariants:
-
-* Radius never submits. ``click`` refuses final-submit controls on a filled form and,
-  while Codex drives, non-GET navigations (classic form posts) are aborted unless they
-  directly follow a click or key press the guard approved (multi-step forms post between
-  steps); the next tool call closes that window again.
-* The browser only reaches public hosts (no SSRF into the deployment network).
-* Consent, account creation, passwords and CAPTCHAs are left to the user.
-
-Sessions live in memory in the API process (it runs a single uvicorn process) and
-end after ``IDLE_SECONDS`` without a viewer. Nothing here touches the database.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -35,6 +17,8 @@ import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
+
+from playwright.async_api import Error as PlaywrightError
 
 LOG = logging.getLogger(__name__)
 
@@ -58,8 +42,6 @@ class SessionError(Exception):
         self.message = message
 
 
-# --- Final-submit guard ------------------------------------------------------------
-
 _SUBMIT_WORDS = re.compile(
     r'\b(submit|send|apply|absenden|abschicken|senden|einreichen|bewerben|übermitteln|uebermitteln|'
     r'finish|complete|abschlie(?:ß|ss)en|fertigstellen|confirm|bestätigen|bestaetigen)\b', re.I)
@@ -75,17 +57,10 @@ _CONSENT_WORDS = re.compile(
 
 
 def is_consent(label: str) -> bool:
-    """Checkboxes whose label asks for consent belong to the applicant alone."""
     return bool(_CONSENT_WORDS.search(' '.join(str(label or '').split())))
 
 
 def is_final_submit(control: dict) -> bool:
-    """Decide whether clicking ``control`` could send the application.
-
-    ``control`` holds the element's visible ``text``, ``type`` and the number of
-    applicant-filled fields in its form (``filled``). An "Apply" button on a posting
-    page opens the form and is allowed; the same word on a filled form submits it.
-    """
     text = ' '.join(str(control.get('text') or '').split())[:200]
     if control.get('filled', 0) < 2:
         return False
@@ -93,17 +68,13 @@ def is_final_submit(control: dict) -> bool:
         return False
     if _SUBMIT_WORDS.search(text):
         return True
-    # A nameless submit control on a filled form is treated as the final submit.
     return control.get('type') == 'submit' and not text
 
-
-# --- Network guard -----------------------------------------------------------------
 
 _HOST_CACHE: dict[str, bool] = {}
 
 
 def _public_host(host: str) -> bool:
-    # Development and tests only: lets the browser reach fixture servers on localhost.
     if os.environ.get('RADIUS_APPLY_ALLOW_PRIVATE') == '1':
         return True
     if host in _HOST_CACHE:
@@ -128,9 +99,6 @@ def public_url(url: str) -> bool:
     return parts.scheme in {'http', 'https'} and bool(parts.hostname) and not parts.username and not parts.password
 
 
-# --- Page inspection -----------------------------------------------------------------
-
-# Tags interactive elements with stable ``data-radius-ref`` ids and describes them.
 _OBSERVE_JS = r"""
 ([prefix, maxFields]) => {
   const clean = (t, n = 160) => (t || '').replace(/\s+/g, ' ').trim().slice(0, n);
@@ -160,7 +128,6 @@ _OBSERVE_JS = r"""
   const labelFor = (el) => {
     const parts = [];
     const own = (node) => {
-      // A wrapping <label> also contains the control (and a select's options); drop them.
       const copy = node.cloneNode(true);
       copy.querySelectorAll('select,option,textarea,input').forEach((child) => child.remove());
       return copy.textContent;
@@ -224,7 +191,6 @@ _OBSERVE_JS = r"""
     const item = {ref, kind: role || (tag === 'input' ? (type || 'text') : tag), label: labelFor(el)};
     const group = groupFor(el); if (group && group !== item.label) item.group = group;
     if (file || item.label.length < 3 || /^(datei|file|upload|hochladen|ausw|choose|browse|select)/i.test(item.label)) {
-      // Upload widgets often label the button only; the question sits on the container.
       for (let p = el.parentElement, i = 0; p && i < 4; p = p.parentElement, i++) {
         const t = clean(p.innerText, 160);
         if (t && t !== item.label) { item.context = t; break; }
@@ -260,7 +226,6 @@ _OBSERVE_JS = r"""
     if (message && !item.disabled) item.error = clean(message, 120);
     if (fields.length < maxFields) fields.push(item);
   }
-  // Application entry points first, so a long navigation menu never hides them.
   const key = /bewerb|apply|application|karriere|career|stelle|job|position|kontakt|contact|mailto:/i;
   const rank = (item) => key.test((item.text || '') + ' ' + (item.href || '')) ? 0 : 1;
   links.sort((a, b) => rank(a) - rank(b));
@@ -318,8 +283,6 @@ class ApplySession:
         self.socket_path = str(self._folder / 'tools.sock')
         self._thread = threading.Thread(target=self._run, name=f'apply-{self.id[:6]}', daemon=True)
 
-    # --- public, thread-safe --------------------------------------------------------
-
     def log(self, kind: str, text: str):
         with self._lock:
             self._seq += 1
@@ -346,8 +309,9 @@ class ApplySession:
             return
         self._closing.set()
         self.stop_agent('Session closed.')
-        self.state = 'closed'
-        self.message = 'Session closed.'
+        if self.state != 'failed':
+            self.state = 'closed'
+            self.message = 'Session closed.'
         with _REGISTRY_LOCK:
             _SESSIONS.pop(self.id, None)
 
@@ -387,14 +351,12 @@ class ApplySession:
                                               name=f'apply-agent-{self.id[:6]}', daemon=True)
         self._agent_thread.start()
 
-    # --- browser thread ---------------------------------------------------------------
-
     def _run(self):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         try:
             self.loop.run_until_complete(self._main())
-        except Exception as error:  # noqa: BLE001 - surface to the viewer, keep the API alive
+        except Exception as error:
             LOG.warning('Apply session failed: %s', type(error).__name__, exc_info=True)
             self.state = 'failed'
             self.message = f'The browser stopped unexpectedly ({type(error).__name__}).'
@@ -421,7 +383,7 @@ class ApplySession:
                 await self._attach(page)
                 try:
                     await page.goto(self.start_url, wait_until='domcontentloaded', timeout=45_000)
-                except Exception as error:  # noqa: BLE001
+                except PlaywrightError as error:
                     self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
                 await self._settle()
                 self.log('system', 'Application page opened.')
@@ -459,11 +421,10 @@ class ApplySession:
     async def _attach_safely(self, page):
         try:
             await self._attach(page)
-        except Exception:  # noqa: BLE001 - the tab closed before it could be shown
+        except PlaywrightError:
             LOG.debug('Could not show a new tab', exc_info=True)
 
     async def _attach(self, page):
-        """Show ``page`` in the live view (new tabs replace the current one)."""
         self._chooser = None
         self.page = page
         if not getattr(page, '_radius_uploads', False):
@@ -473,7 +434,7 @@ class ApplySession:
             if getattr(self, '_cdp', None) is not None:
                 await self._cdp.send('Page.stopScreencast')
                 await self._cdp.detach()
-        except Exception:  # noqa: BLE001 - the old page may be gone
+        except PlaywrightError:
             pass
         self._cdp = cdp = await page.context.new_cdp_session(page)
 
@@ -506,15 +467,13 @@ class ApplySession:
     async def _settle(self, ms=6000):
         try:
             await self.page.wait_for_load_state('networkidle', timeout=ms)
-        except Exception:  # noqa: BLE001 - long-polling pages never go idle
+        except PlaywrightError:
             pass
         try:
             self.page_title = (await self.page.title())[:200]
             self.page_url = self.page.url
-        except Exception:  # noqa: BLE001
+        except PlaywrightError:
             pass
-
-    # --- user input (live view) -------------------------------------------------------
 
     def _file_requested(self, chooser):
         if chooser.page is self.page and not self._agent_active:
@@ -558,8 +517,6 @@ class ApplySession:
         elif kind == 'back':
             await page.go_back()
 
-    # --- Codex tools --------------------------------------------------------------------
-
     async def _serve_tools(self, reader, writer):
         lock = getattr(self, '_tool_lock', None) or asyncio.Lock()
         self._tool_lock = lock
@@ -573,7 +530,7 @@ class ApplySession:
                     response = {'ok': True, 'result': result}
                 except ToolRefused as error:
                     response = {'ok': False, 'error': str(error)}
-                except Exception as error:  # noqa: BLE001 - report to the model, keep serving
+                except Exception as error:
                     response = {'ok': False, 'error': f'{type(error).__name__}: {str(error)[:300]}'}
                 writer.write(json.dumps(response).encode() + b'\n')
                 await writer.drain()
@@ -588,7 +545,6 @@ class ApplySession:
 
     async def _tool(self, name: str, args: dict):
         self.touched = time.monotonic()
-        # A post is only allowed as the direct result of the previous approved click or key.
         self._post_allowed_until = 0.0
         if not self._agent_active:
             raise ToolRefused('The applicant has taken over. Stop and call finish.')
@@ -596,8 +552,6 @@ class ApplySession:
             return await self._observe(int(args.get('text_offset') or 0))
         if name == 'finish':
             self.summary = str(args.get('summary') or '')[:2000]
-            # Inspect the actual controls, even if the model overlooks an empty required
-            # answer or a malformed optional value. Reading validity never submits a form.
             observed = await self._observe(0)
             validation = [f"{field.get('group') or field.get('label') or field.get('name') or 'Field'}: "
                           f"{field['error']}"
@@ -627,7 +581,7 @@ class ApplySession:
                 raise ToolRefused('Only public http(s) URLs can be opened.')
             try:
                 await self.page.goto(url, wait_until='domcontentloaded', timeout=30_000)
-            except Exception as error:  # noqa: BLE001 - report, the page may still be usable
+            except PlaywrightError as error:
                 self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
             await self._settle(4000)
             self.log('click', f'Opened {_preview(url, 120)}')
@@ -686,7 +640,7 @@ class ApplySession:
             option = str(args.get('option') or '')
             try:
                 await locator.select_option(label=option, timeout=4000)
-            except Exception:  # noqa: BLE001 - fall back to the option value
+            except PlaywrightError:
                 await locator.select_option(value=option, timeout=4000)
             self.log('fill', f'{label}: {option}')
         elif name == 'set_checked':
@@ -696,7 +650,7 @@ class ApplySession:
                                   'leave it as it is and list it in needs_user.')
             try:
                 await locator.set_checked(checked, timeout=4000)
-            except Exception:  # noqa: BLE001 - styled controls hide the native input
+            except PlaywrightError:
                 await locator.evaluate('(el, v) => { if (el.checked !== v) (el.labels?.[0] || el).click(); }', checked)
             self.log('fill', f'{label}: {"checked" if checked else "unchecked"}')
         elif name == 'click':
@@ -717,20 +671,18 @@ class ApplySession:
         return await self._field_state(locator)
 
     async def _scroll_control_into_view(self, locator) -> None:
-        """Scroll a control into view without failing when the native input is visually hidden."""
         try:
             await locator.scroll_into_view_if_needed(timeout=1500)
-        except Exception:  # noqa: BLE001 - styled dropzones/checkboxes hide the native <input>
+        except PlaywrightError:
             try:
                 await locator.evaluate(
                     'el => (el.labels?.[0] || el.parentElement || el)'
                     '.scrollIntoView({block: "center", inline: "nearest"})'
                 )
-            except Exception:  # noqa: BLE001
+            except PlaywrightError:
                 pass
 
     async def _upload_to_locator(self, frame, locator, payload: dict):
-        """Attach a PDF to a file input (even if visually hidden) or a dropzone/upload button."""
         is_file_input = await locator.evaluate(
             'el => el.tagName === "INPUT" && (el.type || "").toLowerCase() === "file"'
         )
@@ -760,7 +712,7 @@ class ApplySession:
             finally:
                 try:
                     await target.evaluate('el => el.removeAttribute("data-radius-upload-target")')
-                except Exception:  # noqa: BLE001
+                except PlaywrightError:
                     pass
             return target
 
@@ -777,12 +729,12 @@ class ApplySession:
             async with self.page.expect_file_chooser(timeout=5000) as fc_info:
                 try:
                     await locator.click(timeout=4000)
-                except Exception:  # noqa: BLE001 - overlays or zero-size wrappers; click via the DOM
+                except PlaywrightError:
                     await locator.evaluate('el => el.click()')
             chooser = await fc_info.value
             await chooser.set_files(payload)
             return locator
-        except Exception as error:  # noqa: BLE001
+        except PlaywrightError as error:
             raise ToolRefused(
                 'This control is not a file input and did not open a file chooser. '
                 'Call observe to find the file input or upload option.'
@@ -796,17 +748,15 @@ class ApplySession:
             self.log('guard', f'Stopped before "{_preview(info.get("text") or "submit")}". You submit.')
             raise ToolRefused('This control would submit the application. Radius never submits. '
                               'Make sure everything is filled, then call finish.')
-        # An approved click may post the current step (multi-step forms, "Apply" forms).
         self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
         try:
             await locator.click(timeout=6000)
-        except Exception:  # noqa: BLE001 - overlays or zero-size wrappers; click via the DOM
+        except PlaywrightError:
             await locator.evaluate('el => el.click()')
         self.log('click', _preview(info.get('text') or label))
         await self._settle(4000)
 
     async def _by_text(self, text: str, exact: bool):
-        """First visible element with ``text`` in any frame of the current page."""
         for frame in self.page.frames:
             if frame.is_detached():
                 continue
@@ -816,7 +766,7 @@ class ApplySession:
             for candidate in candidates:
                 try:
                     count = min(await candidate.count(), 10)
-                except Exception:  # noqa: BLE001 - frame navigated away
+                except PlaywrightError:
                     break
                 for index in range(count):
                     element = candidate.nth(index)
@@ -832,12 +782,11 @@ class ApplySession:
                 'type: (el.getAttribute("type") || "").toLowerCase(), filled: [...s.querySelectorAll('
                 '"input,textarea,select")].filter(f => !/^(hidden|submit|button|search|checkbox|radio|file)$/i'
                 '.test(f.type || "") && f.value && f.value.trim()).length, tag: el.tagName}; }')
-        except Exception:  # noqa: BLE001
+        except PlaywrightError:
             return False
         if not info:
             return False
         if info.get('tag') == 'INPUT' and info.get('type') not in {'submit', 'button', 'image'}:
-            # Enter in a text field submits the enclosing form.
             return info.get('filled', 0) >= 2
         return is_final_submit(info)
 
@@ -856,7 +805,7 @@ class ApplySession:
             return _preview(await locator.evaluate(
                 "el => (el.labels && el.labels[0] && el.labels[0].innerText) || el.getAttribute('aria-label')"
                 " || el.placeholder || el.name || el.innerText || el.tagName"), 60)
-        except Exception:  # noqa: BLE001
+        except PlaywrightError:
             return 'field'
 
     async def _field_state(self, locator):
@@ -865,7 +814,7 @@ class ApplySession:
                 "el => ({value: el.type === 'password' ? '(set)' : (el.isContentEditable ? el.innerText : "
                 "(el.tagName === 'SELECT' ? (el.selectedOptions[0]?.label || '') : el.value))?.slice(0, 300), "
                 "checked: el.checked, error: el.validationMessage || ''})")
-        except Exception:  # noqa: BLE001 - the element may be gone after navigation
+        except PlaywrightError:
             return {'note': 'The page changed. Call observe.'}
 
     async def _observe(self, text_offset: int):
@@ -878,7 +827,7 @@ class ApplySession:
                 continue
             try:
                 data = await frame.evaluate(_OBSERVE_JS, [f'f{index}e', MAX_FIELDS])
-            except Exception:  # noqa: BLE001 - cross-process frame not ready, etc.
+            except PlaywrightError:
                 continue
             for group in ('fields', 'buttons', 'links'):
                 for item in data[group]:
@@ -887,7 +836,7 @@ class ApplySession:
                 frames.append({'frame': index, 'url': frame.url[:200], **data})
         try:
             text = await page.evaluate('() => document.body ? document.body.innerText : ""')
-        except Exception:  # noqa: BLE001
+        except PlaywrightError:
             text = ''
         text = re.sub(r'\n\s*\n+', '\n', text)
         chunk = text[text_offset:text_offset + TEXT_CHUNK]
@@ -897,8 +846,6 @@ class ApplySession:
         return {'url': page.url, 'title': self.page_title, 'tabs': tabs,
                 'text': chunk, 'text_offset': text_offset, 'text_total': len(text),
                 'frames': frames}
-
-    # --- Codex ----------------------------------------------------------------------------
 
     def agent_prompt(self, instruction: str) -> str:
         return build_prompt(self.context, list(self.files), instruction, document_labels=self.document_labels)
@@ -917,8 +864,6 @@ class ApplySession:
                 started=lambda process: setattr(self, '_agent_process', process),
                 model=os.environ.get('RADIUS_APPLY_MODEL') or codex_runtime.selected_model() or None)
             if self.state == 'filling' and not getattr(self, '_finished', False):
-                # The turn ended without `finish` (e.g. the tools could not start). Never
-                # present an unfinished run as ready for review.
                 self.state = 'user'
                 self.message = 'Codex stopped before finishing. Check the form, continue by hand or let Codex continue.'
                 self.log('system', 'Codex ended without finishing the form.')
@@ -926,7 +871,7 @@ class ApplySession:
                 self.state = 'review'
                 self.message = ('Codex needs your help with a few fields.' if self.needs_user
                                 else 'Filled. Review every field, then submit it yourself.')
-        except Exception as error:  # noqa: BLE001 - leave the browser open for manual work
+        except Exception as error:
             detail = getattr(error, 'detail', None) or f'{type(error).__name__}'
             if self.state == 'filling':
                 self.state = 'user'
@@ -1027,8 +972,6 @@ def build_prompt(context: dict, documents: list[str], instruction: str = '',
     return PROMPT.format(context=json.dumps(context, ensure_ascii=False, indent=1),
                          documents=', '.join(rendered) or 'none', instruction=extra)
 
-
-# --- Registry ---------------------------------------------------------------------------
 
 def create(**kwargs) -> ApplySession:
     with _REGISTRY_LOCK:

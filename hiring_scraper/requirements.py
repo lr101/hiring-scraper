@@ -1,8 +1,3 @@
-"""Bounded requirement text and qualification evidence, without CV inference.
-
-Display text can remain compact; requirement analysis keeps blocks and bullets so
-an optional bullet or employer benefit cannot change the next applicant clause.
-"""
 from __future__ import annotations
 
 import re
@@ -12,7 +7,6 @@ from hiring_scraper.pages import Document
 
 
 class RequirementText(str):
-    """Display-compatible text retaining bounded HTML heading structure."""
     def __new__(cls, value, heading_levels=(), heading_positions=()):
         result = super().__new__(cls, value)
         result.heading_levels = tuple(heading_levels)
@@ -60,8 +54,6 @@ def structured_text(value) -> str:
     if isinstance(value, RequirementText):
         return value
     value = value.replace('\ue000', '').replace('\ue001', '')
-    # Imported quoted model directives are not employer facts. Leave ordinary
-    # quoted requirements literal and preserve offsets around removed payloads.
     value = re.sub(r'[\"“]([^\"”]*)[\"”]',
                    lambda hit: ' ' * len(hit.group()) if is_source_instruction(hit.group()) else hit.group(),
                    value)
@@ -73,8 +65,6 @@ def structured_text(value) -> str:
         texts.append(''.join(doc.text))
         heading_levels.extend(doc.heading_levels)
     combined = '\n'.join(texts)
-    # Plain feed descriptions often flatten headings and bullets. Restore only
-    # recognizable labels; real HTML heading occurrence metadata stays intact.
     if not heading_levels:
         combined = _FLAT_SECTION_HEADING.sub(lambda hit: _recovered_heading(hit, combined), combined)
         combined = re.sub(r'\s+(?=(?:Du|Sie|You)\s+(?:hast|bist|verfügst|bringst|arbeitest|erstellst|unterstützt|koordinierst|übernimmst|have|are|will)\b)', '\n', combined)
@@ -82,8 +72,6 @@ def structured_text(value) -> str:
     result = re.sub(r'\n{3,}', '\n\n', '\n'.join(lines)).strip()
     marked_headings = {line.strip() for line in result.splitlines() if '\ue000' in line}
     result = '\n'.join(_logical_lines(result, marked_headings))
-    # Track the actual heading occurrence through normalization. Equal body text
-    # and punctuation-bearing headings must never borrow one another's metadata.
     parts, heading_positions, cursor, length = [], [], 0, 0
     for marker in re.finditer(r'\ue000([1-6])\ue001', result):
         part = result[cursor:marker.start()]
@@ -102,13 +90,7 @@ def structured_text(value) -> str:
     return RequirementText(result, heading_levels, heading_positions)
 
 
-
 def structured_requirement_texts(metadata: dict, prefix: str):
-    """Retain leaf provenance and required/preferred scope in structured feeds.
-
-    Unknown fields retain inherited scope; they are never promoted to mandatory.
-    Traversal is bounded independently of the scraper's metadata size.
-    """
     stack = [(metadata, prefix, 0)]
     visited = 0
     while stack and visited < 512:
@@ -128,9 +110,7 @@ def structured_requirement_texts(metadata: dict, prefix: str):
             yield path, structured_text(value)
 
 
-
 def structured_source_scope(source: str) -> str:
-    """Decode recognized structured-feed modality without changing source text."""
     parts = set(re.sub(r'\[\d+\]', '', source).casefold().split('.'))
     if parts & {'preferred', 'optional', 'nice_to_have', 'desired'}:
         return 'optional'
@@ -140,7 +120,6 @@ def structured_source_scope(source: str) -> str:
     if parts & {'responsibilities', 'duties'}:
         return 'duties'
     return 'neutral'
-
 
 
 _FLAT_SECTION_HEADING = re.compile(
@@ -157,8 +136,6 @@ _FLAT_SECTION_HEADING = re.compile(
     r"what[’']s in it for you|it[’']s a match|your benefits|erfahrung|kontaktinformationen|recruiting.prozess|bewerbungshinweise)"
     r'\s*:?\s+(?=(?-i:[A-ZÄÖÜ])|[-•])', re.I)
 
-# Duty-style labels also occur inside benefits prose ("a course on what you will
-# do with Docker"), so they are recovered only as real, short headings.
 _PROSE_PRONE_HEADING = re.compile(
     r"what you|was (?:du|sie) bei uns|das erwartet|your (?:tasks|mission|contribution)|dein aufgabenbereich|ihr aufgabenbereich", re.I)
 
@@ -194,8 +171,6 @@ _OPTIONAL_HEADING = re.compile(r'^(?:preferred qualifications|nice.to.have|bonus
 
 
 def _logical_lines(text: str, heading_names=()) -> list[str]:
-    # Join source soft-wraps only inside a bullet; blank lines/headings retain
-    # their boundaries. This is distinct from flattening separate requirements.
     logical_lines = []
     bullet = False
     for line in text.splitlines():
@@ -275,7 +250,6 @@ _SOURCE_INSTRUCTION = re.compile(
 
 
 def is_source_instruction(text: str) -> bool:
-    """Identify source text addressing the evaluator, not the applicant."""
     return bool(_SOURCE_INSTRUCTION.search(text))
 
 
@@ -306,8 +280,6 @@ _TRAILING_MODALITY = re.compile(
 def _polarity_bounds(text: str, start: int, end: int) -> tuple[int, int]:
     left, right = 0, len(text)
     for boundary in _POLARITY_BOUNDARY.finditer(text):
-        # A trailing predicate can govern a coordinated noun list. Split
-        # coordination only after the first item has its own modality.
         if (re.match(r'\s*(?:,|and\b|und\b)', boundary.group(), re.I) and
                 not _TRAILING_MODALITY.search(text[left:boundary.start()])):
             continue
@@ -320,12 +292,6 @@ def _polarity_bounds(text: str, start: int, end: int) -> tuple[int, int]:
 
 
 def requirement_polarity(text: str, start: int = 0, end: int | None = None) -> str:
-    """Classify modality around a literal match, retaining independent siblings.
-
-    ``required`` means no local waiver/preference was found; callers still need
-    their normal applicant/section requirement checks. Offsets refer to the
-    original text; this helper never rewrites citable evidence.
-    """
     if is_source_instruction(text):
         return 'instruction'
     end = start if end is None else end
@@ -338,7 +304,6 @@ def requirement_polarity(text: str, start: int = 0, end: int | None = None) -> s
         return 'waived'
     if re.search(r'\bweder\b.+\bnoch\b.+\b(?:Voraussetzung|erforderlich|verlangt)\b', local, re.I):
         return 'waived'
-    # A negative task verb ("prevent failures") is not a waiver.
     before, after = text[left:start], text[end:right]
     if (re.search(r'\b(?:no|kein\w*)\s+(?:[\w-]+\s+){0,6}$', before, re.I) and
             re.search(r'\b(?:required|necessary|mandatory|needed|erforderlich|notwendig|vorausgesetzt)\b', after, re.I)):
@@ -382,10 +347,6 @@ _CLAUSE_PREFIX = re.compile(
 
 
 def clause_key(text: str) -> str:
-    """Identity of one requirement clause, independent of display excerpts.
-
-    '+' and '#' are kept so 'C++', 'C#' and 'C' clauses never collapse together.
-    """
     cleaned = _CLAUSE_PREFIX.sub('', ' '.join(str(text or '').split()))
     return re.sub(r'[^\w+#]+', ' ', cleaned.casefold()).strip()
 
@@ -414,7 +375,6 @@ def qualification_rows(clause: str, source: str) -> list[dict]:
                  'bachelor' if re.search(r'bachelor', degree_clause, re.I) and re.search(r'\b(?:or|oder)\b', degree_clause, re.I) else
                  'master' if re.search(r'\bmaster(?:[’\']s|s|studium\w*|abschluss\w*|studien\w*)?\b', degree_clause, re.I) else
                  'vocational' if re.search(r'ausbildung', degree_clause, re.I) and not re.search(r'studium|degree|bachelor|master', degree_clause, re.I) else 'bachelor')
-        # Broad engineering is not a second alternative to electrical engineering.
         fields = [name for name, pattern in DEGREE_FIELDS.items()
                   if re.search(r'\b(?:' + pattern + r')\b', degree_clause, re.I)]
         if len(fields) > 1 and 'engineering' in fields:
@@ -438,8 +398,6 @@ def qualification_rows(clause: str, source: str) -> list[dict]:
                    for waiver in WAIVED_CERTIFICATE.finditer(clause)):
             row('certification', hit.group(), hit)
     for hit in DOMAIN.finditer(clause):
-        # Suppress only the domain token inside a recognized degree subject; a
-        # separate qualification such as GMP experience must remain a gap.
         left, right = _polarity_bounds(clause, hit.start(), hit.end())
         degree_subject = bool(DEGREE.search(clause[left:right])) and any(
             subject.start() <= hit.start() and hit.end() <= subject.end()

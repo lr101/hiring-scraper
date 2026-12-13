@@ -33,7 +33,6 @@ class PlaceReadingTests(unittest.TestCase):
     def test_foreign_places_stay_readable_by_their_country(self):
         self.assertEqual(parse_places("Pune, India"), ["Pune, India"])
         self.assertEqual(parse_places("Essen, BE"), ["Essen, BE"])
-        # Each group keeps its own country.
         self.assertEqual(parse_places("Essen, BE; Berlin", labeled=True), ["Essen, BE", "Berlin"])
         self.assertEqual(parse_places("Essen, BE/Berlin", labeled=True), ["Essen, BE", "Berlin"])
         self.assertEqual(parse_places("IT/TK", labeled=True), [])

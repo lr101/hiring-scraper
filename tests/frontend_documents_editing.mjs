@@ -113,7 +113,6 @@ function makeLetter() {
   }
 }
 
-// 1. newUnitId avoids collisions and matches contract pattern
 const cv = makeCv()
 const generated = newUnitId(cv, 'u')
 assert.equal(generated, 'u-6')
@@ -124,7 +123,6 @@ const customPrefixId = newUnitId(cv, 'Work Bullet #1!')
 assert.equal(customPrefixId, 'work-bullet-1-1')
 assert.match(customPrefixId, UNIT_ID_PATTERN)
 
-// 2. updateUnitText updates immutably, sets origin='user', strips newlines and clamps length
 const updatedCv = updateUnitText(cv, 'u-4', 'Line one\nLine two\r\nLine three')
 assert.notEqual(updatedCv, cv)
 assert.equal(findUnitById(cv, 'u-4')?.text, 'Automated build pipelines and improved release stability.')
@@ -136,11 +134,9 @@ const clampedCv = updateUnitText(cv, 'u-2', 'x'.repeat(MAX_UNIT_TEXT_LENGTH + 50
 assert.equal(findUnitById(clampedCv, 'u-2')?.text.length, MAX_UNIT_TEXT_LENGTH)
 assert.doesNotThrow(() => parseCvDocument(clampedCv))
 
-// Referential stability when no-op
 assert.equal(updateUnitText(cv, 'u-missing', 'anything'), cv)
 assert.equal(updateUnitText(updatedCv, 'u-4', 'Line one Line two Line three', 'user'), updatedCv)
 
-// 3. splitUnit splits bullets and preserves contract invariants
 const splitResult = splitUnit(cv, 'u-4', 25)
 assert.ok(splitResult)
 assert.match(splitResult.newUnitId, UNIT_ID_PATTERN)
@@ -158,23 +154,19 @@ assert.deepEqual(splitEntryUnits[1].sources, splitEntryUnits[0].sources)
 assert.equal(splitEntryUnits[2].id, 'u-5')
 assert.doesNotThrow(() => parseCvDocument(splitResult.document))
 
-// Split at end creates an empty follow-up bullet
 const splitAtEnd = splitUnit(cv, 'u-4', 999)
 assert.ok(splitAtEnd)
 assert.equal(splitAtEnd.document.sections[1].entries[0].units[1].text, '')
 
-// Non-splittable singleton unit returns null
 assert.equal(splitUnit(cv, 'u-1', 4), null)
 assert.equal(splitUnit(cv, 'u-nonexistent', 0), null)
 
-// Split respects 60-unit-per-section limit
 const fullSectionCv = makeCv()
 fullSectionCv.sections[0].units = Array.from({ length: MAX_UNITS_PER_SECTION }, (_, idx) =>
   makeUnit(`u-full-${idx}`, `Paragraph ${idx}`),
 )
 assert.equal(splitUnit(fullSectionCv, 'u-full-0', 4), null)
 
-// Split works on letter paragraphs and preserves role
 const letter = makeLetter()
 const splitLetter = splitUnit(letter, 'u-p1', 15)
 assert.ok(splitLetter)
@@ -185,7 +177,6 @@ assert.equal(splitLetter.document.paragraphs[1].role, 'motivation')
 assert.equal(splitUnit(letter, 'u-subj', 5), null)
 assert.doesNotThrow(() => parseLetterDocument(splitLetter.document))
 
-// 4. removeUnit removes list units and ignores singletons
 const afterRemove = removeUnit(cv, 'u-5')
 assert.equal(afterRemove.sections[1].entries[0].units.length, 1)
 assert.equal(findUnitById(afterRemove, 'u-5'), null)
@@ -198,7 +189,6 @@ assert.equal(letterAfterRemove.paragraphs.length, 1)
 assert.equal(removeUnit(letter, 'u-sal'), letter)
 assert.doesNotThrow(() => parseLetterDocument(letterAfterRemove))
 
-// 5. toggleHidden hides and restores any unit
 assert.equal(countHiddenUnits(cv), 0)
 const hiddenCv = toggleHidden(cv, 'u-4')
 assert.equal(findUnitById(hiddenCv, 'u-4')?.hidden, true)
@@ -209,7 +199,6 @@ assert.equal(countHiddenUnits(restoredCv), 0)
 assert.equal(toggleHidden(cv, 'u-4', false), cv)
 assert.doesNotThrow(() => parseCvDocument(hiddenCv))
 
-// 6. Undo/redo snapshot history
 let hist = createHistory(cv)
 const step1 = updateUnitText(cv, 'u-2', 'First edit')
 const step2 = updateUnitText(step1, 'u-2', 'First edit continued')
@@ -237,7 +226,6 @@ hist = pushHistory(hist, branch)
 assert.equal(hist.future.length, 0)
 assert.equal(hist.present, branch)
 
-
 const fullLetter = makeLetter()
 fullLetter.paragraphs = Array.from({ length: 20 }, (_, idx) => makeUnit(`u-paragraph-${idx}`, 'Example paragraph.'))
 assert.equal(splitUnit(fullLetter, 'u-paragraph-0', 4), null)
@@ -249,7 +237,6 @@ assert.equal(splitUnit(fullIntro, 'u-intro-0', 4), null)
 const safeUnicode = updateUnitText(cv, 'u-2', 'Draft\u0000\ud800 text 📝')
 assert.equal(findUnitById(safeUnicode, 'u-2')?.text, 'Draft text 📝')
 
-// 7. Inline skill separators hide/collapse across wrapped lines and reset on reflow
 function fakeNode(rect) {
   const classes = new Set()
   return {
@@ -301,7 +288,6 @@ assert.equal(sepBC.classList.has('doc-cv-inline-sep--collapsed'), false)
 assert.equal(sepCD.classList.has('doc-cv-inline-sep--hidden'), false)
 assert.equal(sepCD.classList.has('doc-cv-inline-sep--collapsed'), true)
 
-// Reflow onto one line clears both hidden and collapsed classes
 itemC.rect = { top: 0, bottom: 14, height: 14 }
 sepCD.rect = { top: 0, bottom: 14, height: 14 }
 itemD.rect = { top: 0, bottom: 14, height: 14 }
@@ -309,7 +295,6 @@ syncInlineSeparators(fakeRoot)
 assert.equal(sepBC.classList.has('doc-cv-inline-sep--hidden'), false)
 assert.equal(sepCD.classList.has('doc-cv-inline-sep--collapsed'), false)
 
-// Collapsing a wrapped separator keeps a narrow item on the next line by filling remaining width
 {
   const styles = new Map()
   const narrowItem = fakeNode({ top: 18, bottom: 32, height: 14, right: 10 })

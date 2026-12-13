@@ -1,4 +1,3 @@
-"""Deterministic editorial checks for generated prose."""
 from __future__ import annotations
 
 import re
@@ -93,7 +92,6 @@ _EN_BRIDGE_VERB = re.compile(
     re.I,
 )
 
-# Profile voice validation (sentence-initial verb/imperative detection)
 _DE_CONJUGATED_VERB_OPENERS = frozenset(
     'bringe verfüge kombiniere verbinde übersetze entwickle unterstütze biete arbeite leite '
     'koordiniere analysiere gestalte plane prüfe steuere strukturiere nutze setze führe '
@@ -157,7 +155,6 @@ _EN_PAST_VERB_OPENERS = frozenset(
     'structured validated assessed improved aligned connected combined turned'.split()
 )
 
-# German compound coordination hyphen (Ergänzungsstrich) detection
 _DE_GENITIVE_DETERMINERS = frozenset(
     'des eines dieses seines ihres unseres jedes keines deren dessen'.split()
 )
@@ -186,7 +183,6 @@ _DE_COMPOUND_HEAD_SUFFIXES = (
 )
 _DE_COORD_RE = re.compile(r'\b([A-ZÄÖÜ][a-zäöüß]{1,})\s+(und|oder|sowie)\s+([A-ZÄÖÜ][a-zäöüß]{5,})\b')
 
-# Awkward German verb-noun constructions, calques and pleonasms in CV prose
 _DE_AWKWARD_VERB_RE = re.compile(
     r'\b(?:'
     r'leitete\s+(?:ich\s+)?die\s+koordination|'
@@ -199,7 +195,6 @@ _DE_AWKWARD_VERB_RE = re.compile(
     re.I,
 )
 
-# Overloaded German clause-final Partizip-II laundry lists / zeugmas in CV profiles
 _DE_TRAILING_PARTICIPLE_RE = re.compile(
     r'\b(?:'
     r'bearbeitet|durchgeführt|umgesetzt|erstellt|koordiniert|gesteuert|'
@@ -210,7 +205,6 @@ _DE_TRAILING_PARTICIPLE_RE = re.compile(
 )
 _DE_LIST_COORD_RE = re.compile(r',|\b(?:sowie|und)\b', re.I)
 
-# High-signal scope qualifiers that must be grounded in cited evidence
 _QUALIFIER_STEMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('technical', re.compile(r'\b(?:technical|technisch(?:e[nrms]?)?)\b', re.I)),
     ('strategic', re.compile(r'\b(?:strategic|strategisch(?:e[nrms]?)?)\b', re.I)),
@@ -220,7 +214,6 @@ _QUALIFIER_STEMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('software', re.compile(r'\bsoftware\b', re.I)),
 )
 
-# German non-noun words that MUST start lowercase after a comma-ended salutation
 _DE_LOWERCASE_OPENERS = frozenset(
     'an anbei auf bei mit für in als durch nach seit über von zu zur zum ich mich mir mein meine meinem meinen '
     'meiner meines es man wir uns unser unsere unserem unseren unserer unseres der die das den dem '
@@ -235,7 +228,6 @@ _DE_LOWERCASE_OPENERS = frozenset(
     'neben hinter zwischen trotz wegen statt ohne gegen bis seitens zudem außerdem darüber hinaus'.split()
 )
 
-# Cliché two-word ending starters that should not repeat across paragraphs
 _CLICHE_ENDING_PREFIXES = frozenset({
     ('diese', 'erfahrung'),
     ('dieses', 'wissen'),
@@ -266,7 +258,6 @@ _PAREN_QUALIFIER_RE = re.compile(
 
 
 def clean_job_title_for_prose(title: str, *, max_length: int = 300) -> str:
-    """Strip gender tags and awkward qualifier parentheses for running prose or CV headlines."""
     cleaned = _INVISIBLE_TITLE_RE.sub('', str(title or ''))
     cleaned = _JOB_TITLE_GENDER_TAG_RE.sub(' ', cleaned)
     cleaned = _PAREN_QUALIFIER_RE.sub(r' \1 ', cleaned)
@@ -285,13 +276,6 @@ def forbidden_letter_punctuation(
     *,
     language: DocumentLanguage = 'en',
 ) -> list[str]:
-    """Return forbidden dash, spaced-hyphen, or semicolon characters found in cover letter prose.
-
-    Standard grammatical compound and suspension hyphens (e.g. 'C1-Kurs', '3D-Druck',
-    'Markt- und Nutzerbedürfnisse', 'hands-on', 'cross-functional', 'e-commerce') are permitted
-    in both German and English, while en/em dashes, semicolons, and standalone spaced hyphens
-    remain forbidden.
-    """
     _ = language
     pattern = _FORBIDDEN_LETTER_PUNCT
     cleaned = text
@@ -304,7 +288,6 @@ def forbidden_letter_punctuation(
     return list(dict.fromkeys(m.group(0).strip() or m.group(0) for m in pattern.finditer(cleaned)))
 
 
-
 def has_first_person(text: str) -> bool:
     if _FIRST_PERSON_DE.search(text) or _FIRST_PERSON_CONTRACTION.search(text):
         return True
@@ -315,7 +298,6 @@ def has_first_person(text: str) -> bool:
 
 
 def has_third_person_applicant(text: str, language: DocumentLanguage) -> bool:
-    """Detect third-person pronouns referring to the applicant in CV prose (e.g. 'die sie koordinierte')."""
     cleaned = _QUOTED_SPAN.sub(' ', text)
     if language == 'de':
         return bool(
@@ -332,7 +314,6 @@ def has_en_contraction(text: str) -> bool:
 
 
 def sentences(text: str) -> list[str]:
-    """Split prose at sentence endings, skipping initials and common abbreviations."""
     return [
         part.strip() for part in re.split(
             r'(?<!\b[A-ZÄÖÜ]\.)(?<!\bDr\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bvs\.)'
@@ -342,7 +323,6 @@ def sentences(text: str) -> list[str]:
 
 
 def sentence_opening(sentence: str, language: DocumentLanguage) -> str:
-    """Recognize repeated first-person structures as well as identical opening words."""
     tokens = words(sentence)
     if not tokens:
         return ''
@@ -392,7 +372,6 @@ def normalize_skills(section: Section, *, preserve_order: bool = False) -> None:
 
 
 def normalize_internship(entry: Entry, language: DocumentLanguage) -> None:
-    """Resolve placeholder titles only when the import identifies an internship."""
     locked = entry.locked
     company, title = locked.company.strip(), locked.title.strip()
     if not title or not company:
@@ -409,7 +388,6 @@ def normalize_internship(entry: Entry, language: DocumentLanguage) -> None:
 
 
 def employer_key(company: str, entry_id: str) -> str:
-    """Normalize an employer or institution name so entries at the same organization group consistently."""
     cleaned = ' '.join(company.split())
     if not cleaned or GENERIC_ENTRY_LABEL.fullmatch(cleaned):
         return entry_id
@@ -454,7 +432,6 @@ def prose_ngrams(
     ignore_phrases: Iterable[str] = (),
     min_content: int = 6,
 ) -> set[tuple[str, ...]]:
-    """Extract substantive n-grams while ignoring quoted titles, proper-name phrases and stopword runs."""
     threshold = min(min_content, size)
     result: set[tuple[str, ...]] = set()
     for segment in _strip_ignored_phrases(text, ignore_phrases):
@@ -474,7 +451,6 @@ def cv_ignore_phrases(cv: CvDocument, extra: Iterable[str] = ()) -> tuple[str, .
 
 
 def cv_ngrams(cv: CvDocument, *, ignore_phrases: Iterable[str] = ()) -> set[tuple[str, ...]]:
-    """Extract substantive 8-grams from visible CV prose (profile and experience/education bullets)."""
     ignored = cv_ignore_phrases(cv, ignore_phrases)
     grams: set[tuple[str, ...]] = set()
     for section in cv.sections:
@@ -511,7 +487,6 @@ def _stem(word: str) -> str:
 
 
 def _same_word(a: str, b: str) -> bool:
-    # Recognize light EN/DE inflection while keeping short acronyms and numbers exact.
     if a == b:
         return True
     if not (a.isalpha() and b.isalpha()):
@@ -548,7 +523,6 @@ def _compound_parts_supported(token: str, corpus_tokens: set[str]) -> bool:
         return True
     if not token.isalpha() or len(token) < 8:
         return False
-    # Check German/English binary compound split with optional linking morpheme (Fugenelement).
     for split_idx in range(4, len(token) - 3):
         left = token[:split_idx]
         if not any(_same_word(left, src) for src in corpus_tokens):
@@ -597,7 +571,6 @@ def supports_competency(text: str, cited: Iterable[str], posting: str) -> bool:
 def profile_voice_issue(
     text: str, language: DocumentLanguage, *, first_sentence: bool | None = None,
 ) -> str | None:
-    """Detect verb-first or imperative CV profile openings that violate noun-phrase-led summary style."""
     for idx, sentence in enumerate(sentences(text)):
         tokens = re.findall(r'[^\W\d_]+', sentence)
         if not tokens:
@@ -621,7 +594,6 @@ def profile_voice_issue(
 
 
 def repeated_opening_verbs(doc: CvDocument) -> list[tuple[str, int, str]]:
-    """Locate an AI bullet where a frequently repeated opener could be revised."""
     counts: Counter[str] = Counter()
     last_ai: dict[str, str] = {}
     for section in doc.sections:
@@ -647,7 +619,6 @@ def repeated_opening_verbs(doc: CvDocument) -> list[tuple[str, int, str]]:
 
 
 def missing_german_compound_hyphens(text: str) -> list[str]:
-    """Detect coordinated German compounds missing the suspension hyphen (e.g. 'Markt und Nutzerbedürfnisse')."""
     hits: list[str] = []
     for match in _DE_COORD_RE.finditer(text):
         first, _conj, second = match.group(1), match.group(2), match.group(3)
@@ -657,11 +628,9 @@ def missing_german_compound_hyphens(text: str) -> list[str]:
         prev_tokens = re.findall(r'[^\W\d_]+', before)
         prev_word = prev_tokens[-1].casefold() if prev_tokens else ''
 
-        # Skip if already hyphenated right after first word (regex excludes hyphen, double-check anyway).
         if match.group(0).startswith(first + '-'):
             continue
 
-        # Signal 1: bound Fugen-s / combining prefix that cannot stand alone (unless genitive determiner precedes).
         is_bound = (
             first_cf in _DE_BOUND_EXACT_FIRST
             or (len(first_cf) >= 6 and first_cf.endswith(_DE_BOUND_STEM_PREFIXES))
@@ -670,7 +639,6 @@ def missing_german_compound_hyphens(text: str) -> list[str]:
             hits.append(match.group(0))
             continue
 
-        # Signal 2: bare singular modifier noun + second noun that is a true compound (non-empty prefix + known head).
         if first_cf in _DE_COMPOUND_MODIFIER_FIRST and prev_word not in _DE_ARTICLES_OR_PREPS:
             for head in _DE_COMPOUND_HEAD_SUFFIXES:
                 if second_cf.endswith(head) and len(second_cf) >= len(head) + 3:
@@ -680,16 +648,10 @@ def missing_german_compound_hyphens(text: str) -> list[str]:
 
 
 def has_awkward_de_verb_phrase(text: str) -> bool:
-    """Detect redundant German verb-noun constructions such as 'Leitete die Koordination'."""
     return bool(_DE_AWKWARD_VERB_RE.search(text))
 
 
 def has_clunky_de_participle_tail(text: str) -> bool:
-    """Detect overloaded German CV profile sentences ending with a clause-final Partizip II.
-
-    Example flagged: "Kundenfälle in Salesforce sowie Discovery-Gespräche, Präsentationen
-    und die Steuerung von Umfang, Aufgaben und Zeitplan in Projekten bearbeitet."
-    """
     for sentence in sentences(text):
         if not _DE_TRAILING_PARTICIPLE_RE.search(sentence):
             continue
@@ -704,7 +666,6 @@ def has_clunky_de_participle_tail(text: str) -> bool:
 
 
 def added_unsupported_qualifiers(unit: Unit, evidence: dict[str, str], entry_header: str = '') -> set[str]:
-    """Return high-signal qualifiers present in ``unit`` but absent from its cited evidence and entry header."""
     if not unit.sources:
         return set()
     cited_parts = [evidence[src] for src in unit.sources if src in evidence]
@@ -722,7 +683,6 @@ def added_unsupported_qualifiers(unit: Unit, evidence: dict[str, str], entry_hea
 
 
 def repeated_paragraph_endings(paragraphs: Iterable[Unit]) -> list[tuple[int, int]]:
-    """Return pairs of 1-based body paragraph indices whose final sentences share a closing formula."""
     seen_three: dict[tuple[str, ...], int] = {}
     seen_cliche: dict[tuple[str, ...], int] = {}
     repeats: list[tuple[int, int]] = []
@@ -753,7 +713,6 @@ def repeated_paragraph_endings(paragraphs: Iterable[Unit]) -> list[tuple[int, in
 
 
 def letter_content_trigrams(text: str, ignore_phrases: Iterable[str]) -> set[tuple[str, ...]]:
-    """Match short sequences through light inflection and intervening function words."""
     trigrams = set()
     for segment in _strip_ignored_phrases(text, ignore_phrases):
         content = [
@@ -769,7 +728,6 @@ def letter_content_trigrams(text: str, ignore_phrases: Iterable[str]) -> set[tup
 
 
 def letter_bridge_verbs(text: str) -> set[str]:
-    """Recognize recurring ways of introducing the transfer of past experience."""
     return (
         {label for label, pattern in _BRIDGE_VERBS.items() if pattern.search(text)}
         | set(_EN_BRIDGE_VERB.findall(text.casefold()))
@@ -777,7 +735,6 @@ def letter_bridge_verbs(text: str) -> set[str]:
 
 
 def has_de_salutation_case_error(salutation: str, first_paragraph: str) -> bool:
-    """Return True when a German letter body opens with a capitalized non-noun after a comma-ended salutation."""
     if not salutation.rstrip().endswith(','):
         return False
     match = re.match(r'^(\s*)([A-ZÄÖÜ][a-zäöüß]+)\b', first_paragraph)
@@ -788,7 +745,6 @@ def has_de_salutation_case_error(salutation: str, first_paragraph: str) -> bool:
 
 
 def normalize_de_salutation_opening(salutation: str, first_paragraph: str) -> str:
-    """Lowercase an opening German non-noun after a comma-ended salutation (preserving nouns and Sie/Ihr*)."""
     if not has_de_salutation_case_error(salutation, first_paragraph):
         return first_paragraph
     return re.sub(
@@ -800,7 +756,6 @@ def normalize_de_salutation_opening(salutation: str, first_paragraph: str) -> st
 
 
 def omitted_critical_details(unit: Unit, evidence: dict[str, str], entry_id: str) -> set[str]:
-    """Return numbers or uppercase acronyms/CamelCase tools present in cited base bullets but missing here."""
     sources = [
         evidence[key] for key in unit.sources
         if key.startswith(f'cv:{entry_id}:b') and key in evidence
@@ -839,7 +794,6 @@ def omitted_details(unit: Unit, evidence: dict[str, str], entry_id: str) -> set[
 
 
 def study_project_intro(entry: Entry) -> Unit | None:
-    """Find a standalone project-list caption stored as a bullet by older imports."""
     visible = [u for u in entry.units if not u.hidden]
     if entry.kind != 'study' or len(visible) < 2:
         return None
@@ -851,7 +805,6 @@ def study_project_intro(entry: Entry) -> Unit | None:
 
 
 def normalize_study_entry(entry: Entry) -> None:
-    """Promote explicit DOCX degree labels and extract project lead-ins."""
     if entry.kind != 'study':
         return
     original_label = entry.label.strip()

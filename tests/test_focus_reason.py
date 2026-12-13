@@ -1,4 +1,3 @@
-"""The focus reason names the match tier honestly; it never calls a weak lead strong."""
 import unittest
 
 from hiring_scraper.app.focus import _reason

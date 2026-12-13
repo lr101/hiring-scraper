@@ -30,4 +30,3 @@ def downgrade() -> None:
     op.create_check_constraint('ck_auto_apply_settings_daily_limit', 'auto_apply_settings',
                                'daily_limit >= 1 AND daily_limit <= 100')
     op.alter_column('auto_apply_settings', 'daily_limit', server_default=sa.text('5'))
-    # Keep the additive opt-in and digest columns for rolling upgrades, as with runtime schema columns.

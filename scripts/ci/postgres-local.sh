@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Run PostgreSQL regressions against a uniquely named, disposable database.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 if [[ ${HIRING_LOCAL_POSTGRES:-} != 1 ]]; then

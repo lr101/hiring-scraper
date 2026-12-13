@@ -1,4 +1,3 @@
-"""Recognize employer ATS tenants; read public feeds, never application APIs."""
 import html
 import hashlib
 import json
@@ -33,16 +32,12 @@ def lever_page_limit() -> int:
     return _env_page_limit('LEVER_PAGE_LIMIT', LEVER_PAGE_LIMIT)
 
 
-# Providers whose public source only ever exposes a capped or scoped selection.
-# A scan of one can never become "complete", so it follows the ranked crawl
-# cadence instead of an hourly incomplete rescan.
 _SOFTGARDEN_HOST = re.compile(r'[a-z0-9-]+\.softgarden\.(?:io|de)', re.I)
 _SINGLE_REQUEST_HTML_PROVIDERS = frozenset({'schema_org', 'html_jobs', 'external_html', 'rss', 'telekom'})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 def expected_partial_feed(provider, board_url):
-    """Whether a feed is inherently partial (capped endpoint or scoped board)."""
     if provider == 'telekom':
         return True
     try:
@@ -57,12 +52,6 @@ def expected_partial_feed(provider, board_url):
 
 
 def _get_conditional(client, url, headers):
-    """``client.get`` with validators, following redirects like the client does.
-
-    ``Client.get`` sends no conditional headers, so single-request HTML/RSS feeds
-    re-downloaded unchanged pages on every scan. Validators are sent on every hop
-    because the stored ETag/Last-Modified describe the final resource.
-    """
     raw = getattr(client, '_raw', None)
     if not headers or raw is None:
         return client.get(url)
@@ -83,7 +72,6 @@ def _get_conditional(client, url, headers):
 
 
 def _smartrecruiters_feed_parts(feed_url, board_url):
-    """Validate the public, tenant-scoped SmartRecruiters postings endpoint."""
     if not isinstance(feed_url, str) or re.search(r'[\s\x00-\x1f\x7f]', feed_url):
         raise ValueError('Whitespace or control characters in SmartRecruiters URL')
     try:
@@ -111,7 +99,6 @@ def _smartrecruiters_feed_parts(feed_url, board_url):
 
 def _fetch_smartrecruiters_pages(client, feed_url, board_url, first_metadata, first_body, request, parts, query,
                                  *, page_limit: int | None = None):
-    """Enumerate public SmartRecruiters offsets within the client request budget."""
     limit = smartrecruiters_page_limit() if page_limit is None else max(1, int(page_limit))
     metadata = dict(first_metadata)
     pagination = {'complete': False, 'page_limit': limit, 'pages': [], 'error': None}
@@ -180,12 +167,6 @@ def _fetch_smartrecruiters_pages(client, feed_url, board_url, first_metadata, fi
 
 
 def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=None, pace=None, page_limit=None):
-    """Read one feed, retaining the first response and bounded pagination evidence.
-
-    ``parsed_feed`` carries aggregated jobs without rewriting the raw capture.
-    Other providers retain their existing single-response parsing behavior.
-    The client's public-feed allowlist, request budget and pacing still apply.
-    """
     query = None
     partial = False
     smartrecruiters_parts = smartrecruiters_query = None
@@ -208,8 +189,6 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
                     raise ValueError('Invalid Lever ' + key)
             if query.get('limit') == '0' or ('mode' in query and query['mode'] != 'json'):
                 raise ValueError('Invalid Lever mode or limit')
-            # Preserve filters and explicitly requested partial pages. Never drop
-            # a filter or equate a short filtered response with a whole board.
             partial = (query.get('mode') != 'json' or query.get('limit') != '100'
                        or query.get('skip', '0') != '0'
                        or bool(set(query) - {'mode', 'limit', 'skip'}))
@@ -257,16 +236,11 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
             break
         try:
             parsed = parse_feed(provider, page_body, board_url)
-            # parse_feed stringifies provider IDs; do not mistake a null or
-            # composite value for a stable ID when deciding scan completeness.
             for row, job in zip(json.loads(page_body), parsed['jobs']):
                 job_id = row.get('id')
                 if (not isinstance(job_id, (str, int)) or isinstance(job_id, bool)
                         or not str(job_id).strip()):
                     raise ValueError('Expected a stable Lever job ID')
-                # Validate the entire page before aggregating it. Persistence
-                # requires text fields; accepting structured values here would
-                # roll back even the valid jobs recovered on earlier pages.
                 if not isinstance(job['title'], str) or not job['title'].strip():
                     raise ValueError('Expected a nonblank Lever job title')
                 if not isinstance(job['url'], str):
@@ -278,8 +252,6 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
                     job['location'] = ''
                 elif not isinstance(job['location'], str):
                     raise ValueError('Expected a Lever job location string or null')
-                # Category fallbacks can hide falsy malformed values during
-                # parsing. Validate their source types before accepting a page.
                 categories = row.get('categories') or {}
                 for field in ('department', 'team', 'commitment'):
                     value = categories.get(field)
@@ -292,7 +264,6 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
                         raise ValueError('Expected a normalized Lever ' + field + ' string or null')
         except (ValueError, TypeError) as error:
             if page_index == 0:
-                # Consumers keep the existing schema-error handling for page one.
                 pagination['error'] = 'Lever schema error: ' + str(error)
                 metadata['schema_error'] = str(error)
                 return metadata, body
@@ -324,7 +295,6 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
         next_query = {**query, 'skip': str((page_index + 1) * 100)}
         current_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(next_query), ''))
         try:
-            # Validators describe page one only; never carry them to later offsets.
             page_meta, page_body = request(current_url)
         except (OSError, ValueError, TypeError) as error:
             page_meta, page_body = {'state': 'network_error', 'error': str(error)}, b''
@@ -371,7 +341,6 @@ def _add_metadata(job, values):
 def _personio_description(row):
     parts = []
     for node in row.findall("./jobDescriptions/jobDescription"):
-        # Personio XML commonly carries HTML as escaped text inside each section.
         name = " ".join((node.findtext("name") or "").split())
         value = node.findtext("value")
         if value is None:
@@ -429,7 +398,6 @@ def _rss_date(value):
 
 
 def _rss_hiring_organization(entry, feed_url):
-    """Read explicit employer fields while leaving feed publishers unattributed."""
     organization_node = _xml_child(entry, {
         'hiringorganization', 'hiring_organization', 'employer', 'company', 'organization',
     })
@@ -467,7 +435,6 @@ def _rss_hiring_organization(entry, feed_url):
 
 
 def _parse_rss(body, feed_url):
-    """Parse a bounded RSS/Atom job feed without treating a rolling window as complete."""
     if re.search(rb'<!\s*(?:DOCTYPE|ENTITY)\b', body, re.I):
         raise ValueError('RSS feeds with DTD or entity declarations are not supported')
     root = ET.fromstring(body)
@@ -554,13 +521,10 @@ def _parse_rss(body, feed_url):
             job['locations'] = [{'label': location, 'country_code': 'DE'}]
         jobs.append(job)
 
-    # RSS and Atom feeds usually contain a rotating recent-items window. Their
-    # omissions cannot safely be interpreted as closed jobs.
     return {'jobs': jobs, 'complete': False, 'windowed': True}
 
 
 def _recruitee_host(host):
-    """A single employer tenant label, excluding vendor infrastructure."""
     return (bool(re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.recruitee\.com', host))
             and host.split('.')[0] not in {'api', 'app', 'static', 'cdn', 'www', 'assets'})
 
@@ -577,7 +541,6 @@ def _recruitee_url(value):
 
 
 def _lever_description(row):
-    """Lever keeps the intro, each requirement list and the closing text apart."""
     parts = [description_text(row.get('description') or row.get('descriptionPlain'))]
     for item in row.get('lists') or []:
         if not isinstance(item, dict):
@@ -611,7 +574,6 @@ def _parse_recruitee(body, board_url):
     board = _recruitee_url(board_url)
     if not _recruitee_host(board.hostname) or board.path not in ('', '/'):
         raise ValueError('Expected the canonical Recruitee tenant board')
-    # This feed contract has no pagination metadata or XML entities.
     text = body.decode('utf-8-sig') if isinstance(body, bytes) else body
     if re.search(r'<!DOCTYPE|<!ENTITY', text, re.I):
         raise ValueError('Unexpected Recruitee XML declaration')
@@ -672,7 +634,6 @@ def _parse_recruitee(body, board_url):
                     close_at_iso = parsed_close.isoformat()
             except ValueError as error:
                 raise ValueError('Invalid Recruitee close_at timestamp') from error
-        # Initiative/talent rows are feed members but are not active vacancies.
         if re.search(r'\binitiativ(?:bewerbung(?:en)?|application)\b', title, re.I) or re.fullmatch(
                 r'(?:initiative|unsolicited|general|speculative|open)\s+application(?:\s*\([^)]*\))?|(?:join (?:our )?)?talent (?:pool|community|network)(?:\s*\([^)]*\))?', title, re.I):
             continue
@@ -727,13 +688,10 @@ def identify(url):
         provider, tenant = 'telekom', host
         locale = parts[0]
         board = f'https://{host}/{locale}/jobs'
-        # Observed first-party GET contract. Uses a bounded public GET, never
-        # the documented ATS allowance or the unrelated chatbot POST service.
         feed = f'https://{host}/api/jobs-proxy/keyword_search?locale={locale}'
         if filters:
             feed += '&'+urlencode(filters)
     elif re.fullmatch(r'[0-9]+',gh_job_id or '') and re.search(r'apply|application|bewerbung',p.path,re.I):
-        # Greenhouse-hosted application routed through the employer's own domain.
         provider = 'greenhouse'
         tenant = None
         board = f'{p.scheme}://{p.netloc}'
@@ -781,7 +739,6 @@ def identify(url):
         provider, tenant, board = 'recruitee', host.split('.')[0], f'https://{host}'
         feed = board + '/api/feeds/offers.xml'
     else:
-        # Discovery-only support: do not invent undocumented APIs.
         suffixes = {'myworkdayjobs.com':'workday', 'softgarden.io':'softgarden',
                     'softgarden.de':'softgarden',
                     'helixjobs.com':'helix', 'onlyfy.jobs':'onlyfy',
@@ -844,8 +801,6 @@ def _parse_smartrecruiters(body, board_url):
             or not isinstance(rows, list) or len(rows) > limit or offset + len(rows) > total):
         raise ValueError('Invalid SmartRecruiters offset, limit, totalFound, or content')
     if total > offset and not rows:
-        # The caller can treat an empty middle page as incomplete; it must not
-        # silently turn this into evidence that the employer has no postings.
         return {'jobs': [], 'complete': False}
 
     jobs, seen = [], set()
@@ -937,7 +892,6 @@ def _parse_smartrecruiters(body, board_url):
 
 
 def parse_feed(provider, body, board_url):
-    """Fail closed on an unexpected schema; limited Lever pages stay incomplete."""
     jobs = []
     complete = True
     try:
@@ -962,7 +916,6 @@ def parse_feed(provider, body, board_url):
                 from .html_jobs import _INITIATIVE_APPLICATION, _TALENT_POOL
                 if _INITIATIVE_APPLICATION.search(title) or _TALENT_POOL.search(title):
                     continue
-                # Same slug rule used by this site's public job-card component.
                 slug = re.sub(r'[^a-zA-Z0-9-]', '', re.sub(r'[\s/%]', '-', title))
                 slug = re.sub(r'-+', '-', slug).strip('-').lower()
                 if not slug:
@@ -976,8 +929,6 @@ def parse_feed(provider, body, board_url):
                     if isinstance(row.get(key), str) and row[key].strip():
                         job[field] = row[key].strip()
                 jobs.append(job)
-            # This observed endpoint returns a capped selection without a total
-            # or a verified continuation contract. Never close absent jobs.
             return {'jobs':jobs, 'complete':False, 'expected_partial':True}
         if provider == 'recruitee':
             return _parse_recruitee(body, board_url)
@@ -986,14 +937,12 @@ def parse_feed(provider, body, board_url):
             from .html_jobs import main_reading
             parsed = extract_html_jobs(body, board_url)
             complete = parsed['complete']
-            # Postings only the marked-title reader finds never make an unknown page complete.
             if not main_reading(parsed['jobs']):
                 rendered_text = body.decode('utf-8', 'replace') if isinstance(body, bytes) else str(body)
                 explicit_empty = re.search(
                     r'no (?:current |open )?(?:job|position|vacanc)|keine (?:offenen? )?stellen|keine jobs',
                     rendered_text, re.I)
                 if not explicit_empty:
-                    # An unknown page shape is not evidence that the board is empty.
                     complete = False
             return {'jobs':parsed['jobs'],'complete':complete}
         if provider == 'personio':
@@ -1057,7 +1006,6 @@ def parse_feed(provider, body, board_url):
                     job = {'id':str(job_id or posting.get('url','')), 'title':posting.get('title'),
                            'url':posting.get('url'), 'location':'; '.join(locations)}
                     if source_locations:
-                        # Keep country codes and coordinates, not just labels.
                         job['locations'] = source_locations
                     _add_metadata(job, {
                         'date_posted': _iso_date(posting.get('datePosted')),
@@ -1096,10 +1044,6 @@ def parse_feed(provider, body, board_url):
                             from .html_jobs import _country_code
                             country = _country_code(office.get('country_code') or office.get('country')) or _country_code(re.sub(r'\s*\([^)]*\)\s*$', '', name))
                             locations.append({'label':name.strip(), **({'country_code': country} if country else {})})
-                    # Some Greenhouse boards put a full street address in `location.name`
-                    # while their office label is only a legal entity. Preserve the
-                    # original text, and expose a German postcode locality separately
-                    # so city filters can match it.
                     address = (row.get('location') or {}).get('name') or ''
                     address_localities = re.findall(r'\b\d{5}\s+([^,;]+)', address)
                     for locality in address_localities:
@@ -1107,9 +1051,6 @@ def parse_feed(provider, body, board_url):
                         if locality and locality.casefold() not in seen_locations:
                             seen_locations.add(locality.casefold())
                             locations.append({'label':locality})
-                    # Greenhouse may return a city in location.name and only the
-                    # employer's legal entity in offices[].name. Keep that primary
-                    # city label so seed import and refresh workers can geocode it.
                     normalized_address = address.strip().casefold()
                     office_labels = [
                         item['label'].casefold() for item in locations
@@ -1134,8 +1075,6 @@ def parse_feed(provider, body, board_url):
                         code = _country_code(re.sub(r'\s*\([^)]*\)\s*$', '', source_location).strip())
                         if code and code not in remote_scope:
                             remote_scope.append(code)
-                    # A localized posting does not inherit remote permission from
-                    # another employer office. Explicit primary remote scope wins.
                     arrangement = (_arrangement(address) if address.strip() else
                                    _arrangement(' '.join(item.get('name','') for item in offices if isinstance(item, dict))))
                     posting_meta = row.get('metadata') or []

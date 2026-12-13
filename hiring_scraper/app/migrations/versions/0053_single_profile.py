@@ -14,7 +14,6 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # A DO block, so the guard also runs from `alembic upgrade --sql` output.
     op.execute("""
         DO $$
         DECLARE profiles bigint;

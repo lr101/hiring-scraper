@@ -51,7 +51,6 @@ function liveUrl(id: string) {
   return base.replace(/^http/, 'ws') + `/api/v1/apply-sessions/${encodeURIComponent(id)}/live`
 }
 
-/** Codex fills the employer's form in a Radius browser; the applicant watches, reviews and submits. */
 export default function ApplySessionPanel({ profileId, jobId, connected, closed, pdfUrls }: {
   profileId: number; jobId: number; connected: boolean; closed: boolean; pdfUrls: string[]
 }) {
@@ -82,7 +81,6 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
 
   const receive = useCallback((next: Session) => {
     setSession(next)
-    // Action responses carry the full log; polls carry only new entries. Keep each entry once.
     const fresh = next.log.filter(entry => entry.seq > lastSeq.current)
     if (fresh.length) {
       lastSeq.current = fresh[fresh.length - 1].seq
@@ -90,7 +88,6 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
     }
   }, [])
 
-  // Reattach to a session that is still running (e.g. after a reload).
   useEffect(() => {
     const controller = new AbortController()
     void applicationRequest<{ session: Session | null; company_limit?: CompanyLimit | null }>(
@@ -173,7 +170,6 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
     setError('')
     setBusy('Preparing your PDFs…')
     try {
-      // Rendered PDFs are cached server-side; this makes sure Codex can attach them.
       await Promise.allSettled(pdfUrls.map(url => pollDocumentPdf(url, AbortSignal.timeout(120000))))
       setBusy('Opening the application page…')
       lastSeq.current = 0
@@ -241,7 +237,6 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
     target.addEventListener('wheel', wheel, { passive: false })
     return () => target.removeEventListener('wheel', wheel)
   }, [hasScreen])
-  // Count each question once, however often it was refilled or verified.
   const question = (entry: LogEntry) => entry.text.split(': ')[0]
   const filled = new Set(log.filter(entry => entry.kind === 'fill').map(question)).size
   const uploaded = Math.min(session?.documents.length ?? 0,
@@ -321,7 +316,7 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
               }
               const modifier = event.ctrlKey || event.metaKey || event.altKey
               if (modifier && event.key.length === 1) {
-                if (event.key.toLowerCase() === 'v') return // paste arrives as text below
+                if (event.key.toLowerCase() === 'v') return
                 event.preventDefault()
                 send({ type: 'key', key: `${event.ctrlKey || event.metaKey ? 'Control+' : ''}${event.altKey ? 'Alt+' : ''}${event.key}` })
               } else if (SPECIAL_KEYS.has(event.key)) {

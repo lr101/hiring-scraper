@@ -1,4 +1,3 @@
-"""Bounded company-homepage to careers/ATS discovery."""
 import heapq
 import html
 import itertools
@@ -46,7 +45,6 @@ def _brand_tokens(name):
         token = ''.join(char for char in raw.casefold() if char.isalnum())
         if not token or token in _GENERIC_COMPANY_WORDS:
             continue
-        # Keep short all-caps brands such as USU, while rejecting short legal suffixes.
         if len(token) >= 4 or (len(token) >= 3 and raw.isupper()):
             tokens.append(token)
     return tokens
@@ -74,7 +72,6 @@ def _hostname_has_brand(host, tokens):
 
 
 def _first_party_hosts(seed, pages):
-    """Find the OSM hostname and branded aliases established by the fetched homepage."""
     hosts = {_normalized_host(seed.get('website'))} - {''}
     brand_tokens = _brand_tokens(seed.get('name', ''))
     root = next((page for page in pages if page.get('depth') == 0), None)
@@ -97,12 +94,10 @@ def _same_first_party_site(url, hosts):
 
 
 def _needs_browser_render(url, info, body, extraction):
-    """Render only career listing routes whose static response has no jobs."""
     path = urlsplit(url).path
     has_listing_route = bool(JOB_LISTING_PATH.search(path))
     has_career_route_without_links = bool(CAREER.search(path) and not any(
         candidate.get('score', 0) >= 84 for candidate in info.get('candidates', [])))
-    # Postings only the marked-title reader finds never stop a scripted listing's render.
     if main_reading(extraction.get('jobs') or []) or not (has_listing_route or has_career_route_without_links):
         return False
     if (not has_listing_route and
@@ -115,7 +110,6 @@ def _needs_browser_render(url, info, body, extraction):
 
 
 def _source_relationship(seed, source_page, pages):
-    """Classify source provenance before deciding whether extracted rows are safe."""
     hosts = _first_party_hosts(seed, pages)
     if _same_first_party_site(source_page.get('url'), hosts):
         return 'first_party'
@@ -139,10 +133,6 @@ def _source_relationship(seed, source_page, pages):
             if distance == 0 and branded:
                 return 'branded_external'
             gateway = external_chain[-1]
-            # Keep provenance through listing/detail pages on the exact host of
-            # an explicitly linked gateway with an employer-branded hostname.
-            # A tenant name in a shared portal's path/title cannot authorize
-            # employerless rows elsewhere on that portal.
             gateway_host = _normalized_host(gateway.get('url'))
             if _hostname_has_brand(gateway_host, brand_tokens) and all(
                     _normalized_host(item.get('url')) == gateway_host for item in external_chain):
@@ -182,8 +172,6 @@ def _employer_matches(seed, job):
     employer_tokens = set(_brand_tokens(employer_name))
     if company_tokens & employer_tokens:
         return True
-    # Preserve exact names such as public agencies where useful words are filtered
-    # from token matching, while still requiring a complete normalized name match.
     company_text = _brand_text(seed.get('name', '')).strip()
     employer_text = _brand_text(employer_name).strip()
     return bool(company_text and (company_text == employer_text or
@@ -191,12 +179,8 @@ def _employer_matches(seed, job):
 
 
 def trusted_html_jobs(seed, source_page, pages, jobs):
-    """Return rows whose source or Schema.org employer establishes company provenance."""
     relationship = _source_relationship(seed, source_page, pages)
     if relationship == 'unverified_external_source':
-        # A nested external portal may not have a direct page-parent chain back
-        # to the employer. Explicit hiringOrganization identity can still tie an
-        # individual structured posting to the known company.
         identified = [job for job in jobs if _job_hiring_organization(job) and
                       _employer_matches(seed, job)]
         return (identified, 'linked_external_verified') if identified else ([], relationship)
@@ -216,7 +200,6 @@ def trusted_html_jobs(seed, source_page, pages, jobs):
 
 
 def trusted_html_source(seed, source_page, pages):
-    """Require first-party hosting or an explicitly linked, company-branded microsite."""
     return _source_relationship(seed, source_page, pages) in {'first_party', 'branded_external'}
 
 
@@ -226,17 +209,11 @@ _DOCUMENT_MAGIC = (b'%PDF-', b'PK\x03\x04', b'\x1f\x8b', b'\x89PNG', b'\xff\xd8\
 
 
 def _is_markup(content_type, body):
-    """A page the HTML reader may parse: not a PDF, image or archive a link happened to point at.
-
-    Parsing a binary download as HTML opens hundreds of tags that never close
-    (any ``<x`` byte run), and the reader's per-element text then grows with
-    depth x size: one 1.5 MB PDF linked from a "Jobs" tag page took 4 GB.
-    """
     if _DOCUMENT_TYPE.search((content_type or '').split(';', 1)[0].strip()):
         return False
     head = (body or b'')[:1024]
     if head.startswith((b'\xff\xfe', b'\xfe\xff')):
-        return True  # UTF-16 text: its NUL bytes are not binary
+        return True
     head = head.lstrip()
     return not head.startswith(_DOCUMENT_MAGIC) and b'\x00' not in head
 
@@ -271,8 +248,6 @@ def discover(seed, client, max_pages=24, max_depth=5):
             if www_meta.get('state') == 'ok':
                 secure_home, secure_meta = www_home, www_meta
                 used_www_fallback = True
-        # Prefer a working TLS homepage. Fall back to HTTP when TLS cannot
-        # connect or the secure route is absent.
         fallback_to_http = secure_meta.get('state') == 'network_error' or (
             secure_meta.get('state') == 'http_error' and secure_meta.get('status') in {404, 410})
         if not fallback_to_http:
@@ -319,11 +294,8 @@ def discover(seed, client, max_pages=24, max_depth=5):
                 'capture':meta.get('capture'), 'redirect_chain':meta.get('redirect_chain',[])}
         result['pages'].append(page)
         if meta['state'] != 'ok':
-            # Do not probe paths on a homepage that is blocked or unavailable.
             if depth == 0: break
             continue
-        # Only employer-owned pages establish company size; a linked shared ATS
-        # may describe the platform's customers or another employer's workforce.
         if _same_first_party_site(final, _first_party_hosts(seed, result['pages'])):
             from .app.crawl_ranking import parse_employee_count
             text = re.sub(r'<[^>]+>', ' ', html.unescape(body.decode('utf-8', errors='replace')))
@@ -354,7 +326,6 @@ def discover(seed, client, max_pages=24, max_depth=5):
                                      'jobs':parsed['jobs'],'feed_http_status':meta.get('status'),'capture':meta.get('capture')})
             result['status']='jobs_feed_found'
             continue
-        # JSON feeds (above) and sitemaps have their own encoding-aware readers.
         if (method != 'sitemap' and not urlsplit(final).path.lower().endswith('.xml') and
                 not _is_markup(meta.get('content_type', ''), body)):
             page['classification'] = 'document'
@@ -366,8 +337,6 @@ def discover(seed, client, max_pages=24, max_depth=5):
             parked = re.search(r'\b(?:domain (?:is )?for sale|buy this domain|domain steht zum verkauf|domain[- ]?parking)\b', visible, re.I)
             if (parked and not root_info.get('candidates') and not root_info.get('ats') and
                     not root_info.get('jobposting_count') and root_info.get('classification') not in {'career_content','jobposting'}):
-                # An explicit parked seed is a complete check of this source. There
-                # is no employer career tree to probe or truncate on a parked domain.
                 page.update(root_info)
                 page['irrelevant_evidence'] = parked[0]
                 result.update(irrelevant=True, complete=True, irrelevant_reason='Explicitly parked domain')
@@ -431,8 +400,6 @@ def discover(seed, client, max_pages=24, max_depth=5):
             page['html_extracted_job_count'] = len(extraction['jobs'])
             page['unconfirmed_role_count'] = len(extraction['role_candidates'])
             if extraction['jobs']:
-                # A page only the marked-title reader finds postings on is new to discovery: it
-                # is saved as partial, so nothing is ever closed on its evidence alone.
                 html_job_pages.append({**extraction,'url':final,'depth':depth,
                                        'complete':bool(extraction['complete'] and main_reading(extraction['jobs'])),
                                        'classification':info.get('classification'),
@@ -482,9 +449,6 @@ def discover(seed, client, max_pages=24, max_depth=5):
                     personio_source_boards[source_key] = board
                 result['boards'].append(board)
             if is_personio and not personio_scope:
-                # An official tenant-board link authorizes the complete XML
-                # inventory. Preserve that authority in the saved refresh URL
-                # even when a scoped posting link appeared first in page order.
                 board.update(board_url=provider['board_url'],
                              evidence_url=provider.get('evidence_url') or board.get('evidence_url'),
                              evidence_kind=provider.get('evidence_kind') or board.get('evidence_kind'),
@@ -511,9 +475,6 @@ def discover(seed, client, max_pages=24, max_depth=5):
                         if parsed is None:
                             parsed = parse_feed(provider['provider'],fb,provider['board_url'])
                         if provider['provider'] == 'telekom':
-                            # The group search includes unrelated legal employers.
-                            # Keep the source employer and apply existing identity
-                            # evidence checks before attributing rows to this seed.
                             all_jobs = parsed['jobs']
                             parsed = {**parsed, 'jobs':[job for job in all_jobs if _employer_matches(seed, job)]}
                             board['employer_rows_rejected'] = len(all_jobs) - len(parsed['jobs'])
@@ -535,17 +496,14 @@ def discover(seed, client, max_pages=24, max_depth=5):
                 enqueue(evidence_url,95,depth+1,final,'ats_evidence')
         if any(b['feed_state']=='parsed' for b in result['boards']):
             result['status']='jobs_feed_found'
-        # A few high-value paths per page prevent a navigation tree crawl.
         for candidate in info['candidates'][:24]:
             if candidate['score'] < 70: continue
             candidate_provider = identify(candidate['url'])
             if candidate_provider and candidate_provider['feed_url']:
-                continue  # Native feeds handled above; unsupported details still need HTML.
+                continue
             path = urlsplit(candidate['url']).path
             non_job_section = bool(NON_JOB_SECTION_PATH.search(path))
             score = candidate['score']
-            # A company-branded career hostname outranks a group-wide jobs page
-            # even when both links use generic "Jobs" labels.
             if _hostname_has_brand(_normalized_host(candidate['url']), _brand_tokens(seed.get('name', ''))):
                 score += 20
             if JOB_DETAIL_PATH.search(path) and not non_job_section:

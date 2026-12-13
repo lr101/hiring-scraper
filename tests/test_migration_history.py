@@ -1,4 +1,3 @@
-"""Populated databases upgrade through historical data migrations to head."""
 import os
 from pathlib import Path
 import sys
@@ -22,7 +21,6 @@ from tests import pg
 class HistoricalUpgradeTests(unittest.TestCase):
     def setUp(self):
         base = make_url(pg.url())
-        # Same disposable prefix as the test database; dropped after the test.
         self.name = f'{base.database}_history_{uuid4().hex[:8]}'
         self.admin = create_engine(base.set(database='postgres'), isolation_level='AUTOCOMMIT')
         with self.admin.connect() as connection:
@@ -39,8 +37,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
         self.admin.dispose()
 
     def test_populated_profile_upgrades_through_deduplication_to_head(self):
-        # Migrations import current application helpers; they must not read
-        # columns that later revisions add (0033 once selected source_version).
         with patch.dict(os.environ, {'DATABASE_URL': self.target}):
             command.upgrade(self.config, '0032_profile_photo')
             engine = create_engine(self.target)
@@ -105,8 +101,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
                         "INSERT INTO profile_match_progress (profile_id, version, cursor, high_water, advanced_at) "
                         "VALUES (:pid, 'legacy-ai-v1', :cursor, :hw, now())"
                     ), {'pid': profile_id, 'cursor': job_ids[0], 'hw': job_ids[-1]})
-                    # Untouched automatic 'new' row -> must be cleared for local rebuild.
-                    # User-created 'new' and user-set stages -> must all be preserved.
                     for jid, status, auto_created in (
                         (job_ids[0], 'new', True),
                         (job_ids[1], 'new', False),
@@ -186,8 +180,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 "first_seen_at, last_seen_at, is_active, missing_complete_scans) "
                 "VALUES (2, 1, 'job', 'Engineer', 'https://example.test/job', FALSE, '{}', '{}', now(), now(), TRUE, 0)"))
 
-        # The disposable database already has the role. The entrypoint's role
-        # bootstrap targets the production database name.
         executable_dir = str(Path(sys.executable).parent)
         with patch.object(entrypoint, '_application_database_url', return_value=self.target), \
                 patch.object(entrypoint, '_application_database_password', return_value='unused'), \
@@ -214,14 +206,11 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 ), {'record': '{"kind": "prepare"}'})
 
             entrypoint._migrate(self.target, rollback_application_documents=True)
-            # Give the previous image's startup migration only the revisions
-            # it shipped, so this fails if the rollback leaves an unknown head.
             old_config = Config()
             migrations = Path('hiring_scraper/app/migrations').resolve()
             old_config.set_main_option('script_location', str(migrations))
             with TemporaryDirectory() as folder, patch.dict(os.environ, {'DATABASE_URL': self.target}):
                 for file in (migrations / 'versions').glob('*.py'):
-                    # The previous image shipped only revisions through 0043.
                     if not (file.name[:4].isdigit() and int(file.name[:4]) >= 44):
                         (Path(folder) / file.name).symlink_to(file)
                 old_config.set_main_option('version_locations', folder)
@@ -246,8 +235,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
         self.assert_0046_child_ddl_does_not_block_job_writes('0045_local_job_analysis')
 
     def test_upgrade_through_0045_and_0046_does_not_hold_job_locks(self):
-        # 0045 locks jobs; with one transaction per migration that lock is released
-        # before 0046 waits for job_locations.
         self.assert_0046_child_ddl_does_not_block_job_writes('0044_application_documents_v2')
 
     def assert_0046_child_ddl_does_not_block_job_writes(self, start):
@@ -411,8 +398,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
                     self.assertEqual(rows['bayern-coords'][2], LOCATION_SCOPE_VERSION)
                     self.assertEqual(rows['paris'], (False, [], LOCATION_SCOPE_VERSION))
 
-            # Interrupt after the nullable columns and triggers commit. Check
-            # the migration connection no longer holds a lock blocking job writes.
             class Interrupted(Exception):
                 pass
 
@@ -431,8 +416,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
             finally:
                 event.remove(engine.__class__, 'before_cursor_execute', interrupt_index_build)
 
-            # A failed concurrent build leaves its name registered as INVALID.
-            # All four jobs share is_active, so a unique index cannot be built.
             with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as connection:
                 with self.assertRaises(IntegrityError):
                     connection.execute(text(
@@ -516,7 +499,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
             command.upgrade(self.config, '0047_analysis_prerank')
             assert_upgraded()
 
-
     def test_0048_raw_similarity_up_down_up(self):
         with patch.dict(os.environ, {'DATABASE_URL': self.target}):
             command.upgrade(self.config, '0047_analysis_prerank')
@@ -571,7 +553,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertNotIn('ix_jobs_title', job_indexes())
             self.assertIn('fillfactor=85', jobs_reloptions())
 
-            # A failed unique concurrent build leaves its catalog entry invalid.
             with engine.begin() as connection:
                 company = connection.scalar(text(
                     "INSERT INTO companies (source, source_id, name, career_status, discovery_attempt_count) "
@@ -645,7 +626,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
 
             for table_name, names in expected_indexes.items():
                 self.assertTrue(names.issubset({index.name for index in Base.metadata.tables[table_name].indexes}))
-                # 0033 creates the archive using current model metadata.
                 if table_name != 'job_application_deduplication_archive':
                     self.assertTrue(names.isdisjoint(table_indexes(table_name)))
 
@@ -654,8 +634,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
                     INSERT INTO job_search_snapshots (key, generation, criteria_hash, payload, created_at)
                     VALUES ('test1', 42, '', '{}', now()), ('test2', 42, '', '{}', now())
                 """))
-            # The duplicate generations leave an invalid index with the
-            # expected name, as a failed concurrent build can in deployment.
             with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as connection:
                 with self.assertRaises(IntegrityError):
                     connection.execute(text(
@@ -837,7 +815,6 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertTrue(expected_tables.isdisjoint(tables()))
             command.upgrade(self.config, '0054_auto_apply')
             assert_schema_matches_models(at_head=False)
-            # Never apply twice: one live row per vacancy, one receipt per job (no profile key).
             self.assertIn('send_attempted', idx_def('uq_auto_applications_live_vacancy'))
             self.assertNotIn('profile_id', cols('auto_apply_send_receipts'))
             self.assertIn('(account_id, folder, uidvalidity, uid)', idx_def('uq_application_emails_delivery'))

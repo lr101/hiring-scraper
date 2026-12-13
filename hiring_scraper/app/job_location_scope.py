@@ -1,14 +1,3 @@
-"""Precomputed Germany and German-state candidate flags for job search scopes.
-
-Search snapshots and semantic search narrow candidate jobs in SQL before Python
-runs exact workplace and remote checks. Evaluating hundreds of ``ILIKE``
-patterns against ``jobs.location_text`` and ``job_locations.label`` on every
-snapshot forces full inventory scans. This module evaluates the exact same
-PostgreSQL ``ILIKE`` pattern, ``country_code``, and bounding-box rules in SQL
-for bounded batches of uncomputed or invalidated jobs, stores the result on
-``jobs``, and stamps a deterministic version hash derived from the rules so any
-place-name or boundary update triggers a safe fallback and bounded backfill.
-"""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -36,7 +25,6 @@ GERMANY_COUNTRY_CODE_PATTERNS: tuple[str, ...] = (
 
 
 def location_text_patterns(value: str) -> set[str]:
-    """SQL ILIKE patterns matching a German place name and its ASCII variants."""
     source = value.strip().casefold().replace('ß', 'ss')
     normalized = unicodedata.normalize('NFKD', source)
     normalized = ''.join(char for char in normalized if not unicodedata.combining(char))
@@ -201,7 +189,6 @@ _RECOMPUTE_JOB_LOCATION_SCOPES_SQL = text("""
 
 
 def _stale_job_ids(session: Session, batch_size: int, version: str, *, exclude: list[int]) -> list[int]:
-    """Select up to ``batch_size`` stale/uncomputed job IDs via ``ix_jobs_location_scope_version``."""
     from hiring_scraper.app.models import Job
 
     ids: list[int] = []
@@ -227,7 +214,6 @@ def dirty_job_location_scope_exists():
 
 
 def backfill_job_location_scopes_once(batch_size: int = 500, *, session_factory=None) -> int:
-    """Atomically lock and recompute stored location scopes in SQL for one bounded batch."""
     from hiring_scraper.app import database
     from hiring_scraper.app.models import Job, JobLocationScopeDirty
 
@@ -250,7 +236,6 @@ def backfill_job_location_scopes_once(batch_size: int = 500, *, session_factory=
             .with_for_update(key_share=True, skip_locked=True)
         ))
         if dirty_ids:
-            # Cascaded location deletes can mark jobs that no longer exist.
             session.execute(delete(JobLocationScopeDirty).where(
                 JobLocationScopeDirty.job_id.in_(dirty_ids),
                 ~select(1).where(Job.id == JobLocationScopeDirty.job_id).exists(),

@@ -1,14 +1,3 @@
-"""Database-free part of the inbox: read-only IMAP client, Sent-folder append, email parser and classifier.
-
-* IMAP credentials come only from ``RADIUS_APPLY_IMAP_*`` (user and password default to the SMTP
-  values) and are never stored, logged or returned. Errors are kept only as fixed categories.
-* Inbox polling (``ImapMailbox``) is strictly read-only: ``EXAMINE`` and ``BODY.PEEK`` only; never
-  STORE, EXPUNGE, MOVE, COPY or APPEND.
-* Outgoing sent-mail saving (``append_sent_email``) only uses ``LIST`` (when auto-detecting the
-  Sent folder) and ``APPEND`` with ``\\Seen`` on the Sent folder after SMTP accepts a message.
-* Attachments and returned messages are never read as body text; the snippet is at most 600 characters
-  of the authored body.
-"""
 from __future__ import annotations
 
 import base64
@@ -52,7 +41,6 @@ _GMX_IMAP_HOSTS = {
     'mail.gmx.com': 'imap.gmx.com',
     'smtp.gmx.com': 'imap.gmx.com',
 }
-# Providers whose SMTP servers already store a copy in Sent automatically.
 _AUTO_SAVING_SMTP_HOSTS = frozenset({
     'smtp.gmail.com',
     'smtp.googlemail.com',
@@ -74,11 +62,7 @@ _SENT_FOLDER_NAMES = (
 )
 
 
-# --- Configuration -----------------------------------------------------------------
-
 class ImapPollError(RuntimeError):
-    """An IMAP failure carrying only a fixed category (never server text or credentials)."""
-
     def __init__(self, category: str = 'other') -> None:
         self.category = category if category in IMAP_ERROR_CATEGORIES else 'other'
         super().__init__(self.category)
@@ -135,12 +119,6 @@ def _parse_optional_bool(raw: str | None) -> bool | None:
 
 
 def sent_imap_config() -> ImapConfig | None:
-    """IMAP config for copying sent application emails to the Sent folder (folder == '' means auto-detect).
-
-    Uses ``RADIUS_APPLY_IMAP_HOST`` when set, or infers GMX's IMAP server (``imap.gmx.net`` /
-    ``imap.gmx.com``) from GMX SMTP hosts. Set ``RADIUS_APPLY_SAVE_SENT=0`` to disable, or ``1``
-    to force saving even for providers whose SMTP already keeps a copy.
-    """
     save_flag = _parse_optional_bool(os.environ.get('RADIUS_APPLY_SAVE_SENT'))
     if save_flag is False:
         return None
@@ -169,12 +147,10 @@ def sent_imap_config() -> ImapConfig | None:
 
 
 def imap_account_id(cfg: ImapConfig) -> str:
-    """An opaque id of the mailbox: sha256(lower(host):port:lower(user)), 32 hex characters."""
     return hashlib.sha256(f'{cfg.host.lower()}:{int(cfg.port)}:{cfg.user.lower()}'.encode()).hexdigest()[:32]
 
 
 def classify_imap_error(error: BaseException, phase: str = 'other') -> str:
-    """A fixed category, decided by exception type and phase only (never ``str(error)``)."""
     if isinstance(error, ImapPollError):
         return error.category
     if isinstance(error, (TimeoutError, socket.timeout)):
@@ -192,10 +168,10 @@ def classify_imap_error(error: BaseException, phase: str = 'other') -> str:
     return 'other'
 
 
-# --- Read-only IMAP -----------------------------------------------------------------
+_IMAP_ERRORS = (ImapPollError, imaplib.IMAP4.error, OSError, EOFError, UnicodeError)
+
 
 def default_imap_connect(cfg: ImapConfig):
-    """IMAPS, or STARTTLS on port 143. Plain socket timeouts bound every command."""
     context = ssl.create_default_context()
     if cfg.port == 143:
         conn = imaplib.IMAP4(cfg.host, cfg.port, timeout=IMAP_TIMEOUT_SECONDS)
@@ -211,7 +187,7 @@ def default_imap_connect(cfg: ImapConfig):
 def _logout(conn) -> None:
     try:
         conn.logout()
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
 
 
@@ -237,7 +213,6 @@ def _quote_imap_mailbox(folder: str) -> str:
 
 
 def _encode_imap_utf7(value: str) -> str:
-    """Encode a Unicode mailbox name into RFC 3501 modified UTF-7."""
     out: list[str] = []
     buf: list[str] = []
 
@@ -265,7 +240,6 @@ def _unescape_imap_quoted(value: str) -> str:
 
 
 def _parse_list_entry(item: Any) -> tuple[frozenset[str], str, str] | None:
-    """Parse one IMAP LIST entry into ``(lowercase_flags, delimiter, mailbox_name)``, or None if unselectable."""
     if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[0], bytes) and isinstance(item[1], bytes):
         prefix = item[0].decode('ascii', 'replace')
         match = _LIST_ENTRY_RE.match(prefix)
@@ -292,7 +266,6 @@ def _parse_list_entry(item: Any) -> tuple[frozenset[str], str, str] | None:
 
 
 def select_sent_folder(list_data: list[Any]) -> str | None:
-    """Pick the Sent mailbox from IMAP LIST entries: RFC 6154 ``\\Sent`` first, then common folder names."""
     entries = [parsed for item in list_data if (parsed := _parse_list_entry(item)) is not None]
     for flags, _delimiter, name in entries:
         if '\\sent' in flags:
@@ -316,26 +289,21 @@ def append_sent_email(
     sent_at: datetime | None = None,
     connect: Callable[[ImapConfig], Any] | None = None,
 ) -> str:
-    """Save a copy of a sent RFC 5322 email into the mailbox's Sent folder via IMAP ``APPEND``.
-
-    Returns the mailbox name appended to. Raises ``ImapPollError`` with a fixed category on failure
-    (never exposes server text or credentials).
-    """
     try:
         conn = (connect or default_imap_connect)(cfg)
-    except Exception as error:  # noqa: BLE001
+    except _IMAP_ERRORS as error:
         raise ImapPollError(classify_imap_error(error, 'connect')) from None
     try:
         try:
             _ok(conn.login(cfg.user, cfg.password), 'auth_failed')
-        except Exception as error:  # noqa: BLE001
+        except _IMAP_ERRORS as error:
             raise ImapPollError(classify_imap_error(error, 'auth')) from None
         if cfg.folder:
             folder = cfg.folder if cfg.folder.isascii() else _encode_imap_utf7(cfg.folder)
         else:
             try:
                 listed = _ok(conn.list('', '*'), 'protocol_error')
-            except Exception as error:  # noqa: BLE001
+            except _IMAP_ERRORS as error:
                 raise ImapPollError(classify_imap_error(error)) from None
             folder = select_sent_folder(listed)
             if not folder:
@@ -346,7 +314,7 @@ def append_sent_email(
         internal_date = imaplib.Time2Internaldate(dt)
         try:
             typ, data = conn.append(_quote_imap_mailbox(folder), '(\\Seen)', internal_date, raw_message)
-        except Exception as error:  # noqa: BLE001
+        except _IMAP_ERRORS as error:
             raise ImapPollError(classify_imap_error(error)) from None
         if typ != 'OK':
             joined = b' '.join(part for part in (data or []) if isinstance(part, bytes))
@@ -357,8 +325,6 @@ def append_sent_email(
 
 
 class ImapMailbox:
-    """A read-only (EXAMINE) view of one folder; use as a context manager."""
-
     def __init__(self, cfg: ImapConfig, connect: Callable[[ImapConfig], Any] | None = None):
         self.cfg = cfg
         self.connect = connect or default_imap_connect
@@ -368,36 +334,44 @@ class ImapMailbox:
     def __enter__(self) -> 'ImapMailbox':
         try:
             self.conn = self.connect(self.cfg)
-        except Exception as error:  # noqa: BLE001
+        except _IMAP_ERRORS as error:
             raise ImapPollError(classify_imap_error(error, 'connect')) from None
         try:
+            self._open_folder()
+        except BaseException:
+            _logout(self.conn)
+            self.conn = None
+            raise
+        return self
+
+    def _open_folder(self) -> None:
+        try:
             _ok(self.conn.login(self.cfg.user, self.cfg.password), 'auth_failed')
-        except Exception as error:  # noqa: BLE001
+        except _IMAP_ERRORS as error:
             raise ImapPollError(classify_imap_error(error, 'auth')) from None
         quoted = '"' + self.cfg.folder.replace('\\', '\\\\').replace('"', '\\"') + '"'
         try:
             _ok(self.conn.select(quoted, readonly=True), 'folder_missing')
-            _code, data = self.conn.response('UIDVALIDITY')  # imaplib returns (code name, values)
+            _code, data = self.conn.response('UIDVALIDITY')
             values = _uid_list(list(data or []))
-        except Exception as error:  # noqa: BLE001
+        except _IMAP_ERRORS as error:
             raise ImapPollError(classify_imap_error(error, 'select')) from None
         if not values:
             raise ImapPollError('protocol_error')
         self.uidvalidity = values[0]
-        return self
 
     def __exit__(self, *exc) -> None:
         if self.conn is not None:
             _logout(self.conn)
+            self.conn = None
 
     def _call(self, *args) -> list:
         try:
             return _ok(self.conn.uid(*args))
-        except Exception as error:  # noqa: BLE001
+        except _IMAP_ERRORS as error:
             raise ImapPollError(classify_imap_error(error)) from None
 
     def uids_after(self, last_uid: int) -> list[int]:
-        # "n:*" also returns the highest message when it is below n, so filter again.
         return [uid for uid in _uid_list(self._call('SEARCH', None, f'UID {int(last_uid) + 1}:*')) if uid > last_uid]
 
     def uids_since(self, day: date) -> list[int]:
@@ -408,7 +382,6 @@ class ImapMailbox:
         return uids[-1] if uids else 0
 
     def fetch(self, uid: int) -> tuple[bytes, bool] | None:
-        """``(raw, headers_only)``; messages above 5 MiB are fetched as headers only. None if gone."""
         size_data = self._call('FETCH', str(uid), '(RFC822.SIZE)')
         joined = b' '.join(part if isinstance(part, bytes) else part[0] if isinstance(part, tuple) else b''
                            for part in size_data)
@@ -421,19 +394,17 @@ class ImapMailbox:
         return (payload, headers_only) if payload is not None else None
 
 
-# --- Parsing ------------------------------------------------------------------------
-
 @dataclass
 class ParsedEmail:
-    message_id: str | None  # only when exactly one well-formed Message-ID header exists
+    message_id: str | None
     from_address: str
     subject: str
     received_at: datetime
-    thread_ids: list[str] = field(default_factory=list)  # In-Reply-To and References tokens
-    automated: bool = False  # auto-reply or bulk markers, or an out-of-office subject
-    body: str = ''  # authored text, quoted history removed
-    dsn_permanent: bool = False  # a standard DSN where every recipient failed permanently
-    dsn_original_id: str | None = None  # the returned original's exact Message-ID
+    thread_ids: list[str] = field(default_factory=list)
+    automated: bool = False
+    body: str = ''
+    dsn_permanent: bool = False
+    dsn_original_id: str | None = None
     is_dsn: bool = False
 
     @property
@@ -444,7 +415,7 @@ class ParsedEmail:
 def _headers(msg: Message, name: str) -> list[str]:
     try:
         return [str(value) for value in (msg.get_all(name) or [])]
-    except Exception:  # noqa: BLE001 - a malformed header counts as present but unreadable
+    except Exception:
         return ['\x00']
 
 
@@ -463,7 +434,6 @@ _OOO_SUBJECT_RE = re.compile(
 
 
 def is_automated(msg: Message, subject: str, *, dsn: bool = False) -> bool:
-    """Auto-reply or bulk markers in any occurrence; a DSN is exempt from Auto-Submitted only."""
     if not dsn and any(value.strip().split(';')[0].strip().casefold() != 'no'
                        for value in _headers(msg, 'Auto-Submitted')):
         return True
@@ -479,7 +449,6 @@ def is_automated(msg: Message, subject: str, *, dsn: bool = False) -> bool:
 
 
 def _dsn_info(msg: Message) -> tuple[bool, str | None] | None:
-    """For ``multipart/report; report-type=delivery-status``: (all recipients failed 5.x.x, original Message-ID)."""
     if msg.get_content_type() != 'multipart/report' or str(msg.get_param('report-type') or '').lower() != 'delivery-status':
         return None
     status_part = returned = None
@@ -529,7 +498,6 @@ _HEADER_BLOCK_SENT_RE = re.compile(r'^\s*(?:sent|gesendet|date|datum|enviado)\s*
 
 
 def strip_quoted_history(text: str) -> str:
-    """Drop ``>`` lines and everything after a reply attribution, divider or From/Sent header block."""
     lines = (text or '').splitlines()
     kept: list[str] = []
     for index, line in enumerate(lines):
@@ -554,7 +522,7 @@ def _body_text(msg: Message) -> str:
             return ''
         content = part.get_content()
         return html_to_text(content) if part.get_content_type() == 'text/html' else str(content)
-    except Exception:  # noqa: BLE001 - undecodable body: no text
+    except Exception:
         return ''
 
 
@@ -563,22 +531,21 @@ def _clean(value: Any, limit: int) -> str:
 
 
 def parse_email(raw: bytes, *, headers_only: bool = False, now: datetime | None = None) -> ParsedEmail:
-    """Parse with the standard library. Anything unreadable degrades to fewer facts, never an error."""
     now = now or datetime.now(timezone.utc)
     msg = BytesParser(policy=policy.default).parsebytes(raw or b'')
     try:
         subject = _clean(msg.get('Subject'), 500)
-    except Exception:  # noqa: BLE001
+    except Exception:
         subject = ''
     try:
         addresses = [address for _, address in getaddresses(_headers(msg, 'From')) if '@' in address]
-    except Exception:  # noqa: BLE001
+    except Exception:
         addresses = []
     try:
         received_at = parsedate_to_datetime(str(msg.get('Date')))
         received_at = received_at if received_at.tzinfo else received_at.replace(tzinfo=timezone.utc)
         received_at = min(received_at, now)
-    except Exception:  # noqa: BLE001
+    except Exception:
         received_at = now
     thread_ids = [token for name in ('In-Reply-To', 'References') for value in _headers(msg, name)
                   for token in _MSGID_TOKEN_RE.findall(value)]
@@ -601,8 +568,6 @@ def parse_email(raw: bytes, *, headers_only: bool = False, now: datetime | None 
 def snippet(parsed: ParsedEmail) -> str:
     return _clean(parsed.body, SNIPPET_MAX_CHARS)
 
-
-# --- Classification (DE/EN/ES, applied to ASCII-folded text) -------------------------
 
 _ACK_PATTERNS = tuple(re.compile(p, re.I) for p in (
     r'\beingangsbestatigung\b',
@@ -649,7 +614,6 @@ _INTERVIEW_PATTERNS = tuple(re.compile(p, re.I) for p in (
     r'\b(?:te|le)\s+invitamos\s+a\s+(?:una\s+)?(?:entrevista|llamada|reunion|videollamada|charla)\b',
     r'\binvitacion\s+a\s+(?:una\s+)?entrevista\b',
 ))
-# Conditional, hypothetical or process wording in the sentence is not a decision.
 _CONDITIONAL_RE = re.compile(
     r'\bselected\s+candidates?\b|\bshortlisted\s+candidates?\b|\bausgewahlte\w*\s+(?:kandidat|bewerber)\w*'
     r'|\bcandidatos\s+seleccionados\b|\bif\s+(?:your|you\s+are|you\'re|selected|shortlisted|successful)\b'
@@ -658,7 +622,6 @@ _CONDITIONAL_RE = re.compile(
     r'|\bin\s+the\s+event\b|\bin\s+case\b|\bsi\s+(?:tu|su)\s+perfil\b|\ben\s+caso\s+de\b',
     re.I,
 )
-# A negation in the same clause guards an interview (real rejections are negative themselves).
 _NEGATION_RE = re.compile(
     r"\b(?:unable|not|cannot|can't|won't|don't|doesn't|didn't|wouldn't|never|nicht|kein\w*)\b"
     r'|\bno\s+(?:nos|te|le|les|podemos|podremos|es\s+posible|vamos|queremos)\b',
@@ -670,13 +633,11 @@ _QUOTE_CHARS = str.maketrans({'‘': "'", '’': "'", '“': '"', '”': '"', '�
 
 
 def _prose(text: str) -> str:
-    """Join wrapped lines inside a paragraph so a condition on the previous line still guards."""
     paragraphs = re.split(r'\n[ \t]*\n', (text or '').translate(_QUOTE_CHARS).replace('\r', ''))
     return '\n'.join(' '.join(line.strip() for line in p.splitlines() if line.strip()) for p in paragraphs)
 
 
 def _unguarded(patterns: tuple[re.Pattern[str], ...], text: str, *, negation: bool) -> tuple[bool, bool]:
-    """(an unguarded match exists, a guarded match exists)."""
     guarded = False
     for pattern in patterns:
         for match in pattern.finditer(text):
@@ -697,7 +658,7 @@ def _unguarded(patterns: tuple[re.Pattern[str], ...], text: str, *, negation: bo
 @dataclass(frozen=True)
 class Classification:
     kind: str
-    clear: bool  # exactly one decisive signal; only a clear rejection/interview may change a stage
+    clear: bool
 
 
 def classify(parsed: ParsedEmail) -> Classification:

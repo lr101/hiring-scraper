@@ -1,4 +1,3 @@
-"""Durable, bounded Journey indexing and transactional source invalidation."""
 import unittest
 from unittest.mock import patch
 
@@ -10,7 +9,6 @@ from tests import pg
 
 
 def _stop_on_first_pause(worker, error):
-    """End the worker loop at its first idle/backoff pause, without touching process signal handlers."""
     from contextlib import ExitStack
     import threading
     stack = ExitStack()
@@ -35,7 +33,6 @@ class MatchProgressTests(unittest.TestCase):
             session.add_all([profile, *jobs]); session.flush()
             self.profile_id = profile.id
             self.job_ids = [job.id for job in jobs]
-            # Ingestion declares new postings, which queues them for matching.
             source_changes.jobs_changed(session, self.job_ids)
 
     def tearDown(self):
@@ -95,8 +92,6 @@ class MatchProgressTests(unittest.TestCase):
                 with self.assertRaises(EndIteration):
                     profile_match_worker.main()
             self.assertFalse(any('ERROR' in line for line in logs.output), logs.output)
-        # Preparation ran after the first committed page, and the worker kept
-        # draining the backfill without pausing until it was idle.
         self.assertEqual(observed_cursors, [self.job_ids[1]])
         with self.factory() as session:
             self.assertIsNone(session.get(models.ProfileMatchProgress, self.profile_id))
@@ -182,8 +177,6 @@ class MatchProgressTests(unittest.TestCase):
                 patch.object(profile_match_worker, 'prepare_once', lambda: events.append('prepare')):
             with self.assertRaises(EndIteration):
                 profile_match_worker.main()
-        # Preparation got its turn after the first dirty page; the worker then
-        # drained the rest of the queue before its first idle pause.
         self.assertEqual(events, ['prepare'])
         with self.factory() as session:
             self.assertEqual(len(session.scalars(select(models.MatchDirtyJob)).all()), 0)
@@ -202,7 +195,6 @@ class MatchProgressTests(unittest.TestCase):
                 with self.factory.begin() as session:
                     session.execute(delete(models.MatchDirtyJob))
                     job = session.get(models.Job, self.job_ids[0])
-                    # Each write path pairs its write with the matching declaration.
                     if kind == 'location':
                         job.locations.append(models.JobLocation(label='Berlin', country_code='DE'))
                         source_changes.jobs_changed(session, [job.id])
@@ -266,7 +258,6 @@ class MatchProgressTests(unittest.TestCase):
                 pass
         self.assertNotIn(self.job_ids[0], seen_ids)
         self.assertEqual(sorted(seen_ids), sorted(self.job_ids[1:]))
-
 
     def seed_pair_evidence(self, job_id):
         from hiring_scraper.job_analysis import result_hash

@@ -30,8 +30,6 @@ SOURCE_FIELDS = ('title','url','description','raw_metadata','seniority','employm
 
 def job_input(job: Job) -> dict:
     source = {field: getattr(job, field) for field in SOURCE_FIELDS}
-    # The database's historical False default is not evidence of an onsite
-    # requirement. Preserve unknown workplace scope for matching and AI inputs.
     if source['is_remote'] is False and not source.get('work_arrangement'):
         source['is_remote'] = None
     source["locations"] = [{"label": row.label, "country_code": row.country_code}
@@ -39,8 +37,6 @@ def job_input(job: Job) -> dict:
     return source
 
 
-# Bound process-local reuse to derived signals. Equal source hashes share one
-# extraction even when two Journey requests scan the same jobs concurrently.
 _ENRICHMENT_CACHE_SIZE = 4096
 _ENRICHMENT_CACHE: OrderedDict[tuple[str, str], dict] = OrderedDict()
 _ENRICHMENT_PENDING: dict[tuple[str, str], Future] = {}
@@ -87,8 +83,6 @@ def current_enrichment(job: Job) -> dict:
     cached = getattr(job, '_current_enrichment_cache', None)
     if cached and cached.get('version') == VERSION and cached.get('source_hash') == digest:
         return cached
-    # A page can serialize and match the same ORM job several times. Reuse its
-    # extraction for this source without dirtying persisted rows on a read.
     result = _cached_enrichment(source, digest)
     job._current_enrichment_cache = result
     return result
@@ -99,7 +93,6 @@ def refresh_enrichment(job: Job) -> None:
 
 
 def preserve_verified_detail(job: Job, incoming: dict) -> dict:
-    """Keep details across unchanged summaries; a newly supplied description wins."""
     if job.title != incoming.get('title') or job.url != incoming.get('url'):
         return incoming
     old = job.raw_metadata or {}
@@ -169,8 +162,6 @@ def backfill(limit: int = 200, *, fetch_details: bool = False, client=None) -> d
             metadata, updates = {'state': 'detail_error', 'error_type': type(error).__name__}, {}
         counts['details_attempted'] += 1
         with SessionLocal.begin() as session:
-            # Only non-key fields are updated. NO KEY UPDATE still serializes
-            # source retirement while remaining compatible with match-index FK checks.
             job = session.scalar(select(Job).where(Job.id == job_id).with_for_update(key_share=True))
             if job is None or not job.is_active or job_input(job) != source:
                 continue

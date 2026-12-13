@@ -305,7 +305,6 @@ class BrowserTransportTests(unittest.TestCase):
         try:
             with patch.dict(sys.modules, {"playwright": playwright, "playwright.sync_api": sync_api}), \
                     patch("hiring_scraper.browser.os.geteuid", return_value=10001):
-                # 50 blocked assets + 2 real requests must succeed even with request_limit=5.
                 m1, b1 = render_public_page(client, page_url, request_limit=5)
                 m2, b2 = render_public_page(client, page_url, request_limit=5)
                 self.assertEqual(m1["state"], "ok")
@@ -317,7 +316,6 @@ class BrowserTransportTests(unittest.TestCase):
                 self.assertEqual(state["pages_closed"], 2)
                 self.assertEqual(state["contexts_closed"], 2)
 
-                # A crash resets the pooled browser so the next render relaunches cleanly.
                 state["fail_goto"] = True
                 m3, _ = render_public_page(client, page_url, request_limit=5)
                 self.assertEqual(m3["state"], "browser_error")
@@ -330,12 +328,10 @@ class BrowserTransportTests(unittest.TestCase):
 
 
 def _descendant_commands(root_pid: int) -> list[str]:
-    """Command names of every live descendant process (Linux /proc)."""
     return [name for _, name in _descendants(root_pid)]
 
 
 def _chromium_pss_kib(root_pid: int) -> int:
-    """Proportional set size of every Chromium descendant (shared pages split between them)."""
     total = 0
     for pid, name in _descendants(root_pid):
         if "chrom" not in name:
@@ -375,11 +371,8 @@ def _descendants(root_pid: int) -> list[tuple[int, str]]:
 
 
 class RealChromiumLifecycleTests(unittest.TestCase):
-    """Discovery batches use a fresh thread pool each time; Chromium must not pile up."""
-
     def setUp(self):
         import os
-        # CI's browser job sets this, so a missing browser fails there instead of skipping.
         required = os.getenv("RADIUS_BROWSER_LIFECYCLE_REQUIRED") == "1"
         unavailable = self.fail if required else self.skipTest
         if not sys.platform.startswith("linux") or os.geteuid() == 0:
@@ -388,7 +381,7 @@ class RealChromiumLifecycleTests(unittest.TestCase):
             from playwright.sync_api import sync_playwright
             with sync_playwright() as playwright:
                 playwright.chromium.launch(headless=True).close()
-        except Exception as error:  # noqa: BLE001 - browser not installed on this host
+        except Exception as error:
             unavailable(f"headless Chromium unavailable: {error}")
 
     def test_no_chromium_processes_remain_after_many_batches(self):
@@ -417,7 +410,6 @@ class RealChromiumLifecycleTests(unittest.TestCase):
         peak = peak_pss = 0
         try:
             for batch in range(6):
-                # Mirrors process_batch: a new executor whose threads exit after the batch.
                 with ThreadPoolExecutor(max_workers=4) as pool:
                     states = list(pool.map(
                         lambda index: browser_mod.render_public_page(
@@ -428,14 +420,10 @@ class RealChromiumLifecycleTests(unittest.TestCase):
                 peak_pss = max(peak_pss, _chromium_pss_kib(os.getpid()))
             launches = browser_mod._pool().launches
             self.assertEqual(launches, 1, "one browser serves every batch")
-            # Short-lived helpers make the peak count vary by one; the idle
-            # browser's process tree is the stable shape to compare.
             time.sleep(1.0)
             steady = chromium_count()
         finally:
             browser_mod.close_browser_pool()
-        # One headless shell is a handful of processes; the old per-thread cache
-        # added that many per thread and per batch (about 24 per batch here).
         self.assertLessEqual(peak, 8 * browser_mod.BROWSER_SLOTS)
         deadline = time.monotonic() + 10
         while chromium_count() and time.monotonic() < deadline:

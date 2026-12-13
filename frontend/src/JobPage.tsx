@@ -39,7 +39,6 @@ function formatDate(value: string | null | undefined) {
   return Number.isNaN(date.getTime()) ? value : dateFormat.format(date)
 }
 
-/** "2 days ago" for recent postings (full date on hover), otherwise the date. */
 function postedLabel(value: string | null) {
   if (!value) return null
   const date = new Date(value)
@@ -69,7 +68,6 @@ function displayLeadingParty(party: string) {
 
 type Concern = { tone: 'conflict' | 'check'; text: string }
 
-/** Things to settle before applying, most serious first, without repeats. */
 function concerns(match: ProfileMatch): Concern[] {
   const rows: Concern[] = [
     ...match.conflicts.map(text => ({ tone: 'conflict' as const, text })),
@@ -98,7 +96,6 @@ function verdict(match: ProfileMatch) {
   return { tone: 'possible', label: 'Possible match' }
 }
 
-/** Fit-summary links point at collapsed sections; open the target before jumping to it. */
 function openSection(event: React.MouseEvent<HTMLAnchorElement>) {
   const target = document.getElementById(event.currentTarget.hash.slice(1))
   if (target instanceof HTMLDetailsElement) target.open = true

@@ -1,4 +1,3 @@
-"""Production JSON-RPC quota probing against an isolated subprocess fixture."""
 from contextlib import contextmanager
 import importlib
 import json
@@ -69,8 +68,6 @@ class CodexUsageTests(unittest.TestCase):
 
     @contextmanager
     def started_probe(self, *, child=False):
-        # Time only the controlled stall after the fixture has started; heavily
-        # loaded CI hosts can spend longer than the probe timeout spawning Python.
         original = self.runtime.subprocess.Popen
         def launch(*args, **kwargs):
             process = original(*args, **kwargs)

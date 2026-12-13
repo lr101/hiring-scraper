@@ -1,4 +1,3 @@
-"""Location-scoped crawl campaigns and their API representations."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -29,7 +28,6 @@ def company_ids_in_radius(session: Session, latitude: float, longitude: float,
 
 
 def german_company_filter(company=Company):
-    """Include explicit German membership and legacy observed state evidence."""
     return or_(company.country_code == "DE", company.state.in_(GERMAN_STATES))
 
 
@@ -39,7 +37,6 @@ def _domain_key_expression():
 
 
 def canonical_company_map(session: Session, company_ids: list[int]) -> dict[int, int]:
-    """Map selected offices to the preferred eligible record for their website."""
     ids = list(dict.fromkeys(int(value) for value in company_ids))
     if not ids:
         return {}
@@ -48,9 +45,6 @@ def canonical_company_map(session: Session, company_ids: list[int]) -> dict[int,
     roots: dict[str, int] = {}
     if keys:
         key = _domain_key_expression()
-        # The www-stripping key has no index; prefilter on lower(domain), which
-        # ix_companies_lower_domain serves, so this is a few index probes
-        # instead of a scan of every company.
         raw_domains = sorted(keys | {f"www.{value}" for value in keys})
         matches = session.execute(select(Company.id, key).where(
             func.lower(Company.domain).in_(raw_domains),
@@ -68,7 +62,6 @@ def canonical_company_map(session: Session, company_ids: list[int]) -> dict[int,
 
 
 def canonical_company_ids(session: Session, company_ids: list[int]) -> list[int]:
-    """Collapse multiple mapped offices that share one employer website."""
     company_map = canonical_company_map(session, company_ids)
     return list(dict.fromkeys(company_map.values()))
 

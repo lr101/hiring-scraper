@@ -1,4 +1,3 @@
-"""Bound repeated Unicode work during large vacancy scope scans."""
 import cProfile
 import pstats
 import unittest
@@ -14,8 +13,6 @@ class LocationTextPerformanceTests(unittest.TestCase):
                 self.assertEqual(location_text_countries('Karlsruhe, Germany'), {'DE'})
                 self.assertTrue(location_text_matches('Muenchen, DE', 'München'))
                 self.assertFalse(location_text_matches('Frankfurt an der Oder', 'Frankfurt'))
-        # Unicode normalization is real work in the hot path. Allow ample cold
-        # setup, but not tens of thousands of repeated static alias conversions.
         normalization_calls = sum(stats[1] for key, stats in pstats.Stats(profiler).stats.items()
                                   if 'unicodedata.normalize' in key[2])
         self.assertLess(normalization_calls, 2000)

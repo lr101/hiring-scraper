@@ -36,7 +36,6 @@ async function waitForImages(container: HTMLElement): Promise<void> {
           await img.decode()
           return
         } catch {
-          // Fall through to event wait / resolve even on broken image so print does not hang.
         }
       }
       await new Promise<void>((resolve) => {

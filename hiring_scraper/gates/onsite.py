@@ -1,4 +1,3 @@
-"""Explicit on-site attendance and residency location gate for v2."""
 from __future__ import annotations
 
 import re
@@ -119,11 +118,9 @@ def _explicit_onsite_from_sentences(sentences: Sequence[tuple[str, str]]) -> str
 
 
 def explicit_onsite_evidence(text: str) -> str | None:
-    """Return explicit mandatory on-site attendance evidence from posting text, if any."""
     if not text or not isinstance(text, str):
         return None
     return _explicit_onsite_from_sentences(list(scoped_sentences(structured_text(text))))
-
 
 
 def _evaluate_location(
@@ -188,7 +185,6 @@ def _evaluate_location(
             'profile_quote': str(preferences.get('willing_to_work_onsite')),
         })
 
-    # Residence restriction check (flag only, never hard fail).
     found_residence = False
     for source, _, sentences in parsed_texts:
         if found_residence:

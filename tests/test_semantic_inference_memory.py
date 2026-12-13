@@ -1,4 +1,3 @@
-"""Embedding requests must fit a small native-memory budget under backfill load."""
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import threading
@@ -15,7 +14,6 @@ from hiring_scraper.app.semantic_search_worker import LocalE5
 
 
 class MemoryBudgetSession:
-    """Stand in for native inference without allocating transformer attention tensors."""
     def __init__(self):
         self.active = threading.Lock()
 

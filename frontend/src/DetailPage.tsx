@@ -90,7 +90,6 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
         if (cancelled) return
         setRecord(payload)
         setLoading(false)
-        // Fire optional view tracking after rendering so public details never wait on a write.
         if (kind === 'job' && profileId && !payload.application) {
           void trackJobInteraction(API_BASE_URL, Number(profileId), id, payload.application, 'view')
             .then(application => {

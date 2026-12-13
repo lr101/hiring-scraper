@@ -1,4 +1,3 @@
-"""Build the deterministic evidence pack (evidence id -> text) from base CV and profile."""
 from __future__ import annotations
 
 import re
@@ -11,7 +10,6 @@ from hiring_scraper.documents.text import unit_full_text
 
 
 def skill_slug(name: str) -> str:
-    """Return a stable lowercase slug for a skill name."""
     cleaned = name.strip()
     special = {
         'c++': 'cpp',
@@ -95,14 +93,12 @@ def _format_skill_text(skill: str, evidence_entry: Any) -> str:
 
 
 def entry_bullets(entry: Entry) -> Iterator[tuple[str, Unit]]:
-    """Yield evidence IDs and their visible base bullets in source order."""
     visible = (unit for unit in entry.units if not unit.hidden and unit_full_text(unit))
     for index, unit in enumerate(visible, 1):
         yield f'cv:{entry.id}:b{index}', unit
 
 
 def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None) -> dict[str, str]:
-    """Build the evidence dictionary ``{evidence_id: text}`` from ``base_cv`` and ``profile``."""
     evidence: dict[str, str] = {}
     prof: Mapping[str, Any] = profile or {}
     localized: Mapping[str, Any] = {}
@@ -112,7 +108,6 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
         if isinstance(lang_block, Mapping):
             localized = lang_block
 
-    # 1. Base CV units
     if not base_cv.headline.hidden:
         headline_text = unit_full_text(base_cv.headline)
         if headline_text:
@@ -157,7 +152,6 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
                 u_idx += 1
                 evidence[f'cv:{section.id}:u{u_idx}'] = text
 
-    # 2. Profile skills (top-level + localized + skill_evidence)
     skill_evidence: dict[str, Any] = {}
     for src in (prof.get('skill_evidence'), localized.get('skill_evidence')):
         if isinstance(src, Mapping):
@@ -181,7 +175,6 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
         if key not in evidence or len(text) > len(evidence[key]):
             evidence[key] = text
 
-    # 3. Career evidence lines from application_personalization.career_evidence
     personalization = prof.get('application_personalization')
     loc_personalization = localized.get('application_personalization')
     career_evidence_raw = ''
@@ -198,7 +191,6 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
                 ev_idx += 1
                 evidence[f'evidence:{ev_idx}'] = line
 
-    # 4. Structured profile:<field> entries
     summary = str(localized.get('summary') or prof.get('summary') or '').strip()
     if summary:
         evidence['profile:summary'] = summary
@@ -225,7 +217,6 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
     if exp_years:
         evidence['profile:experience_years'] = exp_years
 
-    # Optional structured application preference facts if explicitly saved
     app_details = prof.get('application_details')
     if isinstance(app_details, Mapping):
         additional_info = str(app_details.get('additional_information') or '').strip()

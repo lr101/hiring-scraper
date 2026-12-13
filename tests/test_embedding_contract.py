@@ -1,4 +1,3 @@
-"""Matching requests must satisfy the semantic worker's batch input contract."""
 import io
 import json
 import unittest
@@ -22,8 +21,6 @@ class EmbeddingContractTests(unittest.TestCase):
         return io.BytesIO(json.dumps(payload).encode())
 
     def test_matching_requests_preserve_profile_context_within_batch_limit(self):
-        # Profile queries contain up to 1,800 characters. The old 900-character
-        # endpoint limit rejected the whole batch before inference could run.
         texts = ['ü' * size for size in (900, 901, 1800, 2400, 2401, 5000)] + ['   ']
         with patch.object(service, '_embedder', LengthEmbedder()), \
                 patch.object(client, 'urlopen', side_effect=self.dispatch):

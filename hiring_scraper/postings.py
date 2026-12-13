@@ -1,10 +1,3 @@
-"""Source-independent rules for combining parsed posting rows before they are saved.
-
-Every adapter returns rows keyed by ``id`` and the workers upsert by that id. Two
-rows with one id are one posting read twice (structured data plus page HTML, a
-card plus its detail page, a self-link). Saving them in turn would let whichever
-came last overwrite the other, so they are merged field by field instead.
-"""
 from __future__ import annotations
 
 _STRUCTURED_METHODS = frozenset({"schema_org_jobposting", "schema_org_microdata"})
@@ -25,13 +18,11 @@ def _location_quality(locations) -> tuple[int, int]:
 
 
 def _rank(row: dict) -> tuple[int, int]:
-    """Structured source data first, then the row that says the most."""
     filled = sum(1 for value in row.values() if value not in _EMPTY)
     return (1 if _method(row) in _STRUCTURED_METHODS else 0, filled)
 
 
 def merge_posting_rows(rows: list[dict]) -> dict:
-    """One row from several readings of the same posting."""
     ordered = sorted(rows, key=_rank, reverse=True)
     merged = dict(ordered[0])
     metadata = dict(merged.get("raw_metadata") or {})
@@ -50,7 +41,6 @@ def merge_posting_rows(rows: list[dict]) -> dict:
         labels = [item.get("label") for item in best_locations if isinstance(item, dict) and item.get("label")]
         if labels:
             merged["location"] = "; ".join(labels)
-    # Prefer the structured description; otherwise keep the fullest reading.
     if _method(ordered[0]) not in _STRUCTURED_METHODS or not ordered[0].get("description"):
         descriptions = [row.get("description") for row in ordered if isinstance(row.get("description"), str)]
         if descriptions:
@@ -61,7 +51,6 @@ def merge_posting_rows(rows: list[dict]) -> dict:
 
 
 def merge_duplicate_postings(rows: list[dict]) -> list[dict]:
-    """Collapse rows sharing an id, keeping first-seen order; rows without an id pass through."""
     groups: dict[str, list[dict]] = {}
     order: list[tuple[str, object]] = []
     for row in rows:

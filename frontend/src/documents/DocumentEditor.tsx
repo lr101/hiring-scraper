@@ -47,10 +47,8 @@ export interface DocumentEditorProps<T extends ApplicationDocument = Application
   photoUrl?: string | null
   onDownloadPdf?: () => void
   downloadDisabled?: boolean
-  /** Called with the unit and the instruction typed into the prompt that opens at the unit. */
   onImproveUnit?: (unitId: string, instruction: string) => void
   improveDisabled?: boolean
-  /** A pending AI rewrite of one unit, shown next to that unit. */
   suggestion?: UnitSuggestion | null
   onApplyFinding?: (finding: Finding) => void
   onDismissFinding?: (finding: Finding) => void
@@ -185,10 +183,6 @@ interface UnitPopoverProps {
   children: ReactNode
 }
 
-/**
- * Findings and AI prompts for one unit. On wide screens they open next to the unit; on a
- * phone the sheet is scaled down to fit, so they open as a readable bottom sheet instead.
- */
 function UnitPopover({ narrow, label, title, className = '', onClose, children }: UnitPopoverProps) {
   if (!narrow) {
     return <div className={`doc-editor-finding-popover ${className}`} role="dialog" aria-label={label}>{children}</div>
@@ -415,7 +409,6 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   const [reviewId, setReviewId] = useState<string | null>(null)
   const reviewButton = useRef<HTMLButtonElement>(null)
   const [openFindingUnitId, setOpenFindingUnitId] = useState<string | null>(null)
-  // The unit being edited shows its tools; touch screens have no reliable hover for this.
   const [activeUnitId, setActiveUnitId] = useState<string | null>(null)
   const [metrics, setMetrics] = useState<PageMetrics>(() => ({
     pageCount: 1,
@@ -437,7 +430,6 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   valueRef.current = value
   historyRef.current = history
 
-  // Synchronize external document replacements (e.g. switching version or server refresh).
   useEffect(() => {
     if (value !== historyRef.current.present) {
       lastTextEditRef.current = null
@@ -534,7 +526,6 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     [commitDocument],
   )
 
-  // Apply queued focus move after split or empty-bullet removal.
   useEffect(() => {
     const pending = pendingFocusRef.current
     if (!pending) return
@@ -559,7 +550,6 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     return () => document.removeEventListener('pointerdown', handlePointerDown)
   }, [activeUnitId])
 
-  // Close open finding popover on Escape or outside click.
   useEffect(() => {
     if (!openFindingUnitId) return
     const handlePointerDown = (event: PointerEvent) => {
@@ -653,7 +643,6 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     }
   }
 
-  // Measure DOM height to calculate page count, overflow status, and page break guides.
   const measurePages = useCallback(() => {
     const pageEl = pageRef.current
     const contentEl = contentRef.current
@@ -661,7 +650,6 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
 
     const pageWidthMm = value.page === 'letter' ? 215.9 : 210
     const pageHeightMm = value.page === 'letter' ? 279.4 : 297
-    // Layout width ignores the fit-to-screen transform, matching scrollHeight below.
     const measuredWidth = pageEl.offsetWidth
     const pxPerMm = measuredWidth > 0 ? measuredWidth / pageWidthMm : DEFAULT_PX_PER_MM
     const printableHeightPx = (pageHeightMm - PAGE_VERTICAL_MARGIN_MM * 2) * pxPerMm
@@ -705,8 +693,6 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     return () => observer.disconnect()
   }, [measurePages, value, showHidden])
 
-  // Keep the sheet at its true paper width so text wraps exactly as in the PDF,
-  // and scale it down as a whole when the screen is narrower than the page.
   const fitSheet = useCallback(() => {
     const stageEl = stageRef.current
     const pageEl = pageRef.current

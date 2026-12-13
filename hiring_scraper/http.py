@@ -1,4 +1,3 @@
-"""Bounded HTTP capture with per-origin pacing and bot-challenge detection."""
 import hashlib
 import ipaddress
 import json
@@ -18,7 +17,6 @@ UA = 'HiringDiscoveryResearch/0.2 (career discovery feasibility study)'
 
 
 class NoRedirect(HTTPRedirectHandler):
-    """Keep homepage search callers from following redirects implicitly."""
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
@@ -32,7 +30,6 @@ _CAPTURED_RESPONSE_HEADERS = {
 
 
 def _resolve_public_addresses(host: str, port: int) -> list[tuple[int, int, int, tuple, str]]:
-    """Resolve once, reject mixed/private answers, and retain numeric socket targets."""
     if '%' in host:
         raise ValueError('Scoped IP destinations are not accepted')
     try:
@@ -63,7 +60,6 @@ def _resolve_public_addresses(host: str, port: int) -> list[tuple[int, int, int,
 
 def _connect_public(addresses: list[tuple[int, int, int, tuple, str]], timeout: float,
                     source_address=None) -> socket.socket:
-    """Connect to an already validated numeric address without resolving its name again."""
     failures = []
     for family, socktype, proto, sockaddr, expected_ip in addresses:
         connection = socket.socket(family, socktype, proto)
@@ -108,12 +104,6 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class OriginPacer:
-    """Pace requests per origin without making unrelated origins wait on each other.
-
-    A long-running crawler visits hundreds of thousands of origins. Entries
-    whose pacing window and Retry-After backoff have both passed are pruned,
-    so memory follows the origins in use rather than every origin ever seen.
-    """
     PRUNE_EVERY = 1024
     PRUNE_IDLE_SECONDS = 600.0
 
@@ -125,7 +115,6 @@ class OriginPacer:
         self._since_prune = 0
 
     def _prune(self, now: float) -> None:
-        """Drop idle origins; caller holds ``_locks_guard``."""
         for origin in [origin for origin, until in self._backoff.items() if until <= now]:
             del self._backoff[origin]
         for origin, lock in list(self._origin_locks.items()):
@@ -148,7 +137,6 @@ class OriginPacer:
                 current = self._origin_locks.get(origin) is origin_lock
             if current:
                 break
-            # Pruned between lookup and acquire: pace on the registered lock.
             origin_lock.release()
         try:
             remaining = self.backoff_remaining(origin)
@@ -193,7 +181,6 @@ class OriginPacer:
 
 
 class RequestBudget:
-    """Thread-safe cap on live HTTP requests shared by a bounded crawl run."""
     def __init__(self, limit: int):
         self.limit = limit
         self.used = 0
@@ -221,7 +208,6 @@ class Client:
         self.offline_only = offline_only
         self.cache, self.last, self.records = {}, {}, []
         self.used = set()
-        # Bodies fetched in this session, oldest first, for MAX_CACHE_BYTES.
         self._fetched: dict[str, int] = {}
         self._fetched_bytes = 0
         if cache_from:
@@ -233,10 +219,6 @@ class Client:
                 self.cache[record['url']] = ({**record,'reused_from':str(path)},body)
 
     DEFAULT_MAX_BODY_BYTES = 3_000_000
-    # A crawl re-reads only a few recent pages (the homepage after its HTTPS
-    # probe, a page the browser renders). Older bodies are dropped once the
-    # fetched ones exceed this, instead of holding up to 48 x 3 MB per crawl
-    # thread; a dropped URL is fetched again if it is ever requested.
     MAX_CACHE_BYTES = 8_000_000
     FEED_MAX_BODY_BYTES = 15_000_000
 
@@ -324,7 +306,7 @@ class Client:
         except (OSError, ValueError, http.client.HTTPException) as error:
             record.update(state='network_error', error=str(error))
         if record.get('state') == 'body_too_large':
-            body = b''  # never read; keep neither the truncated bytes nor their copies
+            body = b''
         record.update(elapsed_seconds=round(time.monotonic()-start,3), sha256=hashlib.sha256(body).hexdigest())
         key = hashlib.sha256(url.encode()).hexdigest()[:20]
         record['capture'] = key
@@ -362,7 +344,6 @@ class Client:
         return {'url':url,'state':'redirect_limit','redirect_chain':chain},b''
 
     def get_feed(self, url, conditional_headers=None):
-        """Only documented, public, read-only ATS endpoints (not website indexing)."""
         p = urlsplit(url)
         host = p.hostname or ''
         token = r'[A-Za-z0-9][A-Za-z0-9_.-]*'

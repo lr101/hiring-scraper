@@ -69,7 +69,6 @@ def cli_generate(model: str, workspace: Path) -> Generate:
                 command += ['-c', f'features.{feature}=false']
             command.append('-')
             try:
-                # CLI output can contain application text. Capture it in memory and report fixed codes.
                 environment = codex_runtime._environment(state, cwd)
                 environment['TMPDIR'] = str(cwd)
                 result = subprocess.run(command, input=prompt, encoding='utf-8', errors='replace',

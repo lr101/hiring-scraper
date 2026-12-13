@@ -1,4 +1,3 @@
-"""Cheap pre-rank signals and prompt trimming that decide what the LLM reads (no database)."""
 import unittest
 
 from hiring_scraper.app.analysis_gate import TITLE_BOOST, prerank_score, title_role_fit, title_roles
@@ -23,7 +22,7 @@ class TitleRoleFitTests(unittest.TestCase):
 
     def test_desired_secondary_and_past_titles_lift_by_source(self):
         self.assertEqual(self.fit('Senior Product Owner (m/w/d)'), 1.0)
-        self.assertEqual(self.fit('Production Project Manager'), 1.0)  # localized desired role
+        self.assertEqual(self.fit('Production Project Manager'), 1.0)
         self.assertEqual(self.fit('Business Analyst Payments'), 0.85)
         self.assertEqual(self.fit('Data Analyst'), 0.7)
         self.assertGreater(self.fit('Senior Product Owner'), self.fit('Business Analyst'))
@@ -41,8 +40,8 @@ class TitleRoleFitTests(unittest.TestCase):
         self.assertEqual(title_role_fit('Product Manager (m/w/d)', roles), 1.0)
         self.assertEqual(title_role_fit('Anforderungsmanagerin', roles), 1.0)
         self.assertEqual(title_role_fit('Technical Project Manager – Packaging', roles), 1.0)
-        self.assertEqual(title_role_fit('Produktionsmitarbeiter', roles), 0.0)  # "produktion" is not "produkt"
-        self.assertEqual(title_role_fit('Technischer Produktdesigner', roles), 0.25)  # one of two words
+        self.assertEqual(title_role_fit('Produktionsmitarbeiter', roles), 0.0)
+        self.assertEqual(title_role_fit('Technischer Produktdesigner', roles), 0.25)
 
     def test_german_tab_roles_reach_matching_but_other_translations_do_not(self):
         profile = UserProfile(preferences={
@@ -91,12 +90,9 @@ class QueuePriorityAndLifecycleTests(unittest.TestCase):
 
         factory = self._sqlite_session_factory()
         with factory.begin() as session:
-            # Active intent statuses should match.
             session.add(JobApplication(profile_id=1, job_id=101, status='open', auto_created=False))
             session.add(JobApplication(profile_id=1, job_id=102, status='waiting_for_reply', auto_created=False))
-            # Auto-created 'new' should NOT count as user intent.
             session.add(JobApplication(profile_id=1, job_id=103, status='new', auto_created=True))
-            # Dismissed / terminal statuses must NOT count as user intent.
             for offset, status in enumerate(DISMISSED_APPLICATION_STATUSES, start=104):
                 session.add(JobApplication(profile_id=1, job_id=offset, status=status, auto_created=False))
 
@@ -135,7 +131,6 @@ class QueuePriorityAndLifecycleTests(unittest.TestCase):
             ])
         with factory.begin() as session:
             close_job_applications(session, [50], t_close)
-        # User manually changes profile 5 after closure; reopen must respect the manual edit.
         with factory.begin() as session:
             manual = session.scalar(select(JobApplication).where(JobApplication.profile_id == 5))
             manual.status = 'not_interested'
@@ -147,9 +142,7 @@ class QueuePriorityAndLifecycleTests(unittest.TestCase):
             self.assertEqual((by_profile[1].status, by_profile[1].previous_status), ('open', None))
             self.assertEqual((by_profile[2].status, by_profile[2].previous_status), ('waiting_for_reply', None))
             self.assertEqual(by_profile[3].status, 'accepted')
-            # Pre-existing manual rejection had updated_at == t0 != t_close so it stays rejected.
             self.assertEqual(by_profile[4].status, 'rejected')
-            # User manual override after closure stays not_interested.
             self.assertEqual(by_profile[5].status, 'not_interested')
 
     def test_foreign_country_pattern_includes_german_country_names(self):
@@ -169,7 +162,7 @@ class PrerankRecallAndThroughputTests(unittest.TestCase):
         self.assertLessEqual(len(text), PROFILE_EMBEDDING_CHARS)
         self.assertGreater(len(text), 900)
         self.assertTrue(text.startswith('Target roles: Product Owner'))
-        for index in range(4):  # Each past role is represented, not only the first one.
+        for index in range(4):
             self.assertIn(f'Worked on field {index}', text)
         self.assertNotIn('..', text)
 
@@ -192,7 +185,7 @@ class PrerankRecallAndThroughputTests(unittest.TestCase):
             first = worker._prerank_scores(session, {1: 0.9, 2: 0.85, 3: 0.5})
             second = worker._prerank_scores(session, {1: 0.9, 2: 0.85, 3: 0.5})
         self.assertEqual(first, second)
-        self.assertEqual(parsed.call_count, 1)  # The profile is parsed once, not per batch or job.
+        self.assertEqual(parsed.call_count, 1)
 
         rows = [SimpleNamespace(job_id=job_id, queued_at=f't{job_id}', max_sim=sim,
                                 vector_indexed_at=f'indexed{job_id}', vector_hash=f'vector{job_id}')

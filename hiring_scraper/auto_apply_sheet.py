@@ -1,8 +1,3 @@
-"""Database-free Google Sheets import, URL/title/company normalization for auto-apply.
-
-Every column outside the six known application columns (notably ``Notes / Salary``,
-which can hold passwords) is discarded at parse time and never stored or logged.
-"""
 from __future__ import annotations
 
 import csv
@@ -100,7 +95,6 @@ def _normalize_header(value: str) -> str:
 
 def _normalize_company_segment(segment: str) -> str:
     folded = _ascii_fold(segment)
-    # Collapse intra-token dots so "r.e." -> "re" and "e.v." -> "ev".
     folded = re.sub(r'(?<=[a-z0-9])\.(?=[a-z0-9])', '', folded)
     folded = re.sub(r'\be\s+v\b', ' ', folded)
     tokens = re.findall(r'[a-z0-9]+', folded)
@@ -109,11 +103,9 @@ def _normalize_company_segment(segment: str) -> str:
 
 
 def company_keys(name: str | None) -> list[str]:
-    """Return canonical company key(s) for deduplication; multi-entity names yield several keys."""
     if not isinstance(name, str) or not name.strip():
         return []
     raw_parts: list[str] = []
-    # Extract parenthesized groups and the text outside parentheses.
     for inner in re.findall(r'\(([^()]+)\)', name):
         raw_parts.append(inner)
     outer = re.sub(r'\([^()]*\)', ' ', name)
@@ -135,7 +127,6 @@ def company_keys(name: str | None) -> list[str]:
 
 def resolve_company_name(employer_name: str | None, feed_name: str | None,
                          feed_category: str | None, metadata_name: object) -> str | None:
-    """Employer first, then an employer feed, then board metadata, then the feed."""
     if employer_name:
         return employer_name
     if feed_name and feed_category != 'job_board_source':
@@ -146,7 +137,6 @@ def resolve_company_name(employer_name: str | None, feed_name: str | None,
 
 
 def normalize_title(title: str | None) -> str:
-    """Normalize a job title for sheet-to-job matching."""
     if not isinstance(title, str) or not title.strip():
         return ''
     text = _ascii_fold(title)
@@ -156,7 +146,6 @@ def normalize_title(title: str | None) -> str:
 
 
 def canonicalize_host(host: str | None) -> str:
-    """Canonicalise a hostname: lowercase, strip trailing dot(s), IDNA-encode (IP literals preserved)."""
     if not isinstance(host, str):
         return ''
     cleaned = host.strip()
@@ -179,25 +168,14 @@ def canonicalize_host(host: str | None) -> str:
 
 @lru_cache(maxsize=1)
 def _public_suffix_list() -> PublicSuffixList:
-    """The pinned package's bundled Public Suffix List (ICANN and private sections).
-
-    It is read from the installed package only; Radius never downloads a newer list at runtime.
-    """
     return PublicSuffixList(only_icann=False)
 
 
 def public_suffix_list() -> PublicSuffixList:
-    """Shared, cached Public Suffix List instance (bundled list, no network)."""
     return _public_suffix_list()
 
 
 def registrable_domain(host: str | None) -> str:
-    """Registrable domain ("eTLD+1") of ``host`` per the Public Suffix List, including private suffixes.
-
-    ``acme.github.io`` and ``other.github.io`` are different sites, ``jobs.example.co.uk`` belongs
-    to ``example.co.uk``. A bare public suffix (``github.io``, ``co.uk``) or an IP literal returns
-    ``''``: it is not a site of its own, so it never matches anything.
-    """
     canon = canonicalize_host(host)
     if not canon or '.' not in canon:
         return ''
@@ -210,7 +188,6 @@ def registrable_domain(host: str | None) -> str:
 
 
 def normalize_url(url: str | None) -> str | None:
-    """Normalize a public http(s) URL for matching; return None for non-URLs or junk text."""
     if not isinstance(url, str):
         return None
     cleaned = url.strip()
@@ -250,7 +227,6 @@ def normalize_url(url: str | None) -> str | None:
 
 
 def is_linkedin_url(url: str | None) -> bool:
-    """LinkedIn is out of scope for v1 and always treated as manual."""
     if not isinstance(url, str) or not url.strip():
         return False
     try:
@@ -277,7 +253,6 @@ def _extract_gid(query: str, fragment: str) -> str | None:
 
 
 def sheet_csv_url(url: str) -> str:
-    """Convert a Google Sheets link on docs.google.com into its CSV export URL."""
     if not isinstance(url, str) or not url.strip():
         raise ValueError('Sheet URL is required.')
     cleaned = url.strip()
@@ -301,7 +276,6 @@ def sheet_csv_url(url: str) -> str:
     path = parts.path or ''
     gid = _extract_gid(parts.query, parts.fragment)
 
-    # Published CSV form: /spreadsheets/d/e/<pub_id>/pub?output=csv or /spreadsheets/d/<id>/pub?output=csv
     pub_match = re.fullmatch(r'/spreadsheets/d/(?:e/[A-Za-z0-9_-]+|[A-Za-z0-9_-]+)/pub', path)
     if pub_match:
         query_dict = dict(parse_qsl(parts.query, keep_blank_values=False))
@@ -313,7 +287,6 @@ def sheet_csv_url(url: str) -> str:
         params.append(('output', 'csv'))
         return urlunsplit(('https', 'docs.google.com', path, urlencode(params), ''))
 
-    # Direct export or standard view/edit URL: /spreadsheets/d/<id>(/...)
     doc_match = re.match(r'^/spreadsheets/d/([A-Za-z0-9_-]+)(?:/(.*))?$', path)
     if not doc_match or doc_match.group(1) == 'e':
         raise ValueError('Unsupported Google Sheets URL format.')
@@ -331,14 +304,12 @@ def sheet_csv_url(url: str) -> str:
 
 
 def parse_sheet_date(value: str | None) -> date | None:
-    """Parse sheet dates such as 2/oct/26, 18/sep/26, 2026-10-02, and 02.10.2026."""
     if not isinstance(value, str):
         return None
     text = value.strip()
     if not text:
         return None
 
-    # ISO: YYYY-MM-DD (or YYYY/MM/DD)
     iso = re.fullmatch(r'(\d{4})[-/](\d{1,2})[-/](\d{1,2})', text)
     if iso:
         try:
@@ -346,7 +317,6 @@ def parse_sheet_date(value: str | None) -> date | None:
         except ValueError:
             return None
 
-    # German/European dotted: dd.mm.yyyy or dd.mm.yy
     dotted = re.fullmatch(r'(\d{1,2})\.(\d{1,2})\.(\d{2,4})', text)
     if dotted:
         day, month, year = int(dotted.group(1)), int(dotted.group(2)), int(dotted.group(3))
@@ -357,7 +327,6 @@ def parse_sheet_date(value: str | None) -> date | None:
         except ValueError:
             return None
 
-    # d/mon/yy, d-mon-yy, d mon yyyy (Spanish/English/German month names)
     named = re.fullmatch(r'(\d{1,2})\s*[/\-\s.]\s*([A-Za-z\u00C0-\u017F]+)\.?\s*[/\-\s.,]\s*(\d{2,4})', text)
     if named:
         day = int(named.group(1))
@@ -376,7 +345,6 @@ def parse_sheet_date(value: str | None) -> date | None:
 
 
 def map_sheet_status(raw_status: str | None, event_date: date | None) -> str:
-    """Map spreadsheet status text and date to canonical external application states."""
     cleaned = ' '.join(_ascii_fold(raw_status or '').split())
     if not cleaned:
         return 'applied' if event_date is not None else 'planned'
@@ -407,7 +375,6 @@ def _row_key(company: str, title: str, normalized_url: str | None) -> str:
 
 
 def parse_sheet_csv(content: bytes | str) -> list[SheetRow]:
-    """Parse manual-application CSV, discarding every unrecognised column (e.g. Notes / Salary)."""
     if isinstance(content, bytes):
         text = content.decode('utf-8-sig', errors='replace')
     else:
@@ -441,7 +408,6 @@ def parse_sheet_csv(content: bytes | str) -> list[SheetRow]:
 
     by_key: dict[str, SheetRow] = {}
     for row in reader:
-        # Read ONLY the six recognised columns; Notes / Salary and extras are never touched.
         title = _clean_cell(cell(row, 'title'), max_length=500)
         company = _clean_cell(cell(row, 'company'), max_length=500)
         if not title and not company:
@@ -475,7 +441,6 @@ def parse_sheet_csv(content: bytes | str) -> list[SheetRow]:
 
 
 def fetch_sheet_csv(sheet_url: str, *, client: http.Client | None = None) -> bytes:
-    """Fetch a public Google Sheet as CSV through the SSRF-checked HTTP client."""
     export_url = sheet_csv_url(sheet_url)
     http_client = client or http.Client(
         out='.',

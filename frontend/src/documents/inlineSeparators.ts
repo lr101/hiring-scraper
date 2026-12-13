@@ -10,7 +10,6 @@ export function syncInlineSeparators(root: ParentNode | null | undefined): void 
       sep.style?.removeProperty('width')
     }
     const listRect = typeof list.getBoundingClientRect === 'function' ? list.getBoundingClientRect() : null
-    // The editor may scale the sheet to fit small screens; convert rects back to layout px.
     const scale = listRect && list.offsetWidth > 0 && listRect.width > 0 ? listRect.width / list.offsetWidth : 1
     const tolerance = LINE_TOLERANCE_PX * scale
     for (const sep of separators) {

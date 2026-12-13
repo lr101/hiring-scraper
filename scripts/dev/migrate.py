@@ -1,10 +1,3 @@
-"""Bring the database in DATABASE_URL to the production schema.
-
-Creates the ``hiring_app`` role migrations grant to if it is missing, runs
-``alembic upgrade head``, and applies the rollback-safe schema step the container
-entrypoint applies afterwards, so local, preview and test databases match a
-deployment exactly. Safe to repeat.
-"""
 from __future__ import annotations
 
 import importlib.util
@@ -17,7 +10,6 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _ensure_app_role(database_url: str) -> None:
-    """Migrations grant to ``hiring_app``; Compose creates it, a fresh dev server may not."""
     from sqlalchemy import create_engine, text
     engine = create_engine(database_url, isolation_level='AUTOCOMMIT')
     try:

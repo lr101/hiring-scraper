@@ -1,4 +1,3 @@
-"""Company domain identity for explicitly added job sources."""
 from urllib.parse import urlsplit
 
 from sqlalchemy import func, or_, select
@@ -6,7 +5,6 @@ from sqlalchemy.orm import Session
 
 from hiring_scraper.app.models import Company
 
-# Shared recruiting hosts identify a service, not the hiring company.
 _SHARED_HOSTS = {
     'greenhouse.io', 'lever.co', 'personio.de', 'personio.com', 'ashbyhq.com',
     'recruitee.com', 'smartrecruiters.com', 'myworkdayjobs.com', 'softgarden.io',
@@ -35,11 +33,6 @@ def is_hosted_job_site(url: str) -> bool:
 
 
 def find_company_by_website(session: Session, url: str) -> Company | None:
-    """Prefer the exact hostname, then a company root behind a careers subdomain.
-
-    Website URLs cover older imported companies whose domain has not been filled.
-    Host boundaries prevent acme.example from matching another-acme.example.
-    """
     if is_hosted_job_site(url):
         return None
     domain = website_domain(url)

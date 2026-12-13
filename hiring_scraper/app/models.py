@@ -1,4 +1,3 @@
-"""Relational model for PostgreSQL/PostGIS (schema changes ship as Alembic migrations)."""
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
@@ -18,7 +17,6 @@ def utcnow() -> datetime:
 
 
 def as_utc(value: datetime | None) -> datetime | None:
-    """Normalize timestamps to UTC, treating naive values as UTC."""
     if value is None:
         return None
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
@@ -33,7 +31,6 @@ class Company(Base):
     __table_args__ = (
         UniqueConstraint("source", "source_id", name="uq_company_source_record"),
         Index("ix_companies_latitude_longitude", "latitude", "longitude"),
-        # Discovery groups due companies by lower(domain); see database.RUNTIME_INDEXES.
         Index("ix_companies_lower_domain", text("lower(domain)")),
         Index("ix_companies_discovery_due", text("next_discovery_at ASC NULLS FIRST"),
               text("crawl_priority DESC"), "id", postgresql_include=["discovery_lease_until"],
@@ -242,8 +239,6 @@ class Job(Base):
     __table_args__ = (
         UniqueConstraint("feed_id", "external_id", name="uq_job_feed_external_id"),
         Index("ix_jobs_remote_active", "is_remote", "is_active"),
-        # Analysis reuse looks up identical descriptions within a feed; hashing
-        # keeps the index small and below btree's row-size limit.
         Index("ix_jobs_feed_description_md5", "feed_id", text("md5(description)"),
               postgresql_where=text("description IS NOT NULL")),
         Index("ix_jobs_active_id", "id", postgresql_where=text("is_active")),
@@ -311,9 +306,7 @@ class Job(Base):
 
     @property
     def vacancy_group_id(self) -> int | None:
-        """Persisted canonical group for this source row, when indexed."""
         return self.vacancy_group.vacancy_group_id if self.vacancy_group is not None else None
-
 
 
 class JobLocation(Base):
@@ -337,8 +330,6 @@ class JobLocation(Base):
 class JobLocationScopeDirty(Base):
     __tablename__ = "job_location_scope_dirty"
 
-    # Independent marks let concurrent writers commit without contending for
-    # the same row. There is no FK, so marking never locks the parent job.
     job_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     change_xid: Mapped[str] = mapped_column(Text, primary_key=True)
 
@@ -354,7 +345,6 @@ class LocationCache(Base):
 
 class UserProfile(Base):
     __tablename__ = "user_profiles"
-    # Radius serves one person: the unique index on a constant allows one row (0053).
     __table_args__ = (Index("uq_user_profiles_single", text("(true)"), unique=True),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -362,10 +352,7 @@ class UserProfile(Base):
     preferences: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     low_afd_vote_share_weight: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     match_index_version: Mapped[str | None] = mapped_column(String(40), nullable=True)
-    # Bumped by every declared input change (source_changes); publishers compare it.
     source_version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text("0"))
-    # Set when a presentation-only edit (threshold, unknown policy) arrives while the
-    # index is still backfilling; the worker re-evaluates New rows when it completes.
     presentation_refresh_pending: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
@@ -382,11 +369,6 @@ class UserProfile(Base):
 
     @property
     def matching_preferences(self) -> dict:
-        """Only matching inputs affect derived scores and their index version.
-
-        Career narratives contribute content signals. Drafting instructions,
-        translations and contact details do not rescan the job inventory.
-        """
         matching_fields = {
             'skills', 'desired_roles', 'secondary_roles', 'work_styles',
             'employment_types', 'seniority_levels', 'experience_years',
@@ -395,8 +377,6 @@ class UserProfile(Base):
         }
         preferences = {key: value for key, value in (self.preferences or {}).items()
                        if key in matching_fields}
-        # Roles from the German (and English) profile tab name the same targets in the other
-        # language: job titles are matched against both. Other translated text stays out.
         localized_roles = {
             language: roles for language, content in ((self.preferences or {}).get('localized_content') or {}).items()
             if isinstance(content, dict) and (roles := {
@@ -500,7 +480,6 @@ class JobApplication(Base):
 
 
 class JobVacancyIdentity(Base):
-    """Retained source identities connect copies even after Journey cleanup."""
     __tablename__ = 'job_vacancy_identities'
 
     key_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -508,7 +487,6 @@ class JobVacancyIdentity(Base):
 
 
 class JobVacancyGroup(Base):
-    """Job-to-group mapping kept separate from source rows to avoid lock cycles."""
     __tablename__ = 'job_vacancy_groups'
 
     job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True)
@@ -517,7 +495,6 @@ class JobVacancyGroup(Base):
 
 
 class JobApplicationDeduplicationArchive(Base):
-    """Original states removed by the historical Journey cleanup migration."""
     __tablename__ = 'job_application_deduplication_archive'
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -534,7 +511,6 @@ class JobApplicationDeduplicationArchive(Base):
 
 
 class AppDataMigration(Base):
-    """Completed data upgrades for stores that use additive schema startup."""
     __tablename__ = 'app_data_migrations'
 
     key: Mapped[str] = mapped_column(String(80), primary_key=True)
@@ -566,7 +542,6 @@ class ApplicationMomentumEvent(Base):
 
 
 class ProfileJobMatch(Base):
-    """Derived, rebuildable profile/job match data, separate from user tracking state."""
     __tablename__ = "profile_job_matches"
     __table_args__ = (
         Index("ix_profile_job_matches_profile_score", "profile_id", "match_score", "job_id"),
@@ -586,16 +561,13 @@ class ProfileJobMatch(Base):
 
 
 class JobAnalysis(Base):
-    """Local-LLM duties/requirements of one posting; rebuildable from the job source."""
     __tablename__ = 'job_analyses'
 
     job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True)
     version: Mapped[str] = mapped_column(String(200), nullable=False)
-    # Indexed for identical-text analysis reuse (see database.RUNTIME_INDEXES).
     source_hash: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
-    # Identity of this output (version + payload); pair evidence is valid only for the same value.
     result_hash: Mapped[str] = mapped_column(String(64), nullable=False, default='')
-    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)  # ok | stale | failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error: Mapped[str | None] = mapped_column(String(300))
@@ -604,7 +576,6 @@ class JobAnalysis(Base):
 
 
 class ProfileEvidenceUnits(Base):
-    """Citable CV lines of one profile with their local E5 vectors."""
     __tablename__ = 'profile_evidence_units'
 
     profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
@@ -616,14 +587,11 @@ class ProfileEvidenceUnits(Base):
 
 
 class MatchEvidence(Base):
-    """Reranker-checked duty/requirement evidence for one profile/job pair."""
     __tablename__ = 'match_evidence'
 
     profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
     job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True, index=True)
     version: Mapped[str] = mapped_column(String(200), nullable=False)
-    # Inputs that produced this row (JobAnalysis.result_hash and the CV units hash); either
-    # changing makes it stale (still shown until replaced).
     analysis_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     units_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False, default=dict)
@@ -631,7 +599,6 @@ class MatchEvidence(Base):
 
 
 class JobAnalysisQueue(Base):
-    """Jobs waiting for (re)analysis by the local LLM; drained by the job analysis worker."""
     __tablename__ = 'job_analysis_queue'
     __table_args__ = (
         Index('ix_job_analysis_queue_priority', 'similarity', 'job_id',
@@ -646,13 +613,11 @@ class JobAnalysisQueue(Base):
     retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     priority: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     similarity: Mapped[float | None] = mapped_column(Float, nullable=True)
-    # Plain E5 similarity before the title boost; orders the reserved exploration slots.
     raw_similarity: Mapped[float | None] = mapped_column(Float, nullable=True)
     profile_set_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class MatchEvidenceQueue(Base):
-    """Profile/job pairs whose reranker evidence must be (re)computed."""
     __tablename__ = 'match_evidence_queue'
 
     profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
@@ -663,7 +628,6 @@ class MatchEvidenceQueue(Base):
 
 
 class MatchDirtyJob(Base):
-    """Coalesced transactional invalidations; revision makes acknowledgements safe."""
     __tablename__ = "match_dirty_jobs"
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
     revision: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -671,39 +635,27 @@ class MatchDirtyJob(Base):
 
 
 class JobFilter(Base):
-    """Postings the profile filter hides (scrape_filter); absent means not filtered.
-
-    Kept beside ``jobs`` so stamping or re-checking a verdict never rewrites a wide
-    job row. A filtered posting skips analysis, evidence and match rows unless the
-    user acted on it.
-    """
     __tablename__ = "job_filters"
     __table_args__ = (
         Index("ix_job_filters_recheck", "job_id", postgresql_where=text("spec_hash = ''")),
     )
     job_id: Mapped[int] = mapped_column(ForeignKey("jobs.id", ondelete="CASCADE"), primary_key=True)
     reason: Mapped[str] = mapped_column(String(24), nullable=False)
-    # FilterSpec.hash the verdict was computed under; lets the sweep catch verdicts
-    # an ingestion committed with profile inputs that changed meanwhile.
     spec_hash: Mapped[str] = mapped_column(String(16), nullable=False)
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class ScrapeFilterProgress(Base):
-    """Keyset sweep that re-checks active postings after the filter inputs change."""
     __tablename__ = "scrape_filter_progress"
     key: Mapped[str] = mapped_column(String(16), primary_key=True)
     profiles_key: Mapped[str] = mapped_column(String(16), nullable=False)
     spec_hash: Mapped[str] = mapped_column(String(16), nullable=False)
-    # Next page starts after this id; NULL when the sweep is complete.
     cursor: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    # After a sweep completes, re-check verdicts stamped under an older spec until then.
     recheck_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
 class ProfileMatchProgress(Base):
-    """Restartable high-water scan; one committed inventory page per worker step."""
     __tablename__ = "profile_match_progress"
     profile_id: Mapped[int] = mapped_column(ForeignKey("user_profiles.id", ondelete="CASCADE"), primary_key=True)
     version: Mapped[str] = mapped_column(String(40), nullable=False)
@@ -713,14 +665,12 @@ class ProfileMatchProgress(Base):
 
 
 class JobSearchState(Base):
-    """Append-only change marker; its generated ID is a cheap search generation."""
     __tablename__ = "job_search_state"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
 
 
 class JobSearchSnapshot(Base):
-    """A materialized, ordered result set for one normalized search request."""
     __tablename__ = "job_search_snapshots"
     __table_args__ = (
         Index("ix_job_search_snapshots_criteria_created", "criteria_hash", "created_at"),
@@ -736,7 +686,6 @@ class JobSearchSnapshot(Base):
 
 
 class JobSearchRefresh(Base):
-    """Durable, debounced work queue for refreshing stale search snapshots."""
     __tablename__ = "job_search_snapshot_refreshes"
     __table_args__ = (
         Index("ix_job_search_snapshot_refresh_claim", "requested_at", "lease_until"),
@@ -748,15 +697,11 @@ class JobSearchRefresh(Base):
     lease_token: Mapped[str | None] = mapped_column(String(36))
     lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     prewarm: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
-    # Consecutive failed refreshes; drives capped exponential retry backoff.
-    # Added by database.ensure_runtime_schema, so a rollback image still starts.
     failure_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
-    # A user search is waiting on this refresh; claimed before background prewarm.
     interactive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
 
 class SemanticSearchDocument(Base):
-    """Current local-model vector for a searchable company or job record."""
     __tablename__ = "semantic_search_documents"
     __table_args__ = (
         Index("ix_semantic_search_documents_entity_revision", "entity_type", "model_revision"),
@@ -771,7 +716,6 @@ class SemanticSearchDocument(Base):
 
 
 class SemanticSearchRefresh(Base):
-    """Durable queue for asynchronous vector indexing and record updates."""
     __tablename__ = "semantic_search_refreshes"
     __table_args__ = (
         Index("ix_semantic_search_refresh_claim", "queued_at", "lease_until"),
@@ -785,21 +729,16 @@ class SemanticSearchRefresh(Base):
 
 
 class SemanticSearchIndexState(Base):
-    """Tracks when the initial vector backfill is complete for one model/type."""
     __tablename__ = "semantic_search_index_state"
 
     entity_type: Mapped[str] = mapped_column(String(16), primary_key=True)
     model_revision: Mapped[str] = mapped_column(String(128), primary_key=True)
     backfill_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
-    # Highest id the backfill scan has passed, so a restart resumes there.
-    # Added by database.ensure_runtime_schema (server default only), so a
-    # rollback image still starts and inserts that omit it keep working.
     backfill_cursor: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("0"))
 
 
 class JobSearchResult(Base):
-    """One scoped, canonical job in a materialized search candidate set."""
     __tablename__ = "job_search_results"
     __table_args__ = (
         Index("ix_job_search_results_snapshot_sort",
@@ -823,32 +762,16 @@ def _lock_job_source_rows(connection, job_ids) -> None:
     ordered_ids = sorted({int(job_id) for job_id in job_ids if job_id is not None})
     if not ordered_ids:
         return
-    # NO KEY UPDATE serializes source writers and application tracking while
-    # remaining compatible with the FK KEY SHARE locks used by match indexes.
     for start in range(0, len(ordered_ids), 500):
         connection.execute(select(Job.id).where(Job.id.in_(ordered_ids[start:start + 500]))
                             .order_by(Job.id).with_for_update(key_share=True)).all()
 
 
 class ProfileIndexChanged(RuntimeError):
-    """A publication's profile inputs changed, or are being edited; retry later."""
+    pass
 
 
 def hold_profiles(session: Session, profiles, *, wait: bool = True, exclusive: bool = False) -> dict[int, int]:
-    """Hold profiles against input edits until commit; return ``{id: source_version}``.
-
-    Editors bump ``source_version`` (see ``source_changes``), which locks the row
-    only for their own short transaction. Publishers compute without profile
-    locks, then call this after computing and before their derived writes, the
-    same profile -> derived order editors use, so the two cannot deadlock.
-
-    ``profiles`` is an iterable of ids, or ``{id: expected_version}`` captured
-    when computation started: any difference (or a deleted profile) raises
-    ``ProfileIndexChanged``. ``FOR SHARE`` lets publishers run side by side;
-    ``exclusive`` (``FOR NO KEY UPDATE``) is for one that also writes the
-    profile row. With ``wait=False`` an in-flight edit defers the publication
-    instead of queueing behind it. Both modes let foreign-key inserts through.
-    """
     expected = profiles if isinstance(profiles, dict) else None
     ids = sorted({int(profile_id) for profile_id in profiles})
     if not ids:
@@ -872,11 +795,6 @@ def hold_profiles(session: Session, profiles, *, wait: bool = True, exclusive: b
 
 
 def hold_profile_rows(session: Session, profile_ids) -> None:
-    """``FOR SHARE`` on profile rows without reading versions.
-
-    For publishers that need no version check, including historical migrations
-    that run before ``source_version`` exists.
-    """
     ids = sorted({int(profile_id) for profile_id in profile_ids})
     if ids:
         session.execute(select(UserProfile.id).where(UserProfile.id.in_(ids)).order_by(UserProfile.id)
@@ -884,7 +802,6 @@ def hold_profile_rows(session: Session, profile_ids) -> None:
 
 
 def profile_source_versions(session: Session, profile_ids) -> dict[int, int]:
-    """Read committed versions directly, bypassing the ORM identity map."""
     ids = sorted({int(profile_id) for profile_id in profile_ids})
     if not ids:
         return {}
@@ -893,12 +810,6 @@ def profile_source_versions(session: Session, profile_ids) -> dict[int, int]:
 
 
 def reserve_job_source_rows(session: Session, job_ids) -> None:
-    """Reserve a known batch of job rows, in id order, before multi-flush ingestion.
-
-    Source writers lock only job rows. Derived per-profile data is refreshed
-    through the ``match_dirty_jobs`` queue, so ingestion never waits on, or
-    holds, profile rows.
-    """
     ids = sorted({int(job_id) for job_id in job_ids if job_id is not None})
     _lock_job_source_rows(session.connection(), ids)
 
@@ -924,8 +835,6 @@ class ScanRun(Base):
 
 
 class LegacyApplicationPreparationTask(Base):
-    """Preparation records kept for binary rollback to the old worker."""
-
     __tablename__ = 'application_preparation_tasks'
 
     profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
@@ -960,12 +869,10 @@ class ApplicationPreparationTask(Base):
 
 
 class ApplicationDocument(Base):
-    """One saved version of a structured CV or letter for a (profile, job)."""
     __tablename__ = 'application_documents'
     __table_args__ = (
         CheckConstraint("kind IN ('cv', 'letter')", name='ck_application_documents_kind'),
         CheckConstraint('version > 0', name='ck_application_documents_version'),
-        # Latest-version lookups read the PK backwards; this covers per-profile cleanup.
         Index('ix_application_documents_job', 'job_id'),
         Index('ix_application_documents_ai_created_at', 'created_at', 'profile_id', 'job_id', 'kind', 'version',
               postgresql_where=text("origin = 'ai'")),
@@ -987,7 +894,6 @@ class ApplicationDocument(Base):
 
 
 class ApplicationDocumentRender(Base):
-    """A verified PDF of one document version; removed with the version it renders."""
     __tablename__ = 'application_document_renders'
     __table_args__ = (
         ForeignKeyConstraint(
@@ -1011,11 +917,6 @@ class ApplicationDocumentRender(Base):
 
 
 class ApplicationRenderTask(Base):
-    """Render lane: PDF exports queue here so they never wait behind model inference.
-
-    ``available_at`` is the next time the row may be claimed: the retry time
-    while queued, the lease expiry while running, NULL once failed.
-    """
     __tablename__ = 'application_render_tasks'
     __table_args__ = (
         ForeignKeyConstraint(
@@ -1042,7 +943,6 @@ class ApplicationRenderTask(Base):
 
 
 class JobSheetMatchKey(Base):
-    """Normalized title/URL lookup keys; company names are resolved at read time."""
     __tablename__ = 'job_sheet_match_keys'
 
     key_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -1051,14 +951,12 @@ class JobSheetMatchKey(Base):
 
 
 class JobSheetMatchDirty(Base):
-    """Durable reconciliation for writers that have not adopted the Python hook."""
     __tablename__ = 'job_sheet_match_dirty'
 
     job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True)
 
 
 class AutoApplySettings(Base):
-    """Singleton auto-apply configuration and sheet-import status."""
     __tablename__ = 'auto_apply_settings'
     __table_args__ = (
         CheckConstraint('id = 1', name='ck_auto_apply_settings_singleton'),
@@ -1106,7 +1004,6 @@ class AutoApplySettings(Base):
 
 
 class ExternalApplication(Base):
-    """Manual applications imported from the applicant's Google Sheet (notes column never stored)."""
     __tablename__ = 'external_applications'
     __table_args__ = (
         CheckConstraint("status IN ('planned', 'applied', 'interview', 'rejected', 'accepted', 'closed')",
@@ -1137,7 +1034,6 @@ class ExternalApplication(Base):
 
 
 class AutoApplication(Base):
-    """Auto-apply ledger row: one planned application and its outcome."""
     __tablename__ = 'auto_applications'
     __table_args__ = (
         CheckConstraint("channel IN ('email', 'form')", name='ck_auto_applications_channel'),
@@ -1196,7 +1092,6 @@ class AutoApplication(Base):
 
 
 class AutoApplySendReceipt(Base):
-    """Durable per-job send receipt, written before SMTP DATA. No profile key, so it outlives profile deletion."""
     __tablename__ = 'auto_apply_send_receipts'
 
     job_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
@@ -1208,7 +1103,6 @@ class AutoApplySendReceipt(Base):
 
 
 class AutoApplyNotification(Base):
-    """Message-IDs of Radius's own reminder digests; the inbox ignores exactly these."""
     __tablename__ = 'auto_apply_notifications'
 
     message_id: Mapped[str] = mapped_column(String(512), primary_key=True)
@@ -1216,7 +1110,6 @@ class AutoApplyNotification(Base):
 
 
 class AutoApplyNotifiedJob(Base):
-    """Jobs already included in a reminder digest (one reminder per job)."""
     __tablename__ = 'auto_apply_notified_jobs'
 
     job_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
@@ -1224,7 +1117,6 @@ class AutoApplyNotifiedJob(Base):
 
 
 class AutoApplyInboxState(Base):
-    """Read-only IMAP cursor per (account, folder)."""
     __tablename__ = 'auto_apply_inbox_state'
     __table_args__ = (
         CheckConstraint('last_uid >= 0', name='ck_auto_apply_inbox_state_last_uid'),
@@ -1241,7 +1133,6 @@ class AutoApplyInboxState(Base):
 
 
 class AutoApplyInboxEffect(Base):
-    """Permanent log: an automatic status change happens at most once per (account, Message-ID)."""
     __tablename__ = 'auto_apply_inbox_effects'
 
     account_id: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -1250,7 +1141,6 @@ class AutoApplyInboxEffect(Base):
 
 
 class ApplicationEmail(Base):
-    """An employer reply or bounce read from the application mailbox, with its suggested or applied effect."""
     __tablename__ = 'application_emails'
     __table_args__ = (
         CheckConstraint("kind IN ('acknowledgement', 'rejection', 'interview', 'bounce', 'other')",
@@ -1288,6 +1178,4 @@ class ApplicationEmail(Base):
     job: Mapped[Job | None] = relationship()
 
 
-# Write paths declare their changes through source_changes; importing it installs
-# the detector that reports undeclared changes for every Session.
 from hiring_scraper.app import source_changes  # noqa: E402,F401

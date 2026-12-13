@@ -1,4 +1,3 @@
-"""Render public, JavaScript-driven job pages without evading access controls."""
 from __future__ import annotations
 
 import atexit
@@ -13,7 +12,7 @@ from .challenges import is_bot_challenge
 
 
 BROWSER_REQUEST_LIMIT = 40
-BROWSER_CLIENT_REQUEST_BUDGET = BROWSER_REQUEST_LIMIT + 5  # allow the initial six-hop redirect chain
+BROWSER_CLIENT_REQUEST_BUDGET = BROWSER_REQUEST_LIMIT + 5
 _MAX_HTML_BYTES = 3_000_000
 _MAX_PAGES_PER_BROWSER = 25
 _BLOCKED_RESOURCE_TYPES = {"font", "image", "media", "websocket"}
@@ -23,10 +22,7 @@ _BLOCKED_RESOURCE_TYPES = {"font", "image", "media", "websocket"}
 # callers hand renders to it and wait. One headless shell needs about
 # 150-300 MB, so keep this small inside a 768 MB worker.
 BROWSER_SLOTS = min(4, max(1, int(os.getenv("BROWSER_RENDER_SLOTS", "1"))))
-# Close an idle browser (and its driver) so a quiet worker holds no Chromium.
 BROWSER_IDLE_SECONDS = max(1.0, float(os.getenv("BROWSER_IDLE_SECONDS", "60")))
-# Upper bound on queueing plus rendering for one page; goto, network idle and
-# each proxied request carry their own shorter timeouts.
 _RENDER_WAIT_SECONDS = 180.0
 _LAUNCH_ARGS = [
     "--disable-dev-shm-usage",
@@ -37,15 +33,10 @@ _LAUNCH_ARGS = [
     "--renderer-process-limit=2",
     "--js-flags=--max-old-space-size=256",
 ]
-# After a caller gives up waiting, the render may still be running on its
-# slot: give it this long to notice the cancel flag and stop using the
-# caller's HTTP client before the crawl continues with it.
 _CANCEL_GRACE_SECONDS = 40.0
 
 
 class _BrowserSlot:
-    """One thread that owns a Playwright driver and at most one Chromium."""
-
     def __init__(self, pool: "_BrowserPool", index: int):
         self.pool = pool
         self.session: dict | None = None
@@ -111,10 +102,9 @@ class _BrowserSlot:
                 if future.set_running_or_notify_cancel():
                     try:
                         future.set_result(function(self, *args))
-                    except BaseException as error:  # noqa: BLE001 - reported to the waiting crawl
+                    except BaseException as error:
                         self.reset()
                         future.set_exception(error)
-                # Drop the finished crawl's client and result before idling.
                 function = args = future = None
         finally:
             self.reset()
@@ -136,8 +126,6 @@ class _BrowserPool:
         with self.lock:
             if self.closed:
                 raise RuntimeError("The browser pool is shut down.")
-            # Start slots lazily: a worker that never renders never starts
-            # Chromium, and a second slot starts only when the first is busy.
             if len(self.workers) < self.slots and self.tasks.qsize() >= self.idle:
                 self.workers.append(_BrowserSlot(self, len(self.workers)))
             self.tasks.put((function, args, future))
@@ -168,8 +156,6 @@ _DRAINING: list[_BrowserPool] = []
 def _pool() -> _BrowserPool:
     global _POOL
     with _POOL_LOCK:
-        # A closed pool whose slot is still finishing a render keeps its
-        # Chromium; do not start another one beside it.
         _DRAINING[:] = [pool for pool in _DRAINING if pool.alive()]
         if _DRAINING:
             raise RuntimeError("The headless browser is shutting down.")
@@ -179,7 +165,6 @@ def _pool() -> _BrowserPool:
 
 
 def close_browser_pool(timeout: float = 10.0) -> None:
-    """Close every cached headless Chromium session (shutdown and tests)."""
     global _POOL
     with _POOL_LOCK:
         pool, _POOL = _POOL, None
@@ -194,13 +179,6 @@ atexit.register(close_browser_pool)
 
 
 def render_public_page(client, url: str, *, request_limit: int = BROWSER_REQUEST_LIMIT) -> tuple[dict, bytes]:
-    """Fetch HTML, then render it with a bounded headless browser.
-
-    The plain HTTP request is intentional: a 401/403, challenge, or rate limit is
-    returned as-is and never followed by a browser attempt. All browser network
-    requests are fetched by the client's address-pinned public HTTP transport,
-    then supplied to Chromium through Playwright's route handler.
-    """
     request_limit = max(1, min(BROWSER_REQUEST_LIMIT, int(request_limit)))
     metadata, initial_body = client.get(url)
     if metadata.get("state") == "bot_challenge":
@@ -225,9 +203,6 @@ def render_public_page(client, url: str, *, request_limit: int = BROWSER_REQUEST
                                 request_limit, cancelled)
         return future.result(timeout=_RENDER_WAIT_SECONDS)
     except FutureTimeout:
-        # Queued: drop it. Running: its route handler aborts every further
-        # request instead of calling the client, and navigation timeouts end
-        # it soon after; wait for that so the crawl owns its client again.
         cancelled.set()
         if not future.cancel():
             try:
@@ -244,7 +219,6 @@ def render_public_page(client, url: str, *, request_limit: int = BROWSER_REQUEST
 
 def _render_in_slot(slot: _BrowserSlot, sync_playwright, client, final_url: str, metadata: dict,
                     request_limit: int, cancelled: threading.Event | None = None) -> tuple[dict, bytes]:
-    """Render on a browser slot's own thread; Playwright objects never leave it."""
     parsed_final = urlsplit(final_url)
     request_count = 0
     request_error = None
@@ -340,7 +314,6 @@ def _render_in_slot(slot: _BrowserSlot, sync_playwright, client, final_url: str,
         if request_error:
             return {**metadata, "state": "browser_error", "status": status,
                     "error": request_error}, b""
-        # Let client-side job-board widgets finish their first data load.
         try:
             page.wait_for_load_state("networkidle", timeout=4_000)
             body = page.content().encode("utf-8")

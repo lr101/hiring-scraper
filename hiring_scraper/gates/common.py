@@ -1,4 +1,3 @@
-"""Shared text-parsing, parenthetical masking, and non-requirement helpers for v2 gates."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -15,7 +14,6 @@ _PAREN_RE = re.compile(r'\([^()]*\)')
 
 
 def mask_parens(text: str) -> tuple[str, dict[str, str]]:
-    """Replace flat parenthetical spans with private-use placeholders."""
     protected: dict[str, str] = {}
     working = text
     for idx, m in reversed(list(enumerate(_PAREN_RE.finditer(working)))):
@@ -26,12 +24,10 @@ def mask_parens(text: str) -> tuple[str, dict[str, str]]:
 
 
 def unmask_parens(text: str, protected: dict[str, str]) -> str:
-    """Restore placeholders produced by ``mask_parens``."""
     for marker, orig in protected.items():
         text = text.replace(marker, orig)
     return text
 
-# Expanded non-requirement detector (company boasts, employer offers, client language).
 NON_REQUIREMENT_V2 = re.compile(
     r'(?:^|[.;:!?\n]\s*)(?:(?:about|über)\s+)?'
     r'(?:our\s+(?:company|team|teams|firm|organi[sz]ation)\s+'
@@ -71,7 +67,6 @@ _HIRING_TEAM_LEAD = re.compile(
 
 
 def _is_other_actor_subject(text: str) -> bool:
-    """Return True when ``text`` starts with a third-party/other-staff subject rather than the vacancy/applicant."""
     stripped = (text or '').strip()
     if not stripped or _HIRING_TEAM_LEAD.search(stripped):
         return False
@@ -79,14 +74,12 @@ def _is_other_actor_subject(text: str) -> bool:
 
 
 def job_requirement_texts(job: dict) -> tuple:
-    """The content and source scopes that determine the parsed posting cache key."""
     raw = job.get('raw_metadata') or {}
     detail_req = raw.get('detail_requirements') or {}
 
     description = str(job.get('description') or '')
     texts: list[tuple[str, str, bool]] = [('description', description, False)]
 
-    # Include structured metadata fields (qualifications, skills, languages, visa/auth, etc.).
     for prefix, container in (('structured', raw), ('detail', detail_req)):
         if not isinstance(container, dict):
             continue
@@ -102,7 +95,6 @@ def job_requirement_texts(job: dict) -> tuple:
             if val:
                 for src, txt in structured_requirement_texts({field: val}, prefix):
                     texts.append((src, str(txt), False))
-        # Explicit language lists in structured metadata are requirements-scoped.
         langs_meta = container.get('languages')
         if langs_meta:
             for src, txt in structured_requirement_texts({'languages': langs_meta}, prefix):

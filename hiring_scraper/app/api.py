@@ -1,4 +1,3 @@
-"""HTTP API for nearby companies, job discovery, and profile matching."""
 from __future__ import annotations
 
 import hashlib
@@ -24,7 +23,7 @@ from hiring_scraper.app.application_generation import router as application_gene
 from hiring_scraper.app.apply_sessions import router as apply_sessions_router
 from hiring_scraper.app.auto_apply_api import router as auto_apply_router
 from hiring_scraper.app.focus import router as focus_router
-from hiring_scraper.app.journey import (  # noqa: F401 - re-exported for existing callers
+from hiring_scraper.app.journey import (  # noqa: F401
     APPLICATION_WEEKLY_GOAL, ApplicationRequest, _application_momentum_json, get_application_momentum,
     list_applications, list_job_applications, router as journey_router, set_job_application,
 )
@@ -80,7 +79,6 @@ _QUERY_EMBEDDING_LOCK = threading.Lock()
 
 
 def _query_embedding(query: str) -> list[float] | None:
-    """Request a normalized query vector from the resident local ONNX worker."""
     normalized = " ".join(query.split())
     with _QUERY_EMBEDDING_LOCK:
         cached = _QUERY_EMBEDDINGS.get(normalized.casefold())
@@ -117,8 +115,6 @@ def _semantic_index_ready(session: Session, entity_type: str) -> bool:
 def _search_query_embedding(session: Session, query: str | None, entity_type: str) -> list[float] | None:
     if not query or not _semantic_index_ready(session, entity_type):
         return None
-    # These read endpoints must return their connection before local HTTP I/O.
-    # A burst of embedding requests otherwise exhausts the database pool.
     session.rollback()
     return _query_embedding(query)
 
@@ -222,7 +218,6 @@ def _managed_page_url(value: str | None, label: str = "Job page") -> str:
 
 
 def _managed_company_domain(value: str | None) -> str | None:
-    """Normalize and validate a manually entered public company hostname."""
     if value is None or not value.strip():
         return None
     candidate = value.strip().rstrip(".")
@@ -246,7 +241,6 @@ def _managed_company_domain(value: str | None) -> str | None:
         if address is not None and not address.is_global:
             raise ValueError("Private and reserved addresses are not accepted")
         if address is None:
-            # Reuse the public host checks applied to manually managed source URLs.
             _managed_page_url(f"https://{ascii_host}", "Company domain")
         return ascii_host
     except (UnicodeError, ValueError) as error:
@@ -255,7 +249,6 @@ def _managed_company_domain(value: str | None) -> str | None:
 
 def _managed_feed_source(url: str, provider: str,
                          source_config: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Resolve a manually entered career page to its bounded provider feed."""
     source_config = source_config or {}
     if provider == "auto":
         from hiring_scraper.ats import identify
@@ -291,7 +284,6 @@ def _managed_feed_source(url: str, provider: str,
 
 def _schedule_managed_arbeitsagentur_feed(session: Session, feed: JobFeed,
                                           now: datetime) -> None:
-    """Attach active and saved search geographies to a managed BA adapter."""
     if not feed.enabled:
         feed.next_scan_at = None
         return
@@ -322,13 +314,10 @@ def _schedule_managed_arbeitsagentur_feed(session: Session, feed: JobFeed,
 
 def _managed_feed_config(session: Session, request: Any, provider: str,
                          previous: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Resolve an optional local filter for page feeds and BA role terms."""
     previous = previous if isinstance(previous, dict) else {}
     supplied = getattr(request, "model_fields_set", set())
     config = dict(previous)
     if provider == "arbeitsagentur":
-        # The BA adapter inherits each scheduled discovery job's area. Its
-        # former free-text filter is intentionally discarded on edits.
         config.pop("location_filter", None)
         config["managed_adapter"] = True
     else:
@@ -408,7 +397,6 @@ def _is_managed_arbeitsagentur_feed(feed: JobFeed) -> bool:
 
 
 def _nominatim_results(query: str) -> list[dict[str, Any]]:
-    """Resolve one submitted location query; this is deliberately not autocomplete."""
     global _LAST_NOMINATIM_REQUEST
     params = urlencode({"q": query, "format": "jsonv2", "addressdetails": 1,
                         "limit": 5, "countrycodes": "de", "accept-language": "de"})
@@ -465,8 +453,6 @@ def _with_city_election_results(results: list[dict[str, Any]]) -> list[dict[str,
         enriched.append({**item, "city_election_result": municipality_vote_result(
             city_label or item.get("label"), item.get("country_code"))})
     return enriched
-
-
 
 
 def _company_json(company: Company, distance_m: float, active_job_count: int | None = None) -> dict[str, Any]:
@@ -556,7 +542,6 @@ def _canonical_country(country: str | None) -> str | None:
 
 
 def _lock_germany_inventory(session: Session) -> None:
-    """Serialize Germany inventory create requests before checking for a live job."""
     session.execute(text("SELECT pg_advisory_xact_lock(1547632348, 1)"))
 
 
@@ -664,9 +649,6 @@ def create_configured_location(request: ConfiguredLocationCreate,
     session.add(location)
     session.flush()
     if search_scope == "country" and active_country_job is not None:
-        # The saved location may have been removed while its inventory kept
-        # running, or a manual country scan may have started first. Reuse that
-        # global inventory and attach its status to the newly saved entry.
         active_country_job.configured_location_id = location.id
         first_job = active_country_job
     else:
@@ -1007,8 +989,6 @@ def cancel_discovery_job(discovery_job_id: int,
         job.progress_message = "Search cancelled"
         job.progress_updated_at = now
     session.commit()
-    # Release the parent lock before touching task rows. Workers claim a task row
-    # before locking its parent job, so this order avoids a lock cycle.
     session.execute(update(DiscoveryJobCompany).where(
         DiscoveryJobCompany.discovery_job_id == job.id,
         DiscoveryJobCompany.status == "queued",
@@ -1075,7 +1055,6 @@ def list_companies(latitude: float = Query(49.0068705, ge=-90, le=90),
     normalized_query = " ".join(query.split()) if query else None
     vector = _search_query_embedding(session, normalized_query, 'company')
     if normalized_query and vector is None:
-        # Stay responsive while the local model is loading or unavailable.
         filters.append(Company.name.ilike(f"%{normalized_query}%"))
     if discovery == 'domain':
         filters.append(Company.domain.is_not(None))
@@ -1172,7 +1151,6 @@ def list_companies(latitude: float = Query(49.0068705, ge=-90, le=90),
             "location": {"latitude": latitude, "longitude": longitude, "radius_km": radius_km}}
 
 
-
 def _resolved_search_area(profile, latitude, longitude, radius_km, place, country_code):
     area = (profile.preferences.get('search_area') or {}) if profile else {}
     explicit = any(isinstance(value, (int, float)) for value in (latitude, longitude, radius_km)) or isinstance(place, str) or isinstance(country_code, str)
@@ -1224,14 +1202,9 @@ def list_jobs(latitude: float | None = Query(None, ge=-90, le=90),
     if profile_id is None and selected_ids:
         profile_id = selected_ids[0]
     tracking_profile = require_profile(profile_id, session) if profile_id is not None else None
-    # Search context uses one profile only for its saved location and application
-    # tracking. Browse retrieval and ranking never need the profile match index.
     if job_status is not None and tracking_profile is None:
         raise HTTPException(status_code=422, detail='Select a profile before filtering by application status')
     profile = tracking_profile
-    # A state/country selector is its own saved search area. Keep a selected
-    # profile for application tracking, but do not let its radius replace that
-    # configured scope (or prevent its profileless snapshot from being reused).
     area_profile = None if state or employer_country else profile
     resolved = _resolved_search_area(area_profile, latitude, longitude, radius_km, place, country_code)
     latitude, longitude, radius_km = (resolved[key] for key in ('latitude', 'longitude', 'radius_km'))
@@ -1255,14 +1228,10 @@ def list_jobs(latitude: float | None = Query(None, ge=-90, le=90),
         if semantic_page["semantic_candidates"]:
             semantic_page.pop("semantic_candidates", None)
             return semantic_page
-    # Browse snapshots are profileless; profile matching is handled separately
-    # and cannot delay or filter ordinary search.
     generation = search_snapshots.search_generation(session)
     criteria = {
         'matching_version': MATCHING_VERSION,
         'geography_version': search_snapshots.WORK_LOCATION_GEOGRAPHY_VERSION,
-        # Expiry is time based, so rotate cache keys every 15 minutes even if
-        # no crawler has changed the underlying row generation.
         'freshness_bucket': int(utcnow().timestamp() // search_snapshots.SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS),
         'company_id': company_id,
         'query': normalized_query,
@@ -1272,8 +1241,6 @@ def list_jobs(latitude: float | None = Query(None, ge=-90, le=90),
         'employer_country': employer_country,
         'profiles': [],
     }
-    # Ordering is applied from persisted sort columns at read time, so changing
-    # sort does not require rebuilding the scoped candidate snapshot.
     if posting_status != 'open':
         criteria['posting_status'] = posting_status
     snapshot_criteria = {name: value for name, value in criteria.items() if name != 'sort'}
@@ -1310,7 +1277,6 @@ def list_jobs(latitude: float | None = Query(None, ge=-90, le=90),
             snapshot_stale = True
             search_snapshots.enqueue_search_snapshot_refresh(session, snapshot_criteria)
         else:
-            # Snapshots are built by the search snapshot worker, never inside a request.
             snapshot = None
             if snapshot is None:
                 search_snapshots.enqueue_search_snapshot_refresh(session, snapshot_criteria)
@@ -1350,8 +1316,6 @@ def list_jobs(latitude: float | None = Query(None, ge=-90, le=90),
     application_counts = dict.fromkeys(APPLICATION_STATUSES, 0)
     applications_by_job = {}
     if tracking_profile is not None and job_status is not None:
-        # Status filtering needs identity-aware state for unindexed legacy
-        # copies. Scan the cached result set in bounded pages before slicing.
         selected_results = []
         seen_groups = set()
         seen_matching_groups = set()
@@ -1480,8 +1444,6 @@ def get_job(job_id: int, session: Session = Depends(get_session),
         else:
             data['analysis_state'] = 'pending' if refreshing else 'unavailable'
 
-    # Stored enrichment can still contain this retired warning. Filter it on read
-    # without rewriting the job or invalidating other enrichment signals.
     enrichment = data['enrichment']
     legacy_warning = 'No skills recognized in the current vocabulary'
     if legacy_warning in enrichment['warnings']:
@@ -1495,8 +1457,6 @@ def get_job(job_id: int, session: Session = Depends(get_session),
                                  resolved['radius_km'], resolved['place'],
                                  resolved['country'] if resolved['profile_area'] or isinstance(country_code, str) else None, state, employer_country) if state or employer_country or resolved['profile_area'] or resolved['explicit'] else None
         data['geography'] = scope
-        # Application-state lookups (include_analysis=false) skip matching: it can
-        # load the full analysis and evidence, and those callers discard it.
         if include_analysis:
             data['profile_match'] = search_snapshots.profile_match(job, profile, scope)
         application = canonical_application_states_for_jobs(session, profile.id, [job]).get(job.id)
@@ -1607,8 +1567,6 @@ def create_managed_feed(request: ManagedFeedCreate,
     if company is None and website_url:
         company = find_company_by_website(session, website_url)
     if company is None and not request.company_id:
-        # The canonical ATS feed URL includes the tenant; its shared host alone
-        # must never combine different employers.
         source_company = session.scalar(select(Company).join(JobFeed).where(
             JobFeed.feed_url == source["feed_url"]).order_by(Company.id).limit(1))
         if source_company is not None and (not request.website_url or not source_company.domain):
@@ -1694,8 +1652,6 @@ def create_managed_feed(request: ManagedFeedCreate,
 @app.patch("/api/v1/feeds/{feed_id}")
 def update_managed_feed(feed_id: int, request: ManagedFeedUpdate,
                         session: Session = Depends(get_session)) -> dict[str, Any]:
-    # Prepare URLs and geocoding before taking source row locks. Recheck the
-    # revision after locking so an edit cannot overwrite a concurrent edit.
     feed = session.scalars(select(JobFeed).options(joinedload(JobFeed.company)).where(
         JobFeed.id == feed_id)).first()
     if feed is None:
@@ -1731,12 +1687,8 @@ def update_managed_feed(feed_id: int, request: ManagedFeedUpdate,
         source_config = feed.source_config or {}
     prepared_revision = feed.source_revision
     company_id = feed.company_id
-    # Persist any location cache entry and release the preparation connection.
     session.commit()
     session.scalar(select(Company.id).where(Company.id == company_id).with_for_update())
-    # Take the full-strength row lock now: the edit below may change feed_url,
-    # part of a unique key. Upgrading a weaker lock later can deadlock with a
-    # result writer already queued on this feed row.
     locked = session.scalar(select(JobFeed.id).where(JobFeed.id == feed_id).with_for_update())
     if locked is None:
         raise HTTPException(status_code=404, detail="Job feed not found")
@@ -1771,17 +1723,12 @@ def update_managed_feed(feed_id: int, request: ManagedFeedUpdate,
         if not feed.company.crawl_paused:
             feed.company.next_discovery_at = now
     if changed_source:
-        # A source is an identity boundary: keep its URL/provider and job
-        # history together, and start a fresh feed row for the replacement.
         replacement_enabled = feed.enabled if request.enabled is None else request.enabled
         feed.source_revision = (feed.source_revision or 1) + 1
         feed.enabled = False
         feed.status = "source_replaced"
         feed.next_scan_at = None
         feed.lease_until = None
-        # These updates do not change job keys. NO KEY UPDATE remains compatible
-        # with the KEY SHARE locks a concurrent match-index insert takes for its
-        # job foreign key, avoiding a job/profile lock cycle during retirement.
         retiring_jobs = session.scalars(select(Job).where(
             Job.feed_id == feed.id, Job.is_active.is_(True)).order_by(Job.id)
             .with_for_update(key_share=True).execution_options(populate_existing=True)).all()

@@ -1,15 +1,10 @@
-"""API for server-side apply sessions (see ``apply_session``).
-
-The request handlers only read the database to assemble the applicant facts and
-prepared PDFs; the browser and Codex run on the session's own threads.
-"""
 from __future__ import annotations
 
 import asyncio
 import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session
 
 from hiring_scraper.app import apply_session
@@ -39,11 +34,10 @@ def _raise(error: apply_session.SessionError):
 
 
 def _letter_text(body: dict) -> str:
-    """Clean cover letter body paragraphs (without address block, subject, salutation or signature)."""
     from hiring_scraper.documents.schema import LetterDocument, walk_units
     try:
         document = LetterDocument.model_validate(body)
-    except Exception:  # noqa: BLE001 - an unreadable letter is simply not offered
+    except ValidationError:
         return ''
     paragraphs = [unit.text.strip() for unit in document.paragraphs if unit.text and unit.text.strip()]
     if paragraphs:
@@ -52,17 +46,16 @@ def _letter_text(body: dict) -> str:
 
 
 def _cv_text(body: dict) -> str:
-    """Plain-text projection of a tailored CV document for grounding form answers."""
     from hiring_scraper.documents.schema import CvDocument
     from hiring_scraper.documents.text import cv_text
     try:
-        return cv_text(CvDocument.model_validate(body)).strip()
-    except Exception:  # noqa: BLE001
+        document = CvDocument.model_validate(body)
+    except ValidationError:
         return ''
+    return cv_text(document).strip()
 
 
 def _documents(session: Session, profile_id: int, job_id: int, name: str):
-    """Latest tailored documents plus default profile attachments (Arbeitszeugnisse, certificates, etc.)."""
     from sqlalchemy import select
     from hiring_scraper.app.application_documents_v2 import get_render, latest, render_key
     from hiring_scraper.app.application_pdf import export_verified
@@ -230,7 +223,6 @@ def close_session(session_id: str):
 
 @router.websocket('/apply-sessions/{session_id}/live')
 async def live(websocket: WebSocket, session_id: str):
-    """Push JPEG frames; receive the viewer's clicks, scrolls and keys."""
     try:
         target = apply_session.get(session_id)
     except apply_session.SessionError:
@@ -246,7 +238,7 @@ async def live(websocket: WebSocket, session_id: str):
                 future = asyncio.run_coroutine_threadsafe(target.user_input(event), target.loop)
                 try:
                     await asyncio.wrap_future(future)
-                except Exception:  # noqa: BLE001 - a missed click must not drop the live view
+                except Exception:
                     pass
 
     receiver = asyncio.create_task(receive())
@@ -266,5 +258,5 @@ async def live(websocket: WebSocket, session_id: str):
         target.viewers -= 1
         try:
             await websocket.close()
-        except (RuntimeError, WebSocketDisconnect):  # the viewer already left (reload, closed tab)
+        except (RuntimeError, WebSocketDisconnect):
             pass

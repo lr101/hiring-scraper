@@ -34,7 +34,6 @@ function Chevron() {
   </svg>
 }
 
-/** One setting: what it is on the left, how to change it on the right. */
 function Row({ title, help, children, id }: { title: string; help?: ReactNode; children: ReactNode; id?: string }) {
   return <div className="settings-row">
     <div className="settings-row-label">
@@ -47,7 +46,6 @@ function Row({ title, help, children, id }: { title: string; help?: ReactNode; c
 
 type MatchingStatus = { mode: 'luna' | 'local'; ready: boolean; reason: string }
 
-/** Manual switch between GPT-6 Luna and the local models; no automatic fallback. */
 function MatchingModel() {
   const [state, setState] = useState<MatchingStatus | null>(null)
   const [saving, setSaving] = useState(false)
@@ -110,7 +108,6 @@ function laptopSummary(status: LaptopGpuStatus): string {
   return `${status.enabled ? 'Online & active' : 'Online (switched off)'} · ${parts.join(', ')}`
 }
 
-/** Optional laptop GPU in the same VPN; the worker falls back to the homelab when it is offline. */
 function LaptopGpu() {
   const [status, setStatus] = useState<LaptopGpuStatus | null>(null)
   const [address, setAddress] = useState('')

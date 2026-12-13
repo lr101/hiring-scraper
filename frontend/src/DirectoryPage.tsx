@@ -350,7 +350,6 @@ export default function DirectoryPage() {
             locationIdentity(profileSelection.latitude!, profileSelection.longitude!, profileSelection.radius_km))
           : undefined
         if (profileSelection && !configuredProfileLocation) {
-          // A saved profile area is configured by the user and remains selectable for that profile.
         } else {
           const selected = configuredProfileLocation
             ?? options.find(option => option.key === requestedKey)

@@ -1,4 +1,3 @@
-"""Rendering one job repeatedly must not repeat expensive requirement extraction."""
 import unittest
 from unittest.mock import patch
 
@@ -123,8 +122,6 @@ class EnrichmentCacheTests(unittest.TestCase):
             self.assertEqual(len(enrichment._ENRICHMENT_CACHE), 1)
 
     def test_repeated_fixture_sized_scans_reuse_extraction(self):
-        # The seeded Journey inventory exceeds 1,600 jobs. An undersized LRU
-        # would evict every entry just before its reuse on the next ordered scan.
         def scan():
             for number in range(1675):
                 enrichment.current_enrichment(models.Job(title='Developer',

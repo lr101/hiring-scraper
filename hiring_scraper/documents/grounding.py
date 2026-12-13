@@ -1,14 +1,8 @@
-"""Deterministic grounding checks for AI-origin document units.
-
-Pure, database-free verification producing unit-anchored ``Finding`` objects.
-Heuristics are intentionally conservative to avoid false positives on German
-compound nouns, sentence-initial capitals and domain loanwords.
-"""
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal
 
 from hiring_scraper.documents.editorial import employer_key
 from hiring_scraper.documents.schema import (
@@ -35,7 +29,6 @@ _BENIGN_ACRONYMS = frozenset({
     'EUR', 'USD', 'CHF', 'GBP',
 })
 
-# Curated single- or multi-word capitalized tools, platforms, frameworks and credentials.
 _KNOWN_TECH_TERMS: tuple[str, ...] = (
     'Power BI', 'Fusion 360', 'Six Sigma', 'Google Cloud', 'Node.js', 'Next.js', 'Vue.js',
     'Spring Boot', 'ISO 9001', 'ISO 27001', 'Prince2', 'PRINCE2', 'MS Project',
@@ -198,7 +191,6 @@ def _normalize_number(raw_digits: str, is_percent: bool) -> str:
 
 
 def extract_numbers(text: str) -> list[tuple[str, str]]:
-    """Extract ``(raw_token, normalized_key)`` pairs for numbers, percentages and years."""
     results: list[tuple[str, str]] = []
     for match in _NUMBER_RE.finditer(text):
         digits = match.group(1)
@@ -211,7 +203,6 @@ def extract_numbers(text: str) -> list[tuple[str, str]]:
 
 
 def _extract_tech_tokens(text: str) -> list[str]:
-    """Conservatively extract CamelCase, acronyms, credentials and known tools."""
     found: list[str] = []
     seen: set[str] = set()
 
@@ -230,7 +221,6 @@ def _extract_tech_tokens(text: str) -> list[str]:
 
     for match in _CAMEL_CASE_RE.finditer(text):
         tok = match.group(0)
-        # Skip German gender-inclusive Binnen-I forms (e.g. MitarbeiterInnen).
         if tok.endswith(('Innen', 'In')) and len(tok) > 4:
             continue
         add(tok)
@@ -248,7 +238,6 @@ def _token_in_corpus(token: str, corpus: str) -> bool:
     escaped = re.escape(token)
     if re.search(rf'(?<![A-Za-z0-9ÄÖÜäöüß]){escaped}s?(?![A-Za-z0-9ÄÖÜäöüß])', corpus, re.I):
         return True
-    # Allow compact/hyphen variants such as "Power BI" vs "PowerBI" or "CI/CD" vs "CICD".
     compact = re.sub(r'[\s\-/]+', '', token)
     if len(compact) >= 3 and compact.casefold() != token.casefold():
         if re.search(rf'(?<![A-Za-z0-9ÄÖÜäöüß]){re.escape(compact)}(?![A-Za-z0-9ÄÖÜäöüß])', corpus, re.I):
@@ -296,7 +285,6 @@ def _collect_entry_metadata(
     base_cv: CvDocument | None,
     profile: Mapping[str, Any],
 ) -> dict[str, dict[str, Any]]:
-    """Build ``{entry_id: {company, title, start, end}}`` from available CV/profile data."""
     entries: dict[str, dict[str, Any]] = {}
 
     def ingest_cv(cv: CvDocument) -> None:
@@ -314,7 +302,6 @@ def _collect_entry_metadata(
     if isinstance(doc, CvDocument):
         ingest_cv(doc)
 
-    # Also check structured experiences in profile dict (useful for letter checks without base_cv).
     raw_lists: list[Any] = []
     app_details = profile.get('application_details')
     if isinstance(app_details, Mapping):
@@ -389,7 +376,6 @@ def _collect_profile_skills_corpus(
 
 
 def _iter_units_with_context(doc: CvDocument | LetterDocument) -> list[tuple[Unit, str | None]]:
-    """Return ``(unit, owning_entry_id)`` in reading order."""
     if isinstance(doc, CvDocument):
         items: list[tuple[Unit, str | None]] = [(doc.headline, None)]
         for section in doc.sections:
@@ -425,10 +411,9 @@ def check_document(
     base_cv: CvDocument | None = None,
     job: Mapping[str, Any] | None = None,
 ) -> list[Finding]:
-    """Run deterministic grounding checks on AI-origin units and return findings."""
     target_lang: DocumentLanguage = language or doc.language
     prof: Mapping[str, Any] = profile or {}
-    doc_kind: str = 'cv' if isinstance(doc, CvDocument) else 'letter'
+    doc_kind: Literal['cv', 'letter'] = 'cv' if isinstance(doc, CvDocument) else 'letter'
 
     entry_meta = _collect_entry_metadata(doc, base_cv, prof)
     company_matchers = {
@@ -464,7 +449,7 @@ def check_document(
         findings.append(
             Finding(
                 id=f'f-{len(findings) + 1}',
-                document=doc_kind,  # type: ignore[arg-type]
+                document=doc_kind,
                 unit_id=unit_id,
                 code=code,
                 severity=severity,
@@ -486,7 +471,6 @@ def check_document(
                     seen_sentences.add(norm)
             continue
 
-        # 1. Unknown source IDs
         valid_sources: list[str] = []
         for src in unit.sources:
             if src == 'job':
@@ -511,7 +495,6 @@ def check_document(
             if len(parts) == 3 and parts[0] == 'cv' and parts[2][:1] in ('b', 'i'):
                 cited_entry_ids.add(parts[1])
 
-        # Augment entry context text for cited entries (locked company/title/dates).
         cited_entry_header_parts: list[str] = []
         date_source_ids = set(cited_entry_ids)
         if owning_entry_id:
@@ -524,7 +507,6 @@ def check_document(
                 )
         cited_with_headers = '\n'.join([cited_corpus, *cited_entry_header_parts])
 
-        # 2. Placeholders
         for pat in _PLACEHOLDER_PATTERNS:
             match = pat.search(full_text)
             if match:
@@ -537,7 +519,6 @@ def check_document(
                 )
                 break
 
-        # 3. Numbers / percentages / years
         number_corpus = cited_with_headers
         if (isinstance(doc, LetterDocument) and unit.id == doc.subject.id) or (
             'job' in unit.sources and not valid_sources
@@ -548,7 +529,6 @@ def check_document(
         for raw_num, norm_num in extract_numbers(full_text):
             if norm_num in allowed_numbers or norm_num in flagged_nums:
                 continue
-            # Also accept bare year if a YYYY-MM date with that year is in cited headers/sources.
             if len(norm_num) == 4 and norm_num.isdigit() and re.search(rf'\b{re.escape(norm_num)}\b', number_corpus):
                 continue
             flagged_nums.add(norm_num)
@@ -560,7 +540,6 @@ def check_document(
                 'Verify this figure against the cited evidence or remove it.',
             )
 
-        # 4. Capitalized tool / tech / acronym / CamelCase / credential tokens
         term_corpus = '\n'.join([cited_with_headers, skills_corpus])
         if 'job' in unit.sources or unit.role in ('motivation', 'bring', 'close'):
             term_corpus = f'{term_corpus}\n{job_corpus}'
@@ -577,7 +556,6 @@ def check_document(
                     'Cite a supporting source or remove unverified technical claims.',
                 )
 
-        # 5. Employer / company attribution
         if owning_entry_id:
             for cited_eid in cited_entry_ids:
                 if cited_eid != owning_entry_id:
@@ -618,7 +596,6 @@ def check_document(
                     f"Cite a source from '{eid}' or verify employer attribution.",
                 )
 
-        # 6. Sensitive facts (language levels, visa/work permit, salary, notice period)
         _check_sensitive_facts(
             full_text=full_text,
             unit_id=unit.id,
@@ -630,7 +607,6 @@ def check_document(
             add_finding=add_finding,
         )
 
-        # 7. Obvious language mix
         _check_language_mix(
             full_text=full_text,
             unit_id=unit.id,
@@ -638,7 +614,6 @@ def check_document(
             add_finding=add_finding,
         )
 
-        # 8. Exact repeated sentences
         for sent in sentences:
             norm = _normalize_sentence(sent)
             if len(norm) < 25 or len(norm.split()) < 4:
@@ -687,7 +662,6 @@ def _check_sensitive_facts(
     all_evidence_corpus: str = '',
     add_finding: Any,
 ) -> None:
-    # 6a. Language levels (paired language + level, plus standalone CEFR codes)
     lang_hits = sorted(
         ((lang, m) for lang, pat in _LANGUAGE_PATTERNS.items() for m in pat.finditer(full_text)),
         key=lambda item: item[1].start(),
@@ -699,7 +673,6 @@ def _check_sensitive_facts(
         after = full_text[match.end():min(next_start, match.end() + 40)]
         before = full_text[max(prev_end, match.start() - 30):match.start()]
 
-        # Stop search at clause boundaries
         after_clause = re.split(r'[.;\n]', after, maxsplit=1)[0]
         before_clause = re.split(r'[.;\n]', before)[-1]
         lvl = _LANG_LEVEL_RE.search(after_clause)
@@ -749,7 +722,6 @@ def _check_sensitive_facts(
                 'Verify language proficiency against the profile.',
             )
 
-    # 6b. Visa / work authorization
     for visa_match in _VISA_CLAIM_RE.finditer(full_text):
         authorized = prefs.get('authorized_to_work')
         sponsorship_req = prefs.get('sponsorship_required')
@@ -799,7 +771,6 @@ def _check_sensitive_facts(
             )
             break
 
-    # 6c. Salary
     salary_match = _SALARY_CLAIM_RE.search(full_text)
     if salary_match:
         raw_amount = salary_match.group(1) or salary_match.group(2) or ''
@@ -815,7 +786,6 @@ def _check_sensitive_facts(
                 'Match salary expectations to the saved profile preference or omit them.',
             )
 
-    # 6d. Notice period / availability
     notice_match = _NOTICE_CLAIM_RE.search(full_text)
     if notice_match:
         saved_notice = str(loc_prefs.get('notice_period') or prefs.get('notice_period') or '').strip()
@@ -830,7 +800,6 @@ def _check_sensitive_facts(
             )
         else:
             saved_combined = f'{saved_notice} {saved_available}'.casefold()
-            # Check for explicit date or numeric duration conflict near the mention
             window = full_text[max(0, notice_match.start() - 25):min(len(full_text), notice_match.end() + 45)]
             iso_dates = re.findall(r'\b\d{4}-\d{2}-\d{2}\b', window)
             if iso_dates and saved_available and any(d != saved_available for d in iso_dates):
@@ -865,7 +834,6 @@ def _check_language_mix(
     target_lang: DocumentLanguage,
     add_finding: Any,
 ) -> None:
-    # Strip quoted titles (e.g. English paper title cited in a German CV).
     unquoted = re.sub(r'[“"„][^”"‟]{1,200}[”"‟]', ' ', full_text)
     for sent in _split_sentences(unquoted):
         words = [w.casefold() for w in re.findall(r'[A-Za-zÄÖÜäöüß]{2,}', sent)]

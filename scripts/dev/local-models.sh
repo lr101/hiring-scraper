@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Run the job analysis models on the host for development (no Docker needed).
-#   scripts/dev/local-models.sh start|stop|status
-# Downloads the pinned llama.cpp release and GGUF weights once into
-# ${RADIUS_LLM_HOME:-~/.cache/radius-llm}, then serves:
-#   LLM       http://127.0.0.1:8091  (JOB_ANALYSIS_LLM_URL)
-#   reranker  http://127.0.0.1:8092  (JOB_ANALYSIS_RERANK_URL)
-# Versions match compose.yaml; see docs/local-models.md.
 set -euo pipefail
 
 LLAMA_BUILD=b12098
@@ -22,7 +15,6 @@ BIN="$HOME_DIR/bin/llama-$LLAMA_BUILD/llama-server"
 install() {
   mkdir -p "$HOME_DIR/bin" "$HOME_DIR/models"
   if [[ ! -x "$BIN" ]]; then
-    # SHA-256 digests published with the $LLAMA_BUILD release; the binary runs on the host.
     case "$(uname -s)-$(uname -m)" in
       Linux-x86_64) asset=ubuntu-x64; digest=7e6f56a0940e5db3744a766ba5480ab5e0ba30b61b656b682f3919666da6aae7 ;;
       Linux-aarch64) asset=ubuntu-arm64; digest=22a4bcd39fd8e77158030b16380f13e7d26d2b16ef875e093f385dc9ab7bfa13 ;;
@@ -42,7 +34,7 @@ install() {
   fi
 }
 
-serve() {  # name port model-file model-url alias extra-args...
+serve() {
   local name=$1 port=$2 file=$3 url=$4 alias=$5; shift 5
   if curl -fsS "http://127.0.0.1:$port/health" >/dev/null 2>&1; then
     echo "$name already running on :$port"; return

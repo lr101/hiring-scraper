@@ -1,4 +1,3 @@
-"""Backfill stale Journey matches without holding up HTTP requests."""
 from __future__ import annotations
 
 import logging
@@ -17,12 +16,10 @@ from hiring_scraper.app.job_search import (
 
 LOG = logging.getLogger(__name__)
 POLL_SECONDS = 2
-# Set by SIGTERM/SIGINT: the current cycle finishes (no page is left half-scored) and the loop exits.
 STOP = threading.Event()
 
 
 def _run_match_stage(refresh) -> tuple[bool, bool]:
-    """Run one stage; return (did_work, failed)."""
     try:
         return bool(refresh()), False
     except ProfileIndexChanged:
@@ -33,7 +30,6 @@ def _run_match_stage(refresh) -> tuple[bool, bool]:
 
 
 def install_stop_handlers(stop: threading.Event = STOP) -> bool:
-    """SIGTERM/SIGINT set ``stop``; a second signal exits at once. Main thread only."""
     if threading.current_thread() is not threading.main_thread():
         return False
 
@@ -49,15 +45,10 @@ def install_stop_handlers(stop: threading.Event = STOP) -> bool:
 
 
 def run_cycle(state: dict) -> bool:
-    """One pass over every stage; returns True when the worker should pause before the next."""
-    # Model inference runs in the job analysis worker; this worker only
-    # scores from stored analyses and evidence. Each stage gets a turn even
-    # if another fails.
     index_worked, index_failed = _run_match_stage(refresh_profile_match_indexes_once)
     if STOP.is_set():
         return False
     dirty_worked, dirty_failed = _run_match_stage(refresh_dirty_job_matches_once)
-    # Re-check stored postings after the profile's filter inputs change; one page per cycle.
     filter_worked, filter_failed = (False, False) if STOP.is_set() else _run_match_stage(scrape_filter.reconcile_once)
     if not STOP.is_set() and time.monotonic() >= state.get('next_preparation_attempt', 0.0):
         try:
@@ -78,8 +69,6 @@ def run_cycle(state: dict) -> bool:
         except Exception as error:
             log_worker_failure(LOG, 'Background cleanup failed; retrying next interval', error)
         state['next_cleanup_attempt'] = time.monotonic() + delay
-    # Keep draining a backfill without an artificial pause; wait only when
-    # idle or after an error so contention or an outage backs off.
     return bool(index_failed or dirty_failed or filter_failed
                 or not (index_worked or dirty_worked or filter_worked))
 

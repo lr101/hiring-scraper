@@ -164,7 +164,6 @@ class SmartRecruitersTests(unittest.TestCase):
                     self.assertEqual(client.get_feed(url)[0]['state'], 'unsupported_api')
 
     def test_reader_tolerates_total_found_drift_and_paginates_past_eight_pages(self):
-        # 1. Upward drift with one shifted duplicate between page 1 and page 2.
         page0 = [posting(str(i)) for i in range(100)]
         page1 = [posting('99')] + [posting(str(i)) for i in range(100, 105)]
 
@@ -179,7 +178,6 @@ class SmartRecruitersTests(unittest.TestCase):
         self.assertTrue(metadata['pagination']['total_found_drifted'])
         self.assertEqual(len(metadata['parsed_feed']['jobs']), 105)
 
-        # 2. Downward drift finishes cleanly on the shorter second page.
         page1_short = [posting(str(i)) for i in range(100, 102)]
 
         class DriftDownClient:
@@ -193,7 +191,6 @@ class SmartRecruitersTests(unittest.TestCase):
         self.assertTrue(metadata_down['pagination']['total_found_drifted'])
         self.assertEqual(len(metadata_down['parsed_feed']['jobs']), 102)
 
-        # 3. 12 pages (1,150 jobs) complete past the previous 8-page limit.
         class TwelvePageClient:
             def __init__(self):
                 self.requests = 0

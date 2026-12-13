@@ -1,6 +1,6 @@
 # Prepare application documents
 
-Open **Prepare application** on a job and select a profile. Attach a marked
+Open **Prepare application** on a job. Attach a marked
 English or German LaTeX CV in the profile. On first use in a language, review
 the imported base CV and choose **Confirm and save base CV**. Radius stores the
 structured document and projects its career facts for matching. The history
@@ -20,7 +20,7 @@ Use the inline review panel in the editor to step through AI changes in document
 order, inspect word diffs against the original wording, check versioned source
 citations and act on findings (accept, edit, restore original wording, or apply a
 suggested replacement). Accepted state saves with the document and clears when a
-unit is edited. **Download PDF** renders directly, also with unreviewed changes. Style checks, such as repeated openings or phrases,
+unit is edited. **Download PDF** requests a render, also with unreviewed changes. Style checks, such as repeated openings or phrases,
 surface as suggestions in both modes and give Full review targets for small
 wording edits. Edits save automatically. If another tab or the worker saved a
 newer version, the editor keeps your text and offers to reload or overwrite.
@@ -50,8 +50,7 @@ boxes, logins, email codes and CAPTCHAs. Click into the live view to edit the
 form. Typing, scrolling and pasting work there too. **Take over** stops Codex at
 any time. **Let Codex continue** resumes from the current page, for example after
 you sign in, with an optional note. You press the employer's submit button
-yourself. Radius refuses final-submit clicks and blocks form posts while Codex
-is in control.
+yourself. Radius refuses final-submit clicks during assisted filling.
 
 Sessions run in the API process, at most two at a time. A session closes after
 20 minutes without a viewer. The browser reaches only public hosts. Each session
@@ -92,14 +91,6 @@ edits you want to keep into the corresponding v2 editor after preparation.
 Keep the archive private. Removing a profile or its base CV also removes its
 legacy records from the Radius volume.
 
-## Private evaluation
-
-The developer harness `scripts/eval/application_documents.py` accepts inputs and
-writes artifacts only under the ignored `data/private/` directory. It uses an
-authenticated evaluation runtime under `data/private/codex/` by default.
-Set `RADIUS_CODEX_STATE_DIR` to another directory inside `data/private/` to
-reuse an isolated evaluation connection.
-
 ## PDF export
 
 The preparation worker uses sandboxed Chromium with the Compose seccomp and
@@ -109,19 +100,6 @@ Pagination, reading order and overflow checks are advisory. The renderer prints
 one document at a time, with a 192 KiB structured input limit and a 12-page
 hard cap. The recommended limits remain two pages for a CV and one for a letter.
 
-## Roll back the application image
+## Rollback
 
-Stop Radius before switching versions and leave the volumes in place. With the
-**v2 image still configured**, start just the database before running the rollback:
-
-```sh
-docker compose stop
-docker compose up -d --wait db
-docker compose run --rm --no-deps migrate --rollback-application-documents
-```
-
-Then pin the previous application image and start the stack. The rollback returns
-Alembic to revision 0043 and preserves the v2 document, PDF and queue tables. The old
-worker has its own queue. To return to v2, stop the application containers again,
-restore the v2 image pin and start the stack. The migration reuses the preserved
-tables. Use this procedure for rollback to 0043.
+Back up the database and Codex volume before upgrading. Restore a matching database backup and image together if rollback is necessary. A downgrade to revision 0043 traverses later auto-apply migrations and can drop submission receipts. Keep live sending disabled until you reconcile any attempts since the backup.

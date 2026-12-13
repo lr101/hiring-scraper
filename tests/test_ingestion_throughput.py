@@ -1,4 +1,3 @@
-"""Non-PostgreSQL checks for ingestion throughput, worker pools and discovery slots."""
 import importlib.util
 import threading
 import time
@@ -29,7 +28,6 @@ class OriginPacingTests(unittest.TestCase):
         worker._LAST_ORIGIN_REQUEST.clear()
 
     def test_pacing_one_origin_does_not_block_other_origins(self):
-        """A sleeping origin must not hold the shared lock other origins need."""
         with patch.object(worker, 'REQUEST_DELAY_SECONDS', 0.6):
             worker._pace_origin('https://slow.example/a')
             started = threading.Event()
@@ -85,7 +83,7 @@ class FakeClient:
         self.calls.append((url, dict(headers or {})))
         return self.responses.pop(0)
 
-    def get(self, url):  # pragma: no cover - must not be used with validators
+    def get(self, url):
         raise AssertionError('conditional requests must not fall back to client.get')
 
 

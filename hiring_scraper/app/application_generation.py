@@ -1,4 +1,3 @@
-"""Manage the ChatGPT connection used for application preparation."""
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException

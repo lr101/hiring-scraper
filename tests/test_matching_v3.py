@@ -1,4 +1,3 @@
-"""Matcher v3: reranker-checked evidence, exact ledger, pending jobs stay hidden."""
 import unittest
 from types import SimpleNamespace
 
@@ -25,7 +24,6 @@ JOB = {
     'description': 'Durchführung von Schulungen. Technische Ausbildung im Korrosionsschutz. Gute Englischkenntnisse.',
     'location_text': 'Karlsruhe',
 }
-# What the LLM extracts from the screenshot posting: benefits are not items.
 ANALYSIS = {
     'lines': [], 'occupation': 'surface engineering / corrosion protection', 'industry': 'automotive fasteners',
     'duties': [{'line': 1, 'text': 'Durchführung von Schulungen'},
@@ -60,7 +58,6 @@ class SupportTransformTests(unittest.TestCase):
 
 class ScoringTests(unittest.TestCase):
     def test_posting_with_nothing_to_compare_gets_no_score(self):
-        """A title-only or badly parsed posting must not rank from its title alone."""
         empty = {**ANALYSIS, 'duties': [], 'requirements': []}
         strong_title = evidence(role=0.99, domain=0.99)
         result = match_job_v3(JOB, PROFILE, analysis=empty, evidence={**strong_title, 'items': []})
@@ -69,11 +66,9 @@ class ScoringTests(unittest.TestCase):
         self.assertEqual(result['score'], 0)
         self.assertEqual(result['label'], 'Not enough text to score')
         self.assertIn('no duties or requirements', result['unknowns'][0])
-        # A posting with real items is scored as before.
         self.assertNotIn('unscorable', match_job_v3(JOB, PROFILE, analysis=ANALYSIS, evidence=strong_title))
 
     def test_unrelated_shared_word_no_longer_produces_a_strong_match(self):
-        # The screenshot case: "Schulungen" appears in both texts, in different fields.
         result = match_job_v3(JOB, PROFILE, analysis=ANALYSIS, evidence=evidence())
         self.assertLess(result['score'], 30)
         self.assertEqual(result['fit_tier'], 'unlikely')
@@ -84,7 +79,6 @@ class ScoringTests(unittest.TestCase):
 
     def test_supported_evidence_scores_high_and_cites_cv_lines(self):
         result = match_job_v3(JOB, PROFILE, analysis=ANALYSIS, evidence=evidence(0.999, 0.998, 0.999, 0.999))
-        # One of the two duties has no CV evidence, so this is strong but not perfect.
         self.assertGreaterEqual(result['score'], 65)
         self.assertEqual(result['duty_evidence']['duties'][0]['status'], 'direct')
         self.assertEqual(result['duty_evidence']['duties'][0]['evidence_quote'], 'HubSpot (… Schulungen)')
@@ -113,7 +107,6 @@ class ScoringTests(unittest.TestCase):
         scores = [match_job_v3(JOB, PROFILE, analysis=ANALYSIS, evidence=evidence(p, p, p, p))['score']
                   for p in (0.01, 0.1, 0.3, 0.6, 0.9, 0.99, 0.999)]
         self.assertEqual(scores, sorted(scores))
-        # One duty never has evidence in this fixture, so the span stays below 100.
         self.assertGreater(scores[-1] - scores[0], 50)
 
     def test_language_items_are_left_to_the_gates(self):
@@ -257,7 +250,6 @@ class EvidenceComputationTests(unittest.TestCase):
         queries = []
 
         def embed(texts, kind):
-            # Deterministic toy vectors: one dimension per shared keyword.
             keys = ('schulung', 'korrosion', 'galvan', 'customer', 'hubspot')
             return [[1.0 + sum(key in text.casefold() for key in keys[:i + 1]) for i in range(5)] + [0.0] * 379
                     for text in texts]
@@ -285,7 +277,6 @@ class EvidenceComputationTests(unittest.TestCase):
         seen = []
 
         def embed(texts, kind):
-            # Skill lines are closest to every query; the work bullet is furthest away.
             return [[0.0 if 'Coordinated' in text else 1.0, 1.0] + [0.0] * 382 for text in texts]
 
         def rerank(query, documents):
@@ -355,7 +346,6 @@ class P1ScoringAccuracyTests(unittest.TestCase):
                       'Junior/Senior Developer'):
             self.assertIsNone(seniority_penalty({'title': title}, senior), title)
             self.assertIsNone(seniority_penalty({'title': title}, junior), title)
-        # Out of range on both sides: the closest stated level decides.
         lead = seniority_penalty({'title': 'Senior / Director Engineering'}, junior)
         self.assertEqual(lead['job_quote'], 'Senior')
 
@@ -369,7 +359,7 @@ class P1ScoringAccuracyTests(unittest.TestCase):
 
     def test_election_adjustment_is_added_after_calibration_in_plain_points(self):
         base = self._local(0, 40.0)
-        adjusted = self._local(10, 40.0)  # 40% => -6 points at weight 10
+        adjusted = self._local(10, 40.0)
         self.assertEqual(base['calibration']['raw'], adjusted['calibration']['raw'])
         entry = next(row for row in adjusted['explanation'] if row['signal'] == 'local_context:afd_vote_share')
         self.assertEqual(adjusted['score'], max(0, base['score'] + int(entry['contribution'])))

@@ -11,10 +11,6 @@ depends_on = None
 
 _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
     (
-        # Oldest-due window for ranked rescans and the Germany campaign claim.
-        # The predicate matches the window's filters and the lease is included,
-        # so the window is an index-only scan: no random heap reads to discard
-        # leased, parked or job-board rows on a slow disk.
         'ix_companies_discovery_due',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_companies_discovery_due '
         'ON companies (next_discovery_at ASC NULLS FIRST, crawl_priority DESC, id) '
@@ -23,7 +19,6 @@ _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
         "AND (category IS NULL OR category <> 'job_board_source')",
     ),
     (
-        # Oldest-due window of missing-homepage searches, index-only.
         'ix_companies_homepage_resolution_due',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_companies_homepage_resolution_due '
         'ON companies (homepage_resolution_next_at, id) '
@@ -31,13 +26,11 @@ _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
         'WHERE website_url IS NULL AND homepage_source_tags IS NOT NULL',
     ),
     (
-        # "Does this company have an active campaign task?" without scanning the queue.
         'ix_discovery_job_companies_active_company',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_discovery_job_companies_active_company '
         "ON discovery_job_companies (company_id) WHERE status IN ('queued', 'running')",
     ),
     (
-        # Keyset sweep over one campaign's queued tasks (parked companies).
         'ix_discovery_job_companies_queued',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_discovery_job_companies_queued '
         "ON discovery_job_companies (discovery_job_id, id) WHERE status = 'queued'",
@@ -46,7 +39,6 @@ _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
 
 
 def _ensure_concurrent_index(bind: sa.Connection, index_name: str, create_sql: str) -> None:
-    """Create an index concurrently, rebuilding it if a prior run left it INVALID."""
     row = bind.execute(
         sa.text("""
             SELECT i.indisvalid
@@ -64,7 +56,6 @@ def _ensure_concurrent_index(bind: sa.Connection, index_name: str, create_sql: s
 
 
 def upgrade() -> None:
-    # Concurrent builds keep companies and the campaign queue writable.
     with op.get_context().autocommit_block():
         bind = op.get_bind()
         for index_name, create_sql in _CONCURRENT_INDEXES:

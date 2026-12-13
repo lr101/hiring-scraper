@@ -1,4 +1,3 @@
-"""A process-level Codex fixture: no OpenAI requests or real credentials."""
 from pathlib import Path
 
 

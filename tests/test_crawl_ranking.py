@@ -1,4 +1,3 @@
-"""Ranking must follow durable employer evidence, not fetch freshness or errors."""
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch

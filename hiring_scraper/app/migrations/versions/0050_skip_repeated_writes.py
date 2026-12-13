@@ -40,11 +40,8 @@ def _apply_ddl() -> None:
     if 'match_input_hash' not in match_columns:
         op.add_column('profile_job_matches', sa.Column('match_input_hash', sa.String(length=64), nullable=True))
 
-    # Leave headroom on new heap pages so occasional last_seen_at/status updates can be HOT.
     op.execute('ALTER TABLE jobs SET (fillfactor = 85)')
 
-    # Keep the original queue functions, which remove stale vectors before
-    # enqueueing their replacements. Only updates to embedded fields need them.
     op.execute('DROP TRIGGER IF EXISTS companies_semantic_refresh_update ON companies')
     op.execute("""
         CREATE TRIGGER companies_semantic_refresh_update
@@ -75,7 +72,6 @@ def _apply_ddl() -> None:
 
 
 def _remove_ddl() -> None:
-    # Restore the original unguarded update triggers.
     op.execute('DROP TRIGGER IF EXISTS companies_semantic_refresh_update ON companies')
     op.execute("""
         CREATE TRIGGER companies_semantic_refresh_update

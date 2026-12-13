@@ -1,4 +1,3 @@
-"""Company cards and details must not load a national job board to find one employer."""
 import unittest
 
 from sqlalchemy import create_engine, event, text
@@ -76,7 +75,6 @@ class CompanyQueryCostTests(unittest.TestCase):
             finally:
                 event.remove(self.engine, 'before_cursor_execute', capture)
                 event.remove(session, 'loaded_as_persistent', loaded_row)
-            # Snapshot publication commits, so restore the requested planner setting.
             session.execute(text(f"SET LOCAL work_mem = '{work_mem}'"))
             plans = [session.connection().exec_driver_sql(
                 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + sql, parameters).scalar_one()[0]['Plan']

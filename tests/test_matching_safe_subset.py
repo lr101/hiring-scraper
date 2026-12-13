@@ -1,4 +1,3 @@
-"""Safe-subset matcher behaviour: unknown tenure, gap dedupe, headings, soft conflicts."""
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,7 +18,6 @@ DE_JOB = {'title': 'Backend Entwickler', 'description':
 
 
 class RequirementGapDedupeTests(unittest.TestCase):
-
 
     def test_every_row_of_a_clause_shares_the_full_clause_key(self):
         enriched = enrich_job(DE_JOB)

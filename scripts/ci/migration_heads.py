@@ -1,4 +1,3 @@
-"""Validate the deployed revision against the migration graph in this checkout."""
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
 

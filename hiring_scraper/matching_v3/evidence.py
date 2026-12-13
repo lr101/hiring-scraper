@@ -1,11 +1,3 @@
-"""Context-aware requirement and duty evidence for one profile/job pair.
-
-Stage 1 (cheap): multilingual E5 vectors pick the few CV lines closest to each
-extracted duty or requirement. Stage 2 (precise): a local cross-encoder reranker
-reads each candidate together with the job's occupation and industry and scores
-whether the CV line actually shows that duty or requirement. Inference functions
-are injected, so this module stays pure and testable.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -31,28 +23,19 @@ EVIDENCE_REVISION = 'evidence-v3'
 VERSION = f'{EVIDENCE_REVISION}|{RERANK_MODEL_KEY}|{EMBEDDING_MODEL_KEY}'
 UNITS_VERSION = f'units-v1|{EMBEDDING_MODEL_KEY}'
 
-# E5 picks candidates cheaply; the reranker decides. Keyword-dense skill lines win E5
-# retrieval (especially German requirements against an English CV), so the reranker
-# sees more lines and always some actual job or study bullets.
 CANDIDATES_PER_ITEM = 8
 WORK_CANDIDATES = 3
 ROLE_CANDIDATES = 4
 DOMAIN_CANDIDATES = 6
 MAX_SCORED_ITEMS = 28
-# Language and work-permit clauses are handled by the eligibility gates.
 GATED_KINDS = frozenset({'language', 'authorization'})
 FORMAL_KINDS = frozenset({'education', 'certification'})
-# Personal traits ("strukturierte Arbeitsweise", "communication skills") are not CV facts:
-# no CV line states them, so scoring them would count against every candidate. Claims of
-# experience ("Erfahrung in der Koordination von Teams") stay scored.
 _SOFT_TRAIT = re.compile(
-    # German traits are matched inside compounds ("Teamfähigkeit", "Eigenmotivation").
     r'arbeitsweise|kommunikations|abstimmungsf|teamf[äa]hig|teamplayer|belastbar|eigeninitiative'
     r'|zuverl[äa]ssig|selbstst[äa]ndig|eigenverantwortlich|organisationstalent|organisationsf[äa]hig'
     r'|einsatzbereit|flexibilit|lernbereit|neugier|durchsetzungs|sorgfalt|sorgf[äa]ltig'
     r'|analytisches denk|l[öo]sungsorientiert|kundenorientiert|serviceorientiert|motivation|engagement'
     r'|empathie|kreativit|offenheit|freundlich|souver[äa]n|verhandlungsgeschick'
-    # English traits are whole words, so technical terms are not mistaken for traits.
     r'|\b(?:team player|hands-on|communication skills?|interpersonal|self-motivated|self-starters?|proactive(?:ly)?'
     r'|reliab(?:le|ly|ility)|attention to detail'
     r'|structured (?:and|way|approach|working)|well-organi[sz]ed|organi[sz]ational skills?'
@@ -60,8 +43,6 @@ _SOFT_TRAIT = re.compile(
     r'|eager to learn|willingness to learn|can-do|problem-solving skills?|team spirit|positive attitude)\b',
     re.IGNORECASE,
 )
-# Technical or business terms that contain a trait word ("Site Reliability Engineering",
-# "customer engagement"): removed before the trait check, so they stay scored.
 _TECHNICAL_TERM = re.compile(
     r'\bsite[- ]reliability\b|\breliability[- ](?:engineer\w*|test\w*|analys\w*|centered|centred)'
     r'|\b(?:customer|user|client|stakeholder|community|employee|donor|audience|brand|partner|social media|digital)'
@@ -73,7 +54,6 @@ _EXPERIENCE_CLAIM = re.compile(r'erfahrung|experience|jahre|years|kenntnis|knowl
 
 
 def is_soft_requirement(requirement: dict[str, Any]) -> bool:
-    """A personal trait rather than verifiable experience, knowledge or qualification."""
     if requirement.get('kind') in GATED_KINDS | FORMAL_KINDS:
         return False
     text = str(requirement.get('text') or '')
@@ -89,7 +69,6 @@ def _hash(value: Any) -> str:
 
 
 def units_source(profile: dict) -> dict[str, Any]:
-    """Profile evidence units and roles: the only profile inputs used for evidence."""
     return {'units': profile_units(profile), 'roles': profile_roles(profile)}
 
 
@@ -110,7 +89,6 @@ def _job_context(analysis: dict, title: str) -> str:
 
 
 def scored_items(analysis: dict) -> list[dict[str, Any]]:
-    """Duties and requirements that the reranker scores, with stable refs."""
     items: list[dict[str, Any]] = []
     for index, duty in enumerate(analysis.get('duties') or []):
         items.append({'ref': f'd{index}', 'type': 'duty', 'text': duty['text']})
@@ -119,12 +97,10 @@ def scored_items(analysis: dict) -> list[dict[str, Any]]:
             continue
         items.append({'ref': f'r{index}', 'type': 'requirement', 'text': requirement['text'],
                       'need': requirement.get('need', 'must'), 'kind': requirement.get('kind', 'other')})
-    # Bound the per-pair cost; requirements are kept before overflow duties.
     if len(items) > MAX_SCORED_ITEMS:
         duties = [item for item in items if item['type'] == 'duty']
         requirements = [item for item in items if item['type'] == 'requirement']
         budget = max(MAX_SCORED_ITEMS // 2, MAX_SCORED_ITEMS - len(duties))
-        # Mandatory formal qualifications first, then other mandatory items, then preferred ones.
         ranked = sorted(requirements, key=lambda item: (item['need'] == 'nice', item['kind'] not in FORMAL_KINDS))
         kept = {item['ref'] for item in ranked[:budget]}
         keep_req = [item for item in requirements if item['ref'] in kept]
@@ -163,7 +139,6 @@ def embed_units(source: dict[str, Any], embed: Embed) -> bytes:
 
 
 def _closest(query: str, texts: list[str], embed: Embed, limit: int) -> list[int]:
-    """Indexes of the ``limit`` texts closest to ``query`` by E5 cosine (all when few)."""
     if len(texts) <= limit:
         return list(range(len(texts)))
     vectors = np.asarray(embed([query] + texts, 'query'), dtype='<f4')
@@ -171,9 +146,6 @@ def _closest(query: str, texts: list[str], embed: Embed, limit: int) -> list[int
     return [int(index) for index in np.argsort(-(vectors[1:] @ vectors[0]))[:limit]]
 
 
-# Desired/past role vectors per profile role list: the roles only change with the profile,
-# so they are embedded once instead of on every job. Keyed by the embedder too, so test
-# doubles and model switches never share vectors.
 _ROLE_VECTORS: OrderedDict[tuple, np.ndarray] = OrderedDict()
 _ROLE_VECTORS_MAX = 64
 _ROLE_VECTORS_LOCK = threading.Lock()
@@ -196,7 +168,6 @@ def _role_vectors(roles: list[str], embed: Embed) -> np.ndarray:
 
 
 def _closest_roles(query: str, roles: list[str], embed: Embed, limit: int) -> list[int]:
-    """Like ``_closest`` for the profile's roles, with the role vectors cached."""
     if len(roles) <= limit:
         return list(range(len(roles)))
     matrix = _role_vectors(roles, embed)
@@ -206,9 +177,6 @@ def _closest_roles(query: str, roles: list[str], embed: Embed, limit: int) -> li
 
 
 def rerank_all(rerank: Rerank, requests: list[tuple[str, list[str]]], workers: int = 1) -> list[list[float]]:
-    """Scores for every (query, documents) request, in order. Identical requests are sent
-    once; with ``workers`` > 1 the calls are pipelined so a multi-slot reranker stays busy.
-    An outage (``OSError``) in any call is raised, so the pair stays queued."""
     unique: dict[tuple[str, tuple[str, ...]], int] = {}
     for query, documents in requests:
         unique.setdefault((query, tuple(documents)), len(unique))
@@ -235,13 +203,9 @@ def compute_evidence(
     rerank: Rerank,
     rerank_workers: int = 1,
 ) -> dict[str, Any]:
-    """Score every extracted duty/requirement against the profile's best CV lines.
-
-    All reranker requests of the pair are collected first and then sent together
-    (``rerank_all``), so a reranker with several slots can work on them at once."""
     units = source['units']
     roles = source['roles']
-    context = _job_context(analysis, clean_text(title))  # posting title is untrusted text
+    context = _job_context(analysis, clean_text(title))
     items = scored_items(analysis)
     result: dict[str, Any] = {'items': [], 'role': None, 'domain': None, 'context': context}
     matrix = unpack_unit_vectors(unit_vectors, len(units))

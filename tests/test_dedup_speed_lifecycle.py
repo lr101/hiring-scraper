@@ -1,4 +1,3 @@
-"""Cross-board dedup, stable HTML ids, search/embedding speed and worker lifecycle (no database)."""
 import os
 import signal
 import threading
@@ -387,8 +386,6 @@ class LifecycleTests(unittest.TestCase):
         import subprocess
         import sys
         import textwrap
-        # The main thread holds the stop event's condition lock when SIGTERM
-        # arrives; a handler that called stop.set() itself would deadlock.
         script = textwrap.dedent('''
             import os, signal, threading
             from hiring_scraper.app.worker_lifecycle import install_stop_handlers
@@ -414,7 +411,6 @@ class LifecycleTests(unittest.TestCase):
         self.assertGreaterEqual(failures[-1], 120 * 0.75)
         backoff.reset()
         self.assertEqual(backoff.idle(), 3)
-        # Days of idling or an outage never overflow the exponent.
         self.assertEqual([backoff.idle() for _ in range(5000)][-1], 30)
         self.assertLessEqual([backoff.failure() for _ in range(5000)][-1], 120 * 1.25)
 

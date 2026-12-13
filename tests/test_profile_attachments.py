@@ -1,4 +1,3 @@
-"""Additional profile documents (Arbeitszeugnisse, certificates, portfolio, other)."""
 import asyncio
 import base64
 import json
@@ -117,15 +116,12 @@ class ProfileAttachmentPersistenceTests(unittest.TestCase):
         self.assertEqual(response.headers['content-type'], 'application/pdf')
         self.assertEqual(response.headers['cache-control'], 'no-store')
 
-        # Profile update keeps saved attachments intact
         profiles.update_profile(self.profile_id, profiles.ProfileRequest(name='Renamed'), self.session)
         self.assertEqual(len(profiles.list_attachments(self.profile_id, self.session)['items']), 1)
 
-        # Delete removes attachment
         self.assertEqual(profiles.delete_attachment(self.profile_id, created['id'], self.session).status_code, 204)
         self.assertEqual(profiles.list_attachments(self.profile_id, self.session)['items'], [])
 
-        # Cascade on profile deletion
         second = self.upload(filename='Zertifikat.pdf', category='certificate', label='CSWA')
         profiles.delete_profile(self.profile_id, self.session)
         self.assertIsNone(self.session.get(models.ProfileAttachment, second['id']))

@@ -1,4 +1,3 @@
-"""Smoke checks follow new migrations while still rejecting a stale database."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest

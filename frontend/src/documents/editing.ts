@@ -298,7 +298,6 @@ function splitInList(
     origin: 'user',
     ai_edited: isAiChange(target),
     reviewed_text: null,
-    // Restoring one half of a split would duplicate the other half.
     original_text: null,
   }
   const insertedUnit: Unit = {

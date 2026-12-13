@@ -1,4 +1,3 @@
-"""Laptop GPU: routing to the laptop while it is online, parallel slots, setup script."""
 import json
 import os
 import re
@@ -61,7 +60,7 @@ class LaptopGpuTests(unittest.TestCase):
         laptop_gpu.save(False, '100.64.0.7')
         with mock.patch.object(laptop_gpu, '_probe', return_value=3) as probe:
             self.assertEqual(local_llm.llm_url(), 'http://llm:8080')
-            probe.assert_not_called()  # Switched off: the laptop is never contacted.
+            probe.assert_not_called()
             laptop_gpu.save(True, '100.64.0.7')
             self.assertEqual(laptop_gpu.endpoint('llm'), ('http://100.64.0.7:8091', 3))
             self.assertEqual(laptop_gpu.endpoint('reranker'), ('http://100.64.0.7:8092', 3))
@@ -83,7 +82,7 @@ class LaptopGpuTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 local_llm.rerank('query', ['document'])
             self.assertEqual(local_llm.rerank_url(), 'http://llm-reranker:8080')
-            self.assertEqual(local_llm.llm_url(), 'http://100.64.0.7:8091')  # The LLM kept working.
+            self.assertEqual(local_llm.llm_url(), 'http://100.64.0.7:8091')
 
     def test_probe_requires_the_pinned_model(self):
         right, wrong = fake_server(LLM_MODEL_KEY, 2), fake_server('some/other-model', 4)

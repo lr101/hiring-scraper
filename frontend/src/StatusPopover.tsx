@@ -38,7 +38,6 @@ function writeCache(summary: CachedSummary) {
   try {
     window.sessionStorage.setItem(CACHE_KEY, JSON.stringify(summary))
   } catch {
-    // Ignore storage quota or private mode failures.
   }
 }
 

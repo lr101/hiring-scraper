@@ -1,4 +1,3 @@
-"""Job search ranking, materialized snapshots, and refresh queue operations."""
 from __future__ import annotations
 
 import hashlib
@@ -59,15 +58,11 @@ from hiring_scraper.app.board_scope import (
 _LOG = logging.getLogger(__name__)
 _SEARCH_SNAPSHOT_REFRESH_DELAY_SECONDS = 2.0
 _SEARCH_SNAPSHOT_REFRESH_LEASE_SECONDS = 15 * 60
-# A failing refresh waits 5s, 10s, 20s ... up to 10 minutes, and is dropped after
-# this many consecutive failures; the next search request enqueues it afresh.
 _SEARCH_SNAPSHOT_RETRY_BASE_SECONDS = 5.0
 _SEARCH_SNAPSHOT_RETRY_MAX_SECONDS = 600.0
 _SEARCH_SNAPSHOT_MAX_FAILURES = 8
 SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS = 15 * 60
 WORK_LOCATION_GEOGRAPHY_VERSION = 'work-location-text-v2'
-
-
 
 
 def _location_text_patterns(value: str) -> set[str]:
@@ -88,7 +83,6 @@ def _remote_job_candidate():
 
 def _job_area_candidates(latitude: float, longitude: float, radius_km: float,
                          place: str | None, location_scope: str):
-    """Broadly narrow jobs before Python performs exact workplace and remote checks."""
     expiry_clause = or_(Job.raw_metadata["validThrough"].as_string().is_not(None),
                         Job.raw_metadata["valid_through"].as_string().is_not(None))
     if location_scope == 'remote':
@@ -190,21 +184,11 @@ def _scope_candidate_branches(
     work_style: str,
     posting_status: str,
 ) -> list[Any]:
-    """Build index-friendly UNION branches for Germany-wide or German-state scopes.
-
-    Separating cross-table OR branches (company/employer state vs precomputed
-    job columns vs remote jobs) lets PostgreSQL use each table's index instead
-    of scanning the full job inventory. Any row whose precomputed scope is NULL
-    or stale enters the legacy ILIKE/bounds branch via the version index.
-    A separate branch starts from the dirty table for jobs with edited locations.
-    """
     version = job_location_scope.LOCATION_SCOPE_VERSION
     posting_filter = posting_status_filter(posting_status)
     include_remote = location_scope in {"remote", "area_remote"} or work_style == "remote"
     employer_company = aliased(Company)
     branches: list[Any] = []
-    # Employer/feed candidates only admit postings that state no workplace at all;
-    # result_scope keeps those as "location unknown" and rejects the rest.
     if employer_country:
         branches.extend([
             select(Job.id, Job.feed_id).join(Job.feed).join(JobFeed.company).where(
@@ -298,9 +282,6 @@ def job_json(job: Job, *, include_description: bool = False) -> dict[str, Any]:
     feed, source_company = job.feed, job.feed.company
     from hiring_scraper.app.job_ingestion import needs_last_seen_refresh
     last_seen_at = job.last_seen_at
-    # Ingestion refreshes ``last_seen_at`` only every JOB_LAST_SEEN_REFRESH_HOURS. A
-    # posting seen within that window before the feed's last check, and not missed
-    # by a complete scan, was in that scan too; an omitted one keeps its real date.
     if (job.is_active and feed.last_checked_at is not None and not job.missing_complete_scans
             and last_seen_at is not None
             and not needs_last_seen_refresh(last_seen_at, feed.last_checked_at)):
@@ -418,7 +399,6 @@ def profile_match(job, profile, scope, semantic_documents=None):
 
 
 def _apply_profile_match_scope(match, scope):
-    """External geography remains authoritative after local scoring."""
     return apply_profile_match_scope(match, scope)
 
 
@@ -432,10 +412,6 @@ def result_scope(job, latitude, longitude, radius_km, place, country, state=None
         if text_scope is not None:
             return {'eligible': text_scope, 'reason': None if text_scope else 'outside_area',
                     'unknowns': [], 'match_kind': 'work_location' if text_scope else None}
-        # The work location decides, never the employer's or feed's country: a German
-        # company's role in Romania is not a job in Germany. An explicit German
-        # workplace country code counts; a posting that states no workplace at all
-        # stays visible, flagged as location unknown.
         if any(str(location.country_code or "").casefold() == "de" for location in job.locations):
             return {'eligible': True, 'reason': None, 'unknowns': [], 'match_kind': 'work_location'}
         return (unknown_location_scope(job, country=employer_country) or
@@ -448,8 +424,6 @@ def result_scope(job, latitude, longitude, radius_km, place, country, state=None
         if text_scope is not None:
             return {'eligible': text_scope, 'reason': None if text_scope else 'outside_area',
                     'unknowns': [], 'match_kind': 'work_location' if text_scope else None}
-        # The employer's state is not evidence of the workplace; a posting without
-        # any stated workplace stays visible, flagged as location unknown.
         return (unknown_location_scope(job, state=state) or
                 {'eligible': False, 'reason': 'outside_area', 'unknowns': [], 'match_kind': None})
     return geographic_scope(job, latitude, longitude, radius_km, place, country,
@@ -468,12 +442,6 @@ def _search_scope(job, latitude, longitude, radius_km, place, country,
 
 
 class _ScopedWinners:
-    """Incremental scope checks and duplicate grouping over streamed candidate ids.
-
-    ``add`` scores only the newly fetched ids; the duplicate groups seen so far
-    are kept, so paging through a ranked stream stays linear.
-    """
-
     def __init__(self, latitude, longitude, radius_km, place, country, location_scope,
                  state, employer_country, posting_status='open'):
         self.args = (latitude, longitude, radius_km, place, country, location_scope,
@@ -524,7 +492,6 @@ class _ScopedWinners:
 
 def _scoped_candidate_winners(session, candidate_ids, latitude, longitude, radius_km,
                               place, country, location_scope, state, employer_country, posting_status='open'):
-    """Stream scope checks and retain only the canonical job from each duplicate group."""
     accumulator = _ScopedWinners(latitude, longitude, radius_km, place, country, location_scope,
                                  state, employer_country, posting_status)
     accumulator.add(session, candidate_ids)
@@ -736,7 +703,6 @@ def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any]
                  criteria: dict[str, Any],
                  preserve_snapshot_key: str | None = None,
                  is_prewarmed: bool = False) -> JobSearchSnapshot:
-    """Fetch a cached ordered result or materialize it once for later page reads."""
     snapshot = session.get(JobSearchSnapshot, key)
     if snapshot is not None:
         if is_prewarmed:
@@ -754,11 +720,9 @@ def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any]
     ).on_conflict_do_nothing(index_elements=['key']).returning(JobSearchSnapshot.key)
     inserted_key = session.scalar(insert_statement)
     if inserted_key is None:
-        # A concurrent request owns this key and has committed the complete row set.
         snapshot = session.get(JobSearchSnapshot, key)
         if snapshot is not None:
             return snapshot
-        # The competing transaction rolled back; this request can safely retry.
         return _search_page(session, candidate_ids, profiles, key, generation, source_count, source_feed_count,
                             prefilter_filtered,
                             sort, latitude, longitude,
@@ -774,9 +738,6 @@ def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any]
                                    'profile_conflict', 'below_score', 'uncertain'), 0),
     }
     application_profile_ids = session.scalars(select(JobApplication.profile_id).distinct()).all()
-    # Attach every retained source copy before grouping the candidate set. If
-    # indexing happens after winner selection, aliases bridged through a saved
-    # vacancy can survive together in the first snapshot built after migration.
     if application_profile_ids:
         for start in range(0, len(candidate_ids), 200):
             batch_ids = candidate_ids[start:start + 200]
@@ -802,8 +763,6 @@ def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any]
         for name, count in prefilter_filtered.items():
             combined_counts['filtered'][name] += count
 
-    # The job graph and profile matches stay bounded to one batch. Only the
-    # compact canonical candidate IDs and exact scope results survive the scan.
     for start in range(0, len(winner_ids), 200):
         batch_ids = winner_ids[start:start + 200]
         jobs = session.scalars(select(Job).where(Job.id.in_(batch_ids)).options(
@@ -869,7 +828,6 @@ def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any]
         'country': employer_country,
         'criteria': criteria,
     }
-    # A snapshot stores one scoped row per canonical job; bound both age and count.
     stale_filter = or_(
         and_(JobSearchSnapshot.is_prewarmed.is_(True),
              JobSearchSnapshot.created_at < now - timedelta(seconds=SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)),
@@ -892,7 +850,6 @@ def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any]
 
 
 def _index_unlinked_application_copies(session: Session, profile_ids, jobs) -> None:
-    """Retain a shared group ID for untracked source copies used by search."""
     jobs = list(jobs)
     if not jobs:
         return
@@ -919,9 +876,6 @@ def search_criteria_match(snapshot_criteria: Any, criteria: dict[str, Any]) -> b
 
 def latest_stale_snapshot(session: Session, generation: int,
                            criteria: dict[str, Any]) -> JobSearchSnapshot | None:
-    # Freshness buckets are cache versions, not user-visible search criteria.
-    # Reuse the prior bucket while the worker builds the current one, but keep
-    # the stale window no longer than one bucket so expiry checks stay bounded.
     stale_before = utcnow() - timedelta(seconds=SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)
     snapshot = session.scalars(select(JobSearchSnapshot).where(
         JobSearchSnapshot.criteria_hash == _search_criteria_hash(criteria),
@@ -948,12 +902,9 @@ def _scoped_job_rows_statement(
     posting_status: str,
     company_feed_ids: list[int] | None = None,
 ):
-    """Build one query returning ``(job_id, feed_id)`` for Germany or state scopes."""
     posting_filter = posting_status_filter(posting_status)
     has_extra_filters = company_id is not None or bool(normalized_query) or work_style in {'hybrid', 'onsite'}
     if work_style == 'remote' and not has_extra_filters:
-        # When work_style == 'remote', remote is both an OR branch of the scope
-        # filter and an AND requirement, so (other OR remote) AND remote == remote.
         return select(Job.id, Job.feed_id).where(posting_filter, _remote_job_candidate()).order_by(Job.id.asc())
 
     if not has_extra_filters and work_style == 'all':
@@ -967,8 +918,6 @@ def _scoped_job_rows_statement(
     filters = [posting_filter]
     company_filter = None
     if company_id is not None:
-        # Materialization supplies concrete IDs so an empty company feed set
-        # cannot be estimated as a large fraction of a shared board's inventory.
         feed_ids = (company_feed_ids if company_feed_ids is not None else
                     select(JobFeed.id).where(JobFeed.company_id == company_id))
         company_filter = company_jobs_clause([company_id], feed_ids)
@@ -1004,7 +953,6 @@ def materialize_search_snapshot(session: Session, profiles: list[UserProfile], k
                                  thresholds: dict[int | None, tuple[int, bool]],
                                  *, preserve_snapshot_key: str | None = None,
                                  is_prewarmed: bool = False) -> JobSearchSnapshot:
-    """Build the full scoped result set for a request, outside the response path when possible."""
     latitude = criteria['latitude']
     longitude = criteria['longitude']
     radius_km = criteria['radius_km']
@@ -1021,9 +969,6 @@ def materialize_search_snapshot(session: Session, profiles: list[UserProfile], k
                         if company_id is not None else None)
 
     if employer_country or state:
-        # For country/state scopes, source_filters and candidate filters are
-        # identical, so compute source_count, source_feed_count and candidate_ids
-        # in one indexed pass instead of running the scope filter twice.
         rows = session.execute(_scoped_job_rows_statement(
             employer_country=employer_country,
             state=state,
@@ -1097,7 +1042,6 @@ def enqueue_search_snapshot_refresh(
     prewarm: bool = False,
     commit: bool = True,
 ) -> bool:
-    """Coalesce refresh requests for identical criteria and report whether the queue changed."""
     signature = hashlib.sha256(json.dumps(
         criteria, sort_keys=True, ensure_ascii=False, separators=(',', ':')
     ).encode('utf-8')).hexdigest()
@@ -1120,11 +1064,7 @@ def enqueue_search_snapshot_refresh(
     ).on_conflict_do_update(index_elements=['key'], set_={
         'criteria': criteria,
         'prewarm': or_(refresh_table.c.prewarm, prewarm),
-        # A user search on a queued prewarm item promotes it ahead of background work.
         'interactive': or_(refresh_table.c.interactive, not prewarm),
-        # Keep the original debounce start for an idle item so steady search
-        # traffic cannot postpone it forever. During a live lease, move this
-        # timestamp to mark that a follow-up pass is needed after the lease.
         'requested_at': coalesced_request_time,
     }, where=refresh_table.c.prewarm.is_(False) if prewarm else None)
     written = bool(session.execute(statement).rowcount)
@@ -1160,7 +1100,6 @@ def _profile_area_criteria(profile: UserProfile, current_bucket: int) -> list[di
 
 
 def enqueue_profile_area_prewarm(session: Session, profile: UserProfile) -> int:
-    """Queue missing prewarm snapshots for one profile's default search area without committing."""
     current_bucket = int(utcnow().timestamp() // SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)
     variants = _profile_area_criteria(profile, current_bucket)
     if not variants:
@@ -1175,7 +1114,6 @@ def enqueue_profile_area_prewarm(session: Session, profile: UserProfile) -> int:
 
 
 def prewarm_profile_location_snapshots_once() -> int:
-    """Queue profileless browse snapshots for every saved profile/configured area."""
     now = utcnow()
     current_bucket = int(now.timestamp() // SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)
     locations: dict[str, dict[str, Any]] = {}
@@ -1192,8 +1130,6 @@ def prewarm_profile_location_snapshots_once() -> int:
             ConfiguredLocation.enabled.is_(True)).order_by(ConfiguredLocation.id)):
             state = canonical_state(location.state) if location.search_scope == "state" else None
             employer_country = "DE" if location.search_scope == "country" else None
-            # Both country=None (no profile selected) and country="DE" (DE profile selected)
-            # are requested by the board UI for configured locations.
             for scope_country in (None, "DE"):
                 base = {
                     "matching_version": MATCHING_VERSION,
@@ -1206,8 +1142,6 @@ def prewarm_profile_location_snapshots_once() -> int:
                     "country": scope_country,
                     "state": state, "employer_country": employer_country, "profiles": [],
                 }
-                # The frontend's boardLocationParams omits coordinates for state and
-                # country selections, so use the same safe defaults as list_jobs.
                 if state or employer_country:
                     base.update(latitude=49.0068705, longitude=8.4034195, radius_km=15, place=None)
                 add_area_variants(base, broad_scope=not (state or employer_country))
@@ -1257,17 +1191,11 @@ def _claim_search_snapshot_refresh() -> tuple[str, dict[str, Any], str, datetime
 
 
 def search_refresh_retry_delay(failures: int) -> float:
-    """Capped exponential delay before retry number ``failures`` (1-based)."""
     exponent = min(max(int(failures) - 1, 0), 16)
     return min(_SEARCH_SNAPSHOT_RETRY_MAX_SECONDS, _SEARCH_SNAPSHOT_RETRY_BASE_SECONDS * (2 ** exponent))
 
 
 def _search_refresh_retry_at(failure_count_column):
-    """SQL ``requested_at`` that delays the next claim by the retry backoff.
-
-    Claims wait ``_SEARCH_SNAPSHOT_REFRESH_DELAY_SECONDS`` past ``requested_at``,
-    so the backoff is added on top of that debounce.
-    """
     now = utcnow()
     delays = [search_refresh_retry_delay(failures) for failures in range(1, _SEARCH_SNAPSHOT_MAX_FAILURES + 1)]
     return case(
@@ -1287,16 +1215,12 @@ def _finish_search_snapshot_refresh(key: str, token: str, requested_at: datetime
             if removed.rowcount:
                 return
         else:
-            # Give up on a refresh that keeps failing unless a newer request
-            # arrived meanwhile; a later search simply enqueues it again.
             dropped = session.execute(delete(JobSearchRefresh).where(
                 *unchanged, JobSearchRefresh.failure_count >= _SEARCH_SNAPSHOT_MAX_FAILURES - 1))
             if dropped.rowcount:
                 _LOG.error("Dropped search snapshot refresh %s after %s consecutive failures",
                            key, _SEARCH_SNAPSHOT_MAX_FAILURES)
                 return
-        # Conditional DML rechecks ownership after any concurrent enqueue or
-        # reclaim. A follow-up request keeps its timestamp and stays queued.
         session.execute(update(JobSearchRefresh).where(*owned).values(
             lease_token=None, lease_until=None,
             requested_at=case((JobSearchRefresh.requested_at == requested_at,
@@ -1308,7 +1232,6 @@ def _finish_search_snapshot_refresh(key: str, token: str, requested_at: datetime
 
 
 def process_search_snapshot_refresh_once() -> bool:
-    """Process one queued refresh; called by the dedicated search worker."""
     try:
         claimed = _claim_search_snapshot_refresh()
     except Exception:
@@ -1318,8 +1241,6 @@ def process_search_snapshot_refresh_once() -> bool:
         return False
     key, criteria, token, requested_at, prewarm = claimed
     try:
-        # On-demand work can cross a boundary; proactive work can target the
-        # next bucket so it is ready before the current snapshot expires.
         criteria = dict(criteria)
         current_bucket = int(utcnow().timestamp() // SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)
         try:
@@ -1376,7 +1297,6 @@ def semantic_jobs_page(session: Session, vector: list[float], *,
                         employer_country: str | None, profile: UserProfile | None,
                         offset: int, limit: int, job_status: str | None,
                         posting_status: str = 'open') -> dict[str, Any]:
-    """Return nearby jobs in local-model relevance order without profile-match data."""
     session.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
     session.execute(text("SET LOCAL hnsw.ef_search = 100"))
     session.execute(text("SET LOCAL hnsw.max_scan_tuples = 100000"))
@@ -1455,7 +1375,6 @@ def semantic_jobs_page(session: Session, vector: list[float], *,
         candidate_ids.extend(chunk_ids)
         score_by_id.update({int(row.id): float(row.semantic_distance) for row in candidates})
         fetch_offset += len(candidates)
-        # Score only the new chunk; earlier duplicate groups carry over.
         scoped_winners.add(session, chunk_ids)
         winners, scoped_count, geo_filtered = scoped_winners.result()
         scopes = dict(winners)

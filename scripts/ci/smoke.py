@@ -1,4 +1,3 @@
-"""Exercise the deployed PostgreSQL app using isolated CI data."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -66,8 +65,6 @@ def database_counts() -> dict:
 
 
 def exercise_company_domain_index() -> None:
-    # A lease-only update still inserts a new tuple into every index when the
-    # indexed lease column changes, including ix_companies_domain.
     with SessionLocal.begin() as session:
         company = session.scalars(select(Company).limit(1)).first()
         assert company is not None, 'The company fixture was not imported'
@@ -79,9 +76,6 @@ def exercise_collation_repair_migration() -> None:
     from alembic.config import Config
 
     config = Config(str(Path(__file__).resolve().parents[2] / 'alembic.ini'))
-    # Force stale catalog metadata, then run the real migration on the fresh
-    # CI database. Rewinding newer empty-table migrations lets CI exercise the
-    # historical repair against every current migration without deleting data.
     admin_url = (
         f"postgresql+psycopg://postgres:{quote(postgres_password, safe='')}@db:5432/hiring"
     )
@@ -107,9 +101,6 @@ def exercise_collation_repair_migration() -> None:
             os.environ['DATABASE_URL'] = app_database_url
 
         with admin_engine.begin() as connection:
-            # Alembic represents the mergepoint downgrade as both parent
-            # revisions. Keep the app/journey parent applied and mark only the
-            # collation branch as pending so this upgrade executes 0025 again.
             deleted = connection.execute(text(
                 "DELETE FROM alembic_version "
                 "WHERE version_num = '0025_postgres_collation_repair'"
@@ -150,9 +141,6 @@ def exercise_collation_repair_migration() -> None:
         app_database_url = os.environ['DATABASE_URL']
         os.environ['DATABASE_URL'] = admin_url
         try:
-            # Hold the probe table so the concurrent reindex pauses. While it
-            # waits, the recorded collation version must still be stale; this
-            # checks the ordering through PostgreSQL's observable behavior.
             with ThreadPoolExecutor(max_workers=1) as executor:
                 with admin_engine.connect() as blocker:
                     blocking_transaction = blocker.begin()

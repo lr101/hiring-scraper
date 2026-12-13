@@ -5,8 +5,6 @@ export type DescriptionBlock =
   | { type: 'paragraph'; text: string }
   | { type: 'list'; items: string[] }
 
-// Long postings stay open through the role's duties and requirements; company
-// story, benefits and legal text after them are one click away.
 const COLLAPSED_CHARS = 2000
 const COLLAPSE_THRESHOLD = 3400
 const MIN_HIDDEN_CHARS = 600
@@ -16,7 +14,6 @@ function blockLength(block: DescriptionBlock) {
   return block.type === 'list' ? block.items.reduce((total, item) => total + item.length + 20, 0) : block.text.length + 40
 }
 
-/** Fallback for an API response without blocks: blank lines separate paragraphs. */
 function textBlocks(text: string): DescriptionBlock[] {
   return text.split(/\n{2,}/).map(part => part.trim()).filter(Boolean).map(part => {
     const lines = part.split('\n')
@@ -29,8 +26,6 @@ function textBlocks(text: string): DescriptionBlock[] {
 }
 
 function collapsedView(all: DescriptionBlock[]): DescriptionBlock[] {
-  // End after the last duties/requirements section: at the next heading of
-  // any other kind once that section is over.
   let lastRoleHeading = -1
   all.forEach((block, index) => {
     if (block.type === 'heading' && block.section && ROLE_SECTIONS.has(block.section)) lastRoleHeading = index
@@ -40,7 +35,6 @@ function collapsedView(all: DescriptionBlock[]): DescriptionBlock[] {
       && !(block.section && ROLE_SECTIONS.has(block.section)))
     return nextHeading < 0 ? all : all.slice(0, nextHeading)
   }
-  // No recognizable sections: show a first stretch, ending at a block boundary.
   let used = 0
   const collapsed: DescriptionBlock[] = []
   for (const block of all) {
@@ -49,7 +43,6 @@ function collapsedView(all: DescriptionBlock[]): DescriptionBlock[] {
     collapsed.push(block)
     used += blockLength(block)
   }
-  // Never end a collapsed view on a heading without its content.
   while (collapsed.length > 1 && collapsed[collapsed.length - 1].type === 'heading') collapsed.pop()
   return collapsed
 }

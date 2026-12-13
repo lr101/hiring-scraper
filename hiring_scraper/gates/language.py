@@ -1,4 +1,3 @@
-"""CEFR, native-level, and qualitative language requirement gate for v2."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -67,19 +66,16 @@ _NON_LANG_DOMAIN_RE = re.compile(
     re.I,
 )
 
-# Explicit CEFR token (guarded against driving-license Klasse C1 and highway A1/A2/B1/B2).
 _CEFR_TOKEN_RE = re.compile(
     r'(?<!Klasse\s)(?<!Class\s)(?<!Autobahn\s)(?<!Bundesstraße\s)'
     r'\b(A1|A2|B1|B2|C1|C2)\b(?!\s*(?:E\b|license|licence|führerschein))',
     re.I,
 )
-# Unambiguous mandatory native-level / near-native -> C2 (rank 6)
 _NATIVE_LEVEL_RE = re.compile(
     r'\b(?:native[- ]?level|near[- ]?native|native[- ]?like|'
     r'auf\s+muttersprach\w*niveau|muttersprach\w*niveau)\b',
     re.I,
 )
-# Unambiguous mandatory native speaker / Muttersprache -> NATIVE (rank 7)
 _STRICT_NATIVE_RE = re.compile(
     r'\b(?:mother\s+tongue|first\s+language|'
     r'muttersprache\w*|muttersprachlich\w*|muttersprachler\w*|'
@@ -89,8 +85,6 @@ _STRICT_NATIVE_RE = re.compile(
     r'integrations?|tooling|features?|support|ads?|advertising|content|experience|ui|sdk|apis?|modules?|components?|clients?)))\b',
     re.I,
 )
-# Qualitative fluency offered as an alternative/lower bound alongside native
-# (e.g. "fluent or native", "business fluent / native", "verhandlungssicher oder muttersprachlich").
 _QUALITATIVE_NATIVE_ALT_RE = re.compile(
     r'\b(?:'
     r'(?:fluent|business[- ]?fluent|verhandlungssicher\w*|fließend\w*|fliessend\w*|'
@@ -105,7 +99,6 @@ _QUALITATIVE_NATIVE_ALT_RE = re.compile(
     re.I,
 )
 
-# Qualitative fluency (NEVER hard fail: estimate floor for verify flag only).
 _QUALITATIVE_LEVELS: tuple[tuple[re.Pattern[str], str, list[str]], ...] = (
     (
         re.compile(
@@ -152,8 +145,6 @@ _LANG_MODALITY_RE = re.compile(
     r'schriftlich\w*|mündlich\w*)\b',
     re.I,
 )
-# Nouns directly following a language name that denote non-applicant objects/learners/materials
-# (e.g. "Support English learners at C1 level", "German courses", "English exams").
 _NON_APPLICANT_LANG_OBJECT_RE = re.compile(
     r'^\s+(?:learners?|students?|pupils?|tutors?|teachers?|instructors?|classes?|courses?|lessons?|'
     r'tutorials?|curricul\w*|exams?|tests?|assessments?|materials?|content|texts?|documents?|'
@@ -198,7 +189,6 @@ _NON_APPLICANT_PREPOSITION_RE = re.compile(
     re.I,
 )
 
-# Extended localized language names mapping -> canonical English name.
 _EXTRA_LANG_ALIASES = {
     'deutsch': 'German',
     'deutschkenntnisse': 'German',
@@ -262,7 +252,6 @@ _EXTRA_LANG_ALIASES = {
 
 
 def canonical_language(name: str) -> str:
-    """Normalize a localized language name (e.g. 'Deutsch', 'Englisch') to canonical English."""
     cleaned = str(name or '').strip()
     if not cleaned:
         return ''
@@ -273,7 +262,6 @@ def canonical_language(name: str) -> str:
 
 
 def normalize_profile_level(level: Any) -> str | None:
-    """Normalize a profile language level string to A1..C2 or NATIVE."""
     text = str(level or '').strip().upper()
     if text in CEFR_RANK:
         return text
@@ -305,16 +293,12 @@ def _cached_profile_languages(
 
 
 def _extract_explicit_levels(segment: str) -> list[str]:
-    """Extract all explicit CEFR or unambiguous native/native-level tokens in ``segment``."""
     if not segment or _DRIVING_LICENSE_RE.search(segment):
         return []
     cleaned = _OPTIONAL_SUBCLAUSE_RE.sub(' ', segment)
     found: list[str] = []
     for m in _CEFR_TOKEN_RE.finditer(cleaned):
         found.append(m.group(1).upper())
-    # If qualitative fluency is offered as an alternative/lower bound to native
-    # (e.g. "fluent or native", "verhandlungssicher oder muttersprachlich"),
-    # the minimum acceptable level is qualitative -> never a hard native floor.
     if not _QUALITATIVE_NATIVE_ALT_RE.search(cleaned):
         if _NATIVE_LEVEL_RE.search(cleaned):
             found.append('C2')
@@ -379,7 +363,6 @@ _LEVEL_INTERNAL_OR_RE = re.compile(
 
 
 def _strip_parens_and_levels(text: str) -> str:
-    """Strip parentheticals, level-internal ORs, CEFR tokens, and native tokens to inspect bare connectors."""
     s = _PAREN_RE.sub(' ', text)
     s = _LEVEL_INTERNAL_OR_RE.sub(' ', s)
     s = _CEFR_TOKEN_RE.sub(' ', s)
@@ -390,7 +373,6 @@ def _strip_parens_and_levels(text: str) -> str:
 
 
 def _split_language_clauses(sentence: str) -> list[str]:
-    """Split a sentence into independent language clauses while keeping coordinated pairs intact."""
     working, protected = mask_parens(sentence)
     raw = _LANG_CLAUSE_SPLIT_RE.split(working)
     out = []
@@ -437,10 +419,6 @@ _UNRESOLVED_TRAILING_OR_RE = re.compile(
 def _extract_language_requirements(
     parsed_texts: tuple[tuple[str, bool, tuple[tuple[str, str], ...]], ...],
 ) -> list[dict[str, Any]]:
-    """Extract structured language requirements (explicit hard floors + qualitative wishes).
-
-    ``parsed_texts`` is a tuple of ``(source, force_requirements_scope, scoped_sentences)``.
-    """
     extracted: list[dict[str, Any]] = []
     for source, force_req, sentences in parsed_texts:
         for sentence, scope in sentences:
@@ -474,7 +452,6 @@ def _extract_language_requirements(
                 )
                 if not hits:
                     continue
-                # Deduplicate overlapping hits for the same language within one clause.
                 dedup_hits: list[tuple[str, re.Match]] = []
                 for lang, m in hits:
                     if dedup_hits and m.start() < dedup_hits[-1][1].end():
@@ -482,7 +459,6 @@ def _extract_language_requirements(
                     dedup_hits.append((lang, m))
                 hits = dedup_hits
 
-                # Per-hit local windows bounded by neighbouring language tokens.
                 n = len(hits)
                 per_hit: list[dict[str, Any]] = []
                 for i, (lang, m) in enumerate(hits):
@@ -491,8 +467,6 @@ def _extract_language_requirements(
                     before = clause[prev_end:m.start()]
                     after = clause[m.end():next_start]
 
-                    # Trim `after` at any separator that introduces a new clause/next language,
-                    # but preserve appositive level/modality modifiers (e.g. "Deutschkenntnisse, mindestens Niveau C1").
                     after_for_this = after
                     if i + 1 < n:
                         depth = 0
@@ -513,7 +487,6 @@ def _extract_language_requirements(
                         if split_pos is not None:
                             after_for_this = after[:split_pos]
 
-                    # Trim `before` to only what follows the previous separator outside parens.
                     before_for_this = before
                     if i > 0:
                         depth = 0
@@ -536,7 +509,6 @@ def _extract_language_requirements(
                         and not _LANG_LEVEL_START_RE.match(after_for_this)
                     )
 
-                    # Polarity check on the local window around this language mention.
                     start = sentence.find(clause) + m.start()
                     pol = requirement_polarity(sentence, start, start + len(m.group()))
                     local_window = f'{before_for_this} {clause[m.start():m.end()]} {after_for_this}'
@@ -550,7 +522,6 @@ def _extract_language_requirements(
                             )
                         )
                     )
-                    # Check explicit hard level in after_for_this first, then before_for_this.
                     explicit_after = [] if non_lang_tail else _extract_explicit_levels(after_for_this)
                     explicit_before = [] if non_lang_tail else _extract_explicit_levels(before_for_this)
                     explicit_levels = explicit_after or explicit_before
@@ -558,8 +529,6 @@ def _extract_language_requirements(
                     level_from_after = bool(explicit_after)
                     level_from_before = bool(explicit_before) and not explicit_after
 
-                    # Distinguish reassuring sufficiency statements ("B2 is enough", "B2 reicht aus")
-                    # without a mandatory minimum cue from strict hard floors.
                     sufficiency_only = bool(
                         explicit_level
                         and _CEFR_SUFFICIENCY_ONLY_RE.search(local_window)
@@ -599,9 +568,6 @@ def _extract_language_requirements(
                         'ambiguous_floor': False,
                     })
 
-                # Propagate SHARED trailing explicit floor backward across tight AND/OR coordination:
-                # e.g. "Deutsch und Englisch (C1)", "Deutsch oder Französisch (mindestens C1)",
-                # "Deutsch, Englisch oder Französisch (mindestens C1)".
                 for i in range(n - 2, -1, -1):
                     connector = clause[hits[i][1].end():hits[i + 1][1].start()]
                     if (
@@ -623,8 +589,6 @@ def _extract_language_requirements(
                         per_hit[i]['qual'] = per_hit[i + 1]['qual']
                         per_hit[i]['has_signal'] = True
 
-                # Propagate SHARED leading explicit floor forward across tight AND/OR coordination:
-                # e.g. "Mindestens C1 in Deutsch oder Französisch", "Sehr gute Deutsch- und Englischkenntnisse".
                 for i in range(n - 1):
                     connector = clause[hits[i][1].end():hits[i + 1][1].start()]
                     if (
@@ -646,9 +610,6 @@ def _extract_language_requirements(
                         per_hit[i + 1]['qual'] = per_hit[i]['qual']
                         per_hit[i + 1]['has_signal'] = True
 
-                # Bind every explicit floor to an applicant requirement (applicant cue /
-                # requirements section / modality / minimum requirement cue). Ambiguous
-                # wording without applicant binding becomes a review flag, never a hard hide.
                 clause_other_actor = bool(
                     _is_other_actor_subject(clause)
                     or _EXTERNAL_LANGUAGE_USE.search(clause)
@@ -685,10 +646,6 @@ def _extract_language_requirements(
                         item['explicit_level'] = None
                         item['ambiguous_floor'] = True
 
-                # Detect inter-language OR groups using connector stripped of parentheticals/levels
-                # so "Deutsch (C1 oder C2) und Englisch" is NOT an OR group, while
-                # "Deutsch oder Französisch (mindestens C1)" and
-                # "Deutsch, Englisch oder Französisch (mindestens C1)" ARE OR groups.
                 connectors = [
                     _strip_parens_and_levels(clause[left.end():right.start()])
                     for (_, left), (_, right) in zip(hits, hits[1:])
@@ -697,7 +654,6 @@ def _extract_language_requirements(
                     i for i, connector in enumerate(connectors)
                     if _OR_WORD_RE.search(connector) and not _AND_WORD_RE.search(connector)
                 }
-                # Comma-separated enumerations ending in OR also denote alternatives.
                 for boundary in tuple(or_boundaries):
                     i = boundary - 1
                     while i >= 0 and _COMMA_ONLY_RE.fullmatch(connectors[i]):
@@ -705,11 +661,6 @@ def _extract_language_requirements(
                         i -= 1
                 group = hashlib.sha256(f'{source}:{clause}'.encode()).hexdigest()[:16] if or_boundaries else None
 
-                # An OR arm with no identifiable language condition cannot
-                # establish an explicit incompatibility. Truncate trailing text at
-                # additive clause joins ('and'/'und'/'sowie'/, ) so unrelated skill
-                # ORs do not mask a language floor, and exempt level-equivalence or
-                # multi-level range wording ('B2 or C1', 'or equivalent', 'oder besser').
                 raw_trailing = clause[hits[-1][1].end():]
                 raw_leading = clause[:hits[0][1].start()]
                 trailing_scope = _ADDITIVE_TAIL_SPLIT_RE.split(
@@ -734,7 +685,6 @@ def _extract_language_requirements(
                         ambiguous = True
                     if unresolved_arm and explicit_level:
                         ambiguous = True
-                    # In neutral/duties scope, require explicit level, fluency cue, or requirement cue.
                     if not group and not req_section and not (
                         explicit_level
                         or item['qual']
@@ -761,7 +711,6 @@ def _evaluate_languages(
     parsed_texts: tuple[tuple[str, bool, tuple[tuple[str, str], ...]], ...],
     profile: dict,
 ) -> dict[str, Any]:
-    """Evaluate all language requirements against saved profile language facts."""
     raw_levels = profile.get('language_levels') or {}
     levels_key = tuple(sorted((str(k), str(v)) for k, v in raw_levels.items()))
     langs_key = tuple(str(lang) for lang in (profile.get('languages') or []) if str(lang).strip())
@@ -769,8 +718,6 @@ def _evaluate_languages(
 
     rows = _extract_language_requirements(parsed_texts)
 
-    # Collapse independent mandatory mentions of the same language to the strictest explicit floor
-    # (preserving OR groups intact).
     grouped: dict[str, list[dict[str, Any]]] = {}
     mandatory_by_lang: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -903,9 +850,6 @@ def _evaluate_languages(
                 'profile_quote': '',
             }
 
-        # Bare language requirement with no stated level or qualitative descriptor.
-        # If paired in an OR group with an explicit floor (e.g. "Deutsch (C1) oder Französisch"),
-        # treat an ambiguous bare arm as a review flag unless profile meets the sibling floor.
         if req['ambiguous_floor']:
             return 'unknown', {
                 'kind': 'language_unverified',
@@ -977,8 +921,6 @@ def _evaluate_languages(
             arm_outcomes.setdefault(req['alternative_arm'], []).append(
                 _eval_single(req, sibling_explicit_floor=sibling_floor)
             )
-        # An AND arm fails on any cited incompatibility and passes only when
-        # every member passes. Keep the deciding evidence for each OR arm.
         precedence = {'pass': 0, 'unknown': 1, 'fail': 2}
         outcomes = [
             max(arm, key=lambda outcome: precedence[outcome[0]])
@@ -994,8 +936,6 @@ def _evaluate_languages(
                 met_notes.append(payload['detail'])
                 met_details.append(payload)
         else:
-            # OR-alternative between languages: passes if ANY arm passes;
-            # otherwise emit a soft language verify/shortfall flag (never hard-fails).
             if any(st == 'pass' for st, _ in outcomes):
                 passed = next(p for st, p in outcomes if st == 'pass')
                 note = 'Language alternative met: ' + passed['detail']

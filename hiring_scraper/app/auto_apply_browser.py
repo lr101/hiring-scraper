@@ -1,9 +1,3 @@
-"""Autonomous browser lane. Only the auto-apply worker supplies submission authority.
-
-Interactive Apply Prep keeps its review-only guards. The ledger commits a durable
-receipt before this browser starts; every mutation checks that the claim is still
-authorised. A final application click is allowed once, through an explicit tool.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -15,6 +9,8 @@ import re
 import secrets
 import time
 from urllib.parse import urlsplit
+
+from playwright.async_api import Error as PlaywrightError
 
 from hiring_scraper.app import apply_session
 
@@ -192,7 +188,7 @@ class AutonomousApplySession(apply_session.ApplySession):
             raise apply_session.ToolRefused('Optional consent is not authorised. Leave it off.')
         try:
             await locator.set_checked(checked, timeout=4000)
-        except Exception:  # noqa: BLE001 - styled controls hide the native input
+        except PlaywrightError:
             await locator.evaluate('(el, v) => { if (el.checked !== v) (el.labels?.[0] || el).click(); }', checked)
         self.log('fill', f'{await self._label(locator)}: {"checked" if checked else "unchecked"}')
         return True
@@ -210,7 +206,6 @@ class AutonomousApplySession(apply_session.ApplySession):
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         key = hashlib.sha256(f'{origin}\n{email.casefold()}'.encode()).hexdigest()
         path = root / f'{key}.json'
-        # Exclusive creation handles concurrent sessions without overwriting existing credentials.
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
@@ -257,7 +252,6 @@ class AutonomousApplySession(apply_session.ApplySession):
             ]
             if 'cv' in self.files:
                 if cv_inputs:
-                    # Verify a visible CV file input actually has a file attached right now.
                     attached_now = False
                     for field in cv_inputs:
                         try:
@@ -265,7 +259,7 @@ class AutonomousApplySession(apply_session.ApplySession):
                             if count and int(count) > 0:
                                 attached_now = True
                                 break
-                        except Exception:  # noqa: BLE001
+                        except PlaywrightError:
                             continue
                     if not attached_now and 'cv' not in self._uploaded_documents:
                         raise apply_session.ToolRefused('Upload the CV before submitting the application.')
@@ -277,7 +271,6 @@ class AutonomousApplySession(apply_session.ApplySession):
             if errors:
                 raise apply_session.ToolRefused('Required or invalid fields remain. Fix them before submitting.')
             self._before_submit_text = ' '.join(observed['text'].split())
-            # Set BEFORE clicking: a timeout or crash cannot permit a second attempt.
             self.submission_attempted = True
             self._post_allowed_until = time.monotonic() + apply_session.POST_AFTER_CLICK_SECONDS
             await locator.click(timeout=10000)
@@ -322,7 +315,6 @@ class AutonomousApplySession(apply_session.ApplySession):
             await self._consent(locator, not checked)
             return
         info = await locator.evaluate(apply_session._CLICK_INFO_JS)
-        # Login/registration may post, but must be an explicitly named account action on a password form.
         account = bool(_ACCOUNT.search(info.get('text') or '')) and await locator.evaluate(
             'el => !!(el.form || el.closest("form"))?.querySelector("input[type=password]")')
         if account:
@@ -332,8 +324,6 @@ class AutonomousApplySession(apply_session.ApplySession):
             return
         text = info.get('text') or ''
         has_form = await locator.evaluate('el => !!el.form || !!el.closest("form")')
-        # "Apply" on an empty posting page may open the form; all explicit send controls
-        # (including React buttons outside <form>) must pass the single-attempt tool.
         final_words = re.search(r'\b(submit|send|absenden|abschicken|senden|einreichen|übermitteln|finish|complete)\b', text, re.I)
         possible_final = (has_form and info.get('type') == 'submit') or (
             bool(apply_session._SUBMIT_WORDS.search(text)) and (has_form or info.get('filled', 0) > 0))
@@ -341,9 +331,7 @@ class AutonomousApplySession(apply_session.ApplySession):
             raise apply_session.ToolRefused('Use submit_application for final application submission.')
         await super()._guarded_click(locator, label)
 
-
     def audit_summary(self) -> dict:
-        """Thread-safe, sanitized summary of actions taken during this autonomous run."""
         with self._lock:
             raw_entries = list(self._log)[-60:]
         actions = [cleaned for entry in raw_entries if isinstance(entry, dict)
@@ -356,7 +344,6 @@ class AutonomousApplySession(apply_session.ApplySession):
 
 
 def run_application(*, authorise, **kwargs) -> dict:
-    """Wait for one bounded run; close its browser and agent on every outcome."""
     session = AutonomousApplySession(authorise=authorise, **kwargs)
     try:
         session.start()
@@ -372,7 +359,7 @@ def run_application(*, authorise, **kwargs) -> dict:
                     'reason': 'Browser application timed out; check status.',
                     'audit': session.audit_summary()}
         page_emails: list[str] = []
-        if not session.submitted and not session.submission_attempted and session.state != 'closed':
+        if not session.submitted and not session.submission_attempted and session.state not in {'failed', 'closed'}:
             try:
                 raw = session.call(session.page.evaluate(
                     "() => [...document.querySelectorAll('a[href^=\"mailto:\"]')]"
@@ -381,7 +368,7 @@ def run_application(*, authorise, **kwargs) -> dict:
                 ), timeout=5)
                 if isinstance(raw, list):
                     page_emails = [str(item)[:254] for item in raw if isinstance(item, str)]
-            except Exception:  # noqa: BLE001 - best-effort only
+            except (PlaywrightError, apply_session.SessionError, TimeoutError):
                 page_emails = []
         return {'submitted': session.submitted, 'attempted': session.submission_attempted,
                 'reason': session.confirmation or '; '.join(session.needs_user) or session.summary or session.message,

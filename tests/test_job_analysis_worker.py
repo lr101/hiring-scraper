@@ -1,4 +1,3 @@
-"""Background local-model pipeline: analysis, CV units and pair evidence reach Journey."""
 import threading
 import unittest
 from unittest.mock import patch
@@ -37,8 +36,6 @@ def fake_rerank(query, documents):
 
 class JobAnalysisWorkerTests(unittest.TestCase):
     def setUp(self):
-        # These tests cover the analysis pipeline itself, including how out-of-area postings
-        # are ordered when the scrape-time filter is off; tests/test_scrape_filter.py covers it on.
         env = patch.dict('os.environ', {'SCRAPE_FILTER': '0'})
         env.start()
         self.addCleanup(env.stop)
@@ -60,7 +57,6 @@ class JobAnalysisWorkerTests(unittest.TestCase):
                                                     country_code='DE'))
             session.add_all([profile, feed, near, far])
             session.flush()
-            # The far job is newer, but the in-area job must be analysed first.
             self.profile_id, self.near_id, self.far_id = profile.id, near.id, far.id
             source_changes.jobs_changed(session, [near.id, far.id])
             profile_text = profile_embedding_text(profile.matching_preferences)
@@ -105,14 +101,12 @@ class JobAnalysisWorkerTests(unittest.TestCase):
             self.assertEqual(row.status, 'ok')
             self.assertEqual([d['text'] for d in row.payload['duties']], ['Build Python services.'])
             self.assertIn(self.near_id, session.scalars(select(models.MatchDirtyJob.job_id)).all())
-        # Analysis alone is not enough: the pair evidence is still missing.
         self.assertTrue(self.match(self.near_id)['pending'])
         self.assertTrue(worker.refresh_profile_units_once(embed_fn=fake_embed))
         self.assertEqual(worker.refresh_evidence_once(embed_fn=fake_embed, rerank_fn=fake_rerank), 1)
         result = self.match(self.near_id)
         self.assertFalse(result['pending'])
         self.assertGreaterEqual(result['score'], 65)
-        # Journey picks the job up from the rematch queue.
         self.assertTrue(job_search.refresh_dirty_job_matches_once())
         with self.factory() as session:
             states = session.scalars(select(models.JobApplication.job_id)).all()
@@ -127,7 +121,6 @@ class JobAnalysisWorkerTests(unittest.TestCase):
             row = session.get(models.JobAnalysis, self.near_id)
             self.assertEqual(row.status, 'failed')
             self.assertIsNotNone(row.retry_at)
-        # The failed job waits for its retry time; the next job is analysed meanwhile.
         def edit_during_inference(lines):
             with self.factory.begin() as session:
                 session.get(models.Job, self.far_id).description = 'Completely different text.'
@@ -162,12 +155,10 @@ class JobAnalysisWorkerTests(unittest.TestCase):
         with self.factory() as session:
             self.assertEqual(session.get(models.JobAnalysis, self.near_id).status, 'stale')
         self.assertFalse(self.match(self.near_id)['pending'])
-        # Both jobs need work; the in-area stale job comes first.
         self.assertEqual(worker.analyse_next_job(analyse=lambda lines: LLM_OUTPUT.replace(
             'Experience with PostgreSQL.', 'Kubernetes required.')), self.near_id)
         with self.factory() as session:
             self.assertEqual(session.get(models.JobAnalysis, self.near_id).status, 'ok')
-
 
     def analyse_and_match_near(self):
         worker.analyse_next_job(analyse=lambda lines: LLM_OUTPUT)
@@ -204,7 +195,6 @@ class JobAnalysisWorkerTests(unittest.TestCase):
             calls.append(query)
             return fake_rerank(query, documents)
         worker.refresh_evidence_once(embed_fn=fake_embed, rerank_fn=rerank_while_cv_changes)
-        # The result for the old request was not published over the newer one.
         self.assertIsNotNone(self.evidence_request(self.near_id))
         with self.factory() as session:
             self.assertIsNone(session.get(models.MatchEvidence, (self.profile_id, self.near_id)))
@@ -218,7 +208,7 @@ class JobAnalysisWorkerTests(unittest.TestCase):
             session.get(models.Job, self.near_id).is_active = False
             source_changes.jobs_changed(session, [self.near_id])
         worker.refresh_profile_units_once(embed_fn=fake_embed)
-        worker.refresh_evidence_once(embed_fn=fake_embed, rerank_fn=fake_rerank)  # drops the closed pair
+        worker.refresh_evidence_once(embed_fn=fake_embed, rerank_fn=fake_rerank)
         self.assertIsNone(self.evidence_request(self.near_id))
         with self.factory.begin() as session:
             session.get(models.Job, self.near_id).is_active = True
@@ -255,7 +245,6 @@ class JobAnalysisWorkerTests(unittest.TestCase):
             session.get(models.JobAnalysis, self.near_id).version = 'older-model'
         worker.reconcile_queues()
         worker.refresh_prerank_scores_once()
-        # Same posting text, different output: the old pair evidence must not be attached.
         worker.analyse_next_job(analyse=lambda lines: LLM_OUTPUT.replace(
             'D 1 | Build Python services.\n', ''))
         self.assertTrue(self.match(self.near_id)['pending'])
@@ -287,12 +276,11 @@ class JobAnalysisWorkerTests(unittest.TestCase):
         with self.factory() as session:
             self.assertEqual(session.get(models.JobAnalysis, self.near_id).status, 'ok')
 
-
     def test_laptop_slots_analyse_and_check_several_postings_at_once(self):
         analysis_barrier = threading.Barrier(2, timeout=10)
 
         def analyse(lines):
-            analysis_barrier.wait()  # Both postings are in flight together.
+            analysis_barrier.wait()
             return LLM_OUTPUT
 
         self.assertEqual(sorted(worker.analyse_next_jobs(2, analyse=analyse)), sorted([self.near_id, self.far_id]))
@@ -305,7 +293,7 @@ class JobAnalysisWorkerTests(unittest.TestCase):
         def rerank(query, documents):
             if threading.get_ident() not in started:
                 started.add(threading.get_ident())
-                evidence_barrier.wait()  # Both pairs are checked together.
+                evidence_barrier.wait()
             return fake_rerank(query, documents)
 
         with patch.object(worker, 'evidence_parallel', return_value=2):

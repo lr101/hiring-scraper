@@ -11,7 +11,6 @@ depends_on = None
 
 _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
     (
-        # Closed postings eligible for job deletion and closed-job vector pruning.
         'ix_jobs_closed_cleanup',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_jobs_closed_cleanup '
         'ON jobs (closed_at, id) WHERE is_active IS FALSE AND closed_at IS NOT NULL',
@@ -42,37 +41,31 @@ _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
         'ON job_search_snapshots (is_prewarmed, created_at, key)',
     ),
     (
-        # Finished feed scan history eligible for time-based pruning.
         'ix_scan_runs_finished_cleanup',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_scan_runs_finished_cleanup '
         "ON scan_runs (finished_at, id) WHERE status <> 'running' AND finished_at IS NOT NULL",
     ),
     (
-        # Per-feed recent HTTP status history used by worker._feed_is_gone and cleanup retention.
         'ix_scan_runs_feed_http_id',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_scan_runs_feed_http_id '
         "ON scan_runs (feed_id, id) WHERE status <> 'running' AND http_status IS NOT NULL",
     ),
     (
-        # Finished company discovery history eligible for time-based pruning.
         'ix_discovery_runs_finished_cleanup',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_discovery_runs_finished_cleanup '
         "ON discovery_runs (finished_at, id) WHERE status <> 'running' AND finished_at IS NOT NULL",
     ),
     (
-        # Non-latest PDF render blobs older than retention.
         'ix_application_document_renders_created_at',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_application_document_renders_created_at '
         'ON application_document_renders (created_at, profile_id, job_id, kind, version, template)',
     ),
     (
-        # Superseded AI-only document versions older than retention.
         'ix_application_documents_ai_created_at',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_application_documents_ai_created_at '
         "ON application_documents (created_at, profile_id, job_id, kind, version) WHERE origin = 'ai'",
     ),
     (
-        # Finished preparation tasks eligible for bounded pruning.
         'ix_app_prep_tasks_finished_cleanup',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_app_prep_tasks_finished_cleanup '
         "ON application_document_preparation_tasks (updated_at, profile_id, job_id) "
@@ -81,7 +74,6 @@ _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
         "AND record::jsonb->'held' <> '{}'::jsonb, false)",
     ),
     (
-        # Failed render tasks eligible for bounded pruning.
         'ix_app_render_tasks_failed_cleanup',
         'CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_app_render_tasks_failed_cleanup '
         "ON application_render_tasks (updated_at, profile_id, job_id, kind, version, template) "
@@ -91,7 +83,6 @@ _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
 
 
 def _ensure_concurrent_index(bind: sa.Connection, index_name: str, create_sql: str) -> None:
-    """Create an index concurrently, rebuilding it if a prior run left it INVALID."""
     row = bind.execute(
         sa.text("""
             SELECT i.indisvalid
@@ -117,8 +108,6 @@ def upgrade() -> None:
         for index_name, create_sql in _CONCURRENT_INDEXES:
             _ensure_concurrent_index(autocommit_bind, index_name, create_sql)
 
-    # A posting can reopen without changing any of the embedding inputs in
-    # 0050's update trigger. Restore a pruned vector through the normal queue.
     op.execute("""
         CREATE FUNCTION queue_missing_reopened_job_vector() RETURNS trigger AS $$
         BEGIN

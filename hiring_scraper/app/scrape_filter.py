@@ -1,31 +1,3 @@
-"""Apply the profile's deterministic filters when postings are scraped.
-
-Only rules that already hide a posting from the profile, whatever the local LLM
-would extract, are applied here, so filtering changes no visible result:
-
-- ``foreign_only``: every stated workplace is outside the analysis country and
-  the posting is not open to remote work from it;
-- ``gated_out``: the eligibility gates (excluded title terms, explicit language,
-  location or work-permit conflicts) hide it for the profile;
-- ``outside_area``: the profile set a search area and the posting is outside it
-  (after the unknown-location fallback Journey uses);
-- ``expired``: its stated deadline has passed.
-
-Two tiers:
-
-1. A **new** posting whose every workplace is abroad is not stored at all
-   (:func:`drop_new_posting`). It still counts as seen, so the closure invariant is
-   untouched, and a stored posting is never dropped.
-2. A stored posting the filter hides gets a ``job_filters`` row. It skips LLM
-   analysis, pair evidence and match rows, unless the user saved or progressed
-   it. :func:`reconcile_once` re-checks active postings in bounded pages
-   after the profile's filter inputs change, so widening the search area rematches
-   stored postings within minutes instead of waiting for their next scan (their
-   analysis follows the usual freshness rules).
-
-A posting without a description is not filtered: it stays matchable as before,
-and the analysis pre-rank already skips it.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -45,12 +17,8 @@ LOG = logging.getLogger(__name__)
 
 FILTER_VERSION = 'scrape-filter-2'
 RECONCILE_PAGE_SIZE = 500
-# Ingestion transactions that loaded the old spec commit well within this.
 RECHECK_WINDOW = timedelta(minutes=15)
-# ``job_filters.spec_hash`` value asking for a re-check (feed or company edits);
-# a partial index keeps finding them cheap.
 RECHECK_MARK = ''
-# Verdicts that can depend on the company's country and state.
 LOCATION_REASONS = ('foreign_only', 'outside_area')
 _PROGRESS_KEY = 'jobs'
 _SESSION_SPEC = 'scrape_filter_spec'
@@ -66,8 +34,6 @@ def drop_foreign_enabled() -> bool:
 
 
 class FilterSpec:
-    """The filter inputs of every profile, loaded once per transaction."""
-
     def __init__(self, profiles):
         from hiring_scraper.app.analysis_gate import analysis_country
         self.profiles = list(profiles)
@@ -85,7 +51,6 @@ class FilterSpec:
         self.hash = hashlib.sha256(encoded.encode('utf-8')).hexdigest()[:16]
 
     def reason(self, job) -> str | None:
-        """Why this posting is hidden for every profile, or None."""
         from hiring_scraper.app.board_scope import expiry
         from hiring_scraper.app.enrichment import current_enrichment, job_input
         from hiring_scraper.app.job_search import profile_area_scope
@@ -107,10 +72,6 @@ class FilterSpec:
 
 
 def works_only_abroad(job, country) -> bool:
-    """Stricter than ``board_scope.workplace_outside_country``: filtering is not shown
-    to the user (and tier 1 discards the posting), so a remote posting counts as
-    abroad only when every stated restriction resolves to countries without ``country``.
-    An unrecognised region ("Europe", "EMEA") keeps the posting."""
     from hiring_scraper.app.board_scope import _remote_scope, country_code, fully_remote, workplace_outside_country
     country = country_code(country)
     if not country:
@@ -127,7 +88,6 @@ def _gate_inputs(profile) -> dict:
 
 
 def _has_area(area) -> bool:
-    """A real local search area (country- or state-wide searches are not filtered)."""
     if not isinstance(area, dict):
         return False
     if area.get('search_scope') in ('country', 'state') or area.get('type') in ('country', 'state'):
@@ -147,7 +107,6 @@ def _area_inputs(area) -> dict | None:
 
 
 def load_spec(session: Session) -> FilterSpec:
-    """The current filter spec, cached for the rest of this transaction."""
     spec = session.info.get(_SESSION_SPEC)
     if spec is None:
         spec = FilterSpec(session.scalars(select(UserProfile).order_by(UserProfile.id)).all())
@@ -160,7 +119,6 @@ def forget_spec(session: Session) -> None:
 
 
 def drop_new_posting(fields: dict, locations: list[dict], country: str | None = None) -> bool:
-    """Whether a posting that is not stored yet works only abroad (tier 1)."""
     from hiring_scraper.app.analysis_gate import analysis_country
     if not drop_foreign_enabled():
         return False
@@ -183,12 +141,6 @@ def drop_new_posting(fields: dict, locations: list[dict], country: str | None = 
 
 
 def stamp(session: Session, jobs: list[Job]) -> dict[int, tuple[str | None, str | None]]:
-    """Store the current filter verdict of ``jobs``; return ``{id: (old, new)}`` for changed ones.
-
-    Only filtered postings have a ``job_filters`` row, and only changed verdicts
-    are written. A closed posting keeps its last verdict. The caller holds the
-    job rows (ingestion and source declarations already lock them).
-    """
     changed = _changes(session, jobs)
     cleared = sorted(job_id for job_id, (_, new) in changed.items() if new is None)
     if cleared:
@@ -220,7 +172,6 @@ def _changes(session: Session, jobs: list[Job]) -> dict[int, tuple[str | None, s
 
 
 def filtered_ids(session: Session, job_ids) -> set[int]:
-    """Jobs the profile filter currently hides."""
     ids = sorted({int(job_id) for job_id in job_ids})
     if not ids or not enabled():
         return set()
@@ -228,12 +179,6 @@ def filtered_ids(session: Session, job_ids) -> set[int]:
 
 
 def visible_clause(job_id_col):
-    """SQL: the filter does not hide this posting, or the user saved or progressed it.
-
-    Every queue writer uses it, so a worker restart cannot re-queue filtered postings.
-    With ``SCRAPE_FILTER=0`` stored verdicts are ignored at once; the sweep then
-    clears them.
-    """
     from hiring_scraper.app.analysis_gate import user_intent_job_exists
     if not enabled():
         return true()
@@ -254,14 +199,6 @@ def _load(session: Session, ids) -> list[Job]:
 
 
 def reconcile_once(session_factory=None) -> bool:
-    """Re-check one page of active postings after the filter inputs changed.
-
-    Idle cost is two tiny queries: the profiles' source versions are compared with
-    the last completed sweep before any filter is evaluated. A profile edit that
-    leaves the filter inputs alone completes at once. For ``RECHECK_WINDOW`` after a
-    sweep completes, verdicts stamped under an older spec (an ingestion that loaded
-    the profile before the edit and committed after the sweep passed it) are re-checked.
-    """
     from hiring_scraper.app.database import SessionLocal
 
     with (session_factory or SessionLocal)() as session:
@@ -288,7 +225,6 @@ def reconcile_once(session_factory=None) -> bool:
         if progress is None or progress.spec_hash != spec.hash:
             cursor = 0
         elif progress.cursor is None:
-            # Profiles changed, but not their filter inputs: nothing to re-check.
             _save_progress(session, key, spec.hash, None, recheck_until)
             session.commit()
             return False
@@ -307,7 +243,6 @@ def reconcile_once(session_factory=None) -> bool:
 
 
 def _recheck(session: Session, ids, spec: FilterSpec) -> None:
-    """Evaluate without locks; lock and re-evaluate only postings whose verdict moves."""
     from hiring_scraper.app import source_changes
     from hiring_scraper.app.models import reserve_job_source_rows
 
@@ -318,7 +253,6 @@ def _recheck(session: Session, ids, spec: FilterSpec) -> None:
         changed = stamp(session, jobs)
         if changed:
             source_changes.filters_changed(session, [job for job in jobs if job.id in changed])
-    # Unchanged verdicts on this page now hold under the current spec.
     session.execute(update(JobFilter).where(JobFilter.job_id.in_(list(ids)), JobFilter.spec_hash != spec.hash)
                     .values(spec_hash=spec.hash))
 

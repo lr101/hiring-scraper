@@ -1,4 +1,3 @@
-"""Only a complete source listing can establish that a posting disappeared."""
 import unittest
 from datetime import timedelta, timezone
 from unittest.mock import patch
@@ -60,14 +59,12 @@ class JobClosureTests(unittest.TestCase):
                 'parsed_feed': {'jobs': jobs, 'complete': complete} if body is None else None}, body or b'')
 
     def assert_closure_lifecycle(self, path, remaining):
-        # First complete-scan miss stays active (grace period for transient hiccups).
         self.scan(path, remaining)
         with self.factory() as session:
             job = session.get(Job, self.job_id)
             self.assertTrue(job.is_active)
             self.assertIsNone(job.closed_at)
             self.assertEqual(job.missing_complete_scans, 1)
-        # Second consecutive complete-scan miss closes the job.
         self.now += timedelta(hours=6)
         closed_time = self.now
         self.scan(path, remaining)
@@ -78,13 +75,11 @@ class JobClosureTests(unittest.TestCase):
             self.assertEqual(job.missing_complete_scans, 2)
             active_urls = set(session.scalars(select(Job.url).where(Job.is_active.is_(True))).all())
             self.assertEqual(active_urls, {row['url'] for row in remaining})
-        # Repeated scans must preserve when the job first closed.
         self.now += timedelta(hours=6)
         self.scan(path, remaining)
         with self.factory() as session:
             self.assertEqual(session.get(Job, self.job_id).closed_at.replace(tzinfo=timezone.utc),
                              closed_time)
-        # Reopening refreshes first_seen_at so the reopened posting resurfaces.
         self.now += timedelta(hours=6)
         reopen_time = self.now
         self.scan(path, [{'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}])
@@ -114,7 +109,6 @@ class JobClosureTests(unittest.TestCase):
         stages = {'waiting_for_reply': 'rejected', 'automated_application': 'rejected',
                   'new': 'closed', 'open': 'closed', 'in_gots_hand': 'closed', 'interview': 'closed',
                   'accepted': 'accepted', 'rejected': 'rejected', 'not_interested': 'closed', 'closed': 'closed'}
-        # Radius keeps one profile; each stage is tracked on its own posting from the same source.
         listing = [{'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}]
         stage_by_job = {}
         with self.factory.begin() as session:
@@ -137,13 +131,11 @@ class JobClosureTests(unittest.TestCase):
             for application in applications:
                 self.assertEqual(application.status, stage_by_job[application.job_id])
                 self.assertIsNone(application.previous_status)
-        # First complete miss does not close applications yet.
         self.scan(path, [])
         with self.factory() as session:
             for application in session.scalars(select(JobApplication)):
                 self.assertEqual(application.status, stage_by_job[application.job_id])
                 self.assertIsNone(application.previous_status)
-        # Second consecutive complete miss closes applications.
         self.now += timedelta(hours=6)
         self.scan(path, [])
         with self.factory() as session:
@@ -159,7 +151,6 @@ class JobClosureTests(unittest.TestCase):
         with self.factory() as session:
             for application in session.scalars(select(JobApplication)):
                 self.assertEqual(application.updated_at, timestamps[application.id])
-        # Reopening restores auto-closed/auto-rejected applications to their pre-closure stage.
         self.now += timedelta(hours=6)
         self.scan(path, listing)
         with self.factory() as session:
@@ -199,6 +190,20 @@ class JobClosureTests(unittest.TestCase):
             self.assertIsNotNone(session.get(Job, self.job_id).closed_at)
             self.assertEqual(session.get(JobFeed, self.feed_id).status, 'complete_empty')
 
+    def test_partial_sighting_resets_a_prior_complete_miss(self):
+        listing = {'id': 'old', 'title': 'Engineer', 'url': 'https://example.test/jobs/old'}
+        for path in ('feed', 'discovery'):
+            with self.subTest(path=path):
+                for jobs, complete, expected in (
+                    ([], True, 1), ([], False, 1), ([listing], False, 0), ([], True, 1), ([listing], True, 0),
+                ):
+                    self.now += timedelta(hours=6)
+                    self.scan(path, jobs, complete=complete)
+                    with self.factory() as session:
+                        job = session.get(Job, self.job_id)
+                        self.assertTrue(job.is_active)
+                        self.assertEqual(job.missing_complete_scans, expected)
+
     def test_incomplete_or_failed_scans_do_not_close_missing_jobs(self):
         for path, options in [
             ('discovery', {'complete': False}),
@@ -227,7 +232,6 @@ class JobClosureTests(unittest.TestCase):
             'description': 'Build reliable services.',
             'location': 'Heidelberg',
         }
-        # First scan populates source_content_hash lazily.
         self.scan('feed', [item])
         with self.factory.begin() as session:
             job = session.get(Job, self.job_id)
@@ -235,7 +239,6 @@ class JobClosureTests(unittest.TestCase):
             session.execute(delete(MatchDirtyJob))
             session.execute(delete(SemanticSearchRefresh))
 
-        # Second identical scan within 24 hours must issue zero UPDATE jobs and leave queues empty.
         self.now += timedelta(hours=6)
         job_updates = []
         job_locks = []
@@ -258,7 +261,6 @@ class JobClosureTests(unittest.TestCase):
             self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [])
             self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id)).all(), [])
 
-        # After 24+ hours, last_seen_at refreshes once without queueing rematch or semantic refresh.
         self.now += timedelta(hours=25)
         refreshed_at = self.now
         self.scan('feed', [item])
@@ -267,7 +269,6 @@ class JobClosureTests(unittest.TestCase):
             self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [])
             self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id)).all(), [])
 
-        # A real content edit updates the row and queues rematch + semantic refresh.
         self.now += timedelta(hours=1)
         self.scan('feed', [{**item, 'title': 'Senior Engineer'}])
         with self.factory() as session:
@@ -275,7 +276,6 @@ class JobClosureTests(unittest.TestCase):
             self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [self.job_id])
             self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id).where(
                 SemanticSearchRefresh.entity_type == 'job')).all(), [self.job_id])
-
 
     def test_employer_change_removes_the_feed_company_address(self):
         with self.factory.begin() as session:

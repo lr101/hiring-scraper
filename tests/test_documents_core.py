@@ -145,11 +145,11 @@ def _sample_letter() -> LetterDocument:
 class SchemaTests(unittest.TestCase):
     def test_strict_models_reject_coercion_and_extra_fields(self):
         with self.assertRaises(ValidationError):
-            Unit(id='u-1', text='ok', unknown_field=1)  # type: ignore[call-arg]
+            Unit.model_validate(dict(id='u-1', text='ok', unknown_field=1))
         with self.assertRaises(ValidationError):
-            Unit(id='u-1', text=123)  # type: ignore[arg-type]
+            Unit.model_validate(dict(id='u-1', text=123))
         with self.assertRaises(ValidationError):
-            Unit(id='u-1', text='ok', hidden='false')  # type: ignore[arg-type]
+            Unit.model_validate(dict(id='u-1', text='ok', hidden='false'))
         with self.assertRaises(ValidationError):
             Unit(id='U_BAD', text='ok')
         with self.assertRaises(ValidationError):
@@ -319,7 +319,7 @@ class EvidenceTests(unittest.TestCase):
         ev = build_evidence(cv, profile)
 
         self.assertEqual(ev['cv:profile:p1'], 'Operations specialist focused on logistics analytics.')
-        self.assertNotIn('cv:profile:p2', ev)  # hidden unit skipped
+        self.assertNotIn('cv:profile:p2', ev)
         self.assertEqual(ev['cv:work-1:b1'], 'Cut lead times by 35% using Tableau KPI reports.')
         self.assertNotIn('cv:work-1:b2', ev)
         self.assertEqual(ev['cv:study-1:i1'], 'Focus on logistics and quality systems.')

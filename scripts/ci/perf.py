@@ -43,7 +43,6 @@ def _measurements(report: Path) -> dict[str, dict]:
 
 
 def summarize(report: Path, groups: list[str] | None = None) -> int:
-    """Print every metric against its baseline; the number of drifted metrics."""
     tolerance, baselines = _baselines()
     measured = _measurements(report)
     prefixes = {"memory": "memory.", "postgres": "postgres.", "browser": "browser."}
@@ -91,7 +90,7 @@ def main() -> int:
     args = parser.parse_args()
     if args.summary:
         summarize(args.summary, args.only)
-        return 0  # the test run that wrote the report already failed on drift
+        return 0
     groups = args.only or list(GROUPS)
     with tempfile.TemporaryDirectory() as folder:
         report = Path(folder) / "perf.jsonl"

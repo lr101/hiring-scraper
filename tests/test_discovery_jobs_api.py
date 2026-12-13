@@ -22,7 +22,6 @@ class DiscoveryJobsApiTests(unittest.TestCase):
         Base.metadata.create_all(self.engine)
         self.factory = sessionmaker(bind=self.engine, autoflush=False, expire_on_commit=False)
 
-
     def tearDown(self):
         self.engine.dispose()
         self.directory.cleanup()
@@ -198,7 +197,6 @@ class DiscoveryJobsApiTests(unittest.TestCase):
             profile = UserProfile(name="Developer", preferences={})
             session.add(profile)
             session.flush()
-            # Radius keeps one profile; each stage is tracked on its own posting from the old source.
             stage_jobs = {}
             for index, stage in enumerate(('open', 'waiting_for_reply', 'automated_application',
                                            'accepted', 'rejected'), 1):

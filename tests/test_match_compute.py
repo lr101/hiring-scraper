@@ -1,4 +1,3 @@
-"""Tests for shared match computation, stored explanations and cheaper invalidation."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -18,7 +17,6 @@ from hiring_scraper.matching_v3 import match_job_v3
 from hiring_scraper.matching_v3.evidence import VERSION as EVIDENCE_VERSION
 from tests.model_outputs import analyse_all
 
-# Recorded-style model outputs for the default Python backend job/profile pair.
 ANALYSIS = {
     'lines': ['Job title: Python Backend Developer'],
     'occupation': 'backend software development', 'industry': 'software',
@@ -142,7 +140,6 @@ def _empty_documents():
 
 
 def _semantic_documents(job, profile, *, analysis=None, evidence=None):
-    """Documents holding a published analysis and pair evidence for (profile, job)."""
     docs = _empty_documents()
     docs[('job', job.id)] = SimpleNamespace(
         job_id=job.id, status='ok', source_hash=f'posting-{job.id}', result_hash=f'analysis-{job.id}', payload=analysis or ANALYSIS,
@@ -192,8 +189,6 @@ def _canonical_json(value) -> str:
 
 
 class ComputeMatchEquivalenceTests(unittest.TestCase):
-    """Verify compute_match produces byte-identical output to the direct v3 path."""
-
     def _direct_compute(self, job, profile, documents, scope=None):
         source = job_input(job)
         enrichment = current_enrichment(job)
@@ -239,8 +234,6 @@ class ComputeMatchEquivalenceTests(unittest.TestCase):
 
 
 class StoredExplanationTests(unittest.TestCase):
-    """Tests for explanation projection shape, JSONB safety, final-wire size bound, and score version."""
-
     REQUIRED_KEYS = {
         'score', 'fit_tier', 'label', 'eligible', 'uncertain',
         'mandatory_review', 'language_review', 'reasons', 'unknowns', 'conflicts',
@@ -273,7 +266,6 @@ class StoredExplanationTests(unittest.TestCase):
         self.assertLessEqual(len(row['score_version']), 80)
         self.assertIn('_stamp', explanation)
         self.assertEqual(explanation['_stamp']['job'], match_compute.job_revision(job))
-        # City vote evidence and requirement observations are preserved in stored cards.
         self.assertEqual(len(explanation['local_context']['city_election_results']),
                          len(result['local_context']['city_election_results']))
         self.assertTrue(explanation['local_context']['city_election_results'])
@@ -284,10 +276,8 @@ class StoredExplanationTests(unittest.TestCase):
         if explanation['duty_evidence'] is not None:
             for duty in explanation['duty_evidence']['duties']:
                 self.assertTrue(set(duty.keys()).issubset(set(match_compute._DUTY_FIELDS)))
-        # public_explanation strips internal _stamp before returning to callers.
         public = match_compute.public_explanation(explanation)
         self.assertNotIn('_stamp', public)
-        # Round-trips cleanly with default SQLAlchemy/psycopg json.dumps serializer.
         encoded = match_compute.serialize_explanation(explanation)
         self.assertLessEqual(len(encoded.encode('utf-8')), match_compute.EXPLANATION_MAX_BYTES)
 
@@ -386,7 +376,6 @@ class StoredExplanationTests(unittest.TestCase):
         explanation = match_compute.build_explanation(huge_result)
         wire = match_compute.serialize_explanation(explanation)
         self.assertLessEqual(len(wire.encode('utf-8')), match_compute.EXPLANATION_MAX_BYTES)
-        # Must contain zero NUL bytes or lone surrogates in serialized JSONB wire form.
         self.assertNotIn('\\u0000', wire)
         self.assertNotIn('\x00', wire)
         for ch in wire:
@@ -397,7 +386,6 @@ class StoredExplanationTests(unittest.TestCase):
         self.assertEqual(explanation['score'], 73)
         self.assertEqual(explanation['local_context']['score_adjustment'], -3)
 
-        # Extreme fallback path must STILL obey max_bytes on the final wire JSON.
         tiny = match_compute.build_explanation(huge_result, max_bytes=384)
         tiny_wire = match_compute.serialize_explanation(tiny)
         self.assertLessEqual(len(tiny_wire.encode('utf-8')), 384)
@@ -430,7 +418,6 @@ class StoredExplanationTests(unittest.TestCase):
         ))
         profile = _make_profile()
         result = match_compute.compute_match(job, profile, _semantic_documents(job, profile))
-        # Simulate a long source quote with JSONB-unsafe text and costly Unicode escapes.
         result['explanation'][0]['job_quote'] = 'Ä' * 3000 + '\x00'
         stored = match_compute.build_explanation(result, stamp={'job': 'abc', 'sem': ':'})
         self.assertLessEqual(len(match_compute.serialize_explanation(stored).encode()), 16 * 1024)
@@ -451,8 +438,6 @@ class StoredExplanationTests(unittest.TestCase):
 
 
 class PureDecisionLogicTests(unittest.TestCase):
-    """Mock-free unit tests for currency validation, Journey cards, and indexed search."""
-
     def test_explanation_is_current_checks_all_invalidation_dimensions(self):
         v1 = match_compute.current_score_version()
         local_row = match_compute.MatchRowState(
@@ -496,7 +481,6 @@ class PureDecisionLogicTests(unittest.TestCase):
             job_revision='jobrev1', evidence_hash='jsem2:psem1',
             expected_version=v1,
         ))
-        # Unfaithful score or missing _stamp rejects.
         unfaithful = match_compute.MatchRowState(
             match_score=90, match_tier='recommended', match_uncertain=False,
             score_version=v1, explanation=local_row.explanation,
@@ -515,21 +499,18 @@ class PureDecisionLogicTests(unittest.TestCase):
             score_version='old-version',
             explanation={'score': 85, '_stamp': {'job': 'r1'}},
         )
-        # Current row -> 'stored', exact score, no refreshing flag, _stamp stripped.
         mode, card = match_compute.select_journey_card(row, ranked_score=85, is_current=True)
         self.assertEqual(mode, 'stored')
         self.assertEqual(card['score'], 85)
         self.assertNotIn('refreshing', card)
         self.assertNotIn('_stamp', card)
 
-        # Stale/dirty faithful row -> 'refreshing' with SAME score Journey ranked by.
         mode, card = match_compute.select_journey_card(row, ranked_score=85, is_current=False)
         self.assertEqual(mode, 'refreshing')
         self.assertEqual(card['score'], 85)
         self.assertTrue(card['refreshing'])
         self.assertNotIn('_stamp', card)
 
-        # Legacy row (NULL explanation), missing row, or drifted rank -> 'recompute'.
         legacy = match_compute.MatchRowState(
             match_score=85, match_tier='recommended', match_uncertain=False,
             score_version=None, explanation=None,
@@ -579,7 +560,6 @@ class PureDecisionLogicTests(unittest.TestCase):
             job_search.evaluate_stored_new_application(job, profile, above_threshold, is_current=True),
             'qualifies',
         )
-        # Dirty/stale/legacy row -> defer regardless of score.
         self.assertEqual(
             job_search.evaluate_stored_new_application(job, profile, above_threshold, is_current=False),
             'defer',
@@ -603,15 +583,11 @@ class PureDecisionLogicTests(unittest.TestCase):
         self.assertIn('LEFT OUTER JOIN match_evidence', compiled)
         self.assertNotIn('profile_llm_scores', compiled)
         self.assertNotIn('ai_matching_settings', compiled)
-        # Exact pair tuple predicate when spanning multiple profiles and jobs.
         self.assertIn('(user_profiles.id, jobs.id) IN', compiled)
-        # Must NOT fetch model output payloads.
         self.assertNotIn('.payload', compiled)
 
 
 class StoredExplanationReadPathTests(unittest.TestCase):
-    """Verify read paths reuse stored explanations with minimal reads and fall back safely."""
-
     def _indexed_row(self, job, profile, docs):
         result = match_compute.compute_match(job, profile, docs)
         score_version = match_compute.current_score_version()
@@ -637,7 +613,6 @@ class StoredExplanationReadPathTests(unittest.TestCase):
             result = match_compute.compute_match(job, profile, docs, scope=scopes[job.id])
             self.assertEqual(result['eligible'], job is not hidden)
             if job is title_only:
-                # Nothing to compare: no score, never a Journey New card, still listed on the board.
                 self.assertTrue(result['unscorable'])
                 self.assertEqual(result['score'], 0)
                 self.assertFalse(application_match_allowed(job, profile, result))
@@ -684,7 +659,6 @@ class StoredExplanationReadPathTests(unittest.TestCase):
         self.assertEqual(card_match['score'], indexed.match_score)
         self.assertNotIn('_stamp', card_match)
         self.assertIn('Remote country eligibility not stated', card_match['unknowns'])
-        # Stored explanation dict must not be mutated in place by scope application.
         self.assertNotIn('Remote country eligibility not stated', indexed.explanation['unknowns'])
 
     def test_indexed_jobs_page_loads_vectors_only_for_fallback_jobs_and_handles_pending_missing(self):
@@ -700,11 +674,9 @@ class StoredExplanationReadPathTests(unittest.TestCase):
 
         snapshots = {
             (profile.id, job_hit.id): _snapshot_from_docs(job_hit, profile, docs, payload_hit),
-            # Dirty job with missing ProfileJobMatch -> pending -> recompute!
             (profile.id, job_pending_missing.id): _snapshot_from_docs(
                 job_pending_missing, profile, docs, None, dirty_revision='rev-dirty',
             ),
-            # Clean job + current profile with missing ProfileJobMatch -> authoritative profile_conflict!
             (profile.id, job_authoritative_missing.id): _snapshot_from_docs(
                 job_authoritative_missing, profile, docs, None, dirty_revision=None,
             ),
@@ -726,7 +698,6 @@ class StoredExplanationReadPathTests(unittest.TestCase):
                 match_snapshots=snapshots,
                 precomputed_scopes=scopes,
             )
-        # Only the pending-missing job triggered load_semantic_documents (NOT job_hit or authoritative missing).
         self.assertEqual(loaded_job_ids, [job_pending_missing.id])
         returned_ids = {item['id'] for item in page['items']}
         self.assertEqual(returned_ids, {job_hit.id, job_pending_missing.id})
@@ -757,30 +728,23 @@ class StoredExplanationReadPathTests(unittest.TestCase):
         docs = _semantic_documents(job, profile)
         indexed, _, score_version, _ = self._indexed_row(job, profile, docs)
 
-        # 1. Missing explanation
         no_expl = SimpleNamespace(**{**indexed.__dict__, 'explanation': None})
         self.assertIsNone(match_compute.stored_match_explanation(
             no_expl, job, profile, docs, expected_version=score_version, dirty_job_ids=set(), profile_stale=False))
-        # 2. Version mismatch
         old_ver = SimpleNamespace(**{**indexed.__dict__, 'score_version': 'stale-version'})
         self.assertIsNone(match_compute.stored_match_explanation(
             old_ver, job, profile, docs, expected_version=score_version, dirty_job_ids=set(), profile_stale=False))
-        # 3. Faithfulness mismatch (explanation.score != match_score)
         unfaithful = SimpleNamespace(**{**indexed.__dict__, 'match_score': indexed.match_score + 5})
         self.assertIsNone(match_compute.stored_match_explanation(
             unfaithful, job, profile, docs, expected_version=score_version, dirty_job_ids=set(), profile_stale=False))
-        # 4. Dirty job
         self.assertIsNone(match_compute.stored_match_explanation(
             indexed, job, profile, docs, expected_version=score_version, dirty_job_ids={job.id}, profile_stale=False))
-        # 5. Stale profile
         self.assertIsNone(match_compute.stored_match_explanation(
             indexed, job, profile, docs, expected_version=score_version, dirty_job_ids=set(), profile_stale=True))
-        # 6. Stale semantic hash
         docs[('job', job.id)] = SimpleNamespace(**{**docs[('job', job.id)].__dict__, 'result_hash': '0' * 64})
         self.assertIsNone(match_compute.stored_match_explanation(
             indexed, job, profile, docs, expected_version=score_version, dirty_job_ids=set(), profile_stale=False))
 
-        # End-to-end fallback via _jobs_page recomputes fresh local result when stored row is stale.
         with patch.object(match_documents, 'load_match_documents', return_value=docs):
             page = search_snapshots._jobs_page(
                 [job], 'match', 0, 20, 49.0, 8.4, 35, profile, 0, True,
@@ -794,8 +758,6 @@ class StoredExplanationReadPathTests(unittest.TestCase):
 
 
 class CheaperInvalidationTests(unittest.TestCase):
-    """Verify presentation-only preference split and New-row re-evaluation."""
-
     def test_profile_index_version_ignores_presentation_defaults(self):
         from hiring_scraper.app import job_search
 
@@ -884,7 +846,6 @@ class CheaperInvalidationTests(unittest.TestCase):
         mock_reeval.assert_called_once_with(session, profile)
         self.assertEqual(session.executed, [])
 
-        # Changing career_evidence (part of matching_preferences / _profile_index_version) triggers full scoring rebuild.
         req_evidence = profiles.ProfileRequest(**{
             **base_kwargs,
             'matching_defaults': {'min_match_score': 75, 'include_unknown': False},
@@ -987,20 +948,16 @@ class CheaperInvalidationTests(unittest.TestCase):
 
         self.assertEqual(summary, {'evaluated': 2, 'added': 1, 'retracted': 1, 'deferred': 2})
         self.assertEqual([row['job_id'] for row in upserted_states], [101])
-        # Only job 102 (current, non-qualifying) is retracted; dirty 103 and legacy 104 are untouched!
         self.assertEqual(len(delete_statements), 1)
         compiled_del = str(delete_statements[0].compile(dialect=postgresql.dialect(), compile_kwargs={'literal_binds': True}))
         self.assertIn('job_id IN (102)', compiled_del)
         self.assertIn("status = 'new'", compiled_del)
         self.assertIn('auto_created IS true', compiled_del)
-        # Non-dirty legacy row 104 is queued for rematching; already-dirty 103 is not re-queued.
         self.assertEqual(queued_stale, [104])
         mock_consolidate.assert_called_once_with(unittest.mock.ANY, {profile.id})
 
 
 class MigrationSchemaTests(unittest.TestCase):
-    """Verify migrations 0042 and 0043 metadata and ORM columns without needing a live database."""
-
     def test_migration_0042_adds_and_drops_explanation_score_version_and_pending_flag(self):
         from hiring_scraper.app.models import ProfileJobMatch
 
@@ -1103,16 +1060,12 @@ class MigrationSchemaTests(unittest.TestCase):
             ('ix_ai_matching_tasks_available_at', 'ai_matching_tasks'),
         ])
         self.assertTrue(any('GRANT SELECT, INSERT, UPDATE, DELETE ON ' in sql and 'TO hiring_app' in sql for sql in downgrade_sql))
-        # Downgrade must be a no-op for profile_job_matches, job_applications,
-        # profile_match_progress, and user_profiles rows.
         for sql in downgrade_sql:
             for preserved in ('profile_job_matches', 'job_applications', 'profile_match_progress', 'user_profiles'):
                 self.assertNotIn(preserved, sql)
 
 
 class ReviewFixTests(unittest.TestCase):
-    """Mock-based regressions for Journey ordering, deferred presentation refresh and config drift."""
-
     def test_journey_pages_share_one_ranking_score_for_every_page_size(self):
         from datetime import datetime, timezone
         from unittest.mock import MagicMock
@@ -1128,8 +1081,6 @@ class ReviewFixTests(unittest.TestCase):
             for index, rank in enumerate(ranks, start=1)]
         jobs = [SimpleNamespace(id=state.job_id) for state in states]
         profile = SimpleNamespace(id=1, name='P')
-        # Even rows have faithful stored cards; odd rows force the fallback, whose
-        # freshly computed score (99) must never replace the ranking score.
         snapshots = {(1, state.job_id): SimpleNamespace(match=match_compute.MatchRowState(
             match_score=state.match_rank, match_tier='possible', match_uncertain=False, score_version='v',
             explanation={'score': state.match_rank}))
@@ -1176,7 +1127,6 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(result['evaluated'], 0)
         self.assertTrue(profile.presentation_refresh_pending)
 
-        # Once current, the same call evaluates and clears the pending flag.
         profile.match_index_version = 'current'
         session = MagicMock()
         session.scalars.return_value = []
@@ -1213,8 +1163,6 @@ class ReviewFixTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('TEST_POSTGRES_URL'), 'Requires PostgreSQL with pgvector (TEST_POSTGRES_URL)')
 class MatchComputePostgresIntegrationTests(unittest.TestCase):
-    """End-to-end DB tests exercising stored explanations, presentation edits, and dirty-queue repair."""
-
     def setUp(self):
         from sqlalchemy.orm import sessionmaker
         from tests import pg
@@ -1265,7 +1213,6 @@ class MatchComputePostgresIntegrationTests(unittest.TestCase):
             job1_id, job2_id = job1.id, job2.id
         analyse_all(self.engine)
 
-        # 1. Seed initial local matches and verify stored explanation reuse.
         with self.factory() as session:
             profile = session.get(models.UserProfile, profile_id)
             job_search.ensure_profile_match_indexes(session, [profile])
@@ -1286,10 +1233,7 @@ class MatchComputePostgresIntegrationTests(unittest.TestCase):
             self.assertEqual(detail['profile_match']['score'], row1.match_score)
             self.assertNotIn('_stamp', detail['profile_match'])
 
-            # 2. Presentation-only edit preserves index version & ProfileJobMatch, updates New rows, preserves user-decided 'open'.
             api.set_job_application(profile_id, job2_id, api.ApplicationRequest(status='open'), session)
-            # The fixture must score below the new threshold, otherwise keeping the
-            # New row would be correct and retraction could not be observed.
             self.assertLess(row1.match_score, 99)
             self.assertIsNotNone(session.scalar(select(models.JobApplication).where(
                 models.JobApplication.profile_id == profile_id, models.JobApplication.job_id == job1_id)))
@@ -1315,7 +1259,6 @@ class MatchComputePostgresIntegrationTests(unittest.TestCase):
             self.assertIsNone(app1)
             self.assertEqual(app2.status, 'open')
 
-            # Lower min_match_score back to 0 so job1 returns as New, then edit job1 and mark it dirty.
             profiles.update_profile(profile_id, profiles.ProfileRequest(
                 name='Developer',
                 skills=['Python', 'SQL', 'Docker'],
@@ -1337,8 +1280,6 @@ class MatchComputePostgresIntegrationTests(unittest.TestCase):
             source_changes.jobs_changed(session, [job1_id])
             session.commit()
 
-        # 3. Pre-drain: only job1 is dirty; Journey keeps rank == displayed card score for job1 (flagged refreshing),
-        # while clean job2 stays current without refreshing or vector loads.
         with self.factory() as session:
             self.assertEqual(session.get(models.UserProfile, profile_id).match_index_version, index_version)
             dirty_ids = session.scalars(select(models.MatchDirtyJob.job_id)).all()
@@ -1356,18 +1297,14 @@ class MatchComputePostgresIntegrationTests(unittest.TestCase):
             self.assertEqual(by_job_pre[job2_id]['score'], local_row2_score)
             self.assertNotIn('refreshing', by_job_pre[job2_id])
 
-            # Pre-drain: detail for clean job2 reuses stored explanation; detail for dirty job1 computes live local score.
             with patch.object(match_compute, 'match_job_v3', side_effect=AssertionError('Clean row must stay reusable')):
                 detail2 = api.get_job(job2_id, session=session, profile_id=profile_id)
             self.assertEqual(detail2['profile_match']['score'], local_row2_score)
             detail1 = api.get_job(job1_id, session=session, profile_id=profile_id)
-            # The edited posting keeps its previous analysis (marked stale) until the
-            # job analysis worker replaces it, so the live score does not jump to pending.
             self.assertEqual(detail1['profile_match']['score'], score_before_edit)
             self.assertFalse(detail1['profile_match'].get('pending'))
             self.assertEqual(session.get(models.JobAnalysis, job1_id).status, 'stale')
 
-        # 4. Post-drain: running the dirty worker once repairs job1 to its new local score and clears refreshing.
         self.assertTrue(job_search.refresh_dirty_job_matches_once(self.factory))
         with self.factory() as session:
             self.assertEqual(session.scalars(select(models.MatchDirtyJob.job_id)).all(), [])
@@ -1385,9 +1322,6 @@ class MatchComputePostgresIntegrationTests(unittest.TestCase):
             self.assertEqual(by_job_post[job1_id]['score'], repaired_row1.match_score)
             self.assertNotIn('refreshing', by_job_post[job1_id])
 
-
-    # Production sessions (SessionLocal) disable autoflush and expiry on commit.
-    # Mirror that so stale ORM instances and unflushed in-memory writes behave as in prod.
     def _prod_session(self):
         from sqlalchemy.orm import sessionmaker
         return sessionmaker(bind=self.engine, autoflush=False, expire_on_commit=False)
@@ -1438,19 +1372,16 @@ class MatchComputePostgresIntegrationTests(unittest.TestCase):
         profile_id, first_id, second_id = self._seed_backfill_profile(factory)
         with patch.object(job_search, 'SessionLocal', factory), \
              patch.object(job_search, '_MATCH_WORK_PAGE_SIZE', 1):
-            self.assertTrue(job_search.refresh_profile_match_indexes_once())  # page 1 (job 1)
+            self.assertTrue(job_search.refresh_profile_match_indexes_once())
             with factory() as session:
                 self.assertIsNone(session.get(models.UserProfile, profile_id).match_index_version)
                 self.assertLess(session.get(models.ProfileJobMatch, (profile_id, first_id)).match_score, 99)
             self.assertIsNotNone(self._new_row(factory, profile_id, first_id))
             with factory() as session:
-                # Threshold edit mid-backfill: remembered, checkpoint and page-1 row untouched.
                 profiles.update_profile(profile_id, self._threshold_request(99), session)
             with factory() as session:
                 self.assertTrue(session.get(models.UserProfile, profile_id).presentation_refresh_pending)
             self.assertIsNotNone(self._new_row(factory, profile_id, first_id))
-            # Page 2 completes the index; with autoflush off the version must be
-            # flushed before re-evaluating or every row would be deferred.
             self.assertTrue(job_search.refresh_profile_match_indexes_once())
         with factory() as session:
             profile = session.get(models.UserProfile, profile_id)
@@ -1466,15 +1397,12 @@ class MatchComputePostgresIntegrationTests(unittest.TestCase):
         profile_id, first_id, second_id = self._seed_backfill_profile(factory)
         with patch.object(job_search, 'SessionLocal', factory), \
              patch.object(job_search, '_MATCH_WORK_PAGE_SIZE', 1):
-            self.assertTrue(job_search.refresh_profile_match_indexes_once())  # page 1
+            self.assertTrue(job_search.refresh_profile_match_indexes_once())
             with factory() as request_session:
-                # The request loads the profile while the index is still building...
                 stale = profiles.require_profile(profile_id, request_session)
                 self.assertIsNone(stale.match_index_version)
-                # ...the last backfill page commits before its write lock is taken...
                 self.assertTrue(job_search.refresh_profile_match_indexes_once())
-                self.assertIsNone(stale.match_index_version)  # still stale in the ORM
-                # ...so the edit must decide on the locked, current row, not its stale copy.
+                self.assertIsNone(stale.match_index_version)
                 profiles.update_profile(profile_id, self._threshold_request(99), request_session)
         with factory() as session:
             profile = session.get(models.UserProfile, profile_id)
@@ -1500,7 +1428,7 @@ class MatchComputePostgresIntegrationTests(unittest.TestCase):
                 preferences = deepcopy(profile.preferences)
                 preferences['matching_defaults']['min_match_score'] = 99
                 profile.preferences = preferences
-                profile.presentation_refresh_pending = True  # as left by the old race
+                profile.presentation_refresh_pending = True
                 session.commit()
             self.assertTrue(job_search.refresh_profile_match_indexes_once())
         with factory() as session:

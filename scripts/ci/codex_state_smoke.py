@@ -1,4 +1,3 @@
-"""Exercise native Codex cache creation and repeated private-volume startup offline."""
 import importlib.util
 import os
 from pathlib import Path
@@ -12,8 +11,6 @@ def main():
     spec = importlib.util.spec_from_file_location('radius_entrypoint', entrypoint_path)
     entrypoint = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(entrypoint)
-    # Codex intentionally refuses helper aliases below /tmp. Use a separate
-    # disposable directory under /var/tmp, with no real login or provider calls.
     with tempfile.TemporaryDirectory(prefix='radius-codex-startup-', dir='/var/tmp') as folder:
         parent = Path(folder); parent.chmod(0o755)
         root = parent / 'state'
