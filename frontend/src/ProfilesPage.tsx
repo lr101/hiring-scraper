@@ -9,7 +9,7 @@ import { navigateTo } from './router'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 import type { AttachmentCategory, DutyEvidence, SearchArea, Profile, ProfileAttachment, ProfileSetupStep, StyleExemplar } from './profile'
-import { profileBoardLink, profileDraftFingerprint, profileSetupSections, selectedLanguageLevels, skillEvidenceKey, updateProfileLanguage } from './profile'
+import { formatProfileSkills, parseProfileSkills, profileBoardLink, profileDraftFingerprint, profileSetupSections, selectedLanguageLevels, skillEvidenceKey, updateProfileLanguage } from './profile'
 const empty = (): Profile => ({ duty_evidence: [], localized_content: {}, application_personalization: {}, application_details: { preferences: {} }, cv: null, photo: null, attachments: [], name: '', summary: '', custom_instructions: '', skills: [], desired_roles: [], secondary_roles: [], work_styles: [], employment_types: [],
   seniority_levels: [], experience_years: null, languages: [], language_levels: {}, excluded_terms: [], skill_evidence: {}, search_area: null,
   education: [], certifications: [], matching_defaults: { min_match_score: 0, include_unknown: true, low_afd_vote_share_weight: 0 } })
@@ -180,7 +180,7 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
   const requestedReturn = new URLSearchParams(window.location.search).get('return_to') ?? ''
   const returnTo = /^\/jobs\/\d+\/apply(?:\?profile_id=\d+)?$/.test(requestedReturn) ? requestedReturn : ''
 
-  const currentProfile = updateProfileLanguage(storedForm, { ...form, skills: terms(skillsText), desired_roles: terms(rolesText), secondary_roles: terms(secondaryText), certifications: terms(certificationsText), languages: terms(languageText), language_levels: selectedLanguageLevels(terms(languageText), form.language_levels), excluded_terms: terms(excludedText) }, contentLanguage)
+  const currentProfile = updateProfileLanguage(storedForm, { ...form, skills: parseProfileSkills(skillsText), desired_roles: terms(rolesText), secondary_roles: terms(secondaryText), certifications: terms(certificationsText), languages: terms(languageText), language_levels: selectedLanguageLevels(terms(languageText), form.language_levels), excluded_terms: terms(excludedText) }, contentLanguage)
   const snapshot = profileDraftFingerprint(currentProfile)
   const dirty = Boolean(baseline && snapshot !== baseline) || Object.keys(pendingCVs).length > 0 || Boolean(pendingPhoto) || removePhoto || Boolean(cv.trim())
   useEffect(() => { if (!baseline && !loading) setBaseline(snapshot) }, [baseline, loading, snapshot])
@@ -205,14 +205,14 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
     const normalized = withProfileDefaults(profile)
     const localized = profileForLanguage(normalized, contentLanguage)
     setStoredForm(normalized)
-    setSecondaryText((localized.secondary_roles ?? []).join(', ')); setLanguageText(normalized.languages.join(', ')); setCertificationsText((localized.certifications ?? []).join(', ')); setSkillsText((localized.skills ?? []).join(', ')); setRolesText((localized.desired_roles ?? []).join(', ')); setExcludedText(normalized.excluded_terms.join(', ')); setAreaChoices([]); setAreaQuery(''); setNotice(''); setError('')
+    setSecondaryText((localized.secondary_roles ?? []).join(', ')); setLanguageText(normalized.languages.join(', ')); setCertificationsText((localized.certifications ?? []).join(', ')); setSkillsText(formatProfileSkills(localized.skills ?? [])); setRolesText((localized.desired_roles ?? []).join(', ')); setExcludedText(normalized.excluded_terms.join(', ')); setAreaChoices([]); setAreaQuery(''); setNotice(''); setError('')
   }
   function switchContentLanguage(language: 'en' | 'de') {
     if (busy) return
-    const updated = updateProfileLanguage(storedForm, { ...form, skills: terms(skillsText), desired_roles: terms(rolesText), secondary_roles: terms(secondaryText), certifications: terms(certificationsText) }, contentLanguage)
+    const updated = updateProfileLanguage(storedForm, { ...form, skills: parseProfileSkills(skillsText), desired_roles: terms(rolesText), secondary_roles: terms(secondaryText), certifications: terms(certificationsText) }, contentLanguage)
     setStoredForm(updated)
     const selected = profileForLanguage(updated, language)
-    setSkillsText((selected.skills ?? []).join(', ')); setRolesText((selected.desired_roles ?? []).join(', '))
+    setSkillsText(formatProfileSkills(selected.skills ?? [])); setRolesText((selected.desired_roles ?? []).join(', '))
     setSecondaryText((selected.secondary_roles ?? []).join(', ')); setCertificationsText((selected.certifications ?? []).join(', '))
     setContentLanguage(language)
   }
@@ -228,7 +228,7 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
   async function save(event: React.FormEvent) {
     event.preventDefault(); if (!validate()) return; setBusy(true); setError(''); setNotice('')
     try {
-      const edited = { ...form, skills: terms(skillsText), desired_roles: terms(rolesText), excluded_terms: terms(excludedText), secondary_roles: terms(secondaryText), languages: terms(languageText), language_levels: selectedLanguageLevels(terms(languageText), form.language_levels), certifications: terms(certificationsText) }
+      const edited = { ...form, skills: parseProfileSkills(skillsText), desired_roles: terms(rolesText), excluded_terms: terms(excludedText), secondary_roles: terms(secondaryText), languages: terms(languageText), language_levels: selectedLanguageLevels(terms(languageText), form.language_levels), certifications: terms(certificationsText) }
       const payload = updateProfileLanguage(storedForm, edited, contentLanguage)
       if (payload.duty_evidence) payload.duty_evidence = payload.duty_evidence.filter(row => row.quote.trim())
       const id = payload.id
@@ -376,7 +376,7 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
     setBusy(true); setError(''); setNotice('')
     try {
       const data = await request('/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: cv }) })
-      setSkillsText([...new Set([...terms(skillsText), ...data.skills])].join(', ')); setCV('')
+      setSkillsText(formatProfileSkills([...new Set([...parseProfileSkills(skillsText), ...data.skills])])); setCV('')
       setNotice(`${data.skills.length} skill suggestions added. Review them before saving. The pasted text was discarded.`)
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not read this CV.') }
     finally { setBusy(false) }
@@ -533,11 +533,11 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
           <p className="muted">Pasted text is temporary and isn’t included in Save profile. Suggest skills before leaving, or discard it when you’re finished.</p>
           <div className="profile-editor-actions"><button type="button" disabled={busy || !cv.trim()} onClick={() => void suggestSkills()}>Suggest skills from this text</button>{cv && <button type="button" disabled={busy} onClick={() => setCV('')}>Discard pasted text</button>}</div>
         </details>
-        <label>{text('Skills', 'Fähigkeiten')} <small>{text('Separate with commas; you can add skills beyond our suggestions', 'Mit Kommas trennen; eigene Fähigkeiten sind ebenfalls möglich')}</small><textarea aria-label={text('Skills', 'Fähigkeiten')} maxLength={8000} value={skillsText} onChange={event => setSkillsText(event.target.value)} placeholder="e.g. User research, Scrum, project management" /></label>
+        <label>{text('Skills', 'Fähigkeiten')} <small>{text('Separate skills with commas. Put quotes around a skill that contains a comma.', 'Mit Kommas trennen. Fähigkeiten mit Kommas in Anführungszeichen setzen.')}</small><textarea aria-label={text('Skills', 'Fähigkeiten')} maxLength={8000} value={skillsText} onChange={event => setSkillsText(event.target.value)} placeholder="e.g. User research, Scrum, project management" /></label>
         <label>Years of relevant experience <small>Optional; used only when a job states a minimum</small><input type="number" min={0} max={60} step={0.5} value={form.experience_years ?? ''} onChange={event => setForm({ ...form, experience_years: event.target.value === '' ? null : Number(event.target.value) })} /></label>
         {choices('seniority_levels','Experience levels',[['student','Student / trainee'],['junior','Junior'],['senior','Senior'],['lead','Lead']])}
         <fieldset className="profile-section"><legend>{text('Evidence behind your skills', 'Belege für deine Fähigkeiten')}</legend><p className="muted">{text('Distinguish employment from academic or research experience. Leave unknown experience unstated.', 'Unterscheide Beschäftigung von Studien- und Forschungserfahrung. Lasse unbekannte Erfahrung offen.')}</p>
-          {terms(skillsText).map(skill => { const evidenceKey = skillEvidenceKey(skill, form.skill_evidence); return <details className="profile-evidence-row" key={skill}><summary>{skill} <small>{form.skill_evidence[evidenceKey]?.context || 'Context not recorded'}</small></summary>
+          {parseProfileSkills(skillsText).map(skill => { const evidenceKey = skillEvidenceKey(skill, form.skill_evidence); return <details className="profile-evidence-row" key={skill}><summary>{skill} <small>{form.skill_evidence[evidenceKey]?.context || 'Context not recorded'}</small></summary>
             <label>{text('Experience context', 'Erfahrungskontext')}<select value={form.skill_evidence[evidenceKey]?.context ?? ''} onChange={event => setForm({ ...form, skill_evidence: { ...form.skill_evidence, [evidenceKey]: { note: form.skill_evidence[evidenceKey]?.note ?? '', context: event.target.value } } })}><option value="">Unknown</option>{['professional','academic','research'].map(context => <option key={context} value={context}>{context}</option>)}{form.skill_evidence[evidenceKey]?.context && !['professional','academic','research'].includes(form.skill_evidence[evidenceKey].context) && <option value={form.skill_evidence[evidenceKey].context}>{form.skill_evidence[evidenceKey].context}</option>}</select></label>
             <label>{text('Supporting experience', 'Belegende Erfahrung')}<textarea maxLength={2000} value={form.skill_evidence[evidenceKey]?.note ?? ''} onChange={event => setForm({ ...form, skill_evidence: { ...form.skill_evidence, [evidenceKey]: { context: form.skill_evidence[evidenceKey]?.context ?? '', note: event.target.value } } })} /></label>
           </details> })}

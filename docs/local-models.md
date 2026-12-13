@@ -33,6 +33,13 @@ the server image is pinned by digest (`compose.yaml`).
    answer.
 2. **CV evidence units** (once per profile revision). Saved work history, education,
    skills and summary are split into short citable lines and embedded with E5.
+   The marked LaTeX importer also reads visible project, skill, introduction,
+   certification and publication sections in both languages. Project names stay
+   attached to each sentence. Translated duties add evidence while the canonical
+   CV still supplies employment dates and history. With extended CV sections,
+   skills sharing both context and evidence text are grouped to leave space
+   for translated passages. Saved evidence takes priority
+   within the [unit and character limits](../hiring_scraper/job_analysis.py).
 3. **Pair evidence** (once per profile and job). For each duty and requirement, E5
    picks the eight closest CV lines, always including at least three job, study or
    saved-duty bullets: short skill lists otherwise win E5 retrieval, especially for a
@@ -54,8 +61,26 @@ the worker replaces them, so edits do not empty Journey.
 ## Choosing the matching model
 
 Settings → Matching → **Matching model** chooses **GPT-6 Luna** (default) or **Local
-models**. There is no usage cap and no automatic fallback, so only the selected model
-needs to run.
+models**. Only the selected model needs to run. Radius never switches models automatically.
+
+The background worker samples shared ChatGPT usage between cycles, caching each
+reading for 60 seconds. At 85% of either the five-hour or weekly window it reserves
+Luna for high-priority work. At 97%, on exhaustion or when usage is unavailable,
+it pauses Luna matching until a fresh reading permits work. Local embedding and
+preliminary scoring continue. Set `RADIUS_LUNA_PRIORITY_PERCENT` and
+`RADIUS_LUNA_USAGE_LIMIT_PERCENT` on the worker to adjust these thresholds.
+Sampling leaves room for application preparation but cannot guarantee a fixed
+reserve while calls are in flight. Matching progress shows the oldest queued
+match, quota restrictions and retry backoff. The worker updates a heartbeat
+in the shared Codex volume every 30 seconds between cycles. It appears overdue
+after ten minutes.
+
+The evidence queue rotates through windows of 400 jobs per profile. It favors
+explicit interest, role fit, recent postings and local embedding similarity.
+Ordinary batches also reserve space for older requests. Role-only preference
+edits can reuse duty ratings from up to four previous revisions when the CV
+evidence, analysis, provider and versions agree. A different best title can
+trigger a separate role check.
 
 - **GPT-6 Luna:** `job-analysis-worker` sends the same posting prompt to `gpt-6-luna`
   through the shared ChatGPT login (`radius_codex` volume), and asks Luna to rate each
@@ -136,6 +161,36 @@ from the CPU in the last digits; the evaluation fixtures stay recorded on the CP
 ## Throughput and priorities
 
 The worker prioritizes postings using location, freshness, title and semantic similarity. Some postings age out before analysis. Check progress in Settings. A model outage leaves work queued. Posting and CV edits invalidate work computed from older inputs.
+
+### Getting enough text for analysis
+
+The Feeds page lists managed and default sources first. Clients of
+`GET /api/v1/feeds` should page through `items` using `offset` and `limit`
+(default and maximum 100) until reaching `total`. Use `company_id` for one employer.
+Once overdue, Agentur für Arbeit and default RSS feeds take precedence over
+the discovery backlog. The [worker](../hiring_scraper/app/worker.py) defines
+the overdue interval and still respects pauses, leases and scheduled times.
+
+For the Agentur für Arbeit feed, leave Job terms empty to track the
+[built-in searches](../hiring_scraper/regional.py). Custom terms replace that list.
+The adapter rounds the API radius up to whole kilometres. The profile keeps its
+original radius. A successful response with an explicit zero count can omit the
+result list. Regional scans always cover a window and cannot close missing jobs.
+
+The [feed worker](../hiring_scraper/app/worker.py) rotates the detail budget across
+postings using attempts committed with the feed. A changed revision is due again
+immediately. A completed detail waits seven days and a failed attempt waits one
+hour. The original publication date stays visible. An older listing with a verified
+detail and a recent source edit can enter the normal analysis queue. The
+[analysis worker](../hiring_scraper/app/job_analysis_worker.py) prefers these edits
+on every tenth scored pick, with the usual similarity and location checks.
+
+After saving an HTML, structured data or RSS scan, including an HTTP 304, the worker
+checks [a bounded set of short listings](../hiring_scraper/app/enrichment.py).
+It favors titles matching the profile and fetches at most three detail pages per
+feed pass. Each attempt commits independently and waits seven days before retry.
+A changed job or feed revision invalidates the response. A failed detail request
+leaves the saved listing available.
 
 ## Local development
 

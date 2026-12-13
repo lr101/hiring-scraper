@@ -7,7 +7,7 @@ import math
 import re
 import time
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
@@ -18,10 +18,15 @@ from hiring_scraper.http import Client, OriginPacer, RequestBudget
 BASE_URL = 'https://rest.arbeitsagentur.de/jobboerse/jobsuche-service'
 SEARCH_PATH = '/jobboerse/jobsuche-service/pc/v6/jobs'
 DETAIL_PATH = '/jobboerse/jobsuche-service/pc/v4/jobdetails/'
-DEFAULT_TERMS = ('Projektmanager', 'Projektkoordinator', 'PMO', 'Produktmanager',
-                 'Produktentwicklung', 'Prozessoptimierung', 'Personalentwicklung',
-                 'Schulungskoordinator', 'Program Coordinator', 'Project Coordinator',
-                 'Business Analyst', 'Product Operations', 'UX Designer', 'Training Coordinator')
+DEFAULT_TERMS = (
+    'Junior Produktmanager', 'Junior Product Manager', 'Produktmanager Hardware',
+    'Business Analyst', 'Requirements Engineer', 'Business Process Analyst',
+    'Projektmanager Produktentwicklung', 'Produktmanager', 'Produktentwicklung', 'Innovationsmanager',
+    'Projektleiter Produktentwicklung', 'Anforderungsmanager', 'Prozessanalyse',
+    'Product Development Manager', 'Innovation Manager', 'Prozessanalyst', 'User Researcher',
+    'Innovationsberater', 'Projektkoordinator', 'Product Owner', 'Prozessoptimierung',
+    'Projektmanager', 'Anforderungsmanagement', 'Innovationsmanagement', 'Associate Product Manager',
+)
 MAX_THROTTLE_WAIT_SECONDS = 30.0
 MAX_PROFILE_TERMS = 20
 
@@ -159,6 +164,17 @@ def normalize_job(row: dict, observed_at: str | None = None) -> dict:
                 'publication_expires_at': publication.get('bis'), 'contract_end': row.get('befristetBis'),
                 'search_terms': row.get('_search_terms', []), 'detail_state': row.get('_detail_state', 'captured' if row.get('stellenangebotsBeschreibung') else 'summary'),
                 'source_record': dict(row)}
+    if row.get('_detail_attempt_at'):
+        metadata['detail_attempt_at'] = row['_detail_attempt_at']
+    if metadata['detail_state'] == 'ok' and _text(row.get('stellenangebotsBeschreibung')):
+        revision = _text(row.get('aenderungsdatum'))
+        metadata['detail_revision'] = revision
+        try:
+            changed = datetime.fromisoformat(revision).date()
+        except ValueError:
+            pass
+        else:
+            metadata['verified_change_date'] = changed.isoformat()
     employment = []
     if row.get('arbeitszeitVollzeit'):
         employment.append('full_time')
@@ -177,6 +193,9 @@ def parse_search(payload: dict) -> dict:
     if not isinstance(payload, dict):
         raise ValueError('Search response must be an object')
     rows = payload.get('ergebnisliste', payload.get('stellenangebote'))
+    if ('ergebnisliste' not in payload and 'stellenangebote' not in payload
+            and type(payload.get('maxErgebnisse')) is int and payload['maxErgebnisse'] == 0):
+        rows = []
     if not isinstance(rows, list):
         raise ValueError('Search response has no recognized result list')
     jobs, invalid = [], 0
@@ -269,9 +288,28 @@ class RegionalClient:
         return max(known) if known else min(10, self.retry_delay * (attempt + 1))
 
 
+def detail_order(refs, summaries, saved, now):
+    """Use committed attempts as the cursor, retaining round-robin order for ties."""
+    pending = []
+    for ref in refs:
+        attempt, revision, complete = saved.get(ref, (None, None, False))
+        changed = complete and revision != _text(summaries[ref].get('aenderungsdatum'))
+        try:
+            checked = datetime.fromisoformat(attempt) if attempt and not changed else None
+        except (ValueError, TypeError):
+            checked = None
+        if checked and checked.tzinfo and checked <= now:
+            if now - checked < (timedelta(days=7) if complete else timedelta(hours=1)):
+                continue
+        else:
+            checked = None
+        pending.append((checked.timestamp() if checked else 0, ref))
+    return [ref for _, ref in sorted(pending, key=lambda pair: pair[0])]
+
+
 def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3, page_size=100,
             max_details=100, max_requests=300, delay=1, retries=2, client=None,
-            progress=None) -> dict:
+            progress=None, load_attempts=None) -> dict:
     terms = list(dict.fromkeys(_text(term) for term in terms if _text(term)))
     city = _text(city) or None
     if radius_km is not None:
@@ -316,7 +354,7 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
             if city:
                 params['wo'] = city
             if city and radius_km is not None:
-                params['umkreis'] = radius_km
+                params['umkreis'] = math.ceil(radius_km)
             url = BASE_URL + '/pc/v6/jobs?' + urlencode(params)
             record, payload = client.request_json(url)
             search = {'term': term, 'page': page, 'url': url, 'state': record['state'], 'status': record.get('status')}
@@ -345,7 +383,9 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
                 ref = job['external_id']
                 refs.append(ref)
                 if ref not in summaries:
-                    summaries[ref] = {**row, '_checked_at': record.get('checked_at') or manifest['started_at'],
+                    # Underscore fields describe the adapter's own observations.
+                    listing = {key: value for key, value in row.items() if not key.startswith('_')}
+                    summaries[ref] = {**listing, '_checked_at': record.get('checked_at') or manifest['started_at'],
                                       '_search_url': url, '_search_terms': []}
                 if term not in summaries[ref]['_search_terms']:
                     summaries[ref]['_search_terms'].append(term)
@@ -371,6 +411,11 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
                 seen.add(refs[index])
     if stop_reason:
         selected = []
+    if selected and load_attempts and max_details:
+        saved = load_attempts(selected)
+        pending = detail_order(selected, summaries, saved, datetime.now(timezone.utc))
+        partial |= len(pending) < len(selected)
+        selected = pending
     if len(selected) > max_details:
         partial = True
     full = []
@@ -382,8 +427,10 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
         code = quote(base64.b64encode(ref.encode()).decode(), safe='')
         url = BASE_URL + '/pc/v4/jobdetails/' + code
         record, detail = client.request_json(url)
+        summaries[ref]['_detail_attempt_at'] = _now()
         detail_ref = (detail.get('referenznummer') or detail.get('refnr')) if detail else None
         if detail and detail_ref == ref:
+            detail = {key: value for key, value in detail.items() if not key.startswith('_')}
             summaries[ref] = {**summaries[ref], **detail, '_detail_url': url,
                               '_checked_at': record.get('checked_at') or _now(), '_detail_state': 'ok'}
             full.append(summaries[ref])

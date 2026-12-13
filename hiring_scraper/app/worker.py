@@ -18,7 +18,7 @@ from sqlalchemy import and_, case, select, or_, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as DatabasePoolTimeout
 from sqlalchemy.orm import selectinload, undefer
 
-from hiring_scraper.app.enrichment import refresh_enrichment, preserve_verified_detail
+from hiring_scraper.app.enrichment import refresh_enrichment, preserve_verified_detail, enrich_sparse_feed
 from hiring_scraper.app.database import (
     SessionLocal, is_transient_database_error, log_worker_failure, retry_transient,
 )
@@ -89,12 +89,16 @@ def _claim_due_feed() -> tuple[int, int, int, dict | None] | None:
         JobFeed.next_scan_at >= now - timedelta(seconds=NEW_HTML_FEED_PRIORITY_SECONDS),
     )
     overdue_feed = JobFeed.next_scan_at <= now - timedelta(seconds=OVERDUE_FEED_PRIORITY_SECONDS)
+    overdue_inventory = and_(overdue_feed, or_(
+        JobFeed.provider == "arbeitsagentur",
+        and_(Company.source == "default_job_feed", JobFeed.provider == "rss"),
+    ))
     with SessionLocal.begin() as session:
         statement = (select(JobFeed).join(Company)
                      .where(Company.crawl_paused.is_(False), JobFeed.enabled.is_(True),
                             JobFeed.next_scan_at.is_not(None), JobFeed.next_scan_at <= now,
                             or_(JobFeed.lease_until.is_(None), JobFeed.lease_until < now))
-                     .order_by(case((overdue_feed, 0), else_=1),
+                     .order_by(case((overdue_inventory, 0), (overdue_feed, 1), else_=2),
                                case((recently_queued_html, 0), else_=1),
                                JobFeed.next_scan_at,
                                case((Company.source == "default_job_feed", 0), else_=1),
@@ -207,6 +211,23 @@ def _heartbeat_adapter_feed(feed: JobFeed, run_id: int | None) -> None:
         current.lease_until = now + timedelta(minutes=LEASE_MINUTES)
 
 
+def _regional_attempts(feed_id, refs):
+    saved = {}
+    raw = Job.raw_metadata
+    try:
+        with SessionLocal() as session:
+            for start in range(0, len(refs), 400):
+                rows = session.execute(select(
+                    Job.external_id, raw['detail_attempt_at'].as_string(),
+                    raw['detail_revision'].as_string(), raw['detail_state'].as_string(),
+                ).where(Job.feed_id == feed_id, Job.external_id.in_(refs[start:start + 400])))
+                for ref, checked, revision, state in rows:
+                    saved[ref] = (checked, revision, state == 'ok' and revision is not None)
+    except (DBAPIError, DatabasePoolTimeout) as error:
+        log_worker_failure(LOG, "Could not read past BA detail attempts, using search order", error)
+    return saved
+
+
 def _request_arbeitsagentur(feed: JobFeed, search_scope: dict | None = None,
                            *, run_id: int | None = None) -> tuple[dict, bytes]:
     from hiring_scraper.regional import acquire
@@ -231,6 +252,7 @@ def _request_arbeitsagentur(feed: JobFeed, search_scope: dict | None = None,
             max_pages=2,
             page_size=100,
             max_details=50,
+            load_attempts=lambda refs: _regional_attempts(feed.id, refs),
             max_requests=120,
             delay=REQUEST_DELAY_SECONDS,
             progress=lambda: _heartbeat_adapter_feed(feed, run_id),
@@ -302,6 +324,8 @@ def _profile_role_lists() -> list:
 def _arbeitsagentur_terms(source_config: dict) -> tuple[str, ...]:
     from hiring_scraper.regional import DEFAULT_TERMS, profile_search_terms
 
+    if source_config.get("uses_default_terms") is True:
+        return DEFAULT_TERMS
     configured = source_config.get("terms")
     if configured:
         return tuple(configured)
@@ -623,7 +647,7 @@ def _current_feed_run(session, feed_id: int, run_id: int) -> ScanRun | None:
 
 
 def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
-                    source_revision: int | None = None) -> None:
+                    source_revision: int | None = None) -> bool | None:
     now = utcnow()
     with SessionLocal.begin() as session:
         feed = _lock_feed_result(session, feed_id)
@@ -668,7 +692,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             run.status = "not_modified"
             run.http_status = 304
             run.item_count = feed.job_count or 0
-            return
+            return feed.enabled
 
         if state != "ok":
             if state == "bot_challenge":
@@ -886,6 +910,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
                 session, touched_job_ids,
                 before_publish=_sync_application_lifecycle if (closed_job_ids or reopened_by_id) else None,
             )
+        return feed.enabled and (successful or expected_partial)
 
 
 def _record_scan_failure(feed_id: int, run_id: int, source_revision: int,
@@ -970,7 +995,7 @@ def scan_once() -> bool:
         with LeaseHeartbeat(lambda: _renew_feed_lease(feed_id, run_id, source_revision),
                             LEASE_HEARTBEAT_SECONDS, name=f"feed-{feed_id}"):
             metadata, body = _request(feed, search_scope, run_id=run_id)
-        retry_transient(
+        saved = retry_transient(
             lambda: _persist_result(feed_id, run_id, metadata, body, source_revision),
             action=f"saving scan result for feed {feed_id}",
             attempts=PROFILE_INDEX_RETRIES, retry_on=(ProfileIndexChanged,),
@@ -996,6 +1021,12 @@ def scan_once() -> bool:
             )
         except Exception:
             LOG.exception("Could not record scan failure for feed %s; its lease will expire", feed_id)
+    else:
+        if saved and feed.provider in {'html_jobs', 'external_html', 'browser_html', 'schema_org', 'rss'}:
+            try:
+                enrich_sparse_feed(feed_id, source_revision)
+            except Exception as error:
+                log_worker_failure(LOG, f"Detail enrichment deferred for feed {feed_id}", error)
     return True
 
 

@@ -6,7 +6,14 @@ export type ProgressCounts = {
   done: number; queued: number; retrying: number; failed?: number; skipped?: number; last_hour: number
   last_day?: number; out_of_reach?: number; awaiting_prerank?: number
 }
-export type AnalysisProgressData = { postings: ProgressCounts; matches: ProgressCounts; checked_at: string }
+type WorkerHealth = {
+  at: string; stale: boolean; mode: 'paused' | 'priority' | 'normal'
+  reason: string; reset_at: number | null; backoff: string[]
+}
+export type AnalysisProgressData = {
+  postings: ProgressCounts; matches: ProgressCounts; checked_at: string
+  worker?: WorkerHealth | null; oldest_match_at?: string | null
+}
 
 const count = new Intl.NumberFormat('en')
 const POLL_MS = 20_000
@@ -31,14 +38,14 @@ export function remainingLabel(row: ProgressCounts): string | null {
   return hours < 48 ? `about ${Math.round(hours)} h left` : `about ${Math.round(hours / 24)} days left`
 }
 
-function ProgressRow({ label, row, unit }: { label: string; row: ProgressCounts; unit: string }) {
+function ProgressRow({ label, row, unit, paused }: { label: string; row: ProgressCounts; unit: string; paused: boolean }) {
   const failed = row.failed ?? 0
   const skipped = row.skipped ?? 0
   const awaiting = row.awaiting_prerank ?? 0
   const total = row.done + waiting(row) + failed
   const share = (value: number) => (total ? `${(value / total) * 100}%` : '0%')
   const percent = total ? Math.floor((row.done / total) * 100) : 100
-  const remaining = remainingLabel(row)
+  const remaining = paused ? null : remainingLabel(row)
   const parts = [`${count.format(row.done)} done`, `${count.format(row.queued)} queued`]
   if (awaiting) parts.push(`${count.format(awaiting)} waiting to be checked`)
   if (row.retrying) parts.push(`${count.format(row.retrying)} retrying later`)
@@ -72,13 +79,26 @@ function ProgressRow({ label, row, unit }: { label: string; row: ProgressCounts;
 
 export function AnalysisProgressView({ data }: { data: AnalysisProgressData }) {
   const busy = waiting(data.postings) + waiting(data.matches) > 0
+  const worker = data.worker
+  const restricted = Boolean(worker && (worker.stale || worker.mode !== 'normal' || worker.backoff.length))
+  const status = worker?.stale ? 'Worker heartbeat overdue'
+    : worker?.mode === 'paused' ? worker.reason === 'quota' ? 'Matching paused to reserve quota' : 'Waiting for usage data'
+    : worker?.backoff.length ? 'Model retry pending'
+    : worker?.mode === 'priority' ? 'Priority matches only'
+    : busy ? 'Working through the queue' : 'Up to date'
   return <section className="analysis-progress" aria-label="Matching progress">
     <div className="analysis-progress-head">
       <h2>Matching</h2>
-      <span className={busy ? 'is-busy' : ''}>{busy ? 'Working through the queue' : 'Up to date'}</span>
+      <span className={busy ? 'is-busy' : ''}>{status}</span>
     </div>
-    <ProgressRow label="Postings read" row={data.postings} unit="open postings" />
-    <ProgressRow label="Matches scored" row={data.matches} unit="profile matches" />
+    <p className="analysis-progress-meta">
+      {worker ? <span>Last worker heartbeat {new Date(worker.at).toLocaleString()}</span> : <span>Worker status unavailable</span>}
+      {worker && !worker.stale && worker.backoff.length > 0 && <span>Retrying {worker.backoff.join(', ')}</span>}
+      {worker && !worker.stale && worker.reset_at && <span>Quota reset {new Date(worker.reset_at * 1000).toLocaleString()}</span>}
+      {data.oldest_match_at && <span>Oldest queued match {new Date(data.oldest_match_at).toLocaleString()}</span>}
+    </p>
+    <ProgressRow paused={restricted} label="Postings read" row={data.postings} unit="open postings" />
+    <ProgressRow paused={restricted} label="Matches scored" row={data.matches} unit="profile matches" />
     <ul className="analysis-progress-legend" aria-hidden="true">
       <li className="is-done">Done</li><li className="is-queued">Queued</li><li className="is-retrying">Retrying later</li><li className="is-failed">Failed</li>
     </ul>

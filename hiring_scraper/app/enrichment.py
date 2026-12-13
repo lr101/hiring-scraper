@@ -16,10 +16,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 import time
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 
-from hiring_scraper.app.database import SessionLocal
-from hiring_scraper.app.models import Job, utcnow
+from hiring_scraper.app.database import SessionLocal, retry_transient
+from hiring_scraper.app.models import Job, JobFeed, UserProfile, utcnow
 from hiring_scraper.http import Client
 from hiring_scraper.crawl_policy import ORIGIN_PACER
 from hiring_scraper.matching import VERSION, detail_updates, enrich_job
@@ -99,6 +99,41 @@ def preserve_verified_detail(job: Job, incoming: dict) -> dict:
     data = dict(incoming)
     metadata = dict(incoming.get('raw_metadata') or {})
     description = incoming.get('description')
+    if old.get('source') == metadata.get('source') == 'arbeitsagentur':
+        from hiring_scraper.regional import normalize_job
+
+        prior = old.get('source_record') or {}
+        current = metadata.get('source_record') or {}
+        if (description or not isinstance(prior, dict) or not isinstance(current, dict)
+                or not job.external_id or job.external_id != metadata.get('source_reference')
+                or job.external_id != old.get('source_reference')):
+            return incoming
+        employer = prior.get('firma') or prior.get('arbeitgeber')
+        if old.get('employer_hash') and metadata.get('employer_hash'):
+            if old['employer_hash'] != metadata['employer_hash']:
+                return incoming
+        elif not employer or employer != (current.get('firma') or current.get('arbeitgeber')):
+            return incoming
+        if job.description:
+            data['description'] = job.description
+        if metadata.get('detail_state') == 'summary':
+            revision = old.get('detail_revision')
+            if revision and revision != current.get('aenderungsdatum'):
+                # Keep the last readable description, but recheck the new revision immediately.
+                return data
+            if old.get('detail_attempt_at'):
+                metadata['detail_attempt_at'] = old['detail_attempt_at']
+            if revision and old.get('detail_state') == 'ok' and job.description:
+                # Restore detail-only fields from the same revision, keeping new listing evidence.
+                restored = normalize_job({**prior, **current, '_detail_state': 'ok',
+                                          'stellenangebotsBeschreibung': job.description})
+                for field in ('salary', 'employment_type', 'is_remote', 'work_arrangement', 'locations'):
+                    data[field] = restored[field]
+                data['location'] = restored['location_text']
+                metadata.update(restored['raw_metadata'])
+                metadata['source_observed_at'] = incoming['raw_metadata']['source_observed_at']
+        data['raw_metadata'] = metadata
+        return data
     same_summary = ('detail_listing_description' in old and description == old['detail_listing_description'])
     if old.get('detail_enrichment_attempt') and (same_summary or description == job.description):
         metadata['detail_enrichment_attempt'] = old['detail_enrichment_attempt']
@@ -144,40 +179,89 @@ def backfill(limit: int = 200, *, fetch_details: bool = False, client=None) -> d
             from hiring_scraper.app.job_search import refresh_application_matches_for_jobs
             refresh_application_matches_for_jobs(session, changed_job_ids)
         session.commit()
+    return _fetch_details(candidates, counts, client)
+
+
+SPARSE_DETAIL_LIMIT = 3
+
+
+def sparse_detail_ids(feed_id: int, source_revision: int) -> list[int]:
+    from hiring_scraper.app.analysis_gate import MIN_DESCRIPTION_CHARS, title_role_fit, title_roles
+    from hiring_scraper.app.scrape_filter import visible_clause
+
+    checked = Job.raw_metadata['detail_enrichment_attempt']['checked_at'].as_string()
+    cutoff = (utcnow() - timedelta(days=7)).isoformat()
+    with SessionLocal() as session:
+        candidates = session.execute(
+            select(Job.id, Job.title).join(JobFeed, Job.feed_id == JobFeed.id).where(
+                Job.feed_id == feed_id, JobFeed.source_revision == source_revision, JobFeed.enabled.is_(True),
+                Job.is_active.is_(True), Job.missing_complete_scans == 0, visible_clause(Job.id),
+                func.length(func.trim(func.coalesce(Job.description, ''))) < MIN_DESCRIPTION_CHARS,
+                ~Job.url.contains('#'), or_(checked.is_(None), checked <= cutoff),
+            ).order_by(checked.asc().nulls_first(), Job.id).limit(50)
+        ).all()
+        if not candidates:
+            return []
+        roles = title_roles(session.scalar(select(UserProfile.preferences).limit(1)) or {})
+    candidates.sort(key=lambda row: -title_role_fit(row.title, roles))
+    return [row.id for row in candidates[:SPARSE_DETAIL_LIMIT]]
+
+
+def enrich_sparse_feed(feed_id, source_revision, client=None):
+    candidates = sparse_detail_ids(feed_id, source_revision)
+    return _fetch_details(candidates, {'details_attempted': 0, 'descriptions_improved': 0}, client,
+                          feed_version=(feed_id, source_revision))
+
+
+def _fetch_details(candidates, counts, client, *, feed_version=None):
     if not candidates:
         return counts
     client = client or Client(Path('/tmp/hiring-scraper-enrichment'), persist_captures=False, timeout=12, delay=1,
-                              max_requests=limit*8, origin_pacer=ORIGIN_PACER,
+                              max_requests=len(candidates)*8, origin_pacer=ORIGIN_PACER,
                               user_agent=os.getenv("HIRING_USER_AGENT", "HiringScraper/0.3 (public job-detail enrichment)"))
     for job_id in candidates:
         with SessionLocal() as session:
-            job = session.get(Job, job_id)
-            if job is None or not job.is_active:
+            statement = select(Job).where(Job.id == job_id, Job.is_active.is_(True))
+            if feed_version:
+                statement = statement.where(Job.feed_id == feed_version[0], Job.missing_complete_scans == 0,
+                                            Job.feed.has(enabled=True, source_revision=feed_version[1]))
+            job = session.scalar(statement)
+            if job is None:
                 continue
             source = job_input(job)
         try:
             metadata, body = client.get(source['url'])
-            updates = detail_updates(source, body, metadata.get('url') or source['url']) if metadata.get('state') == 'ok' else {}
+            page_url = metadata.get('final_url') or metadata.get('url') or source['url']
+            updates = detail_updates(source, body, page_url) if metadata.get('state') == 'ok' else {}
         except Exception as error:
             metadata, updates = {'state': 'detail_error', 'error_type': type(error).__name__}, {}
         counts['details_attempted'] += 1
-        with SessionLocal.begin() as session:
-            job = session.scalar(select(Job).where(Job.id == job_id).with_for_update(key_share=True))
-            if job is None or not job.is_active or job_input(job) != source:
-                continue
-            raw = dict(job.raw_metadata or {})
-            if updates:
-                job.description = updates['description']
-                raw.update(updates['raw_metadata'])
-                counts['descriptions_improved'] += 1
-            raw['detail_enrichment_attempt'] = {'url': job.url, 'checked_at': utcnow().isoformat(),
-                'status': 'improved' if updates else 'no_verified_description', 'http_state': metadata.get('state')}
-            job.raw_metadata = raw
-            refresh_enrichment(job)
-            session.flush()
-            from hiring_scraper.app.job_search import refresh_application_matches_for_jobs
-            refresh_application_matches_for_jobs(session, [job.id])
+        improved = retry_transient(
+            lambda: _save_detail(statement, source, metadata, updates), action=f'saving detail for job {job_id}',
+        )
+        counts['descriptions_improved'] += int(improved)
+        if metadata.get('status') in (401, 403, 429, 503) or metadata.get('state') in ('bot_challenge', 'throttled'):
+            break
     return counts
+
+
+def _save_detail(statement, source, metadata, updates):
+    with SessionLocal.begin() as session:
+        job = session.scalar(statement.with_for_update(key_share=True))
+        if job is None or job_input(job) != source:
+            return False
+        raw = dict(job.raw_metadata or {})
+        if updates:
+            job.description = updates['description']
+            raw.update(updates['raw_metadata'])
+        raw['detail_enrichment_attempt'] = {'url': job.url, 'checked_at': utcnow().isoformat(),
+            'status': 'improved' if updates else 'no_verified_description', 'http_state': metadata.get('state')}
+        job.raw_metadata = raw
+        refresh_enrichment(job)
+        session.flush()
+        from hiring_scraper.app.job_search import refresh_application_matches_for_jobs
+        refresh_application_matches_for_jobs(session, [job.id])
+    return bool(updates)
 
 
 def main():

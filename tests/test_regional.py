@@ -15,6 +15,13 @@ ROW = {'referenznummer': '123-A-S', 'stellenangebotsTitel': 'Project coordinator
 
 
 class RegionalParserTests(unittest.TestCase):
+    def test_only_explicit_zero_can_omit_the_result_list(self):
+        self.assertEqual(parse_search({'maxErgebnisse': 0, 'page': 1})['rows'], [])
+        for payload in ({}, {'maxErgebnisse': False}, {'maxErgebnisse': 1},
+                        {'maxErgebnisse': 0, 'ergebnisliste': None}):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                parse_search(payload)
+
     def test_observed_and_legacy_shapes_skip_invalid_rows_and_keep_identity(self):
         for key in ['ergebnisliste', 'stellenangebote']:
             result = parse_search({key: [ROW, None, {'titel': 'missing reference'}], 'maxErgebnisse': 10})
@@ -72,6 +79,41 @@ def ok(payload):
 
 
 class RegionalAcquisitionTests(unittest.TestCase):
+    def test_radius_uses_integer_kilometres_without_losing_the_outer_ring(self):
+        for radius, expected in [(0, '0'), (35.0, '35'), (35.1, '36'), (200, '200'), (None, None)]:
+            with self.subTest(radius=radius), tempfile.TemporaryDirectory() as directory:
+                transport = ScriptedTransport([ok({'maxErgebnisse': 0})])
+                result = acquire(Path(directory) / 'run', city='Heidelberg', radius_km=radius,
+                                 terms=['Project'], client=RegionalClient(transport))
+                query = parse_qs(urlsplit(transport.urls[0]).query)
+                self.assertEqual(query.get('umkreis', [None])[0], expected)
+                self.assertEqual(result['state'], 'complete_selected_search')
+        with tempfile.TemporaryDirectory() as directory, self.assertRaises(ValueError):
+            acquire(Path(directory) / 'run', city='Heidelberg', radius_km=200.1)
+
+    def test_second_scan_rotates_detail_budget_and_never_promotes_summary_metadata(self):
+        rows = [{**ROW, 'referenznummer': key, 'aenderungsdatum': '2026-12-01',
+                 '_detail_state': 'ok', '_detail_attempt_at': 'invalid'} for key in ('a', 'b')]
+        saved = {}
+        for expected in ('a', 'b'):
+            transport = ScriptedTransport([ok({'ergebnisliste': rows, 'maxErgebnisse': 2}),
+                                           ok({**ROW, 'referenznummer': expected})])
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'capture'
+                result = acquire(path, terms=['Project'], max_details=1, client=RegionalClient(transport),
+                                 load_attempts=lambda refs: saved)
+                jobs = json.loads((path / 'snapshot.json').read_text())['jobs']
+            self.assertEqual(result['state'], 'partial')
+            self.assertEqual(result['detail_count'], 1)
+            for job in jobs:
+                raw = job['raw_metadata']
+                if job['external_id'] == expected:
+                    self.assertEqual(raw['verified_change_date'], '2026-12-01')
+                    saved[expected] = (raw['detail_attempt_at'], raw['detail_revision'], True)
+                else:
+                    self.assertNotIn('verified_change_date', raw)
+                    self.assertNotIn('detail_attempt_at', raw)
+
     def test_fixed_host_and_path_reject_arbitrary_urls_without_transport(self):
         transport = ScriptedTransport([])
         client = RegionalClient(transport, max_requests=5, retries=0)

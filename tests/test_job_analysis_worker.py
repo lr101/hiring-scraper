@@ -89,6 +89,42 @@ class JobAnalysisWorkerTests(unittest.TestCase):
             profile = session.get(models.UserProfile, self.profile_id)
             return compute_match(job, profile, load_match_documents(session, [job], [profile]))
 
+    def test_role_edit_reuses_committed_evidence_after_restart(self):
+        worker.refresh_profile_units_once(embed_fn=fake_embed)
+        self.assertEqual(worker.analyse_next_job(analyse=lambda lines: LLM_OUTPUT), self.near_id)
+        self.assertEqual(worker.refresh_evidence_once(embed_fn=fake_embed, rerank_fn=fake_rerank), 1)
+        key = self.profile_id, self.near_id
+        with self.factory.begin() as session:
+            previous = session.get(models.MatchEvidence, key)
+            profile = session.get(models.UserProfile, self.profile_id)
+            profile.preferences = {**profile.preferences, 'desired_roles': ['Backend Developer', 'Analyst']}
+            source_changes.profile_changed(session, profile.id)
+        self.assertTrue(worker.refresh_profile_units_once(embed_fn=fake_embed))
+        with patch.dict(worker._PROFILE_CACHE, clear=True), patch.object(worker, '_evidence') as model:
+            self.assertEqual(worker.refresh_evidence_once(embed_fn=fake_embed, rerank_fn=fake_rerank), 1)
+            model.assert_not_called()
+        with self.factory() as session:
+            current = session.get(models.MatchEvidence, key)
+            self.assertNotEqual(current.units_hash, previous.units_hash)
+            self.assertEqual(current.payload, previous.payload)
+            self.assertIsNone(session.get(models.MatchEvidenceQueue, key))
+
+    def test_priority_window_reaches_an_older_match_without_losing_deferred_work(self):
+        worker.refresh_profile_units_once(embed_fn=fake_embed)
+        with self.factory.begin() as session:
+            feed_id = session.get(models.Job, self.near_id).feed_id
+            jobs = [models.Job(feed_id=feed_id, external_id=str(i), title='Accountant',
+                               url=f'https://example.test/{i}') for i in range(worker.CANDIDATE_WINDOW)]
+            session.add_all(jobs)
+            session.flush()
+            ids = [self.near_id, *(job.id for job in jobs)]
+            session.add_all(models.MatchEvidenceQueue(profile_id=self.profile_id, job_id=i) for i in ids)
+        with patch.dict(worker._EVIDENCE_CURSORS, clear=True), self.factory() as session:
+            self.assertEqual(worker._queued_pairs(session, 1, priority_only=True), [])
+            pair, = worker._queued_pairs(session, 1, priority_only=True)
+            self.assertEqual(pair[:2], (self.profile_id, self.near_id))
+            self.assertEqual(len(session.scalars(select(models.MatchEvidenceQueue.job_id)).all()), len(ids))
+
     def test_in_area_job_is_analysed_first_and_becomes_visible_after_evidence(self):
         from hiring_scraper.app import api
         self.assertTrue(self.match(self.near_id)['pending'])

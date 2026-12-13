@@ -13,3 +13,8 @@ assert.equal(profileForLanguage(changed,'de').application_details.preferences.no
 assert.equal(profileForLanguage(changed,'en').application_details.email,'new@example.org')
 assert.equal(profileForLanguage(changed,'de').custom_instructions,undefined)
 console.log('Independent narratives and shared contact/salary persistence passed')
+
+const skills = ['Prototyping', 'Office (Excel, Word)', 'Feedback, validation and iteration', 'Tools "A", B']
+assert.deepEqual(helpers.parseProfileSkills(helpers.formatProfileSkills(skills)), skills)
+assert.deepEqual(helpers.parseProfileSkills(' User research, Scrum,, CAD '), ['User research', 'Scrum', 'CAD'])
+assert.deepEqual(helpers.parseProfileSkills('"Werkzeuge (A, B)", Scrum'), ['Werkzeuge (A, B)', 'Scrum'])

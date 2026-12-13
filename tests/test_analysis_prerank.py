@@ -147,6 +147,31 @@ class AnalysisPrerankTests(unittest.TestCase):
             analysed.append(job_id)
         self.assertEqual(analysed, [fresh_id, junk_id, fallback_fresh_id])
 
+    def test_verified_recent_edits_get_a_slot_but_summaries_and_future_dates_do_not(self):
+        today = date.today()
+        old = (today - timedelta(days=40)).isoformat()
+        meta = {'source': 'arbeitsagentur', 'detail_state': 'ok', 'verified_change_date': today.isoformat()}
+        self._add_job('untrusted-feed', date_posted=old, vector=_unit_vec(0.99), raw_metadata=meta)
+        with self.factory.begin() as session:
+            feed = models.JobFeed(company_id=self.company.id, provider='arbeitsagentur',
+                                  status='windowed', feed_url='https://example.test/ba')
+            session.add(feed)
+            session.flush()
+            self.feed_id = feed.id
+        fresh = self._add_job('new', date_posted=today.isoformat(), vector=_unit_vec(0.86))
+        edited = self._add_job('edit', date_posted=old, vector=_unit_vec(0.97), raw_metadata=meta)
+        for key, value in [('detail_state', 'summary'), ('source', 'other'),
+                           ('verified_change_date', (today + timedelta(days=2)).isoformat()),
+                           ('verified_change_date', old)]:
+            self._add_job('invalid-' + value, date_posted=old, vector=_unit_vec(0.99),
+                          raw_metadata={**meta, key: value})
+        self.assertEqual(worker.refresh_prerank_scores_once(), 2)
+        with self.factory() as session:
+            profiles = worker._profiles(session)
+            self.assertEqual(worker.next_jobs_to_analyse(session, profiles)[0].id, fresh)
+            with patch.object(worker, '_SCORED_PICKS', worker.RECENT_EDIT_EVERY - 1):
+                self.assertEqual(worker.next_jobs_to_analyse(session, profiles)[0].id, edited)
+
     def test_foreign_workplaces_skip_background_analysis(self):
         foreign_id = self._add_job('foreign', vector=_unit_vec(0.99), location_text='Kraków, Poland')
         german_id = self._add_job('german', vector=_unit_vec(0.95), location_text='Bad Vilbel')

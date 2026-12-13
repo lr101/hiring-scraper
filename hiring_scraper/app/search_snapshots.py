@@ -11,7 +11,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import Text, and_, any_, case, delete, func, literal, or_, select, text, true, union, update
 from sqlalchemy.dialects.postgresql import ARRAY
-from sqlalchemy.orm import Session, aliased, joinedload, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, selectinload, undefer
 
 from hiring_scraper.app import job_location_scope
 from hiring_scraper.app.job_location_scope import (
@@ -62,6 +62,7 @@ _SEARCH_SNAPSHOT_RETRY_BASE_SECONDS = 5.0
 _SEARCH_SNAPSHOT_RETRY_MAX_SECONDS = 600.0
 _SEARCH_SNAPSHOT_MAX_FAILURES = 8
 SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS = 15 * 60
+SEARCH_SNAPSHOT_FALLBACK = timedelta(hours=24)
 WORK_LOCATION_GEOGRAPHY_VERSION = 'work-location-text-v2'
 
 
@@ -455,7 +456,6 @@ class _ScopedWinners:
     def add(self, session, candidate_ids) -> None:
         latitude, longitude, radius_km, place, country, location_scope, state, employer_country, \
             posting_status = self.args
-        groups, seen = self.groups, self.seen
         for start in range(0, len(candidate_ids), 200):
             batch_ids = candidate_ids[start:start + 200]
             jobs = session.scalars(select(Job).where(Job.id.in_(batch_ids)).options(
@@ -465,25 +465,27 @@ class _ScopedWinners:
             for job in jobs:
                 scope = _search_scope(job, latitude, longitude, radius_km, place, country,
                                       location_scope, state, employer_country, posting_status)
-                if not scope['eligible']:
-                    self.filtered[scope['reason']] += 1
-                    continue
-                self.scoped_count += 1
-                keys = vacancy_keys(job)
-                existing = {seen[key] for key in keys if key in seen}
-                group_id = min(existing) if existing else job.id
                 quality = (job.is_active and not expiry(job)['expired'],
                            len(job.description or ''), len(job.locations), -job.id)
-                merged_keys = set(keys)
-                winner = (job.id, quality, scope)
-                for old_group in existing:
-                    previous = groups.pop(old_group)
-                    merged_keys.update(previous['keys'])
-                    if previous['winner'][1] > winner[1]:
-                        winner = previous['winner']
-                groups[group_id] = {'keys': merged_keys, 'winner': winner}
-                for key in merged_keys:
-                    seen[key] = group_id
+                self.consider(job.id, scope, vacancy_keys(job) if scope['eligible'] else [], quality)
+
+    def consider(self, job_id, scope, keys, quality):
+        if not scope['eligible']:
+            self.filtered[scope['reason']] += 1
+            return
+        self.scoped_count += 1
+        existing = {self.seen[key] for key in keys if key in self.seen}
+        group_id = min(existing) if existing else job_id
+        merged_keys = set(keys)
+        winner = (job_id, quality, scope)
+        for old_group in existing:
+            previous = self.groups.pop(old_group)
+            merged_keys.update(previous['keys'])
+            if previous['winner'][1] > winner[1]:
+                winner = previous['winner']
+        self.groups[group_id] = {'keys': merged_keys, 'winner': winner}
+        for key in merged_keys:
+            self.seen[key] = group_id
 
     def result(self):
         winners = sorted((group['winner'][0], group['winner'][2]) for group in self.groups.values())
@@ -693,6 +695,70 @@ def _search_criteria_hash(criteria: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()
 
 
+def _result_row(key, job, scope):
+    return dict(snapshot_key=key, job_id=job.id, scope=scope,
+                scope_uncertain=bool(scope.get('unknowns')),
+                posted_rank=_job_date_rank(job.date_posted),
+                discovered_rank=_job_date_rank(job.first_seen_at),
+                title_sort=job.title.casefold(), company_sort=job_employer_name(job).casefold(),
+                remote_sort=not job.is_remote)
+
+
+def _country_stamp(job):
+    if not job.source_content_hash or expiry(job)['valid_through']:
+        return None
+    company = job.feed.company
+    employer = job.employer_company
+    return [job.source_content_hash, job.external_id, job.feed_id, job.feed.provider, job.feed.tenant,
+            company.id, company.source, company.category, company.state, company.country_code, company.name,
+            job.employer_company_id, employer.name if employer else None, employer.state if employer else None,
+            employer.country_code if employer else None, job.vacancy_group_id, job.is_active,
+            _job_date_rank(job.first_seen_at)]
+
+
+def _country_results(session, candidate_ids, key, previous_key, args):
+    """Reuse unchanged winners while allowing new copies to merge or replace them."""
+    winners = _ScopedWinners(*args)
+    inserted = set()
+    for start in range(0, len(candidate_ids), 200):
+        batch = candidate_ids[start:start + 200]
+        old = {}
+        if previous_key:
+            old = {row.job_id: row for row in session.execute(select(
+                JobSearchResult.job_id, JobSearchResult.scope, JobSearchResult.projection
+            ).where(JobSearchResult.snapshot_key == previous_key, JobSearchResult.job_id.in_(batch)))}
+        jobs = session.scalars(select(Job).where(Job.id.in_(batch), Job.is_active.is_(True)).options(
+            joinedload(Job.feed).joinedload(JobFeed.company), joinedload(Job.employer_company),
+            selectinload(Job.locations), undefer(Job.source_content_hash),
+        )).unique().all()
+        results = []
+        for job in jobs:
+            prior = old.get(job.id)
+            stamp = _country_stamp(job)
+            if stamp and prior and prior.projection and prior.projection.get('stamp') == stamp:
+                scope = prior.scope
+                keys = prior.projection['keys']
+            else:
+                scope = _search_scope(job, *args)
+                keys = [hashlib.sha256(json.dumps(k, ensure_ascii=False).encode()).hexdigest()
+                        for k in vacancy_keys(job)] if scope['eligible'] else []
+            quality = (True, len(job.description or ''), len(job.locations), -job.id)
+            winners.consider(job.id, scope, keys, quality)
+            if scope['eligible']:
+                results.append({**_result_row(key, job, scope),
+                                'projection': {'stamp': stamp, 'keys': keys} if stamp else None})
+                inserted.add(job.id)
+        if results:
+            session.execute(JobSearchResult.__table__.insert(), results)
+    # No reader sees provisional winners before the snapshot transaction commits.
+    selected, scoped, filtered = winners.result()
+    losers = sorted(inserted.difference(job_id for job_id, _ in selected))
+    for start in range(0, len(losers), 400):
+        session.execute(delete(JobSearchResult).where(
+            JobSearchResult.snapshot_key == key, JobSearchResult.job_id.in_(losers[start:start + 400])))
+    return selected, scoped, filtered
+
+
 def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any], key: str,
                  generation: int, source_count: int, source_feed_count: int,
                  prefilter_filtered: dict[str, int],
@@ -746,11 +812,16 @@ def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any]
                 joinedload(Job.employer_company), selectinload(Job.locations),
             )).unique().all()
             _index_unlinked_application_copies(session, application_profile_ids, jobs)
-    winners, scoped_count, geo_filtered = _scoped_candidate_winners(
-        session, candidate_ids, latitude, longitude, radius_km, place, country,
-        location_scope, state, employer_country, criteria.get('posting_status', 'open'),
-    )
-    winner_ids = [job_id for job_id, _ in winners]
+    scope_args = (latitude, longitude, radius_km, place, country, location_scope, state,
+                  employer_country, criteria.get('posting_status', 'open'))
+    national = employer_country == 'DE' and not profiles and scope_args[-1] == 'open'
+    if national:
+        winners, scoped_count, geo_filtered = _country_results(
+            session, candidate_ids, key, preserve_snapshot_key, scope_args)
+        result_count = len(winners)
+    else:
+        winners, scoped_count, geo_filtered = _scoped_candidate_winners(session, candidate_ids, *scope_args)
+    winner_ids = [] if national else [job_id for job_id, _ in winners]
     scopes_by_id = dict(winners)
     duplicates_removed = scoped_count - len(winners)
     search_profiles = profiles or [None]
@@ -779,17 +850,7 @@ def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any]
             else {}
         )
 
-        result_rows = [{
-            'snapshot_key': key,
-            'job_id': job.id,
-            'scope': batch_scopes[job.id],
-            'scope_uncertain': bool(batch_scopes[job.id].get('unknowns')),
-            'posted_rank': _job_date_rank(job.date_posted),
-            'discovered_rank': _job_date_rank(job.first_seen_at),
-            'title_sort': job.title.casefold(),
-            'company_sort': job_employer_name(job).casefold(),
-            'remote_sort': not job.is_remote,
-        } for job in jobs]
+        result_rows = [_result_row(key, job, batch_scopes[job.id]) for job in jobs]
         for profile in search_profiles:
             min_score, include_unknown = thresholds.get(profile.id if profile else None, (0, True))
             page = _jobs_page(
@@ -828,23 +889,9 @@ def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any]
         'country': employer_country,
         'criteria': criteria,
     }
-    stale_filter = or_(
-        and_(JobSearchSnapshot.is_prewarmed.is_(True),
-             JobSearchSnapshot.created_at < now - timedelta(seconds=SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)),
-        and_(JobSearchSnapshot.is_prewarmed.is_(False),
-             JobSearchSnapshot.created_at < now - timedelta(days=1)),
-    )
-    excess_keys = select(JobSearchSnapshot.key).order_by(
-        JobSearchSnapshot.created_at.desc(), JobSearchSnapshot.key).where(
-            JobSearchSnapshot.is_prewarmed.is_(False))
-    if preserve_snapshot_key is not None:
-        stale_filter = and_(stale_filter, JobSearchSnapshot.key != preserve_snapshot_key)
-        excess_keys = excess_keys.where(JobSearchSnapshot.key != preserve_snapshot_key)
-    excess_keys = excess_keys.offset(32)
-    stale_keys = select(JobSearchSnapshot.key).where(or_(
-        stale_filter, JobSearchSnapshot.key.in_(excess_keys)))
-    session.execute(delete(JobSearchResult).where(JobSearchResult.snapshot_key.in_(stale_keys)))
-    session.execute(delete(JobSearchSnapshot).where(JobSearchSnapshot.key.in_(stale_keys)))
+    # Age from publication, since a large build can itself outlast a freshness bucket.
+    # Retire superseded rows in the bounded cleanup worker, outside this transaction.
+    snapshot.created_at = utcnow()
     session.commit()
     return snapshot
 
@@ -876,7 +923,7 @@ def search_criteria_match(snapshot_criteria: Any, criteria: dict[str, Any]) -> b
 
 def latest_stale_snapshot(session: Session, generation: int,
                            criteria: dict[str, Any]) -> JobSearchSnapshot | None:
-    stale_before = utcnow() - timedelta(seconds=SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)
+    stale_before = utcnow() - SEARCH_SNAPSHOT_FALLBACK
     snapshot = session.scalars(select(JobSearchSnapshot).where(
         JobSearchSnapshot.criteria_hash == _search_criteria_hash(criteria),
         JobSearchSnapshot.generation <= generation,
@@ -1152,13 +1199,18 @@ def prewarm_profile_location_snapshots_once() -> int:
             current_key = search_key(generation, current_criteria)
             snapshot = session.get(JobSearchSnapshot, current_key)
             if snapshot is None:
+                # A new ingestion generation alone should not continually rebuild the entire country.
+                if criteria.get('employer_country') == 'DE':
+                    recent = latest_stale_snapshot(session, generation, current_criteria)
+                    if recent and recent.created_at >= now - timedelta(seconds=SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS):
+                        continue
                 queued += enqueue_search_snapshot_refresh(session, current_criteria, prewarm=True, commit=False)
                 continue
             current_hash = _search_criteria_hash(current_criteria)
             if not snapshot.is_prewarmed or snapshot.criteria_hash != current_hash:
                 snapshot.is_prewarmed = True
                 snapshot.criteria_hash = current_hash
-            if snapshot.created_at >= now - timedelta(minutes=5):
+            if criteria.get('employer_country') == 'DE' or snapshot.created_at >= now - timedelta(minutes=5):
                 continue
             next_criteria = {**criteria, "freshness_bucket": current_bucket + 1}
             next_key = search_key(generation, next_criteria)

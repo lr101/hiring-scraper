@@ -29,7 +29,7 @@ from hiring_scraper.app.journey import (  # noqa: F401
 )
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, case, func, or_, select, text, update
-from sqlalchemy.orm import Session, aliased, joinedload, selectinload
+from sqlalchemy.orm import Session, aliased, contains_eager, joinedload, selectinload
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import dialect_insert, get_session
 from hiring_scraper.app.company_queries import company_jobs_clause as _company_jobs_clause
@@ -497,9 +497,13 @@ def _unique_active_job_counts(session: Session, company_ids: list[int]) -> dict[
 
 
 def _feed_json(feed: JobFeed) -> dict[str, Any]:
+    config = feed.source_config or {}
+    if feed.provider == "arbeitsagentur" and config.get("uses_default_terms") is True:
+        from hiring_scraper.regional import DEFAULT_TERMS
+        config = {**config, "terms": list(DEFAULT_TERMS)}
     return {"id": feed.id, "provider": feed.provider, "tenant": feed.tenant,
             "board_url": feed.board_url, "feed_url": feed.feed_url,
-            "source_config": feed.source_config or {},
+            "source_config": config,
             "enabled": feed.enabled,
             "status": feed.status, "job_count": feed.job_count,
             "last_checked_at": feed.last_checked_at.isoformat() if feed.last_checked_at else None,
@@ -1525,11 +1529,21 @@ def _managed_feed_json(feed: JobFeed) -> dict[str, Any]:
 
 
 @app.get("/api/v1/feeds")
-def list_feeds(session: Session = Depends(get_session)) -> dict[str, Any]:
-    feeds = session.scalars(select(JobFeed).options(joinedload(JobFeed.company)).where(
-        JobFeed.provider != "manual_job").order_by(
-            Company.name.asc(), JobFeed.id.asc()).join(JobFeed.company)).all()
-    return {"items": [_managed_feed_json(feed) for feed in feeds], "total": len(feeds)}
+def list_feeds(session: Session = Depends(get_session), *,
+               company_id: Annotated[int | None, Query(ge=1)] = None,
+               offset: Annotated[int, Query(ge=0)] = 0,
+               limit: Annotated[int, Query(ge=1, le=100)] = 100) -> dict[str, Any]:
+    filters = [JobFeed.provider != "manual_job"]
+    if company_id is not None:
+        filters.append(JobFeed.company_id == company_id)
+    total = session.scalar(select(func.count(JobFeed.id)).where(*filters))
+    configured = Company.source.in_(("managed_feed", "default_job_feed"))
+    feeds = session.scalars(
+        select(JobFeed).join(JobFeed.company).options(contains_eager(JobFeed.company))
+        .where(*filters).order_by(configured.desc(), Company.name, JobFeed.id)
+        .offset(offset).limit(limit)
+    ).all()
+    return {"items": [_managed_feed_json(feed) for feed in feeds], "total": total}
 
 
 @app.get("/api/v1/feeds/special")

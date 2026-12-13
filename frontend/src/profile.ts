@@ -160,3 +160,31 @@ export function updateProfileLanguage(base: Profile, next: Profile, language: 'e
   }
   return { ...shared, localized_content: { ...base.localized_content, [language]: content } }
 }
+
+export function formatProfileSkills(skills: string[]): string {
+  return skills.map(skill => /[",]/.test(skill) ? `"${skill.replaceAll('"', '""')}"` : skill).join(', ')
+}
+
+export function parseProfileSkills(value: string): string[] {
+  const skills: string[] = []
+  let current = ''
+  let quoted = false
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i]
+    if (char === '"' && (quoted || !current.trim())) {
+      if (quoted && value[i + 1] === '"') {
+        current += '"'
+        i++
+      } else {
+        quoted = !quoted
+      }
+    } else if (char === ',' && !quoted) {
+      if (current.trim()) skills.push(current.trim())
+      current = ''
+    } else {
+      current += char
+    }
+  }
+  if (current.trim()) skills.push(current.trim())
+  return skills
+}

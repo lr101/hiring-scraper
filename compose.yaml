@@ -205,6 +205,8 @@ services:
       JOB_ANALYSIS_LLM_URL: http://llm:8080
       JOB_ANALYSIS_RERANK_URL: http://llm-reranker:8080
       DB_POOL_SIZE: ${JOB_ANALYSIS_DB_POOL_SIZE:-8}
+      RADIUS_LUNA_PRIORITY_PERCENT: ${RADIUS_LUNA_PRIORITY_PERCENT:-}
+      RADIUS_LUNA_USAGE_LIMIT_PERCENT: ${RADIUS_LUNA_USAGE_LIMIT_PERCENT:-}
       JOB_ANALYSIS_MAX_PARALLEL: ${JOB_ANALYSIS_MAX_PARALLEL:-4}
     command: ["--worker", "job_analysis_worker"]
     restart: on-failure
