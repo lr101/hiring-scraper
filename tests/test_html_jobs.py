@@ -262,8 +262,6 @@ class HtmlJobExtractionTests(unittest.TestCase):
         self.assertEqual(result['jobs'], [])
 
     def test_detail_page_reads_icon_location_overview_facts_and_stops_at_contact(self):
-        # Shape of jobs.check24.de detail pages: no structured data, the town sits
-        # beside a map-marker icon, and "Im Überblick" is a row of icon labels.
         body = '''<html><body><nav><a href="/de/standorte/berlin/">Berlin</a></nav>
           <article data-job-id="000000-REF645K"><div>
             <div><h1>(Junior) Product Manager (m/w/d) AI &amp; Digital Innovation</h1>
@@ -320,7 +318,6 @@ class HtmlJobExtractionTests(unittest.TestCase):
         self.assertEqual(titles, ['Administrative Clerk ( m | w | d )', 'Koch (m/w/d) mit freien Wochenenden in Köln, 20€/Std',
                                   'Kraftwerksschlosser (m/w/d)', 'Laminierer (m/w/d)'])
         koch = next(job for job in jobs if job['title'].startswith('Koch'))
-        # A heading never borrows a link it does not own; the card's tag is still not a posting.
         self.assertIn('#role-', koch['url'])
         self.assertEqual(koch['location'], 'Köln')
 
@@ -335,7 +332,6 @@ class HtmlJobExtractionTests(unittest.TestCase):
         self.assertEqual(sorted(job['title'] for job in jobs), ['Schlosser (m/w/d)', 'Schweißaufsichtsperson (m/w/d)'])
 
     def test_review_regressions_for_marked_titles(self):
-        # Two postings with one title and query identities stay two postings with distinct ids.
         body = '''<html><body><h1>Karriere</h1>
           <div class="card"><a href="/vacancy?id=123">Laminierer (m/w/d)</a><span>Bonn</span></div>
           <div class="card"><a href="/vacancy?id=124">Laminierer (m/w/d)</a><span>Berlin</span></div>
@@ -347,12 +343,11 @@ class HtmlJobExtractionTests(unittest.TestCase):
         laminierer = [job for job in jobs if job['title'] == 'Laminierer (m/w/d)']
         self.assertEqual(len(laminierer), 2)
         self.assertNotEqual(laminierer[0]['id'], laminierer[1]['id'])
-        # Each card keeps its own town rather than its neighbour's.
         self.assertEqual(sorted(job['location'] for job in laminierer), ['Berlin', 'Bonn'])
         titles = {job['title'] for job in jobs}
-        self.assertIn('Schlosser (m/w/d)', titles)  # ?jobId= names a posting
-        self.assertNotIn('Lager (m/w/d)', titles)  # ?category= only filters this list
-        self.assertNotIn('Maler (m/w/d)', titles)  # a closed card stays closed
+        self.assertIn('Schlosser (m/w/d)', titles)
+        self.assertNotIn('Lager (m/w/d)', titles)
+        self.assertNotIn('Maler (m/w/d)', titles)
 
     def test_linked_posting_keeps_its_heading_title_and_id(self):
         body = '''<html><body><h1>Jobs</h1><a href="/jobs/cloud-engineer-123">
@@ -366,7 +361,6 @@ class HtmlJobExtractionTests(unittest.TestCase):
             with self.subTest(link=link):
                 result = extract_html_jobs('<html><body><h1>Jobs</h1>' + link + '</body></html>', 'https://acme.example/jobs')
                 self.assertFalse(result['complete'])
-        # main's rule stays a floor: a page it reads as partial is never read as complete.
         for link in ('<a href="/weiterbildung">Weiterbildung</a>', '<a href="?page=2">Weitere Angebote</a>'):
             with self.subTest(link=link):
                 result = extract_html_jobs('<html><body><h1>Karriere</h1>' + link + '</body></html>', 'https://acme.example/karriere')
@@ -394,15 +388,12 @@ class HtmlJobExtractionTests(unittest.TestCase):
         self.assertEqual((jobs['Engineer 124']['location'], jobs['Engineer 124']['employment_type']), ('', None))
 
     def test_recheck_regressions(self):
-        # A real title starting with "Job" keeps its reading (and id) on a detail link.
         body = '<html><body><h1>Jobs</h1><a href="/jobs/job-developer-7"><h3>Job Developer (m/w/d)</h3><p>Career Consultant</p></a></body></html>'
         self.assertEqual(extract_html_jobs(body, 'https://acme.example/careers')['jobs'][0]['title'], 'Job Developer (m/w/d)')
-        # Explicit page wording or a rel token marks more pages, whatever the URL.
         for link in ('<a href="?cursor=abc">Weiter zu Seite 2</a>', '<a rel="nofollow next" href="/x"><svg></svg></a>'):
             with self.subTest(link=link):
                 self.assertFalse(extract_html_jobs('<html><body><h1>Jobs</h1>' + link + '</body></html>',
                                                    'https://acme.example/jobs')['complete'])
-        # Linked postings replace a bare heading another strategy read; "?ref=lager" only filters.
         body = '''<html><body><h2>Offene Stellen</h2><h3>Laminierer (m/w/d)</h3>
           <div class="card"><a href="/vacancy?id=123">Laminierer (m/w/d)</a><span>Bonn</span></div>
           <div class="card"><a href="/vacancy?id=124">Laminierer (m/w/d)</a><span>Berlin</span></div>
@@ -411,17 +402,14 @@ class HtmlJobExtractionTests(unittest.TestCase):
         self.assertEqual(sorted(job['url'] for job in jobs if job['title'] == 'Laminierer (m/w/d)'),
                          ['https://acme.example/vacancy?id=123', 'https://acme.example/vacancy?id=124'])
         self.assertNotIn('Lagerist (m/w/d)', {job['title'] for job in jobs})
-        # A heading and a separate unlinked title are two postings, not a title and its tag.
         body = '<html><body><h1>Karriere</h1><section><h3>Fliesenleger (m/w/d)</h3><div>Laminierer (m/w/d)</div></section></body></html>'
         self.assertEqual(sorted(job['title'] for job in extract_html_jobs(body, 'https://bau.example/karriere')['jobs']),
                          ['Fliesenleger (m/w/d)', 'Laminierer (m/w/d)'])
-        # Closed wrappers, disabled detail links and closed ordinary job links stay closed.
         body = '''<html><body><h1>Karriere</h1>
           <div data-status="closed"><span>Maler (m/w/d)</span></div>
           <div class="card"><span>Schlosser (m/w/d)</span><a aria-disabled="true" href="/stellen/schlosser">Details</a></div>
           <a href="/jobs/elektriker-9" data-status="closed">Elektriker (m/w/d)</a></body></html>'''
         self.assertEqual(extract_html_jobs(body, 'https://bau.example/karriere')['jobs'], [])
-        # The saved URL is the link as written; identity is normalized separately.
         body = '<html><body><h1>Karriere</h1><div><a href="/Stellen/Koch/?b=2&a=1">Koch (m/w/d)</a></div></body></html>'
         self.assertEqual(extract_html_jobs(body, 'https://acme.example/karriere')['jobs'][0]['url'],
                          'https://acme.example/Stellen/Koch/?b=2&a=1')
@@ -443,80 +431,63 @@ class HtmlJobExtractionTests(unittest.TestCase):
 
     def test_second_recheck_regressions(self):
         page = lambda inner: '<html><body><h1>Karriere</h1>' + inner + '</body></html>'
-        # "Next 20 vacancies" keeps a first page partial, whatever its target.
         self.assertFalse(extract_html_jobs(page('<a href="/jobs/continued">Next 20 vacancies</a>'),
                                            'https://acme.example/jobs')['complete'])
-        # A bare heading does not take a neighbouring card's link or replace it.
         body = page('''<section><h3>Cloud Engineer (m/w/d)</h3><p>Bonn</p></section>
           <div class="card"><a href="/stellen/senior-cloud">Senior Cloud Engineer (m/w/d)</a><span>Berlin</span></div>''')
         jobs = {job['title']: job for job in extract_html_jobs(body, 'https://acme.example/karriere')['jobs']}
         self.assertEqual(jobs['Senior Cloud Engineer (m/w/d)']['url'], 'https://acme.example/stellen/senior-cloud')
         self.assertIn('#role-', jobs['Cloud Engineer (m/w/d)']['url'])
-        # A page naming one vacancy is that vacancy's page: its title under the page URL, partial.
         body = '''<html><body><h1>Elektriker (m/w/d)</h1><p>Wir suchen Verstärkung.</p>
           <a href="/apply?jobId=123">Apply</a></body></html>'''
         result = extract_html_jobs(body, 'https://acme.example/careers?jobId=123')
         self.assertFalse(result['complete'])
         self.assertEqual([job['url'] for job in result['jobs'] if job['title'] == 'Elektriker (m/w/d)'],
                          ['https://acme.example/careers?jobId=123'])
-        # Hash routes name distinct postings.
         body = page('<div><a href="#/jobs/12">Koch (m/w/d)</a></div><div><a href="#/jobs/13">Koch (m/w/d)</a></div>')
         self.assertEqual(len(extract_html_jobs(body, 'https://acme.example/karriere')['jobs']), 2)
-        # main's readings stay: "Job: …" links and numbered titles.
         body = page('<a href="/jobs/cloud-7"><h3>Job: Cloud Engineer (m/w/d)</h3></a>')
         self.assertEqual(extract_html_jobs(body, 'https://acme.example/karriere')['jobs'][0]['title'], 'Job: Cloud Engineer (m/w/d)')
         body = '<html><body><main><h1>Cloud Engineer (123)</h1><p>Wir suchen eine erfahrene Person für unser Team.</p><a href="/apply">Jetzt bewerben</a></main></body></html>'
         self.assertEqual(extract_html_jobs(body, 'https://acme.example/jobs/cloud-engineer-123/')['jobs'][0]['title'], 'Cloud Engineer (123)')
-        # Closed wrappers hold for ordinary job links and section headings too; filter links are navigation.
         body = '''<html><body><h1>Karriere</h1><div data-status="closed"><a href="/jobs/maler-3">Maler (m/w/d)</a></div>
           <h2>Offene Stellen</h2><div class="job closed"><h3>Schreiner (m/w/d)</h3><p>Holzwerkstatt Bonn</p></div>
           <div><a href="/stellen?ref=lager">Lagerist (m/w/d)</a></div></body></html>'''
         self.assertEqual(extract_html_jobs(body, 'https://bau.example/karriere')['jobs'], [])
 
     def test_third_recheck_regressions(self):
-        # A self-link with a real title keeps main's reading and id.
         body = '<html><body><h1>Jobs</h1><a href="/jobs/portal"><h3>Security Manager</h3></a></body></html>'
         self.assertEqual([job['title'] for job in extract_html_jobs(body, 'https://acme.example/jobs/portal')['jobs']
                           if job['raw_metadata']['extraction_method'] == 'html_job_link'], ['Security Manager'])
-        # A skipped category heading does not end main's section of open positions.
         body = '''<html><body><h1>Karriere</h1><h2>Open positions</h2><h3>Cloud Engineer</h3><p>Bonn</p>
           <h3>Praktikum</h3><p>Infos zum Praktikum</p><h3>Software Engineer</h3><p>Berlin</p></body></html>'''
         titles = {job['title'] for job in extract_html_jobs(body, 'https://acme.example/careers')['jobs']}
-        # (main also reads "Praktikum" there; its rows are kept as main reads them.)
         self.assertTrue({'Cloud Engineer', 'Software Engineer'} <= titles)
-        # "unfilled" is not "filled".
         body = '<html><body><h1>Karriere</h1><div data-status="unfilled"><a href="/stellen/c">Cloud Engineer (m/w/d)</a></div></body></html>'
         self.assertEqual(len(extract_html_jobs(body, 'https://acme.example/karriere')['jobs']), 1)
-        # A heading never takes a neighbouring card's only link.
         body = '''<html><body><h1>Karriere</h1><section><h2>Software Engineer (m/w/d)</h2>
           <div class="card"><span>QA Tester (m/w/d)</span><a href="/stellen/qa">Details</a></div></section></body></html>'''
         jobs = {job['title']: job['url'] for job in extract_html_jobs(body, 'https://acme.example/karriere')['jobs']}
         self.assertNotEqual(jobs.get('Software Engineer (m/w/d)'), 'https://acme.example/stellen/qa')
-        # On a vacancy page, a wrapped <h1> title is the page's own posting.
         body = '''<html><body><h1><span>Cloud Engineer (m/w/d)</span></h1><h2>QA Engineer (m/w/d)</h2>
           <p>Wir suchen Verstärkung.</p><a href="/apply">Apply</a></body></html>'''
         jobs = {job['title']: job['url'] for job in extract_html_jobs(body, 'https://acme.example/careers?jobId=7')['jobs']}
         self.assertEqual(jobs.get('Cloud Engineer (m/w/d)'), 'https://acme.example/careers?jobId=7')
-        # A hash route main already reads keeps its row; the next route is new.
         body = '<html><body><h1>Jobs</h1><div><a href="/jobs/list#/jobs/12">Koch (m/w/d)</a></div><div><a href="/jobs/list#/jobs/13">Koch (m/w/d)</a></div></body></html>'
         urls = sorted(job['url'] for job in extract_html_jobs(body, 'https://acme.example/karriere')['jobs'])
         self.assertEqual(urls, ['https://acme.example/jobs/list#/jobs/12', 'https://acme.example/jobs/list#/jobs/13'])
 
     def test_fourth_recheck_regressions(self):
         from hiring_scraper.ats import parse_feed
-        # Postings only the marked-title reader finds never make an unknown page complete.
         body = b'<html><body><a href="/stellen/fliese">Fliesenleger (m/w/d)</a></body></html>'
         result = parse_feed('html_jobs', body, 'https://bau.example/careers')
         self.assertEqual([job['title'] for job in result['jobs']], ['Fliesenleger (m/w/d)'])
         self.assertFalse(result['complete'])
-        # main's rows stay: numbered titles under open positions and on hash routes.
         body = '''<html><body><h1>Karriere</h1><h2>Open positions</h2><h3>Cloud Engineer 37</h3><p>Bonn</p></body></html>'''
         self.assertIn('Cloud Engineer 37', {job['title'] for job in extract_html_jobs(body, 'https://acme.example/careers')['jobs']})
-        # A "not-filled" card stays open; "unfilled" wording is not closed wording.
         body = '''<html><body><h1>Karriere</h1><div class="card" data-status="not-filled"><a href="/s/1">Maurer (m/w/d)</a></div>
           <div class="card"><a href="/s/2">Dachdecker (m/w/d)</a><p>This position is unfilled</p></div></body></html>'''
         self.assertEqual(len(extract_html_jobs(body, 'https://bau.example/karriere')['jobs']), 2)
-        # An added posting never takes a neighbouring card's link, location or the page-wide place.
         body = '''<html><body><h1>Karriere</h1><section><h2>Fliesenleger (m/w/d)</h2>
           <div class="card"><h3>Warehouse operative</h3><p>Berlin</p><a href="/stellen/warehouse">Details</a></div></section>
           <div class="card"><h3>Koch (m/w/d)</h3><p>Standort: Bonn</p></div></body></html>'''
@@ -532,8 +503,6 @@ class HtmlJobExtractionTests(unittest.TestCase):
         self.assertNotIn('Kältetechniker Jobs', titles)
 
     def test_rows_main_already_reads_keep_their_ids(self):
-        # main reads these postings as headings under "Offene Stellen"; a link to the same posting
-        # must not replace that row (its id carries Journey history).
         body = '''<html><body><h1>Karriere</h1><h2>Offene Stellen</h2>
           <div class="job"><h3>Werkstudent KI &amp; Digitalisierung (m/w/d)</h3><p>Duisburg</p>
             <a href="/stellen/werkstudent-ki">Mehr erfahren</a></div></body></html>'''

@@ -1,18 +1,3 @@
-"""Offline evaluation runner for Radius job matchers.
-
-Usage:
-    python -m tests.eval.run [--dataset public|private] [--matcher v3] [--split all|dev|heldout]
-                             [--json out.json] [--write-baseline]
-
-The ``v3`` matcher scores from recorded local-model outputs (``<dataset>/v3/analyses.json``
-and ``evidence.json``, written by ``python -m tests.eval.v3_fixtures``), so the evaluation
-runs offline and deterministically in CI.
-
-``public`` (default) is the committed fictional composite set in ``tests/eval/public``; its
-baselines live in ``tests/eval/baseline.json``. ``private`` is the gitignored real-CV set in
-``data/eval/cv`` (or ``RADIUS_PRIVATE_EVAL_DIR``); its baseline is written next to the data and
-never committed.
-"""
 from __future__ import annotations
 
 import argparse
@@ -58,7 +43,7 @@ from tests.eval.metrics import (
 from tests.eval.v3_fixtures import fixture_dir, load_fixture
 
 EVAL_DIR = Path(__file__).resolve().parent
-BASELINE_PATH = EVAL_DIR / "baseline.json"  # public-set baselines only (committed)
+BASELINE_PATH = EVAL_DIR / "baseline.json"
 DATASETS = {"public": public_dataset, "private": private_dataset}
 DEFAULT_DATASET = "public"
 
@@ -75,11 +60,6 @@ MATCHER_VERSIONS: dict[str, str] = {}
 
 
 def assign_split(case_id: str, pair_id: str | None = None) -> str:
-    """Deterministically assign a case/group key to 'dev' (~70%) or 'heldout' (~30%).
-
-    Hashes ``pair_id`` when present (otherwise ``case_id``) so grouped items
-    stay in the same split.
-    """
     key = pair_id if pair_id else case_id
     digest = hashlib.sha256(key.encode("utf-8")).digest()
     bucket = int.from_bytes(digest[:4], "big") % 100
@@ -87,7 +67,6 @@ def assign_split(case_id: str, pair_id: str | None = None) -> str:
 
 
 def register_matcher(name: str, fn: MatcherFn, *, version: str = "") -> None:
-    """Register a pluggable matcher callable(job, profile) -> result dict."""
     MATCHERS[name] = fn
     if version:
         MATCHER_VERSIONS[name] = version
@@ -108,7 +87,6 @@ _FIXTURE_CACHE: dict[str, tuple[dict, dict]] = {}
 
 
 def recorded_model_outputs(dataset: str) -> tuple[dict, dict]:
-    """(analyses by job id, evidence by case id) recorded for ``dataset``."""
     directory = fixture_dir(dataset)
     key = str(directory)
     if key not in _FIXTURE_CACHE:
@@ -118,9 +96,6 @@ def recorded_model_outputs(dataset: str) -> tuple[dict, dict]:
 
 
 def recorded_inputs(job: dict, profile: dict, dataset: str | None = None) -> tuple[dict | None, dict | None]:
-    """Recorded outputs for this case, only if they were produced from its current inputs
-    (model versions, posting lines and CV units). An ablated copy reuses the outputs of
-    its original posting on purpose; everything else must match exactly."""
     analyses, evidence = recorded_model_outputs(dataset or _ACTIVE_DATASET[0])
     analysis = analyses.get(str(job.get("id")))
     pair = evidence.get(f"{profile.get('id')}__{job.get('id')}")
@@ -138,8 +113,6 @@ def recorded_inputs(job: dict, profile: dict, dataset: str | None = None) -> tup
 
 
 def _v3(job: dict, profile: dict, **overrides) -> dict:
-    """v3 from recorded model outputs. Ablated copies keep the job id: language and
-    work-permit clauses are scored by the gates, not by the recorded evidence."""
     analysis, evidence = recorded_inputs(job, profile)
     return match_job_v3(job, profile, analysis=analysis, evidence=evidence, **overrides)
 
@@ -148,7 +121,6 @@ register_matcher("v3", _v3, version=V3_VERSION)
 
 
 def get_dataset(name: str = DEFAULT_DATASET):
-    """Return the dataset module (``load_cases``/``load_profiles``/``is_available``) for ``name``."""
     if name not in DATASETS:
         raise ValueError(f"Unknown dataset {name!r}; expected one of {sorted(DATASETS)}")
     return DATASETS[name]
@@ -159,12 +131,10 @@ def dataset_available(name: str = DEFAULT_DATASET) -> bool:
 
 
 def baseline_path(dataset: str = DEFAULT_DATASET) -> Path:
-    """Public baselines are committed; the private baseline sits next to the private data."""
     return BASELINE_PATH if dataset == "public" else private_dataset.BASELINE_PATH
 
 
 def load_profiles(dataset: str = DEFAULT_DATASET, profiles_dir: Path | None = None) -> dict[str, dict]:
-    """Load evaluation profiles keyed by profile_id."""
     module = get_dataset(dataset)
     return module.load_profiles(profiles_dir) if profiles_dir else module.load_profiles()
 
@@ -177,7 +147,6 @@ def load_cases(
     jobs_dir: Path | None = None,
     labels_path: Path | None = None,
 ) -> list[dict]:
-    """Load evaluation cases from the selected dataset."""
     module = get_dataset(dataset)
     kwargs = {
         key: value
@@ -187,8 +156,6 @@ def load_cases(
     return module.load_cases(split=split, **kwargs)
 
 
-# Clause-removal postings have no recorded model output; they reuse one fixed,
-# moderately supported analysis so only gates and penalties can move the score.
 _CLAUSE_REMOVAL_ANALYSIS = {
     "occupation": "platform engineering", "industry": "software",
     "duties": [{"line": 1, "text": "Operate Kubernetes and Terraform platforms"}],
@@ -203,7 +170,6 @@ _CLAUSE_REMOVAL_EVIDENCE = {
 
 
 def evaluate_clause_removal(matcher_name: str) -> list[dict]:
-    """Measure individually authored posting pairs, independently of clause detection."""
     matcher = (
         (lambda job, profile: match_job_v3(job, profile, analysis=_CLAUSE_REMOVAL_ANALYSIS,
                                            evidence=_CLAUSE_REMOVAL_EVIDENCE))
@@ -240,7 +206,6 @@ def _validate_matcher_result(
     case_id: str,
     matcher_name: str,
 ) -> tuple[float, bool]:
-    """Validate matcher output: finite numeric score in [0, 100] and real bool eligible."""
     if not isinstance(result, dict):
         raise ValueError(
             f"Matcher {matcher_name!r} returned non-dict result {type(result).__name__} for case {case_id!r}"

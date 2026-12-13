@@ -1,27 +1,8 @@
 #!/usr/bin/env bash
-# Radius laptop GPU: serve the matching models from this laptop's NVIDIA GPU so the
-# homelab can hand its local model work to it while the laptop is on the VPN.
-#
-#   bash radius-laptop-gpu.sh install   # once: llama.cpp (CUDA), pinned models, user services
-#   bash radius-laptop-gpu.sh start     # serve; then turn on "Use laptop GPU" in Radius Settings
-#   bash radius-laptop-gpu.sh stop      # free the GPU; Radius goes back to the homelab models
-#   bash radius-laptop-gpu.sh status    # are both servers up, and how many slots
-#   bash radius-laptop-gpu.sh logs      # follow both server logs
-#   bash radius-laptop-gpu.sh autostart on|off   # start with your login session
-#   bash radius-laptop-gpu.sh uninstall
-#
-# Needs Fedora (or another systemd Linux) with the NVIDIA driver working (nvidia-smi)
-# and driver 570 or newer. The script brings its own CUDA runtime libraries, so a
-# system CUDA toolkit is neither needed nor touched. Traffic is plain HTTP inside the VPN.
-#
-# Overrides (environment): BIND_ADDRESS (VPN IP to listen on), PARALLEL (postings at
-# once; default from GPU memory), RERANK_DEVICE (gpu|cpu), RADIUS_GPU_HOME.
 set -euo pipefail
 
-# Filled in by Radius from Settings -> Matching model -> Laptop address.
 CONFIGURED_ADDRESS='__RADIUS_LAPTOP_ADDRESS__'
 
-# Pins: keep in step with compose.yaml and scripts/dev/local-models.sh.
 LLAMA_BUILD=b12098
 LLAMA_ASSET=llama-$LLAMA_BUILD-bin-ubuntu-cuda-12.8-x64.tar.gz
 LLAMA_SHA256=00e1d8078f6184802ac03cae399fa66b5b07e263b3cdf176d1e55a217f1eab89
@@ -88,9 +69,6 @@ pick_address() {
 pick_sizes() {
   local vram
   vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1)
-  # The 4B model needs about 2.7 GB plus ~0.3 GB per parallel slot (8k tokens each);
-  # llama.cpp's --fit keeps any layer that does not fit on the CPU instead of failing.
-  # Its default 1 GiB safety margin pushes layers off a 4 GB card, so the LLM uses 256 MiB.
   if (( vram < 6000 )); then PARALLEL=${PARALLEL:-2}; RERANK_DEVICE=${RERANK_DEVICE:-cpu}
   elif (( vram < 10000 )); then PARALLEL=${PARALLEL:-3}; RERANK_DEVICE=${RERANK_DEVICE:-gpu}
   else PARALLEL=${PARALLEL:-4}; RERANK_DEVICE=${RERANK_DEVICE:-gpu}; fi
@@ -187,7 +165,6 @@ start() {
 
 status() {
   [[ -f $CONFIG ]] || fail 'Not installed yet; run: bash radius-laptop-gpu.sh install'
-  # shellcheck disable=SC1090
   source "$CONFIG"
   local up=0 port name
   for pair in "llm:$LLM_PORT" "reranker:$RERANK_PORT"; do
@@ -221,7 +198,6 @@ case "${1:-install}" in
     rm -f "$UNIT_DIR/radius-llm.service" "$UNIT_DIR/radius-reranker.service"
     systemctl --user daemon-reload
     if [[ -f $CONFIG ]] && grep -q '^FIREWALL_ZONE=' "$CONFIG"; then
-      # shellcheck disable=SC1090
       source "$CONFIG"
       sudo firewall-cmd --permanent --zone="$FIREWALL_ZONE" --remove-port=$LLM_PORT/tcp --remove-port=$RERANK_PORT/tcp >/dev/null || true
       sudo firewall-cmd --reload >/dev/null || true

@@ -1,4 +1,3 @@
-"""Bounded homepage discovery, with identity evidence from the destination page."""
 from __future__ import annotations
 
 import json
@@ -16,7 +15,6 @@ from hiring_scraper.osm_websites import is_public_hostname, resolve_osm_email_we
 from hiring_scraper.pages import Document, clean_url
 
 LOG = logging.getLogger(__name__)
-# Directories and job/social profiles identify a lead, not an employer-owned website.
 THIRD_PARTY_HOSTS = {
     'linkedin.com', 'xing.com', 'facebook.com', 'instagram.com', 'youtube.com',
     'indeed.com', 'stepstone.de', 'kununu.com', 'companyhouse.de', 'implisense.com',
@@ -90,7 +88,6 @@ def _identity(candidate: dict, doc: Document, url: str, method: str, lead_url: s
         return False
     domain_tokens = tokens(host(url).replace('.', ' '))
     brand = bool(_brand_tokens(candidate) & domain_tokens)
-    # A renamed destination must identify the old company, not inherit email trust.
     email_same_host = method == 'email' and host(url) == host(lead_url)
     company_phrase = phrase(candidate['name'])
     legal_name = bool(set(company_phrase.split()) & {'gmbh', 'ag', 'kg', 'ug', 'gbr'})
@@ -98,32 +95,22 @@ def _identity(candidate: dict, doc: Document, url: str, method: str, lead_url: s
     if not legal_match:
         return False
     if email_same_host:
-        # Map names may append an explanatory subtitle ("Schrifthof - Werkstatt ...").
-        # The complete distinctive primary name must appear in the site's identity heading.
         primary_name = re.split(r'\s+[-–—]\s+', candidate['name'], maxsplit=1)[0]
         primary_tokens = tokens(primary_name) - GENERIC_NAME
         return bool(primary_tokens and primary_tokens <= title and
                     distinctive & tokens(host(lead_url)))
-    # Search and cross-domain redirects require corroborating local identity.
     tags = candidate.get('tags') or {}
     city = tokens(str(tags.get('addr:city') or ''))
     postcode = str(tags.get('addr:postcode') or '')
     street = tokens(str(tags.get('addr:street') or ''))
     locality = bool(city and city <= visible)
     address = bool((postcode and postcode in visible) or (street and street <= visible))
-    # One-word names are especially collision-prone: require a precise local clue.
     name_match = name <= visible
-    # Shared brand tokens cannot establish a legal-entity match (e.g. vi2vi
-    # GmbH versus vi2vi Retail Solution GmbH after a merger).
-    # A company profile/news page can name the company and its address perfectly.
-    # Require a company-brand domain as ownership evidence rather than approving
-    # an unrelated directory or investor site from its title alone.
     return bool(name_match and locality and (address or len(distinctive) > 1) and
                 brand and bool(distinctive & title))
 
 
 class OwnerDocument(Document):
-    """Keep the current page body separate from navigation and historical footers."""
     def __init__(self):
         super().__init__()
         self.excluded = []
@@ -134,7 +121,6 @@ class OwnerDocument(Document):
                     attributes.get('role') in {'contentinfo', 'navigation'} or
                     bool(re.search(r'(?:^|[\s_-])(?:footer|navigation)(?:$|[\s_-])',
                                    attributes.get('class', '') + ' ' + attributes.get('id', ''), re.I)))
-        # Void elements have no closing tag; only containers can hide a section.
         if tag in {'div', 'section', 'footer', 'nav', 'aside'}:
             self.excluded.append((tag, excluded))
             if excluded:
@@ -157,7 +143,6 @@ IMPRINT = re.compile(r'impressum|imprint|legal.notice', re.I)
 DIRECTORY = re.compile(r'firma eintragen|unternehmen eintragen|firmenverzeichnis|branchenbuch|'
                        r'ist das dein unternehmen|business directory|company directory', re.I)
 LEGAL_FORMS = {'gmbh', 'ag', 'kg', 'ug', 'gbr', 'ohg'}
-# Industry words cannot establish a distinctive owned domain (metallbau → metallbauer.io).
 INDUSTRY_WORDS = GENERIC_NAME | {'metallbau', 'elektrotechnik', 'zimmerei', 'holzbau',
     'transporte', 'malerbetrieb', 'maler', 'stuckateurbetrieb', 'logistik', 'service',
     'digital', 'network', 'versicherung', 'versicherungen', 'unternehmen', 'werkstatt',
@@ -171,7 +156,6 @@ def _primary_name(candidate: dict) -> str:
 def _legal_company_name(candidate: dict) -> str:
     words = phrase(_primary_name(candidate)).split()
     forms = [index for index, word in enumerate(words) if word in LEGAL_FORMS]
-    # OSM labels sometimes append a partner or branch after the legal entity.
     return ' '.join(words[:forms[-1]+1] if forms else words)
 
 
@@ -218,7 +202,6 @@ def _source_contact_matches(candidate: dict, doc: Document) -> bool:
     page_emails = {e.casefold() for e in re.findall(email_pattern, text)}
     source_emails = {e.casefold() for k in ('email', 'contact:email')
                      for e in re.findall(email_pattern, str(tags.get(k) or ''))}
-    # Compare complete phone spans. Joining every digit on a page invents matches.
     page_phones = {_phone_key(p) for p in re.findall(r'(?<!\w)(?:\+\s*)?\d[\d ()/.-]{5,}\d(?!\w)', text)} - {''}
     source_phones = {_phone_key(str(tags.get(k) or '')) for k in ('phone', 'contact:phone')} - {''}
     return address or bool(page_emails & source_emails) or bool(page_phones & source_phones)
@@ -236,7 +219,6 @@ def _owner_identity(candidate: dict, doc: Document, url: str, identity_headings:
 
 
 def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
-    """Inspect up to four same-host pages; prefer current imprint/contact evidence."""
     result = {'source_id': candidate['source_id'], 'lead_url': url, 'method': method,
               'accepted': False, 'reason': 'identity_not_verified'}
     if not public_url(url):
@@ -270,8 +252,6 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
         owner = OwnerDocument(); owner.feed(source)
         is_imprint = is_imprint or bool(IMPRINT.search(urlsplit(final_url).path))
         if is_imprint:
-            # Focus on the provider declaration, before boilerplate/credits that
-            # can retain old companies even outside a semantic <footer> element.
             body_text = ' '.join(owner.text)
             for title in owner.title:
                 body_text = body_text.replace(title, '', 1)
@@ -300,11 +280,9 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
     legal = bool(set(phrase(_primary_name(candidate)).split()) & LEGAL_FORMS)
     imprints = [entry for entry in documents if entry[3]]
     if legal and imprint_linked:
-        # An accessible, consistent current owner is required once an imprint is known.
         if not imprints or any(not _legal_match(candidate, ' '.join(owner.text)) for _,_,owner,_ in imprints):
             return {**result, 'reason': 'owner_not_verified'}
     headings = ' '.join(' '.join(doc.title + doc.h1) for _,doc,_,_ in documents)
-    # Imprint/contact proof comes first so persisted evidence points to ownership.
     for final_url, doc, owner, is_imprint in sorted(documents, key=lambda d: not d[3]):
         if DIRECTORY.search(' '.join(doc.text)):
             continue
@@ -325,7 +303,6 @@ def _pace_search(delay: float) -> None:
 
 
 class BraveSearch:
-    """Documented search API; credentials are sent only to its fixed HTTPS endpoint."""
     def __init__(self, api_key: str, *, opener=None, delay: float = 1.0):
         self.api_key = api_key
         self.opener = opener or build_opener(NoRedirect).open
@@ -347,14 +324,12 @@ class BraveSearch:
             results = (payload.get('web') or {}).get('results') or []
             return [r for r in results[:5] if isinstance(r, dict) and isinstance(r.get('url'), str)]
         except Exception:
-            # Stop this run on rate limits/auth/network errors; do not repeatedly spend requests.
             self.disabled = True
             LOG.warning('Company website search unavailable; remaining map/email results retained')
             return []
 
 
 class TavilySearch:
-    """Basic Tavily search: URL leads only, one credit per successful basic request."""
     def __init__(self, api_key: str, *, opener=None, delay: float = 1.0):
         self.api_key = api_key
         self.opener = opener or build_opener(NoRedirect).open
@@ -388,13 +363,11 @@ class TavilySearch:
                     for r in results if isinstance(r, dict) and isinstance(r.get('url'), str)][:5]
         except Exception:
             self.disabled = True
-            # Provider errors can echo request data; never log bodies, headers or tokens.
             LOG.warning('Tavily company website search unavailable; remaining map/email results retained')
             return []
 
 
 def configured_website_search():
-    """Prefer the configured Tavily key; otherwise retain optional Brave support."""
     tavily_key = os.getenv('TAVILY_API_KEY', '').strip()
     if tavily_key:
         return TavilySearch(tavily_key)
@@ -428,10 +401,6 @@ def discover_missing_websites(candidates: list[dict], client, *, search=None,
                               max_searches: int = 50, max_companies: int = 100,
                               max_candidates: int = 3, search_area_hint: str | None = None,
                               progress_callback=None) -> list[dict]:
-    """Fill missing homepages with email, then fair bounded passes of basic queries.
-
-    Regional hints generate leads only; source tags and own-page identity verify them.
-    """
     decisions = []
     missing = [r for r in candidates if not r.get('website_url')]
     missing.sort(key=lambda r: (not bool((r.get('tags') or {}).get('email') or
@@ -486,7 +455,6 @@ def discover_missing_websites(candidates: list[dict], client, *, search=None,
                 decision.update(accepted=False, reason='ambiguous_domains')
         report()
 
-    # Complete cheap source-email verification before spending on search.
     for context in contexts:
         candidate = context['candidate']
         tags = candidate.get('tags') or {}
@@ -499,10 +467,7 @@ def discover_missing_websites(candidates: list[dict], client, *, search=None,
     searches = 0
     query_cache = {}
     unavailable = False
-    # First queries across companies precede contact and official-website retries.
     for stage in range(3):
-        # Reserve a third of available calls for later strategies, otherwise a
-        # large batch consumes the entire cap before any fallback can run.
         remaining = max(0, max_searches - searches)
         allowance = remaining if stage == 2 else max(1, remaining * 2 // 3)
         stage_limit = min(max(0, max_searches), searches + allowance)

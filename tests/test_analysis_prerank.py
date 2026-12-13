@@ -1,4 +1,3 @@
-"""Pre-ranking gate, age cutoff, user-intent overrides, and queue reconciliation for LLM job analysis."""
 from __future__ import annotations
 
 import math
@@ -24,7 +23,6 @@ LLM_OUTPUT = ('OCC software development\nIND software\nDUTIES\nD 1 | Build Pytho
 
 
 def _unit_vec(angle_cos: float, dim: int = 1) -> list[float]:
-    """Return a 384-d unit vector with cosine ``angle_cos`` to basis vector e_0."""
     angle_cos = max(-1.0, min(1.0, float(angle_cos)))
     ortho = math.sqrt(max(0.0, 1.0 - angle_cos * angle_cos))
     vec = [0.0] * 384
@@ -35,8 +33,6 @@ def _unit_vec(angle_cos: float, dim: int = 1) -> list[float]:
 
 class AnalysisPrerankTests(unittest.TestCase):
     def setUp(self):
-        # Pre-rank rule-outs are the backstop when the scrape-time filter is off (or a
-        # posting slipped past it); tests/test_scrape_filter.py covers the filter itself.
         env = patch.dict('os.environ', {'SCRAPE_FILTER': '0'})
         env.start()
         self.addCleanup(env.stop)
@@ -63,7 +59,7 @@ class AnalysisPrerankTests(unittest.TestCase):
 
         self.patches = [
             patch.object(worker, 'SessionLocal', self.factory),
-            patch.object(worker, '_SCORED_PICKS', 0),  # exploration rotation starts fresh per test
+            patch.object(worker, '_SCORED_PICKS', 0),
             patch.object(semantic_search_worker, 'SessionLocal', self.factory),
         ]
         for item in self.patches:
@@ -132,13 +128,11 @@ class AnalysisPrerankTests(unittest.TestCase):
 
         fresh_id = self._add_job('fresh-iso', date_posted=fresh_iso, vector=_unit_vec(0.92))
         expired_id = self._add_job('expired-iso', date_posted=expired_iso, vector=_unit_vec(0.95))
-        # Production holds invalid ISO-like dates such as 2026-98-12 that would crash ::date casts.
         junk_id = self._add_job('junk-date', date_posted='2026-98-12', vector=_unit_vec(0.91))
         fallback_fresh_id = self._add_job('fallback-fresh', date_posted='vor 2 Tagen', vector=_unit_vec(0.90))
         fallback_old_id = self._add_job(
             'fallback-old', date_posted='unparseable', first_seen_at=old_seen, vector=_unit_vec(0.96))
 
-        # source_changes should not even enqueue expired postings without user intent.
         with self.factory() as session:
             queued = set(session.scalars(select(models.JobAnalysisQueue.job_id)).all())
         self.assertIn(fresh_id, queued)
@@ -151,7 +145,6 @@ class AnalysisPrerankTests(unittest.TestCase):
         analysed = []
         while (job_id := worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT)) is not None:
             analysed.append(job_id)
-        # Highest similarity among eligible fresh rows first (fresh 0.92, junk 0.91, fallback_fresh 0.90).
         self.assertEqual(analysed, [fresh_id, junk_id, fallback_fresh_id])
 
     def test_foreign_workplaces_skip_background_analysis(self):
@@ -198,12 +191,10 @@ class AnalysisPrerankTests(unittest.TestCase):
         unembedded_id = self._add_job('unembedded', vector=None)
 
         self.assertEqual(worker.refresh_prerank_scores_once(), 3)
-        # Descending similarity; low-sim (< 0.80) and unembedded do not run and do not block.
         self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), high_id)
         self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), mid_id)
         self.assertIsNone(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT))
 
-        # Unembedded posting stayed in the queue (not dropped) and runs once embedded.
         with self.factory() as session:
             self.assertIsNotNone(session.get(models.JobAnalysisQueue, unembedded_id))
             self.assertIsNotNone(session.get(models.JobAnalysisQueue, low_id))
@@ -226,11 +217,10 @@ class AnalysisPrerankTests(unittest.TestCase):
         self.assertEqual(worker.refresh_prerank_scores_once(), 4)
         with self.factory() as session:
             stored = session.get(models.JobAnalysisQueue, named_id).similarity
-        self.assertAlmostEqual(stored, 0.89, places=3)  # 0.83 + the full title boost
+        self.assertAlmostEqual(stored, 0.89, places=3)
         analysed = []
         while (job_id := worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT)) is not None:
             analysed.append(job_id)
-        # Full title match first; one of two role words lifts less; six days cost the older posting its lead.
         self.assertEqual(analysed, [named_id, partial_id, plain_id, older_id])
 
     def test_every_fourth_slot_reads_the_best_plain_similarity_despite_title_boosts(self):
@@ -243,8 +233,6 @@ class AnalysisPrerankTests(unittest.TestCase):
         self.assertAlmostEqual(raw, 0.87, places=3)
 
         analysed = [worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT) for _ in range(4)]
-        # Boosted titles (0.88-0.91) outrank the untitled fit (0.87), but the fourth slot
-        # goes to the best plain similarity.
         self.assertEqual(analysed, [named[3], named[2], named[1], hidden_fit_id])
         with patch.dict(os.environ, {'RADIUS_ANALYSIS_EXPLORE_EVERY': '0'}):
             self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), named[0])
@@ -259,7 +247,7 @@ class AnalysisPrerankTests(unittest.TestCase):
         calls = []
         while worker.analyse_next_job(analyse=lambda lines: calls.append(lines) or LLM_OUTPUT) is not None:
             pass
-        self.assertEqual(len(calls), 2)  # first and different; both copies reuse the first analysis
+        self.assertEqual(len(calls), 2)
         with self.factory() as session:
             analyses = {row.job_id: row for row in session.scalars(select(models.JobAnalysis))}
             evidence = {row.job_id for row in session.scalars(select(models.MatchEvidenceQueue))}
@@ -291,7 +279,6 @@ class AnalysisPrerankTests(unittest.TestCase):
         near_low_id = self._add_job('near-low', vector=_unit_vec(0.50), location=('Karlsruhe', 49.01, 8.40))
 
         self.assertEqual(worker.refresh_prerank_scores_once(), 4)
-        # In-area eligible jobs come first in descending similarity, then out-of-area eligible; below-threshold skipped.
         self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), near_high_id)
         self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), near_mid_id)
         self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), far_high_id)
@@ -308,25 +295,19 @@ class AnalysisPrerankTests(unittest.TestCase):
         auto_new_id = self._add_job('auto-new-old', date_posted=old_date, vector=_unit_vec(0.10), enqueue=False)
 
         with self.factory.begin() as session:
-            # Auto-created 'new' application is NOT user intent.
             session.add(models.JobApplication(
                 profile_id=self.profile_id, job_id=auto_new_id, status='new', auto_created=True))
-            # Explicitly saved ('new', auto_created=False) IS user intent.
             session.add(models.JobApplication(
                 profile_id=self.profile_id, job_id=saved_id, status='new', auto_created=False))
         with self.factory() as session:
-            # Stage move via Journey API IS user intent.
             journey.set_job_application(
                 self.profile_id, moved_id, journey.ApplicationRequest(status='open'), session=session)
-            # Opening job detail page with include_analysis=True IS user intent.
             api.get_job(opened_id, session, include_analysis=True)
-            # Opening with include_analysis=False does NOT enqueue auto_new_id.
             api.get_job(auto_new_id, session, include_analysis=False)
 
         worker.reconcile_queues()
         worker.refresh_prerank_scores_once()
 
-        # All three user-intent postings must run BEFORE the regular high-similarity posting.
         first_three = {
             worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT),
             worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT),
@@ -334,7 +315,6 @@ class AnalysisPrerankTests(unittest.TestCase):
         }
         self.assertEqual(first_three, {saved_id, moved_id, opened_id})
         self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), regular_id)
-        # auto_created='new' old/low-sim posting was never analysed or queued.
         self.assertIsNone(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT))
         with self.factory() as session:
             self.assertIsNone(session.get(models.JobAnalysis, auto_new_id))
@@ -345,7 +325,6 @@ class AnalysisPrerankTests(unittest.TestCase):
         expired_id = self._add_job('expired-queued', date_posted=old_date, vector=_unit_vec(0.95), enqueue=False)
         low_id = self._add_job('low-then-matched', vector=_unit_vec(0.0, dim=2))
         with self.factory.begin() as session:
-            # Simulate a legacy pre-existing queue row for an old posting.
             session.add(models.JobAnalysisQueue(job_id=expired_id, priority=False))
 
         worker.reconcile_queues()
@@ -353,24 +332,20 @@ class AnalysisPrerankTests(unittest.TestCase):
             self.assertIsNone(session.get(models.JobAnalysisQueue, expired_id))
             self.assertIsNotNone(session.get(models.JobAnalysisQueue, low_id))
 
-        # low_id has cosine 0.0 against current profile -> skipped.
         self.assertEqual(worker.refresh_prerank_scores_once(), 1)
         self.assertIsNone(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT))
 
-        # Gate change 1: lowering RADIUS_ANALYSIS_MIN_SIMILARITY immediately unlocks low_id.
         with patch.dict(os.environ, {'RADIUS_ANALYSIS_MIN_SIMILARITY': '0.0'}):
             with self.factory() as session:
                 profiles = session.scalars(select(models.UserProfile)).all()
                 picks = worker.next_jobs_to_analyse(session, profiles, limit=5)
                 self.assertEqual([job.id for job in picks], [low_id])
 
-        # Gate change 2: raising RADIUS_ANALYSIS_MAX_AGE_DAYS re-enqueues expired_id on reconcile.
         with patch.dict(os.environ, {'RADIUS_ANALYSIS_MAX_AGE_DAYS': '60'}):
             worker.reconcile_queues()
             self.assertEqual(worker.refresh_prerank_scores_once(), 1)
             self.assertEqual(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT), expired_id)
 
-        # Gate change 3: editing the profile so its vector matches dim=2 re-scores and unlocks low_id.
         with self.factory.begin() as session:
             profile = session.get(models.UserProfile, self.profile_id)
             profile.preferences = {**profile.preferences, 'desired_roles': ['ML Engineer']}
@@ -385,7 +360,6 @@ class AnalysisPrerankTests(unittest.TestCase):
         self.assertEqual(worker.refresh_prerank_scores_once(), 1)
         self.assertIsNone(worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT))
 
-        # Updating the job's embedding via semantic_search_worker resets cached similarity.
         with self.factory() as session:
             payloads = semantic_search_worker._source_payloads(session, [('job', job_id)])
         semantic_search_worker._save_vectors(
@@ -408,7 +382,6 @@ class AnalysisPrerankTests(unittest.TestCase):
             profile.preferences = {**profile.preferences, 'excluded_terms': ['Werkstudent']}
             profile.source_version += 1
         kept_id = self._add_job('kept', vector=_unit_vec(0.95))
-        # A small German town the gazetteer may not know is never treated as abroad.
         german_town_id = self._add_job('german-town', vector=_unit_vec(0.94), location_text='Pfinztal')
         foreign_id = self._add_job('foreign', vector=_unit_vec(0.93), location_text='Cebu',
                                    locations=[('Cebu', 'PH', 10.3, 123.9)])
@@ -416,7 +389,7 @@ class AnalysisPrerankTests(unittest.TestCase):
         excluded_id = self._add_job('excluded', vector=_unit_vec(0.91), title='Werkstudent Backend Engineer')
         saved_foreign_id = self._add_job('saved-foreign', vector=_unit_vec(0.90), location_text='Kraków, Poland')
         with self.factory.begin() as session:
-            session.get(models.JobAnalysisQueue, saved_foreign_id).priority = True  # saved or opened by the user
+            session.get(models.JobAnalysisQueue, saved_foreign_id).priority = True
 
         self.assertEqual(worker.refresh_prerank_scores_once(), 6)
         with self.factory() as session:
@@ -431,12 +404,10 @@ class AnalysisPrerankTests(unittest.TestCase):
         analysed = []
         while (job_id := worker.analyse_next_job(analyse=lambda _lines: LLM_OUTPUT)) is not None:
             analysed.append(job_id)
-        # User intent still overrides every rule; ruled-out rows stay queued for a later re-check.
         self.assertEqual(analysed, [saved_foreign_id, kept_id, german_town_id])
         with self.factory() as session:
             self.assertIsNotNone(session.get(models.JobAnalysisQueue, excluded_id))
 
-        # A profile edit changes the profile set hash, so ruled-out postings are checked again.
         with self.factory.begin() as session:
             profile = session.get(models.UserProfile, self.profile_id)
             profile.preferences = {**profile.preferences, 'excluded_terms': []}
@@ -458,8 +429,6 @@ class AnalysisPrerankTests(unittest.TestCase):
             before = current_profile_set_hash(session)
         self.assertIsNotNone(before)
 
-        # Editing search_area, min_match_score, and contact details bumps source_version
-        # but must not change the pre-rank profile_set_hash.
         with self.factory.begin() as session:
             profile = session.get(models.UserProfile, self.profile_id)
             profile.preferences = {
@@ -472,7 +441,6 @@ class AnalysisPrerankTests(unittest.TestCase):
         with self.factory() as session:
             self.assertEqual(current_profile_set_hash(session), before)
 
-        # Editing excluded_terms (a gate input) must change the pre-rank hash.
         with self.factory.begin() as session:
             profile = session.get(models.UserProfile, self.profile_id)
             profile.preferences = {**(profile.preferences or {}), 'excluded_terms': ['Intern']}
@@ -500,7 +468,6 @@ class AnalysisPrerankTests(unittest.TestCase):
             row = session.get(models.JobAnalysisQueue, job_id)
             self.assertEqual(row.similarity, before_sim)
             self.assertIsNotNone(row.profile_set_hash)
-
 
     def test_remote_eligibility_edit_rechecks_ruled_out_posting(self):
         job_id = self._add_job('remote-scope', vector=_unit_vec(0.95), is_remote=True,

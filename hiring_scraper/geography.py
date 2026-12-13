@@ -1,4 +1,3 @@
-"""Location primitives for bounded German company discovery."""
 import math
 import re
 import unicodedata
@@ -24,7 +23,6 @@ _STATE_NAMES['badenwurttemberg'] = 'Baden-Württemberg'
 
 
 def normalize_german_state(value):
-    """Return the canonical German state name, accepting common umlaut spellings."""
     try:
         return _STATE_NAMES[_state_key(value)]
     except KeyError as error:
@@ -46,7 +44,6 @@ def _format_coordinate(value):
 
 
 def build_osm_radius_query(latitude, longitude, radius_m):
-    """Build a bounded Overpass circle query for named business-like OSM objects."""
     lat = _coordinate(latitude, 'latitude', -90, 90)
     lon = _coordinate(longitude, 'longitude', -180, 180)
     if isinstance(radius_m, bool) or not isinstance(radius_m, (int, float)):
@@ -65,7 +62,6 @@ out center tags;'''
 
 
 def build_osm_state_query(state, office_value=None, *, bbox=None):
-    """Build an Overpass admin-area query, optionally narrowed to one office tag."""
     name = normalize_german_state(state)
     quoted_name = '"' + name.replace('\\', '\\\\').replace('"', '\\"') + '"'
     area = f'area["boundary"="administrative"]["admin_level"="4"]["name"={quoted_name}]->.region;'
@@ -79,7 +75,6 @@ def build_osm_state_query(state, office_value=None, *, bbox=None):
         if south >= north or west >= east:
             raise ValueError('Invalid state search bounding box')
         location = ','.join(_format_coordinate(value) for value in (south, west, north, east))
-    # Apply tag and bounding-box filters before the more expensive state-area test.
     boundary_filter = '(area.region)' if bbox is not None else ''
     if office_value:
         office_value = str(office_value).strip()
@@ -106,7 +101,6 @@ def build_osm_state_bounds_query(state):
 
 
 def osm_element_coordinates(element):
-    """Read a point from an OSM node or the center emitted for a way/relation."""
     point = element if element.get('type') == 'node' else element.get('center')
     if not isinstance(point, dict) or 'lat' not in point or 'lon' not in point:
         return None
@@ -119,7 +113,6 @@ def osm_element_coordinates(element):
 
 
 def resolve_nominatim_city(results, requested_name):
-    """Turn one Nominatim German city result into a center and optional state label."""
     if not isinstance(results, list) or not results:
         raise ValueError(f'No German city match for {requested_name!r}')
     result = results[0]
@@ -170,7 +163,6 @@ def _point_in_polygon(longitude, latitude, polygon):
 
 
 def state_for_point(latitude, longitude, geojson_features):
-    """Return the German state polygon containing a WGS84 point, or None."""
     latitude = _coordinate(latitude, 'latitude', -90, 90)
     longitude = _coordinate(longitude, 'longitude', -180, 180)
     if not isinstance(geojson_features, list):
@@ -199,7 +191,6 @@ def state_for_point(latitude, longitude, geojson_features):
 
 
 def haversine_m(latitude_a, longitude_a, latitude_b, longitude_b):
-    """Great-circle distance between WGS84 coordinate pairs, in metres."""
     lat_a = math.radians(_coordinate(latitude_a, 'latitude_a', -90, 90))
     lon_a = math.radians(_coordinate(longitude_a, 'longitude_a', -180, 180))
     lat_b = math.radians(_coordinate(latitude_b, 'latitude_b', -90, 90))

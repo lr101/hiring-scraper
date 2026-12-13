@@ -17,7 +17,6 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(metadata['state'], 'ok')
             self.assertEqual(list(Path(folder).iterdir()), [])
 
-
     def test_origin_pacer_shares_minimum_spacing_across_client_instances(self):
         pacer=OriginPacer()
         origin=('https','jobs.example')
@@ -233,7 +232,6 @@ class PublicCrawlTests(unittest.TestCase):
             pacer.wait(('https', 'fresh.example'), 0)
             self.assertEqual(len(pacer._origin_locks), pacer.PRUNE_EVERY)
             clock[0] += pacer.PRUNE_IDLE_SECONDS + 1
-            # The next pruning pass drops idle origins, not the one in backoff.
             for _ in range(pacer.PRUNE_EVERY):
                 pacer.wait(('https', 'fresh.example'), 0)
             self.assertEqual(set(pacer._origin_locks), {('https', 'fresh.example')})

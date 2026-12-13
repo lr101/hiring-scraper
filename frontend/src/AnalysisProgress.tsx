@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 import type { ReactNode } from 'react'
 import { SettingsTileSkeleton } from './Skeleton'
 
@@ -21,8 +21,6 @@ function waiting(row: ProgressCounts) {
   return row.queued + row.retrying + (row.awaiting_prerank ?? 0)
 }
 
-/** Rough time left at the last hour's pace for the postings the queue will reach, or null
- *  when there is no pace yet. Lower-ranked postings beyond reach age out instead. */
 export function remainingLabel(row: ProgressCounts): string | null {
   const left = row.queued + row.retrying - (row.out_of_reach ?? 0)
   if (!left) return null
@@ -87,7 +85,6 @@ export function AnalysisProgressView({ data }: { data: AnalysisProgressData }) {
   </section>
 }
 
-/** Same frame as the progress card while there is nothing to chart, so the tile never vanishes. */
 export function MatchingStatusTile({ status, children }: { status: string; children: ReactNode }) {
   return <section className="usage-tile" aria-labelledby="matching-status-heading">
     <div className="usage-tile-head"><h2 id="matching-status-heading">Matching</h2><span>{status}</span></div>
@@ -95,21 +92,22 @@ export function MatchingStatusTile({ status, children }: { status: string; child
   </section>
 }
 
-/** Polls while the models still have work, then stops. Keeps retrying after errors. */
 export default function AnalysisProgress({ base, profileIds, onProgress }: {
   base: string; profileIds: number[]; onProgress?: (data: AnalysisProgressData) => void
 }) {
   const [data, setData] = useState<AnalysisProgressData | null>(null)
   const [failed, setFailed] = useState(false)
+  const notifyProgress = useEffectEvent((next: AnalysisProgressData) => onProgress?.(next))
   const key = profileIds.join(',')
   useEffect(() => {
     if (!key) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
     const tick = () => loadAnalysisProgress(base, key.split(',').map(Number), controller.signal).then(next => {
+      if (controller.signal.aborted) return
       setData(next)
       setFailed(false)
-      onProgress?.(next)
+      notifyProgress(next)
       if (waiting(next.postings) + waiting(next.matches) > 0) timer = setTimeout(tick, POLL_MS)
     }).catch(() => {
       if (controller.signal.aborted) return
@@ -118,8 +116,6 @@ export default function AnalysisProgress({ base, profileIds, onProgress }: {
     })
     tick()
     return () => { controller.abort(); if (timer) clearTimeout(timer) }
-  // onProgress is a notification hook; re-polling when its identity changes is not wanted.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [base, key])
   if (!data) return failed
     ? <MatchingStatusTile status="Unavailable">Matching progress is not available right now. Trying again shortly.</MatchingStatusTile>

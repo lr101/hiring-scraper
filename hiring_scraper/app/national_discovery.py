@@ -1,4 +1,3 @@
-"""One checkpointable national inventory step; no unbounded country query."""
 from __future__ import annotations
 import math
 from copy import deepcopy

@@ -1,4 +1,3 @@
-"""Dataset integrity checks and regression gates for job matching."""
 from __future__ import annotations
 
 import json
@@ -29,12 +28,8 @@ from tests.eval.run import (
 
 MIN_HARD_HIDE_GATE_CASES = 3
 MIN_PROFILE_GATE_CASES = 15
-# The public set is a compact 71-case selection (every grade per profile, every hard-hide
-# category and adversarial tag, complete DE/EN pairs) so model outputs re-record in ~25 min.
-# Translation-pair coverage the dataset must keep, (profile, pair) combinations that are compared.
 MIN_PAIR_COUNT = {"public": 9, "private": 0}
 
-# Dataset-specific shape expectations: (min cases, min profiles, must contain profile id)
 DATASET_SHAPE = {
     "public": {"min_cases": 70, "min_profiles": 6, "min_cases_per_profile": 10, "required_profile": None},
     "private": {"min_cases": 200, "min_profiles": 5, "min_cases_per_profile": 15, "required_profile": "base"},
@@ -71,11 +66,6 @@ REQUIRED_PROFILE_KEYS = {
 
 
 def check_regression_gates(report: dict, baseline: dict, *, min_pairs: int = 0) -> list[str]:
-    """Compare an evaluation report against a baseline and return gate failure messages.
-
-    ``min_pairs`` makes the translation-pair gates mandatory: both the baseline and the
-    report must then carry at least that many DE/EN pairs with parity metrics.
-    """
     failures: list[str] = []
     b_overall = baseline["overall"]
     c_overall = report["overall"]
@@ -135,7 +125,6 @@ def check_regression_gates(report: dict, baseline: dict, *, min_pairs: int = 0) 
             f"band_error regressed: {c_overall['band_error']:.4f} > {b_overall['band_error']:.4f} + 0.02"
         )
 
-    # Translation-pair gates apply only when pairs exist
     has_pairs = (
         int(b_overall.get("pair_count", 0)) > 0
         and int(c_overall.get("pair_count", 0)) > 0
@@ -158,7 +147,6 @@ def check_regression_gates(report: dict, baseline: dict, *, min_pairs: int = 0) 
                 f"{b_overall['pair_eligibility_disagreement']:.4f} + 0.02"
             )
 
-    # Per-language AUC gap growth gate (DE vs EN)
     b_lang_gap = b_overall.get("lang_auc_gap")
     c_lang_gap = c_overall.get("lang_auc_gap")
     if b_lang_gap is not None and c_lang_gap is not None:
@@ -190,7 +178,6 @@ def check_regression_gates(report: dict, baseline: dict, *, min_pairs: int = 0) 
     return failures
 
 
-# Absolute acceptance thresholds for upcoming v2 scorer (user requirements 2026-11-23).
 TARGET_GATE_THRESHOLDS: dict[str, tuple[str, float]] = {
     "strong_reach_80": (">=", 0.6),
     "irrelevant_below_30": (">=", 0.8),
@@ -209,18 +196,6 @@ def check_target_gates(
     *,
     small_sample: bool = False,
 ) -> list[str]:
-    """Check absolute target acceptance gates against a report or its ``overall`` dict.
-
-    ``overall`` always enforces the strict ``max_value_share <= 0.05`` gate.
-    Splits (such as ``heldout``, or any caller passing ``small_sample=True``)
-    use the small-sample bin bound ``max(3, ceil(0.05 * n)) / n`` where ``n``
-    is ``visible_count`` (falling back to ``count`` when ``visible_count`` is
-    omitted, or strict 0.05 if neither is present). Because a 0-100 integer
-    scale has 101 bins, 3 coincidental ties on a small heldout split (e.g.
-    3/56 = 0.0536) is ordinary sampling noise rather than a score plateau,
-    while genuine bunching (e.g. 5/56 = 0.0893) still fails and large splits
-    converge to 5% (e.g. 50/1000 = 0.05). No other gate is relaxed.
-    """
     overall = metrics.get("overall")
     if isinstance(overall, Mapping):
         failures = [f"overall: {failure}" for failure in check_target_gates(overall, small_sample=False)]
@@ -249,9 +224,6 @@ def check_target_gates(
                 n_raw = metrics.get("count")
             if isinstance(n_raw, int) and not isinstance(n_raw, bool) and n_raw > 0:
                 limit = max_value_share_limit(n_raw, base_share=threshold)
-                # Reports round shares to 4 decimals (e.g. round(3/56, 4) == 0.0536);
-                # accept up to max(limit, round(limit, 4)) so an exact allowed integer
-                # bin count never trips on 4-decimal rounding while +1 job still fails.
                 if val > max(limit, round(limit, 4)):
                     failures.append(
                         f"{key} above target: {val:.4f} > {limit:.4f} (n={n_raw})"
@@ -389,7 +361,6 @@ class TestEvalDatasetIntegrity(unittest.TestCase):
                         f"Case {case_id!r} tagged {tag!r} must have should_hide=True",
                     )
 
-        # Every profile must meet the per-profile minimum, cover grades 0-3, and span both splits
         self.assertEqual(set(by_profile.keys()), set(profiles.keys()))
         for profile_id, p_cases in by_profile.items():
             self.assertGreaterEqual(
@@ -410,17 +381,14 @@ class TestEvalDatasetIntegrity(unittest.TestCase):
                 f"Profile {profile_id!r} missing heldout cases",
             )
 
-        # Heldout split ~25-35%
         heldout_ratio = splits["heldout"] / len(cases)
         self.assertGreaterEqual(heldout_ratio, 0.20, f"Heldout share too low: {heldout_ratio:.2%}")
         self.assertLessEqual(heldout_ratio, 0.40, f"Heldout share too high: {heldout_ratio:.2%}")
 
-        # Balanced DE/EN coverage
         de_ratio = langs["de"] / len(cases)
         self.assertGreaterEqual(de_ratio, 0.40, f"German share too low: {de_ratio:.2%}")
         self.assertLessEqual(de_ratio, 0.60, f"German share too high: {de_ratio:.2%}")
 
-        # Soft CEFR language gap category present with >= 3 cases
         self.assertGreaterEqual(
             all_tags["soft_cefr_gap"],
             MIN_HARD_HIDE_GATE_CASES,
@@ -429,8 +397,6 @@ class TestEvalDatasetIntegrity(unittest.TestCase):
 
 
 class _RegressionGates:
-    """Gate checks shared by the public (always) and private (when present) datasets."""
-
     dataset = "public"
 
     def _load_v3_baseline(self) -> dict:
@@ -452,7 +418,7 @@ class _RegressionGates:
         matcher_name = os.environ.get("RADIUS_EVAL_MATCHER", "v3").strip() or "v3"
         path = baseline_path(self.dataset)
         if not path.exists():
-            self._load_v3_baseline()  # skips (private) or fails (public) with a clear message
+            self._load_v3_baseline()
         baselines = json.loads(path.read_text(encoding="utf-8"))
         baseline_key = matcher_name if matcher_name in baselines else "v3"
         self.assertIn(
@@ -487,8 +453,6 @@ class TestPublicEvalRegression(_RegressionGates, unittest.TestCase):
 
     def test_v3_scores_from_recorded_model_outputs(self) -> None:
         self.assertIn("v3", MATCHERS)
-        # Every case, not a sample: recorded outputs are used only when their versions and
-        # input hashes match the current posting, CV and models.
         for case in load_cases(split="all"):
             res = get_matcher("v3")(case["job"], case["profile"])
             self.assertIsInstance(res["eligible"], bool)
@@ -532,8 +496,6 @@ class TestPublicEvalRegression(_RegressionGates, unittest.TestCase):
 
 
 class TestPrivateEvalRegression(_RegressionGates, unittest.TestCase):
-    """Skipped unless the private real-CV dataset (and its baseline) exist locally."""
-
     dataset = "private"
 
 

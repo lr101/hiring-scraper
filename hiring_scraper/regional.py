@@ -1,9 +1,3 @@
-"""Adapter for the observed BA Jobsuche endpoint.
-
-This is an observed interface, not a guaranteed official API contract. Searches
-are selected and bounded; their absence is never evidence that a job
-closed. A bot or CAPTCHA challenge stops the scan and is recorded explicitly.
-"""
 from __future__ import annotations
 
 import base64
@@ -28,19 +22,11 @@ DEFAULT_TERMS = ('Projektmanager', 'Projektkoordinator', 'PMO', 'Produktmanager'
                  'Produktentwicklung', 'Prozessoptimierung', 'Personalentwicklung',
                  'Schulungskoordinator', 'Program Coordinator', 'Project Coordinator',
                  'Business Analyst', 'Product Operations', 'UX Designer', 'Training Coordinator')
-# Longest throttle the adapter waits out inside one scan. A longer Retry-After or
-# origin backoff ends the scan as throttled so the feed is rescheduled instead.
 MAX_THROTTLE_WAIT_SECONDS = 30.0
 MAX_PROFILE_TERMS = 20
 
 
 def profile_search_terms(role_lists, *, limit=MAX_PROFILE_TERMS, default=DEFAULT_TERMS):
-    """BA search terms from profile target roles, falling back to ``default``.
-
-    ``role_lists`` is an iterable of role lists in priority order (desired roles
-    before secondary ones). Duplicates are removed case-insensitively and the
-    result is bounded so a large profile cannot multiply the request budget.
-    """
     terms, seen = [], set()
     for roles in role_lists or ():
         if isinstance(roles, str):
@@ -60,7 +46,6 @@ def profile_search_terms(role_lists, *, limit=MAX_PROFILE_TERMS, default=DEFAULT
 
 
 def _retry_after_seconds(value):
-    """Seconds from a Retry-After header (delta-seconds or HTTP date)."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -106,7 +91,6 @@ def _country(value):
 
 
 def normalize_job(row: dict, observed_at: str | None = None) -> dict:
-    """Normalize one source row while retaining complete source text and evidence."""
     if not isinstance(row, dict):
         raise ValueError('A source job must be an object')
     reference = _text(row.get('referenznummer') or row.get('refnr'))
@@ -118,9 +102,6 @@ def normalize_job(row: dict, observed_at: str | None = None) -> dict:
     normalized_name = re.sub(r'\s+', ' ', unicodedata.normalize('NFKC', company).casefold())
     company_id = 'hash:' + employer_hash if employer_hash else 'name:' + hashlib.sha256(normalized_name.encode()).hexdigest()
     locations = []
-    # Detail and search captures name places differently; use the first one
-    # that actually names a town, so a country-only detail entry cannot hide
-    # the town the search result gave.
     candidates = []
     for key in ('stellenlokationen', 'arbeitsorte', 'arbeitsort'):
         value = row.get(key)
@@ -143,7 +124,6 @@ def normalize_job(row: dict, observed_at: str | None = None) -> dict:
         label = ', '.join(x for x in [_text(address.get('ort')), _text(address.get('plz'))] if x)
         country = _country(address.get('land'))
         if not label:
-            # No town: the state or district still places the job for search.
             region = _text(address.get('region')) or _text(address.get('bundesland'))
             land = _text(address.get('land'))
             land = land.title() if land.isupper() else land
@@ -194,7 +174,6 @@ def normalize_job(row: dict, observed_at: str | None = None) -> dict:
 
 
 def parse_search(payload: dict) -> dict:
-    """Support observed ergebnisliste and older stellenangebote responses."""
     if not isinstance(payload, dict):
         raise ValueError('Search response must be an object')
     rows = payload.get('ergebnisliste', payload.get('stellenangebote'))
@@ -213,7 +192,6 @@ def parse_search(payload: dict) -> dict:
 
 
 class RegionalClient:
-    """Fixed public endpoint with a budget covering every retry attempt."""
     def __init__(self, transport, max_requests=300, retries=2, retry_delay=1, progress=None,
                  max_throttle_wait=MAX_THROTTLE_WAIT_SECONDS, sleep=None):
         if not 1 <= max_requests <= 10000 or not 0 <= retries <= 5 or not 0 <= retry_delay <= 10:
@@ -238,18 +216,13 @@ class RegionalClient:
             if self.used >= self.max_requests:
                 return {'state': 'request_budget_exhausted', 'url': url}, None
             self.used += 1
-            # Client caches errors too. Each live attempt must be fresh and keep
-            # an immutable capture rather than overwrite a previous failure.
             if isinstance(self.transport, Client):
                 self.transport.cache.pop(url, None)
                 self.transport.out = self.capture_root / f'attempt-{self.used:05d}'
-                # An origin_backoff refusal writes nothing and reuses its slot.
                 self.transport.out.mkdir(exist_ok=True)
             record, body = self.transport._raw(url, {'X-API-Key': 'jobboerse-jobsuche', 'Accept': 'application/json'})
             result = {**record, 'url': url, 'attempt': attempt + 1}
             if record.get('state') == 'origin_backoff':
-                # The shared pacer refused to send: no request reached the
-                # source, so it neither spends budget nor counts as a retry.
                 self.used -= 1
             payload = None
             if is_bot_challenge(body, record.get('cf_mitigated')):
@@ -269,8 +242,6 @@ class RegionalClient:
                 return result, payload
             throttled = result['state'] == 'origin_backoff' or record.get('status') in {429, 503}
             if throttled:
-                # Honor Retry-After and the shared origin backoff (60s default
-                # in http.Client) instead of retrying into it after 1-2s.
                 wait = self._throttle_wait(url, record, attempt)
                 result['retry_after_seconds'] = wait
                 if wait > self.max_throttle_wait or attempt == self.retries:
@@ -295,14 +266,12 @@ class RegionalClient:
             parsed = urlsplit(url)
             candidates.append(pacer.backoff_remaining((parsed.scheme, parsed.netloc.lower())))
         known = [value for value in candidates if value is not None]
-        # Without any server or pacer hint keep the short linear retry delay.
         return max(known) if known else min(10, self.retry_delay * (attempt + 1))
 
 
 def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3, page_size=100,
             max_details=100, max_requests=300, delay=1, retries=2, client=None,
             progress=None) -> dict:
-    """Capture a fresh, bounded Germany-wide or location-scoped search."""
     terms = list(dict.fromkeys(_text(term) for term in terms if _text(term)))
     city = _text(city) or None
     if radius_km is not None:
@@ -357,7 +326,6 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
                 if record.get('state') == 'bot_challenge':
                     stop_reason = 'bot_challenge'
                 elif record.get('state') == 'throttled':
-                    # Further terms would only hit the same origin backoff.
                     stop_reason = 'throttled'
                     manifest['retry_after_seconds'] = record.get('retry_after_seconds')
                 break
@@ -395,7 +363,6 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
         if client.used >= client.max_requests:
             partial = True
             break
-    # Round-robin keeps a common first role family from consuming all details.
     selected, seen = [], set()
     for index in range(max((len(refs) for refs in term_refs), default=0)):
         for refs in term_refs:
@@ -403,7 +370,6 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
                 selected.append(refs[index])
                 seen.add(refs[index])
     if stop_reason:
-        # Summaries already captured are kept; only detail requests are skipped.
         selected = []
     if len(selected) > max_details:
         partial = True
@@ -431,7 +397,6 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
             stop_reason = 'bot_challenge'
             break
         if record.get('state') == 'throttled':
-            # Remaining details would only meet the same origin backoff.
             manifest['retry_after_seconds'] = record.get('retry_after_seconds')
             break
     manifest.update(finished_at=_now(), requests_used=client.used, attempts=client.attempts,

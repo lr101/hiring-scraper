@@ -1,15 +1,3 @@
-"""Optional laptop GPU for the local models, switched on and off in Settings.
-
-A laptop in the same VPN runs the same pinned llama.cpp models (set up with the script
-from ``GET /api/v1/matching-model/laptop-setup.sh``) on ports 8091 and 8092. While it is
-enabled and answers with the pinned model, the worker sends local model calls there;
-when the laptop sleeps or leaves the VPN, calls go back to the homelab ``llm`` and
-``llm-reranker`` containers. Both run the same weights under the same model keys, so
-stored results stay valid whichever machine produced them.
-
-Each laptop server reports its parallel slots; the worker sends that many requests at
-once so the GPU stays busy. The homelab containers keep one request at a time.
-"""
 from __future__ import annotations
 
 import ipaddress
@@ -46,7 +34,6 @@ def _settings_path() -> Path:
 
 
 def normalise_address(value: str) -> str:
-    """A VPN IP address or host name, without scheme or port."""
     value = value.strip()
     try:
         return str(ipaddress.ip_address(value.strip('[]')))
@@ -91,17 +78,15 @@ def server_url(kind: str) -> str:
 
 
 def _probe(url: str, model_key: str) -> int | None:
-    """Parallel slots of a healthy server running the pinned model, else ``None``."""
     try:
         with urlopen(f'{url}/health', timeout=PROBE_TIMEOUT_SECONDS) as response:
             response.read(4096)
         with urlopen(f'{url}/props', timeout=PROBE_TIMEOUT_SECONDS) as response:
             props = json.loads(response.read(1_000_000))
     except (OSError, URLError, ValueError, HTTPException):
-        # HTTPException: the laptop reset or dropped the connection mid-response.
         return None
     if not isinstance(props, dict) or props.get('model_alias') != model_key:
-        return None  # Another model answers on this port; never mix its results in.
+        return None
     try:
         return max(1, int(props.get('total_slots') or 1))
     except (TypeError, ValueError):
@@ -121,7 +106,6 @@ def _cached_probe(url: str, model_key: str, *, fresh: bool = False) -> int | Non
 
 
 def endpoint(kind: str) -> tuple[str, int]:
-    """Base URL for this model and how many requests to send at once."""
     current = settings()
     if current['enabled']:
         url = laptop_url(current['address'], kind)
@@ -132,19 +116,16 @@ def endpoint(kind: str) -> tuple[str, int]:
 
 
 def serving() -> bool:
-    """True while at least one model runs on the laptop."""
     return settings()['enabled'] and any(endpoint(kind)[0] != server_url(kind) for kind in _KINDS)
 
 
 def mark_unreachable(url: str) -> None:
-    """A failed call: route around the laptop until the next probe finds it again."""
     if url not in {server_url(kind) for kind in _KINDS}:
         with _lock:
             _probes[url] = (time.monotonic(), None)
 
 
 def status() -> dict:
-    """Settings plus a fresh check of both laptop servers (probed in parallel)."""
     current = settings()
     result: dict = {**current, 'llm': None, 'reranker': None}
     if current['address']:

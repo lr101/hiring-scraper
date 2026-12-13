@@ -88,9 +88,6 @@ jobs:
         with:
           persist-credentials: false
 
-      # Browser tests run the real API against PostgreSQL/PostGIS/pgvector built
-      # from this checkout (no published image needed). The throwaway container
-      # listens only on the runner and is discarded with it.
       - name: Start PostgreSQL/PostGIS with pgvector
         run: |
           docker build --quiet -f docker/Dockerfile.postgres -t radius-db-ci .
@@ -192,7 +189,6 @@ jobs:
       - name: Check browser memory and process baselines
         if: matrix.shard == 1
         env:
-          # Fail instead of skipping when Chromium cannot start.
           RADIUS_BROWSER_LIFECYCLE_REQUIRED: '1'
         run: uv run python scripts/ci/perf.py --only browser
 

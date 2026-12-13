@@ -1,4 +1,3 @@
-"""Single-workspace profile preferences and explicitly saved CV attachments."""
 import json
 import re
 from datetime import date
@@ -108,7 +107,6 @@ class ApplicationPersonalization(BaseModel):
                for language in ('en', 'de')):
             raise ValueError('Save at most three style exemplars per language.')
         return self
-
 
 
 class ApplicationPreferences(BaseModel):
@@ -333,9 +331,6 @@ def _save(profile, request, session):
             data[key] = previous[key]
     english = data.get('localized_content', {}).get('en')
     if english is not None:
-        # Top-level fields remain the canonical English API for older clients.
-        # Explicit translated English edits update that API; legacy edits update
-        # the translated copy so neither client can shadow the other's changes.
         supplied = request.localized_content.get('en') if 'localized_content' in request.model_fields_set else None
         for key in LocalizedProfileContent.model_fields.keys() - {'application_preferences'}:
             if supplied is not None and key in supplied.model_fields_set:
@@ -362,12 +357,9 @@ def _save(profile, request, session):
         presentation_changed = False
     if scoring_changed:
         profile.match_index_version = None
-        # Derived rows are rebuilt with the new presentation anyway.
         profile.presentation_refresh_pending = False
     session.add(profile)
     if profile.id is not None and scoring_changed:
-        # Acquire the profile row lock before clearing derived rows. Job refreshes
-        # lock profiles in the same order, so no stale New rows can race past an edit.
         session.flush()
         clear_profile_match_scores(session, profile.id)
     if profile.id is not None:
@@ -386,7 +378,6 @@ def _save(profile, request, session):
 
 @router.post('', status_code=201)
 def create_profile(request: ProfileRequest, session: Session = Depends(get_session)):
-    # Radius serves one person (migration 0053 allows one profile row).
     def conflict(existing):
         return HTTPException(409, detail={'message': 'Radius keeps one profile. Edit your existing profile instead.',
                                           'profile_id': existing})
@@ -396,7 +387,6 @@ def create_profile(request: ProfileRequest, session: Session = Depends(get_sessi
     try:
         return _save(UserProfile(), request, session)
     except IntegrityError as error:
-        # A concurrent create won the single-row index (uq_user_profiles_single).
         if 'uq_user_profiles_single' not in str(error.orig):
             raise
         session.rollback()
@@ -426,7 +416,7 @@ def delete_profile(profile_id: int, session: Session = Depends(get_session)):
         settings.mode = 'dry_run'
         settings.updated_at = utcnow()
     session.delete(profile)
-    source_changes.profile_changed(session, profile_id)  # cascade removed its derived rows
+    source_changes.profile_changed(session, profile_id)
     _delete_legacy_drafts(profile_id)
     session.commit()
     return {'deleted': True}
@@ -441,7 +431,6 @@ def photo_metadata(photo):
 
 
 def _purge_cv_renders(session, profile_id):
-    """Called under the exclusive profile lock shared by photo writers."""
     for table in (ApplicationDocumentRender, ApplicationRenderTask):
         session.execute(delete(table).where(table.profile_id == profile_id, table.kind == 'cv'))
 
@@ -458,7 +447,6 @@ def store_profile_photo(session, profile_id, filename, data):
         raise HTTPException(422, str(error)) from None
     require_profile(profile_id, session)
     insert = dialect_insert(session)
-    # Serialize portrait changes against PDF cache reads and publication.
     hold_profiles(session, [profile_id], exclusive=True)
     values = {'filename': filename, 'size_bytes': len(data), 'data': data, 'updated_at': utcnow()}
     session.execute(insert(ProfilePhoto).values(profile_id=profile_id, **values).on_conflict_do_update(
@@ -720,7 +708,6 @@ def cv_metadata(cv):
 
 
 def _cv_career_facts(cv) -> dict:
-    """Career facts from the saved base CV (English first), as matching reads them."""
     from hiring_scraper.app.profile_facts import cv_career_data
     variant = (cv.variants or {}).get('en') or (cv.variants or {}).get('de')
     return cv_career_data(variant['text'] if variant else cv.extracted_text or '')
@@ -734,7 +721,6 @@ def store_profile_cv(session, profile_id, filename, data, language='en'):
         raise HTTPException(413, 'CV files must be 5 MB or smaller.')
     if not data:
         raise HTTPException(422, 'Choose a nonempty CV file.')
-    # No database connection is held while parsing untrusted uploaded documents.
     try:
         result = subprocess.run([sys.executable, '-m', 'hiring_scraper.app.cv_documents', extension],
                                 input=data, capture_output=True, timeout=10)
@@ -829,7 +815,6 @@ def delete_cv(profile_id: int, session: Session = Depends(get_session)):
     session.execute(text('DELETE FROM application_preparation_tasks WHERE profile_id = :profile_id'),
                     {'profile_id': profile_id})
     _delete_legacy_drafts(profile_id)
-    # Render tasks and cached PDFs cascade with their document versions.
     session.execute(delete(ApplicationDocument).where(ApplicationDocument.profile_id == profile_id))
     session.commit()
     return Response(status_code=204)

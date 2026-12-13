@@ -1,4 +1,3 @@
-"""Pure, database-free structured application documents package."""
 from hiring_scraper.documents.evidence import build_evidence, skill_slug
 from hiring_scraper.documents.grounding import check_document
 from hiring_scraper.documents.import_docx import DocxImportError, import_docx

@@ -116,7 +116,6 @@ class LocationDiscoveryCampaignWorkerTests(unittest.TestCase):
         with patch.object(worker, "discover", return_value=result), patch.object(worker, "Client"):
             self.assertTrue(worker.process_once(location_jobs_only=True))
 
-        # A separate session mirrors navigation after the discovery worker commits.
         with self.factory() as session:
             self.assertEqual(session.get(models.DiscoveryJob, job_id).jobs_found, 5)
             self.assertEqual(len(session.scalars(select(models.Job)).all()), 6)

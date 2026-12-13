@@ -1,4 +1,3 @@
-"""Profile-specific application states, separate from the source's job lifecycle."""
 import hashlib
 import json
 from dataclasses import dataclass
@@ -37,13 +36,6 @@ class CanonicalApplicationState:
 
 
 def canonical_application_states(session, profile_ids, *, vacancy_group_ids=None, job_ids=None):
-    """Choose one saved application per profile/vacancy without changing history.
-
-    Only tracked jobs are scanned, in bounded batches. Keep compact identities
-    and application state so descriptions are not retained for the whole Journey.
-    Capturing state also survives workers replacing automatic application IDs
-    between this scan and the bounded page fetch.
-    """
     statement = select(JobApplication, ProfileJobMatch.match_score,
                        JobVacancyGroup.vacancy_group_id).outerjoin(ProfileJobMatch, and_(
         ProfileJobMatch.profile_id == JobApplication.profile_id,
@@ -69,9 +61,6 @@ def canonical_application_states(session, profile_ids, *, vacancy_group_ids=None
         group_id = min(existing) if existing else application.id
         updated = application.updated_at
         updated = updated.replace(tzinfo=timezone.utc) if updated.tzinfo is None else updated
-        # Explicit stages survive richer or newer automatic matches. Merely
-        # viewing another copy (New) must not replace an existing decision;
-        # an explicit undo back to New still counts as a saved decision.
         decided = not application.auto_created and (
             application.status != 'new' or application.previous_status is not None)
         quality = (not application.auto_created, decided,
@@ -101,7 +90,6 @@ def canonical_application_states(session, profile_ids, *, vacancy_group_ids=None
 
 
 def canonical_application_states_for_jobs(session, profile_id, jobs):
-    """Map source cards to their saved state, including retained vacancy copies."""
     jobs = list(jobs)
     if not jobs:
         return {}
@@ -146,7 +134,6 @@ def canonical_application_states_for_jobs(session, profile_id, jobs):
 
 
 def vacancy_group_ids_for_jobs(session, job_ids):
-    """Return persisted canonical groups for source job IDs in bounded queries."""
     ids = sorted(set(job_ids))
     groups = {}
     for start in range(0, len(ids), 500):
@@ -160,7 +147,6 @@ MISSING_COMPLETE_SCANS_TO_CLOSE = 2
 
 
 def close_job_applications(session, job_ids, now):
-    """Apply journey outcomes once, when the source transitions a job to closed."""
     ids = sorted(set(job_ids))
     for start in range(0, len(ids), 500):
         session.execute(update(JobApplication).where(
@@ -174,12 +160,6 @@ def close_job_applications(session, job_ids, now):
 
 
 def reopen_job_applications(session, reopened_closed_at, now):
-    """Restore applications that were automatically closed when a job reopens.
-
-    Only applications whose ``updated_at`` matches the job's closure timestamp and still
-    record a ``previous_status`` are restored, so manual user rejections or dismissals
-    are never overwritten.
-    """
     pairs = [(job_id, closed_at) for job_id, closed_at in reopened_closed_at.items() if closed_at is not None]
     for job_id, closed_at in sorted(pairs):
         session.execute(update(JobApplication).where(

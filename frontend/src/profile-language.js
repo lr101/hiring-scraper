@@ -1,4 +1,3 @@
-// Narrative content is independent per language; identity and factual answers are shared.
 export const localizedKeys = [
   "summary",
   "custom_instructions",
@@ -17,7 +16,6 @@ export function profileForLanguage(profile, language = "en") {
   const result = { ...profile };
   delete result.localized_content;
   for (const key of localizedKeys) {
-    // Legacy profiles keep their English content. Missing German prose stays unknown.
     result[key] =
       localized?.[key] ?? (language === "en" ? profile[key] : undefined);
   }

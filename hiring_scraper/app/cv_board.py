@@ -21,7 +21,6 @@ from hiring_scraper.matching import normalize_skills
 
 
 def import_board(session, profile_path, regional_snapshot, employer_snapshot=None):
-    """Validate and import explicitly supplied inputs; caller owns transaction."""
     payload = ProfileRequest.model_validate(json.loads(Path(profile_path).read_text(encoding='utf-8')))
     data = payload.model_dump()
     name = data.pop('name').strip()
@@ -30,7 +29,6 @@ def import_board(session, profile_path, regional_snapshot, employer_snapshot=Non
     data['skills'] = normalize_skills(data['skills'])
     defaults = data.get('matching_defaults') or {}
     defaults.pop('low_afd_vote_share_weight', None)
-    # Radius keeps one profile: the import updates it, whatever it was called.
     profile = session.scalar(select(UserProfile).order_by(UserProfile.id).limit(1))
     if profile is None:
         profile = UserProfile(name=name)
@@ -42,7 +40,6 @@ def import_board(session, profile_path, regional_snapshot, employer_snapshot=Non
     profile.match_index_version = None
     session.flush()
     clear_profile_match_scores(session, profile.id)
-    # Drops a stale profile vector and assessments, so they are rebuilt for the new content.
     source_changes.profile_changed(session, profile.id)
     result = {'profile_id': profile.id, 'regional': import_snapshot(session, regional_snapshot)}
     if employer_snapshot is not None:
@@ -51,7 +48,6 @@ def import_board(session, profile_path, regional_snapshot, employer_snapshot=Non
 
 
 def import_employer_snapshot(session, snapshot_path):
-    """Import a compact employer supplement using existing feed/job contracts."""
     from hiring_scraper.app.models import Company, JobFeed, Job
     from hiring_scraper.app.enrichment import refresh_enrichment, preserve_verified_detail
     from hiring_scraper.app.seed import _datetime, _job_locations

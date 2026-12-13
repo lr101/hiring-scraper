@@ -12,11 +12,9 @@ const connections: [ApplicationStatus, ApplicationStatus][] = [
 
 type Layout = { width: number; height: number; paths: { from: string; to: string; d: string }[] }
 
-/** Draw behind the real stage buttons, including the mobile scroll content. */
 export default function JourneyConnections({ containerRef }: { containerRef: RefObject<HTMLDivElement | null> }) {
   const marker = useId()
   const [layout, setLayout] = useState<Layout>({ width: 0, height: 0, paths: [] })
-  // The containing DOM ref is attached after child layout effects run.
   useEffect(() => {
     const container = containerRef.current
     if (!container) return
@@ -33,8 +31,6 @@ export default function JourneyConnections({ containerRef }: { containerRef: Ref
         }]
       }))
       const padding = getComputedStyle(container)
-      // Derive the extent from buttons, never scrollWidth: the old SVG width
-      // must not hold the scroll area open after resizing back to desktop.
       const width = Math.max(container.clientWidth, ...[...boxes.values()].map(box => box.right + parseFloat(padding.paddingRight)))
       const height = Math.max(container.clientHeight, ...[...boxes.values()].map(box => box.bottom + parseFloat(padding.paddingBottom)))
       const paths = connections.flatMap(([from, to]) => {

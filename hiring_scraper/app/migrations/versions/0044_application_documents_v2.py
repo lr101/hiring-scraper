@@ -98,8 +98,6 @@ def ensure_preparation_queue():
         op.create_index(f'ix_application_document_preparation_tasks_{column}',
                         'application_document_preparation_tasks', [column], if_not_exists=True)
     op.execute('GRANT SELECT, INSERT, UPDATE, DELETE ON application_document_preparation_tasks TO hiring_app')
-    # A pre-release v2 worker may have written to the shared queue. Move its
-    # records while the deployment is stopped, releasing leases it no longer owns.
     op.execute("""
         WITH moved AS (
             DELETE FROM application_preparation_tasks
@@ -113,6 +111,4 @@ def ensure_preparation_queue():
 
 
 def downgrade():
-    # Binary rollback to 0043 keeps user versions and their dependent rows.
-    # The previous image never reads these tables.
     ensure_preparation_queue()

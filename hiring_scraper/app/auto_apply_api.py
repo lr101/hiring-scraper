@@ -1,4 +1,3 @@
-"""HTTP API for auto-apply settings, the sheet import, the ledger and inbox suggestions."""
 from __future__ import annotations
 
 import re
@@ -110,7 +109,7 @@ def trigger_sheet_import(session: Session = Depends(get_session)) -> dict[str, A
     sheet_url = settings.sheet_url if settings is not None else None
     if not sheet_url:
         raise HTTPException(422, 'Save a Google Sheets link first before importing.')
-    session.rollback()  # release the request session before the outbound fetch
+    session.rollback()
     try:
         return auto_apply.import_sheet_now(session_factory=SessionLocal, sheet_url=sheet_url)
     except ValueError as error:
@@ -127,7 +126,7 @@ def trigger_update_digest(session: Session = Depends(get_session)) -> dict[str, 
     status = auto_apply.notify_status(session)
     if not status['configured']:
         raise HTTPException(422, 'Configure SMTP and an owned RADIUS_AUTO_APPLY_NOTIFY_TO address first.')
-    session.rollback()  # release the request session before outbound SMTP
+    session.rollback()
     return auto_apply.send_update_digest_once(session_factory=SessionLocal, respect_interval=False)
 
 

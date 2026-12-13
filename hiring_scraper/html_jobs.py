@@ -1,4 +1,3 @@
-"""Conservative extraction of jobs from ordinary employer career HTML."""
 from __future__ import annotations
 
 import hashlib
@@ -11,7 +10,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 
 from .description import description_text
 from .places import parse_places, title_place
-from .html_tree import (  # noqa: F401 - re-exported for other modules
+from .html_tree import (  # noqa: F401
     _Element,
     _FORM_CONTROLS,
     _TreeParser,
@@ -20,7 +19,7 @@ from .html_tree import (  # noqa: F401 - re-exported for other modules
     _lines,
     _visible_text,
 )
-from .html_facts import (  # noqa: F401 - re-exported for other modules
+from .html_facts import (  # noqa: F401
     _MORE_LOCATIONS,
     _TRAINING_FORMATS,
     _employment,
@@ -32,7 +31,7 @@ from .html_facts import (  # noqa: F401 - re-exported for other modules
     _title_employment,
     _title_variants,
 )
-from .html_titles import (  # noqa: F401 - re-exported for other modules
+from .html_titles import (  # noqa: F401
     _GENDER_MARKER,
     _GENERIC_HEADINGS,
     _INITIATIVE_APPLICATION,
@@ -78,7 +77,6 @@ _CITY_PATTERN = re.compile(r"\b(" + "|".join(re.escape(city) for city in sorted(
 _INACTIVE_CARD_STATE = re.compile(r"closed|inactive|archiv|expired|filled|template|draft|disabled", re.I)
 _INACTIVE_STATE_WORDS = frozenset({"closed", "inactive", "archive", "archived", "expired", "filled", "template",
                                    "draft", "disabled"})
-# Closed wording, as whole words: "position filled", but not "this position is unfilled".
 _CLOSED_TEXT_WORDS = re.compile(
     r"\b(?:position|job|stelle)\b.{0,16}\b(?:closed|filled|besetzt|vergeben)\b|"
     r"\b(?:closed|filled|besetzt|vergeben)\b.{0,16}\b(?:position|job|stelle)\b", re.I)
@@ -164,10 +162,6 @@ def _country_code(value) -> str | None:
 
 
 def _label_country(label: str) -> str | None:
-    """Country from a spelled-out trailing segment ("Brasov, Romania").
-
-    Two-letter suffixes are ignored: "Sunnyvale, CA" is a US state, not Canada.
-    """
     tail = re.split(r"[,(/]|\s[-–—]\s", label)[-1].strip(" )")
     head = re.split(r"[,(/]|\s[-–—]\s", label)[0].strip()
     return _COUNTRY_NAMES.get(tail.casefold()) or _COUNTRY_NAMES.get(head.casefold())
@@ -210,7 +204,6 @@ def _schema_locations(value) -> list[dict]:
 
 
 def _schema_place_label(address: dict, country: str | None) -> str | None:
-    """City when known; otherwise "California, United States" rather than "CA"."""
     def text(value) -> str | None:
         if isinstance(value, dict):
             value = value.get("name")
@@ -239,7 +232,6 @@ def _stable_id(title: str, url: str, *, destination_identity: bool = False) -> s
     return hashlib.sha1(value.encode()).hexdigest()[:20]
 
 
-# Query parameters that name one posting. Generic names need a digit in the value.
 _IDENTITY_PARAM = re.compile(
     r"^(?:job_?id|jobid|vacancy_?id|posting_?id|stellen_?id|req(?:uisition)?_?id|requisition|offer_?id|"
     r"ausschreibungs?_?id|anzeigen_?id|job_?ref|jobnr|stellennr|gh_jid|ashby_jid|lever_?id|"
@@ -252,12 +244,6 @@ _GENERIC_DESTINATION = re.compile(
 
 
 def _dedicated_destination(url: str, page_url: str) -> str | None:
-    """The posting's own address when the URL alone identifies it, without its title.
-
-    A dedicated identity is a posting query parameter (?gh_jid=123), a numeric or
-    UUID path token (/jobs/4711-engineer), or a detail route separate from the
-    page that lists it. A shared listing URL is never dedicated.
-    """
     try:
         parts, page = urlsplit(url), urlsplit(page_url)
     except ValueError:
@@ -280,13 +266,6 @@ def _dedicated_destination(url: str, page_url: str) -> str | None:
 
 
 def _stabilize_ids(jobs: list[dict], page_url: str) -> None:
-    """Key title-derived ids by a dedicated URL so a title edit keeps the posting.
-
-    Only ids that came from ``_stable_id(title, url)`` change; source ids stay.
-    A destination shared by several postings on this page keeps the title-based
-    id. The previous id is kept as ``legacy_external_id`` so stored rows can be
-    re-keyed instead of closed and duplicated.
-    """
     owners: dict[str, list[dict]] = {}
     for job in jobs:
         title, url = job.get("title"), job.get("url")
@@ -307,13 +286,6 @@ def _stabilize_ids(jobs: list[dict], page_url: str) -> None:
 
 
 def adopt_legacy_external_ids(current: dict, rows: list[dict], *, assign: bool = True) -> list[tuple[str, str]]:
-    """Re-key stored jobs whose id moved from title-based to URL-based identity.
-
-    ``current`` maps external ids to stored rows (objects with ``external_id``).
-    A row is re-keyed only when its new id is unused, its old id is stored, and
-    no incoming posting still claims the old id. With assign=False only the map
-    is rekeyed, so ingestion can reserve the row before writing.
-    """
     incoming = {str(row.get("id")) for row in rows if row.get("id") not in (None, "")}
     moved = []
     for row in rows:
@@ -334,7 +306,6 @@ def _absolute_http(url: str, base: str) -> str | None:
     try:
         target = urljoin(base, url.strip())
         parts = urlsplit(target)
-        # Accessing port performs additional validation in urllib.parse.
         _ = parts.port
     except (AttributeError, TypeError, ValueError):
         return None
@@ -343,7 +314,6 @@ def _absolute_http(url: str, base: str) -> str | None:
 
 
 def _normalized_destination(url: str) -> str:
-    """Return a stable HTTP destination identity, preserving meaningful query IDs."""
     parts = urlsplit(url)
     query = urlencode(sorted(parse_qsl(parts.query, keep_blank_values=True)))
     return urlunsplit((parts.scheme.casefold(), parts.netloc.casefold(), parts.path or "/", query, ""))
@@ -383,7 +353,6 @@ def _locations(text: str) -> list[dict]:
         for city in _CITY_PATTERN.findall(value):
             if city.casefold() not in {item["label"].casefold() for item in found}:
                 found.append({"label": city})
-    # Some German vacancy cards use the short form "Karlsruhe (Vor-Ort)".
     for city in _CITY_PATTERN.findall(text):
         near = re.search(r"\b" + re.escape(city) + r"\b(?:\s*\((?:vor[- ]ort|onsite)\))?", text, re.I)
         if near and re.search(r"vor[- ]ort|onsite", near.group(0), re.I):
@@ -441,7 +410,6 @@ def _job(title: str, url: str, method: str, text: str = "", *, description: str 
          extras: dict | None = None, infer_employment: bool = True) -> dict:
     info = _metadata(text, method, application_email=application_email)
     if not infer_employment:
-        # The caller read the employment type from facts; running text would only add guesses.
         info["employment_type"] = None
     if location:
         _set_location(info, location)
@@ -500,13 +468,10 @@ def _schema_posting(posting: dict, page_url: str) -> dict | None:
 
 
 def main_reading(jobs: list[dict]) -> list[dict]:
-    """The postings main's strategies read. Postings the marked-title strategy adds never
-    change decisions main makes from a page (completeness, browser rendering)."""
     return [job for job in jobs if (job.get("raw_metadata") or {}).get("extraction_method") != "html_marked_title"]
 
 
 def _main_candidate_title(value: str) -> bool:
-    """main's role test, kept for decisions that existing rows depend on (section boundaries)."""
     clean = _clean_text(value).strip(" ·|–—-:")
     return bool(clean and len(clean) <= 150 and clean.casefold() not in _GENERIC_HEADINGS
                 and not re.match(r"^(?:spezialfragen|faq|häufige fragen|frequently asked questions?)\b", clean, re.I)
@@ -516,9 +481,6 @@ def _main_candidate_title(value: str) -> bool:
 
 
 def _candidate_title(value: str) -> bool:
-    """main's role test, minus text that is never a vacancy (SEO and category links, result
-    totals, controls, section headings, audience lists). Facet counts or bare category words,
-    which can title a real posting, stay as main reads them."""
     clean = _clean_text(value).strip(" ·|–—-:")
     return bool(clean and len(clean) <= 150 and clean.casefold() not in _GENERIC_HEADINGS
                 and not _audience_list(clean) and not _NEVER_A_ROLE.search(clean)
@@ -534,12 +496,11 @@ def _application_email(text: str) -> str | None:
 
 
 def _card(node: _Element, title: str) -> _Element | None:
-    """The nearest ancestor that describes this vacancy and no other one."""
     title_key = title.casefold()
     for parent in _ancestors(node):
         text = parent.text(limit=2201)
         if len(text) > 2200:
-            break  # every further ancestor holds this text too
+            break
         if title_key not in text.casefold() or len(text) <= len(title) + 16:
             continue
         other_job_links = [child for child in parent.walk()
@@ -575,7 +536,6 @@ def _node_location(node: _Element, *, exclude: str | None = None) -> str | None:
                            child.attrs.get("data-automation-id", ""), child.attrs.get("data-id", ""))).casefold()
         if not _LOCATION_MARKER.search(marker):
             continue
-        # A value over 100 characters is rejected below; 300 covers any label.
         text = _visible_text(child, limit=300)
         if exclude and exclude.casefold() in text.casefold():
             continue
@@ -594,7 +554,6 @@ _PLACE_VALUE = re.compile(
 
 
 def _labeled_locations(nodes: list[_Element]) -> list[str]:
-    """Explicit "Location: Brasov, Romania" lines or Standort/value term pairs."""
     found: list[str] = []
     for node in nodes:
         if node.hidden or node.tag not in {"p", "li", "dd", "dt", "div", "span", "td", "th"}:
@@ -612,8 +571,6 @@ def _labeled_locations(nodes: list[_Element]) -> list[str]:
         value = re.split(r"\s*[(\[]|\s+[-–—|]\s+|;", value, maxsplit=1)[0].strip(" .,:")
         if value and _PLACE_VALUE.fullmatch(value) and value not in found:
             found.append(value)
-    # A wrapper block can run the label into the next line ("Brasov Travel");
-    # keep the tightest reading when one value extends another.
     return [value for value in found if not any(other != value and value.startswith(other) for other in found)]
 
 
@@ -696,8 +653,6 @@ def _softgarden_job_id(url: str) -> str | None:
 
 
 def _inactive_card_class(classes: set[str], *, strict: bool = False) -> bool:
-    # Theme layout classes ("wp-block-post-template", "section-template--…") are scaffolding,
-    # not a template posting.
     return any(
         not name.startswith(("not-", "not_")) and
         _INACTIVE_CARD_CLASS.search(re.sub(r"(?:post|block|section|page|site|theme)-template", "-", name)
@@ -707,12 +662,6 @@ def _inactive_card_class(classes: set[str], *, strict: bool = False) -> bool:
 
 
 def _inactive_card(card: _Element, *, strict: bool = False) -> bool:
-    """A card a site keeps in its markup but marks closed, disabled or as a template.
-
-    ``strict`` (the paths new in this reader) matches whole state words, so
-    "unfilled" is not "filled", and ignores theme layout classes such as
-    "wp-block-post-template"; the structured-card reader keeps main's test.
-    """
     state = " ".join(card.attrs.get(key, "") for key in ("data-status", "data-state", "status"))
     classes = set(card.attrs.get("class", "").casefold().split())
     state_closed = (any(token in _INACTIVE_STATE_WORDS for token in re.split(r"[\s,;|]+", state.casefold()))
@@ -724,32 +673,25 @@ def _inactive_card(card: _Element, *, strict: bool = False) -> bool:
 
 
 def _destination_key(url: str) -> str:
-    """One posting destination: scheme/host/path without trailing slash, sorted query, no fragment."""
     parts = urlsplit(_normalized_destination(url))
     return urlunsplit((parts.scheme, parts.netloc, parts.path.rstrip("/") or "/", parts.query, ""))
 
 
 def _link_key(url: str) -> str:
-    """A link's identity: its destination, plus a hash route ("#/jobs/12") that names a page."""
     fragment = urlsplit(url).fragment
     return _destination_key(url) + (f"#{fragment}" if fragment.startswith(("/", "!/")) else "")
 
 
-# Query parameters that name one posting rather than filter a list: ?jobId=123, ?id=7.
 _POSTING_QUERY = re.compile(
-    # Explicit posting parameters name a vacancy whatever their value (?jobId=abc) …
     r"(?:^|&)(?:job_?id|jobid|vacancy_?id|posting_?id|stellen_?id|req(?:uisition)?_?id|offer_?id|"
     r"ausschreibungs?_?id|anzeigen_?id|job_?ref|jobnr|stellennr)=[^&]+|"
-    # … generic ones only with a number in the value ("?id=7", but "?ref=lager" filters).
     r"(?:^|&)(?:id|vacancy|posting|stelle|ref|offer|ausschreibung|anzeige|job)=[^&]*\d[^&]*", re.I)
-# Parameters that only filter or sort a list: a link carrying nothing else is navigation.
 _FILTER_QUERY = re.compile(
     r"^(?:ref|category|kategorie|filter|bereich|q|query|search|suche|s|type|typ|location|standort|ort|city|"
     r"department|abteilung|sort|order|page|seite|lang|sprache|utm_\w+|jobtype|jobprofile|profession)$", re.I)
 
 
 def _structured_job_cards(nodes: list[_Element], page_url: str) -> tuple[list[dict], list[dict]]:
-    """Read explicit, server-rendered vacancy cards whose detail URLs use a query string."""
     jobs, candidates = [], []
     for card in nodes:
         if card.tag != "a" or card.attrs.get("data-guide-id", "").casefold() != "joblist-card":
@@ -785,7 +727,6 @@ def _structured_job_cards(nodes: list[_Element], page_url: str) -> tuple[list[di
 
 
 def html_job_key(job: dict) -> tuple[str, ...]:
-    """Use a detail URL to merge card/detail variants; keep same-title sites distinct."""
     metadata = job.get("raw_metadata") or {}
     method = metadata.get("extraction_method") if isinstance(metadata, dict) else None
     url = job.get("url", "")
@@ -807,7 +748,6 @@ def html_job_key(job: dict) -> tuple[str, ...]:
     if method == "structured_job_card":
         return "destination", _normalized_destination(url)
     if method == "html_marked_title" and "#role-" not in url:
-        # Like the posting's own detail page, unless a query or hash route names the vacancy.
         key = _link_key(url)
         if parsed and _DETAIL_ROUTE.search(path) and not _POSTING_QUERY.search(parsed.query) and "#" not in key:
             return "url", (parsed.hostname or "").casefold(), path.casefold()
@@ -821,7 +761,6 @@ def html_job_key(job: dict) -> tuple[str, ...]:
 
 
 def _role_title_key(value: str) -> str:
-    """Normalize a role label so linked cards suppress duplicate heading hints."""
     _, title = _location_from_title(value)
     return re.sub(r"\W+", " ", _clean_text(title).casefold()).strip()
 
@@ -834,8 +773,6 @@ _CONTACT_HEADING = re.compile(
 
 
 def _detail_scope(heading: _Element) -> _Element | None:
-    # The nearest substantive ancestor bounds the role, keeping earlier biographies
-    # and neighboring columns out.
     length = len(heading.text())
     return next((parent for parent in _ancestors(heading)
                  if parent.tag not in {"body", "html", "document"} and
@@ -844,26 +781,17 @@ def _detail_scope(heading: _Element) -> _Element | None:
 
 
 def _fact_label(node: _Element) -> str | None:
-    """A short leaf label ("Vollzeit") in an overview made of icons and spans."""
     if node.hidden or node.tag not in {"span", "div", "dd"}:
         return None
     if any(isinstance(child, _Element) and child.text(limit=1) for child in node.children):
         return None
     if any(parent.tag in {"a", "button", "label", "p", "li"} for parent in _ancestors(node)):
         return None
-    # Only a short label is kept; 4 096 characters leave room for any separators.
     text = node.text(limit=4096).strip(" ·|,–—-")
     return text if text and len(text) <= 60 else None
 
 
 def _detail_sections(heading: _Element) -> tuple[str | None, list[str], str]:
-    """Description after the confirmed title, overview facts, and contact-block text.
-
-    A section built only from short labels (an "At a glance" row of icons) keeps
-    them as bullets. The contact block names a recruiter rather than describing
-    the role, so it ends the description but stays readable for an application
-    address.
-    """
     scope = _detail_scope(heading)
     if scope is None:
         return None, [], ""
@@ -893,7 +821,6 @@ def _detail_sections(heading: _Element) -> tuple[str | None, list[str], str]:
                 section_facts.append(fact)
         if node.tag not in {"p", "li", "h1", "h2", "h3", "h4", "h5", "h6"}:
             continue
-        # A paragraph inside a list item is already part of that item.
         if any(id(parent) in taken for parent in _ancestors(node)):
             continue
         taken.add(id(node))
@@ -919,10 +846,8 @@ def _detail_sections(heading: _Element) -> tuple[str | None, list[str], str]:
         if text:
             parts.append(("## " if node.tag != "p" and node.tag != "li" else "- " if node.tag == "li" else "") + text)
     flush_facts()
-    # Drop a heading left with nothing under it.
     parts = [part for index, part in enumerate(parts)
              if not (part.startswith("## ") and (index + 1 == len(parts) or parts[index + 1].startswith("## ")))]
-    # Keep bullets of one list together; separate every other block.
     joined = ""
     for index, part in enumerate(parts):
         if index:
@@ -960,8 +885,6 @@ def _heading_jobs(nodes: list[_Element], page_url: str) -> list[dict]:
             continue
         if active and _STOP_SECTION.match(title):
             stopped = True
-        # Where a section ends is main's decision; whether a heading is emitted is the stricter
-        # one ("Praktikum" between two roles is skipped without ending the section).
         section_role = _main_candidate_title(title)
         role_title = _candidate_title(title)
         if active and found_in_section and int(heading.tag[1]) <= section_level and not section_role:
@@ -994,7 +917,6 @@ _NOT_POSTING_HOSTS = re.compile(r"(?:^|\.)(?:facebook|instagram|linkedin|xing|tw
 
 
 _TEXT_CAP = 2200
-# Stands for every text longer than _TEXT_CAP: one shared string, not a copy per element.
 _OVER_CAP = "\u2026" * (_TEXT_CAP + 1)
 
 
@@ -1003,13 +925,6 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
     texts: dict[int, str] = {}
 
     def text_of(node: _Element) -> str:
-        # Bottom-up once: _Element.text() recomputes its subtree on every call.
-        # Every reader below wants short text (a title up to 400 characters, a
-        # card up to 2200) or only that it is longer, so an element's text is
-        # exact up to _TEXT_CAP and the shared _OVER_CAP beyond (an ancestor of
-        # a long text is long too). Whole-subtree copies grow with depth x page
-        # size: gigabytes for broken markup nested hundreds deep, ~100 MB for
-        # a large well-formed page.
         if id(node) not in texts:
             if node.hidden or node.tag in _FORM_CONTROLS:
                 texts[id(node)] = ""
@@ -1020,19 +935,12 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
         return texts[id(node)]
 
     page = _destination_key(page_url)
-    # Rows other strategies read without a URL of their own (a heading on this page,
-    # a structured row falling back to the page) can match any link.
     unlocated = lambda job: ("#role-" in (job.get("url") or "") or _destination_key(job.get("url") or page_url) == page or
                              bool((job.get("raw_metadata") or {}).get("microdata_page_fallback")))
-    # By link key, so a row main read for "/jobs/list#/jobs/12" keeps standing for that route.
     seen_urls = {_link_key(job.get("url") or "") for job in existing if not unlocated(job)}
     seen_titles = {_norm_title(job.get("title") or "") for job in existing if unlocated(job)}
-    # Titles already read, indexed by word and spelling, and partitioned by destination:
-    # a linked title is only compared with rows for its own destination or rows read
-    # without one, so a list of 1,600 postings (or 40 "Rettungssanitäter" in 40 towns)
-    # stays near-linear.
     taken: list[tuple[frozenset[str], str]] = []
-    synthetic: set[int] = set()  # taken indexes of existing heading rows with no URL of their own
+    synthetic: set[int] = set()
     by_word: dict[str, list[int]] = {}
     by_squash: dict[str, list[int]] = {}
     unlinked_words: dict[str, list[int]] = {}
@@ -1058,11 +966,6 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
             synthetic.add(index)
 
     def repeats(title: str, target: str | None) -> list[int]:
-        """Rows this title repeats (same role; for a link, same destination or no URL).
-
-        A linked title is compared strictly with rows read without a URL: "Senior
-        Cloud Engineer" on its own link does not repeat a bare "Cloud Engineer".
-        """
         core, squash = _title_core(title), _title_squash(title)
         if target:
             spelled = set(unlinked_squash.get(squash, ())) if squash else set()
@@ -1074,8 +977,6 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
         def same(index: int) -> bool:
             other, url = taken[index]
             if bool(target) != (url != "*"):
-                # A linked and an unlinked title are one posting only when they name the same role
-                # exactly; "Cloud Engineer" and "Senior Cloud Engineer" are two postings.
                 return bool(core and other) and core == other
             return index in spelled or _same_role(core, other)
 
@@ -1083,13 +984,12 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
 
     for job in existing:
         remember(job.get("title") or "", "*" if unlocated(job) else _link_key(job.get("url") or ""), job)
-    replaced: set[int] = set()  # heading rows already standing for one link; no longer compared
+    replaced: set[int] = set()
     candidates: list[tuple] = []
     jobs: list[dict] = []
     text_of(root)
 
     def title_line(node: _Element) -> str | None:
-        """The marked title among an element's lines ("… (m/w/d)" plus the line before a lone marker)."""
         text = texts.get(id(node), "")
         if not text or len(text) > 400 or not _TITLE_MARKER.search(text):
             return None
@@ -1114,8 +1014,6 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
         return bool(re.fullmatch(r"h[1-6]", node.tag) or "title" in marker or "titel" in marker)
 
     headings = {leaf for leaf in leaves if heading_like(nodes_by_id[leaf])}
-    # The page's own title: the title inside its first marked <h1> (even when wrapped,
-    # "<h1><span>…</span></h1>"), or its first marked heading when it has no <h1>.
     marked_h1 = next((node for node in root.walk() if node.tag == "h1" and id(node) in titled), None)
     if marked_h1 is not None:
         main_heading = next((node for node in marked_h1.walk() if id(node) in leaves), marked_h1)
@@ -1128,7 +1026,6 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
         return node.tag == "a" or any(parent.tag == "a" for parent in list(_ancestors(node))[:4])
 
     def tag_like(index: int) -> bool:
-        """A marked line the page styles as a tag ("<span class=tag>Gastronomie (m/w/d)</span>")."""
         node = nodes_by_id[index]
         if index in headings or in_link(node):
             return False
@@ -1137,12 +1034,6 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
                               r"(?:$|[\s_-])", marker, re.I))
 
     def own_card(node: _Element, title: str):
-        """The nearest container describing this posting and no other (cached text, bounded walk).
-
-        It stops below any container holding another posting's title, so a heading
-        never borrows a neighbouring card's link. A line styled as a tag inside a
-        card whose single link it shares with the card's heading yields ``tag``.
-        """
         card = None
         for parent in list(_ancestors(node))[:8]:
             text = texts.get(id(parent), "")
@@ -1168,7 +1059,6 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
             continue
         title = re.sub(r"\s+(?:mehr erfahren|details|zur stelle|jetzt bewerben|weiterlesen|→|»)$", "", title, flags=re.I)
         title = re.sub(r"^(?:wanted|neu|new|top|stellenangebot|stellenanzeige|job)\s*[:!]\s*", "", title, flags=re.I)
-        # A slogan after the role: "Fliesenleger (m/w/d) – Du rockst Baustellen wie ein Profi!"
         title = re.split(r"\s+[–—-]\s+(?=(?:du|sie|wir|dein|deine|ihr|ihre)\b)", title, maxsplit=1, flags=re.I)[0]
         title = title.strip(" ·|–—-:.")
         if not _marked_title(title):
@@ -1182,14 +1072,12 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
                 not any(parent is node for parent in _ancestors(element)) and
                 not any(parent is element for parent in _ancestors(node))
                 for element in card.walk()):
-            # Another (unmarked) heading in the container: a neighbouring card, not this one's.
             card = None
-        # Only the posting's own elements: page sections carry classes like "section-template--…".
         own = [node]
         stop = card if card is not None else (anchor if anchor is not node else None)
         for depth, parent in enumerate(_ancestors(node)):
             if stop is None and depth >= 2:
-                break  # without a card, the title's own wrapper ("<div data-status=closed>")
+                break
             own.append(parent)
             if parent is stop:
                 break
@@ -1206,50 +1094,34 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
                 (urlsplit(href).netloc, urlsplit(href).path.rstrip("/")) ==
                 (urlsplit(page_url).netloc, urlsplit(page_url).path.rstrip("/")) or
                 all(_FILTER_QUERY.match(name) for name, _ in parse_qsl(query, keep_blank_values=True))):
-            # A list with another filter ("Prophylaxe (w/m/d)" → ?jobType=13, "?ref=lager") is
-            # navigation; ?jobId=123 names a posting.
             continue
         target = _link_key(href) if href else None
         if target and (_NOT_POSTING_HOSTS.search(urlsplit(href).hostname or "") or target == page):
             href = target = None
         if vacancy_page and node is main_heading:
-            # /careers?jobId=123 is this vacancy's own page: its title is saved under the page
-            # URL, never under a nearby "Apply" link.
             href, target = page_url, _link_key(page_url)
         if (detail_page or not _STRONG_MARKER.search(title)) and not target:
-            # On a posting's own page, unlinked mentions repeat its title in prose or requirements;
-            # an unlinked "Kolleg*in" form is too often a benefit or a sentence.
             continue
         rank = 2 if heading_like(node) else 1
         candidates.append((node, title, target, card, rank, href))
 
-    # One link, one posting: a card's category tag ("Prophylaxe (w/m/d)") yields to its title.
     best: dict[str, tuple] = {}
     for candidate in candidates:
         target = candidate[2]
         if target and (target not in best or (candidate[4], len(candidate[1])) > (best[target][4], len(best[target][1]))):
             best[target] = candidate
-    # Linked titles first: a bare heading repeating one ("Laminierer (m/w/d)" over two
-    # linked "Laminierer" cards) yields to the postings that have their own destination.
     ordered = sorted(enumerate(candidates), key=lambda item: item[1][2] is None)
     placed: list[tuple[int, dict]] = []
     for order, (node, title, target, card, _, href) in ordered:
         if target and best[target][0] is not node:
             continue
-        # The job keeps the link as written; ``target`` is only its identity.
         url = href or page_url + "#role-" + re.sub(r"[^a-z0-9]+", "-", title.casefold()).strip("-")[:70]
         key = _norm_title(title)
-        # Two links to /vacancy?id=123 and ?id=124 are two postings even with one title.
         if (target and target in seen_urls and not (vacancy_page and node is main_heading and target == page)) or (
                 not target and key in seen_titles):
             continue
-        # A second heading for a posting already read (its card title, a subtitle, a repeat,
-        # or a row read without its own URL, like a structured row falling back to the page).
         matches = repeats(title, target)
         if matches and target and all(index in synthetic for index in matches):
-            # A heading row another strategy already read is this posting: it keeps its id
-            # (and its Journey history). It stands for one link only, so a second identical
-            # title linking elsewhere (?id=123, ?id=124) is a distinct posting.
             replaced.add(matches[0])
             continue
         if matches:
@@ -1258,7 +1130,6 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
         remember(title, target or "*")
         if target:
             seen_urls.add(target)
-        # The title may share a line with its facts ("Laminierer (m/w/d) Bonn"): keep the rest.
         card_lines = [rest for line in (_lines(card) if card is not None else [])
                       if (rest := line.replace(title, " ").strip(" ·|,–—-"))]
         labeled_place, card_place, card_employment = _read_facts(card_lines, unlabeled_lines=8)
@@ -1268,8 +1139,6 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
                    employment_type=_title_employment(title) or card_employment, infer_employment=False,
                    application_email=_application_email(context))
         if target:
-            # The destination names the posting, including identity-bearing query parameters
-            # and hash routes ("#/jobs/12").
             job["id"] = hashlib.sha1(target.encode()).hexdigest()[:20]
         placed.append((order, job))
     jobs = [job for _, job in sorted(placed, key=lambda item: item[0])]
@@ -1281,7 +1150,6 @@ _DETAIL_METHODS = frozenset({"html_job_detail", "softgarden_job_detail"})
 
 
 def _posting_alias(job: dict) -> tuple[str, ...] | None:
-    """Same page and title: a structured row and the page's own HTML reading."""
     try:
         parts = urlsplit(job.get("url") or "")
     except ValueError:
@@ -1295,16 +1163,12 @@ def _posting_alias(job: dict) -> tuple[str, ...] | None:
 def _merge(jobs: list[dict]) -> list[dict]:
     merged: dict[str, dict] = {}
     keys_by_id: dict[str, tuple] = {}
-    # One alias per side, so two structured postings (or two detail readings)
-    # that happen to share a page and title are never collapsed together.
     structured_keys: dict[tuple, tuple] = {}
     detail_keys: dict[tuple, tuple] = {}
     for job in jobs:
         key = html_job_key(job)
         method = (job.get("raw_metadata") or {}).get("extraction_method")
         alias = _posting_alias(job)
-        # The feed worker upserts by id, so two rows with one id would let the
-        # later (often poorer) row overwrite the first. Treat them as one posting.
         if key not in merged and str(job.get("id") or "") in keys_by_id:
             key = keys_by_id[str(job["id"])]
         elif key not in merged and alias and method in _DETAIL_METHODS and alias in structured_keys:
@@ -1324,8 +1188,6 @@ def _merge(jobs: list[dict]) -> list[dict]:
         old_method = (existing.get("raw_metadata") or {}).get("extraction_method")
         new_method = (job.get("raw_metadata") or {}).get("extraction_method")
         if new_method in _STRUCTURED_METHODS and old_method in _DETAIL_METHODS:
-            # Structured data carries the source's own id and address fields.
-            # The employer's own description beats a scrape that includes page chrome.
             for field in ("id", "locations", "location", "description"):
                 if job.get(field):
                     existing[field] = job[field]
@@ -1334,7 +1196,6 @@ def _merge(jobs: list[dict]) -> list[dict]:
         elif new_method in _DETAIL_METHODS and old_method in _STRUCTURED_METHODS:
             existing["raw_metadata"] = {**(job.get("raw_metadata") or {}),
                                         **(existing.get("raw_metadata") or {})}
-            # The record's "FULL_TIME" states hours; a title's "Ausbildung" states the format.
             if (job.get("employment_type") in _TRAINING_FORMATS and
                     existing.get("employment_type") not in _TRAINING_FORMATS):
                 existing["employment_type"] = job["employment_type"]
@@ -1353,7 +1214,6 @@ def _merge(jobs: list[dict]) -> list[dict]:
                 existing[field] = {**existing.get(field, {}), **value}
             elif not existing.get(field) or field == "description":
                 existing[field] = value
-        # Prefer a true job detail route over a synthetic heading fragment.
         if new_method == "html_job_detail" and old_method != "html_job_detail":
             existing["url"] = job["url"]
         if old_method in _STRUCTURED_METHODS:
@@ -1362,11 +1222,6 @@ def _merge(jobs: list[dict]) -> list[dict]:
 
 
 def _phenom_public_jobs(nodes: list[_Element], page_url: str) -> tuple[list[dict], bool]:
-    """Read literal public Phenom DDOs, without running JS or following apply APIs.
-
-    Only the captured search/detail contracts are recognized. Search selections
-    and single detail pages never establish a complete inventory.
-    """
     scripts = ["".join(child for child in node.children if isinstance(child, str))
                for node in nodes if node.tag == "script" and
                node.attrs.get("type", "").lower() in {"", "text/javascript", "application/javascript"}]
@@ -1431,7 +1286,6 @@ def _phenom_public_jobs(nodes: list[_Element], page_url: str) -> tuple[list[dict
         job['id'] = job_id
         job.setdefault('raw_metadata', {})['extraction_method'] = 'phenom_public_job'
         job['raw_metadata']['posting_identity'] = job_id
-        # Machine-generated skills/teasers do not establish mandatory requirements.
         job['raw_metadata']['description_scope'] = 'job_detail' if isinstance(structure, dict) else 'teaser'
         jobs.append(job)
         seen.add(job_id)
@@ -1439,7 +1293,6 @@ def _phenom_public_jobs(nodes: list[_Element], page_url: str) -> tuple[list[dict
 
 
 def _microdata_jobs(nodes, page_url):
-    """Read scoped Schema.org microdata without mixing adjacent organizations."""
     def properties(scope):
         result = {}
         def visit(node):
@@ -1487,7 +1340,6 @@ def _microdata_jobs(nodes, page_url):
                     posting['datePosted'] = datetime.strptime(posted, '%a %b %d %H:%M:%S %Z %Y').date().isoformat()
                 except ValueError:
                     posting.pop('datePosted', None)
-        # Some public SuccessFactors pages put the full address in streetAddress.
         places = posting.get('jobLocation')
         for place in places if isinstance(places, list) else [places]:
             address = place.get('address') if isinstance(place, dict) else None
@@ -1496,7 +1348,6 @@ def _microdata_jobs(nodes, page_url):
                 if match:
                     address.update(addressLocality=match[1].strip(), addressCountry=match[2], postalCode=match[3])
                     continue
-                # "Regensburg, DE" without a postal code: accept it when it names a real place.
                 street = str(address.get('streetAddress', ''))
                 found = parse_places(street)
                 if len(found) == 1 and not re.search(r'\d', street):
@@ -1512,9 +1363,6 @@ def _microdata_jobs(nodes, page_url):
     return jobs, bool(scopes)
 
 
-
-
-# Explicit page wording needs no particular URL: "Weiter zu Seite 2", "Nächste Seite", "Go to page 3".
 _PAGE_WORDING = re.compile(
     r"^(?:[‹«<←]\s*)?(?:weiter|vor|nächste|next|go)\b[\w ]{0,12}?\b(?:seite|page)\b|^(?:seite|page)\s+\d+\s*[›»>→]", re.I)
 _MORE_POSTINGS = re.compile(
@@ -1523,14 +1371,10 @@ _MORE_POSTINGS = re.compile(
 
 
 def _next_page_link(node: _Element) -> bool:
-    """A link to more of this list. main's rule ("Next", "Weiter", "Nächste", "Ältere", rel=next)
-    plus explicit page wording ("Weiter zu Seite 2", "Next 20 vacancies") and a rel token
-    ("nofollow next"): a page main reads as partial is never read as complete."""
     if "next" in node.attrs.get("rel", "").casefold().split():
         return True
     if node.tag != "a":
         return False
-    # Every rule below matches within the first ~60 characters.
     text = node.text(limit=200)
     if re.search(r"^(?:next|weiter|nächste|ältere)", text, re.I):
         return True
@@ -1539,7 +1383,6 @@ def _next_page_link(node: _Element) -> bool:
 
 
 def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
-    """Extract high-confidence vacancy data and separately retain role-list hints."""
     if _ARTICLE_ROUTE.search(urlsplit(page_url).path):
         return {"jobs": [], "role_candidates": [], "complete": True,
                 "page_title": "", "has_open_vacancy_signal": False}
@@ -1562,12 +1405,12 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
     try:
         phenom_jobs, phenom_partial = _phenom_public_jobs(nodes, page_url)
         jobs.extend(phenom_jobs)
-    except Exception as error:  # noqa: BLE001 - one broken strategy must not lose the others
+    except Exception as error:
         failures.append("phenom: " + type(error).__name__)
     try:
         microdata_jobs, microdata_partial = _microdata_jobs(nodes, page_url)
         jobs.extend(microdata_jobs)
-    except Exception as error:  # noqa: BLE001 - one broken strategy must not lose the others
+    except Exception as error:
         failures.append("microdata: " + type(error).__name__)
 
     try:
@@ -1603,7 +1446,6 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
                             if absolute:
                                 role_candidates.append({"title": name, "url": absolute,
                                                         "method": "schema_org_itemlist", "confidence": "unconfirmed_role"})
-                # Common framework payloads often expose an array named jobs/openings.
                 for key in ("jobs", "openings", "vacancies", "positions", "jobOffers"):
                     rows = item.get(key)
                     if not isinstance(rows, list):
@@ -1619,14 +1461,14 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
                         if absolute and _same_origin(absolute, page_url):
                             role_candidates.append({"title": role_title, "url": absolute,
                                                     "method": "embedded_json", "confidence": "unconfirmed_role"})
-    except Exception as error:  # noqa: BLE001 - one broken strategy must not lose the others
+    except Exception as error:
         failures.append("embedded_json: " + type(error).__name__)
 
     try:
         structured_jobs, structured_candidates = _structured_job_cards(nodes, page_url)
         jobs.extend(structured_jobs)
         role_candidates.extend(structured_candidates)
-    except Exception as error:  # noqa: BLE001 - one broken strategy must not lose the others
+    except Exception as error:
         failures.append("job_cards: " + type(error).__name__)
 
     try:
@@ -1637,9 +1479,6 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
                 continue
             path = urlsplit(target).path
             softgarden_id = _softgarden_job_id(target)
-            # Numeric `/job/<id>/<slug>` routes are a Softgarden contract. Other
-            # sites use them for unrelated pages, so only accept those routes on a
-            # recognized Softgarden tenant.
             softgarden_only_route = bool(re.match(r'^/job/[^/]+/[^/]+/?$', path, re.I))
             if softgarden_only_route and not softgarden_id:
                 continue
@@ -1649,8 +1488,6 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
             valid_vendor_title = (softgarden_id and title_text and len(title_text) <= 150 and
                                   title_text.casefold() not in _GENERIC_HEADINGS and
                                   not _INITIATIVE_APPLICATION.search(title_text) and not _TALENT_POOL.search(title_text))
-            # main's checks, in main's order (its card lookup can fail and mark the scan partial);
-            # never-a-posting titles are dropped only afterwards.
             if not _main_candidate_title(title_text) and not valid_vendor_title:
                 continue
             card = _card(anchor, title_text)
@@ -1674,14 +1511,12 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
             if softgarden_id:
                 job['id'] = softgarden_id
             jobs.append(job)
-    except Exception as error:  # noqa: BLE001 - one broken strategy must not lose the others
+    except Exception as error:
         failures.append("job_links: " + type(error).__name__)
 
     try:
         path = urlsplit(page_url).path
         softgarden_id = _softgarden_job_id(page_url)
-        # Structured data for this very page is the employer's own record; the
-        # heading/paragraph reading below would only duplicate it, less precisely.
         page_key = (urlsplit(page_url).hostname or "").casefold(), urlsplit(page_url).path.rstrip("/").casefold()
         structured_page = any(
             (job.get("raw_metadata") or {}).get("extraction_method") in _STRUCTURED_METHODS and
@@ -1690,8 +1525,6 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
              urlsplit(job.get("url") or "").path.rstrip("/").casefold()) == page_key
             for job in jobs)
         if structured_page:
-            # The employer's record is kept as is; the page only fills what it left out
-            # (many JSON-LD postings omit employmentType or name only the company seat).
             h1_nodes = [node for node in nodes if node.tag == "h1" and node.text()]
             body = next((node for node in nodes if node.tag == "body"), parser.root)
             if len(h1_nodes) == 1:
@@ -1701,16 +1534,11 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
                              if (job.get("raw_metadata") or {}).get("extraction_method") in _STRUCTURED_METHODS and
                              ((urlsplit(job.get("url") or "").hostname or "").casefold(),
                               urlsplit(job.get("url") or "").path.rstrip("/").casefold()) == page_key]
-                # This page's facts describe this page's posting: on /careers?jobId=123 they
-                # must not fill the row for ?jobId=124.
                 exact = [job for job in same_page if _destination_key(job.get("url") or "") == _destination_key(page_url)]
-                # A page naming its vacancy in the query (?jobId=123) fills only that exact row.
                 names_vacancy = bool(_POSTING_QUERY.search(urlsplit(page_url).query))
                 for job in exact or (same_page if len(same_page) == 1 and not names_vacancy else []):
                     titled = _title_employment(job.get("title") or "")
                     employment = titled or fact_employment
-                    # "FULL_TIME" in the record states hours; "Ausbildung" in the title states
-                    # the format, which is what a job seeker filters on.
                     if employment and (not job.get("employment_type") or
                                        titled in _TRAINING_FORMATS and job["employment_type"] not in _TRAINING_FORMATS):
                         job["employment_type"] = employment
@@ -1736,9 +1564,7 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
                 detail_description, detail_facts, contact_text = _detail_sections(h1_node)
                 detail_description = detail_description or ""
                 detail_context = re.sub(r"^(?:## |- )", "", detail_description, flags=re.M)
-                # The page's own title names its posting, like a link to it ("Project Engineer 37").
                 role_title = _candidate_title(h1)
-                # main confirmed on all text after the title, contact block included.
                 confirmed = (role_title and (apply or vacancy_marker or len(detail_context + contact_text) >= 30))
                 if confirmed and not _INITIATIVE_APPLICATION.search(h1) and not _TALENT_POOL.search(h1):
                     body = next((node for node in nodes if node.tag == "body"), parser.root)
@@ -1749,9 +1575,6 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
                     detail_location = (labeled_place or titled_place or summary_place or
                                        _place_label(_leading_location(detail_context)) or
                                        (labeled[0] if len(labeled) == 1 else None))
-                    # A line that is nothing but an employment term ("Vollzeit oder Teilzeit")
-                    # is precise enough to read further down, e.g. an "at a glance" box.
-                    # Only hours, though: a lone "Ausbildung" further down is usually a menu link.
                     later_employment = next((kind for kind in map(_employment_fact, [
                         line for line in _lines(body, after=h1_node)[:120] if len(line) <= 80])
                         if kind and kind not in _TRAINING_FORMATS), None)
@@ -1768,7 +1591,7 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
                     if deadline:
                         job["raw_metadata"]["validThrough"] = deadline
                     jobs.append(job)
-    except Exception as error:  # noqa: BLE001 - one broken strategy must not lose the others
+    except Exception as error:
         failures.append("job_detail: " + type(error).__name__)
 
     try:
@@ -1782,8 +1605,6 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
             }
             jobs.extend(job for job in _heading_jobs(nodes, page_url)
                         if _role_title_key(job.get("title") or "") not in linked_role_titles)
-            # A small number of employers place one student/thesis opportunity outside
-            # an explicit "open positions" section. Require the role itself in a heading.
             for heading in nodes:
                 if heading.tag not in {"h2", "h3", "h4", "h5"}:
                     continue
@@ -1797,18 +1618,16 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
                 role_url = page_url + "#role-" + re.sub(r"[^a-z0-9]+", "-", role_title.casefold()).strip("-")[:70]
                 role_candidates.append({"title": role_title, "url": role_url,
                                         "method": "html_role_heading", "confidence": "unconfirmed_role"})
-    except Exception as error:  # noqa: BLE001 - one broken strategy must not lose the others
+    except Exception as error:
         failures.append("heading_jobs: " + type(error).__name__)
 
-    # A page whose query names one vacancy (/careers?jobId=123) is that vacancy's page:
-    # it cannot list all postings, so nothing is closed from it.
     vacancy_page = bool(_POSTING_QUERY.search(urlsplit(page_url).query))
     try:
         detail_page = any((job.get("raw_metadata") or {}).get("extraction_method") in _DETAIL_METHODS | _STRUCTURED_METHODS and
                           (job.get("url") or "").rstrip("/") == page_url.rstrip("/") for job in jobs)
         jobs.extend(_marked_title_jobs(parser.root, page_url, jobs, detail_page=detail_page or vacancy_page,
                                        vacancy_page=vacancy_page))
-    except Exception as error:  # noqa: BLE001 - one broken strategy must not lose the others
+    except Exception as error:
         failures.append("marked_titles: " + type(error).__name__)
 
     page_locations = _locations(visible_text)
@@ -1817,15 +1636,12 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
     if len(page_locations) == 1:
         page_vacancy = _destination_key(page_url) if _POSTING_QUERY.search(urlsplit(page_url).query) else None
         for job in main_reading(jobs):
-            # On /careers?jobId=123 the page's place belongs to that vacancy, not to ?jobId=124.
             if page_vacancy and _destination_key(job.get("url") or "") != page_vacancy:
                 continue
             if not job.get("locations"):
                 job["locations"] = page_locations
                 job["location"] = "; ".join(item["label"] for item in page_locations)
                 job.setdefault("raw_metadata", {})["location_evidence"] = "career_page_context"
-    # HTML that signals a next page cannot safely close jobs missing from this page
-    # (main's rule, plus rel tokens and explicit page wording; see _next_page_link).
     has_next = any(_next_page_link(node) for node in nodes)
     softgarden_partial = bool(re.fullmatch(r'[a-z0-9-]+\.softgarden\.(io|de)', urlsplit(page_url).hostname or '', re.I))
     return {"jobs": jobs, "role_candidates": role_candidates, "strategy_errors": failures,

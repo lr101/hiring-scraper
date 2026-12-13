@@ -9,7 +9,6 @@ COMPOSE = Path(__file__).resolve().parents[1] / "compose.yaml"
 
 class ModelServerCommandTests(unittest.TestCase):
     def test_llama_server_flags_and_values_are_separate_arguments(self):
-        # llama-server rejects "--flag=value" ("error: invalid argument: --host=0.0.0.0").
         services = yaml.safe_load(COMPOSE.read_text())["services"]
         for name in ("llm", "llm-reranker"):
             command = services[name]["command"]

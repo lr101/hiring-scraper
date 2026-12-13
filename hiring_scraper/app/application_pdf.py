@@ -1,16 +1,3 @@
-"""Render structured CV/letter documents to PDF with headless Chromium.
-
-The worker prints the built ``frontend/dist/print.html`` (the same React view the editor
-uses). The document JSON and optional portrait are injected with an init script; every
-request that is not a file inside the dist folder is aborted, so rendering never touches
-the network. The built page references absolute ``/assets/...`` paths and ES modules,
-which Chromium refuses over ``file://``; the dist folder is therefore served from a
-virtual origin through request routing instead of a file URL.
-
-One sandboxed browser per process runs on a dedicated asyncio thread. It prints one
-document at a time and relaunches after a crash. Document text is never
-logged.
-"""
 from __future__ import annotations
 
 import asyncio
@@ -50,13 +37,12 @@ MAX_PDF_PAGES = 12
 _MM_TO_PX = 96 / 25.4
 _PAGE_MM = {'a4': (210.0, 297.0), 'letter': (215.9, 279.4)}
 _MIN_FIRST_PAGE_FILL = 0.80
-_PAGE_MARGIN_MM = 16.0  # @page vertical margin in classic-serif-v1.css
-# Rendering returns callers to their worker threads before text extraction.
+_PAGE_MARGIN_MM = 16.0
 _PDFIUM_LOCK = threading.Lock()
 
 
 class RenderUnavailable(RuntimeError):
-    """Chromium or the built print entry is not available."""
+    pass
 
 
 class RenderFailed(RuntimeError):
@@ -85,22 +71,12 @@ AUTO_APPLY_STRICT_CHECKS = frozenset({
 
 
 def export_verified(checks: list[dict]) -> bool:
-    """Require readable text and applicant details.
-
-    Layout and pdfium checks are advisory: pdfium infers word gaps heuristically and
-    can join words on valid Chromium PDFs, so it must never block a download.
-    """
     required = {'text_extractable', 'glyphs', 'special_characters', 'name_present', 'contacts_present'}
     passed = {check['code'] for check in checks if check.get('status') == 'passed'}
     return required <= passed
 
 
 def auto_apply_pdf_issues(kind: str, pages: int | None, checks: list[dict] | None) -> list[str]:
-    """Return blocking PDF quality issues for autonomous sending (empty when safe to send).
-
-    Unlike manual downloads, auto-apply enforces page budgets, layout/pagination integrity,
-    and PDFium control-character checks whenever those checks are present on the render.
-    """
     check_list = list(checks or [])
     issues: list[str] = []
     label = 'CV' if kind == 'cv' else 'Cover letter'
@@ -124,7 +100,6 @@ def auto_apply_pdf_issues(kind: str, pages: int | None, checks: list[dict] | Non
 
 
 def auto_apply_verified(kind: str, pages: int | None, checks: list[dict] | None) -> bool:
-    """True when a rendered PDF meets the stricter quality bar required for autonomous sending."""
     return not auto_apply_pdf_issues(kind, pages, checks)
 
 
@@ -154,13 +129,10 @@ def _chromium_installed() -> bool:
 
 
 def available() -> bool:
-    """Chromium (Playwright) and the built ``print.html`` are present."""
     return (_dist() / 'print.html').is_file() and _chromium_installed()
 
 
 class _Renderer:
-    """Owns one asyncio loop thread and one lazily launched Chromium."""
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -197,7 +169,7 @@ class _Renderer:
                 return self._browser
             await self._close_browser()
             try:
-                from playwright.async_api import async_playwright
+                from playwright.async_api import Error as PlaywrightError, async_playwright
             except ImportError:
                 raise RenderUnavailable('Playwright is not installed.') from None
             try:
@@ -206,7 +178,7 @@ class _Renderer:
                     headless=True, chromium_sandbox=True,
                     args=['--disable-dev-shm-usage', '--no-first-run', '--disable-extensions'],
                 )
-            except Exception as error:  # noqa: BLE001 - missing executable or sandbox
+            except (PlaywrightError, OSError) as error:
                 await self._close_browser()
                 raise RenderUnavailable(f'Chromium could not start: {type(error).__name__}') from None
             return self._browser
@@ -217,12 +189,12 @@ class _Renderer:
         if browser is not None:
             try:
                 await browser.close()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         if pw is not None:
             try:
                 await pw.stop()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
     async def _render(self, payload: dict, page_format: str, timeout: float) -> tuple[bytes, dict]:
@@ -230,13 +202,14 @@ class _Renderer:
         async with self._semaphore:
             for attempt in (1, 2):
                 browser = await self._browser_instance()
+                from playwright.async_api import Error as PlaywrightError
                 try:
                     return await asyncio.wait_for(self._render_once(browser, payload, page_format), timeout)
                 except asyncio.TimeoutError:
                     raise RenderFailed('timeout', 'Rendering timed out.') from None
                 except RenderFailed:
                     raise
-                except Exception as error:  # noqa: BLE001 - crash or protocol error
+                except (PlaywrightError, OSError) as error:
                     if attempt == 1 and not browser.is_connected():
                         LOG.warning('PDF renderer browser crashed; relaunching')
                         continue
@@ -284,7 +257,6 @@ class _Renderer:
             height = await root.evaluate('(el) => el.scrollHeight')
             if height > printable_px * MAX_PDF_PAGES:
                 raise RenderFailed('document_too_large', 'The document exceeds the PDF page budget.')
-            # Include one sentinel page so a clipped PDF can never pass verification.
             pdf_options = {'prefer_css_page_size': True, 'print_background': True,
                            'page_ranges': f'1-{MAX_PDF_PAGES + 1}'}
             pdf = await page.pdf(**pdf_options)
@@ -312,7 +284,6 @@ class _Renderer:
                         else:
                             await page_root.evaluate("(el) => { el.classList.remove('doc-page--fill-first'); window.__RADIUS_SYNC_LAYOUT__?.(); }")
                 if height <= printable_px * limit and len(reader.pages) > limit:
-                    # Keeping entries together can add a page even when their total height fits.
                     await page_root.evaluate("(el) => { el.classList.add('doc-page--compact'); window.__RADIUS_SYNC_LAYOUT__?.(); }")
                     candidate = await page.pdf(**pdf_options)
                     if len(PdfReader(io.BytesIO(candidate)).pages) <= limit:
@@ -353,7 +324,7 @@ class _Renderer:
         finally:
             try:
                 await context.close()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
     def render(self, payload: dict, page_format: str, timeout: float) -> tuple[bytes, dict]:
@@ -371,7 +342,7 @@ class _Renderer:
             return
         try:
             asyncio.run_coroutine_threadsafe(self._close_browser(), loop).result(10)
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         loop.call_soon_threadsafe(loop.stop)
 
@@ -381,7 +352,6 @@ atexit.register(_RENDERER.shutdown)
 
 
 def _squash(text: str) -> str:
-    # Case-insensitive: the template uppercases names and headings with CSS.
     return ''.join(unicodedata.normalize('NFC', text).casefold().split())
 
 
@@ -409,7 +379,6 @@ def _reading_order_check(model: CvDocument | LetterDocument, text: str) -> dict:
 
 
 def _orphan_entry_breaks(model: CvDocument, page_texts: list[str]) -> list[str]:
-    """Find entries with orphaned headings/headers, dangling intro captions, or lone trailing bullets."""
     if len(page_texts) < 2:
         return []
     runs = [_squash(page) for page in page_texts]
@@ -439,8 +408,6 @@ def _orphan_entry_breaks(model: CvDocument, page_texts: list[str]) -> list[str]:
                     bullet_ends.append(cursor - 1)
             if first_unit is None or not (intro_ends or bullet_ends):
                 continue
-            # The company is the first header line. A generic import placeholder
-            # may render the title in its place.
             header = -1
             for value in (entry.locked.company, entry.locked.title):
                 if value.strip():
@@ -529,7 +496,6 @@ def _text_checks(
 
 
 def _page_fill_ratios(reader: Any) -> list[float]:
-    """Estimate vertical fill ratio (0.0–1.0) of each rendered PDF page's printable area."""
     margin_pt = _PAGE_MARGIN_MM * 72.0 / 25.4
     ratios: list[float] = []
     for page in reader.pages:
@@ -544,7 +510,7 @@ def _page_fill_ratios(reader: Any) -> list[float]:
 
         try:
             page.extract_text(visitor_text=visitor)
-        except Exception:  # noqa: BLE001 - defensive against PDF edge cases
+        except Exception:
             ratios.append(0.0)
             continue
         if not lowest_y:
@@ -558,7 +524,6 @@ def _page_fill_ratios(reader: Any) -> list[float]:
 def _extract_pdfium_text(pdf: bytes) -> str:
     import pypdfium2 as pdfium
 
-    # PDFium's native calls must not overlap, even for distinct documents.
     with _PDFIUM_LOCK, pdfium.PdfDocument(pdf) as doc:
         pages: list[str] = []
         for page in doc:
@@ -568,7 +533,6 @@ def _extract_pdfium_text(pdf: bytes) -> str:
 
 
 def _pdfium_merged_tokens(pypdf_text: str, pdfium_text: str) -> list[str]:
-    """Return tokens in pdfium_text that merge two or more adjacent tokens from pypdf_text."""
     py_tokens = unicodedata.normalize('NFC', pypdf_text).split()
     pf_tokens = unicodedata.normalize('NFC', pdfium_text).split()
     py_set = set(py_tokens)
@@ -633,7 +597,6 @@ def render_document(
     photo_png: bytes | None = None,
     timeout: float = 30,
 ) -> RenderResult:
-    """Render ``document`` to PDF and return pages, extracted text and verification checks."""
     if kind not in PAGE_LIMITS:
         raise RenderFailed('invalid_kind', 'Unknown document kind.')
     if not available():
@@ -679,7 +642,7 @@ def render_document(
         pdfium_text = _extract_pdfium_text(pdf)
     except RenderFailed:
         raise
-    except Exception:  # noqa: BLE001 - corrupt output
+    except Exception:
         raise RenderFailed('pdf_unreadable', 'The rendered PDF could not be read.') from None
     limit = PAGE_LIMITS[kind]
     exceeded = pages > limit

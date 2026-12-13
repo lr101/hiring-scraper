@@ -1,4 +1,3 @@
-"""Verify the production Chromium build runs with its sandbox at the app UID."""
 from __future__ import annotations
 
 import os
@@ -16,13 +15,12 @@ from playwright.sync_api import sync_playwright
 
 
 def user_namespace_error() -> int | None:
-    """Return the host's errno when this container cannot create a user namespace."""
     read_fd, write_fd = os.pipe()
     child_pid = os.fork()
     if child_pid == 0:
         os.close(read_fd)
         libc = ctypes.CDLL(None, use_errno=True)
-        result = libc.unshare(ctypes.c_int(0x10000000))  # CLONE_NEWUSER
+        result = libc.unshare(ctypes.c_int(0x10000000))
         error = ctypes.get_errno() if result != 0 else 0
         os.write(write_fd, str(error).encode("ascii"))
         os.close(write_fd)

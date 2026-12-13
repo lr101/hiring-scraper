@@ -259,7 +259,6 @@ function renderEntry(
   return (
     <article key={entry.id} className={entryClass} data-entry-id={entry.id}>
       {label && !genericEntryLabel.test(label) ? <p className="doc-cv-entry-label">{label}</p> : null}
-      {/* Role (or qualification) first in capitals with the location, then the employer (or school) with the dates. */}
       <div className="doc-cv-entry-header">
         <div className="doc-cv-entry-row">
           <span className="doc-cv-entry-primary">{renderPrintText(primaryLine)}</span>

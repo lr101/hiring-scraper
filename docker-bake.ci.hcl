@@ -1,5 +1,3 @@
-# Compose supplies the Dockerfiles. Fixed local tags let run.sh retag each
-# verified image into its isolated project without rebuilding it.
 group "default" {
   targets = ["quality", "app", "db"]
 }

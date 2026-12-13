@@ -1,4 +1,3 @@
-"""Closed postings remain searchable without appearing in the default feed."""
 import unittest
 from datetime import datetime, timedelta, timezone
 

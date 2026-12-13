@@ -1,4 +1,3 @@
-"""Find named local employers and conservative homepage evidence from public OSM data."""
 from __future__ import annotations
 
 import http.client
@@ -44,11 +43,11 @@ _HOMEPAGE_PACER = ORIGIN_PACER
 
 
 class LocationSearchCancelled(RuntimeError):
-    """The caller cancelled the scan or no longer owns its lease."""
+    pass
 
 
 class OverpassIncompleteError(RuntimeError):
-    """An otherwise successful response contains incomplete query results."""
+    pass
 
 
 def _validate_overpass_payload(payload):
@@ -62,14 +61,12 @@ def _validate_overpass_payload(payload):
 
 
 def is_retryable_overpass_error(error: Exception) -> bool:
-    """Return whether a failed Overpass request may succeed on a later attempt."""
     if isinstance(error, urllib.error.HTTPError):
         return error.code in OVERPASS_RETRYABLE_STATUSES
     return isinstance(error, (OverpassIncompleteError, urllib.error.URLError, OSError, http.client.HTTPException))
 
 
 def _wait_for_overpass_slot() -> None:
-    """Keep every Overpass attempt within the shared request pacing limit."""
     global _LAST_OVERPASS_REQUEST
     with _OVERPASS_LOCK:
         wait = OVERPASS_DELAY_SECONDS - (time.monotonic() - _LAST_OVERPASS_REQUEST)
@@ -159,7 +156,6 @@ def resolve_location_candidates(payload: dict, latitude: float, longitude: float
                                 radius_m: float | None, *, entities: dict | None = None,
                                 homepage_resolver: Callable | None = None,
                                 progress_callback: Callable[..., bool | None] | None = None) -> list[dict]:
-    """Parse an Overpass response and attach directly listed or verified Wikidata homepages."""
     _validate_overpass_payload(payload)
 
     candidates = []
@@ -169,7 +165,6 @@ def resolve_location_candidates(payload: dict, latitude: float, longitude: float
         row = _candidate(element, latitude, longitude, radius_m)
         if row:
             candidates.append(row)
-    # Overpass can return the same object through more than one matching tag.
     candidates = list({row["source_id"]: row for row in candidates}.values())
 
     if progress_callback:
@@ -180,7 +175,7 @@ def resolve_location_candidates(payload: dict, latitude: float, longitude: float
     if entities is None:
         try:
             entities = fetch_wikidata_entities(referenced_entity_ids(payload))
-        except Exception as error:  # Direct OSM website tags remain useful if Wikidata is unavailable.
+        except Exception as error:
             LOG.warning("could not look up linked public company homepages: %s", error)
             entities = {}
     suggestions = resolve_osm_websites(candidates, payload, entities or {})
@@ -201,7 +196,6 @@ def resolve_location_candidates(payload: dict, latitude: float, longitude: float
         homepage_resolver(candidates)
     for candidate in candidates:
         candidate.pop("website", None)
-        # National inventory resolves homepages in a separately paced worker.
         if homepage_resolver:
             candidate.pop("tags", None)
     if progress_callback:
@@ -254,7 +248,6 @@ def resolve_missing_company_websites(candidates: list[dict], *, progress_callbac
                                      max_companies: int | None = None,
                                      max_searches: int | None = None,
                                      max_requests: int | None = None) -> list[dict]:
-    """Resolve missing company homepages with bounded, isolated network work."""
     if not any(not row.get("website_url") for row in candidates):
         return candidates
     search = configured_website_search()
@@ -326,7 +319,6 @@ def _fetch_state_map(state, transport, progress_callback):
 def fetch_location_companies(latitude: float, longitude: float, radius_m: float,
                              *, state: str | None = None, opener=None,
                              progress_callback: Callable[..., bool | None] | None = None) -> list[dict]:
-    """Fetch a bounded, location-centered company set from Overpass and enrich homepages."""
     if progress_callback:
         callback = progress_callback
         def report_progress(message, **counts):
@@ -339,13 +331,9 @@ def fetch_location_companies(latitude: float, longitude: float, radius_m: float,
     transport = opener or urlopen
     payload = (_fetch_state_map(state, transport, progress_callback) if state else
                _fetch_overpass(build_osm_radius_query(latitude, longitude, radius_m), transport))
-    # A shared request cap covers homepage requests and redirects. No search credentials are
-    # required for email-domain verification; API lookup is enabled when configured.
     def enrich(candidates):
         if not any(not row.get("website_url") for row in candidates):
             return
-        # The nearest mapped city's name is a search-area hint, never a source tag
-        # or an acceptance criterion for a company whose address is missing.
         tagged = [row for row in candidates if isinstance((row.get('tags') or {}).get('addr:city'), str)
                   and row['tags']['addr:city'].strip()]
         nearest = min(tagged, key=lambda row: haversine_m(latitude, longitude,

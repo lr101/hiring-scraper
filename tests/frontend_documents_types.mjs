@@ -144,7 +144,6 @@ function makeSampleLetter() {
   }
 }
 
-// 1. Valid documents parse cleanly
 const parsedCv = parseCvDocument(makeSampleCv())
 assert.equal(parsedCv.format, 'radius-cv-v2')
 assert.equal(parsedCv.header.name, 'Alex Example')
@@ -174,7 +173,6 @@ assert.throws(() => parseLetterDocument(letterWithEmail), DocumentValidationErro
 assert.equal(parseApplicationDocument(makeSampleCv()).format, 'radius-cv-v2')
 assert.equal(parseApplicationDocument(makeSampleLetter()).format, 'radius-letter-v2')
 
-// Optional unit defaults populate cleanly
 const minimalCv = makeSampleCv()
 minimalCv.headline = { id: 'u-headline', text: 'Engineer', origin: 'user' }
 minimalCv.sections[1].entries[0].id = 'Work-Entry_01'
@@ -197,7 +195,6 @@ assert.equal(parsedMinimal.sections[1].entries[0].id, 'Work-Entry_01')
 assert.equal(parsedMinimal.sections[1].entries[0].locked.end, null)
 assert.equal(parsedMinimal.sections[1].entries[0].locked.current, true)
 
-// Boundary length: exactly 1200 chars is accepted; 1201 is rejected
 const exactLimitCv = makeSampleCv()
 exactLimitCv.headline.text = 'a'.repeat(MAX_UNIT_TEXT_LENGTH)
 assert.equal(parseCvDocument(exactLimitCv).headline.text.length, MAX_UNIT_TEXT_LENGTH)
@@ -206,7 +203,6 @@ const overLimitCv = makeSampleCv()
 overLimitCv.headline.text = 'a'.repeat(MAX_UNIT_TEXT_LENGTH + 1)
 assert.throws(() => parseCvDocument(overLimitCv), DocumentValidationError)
 
-// Section unit limit: 60 accepted, 61 rejected
 const sixtyUnitsCv = makeSampleCv()
 sixtyUnitsCv.sections[2].units = Array.from({ length: MAX_UNITS_PER_SECTION }, (_, idx) =>
   makeUnit(`u-max-${idx}`, `Skill ${idx}`),
@@ -219,7 +215,6 @@ sixtyOneUnitsCv.sections[2].units = Array.from({ length: MAX_UNITS_PER_SECTION +
 )
 assert.throws(() => parseCvDocument(sixtyOneUnitsCv), /maximum of 60 units/i)
 
-// 2. Reject malformed structures & extra fields
 assert.throws(() => parseCvDocument(null), DocumentValidationError)
 assert.throws(() => parseCvDocument([]), DocumentValidationError)
 assert.throws(() => parseApplicationDocument({ format: 'radius-cv-v1' }), DocumentValidationError)
@@ -265,7 +260,6 @@ const badLetterRole = makeSampleLetter()
 badLetterRole.paragraphs[0].role = 'greeting'
 assert.throws(() => parseLetterDocument(badLetterRole), /role/i)
 
-// 3. Finding validation
 const finding = parseFinding({
   id: 'f-1',
   document: 'cv',

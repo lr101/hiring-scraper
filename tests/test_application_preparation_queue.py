@@ -1,4 +1,3 @@
-"""Exercise the durable preparation lifecycle without calling the model."""
 import unittest
 from datetime import timedelta
 from unittest.mock import patch
@@ -15,7 +14,6 @@ class ApplicationPreparationQueueTests(unittest.TestCase):
         engine = pg.engine(self)
         self.addCleanup(engine.dispose)
         self.sessions = sessionmaker(engine, expire_on_commit=False)
-        # Queue rows reference a real profile (1) and job (2).
         with self.sessions.begin() as session:
             session.add(UserProfile(id=1, name='Queue'))
             feed = JobFeed(company=Company(source='test', source_id='queue', name='Employer'),

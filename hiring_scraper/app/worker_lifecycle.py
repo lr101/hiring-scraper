@@ -1,4 +1,3 @@
-"""Graceful stop signals and lease heartbeats shared by the background workers."""
 from __future__ import annotations
 
 import logging
@@ -13,10 +12,6 @@ from collections.abc import Callable
 LOG = logging.getLogger("hiring_scraper.worker_lifecycle")
 
 
-# After the first stop signal the worker gets this long to drain before the
-# process exits anyway. Every claim is lease-based, so abandoned work is
-# recovered when its lease expires; a crawl or a database call stuck behind a
-# slow disk must not hold up `docker stop` (compose stop_grace_period is 15 s).
 STOP_GRACE_SECONDS = max(1.0, float(os.getenv("WORKER_STOP_GRACE_SECONDS", "8")))
 
 
@@ -29,19 +24,6 @@ def _stderr(message: str) -> None:
 
 def install_stop_handlers(stop: threading.Event, *, name: str = "worker",
                           grace_seconds: float | None = None) -> bool:
-    """Turn the first SIGTERM/SIGINT into ``stop.set()`` so the loop drains.
-
-    The worker finishes its current unit of work (and its transaction) if it
-    can do so within ``grace_seconds`` (WORKER_STOP_GRACE_SECONDS); after that
-    the process exits regardless. A second signal exits immediately. Signal
-    handlers can only be installed from the main thread; elsewhere this is a
-    no-op and returns False. ``grace_seconds=0`` disables the deadline.
-
-    The handler itself only writes one byte to a pipe. A watchdog thread
-    started here does everything that takes a lock (``stop.set()``, logging)
-    and owns the deadline: the signal can arrive while the main thread holds
-    the event's or a log handler's lock, and the deadline must still fire.
-    """
     grace = STOP_GRACE_SECONDS if grace_seconds is None else grace_seconds
     if threading.current_thread() is not threading.main_thread():
         return False
@@ -55,19 +37,16 @@ def install_stop_handlers(stop: threading.Event, *, name: str = "worker",
 
     def watchdog() -> None:
         signum = os.read(read_fd, 1)[0]
-        # stop.set() and logging can block on a lock the interrupted thread
-        # holds; the deadline below must not wait for them.
         threading.Thread(target=request_stop, args=(signum,), name=f"{name}-stop", daemon=True).start()
         if grace <= 0:
             return
         time.sleep(grace)
-        # No logging here: a thread stuck inside a log handler holds its lock.
         _stderr(f"{name} did not stop within {grace:.0f}s; exiting and leaving leased work to expire\n")
         os._exit(0)
 
     threading.Thread(target=watchdog, name=f"{name}-stop-deadline", daemon=True).start()
 
-    def handle(signum, frame):  # noqa: ARG001 - signal handler signature
+    def handle(signum, frame):  # noqa: ARG001
         if signalled:
             _stderr(f"{name} received a second stop signal; exiting now\n")
             if signum == signal.SIGINT:
@@ -82,14 +61,6 @@ def install_stop_handlers(stop: threading.Event, *, name: str = "worker",
 
 
 class LeaseHeartbeat:
-    """Renew a database lease from a daemon thread while long work runs.
-
-    ``renew`` returns False once the lease is no longer ours (stopping the
-    heartbeat); exceptions are logged and retried on the next beat, because a
-    transient database error must not abort a healthy crawl. Use as a context
-    manager so the thread always stops in ``finally``.
-    """
-
     def __init__(self, renew: Callable[[], bool | None], interval_seconds: float, *, name: str = "lease") -> None:
         self.renew = renew
         self.interval = max(0.01, float(interval_seconds))
@@ -103,7 +74,7 @@ class LeaseHeartbeat:
         while not self._stop.wait(self.interval):
             try:
                 kept = self.renew()
-            except Exception:  # noqa: BLE001 - keep crawling; the next beat retries
+            except Exception:
                 LOG.warning("%s heartbeat failed; retrying on the next beat", self.name, exc_info=True)
                 continue
             self.beats += 1
@@ -131,14 +102,6 @@ class LeaseHeartbeat:
 
 
 class Backoff:
-    """Poll delay that grows while there is no work or the database is unavailable.
-
-    ``idle()`` stretches the idle poll from ``base`` towards ``idle_max`` so a
-    quiet worker stops hammering claim queries; ``failure()`` grows faster and
-    further (database restart, crash recovery, ``57P03``) with jitter so seven
-    workers do not reconnect in lockstep. ``reset()`` after real work.
-    """
-
     def __init__(self, base: float, *, idle_max: float, failure_max: float = 120.0) -> None:
         self.base = max(0.01, float(base))
         self.idle_max = max(self.base, float(idle_max))
@@ -150,8 +113,6 @@ class Backoff:
         self.idle_streak = 0
         self.failure_streak = 0
 
-    # Streaks stop counting long after every delay has reached its cap, so a
-    # worker idle for days never raises 1.5 ** n past float range.
     _STREAK_CAP = 64
 
     def idle(self) -> float:

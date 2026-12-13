@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Build and test real images; dispose only this invocation's Compose resources.
 set -euo pipefail
 repo_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$repo_dir"
@@ -19,8 +18,6 @@ results_dir="$repo_dir/.ci-results"
 mkdir -p "$results_dir"
 env_file="$private_dir/ci.env"
 HIRING_DOTENV_FILE="$env_file"
-# Explicit environment overrides prevent a developer's credentials/images from
-# winning Compose interpolation over this invocation's private generated values.
 export POSTGRES_PASSWORD HIRING_DB_PASSWORD HIRING_APP_IMAGE HIRING_DB_IMAGE HIRING_QUALITY_IMAGE HIRING_DOTENV_FILE
 export APP_BIND APP_PORT
 POSTGRES_PASSWORD=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
@@ -71,14 +68,12 @@ trap 'exit 143' TERM
 
 "${compose[@]}" config --quiet
 if [[ "${HIRING_CI_PREBUILT:-0}" == "1" ]]; then
-    # Missing images fail here; never silently build a different image for smoke.
     docker tag hiring-scraper-checks:ci "$HIRING_QUALITY_IMAGE"
     docker tag hiring-scraper:ci "$HIRING_APP_IMAGE"
     docker tag hiring-scraper-postgis-pgvector:ci "$HIRING_DB_IMAGE"
 else
     "${compose[@]}" build --pull quality app db 2>&1 | tee "$results_dir/$project-build.log"
 fi
-# Quality checks include every PostgreSQL test, against the database image built above.
 "${compose[@]}" up --detach --wait --wait-timeout "$wait_timeout" db
 "${compose[@]}" run --rm --no-deps quality 2>&1 | tee "$results_dir/$project-checks.log"
 if [[ "${HIRING_CI_LOAD_CHROMIUM_PROFILE:-}" == "1" ]]; then
@@ -91,7 +86,6 @@ printf '%s\n' 'Running Chromium sandbox smoke check'
 timeout 90s "${compose[@]}" run --rm --no-deps browser-sandbox-smoke 2>&1 | tee "$results_dir/$project-browser-sandbox.log"
 printf '%s\n' 'Checking native Codex private-volume restart without a login or network'
 timeout 60s "${compose[@]}" run --rm --no-deps codex-state-smoke 2>&1 | tee "$results_dir/$project-codex-state.log"
-# The CI override disables live crawl workers while keeping the production app image.
 printf '%s\n' 'Starting app and waiting for health check'
 "${compose[@]}" up --detach --wait --wait-timeout "$wait_timeout" app
 "${compose[@]}" run --rm --no-deps smoke 2>&1 | tee "$results_dir/$project-smoke.log"

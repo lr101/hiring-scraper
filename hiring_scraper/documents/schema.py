@@ -1,8 +1,3 @@
-"""Strict Pydantic v2 document contract for structured CVs, letters and findings.
-
-Pure, database-free schema shared with the frontend document renderer and editor.
-All text fields hold plain Unicode without markup or LaTeX.
-"""
 from __future__ import annotations
 
 import re
@@ -334,7 +329,6 @@ DocumentT = TypeVar('DocumentT', CvDocument, LetterDocument)
 
 
 def walk_units(doc: CvDocument | LetterDocument) -> Iterator[Unit]:
-    """Yield every Unit in reading order."""
     if isinstance(doc, CvDocument):
         yield doc.headline
         for section in doc.sections:
@@ -350,7 +344,6 @@ def walk_units(doc: CvDocument | LetterDocument) -> Iterator[Unit]:
 
 
 def unit_by_id(doc: CvDocument | LetterDocument, unit_id: str) -> Unit | None:
-    """Return the Unit with ``unit_id``, or ``None`` if absent."""
     for unit in walk_units(doc):
         if unit.id == unit_id:
             return unit
@@ -391,10 +384,6 @@ def apply_patch(
     sources: list[str] | None = None,
     hidden: bool | None = None,
 ) -> DocumentT:
-    """Return a new validated document with ``unit_id`` updated.
-
-    Raises ``KeyError`` if ``unit_id`` is not found in ``doc``.
-    """
     found = False
 
     def replace(unit: Unit) -> Unit:

@@ -1,8 +1,3 @@
-"""Career-fact projection of a saved profile for evidence matching.
-
-Only work history, saved work evidence, education, skills and roles are used. Contact details,
-drafting preferences and application history never reach the matcher.
-"""
 from __future__ import annotations
 
 
@@ -30,7 +25,6 @@ def profile_sources(profile: dict) -> tuple[tuple[str, str], ...]:
             sources.append((f'experience[{index}]', f'{title}: {text}' if title else text))
     if _text(profile.get('summary')):
         sources.append(('summary', _text(profile.get('summary'))))
-    # Work evidence the user saved on the Profile page (quotes of what they actually did).
     for index, entry in enumerate((profile.get('duty_evidence') or [])[:20]):
         quote = _text(entry.get('quote')) if isinstance(entry, dict) else ''
         if quote:
@@ -59,7 +53,6 @@ def profile_sources(profile: dict) -> tuple[tuple[str, str], ...]:
 
 
 def profile_roles(profile: dict) -> list[str]:
-    """Desired roles first, then secondary roles and past job titles."""
     roles = [_text(role) for role in (profile.get('desired_roles') or []) if _text(role)]
     roles += [_text(role) for role in (profile.get('secondary_roles') or []) if _text(role)]
     for entry in ((profile.get('cv_career_facts') or {}).get('experiences') or [])[:12]:

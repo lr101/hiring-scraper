@@ -27,8 +27,6 @@ assert.equal(helpers.skillEvidenceKey('Stakeholder coordination', notes), 'Stake
 assert.equal(notes[helpers.skillEvidenceKey('Stakeholder coordination', notes)].note, 'Coordinated partners and executive stakeholders.')
 console.log('Language removal/case edits and canonical evidence access passed')
 
-// Exercise the saved frontend payload against the real matcher: removed German
-// must no longer satisfy an explicit German B2 requirement.
 const { spawnSync } = await import('node:child_process')
 const languages = ['Spanish', 'English', 'French']
 const saved = { languages, language_levels: helpers.selectedLanguageLevels(languages, levels) }

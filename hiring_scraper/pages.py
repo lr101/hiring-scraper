@@ -1,4 +1,3 @@
-"""Static HTML discovery: links, embeds and structured data; no JS execution."""
 import html
 import json
 import re
@@ -38,7 +37,6 @@ def _location_terms(preferred_locations):
     for value in preferred_locations or ():
         if not isinstance(value, str):
             continue
-        # Campaign labels may include a state or country after the city.
         city = value.split(',', 1)[0].strip()
         term = _normalized_location_text(city)
         if len(term) >= 3 and term not in terms:
@@ -203,8 +201,6 @@ def inspect_page(url, source, preferred_locations=None):
             try:
                 structured = json.loads(script)
                 postings += count_postings(structured)
-                # A publisher's explicit search target can be absent from visible
-                # navigation (Phenom uses a hidden anchor and a JS search form).
                 values = structured if isinstance(structured, list) else [structured]
                 for item in values:
                     if not isinstance(item, dict) or item.get('@type') != 'WebSite':

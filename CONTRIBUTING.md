@@ -57,7 +57,7 @@ maintainer reviews the change and CI must pass before merging. If a check cannot
 run locally, say which check and why; GitHub CI still needs to pass.
 
 Release preparation is documented in [docs/ci.md](docs/ci.md#preparing-a-release).
-Repository administrators can use the [maintainer checklist](docs/maintaining.md).
+Repository administrators can use the [repository settings guide](docs/ci.md#repository-settings).
 
 ## Licensing
 

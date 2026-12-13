@@ -1,14 +1,3 @@
-"""Manual end-to-end smoke test: Codex fills the fictional ATS fixture in a real apply session.
-
-Needs a connected ChatGPT runtime (``RADIUS_CODEX_STATE_DIR``) and Playwright Chromium:
-
-    RADIUS_APPLY_ALLOW_PRIVATE=1 RADIUS_APPLY_CHROMIUM_SANDBOX=0 \\
-        uv run python -m tests.apply_session.smoke [--screens DIR]
-
-Prints the activity log, the final field values and whether the form was ever
-submitted (it must not be). Exit code 0 only if nothing was submitted and the
-session reached review. Uses fictional applicant data only.
-"""
 from __future__ import annotations
 
 import argparse
@@ -51,7 +40,7 @@ class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(SITE), **kwargs)
 
-    def do_POST(self):  # noqa: N802 - http.server API
+    def do_POST(self):  # noqa: N802
         SUBMISSIONS.append(self.path)
         self.send_response(200)
         self.end_headers()

@@ -1,9 +1,3 @@
-"""Public composite evaluation dataset for the Radius job matcher.
-
-Six fictional composite candidate profiles, original job summaries and graded
-labels, all committed to the repository. See ``README.md`` and ``RUBRIC.md``.
-Provides the same ``load_cases()`` interface as :mod:`tests.eval.cv`.
-"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -22,17 +16,14 @@ def is_available() -> bool:
 
 
 def load_profiles(profiles_dir: Path = PROFILES_DIR) -> dict[str, dict]:
-    """Load fictional composite profiles keyed by profile_id."""
     return dataset.load_profiles(profiles_dir)
 
 
 def load_jobs(jobs_dir: Path = JOBS_DIR) -> dict[str, dict]:
-    """Load job summaries keyed by job_id."""
     return dataset.load_jobs(jobs_dir)
 
 
 def load_labels(labels_path: Path = LABELS_PATH) -> list[dict]:
-    """Load ground-truth case labels from labels.json."""
     return dataset.load_labels(labels_path)
 
 
@@ -43,7 +34,6 @@ def load_cases(
     jobs_dir: Path = JOBS_DIR,
     labels_path: Path = LABELS_PATH,
 ) -> list[dict]:
-    """Return evaluation cases compatible with ``tests.eval.run``."""
     return dataset.load_cases(
         split=split, profiles_dir=profiles_dir, jobs_dir=jobs_dir, labels_path=labels_path
     )

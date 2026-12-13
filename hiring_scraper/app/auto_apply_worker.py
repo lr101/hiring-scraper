@@ -1,9 +1,3 @@
-"""Background worker for auto-apply, the sheet import and the read-only inbox.
-
-Each cycle: import the sheet when due and poll the inbox when due (both also while auto-apply is
-off), mark stale ``sending`` rows ``uncertain``, then, when auto-apply is enabled, plan, prepare,
-submit at most one email or website application (with a pause between attempts) and send a batched update digest when due.
-"""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -12,6 +6,8 @@ import os
 import signal
 import threading
 import time
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from hiring_scraper.app import auto_apply, auto_apply_inbox
 from hiring_scraper.app.database import SessionLocal, log_worker_failure
@@ -24,7 +20,6 @@ STOP = threading.Event()
 
 
 def install_stop_handlers(stop: threading.Event = STOP) -> bool:
-    """SIGTERM/SIGINT set ``stop``; a second signal exits at once. Main thread only."""
     if threading.current_thread() is not threading.main_thread():
         return False
 
@@ -57,7 +52,6 @@ def import_sheet_if_due(*, session_factory=None, fetch_fn=None) -> bool:
 
 
 def poll_inbox_if_due(*, session_factory=None, connect=None) -> bool:
-    """Poll the inbox every 5 minutes, only when the applicant switched it on."""
     factory = session_factory or SessionLocal
     with factory() as session:
         if not auto_apply_inbox.inbox_enabled(session):
@@ -73,8 +67,6 @@ def poll_inbox_if_due(*, session_factory=None, connect=None) -> bool:
 
 
 class _SenderLane:
-    """Single bounded background sender thread so long browser runs never stall sheet/inbox/planning."""
-
     def __init__(self, *, session_factory=None, smtp_connect=None, imap_connect=None,
                  send_pause_seconds: float | None = None):
         self.session_factory = session_factory
@@ -111,7 +103,7 @@ class _SenderLane:
                 pause = SEND_PAUSE_SECONDS if self.send_pause_seconds is None else self.send_pause_seconds
                 with self._lock:
                     self.next_send_at = time.monotonic() + pause
-        except Exception as error:  # noqa: BLE001 - worker must never die on a single send failure
+        except Exception as error:
             log_worker_failure(LOG, 'Auto-apply sender lane failed; retrying next cycle', error)
 
     def join(self, timeout: float = 30.0) -> None:
@@ -123,7 +115,6 @@ class _SenderLane:
 
 def run_cycle(state: dict, *, session_factory=None, fetch_fn=None, smtp_connect=None, imap_connect=None,
               send_pause_seconds: float | None = None, sender_lane: _SenderLane | None = None) -> bool:
-    """One pass; returns True when the loop should wait before the next cycle."""
     factory = session_factory or SessionLocal
     worked = failed = False
 
@@ -133,7 +124,7 @@ def run_cycle(state: dict, *, session_factory=None, fetch_fn=None, smtp_connect=
             return None
         try:
             result = fn()
-        except Exception as error:  # noqa: BLE001 - every step retries on the next cycle
+        except Exception as error:
             failed = True
             log_worker_failure(LOG, f'Auto-apply {label} failed; retrying next cycle', error)
             return None
@@ -143,9 +134,13 @@ def run_cycle(state: dict, *, session_factory=None, fetch_fn=None, smtp_connect=
     step('sheet import', lambda: import_sheet_if_due(session_factory=factory, fetch_fn=fetch_fn))
     step('inbox poll', lambda: poll_inbox_if_due(session_factory=factory, connect=imap_connect))
     step('reconcile', lambda: auto_apply.reconcile_sending_once(session_factory=factory))
-    with factory() as session:
-        settings = session.get(AutoApplySettings, 1)
-        enabled = bool(settings and settings.enabled)
+    try:
+        with factory() as session:
+            settings = session.get(AutoApplySettings, 1)
+            enabled = bool(settings and settings.enabled)
+    except SQLAlchemyError as error:
+        log_worker_failure(LOG, 'Could not load auto-apply settings', error)
+        return True
     if enabled:
         step('planning', lambda: auto_apply.plan_candidates_once(session_factory=factory))
         step('preparing', lambda: auto_apply.advance_preparing_once(session_factory=factory))
@@ -165,7 +160,6 @@ def run_cycle(state: dict, *, session_factory=None, fetch_fn=None, smtp_connect=
 
 
 def run_once(*, session_factory=None) -> bool:
-    """One idle-safe cycle (used by the PostgreSQL idle-cost check)."""
     return not run_cycle({}, session_factory=session_factory)
 
 

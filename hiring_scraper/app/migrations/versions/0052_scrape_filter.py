@@ -10,8 +10,6 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # Only filtered postings get a row, so the table stays small and verdict
-    # changes never rewrite the wide jobs rows.
     op.create_table(
         'job_filters',
         sa.Column('job_id', sa.Integer(), sa.ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True),

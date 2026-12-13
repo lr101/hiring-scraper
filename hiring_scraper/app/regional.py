@@ -1,8 +1,3 @@
-"""Capture and import manually selected BA search snapshots.
-
-Run ``python -m hiring_scraper.app.regional --help`` for the opt-in commands.
-Imports never interpret absence from a selected search as job closure.
-"""
 from __future__ import annotations
 
 import argparse
@@ -59,12 +54,6 @@ def _location_matches(old, new):
 
 
 def import_snapshot(session: Session, snapshot, observed_at: str | None = None) -> dict:
-    """Idempotent employer/reference import; caller owns commit or rollback.
-
-    Both raw captured detail lists and ``{'jobs': normalized_jobs}`` are accepted.
-    CLI imports remain historical snapshots; recurring BA searches use managed
-    feeds with a saved location and radius in ``source_config``.
-    """
     counts = {'companies_created': 0, 'feeds_created': 0, 'jobs_created': 0, 'jobs_updated': 0, 'skipped': 0}
     seen_feed_ids: set[int] = set()
     changed_feed_ids: set[int] = set()
@@ -89,9 +78,6 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
         company = session.scalar(select(Company).where(Company.source == 'arbeitsagentur',
                                                        Company.source_id == job_data['company_source_id']))
         if company is None:
-            # A sparse refresh can omit the public hash. Recover identity only
-            # from an already observed reference for the same named employer;
-            # conflicting hashes never merge different employers or agencies.
             candidates = session.scalars(select(Company).join(JobFeed).join(Job).where(
                 Company.source == 'arbeitsagentur', JobFeed.provider == 'arbeitsagentur',
                 Job.external_id == job_data['external_id'])).unique().all()
@@ -156,7 +142,6 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
             source_record.update({key: value for key, value in raw_new.items() if value is not None and value != '' and value != []})
         if keep_description:
             source_record['stellenangebotsBeschreibung'] = final_description
-        # Preserve earlier detailed evidence when summary-only refreshes omit it.
         merged = {**prior, **{key: value for key, value in metadata.items() if value is not None and value != [] and value != {}}}
         merged.setdefault('remote_country_codes', [])
         merged.setdefault('remote_scope_source', None)
@@ -174,9 +159,6 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
         final_employment_type = job_data.get('employment_type') or (job.employment_type if job is not None else None)
         final_date_posted = job_data.get('date_posted') or (job.date_posted if job is not None else None)
         final_salary = job_data.get('salary') or (job.salary if job is not None else None)
-        # "Home office possible" cannot revoke an earlier explicit percentage.
-        # A new explicit negative, percentage or negotiated type supplies the
-        # evidence needed to replace the previously observed arrangement.
         explicit_negative = raw_new.get('homeofficemoeglich') is False
         explicit_percentage = (raw_new.get('homeofficetyp') == 'ANGABE_IN_PROZENT'
                                and metadata.get('homeoffice_percentage') is not None)
@@ -290,7 +272,6 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
             replace_job_locations(job, merged_locations)
         if job.source_content_hash != content_hash:
             job.source_content_hash = content_hash
-        # Seeing a job explicitly can reopen it; selected-search absence never closes.
         if not job.is_active:
             job.is_active = True
         if job.closed_at is not None:
@@ -316,7 +297,6 @@ def import_snapshot(session: Session, snapshot, observed_at: str | None = None) 
 
 
 def load_search_area(session: Session, *, profile_id=None, profile_json=None) -> dict:
-    """Read the saved profile's search_area without requiring a particular CV schema."""
     if profile_id is not None:
         profile = session.get(UserProfile, profile_id)
         if profile is None:

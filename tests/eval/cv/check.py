@@ -1,12 +1,3 @@
-"""Self-check and baseline evaluation script for the real-CV eval dataset.
-
-Usage:
-    python -m tests.eval.cv.check
-
-Validates schema, counts, split disjointness, strict anonymisation / PII rules,
-and evaluates the v3 matcher (from recorded model outputs) over all labelled cases
-using local self-contained metric helpers (does not import tests.eval.metrics).
-"""
 from __future__ import annotations
 
 import hashlib
@@ -117,15 +108,6 @@ def group_near_duplicate_jobs(
     n: int = NEAR_DUPLICATE_NGRAM,
     threshold: float = NEAR_DUPLICATE_JACCARD_THRESHOLD,
 ) -> tuple[dict[str, str], list[tuple[str, str, float]]]:
-    """Group jobs whose title+description word n-gram Jaccard >= threshold.
-
-    Jobs sharing a ``pair_id`` (translations of one posting) are always grouped,
-    so a translation pair can never be split across dev and heldout.
-
-    Returns ``(group_key_by_job_id, duplicate_pairs)`` where each job maps to the
-    smallest key in its connected component; a job's key is its ``pair_id`` when
-    it has one, otherwise its ``job_id``.
-    """
     jids = sorted(jobs.keys())
     grams = {
         jid: _word_ngrams(f"{jobs[jid].get('title', '')} {jobs[jid].get('description', '')}", n)
@@ -184,7 +166,6 @@ def _expected_split(group_key: str) -> str:
 
 
 def validate_dataset() -> tuple[dict[str, dict], dict[str, dict], list[dict], list[str]]:
-    """Validate profiles, jobs, labels, provenance, leakage, and generic PII constraints."""
     errors: list[str] = []
 
     provenance_path = CV_EVAL_DIR / "PROVENANCE.md"
@@ -336,12 +317,7 @@ def validate_dataset() -> tuple[dict[str, dict], dict[str, dict], list[dict], li
     return profiles, jobs, labels, errors
 
 
-# ---------------------------------------------------------------------------
-# Local self-contained metric helpers (no import from tests.eval.metrics)
-# ---------------------------------------------------------------------------
-
 def _rank_rows(rows: list[dict]) -> list[dict]:
-    """Rank visible jobs above hidden jobs, descending by score, deterministic tiebreak."""
     return sorted(
         rows,
         key=lambda r: (0 if r["eligible"] else 1, -float(r["score"]), str(r["id"])),
@@ -465,7 +441,6 @@ def main() -> int:
         return 1
     print("PASSED: schema, split disjointness, description limits, and strict PII/anonymisation checks (0 errors).\n")
 
-    # Counts summary
     base_rows = [r for r in labels if r["profile_id"] == "base"]
     cat_counts = Counter(_job_category(r["tags"]) for r in base_rows)
     job_lang_counts = Counter(jobs[r["job_id"]]["lang"] for r in base_rows)
@@ -498,7 +473,6 @@ def main() -> int:
     print(f"  Cases by split   : {dict(sorted(case_split_counts.items()))}")
     print(f"  Cases by tag     : {dict(sorted(case_tag_counts.items()))}\n")
 
-    # Run the v3 matcher over all cases (recorded local-model outputs).
     from tests.eval.run import _ACTIVE_DATASET, get_matcher
     _ACTIVE_DATASET[0] = "private"
     match_job = get_matcher("v3")
@@ -569,7 +543,6 @@ def main() -> int:
             f"EN={sum(en_s)/len(en_s) if en_s else 0:.2f} (n={len(en_s)}) | hidden={hid_n}/{len(sub)}"
         )
 
-    # Diagnostic: most striking failure buckets
     print("\n=== STRIKING FAILURES DIAGNOSTIC ===")
     good_hidden = sorted(
         [r for r in evaluated if r["grade"] >= 2 and not r["eligible"]],

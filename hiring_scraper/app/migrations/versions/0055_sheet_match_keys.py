@@ -9,8 +9,6 @@ depends_on = None
 
 
 def upgrade() -> None:
-    # Keep the initial snapshot consistent. Reads remain available; old workers
-    # resume afterward and the trigger below retains their changes for repair.
     op.execute('LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE')
     op.create_table(
         'job_sheet_match_keys',

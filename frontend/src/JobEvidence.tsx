@@ -21,7 +21,6 @@ export type ProfileMatch = {
     kind: string; requirement: string; status: string; job_quote: string
     evidence_source: string; evidence_quote: string; modality?: string; strength?: 'direct' | 'partial' | 'none'
   }[]
-  /** Personal traits from the posting; not scored because no CV line can prove them. */
   soft_requirements?: { text: string; modality?: string }[]
   duty_evidence?: { score: number | null; coverage: number; duties: {
     job_quote: string; status: 'direct' | 'transferable' | 'unverified'; evidence_source: string
@@ -31,7 +30,6 @@ export type ProfileMatch = {
   truncated?: boolean
   fit_tier?: 'recommended' | 'possible' | 'unlikely'; requirement_gaps?: string[]; refreshing?: boolean
   pending?: boolean; job_context?: { occupation: string; industry: string }
-  /** No duties or requirements to compare (title-only or badly parsed posting): not scored, not in Journey. */
   unscorable?: boolean
   score: number; eligible: boolean; uncertain: boolean; label: string
   custom_skill_evidence?: { name: string; evidence: string; source: string }[]
@@ -115,7 +113,6 @@ export function JobPostingAnalysis({ state, analysis, refreshing }: {
 
 export default function JobEvidence({ enrichment, match, embedded = false }: {
   enrichment: Enrichment; match?: ProfileMatch
-  /** Inside the job page's score details: no own heading, checklists shown elsewhere. */
   embedded?: boolean
 }) {
   return <section className={embedded ? 'match-details' : 'detail-panel evidence-panel'}>

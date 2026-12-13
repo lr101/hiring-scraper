@@ -1,10 +1,3 @@
-"""Deterministic stand-ins for the local models in database tests.
-
-Production runs a local LLM and reranker (``app.job_analysis_worker``). Tests run
-the same worker code with these functions instead: every posting line becomes a
-duty (lines that say required/erforderlich become requirements), and a CV line
-supports an item when they share a meaningful word.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -24,7 +17,6 @@ def words(text: str) -> set[str]:
 
 
 def _content(index: int, line: str) -> bool:
-    # Like the real model, skip the title and bare headings such as "Your tasks:".
     return bool(index) and len(line.split()) > 2 and not line.rstrip().endswith(':')
 
 
@@ -98,7 +90,6 @@ def _seed_missing_job_embeddings(worker) -> bool:
 
 
 def run_analysis_worker(max_rounds: int = 2000) -> bool:
-    """Drain the job analysis and evidence queues once with the stand-in models."""
     import os
     from unittest.mock import patch
     from hiring_scraper.app import job_analysis_worker as worker
@@ -109,10 +100,7 @@ def run_analysis_worker(max_rounds: int = 2000) -> bool:
     if 'RADIUS_ANALYSIS_MIN_SIMILARITY' not in os.environ:
         defaults['RADIUS_ANALYSIS_MIN_SIMILARITY'] = '-1.0'
     with patch.dict(os.environ, defaults):
-        # Test fixtures often insert jobs without the ingestion declaration that
-        # queues them; the worker's startup reconciliation picks those up.
         worker.reconcile_queues()
-        # Fixtures edit CV rows directly, without the profile revision bump the app makes.
         worker._PROFILE_CACHE.clear()
         worked = False
         for _ in range(max_rounds):
@@ -128,12 +116,7 @@ def run_analysis_worker(max_rounds: int = 2000) -> bool:
 
 
 def analyse_all(engine, *, drain_rematch: bool = True) -> None:
-    """Run the stand-in job analysis worker against ``engine`` until its queues are empty.
-
-    Published analyses queue rematches; drain them too, as the profile match worker
-    would, so later reads see clean stored matches.
-    """
-    from hiring_scraper.app import job_analysis_worker, job_search  # noqa: F401 (imported before patching)
+    from hiring_scraper.app import job_analysis_worker, job_search  # noqa: F401
     from tests import pg
 
     with pg.patched_session_local(engine):

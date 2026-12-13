@@ -1,4 +1,3 @@
-"""Consolidate stored Journey rows without deleting source vacancies or events."""
 import hashlib
 import json
 
@@ -20,16 +19,12 @@ MIGRATION_KEY = '0033_application_deduplication'
 
 
 def migrate_existing_application_duplicates(session):
-    """Record completion in the same transaction as the historical cleanup."""
     if session.get(AppDataMigration, MIGRATION_KEY) is not None:
         return
     job_ids = session.scalars(select(JobApplication.job_id).distinct()).all()
-    # Identity writers serialize before acquiring any profile locks.
     index_vacancy_identities(session, job_ids)
     hold_profile_rows(session, session.scalars(select(UserProfile.id)).all())
     consolidate_application_duplicates(session, archive=True)
-    # Search rows predate retained vacancy groups. Drop this disposable cache so
-    # the next materialization can link untracked copies to saved application IDs.
     session.execute(delete(JobSearchResult))
     session.execute(delete(JobSearchSnapshot))
     session.add(JobSearchState())
@@ -37,11 +32,6 @@ def migrate_existing_application_duplicates(session):
 
 
 def reserve_vacancy_identity_writer(session, *, wait=True):
-    """Serialize unions separately from the short search-generation commit fence.
-
-    Call before job/profile row locks. Background publishers must use wait=False
-    and roll back their page when busy, retaining its durable work for retry.
-    """
     if wait:
         session.execute(text('SELECT pg_advisory_xact_lock(85793011, 6)'))
         return True
@@ -49,7 +39,6 @@ def reserve_vacancy_identity_writer(session, *, wait=True):
 
 
 def index_vacancy_identities(session, job_ids, *, changed_memberships: set[int] | None = None):
-    """Union retained vacancy keys and report affected groups and changed memberships."""
     ids = sorted(set(job_ids))
     if not ids:
         return set()
@@ -68,9 +57,6 @@ def index_vacancy_identities(session, job_ids, *, changed_memberships: set[int] 
             retained.update(session.execute(select(JobVacancyIdentity.key_hash,
                 JobVacancyIdentity.vacancy_group_id).where(
                     JobVacancyIdentity.key_hash.in_(all_hashes[hash_start:hash_start + 500]))).all())
-        # Every profile backfill revisits the same inventory. Already retained
-        # keys need no per-job queries or writes. Later unions in this batch can
-        # only merge these complete groups, so the initial check remains safe.
         unchanged = {job.id for job in jobs if job.vacancy_group_id is not None
             and job.vacancy_group_id <= job.id
             and all(retained.get(key_hash) == job.vacancy_group_id
@@ -110,11 +96,6 @@ def index_vacancy_identities(session, job_ids, *, changed_memberships: set[int] 
 
 
 def consolidate_application_duplicates(session, profile_ids=None, *, archive=False, vacancy_group_ids=None):
-    """Archive every historical loser, or retract only redundant automatic New.
-
-    Publishers hold their profiles (``hold_profiles``) through publication;
-    holding them again here is free, and migration callers get the same guard; keep both reads and writes bounded by profile/batch.
-    """
     if profile_ids is None:
         profile_ids = session.scalars(select(UserProfile.id).order_by(UserProfile.id)).all()
     ids = sorted(set(profile_ids))
@@ -157,7 +138,6 @@ def consolidate_application_duplicates(session, profile_ids=None, *, archive=Fal
 
 
 def restore_archived_applications(session):
-    """Restore missing profile/source states on downgrade; retain later edits."""
     existing = set(session.execute(select(JobApplication.profile_id, JobApplication.job_id)).all())
     cursor = 0
     while True:
@@ -174,5 +154,4 @@ def restore_archived_applications(session):
                 restored.append({name: getattr(row, name) for name in _STATE_FIELDS})
                 existing.add(identity)
         if restored:
-            # Allocate fresh surrogate IDs; old IDs may have been reused.
             session.execute(insert(JobApplication), restored)

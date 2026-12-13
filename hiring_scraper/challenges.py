@@ -1,4 +1,3 @@
-"""Identify explicit bot or CAPTCHA challenge responses without solving them."""
 from __future__ import annotations
 
 import re

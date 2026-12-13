@@ -1,10 +1,3 @@
-"""Lightweight, SSRF-safe employer context and website research for cover letters.
-
-Combines already-stored employer metadata (industry/category, size, location, website)
-with an optional, bounded, gracefully degrading fetch of the employer's public homepage
-and About page so cover letters can show genuine, grounded understanding of what the
-company builds, its scale, and the real problems in its domain.
-"""
 from __future__ import annotations
 
 import logging
@@ -64,10 +57,6 @@ def _normalize_homepage_url(raw_url: str | None) -> str:
 
 
 def employer_metadata(job: Any) -> tuple[str, str]:
-    """Build a concise DB-backed company summary and resolve the employer's public website URL.
-
-    Never performs network I/O, so it is safe to call inside locked or transactional DB helpers.
-    """
     employer = getattr(job, 'employer_company', None)
     feed = getattr(job, 'feed', None)
     source_company = getattr(feed, 'company', None) if feed is not None else None
@@ -218,7 +207,6 @@ def _decode_html(body: bytes) -> str:
 
 
 def extract_page_brief(html_bytes: bytes, base_url: str, *, max_chars: int = 1000) -> tuple[str, str | None]:
-    """Extract concise company/product text and the best same-origin About link from HTML."""
     parser = _BriefHTMLParser()
     try:
         parser.feed(_decode_html(html_bytes[:400_000]))
@@ -280,11 +268,6 @@ def research_company_brief(
     company_name: str = '',
     client_factory: Any = None,
 ) -> str:
-    """Fetch a bounded, cached summary of what the employer builds/does from its public website.
-
-    Degrades gracefully to ``''`` on missing/non-employer URLs, timeouts, bot challenges,
-    or network errors.
-    """
     normalized = _normalize_homepage_url(website_url)
     if not normalized:
         return ''

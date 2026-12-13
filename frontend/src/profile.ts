@@ -92,7 +92,6 @@ export function profileBoardLink(profile: Pick<Profile, 'id'>) {
 }
 
 export type ProfileSetupStep = 'goals' | 'experience' | 'details' | 'documents'
-/** Empty language tabs are not edits; explicit false and zero remain meaningful. */
 export function profileDraftFingerprint(profile: Partial<Profile>): string {
   function normalize(value: unknown): unknown {
     if (value == null || value === '') return undefined
@@ -109,7 +108,6 @@ export function profileDraftFingerprint(profile: Partial<Profile>): string {
   }
   return JSON.stringify(normalize(profile)) ?? '{}'
 }
-/** Offer useful next edits without treating optional fields as a gate. */
 export function profileSetupSections(profile: Partial<Profile>) {
   const content = [profile, ...Object.values(profile.localized_content ?? {})]
   const present = (value?: string) => Boolean(value?.trim())
@@ -121,7 +119,6 @@ export function profileSetupSections(profile: Partial<Profile>) {
   ]
 }
 
-/** Persist only visible languages, preserving proficiency across case-only edits. */
 export function selectedLanguageLevels(languages: string[], levels: Record<string, string>) {
   const selected: Record<string, string> = {}
   const seen = new Set<string>()
@@ -136,13 +133,11 @@ export function selectedLanguageLevels(languages: string[], levels: Record<strin
   return selected
 }
 
-/** Match the canonical imported skill to the original evidence entry for editing. */
 export function skillEvidenceKey(skill: string, evidence: Profile['skill_evidence']) {
   const identity = (name: string) => name.trim().toLocaleLowerCase().replace(/^stakeholder management$/, 'stakeholder coordination')
   return Object.hasOwn(evidence, skill) ? skill : Object.keys(evidence).find(name => identity(name) === identity(skill)) ?? skill
 }
 
-/** Use one effective country for board requests and the URL carried into details. */
 export function boardLocationParams(location: { latitude: number; longitude: number; city?: string | null; country_code?: string | null; search_scope?: 'radius' | 'state' | 'country'; state?: string | null }, radius: number, countryOverride?: string | null, profileCountry?: string | null) {
   const params = location.search_scope === 'country'
     ? new URLSearchParams({ country: 'DE' })
@@ -154,7 +149,6 @@ export function boardLocationParams(location: { latitude: number; longitude: num
   return params
 }
 
-/** Apply a tab's narrative edits while updating shared facts just once. */
 export function updateProfileLanguage(base: Profile, next: Profile, language: 'en' | 'de'): Profile {
   const keys = ['summary', 'custom_instructions', 'application_personalization', 'skills', 'desired_roles', 'secondary_roles', 'skill_evidence', 'education', 'certifications'] as const
   const content = Object.fromEntries(keys.map(key => [key, next[key]])) as LocalizedProfileContent

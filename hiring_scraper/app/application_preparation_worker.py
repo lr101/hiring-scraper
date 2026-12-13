@@ -1,9 +1,3 @@
-"""Run queued application preparation outside the HTTP process.
-
-The inference lane (prepare/revise) runs on the main
-thread; the render lane runs on its own thread so PDF exports never wait
-behind a model call. Each lane uses short database sessions.
-"""
 import logging
 import threading
 import time
@@ -33,7 +27,7 @@ def _render_loop(stop: threading.Event):
     while not stop.is_set():
         try:
             busy = queue.process_render_once(render)
-        except Exception as error:  # noqa: BLE001 - keep the lane alive
+        except Exception as error:
             log_worker_failure(LOG, 'Render lane cycle failed', error)
             busy = False
         if not busy:
@@ -51,7 +45,7 @@ def main():
                 queue.prune_finished()
                 next_cleanup = time.monotonic() + 3600
             busy = queue.process_once(run)
-        except Exception as error:  # noqa: BLE001 - contention must not stop the worker
+        except Exception as error:
             log_worker_failure(LOG, 'Preparation lane cycle failed', error)
             busy = False
         if not busy:

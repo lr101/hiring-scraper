@@ -61,7 +61,6 @@ function ProfileEntryPage() {
       .finally(() => setLoading(false))
   }, [])
 
-  // Radius keeps one profile: open it directly in one click without an overview detour.
   if (!loading && !error && profiles.length === 1 && profiles[0].id) {
     return <ProfileEditorPage profileId={profiles[0].id} initialProfile={profiles[0]} singleProfile />
   }
@@ -195,7 +194,6 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
     const response = await fetch(`${API}/api/v1/profiles${path}`, options)
     const data = await response.json()
     if (response.status === 409 && typeof data.detail?.profile_id === 'number') {
-      // Radius keeps one profile: keep this draft and point to the saved profile.
       setExistingProfileId(data.detail.profile_id)
       throw new Error(String(data.detail.message ?? 'Radius keeps one profile.'))
     }
@@ -390,7 +388,6 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
       return
     }
     if (!profileId) {
-      // Radius keeps one profile: "new" opens the existing one when there is one.
       request('').then(data => {
         const existing = (data.items as Profile[])[0]
         if (existing?.id) window.location.replace(`/profile/${existing.id}/edit${window.location.search}${window.location.hash}`)

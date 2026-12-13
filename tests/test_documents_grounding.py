@@ -12,6 +12,8 @@ from hiring_scraper.documents import (
     import_marked_tex,
 )
 
+from hiring_scraper.documents.schema import DocumentLanguage
+
 FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'documents'
 
 
@@ -37,9 +39,9 @@ def _base_profile() -> dict:
     }
 
 
-def _make_letter(language: str, paragraphs: list[Unit]) -> LetterDocument:
+def _make_letter(language: DocumentLanguage, paragraphs: list[Unit]) -> LetterDocument:
     return LetterDocument(
-        language=language,  # type: ignore[arg-type]
+        language=language,
         sender=Sender(name='Maren Lindner', lines=['Bremen, DE']),
         recipient_lines=['HarborTech AG'],
         place_date='Bremen, 2026-05-01',
@@ -97,7 +99,6 @@ class GroundingChecksTests(unittest.TestCase):
         self.assertTrue(any(f.code == 'review_grounding' and f.severity == 'high' and f.unit_id == 'u-work-1-b1' for f in findings))
 
     def test_number_normalization_accepts_format_variants_and_flags_hallucinations(self):
-        # 35 % (with space) matches 35%; 1,200 matches 1.200; 2022 matches entry start year
         valid_doc = apply_patch(
             self.base_cv,
             'u-work-1-b1',
@@ -108,7 +109,6 @@ class GroundingChecksTests(unittest.TestCase):
         findings = check_document(valid_doc, self.evidence, language='de', profile=self.profile)
         self.assertEqual([f for f in findings if f.code == 'unsupported_number'], [])
 
-        # Fabricated 82% is flagged
         bad_doc = apply_patch(
             self.base_cv,
             'u-work-1-b1',
@@ -120,7 +120,6 @@ class GroundingChecksTests(unittest.TestCase):
         self.assertTrue(any(f.code == 'unsupported_number' and f.severity == 'high' and '82%' in f.message for f in bad_findings))
 
     def test_technical_terms_allow_cited_and_skills_avoid_german_fps_and_downgrade_letter_roles(self):
-        # German compounds + sentence-initial capitals + profile skills produce zero findings
         clean_cv = apply_patch(
             self.base_cv,
             'u-work-1-b1',
@@ -130,7 +129,6 @@ class GroundingChecksTests(unittest.TestCase):
         )
         self.assertEqual(check_document(clean_cv, self.evidence, language='de', profile=self.profile), [])
 
-        # Unsupported tool / CamelCase / acronym in CV -> medium unsupported_term
         bad_cv = apply_patch(
             self.base_cv,
             'u-work-1-b1',
@@ -142,7 +140,6 @@ class GroundingChecksTests(unittest.TestCase):
         self.assertGreaterEqual(len(cv_findings), 3)
         self.assertTrue(all(f.severity == 'medium' for f in cv_findings))
 
-        # Letter role='motivation' or 'bring' downgrades unsupported job-derived terms to 'info'
         letter = _make_letter(
             'en',
             [
@@ -179,7 +176,6 @@ class GroundingChecksTests(unittest.TestCase):
         self.assertEqual(by_unit['u-p3'], 'medium')
 
     def test_employer_attribution_checks_cv_and_letter(self):
-        # CV bullet under work-1 mentioning work-2's company or citing work-2
         wrong_company = apply_patch(
             self.base_cv,
             'u-work-1-b1',
@@ -200,7 +196,6 @@ class GroundingChecksTests(unittest.TestCase):
         findings2 = check_document(wrong_citation, self.evidence, language='de', profile=self.profile)
         self.assertTrue(any(f.code == 'misattributed' and f.severity == 'high' for f in findings2))
 
-        # Letter mentioning work-1 company without citing work-1 -> misattributed; with citation -> clean
         letter_bad = _make_letter(
             'de',
             [Unit(id='u-p1', text='Bei Nordwind Logistics GmbH verbesserte ich die Abläufe.', role='experience', origin='ai', sources=['cv:work-2:b1'])],
@@ -215,8 +210,19 @@ class GroundingChecksTests(unittest.TestCase):
         lf_ok = check_document(letter_ok, self.evidence, language='de', profile=self.profile, base_cv=self.base_cv)
         self.assertEqual([f for f in lf_ok if f.code == 'misattributed'], [])
 
+    def test_language_claim_needs_the_applicants_actual_level_in_both_languages(self):
+        for language, phrase in (('en', 'I speak English'), ('de', 'Ich spreche Englisch')):
+            for level in ('C1', 'C2'):
+                with self.subTest(language=language, level=level):
+                    unit = Unit(id='u-level', text=f'{phrase} ({level}).', role='bring', origin='ai',
+                                sources=['profile:language_levels'])
+                    findings = check_document(_make_letter(language, [unit]), self.evidence,
+                                              language=language, profile=self.profile)
+                    flagged = any(f.unit_id == unit.id and f.code == 'sensitive_fact' and f.severity == 'high'
+                                  for f in findings)
+                    self.assertEqual(flagged, level == 'C2')
+
     def test_sensitive_facts_languages_visa_salary_and_notice_period(self):
-        # Matching sensitive facts -> clean
         ok_profile = {
             **self.profile,
             'application_details': {
@@ -245,7 +251,6 @@ class GroundingChecksTests(unittest.TestCase):
             [],
         )
 
-        # Conflicting sensitive facts -> flagged
         bad_letter = _make_letter(
             'en',
             [
@@ -288,7 +293,6 @@ class GroundingChecksTests(unittest.TestCase):
             [],
         )
 
-        # Contradicting explicit authorized_to_work=False / sponsorship_required=True is still flagged.
         conflicting_profile = {
             'language_levels': {'German': 'B2'},
             'application_details': {
@@ -346,7 +350,6 @@ class GroundingChecksTests(unittest.TestCase):
         self.assertIn(('u-p2', 'language_mix'), codes_by_unit)
         self.assertIn(('u-p4', 'repetition'), codes_by_unit)
 
-        # German sentence with normal business loanwords does NOT trigger language_mix
         loanword_letter = _make_letter(
             'de',
             [
@@ -398,10 +401,8 @@ class GroundingChecksTests(unittest.TestCase):
             f for f in check_document(letter, self.evidence, language='en', profile=self.profile, base_cv=self.base_cv, job=job)
             if f.code == 'unsupported_number'
         ]
-        # Ref. 4821 on subject and 14 on job-only motivation are allowed; 5 on experience unit is still flagged.
         self.assertEqual([(f.unit_id, f.severity) for f in findings], [('u-p2', 'high')])
 
-        # A number appearing only in the URL (not posting title/description) is still rejected on the subject.
         letter.subject = Unit(
             id='u-subject',
             text='Application for Operations Analyst – Ref. 9999',

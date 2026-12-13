@@ -1,15 +1,3 @@
-"""Flowing single-column DOCX CV → ``CvDocument`` importer.
-
-Pure and database-free. The file is read as a ZIP archive with ``zipfile`` and parsed
-with ``xml.etree``; nothing in it is executed. Archives with macros, DTDs/entities,
-too many members or oversized parts are rejected with ``DocxImportError``.
-
-Heuristics target the common flowing CV layout: the name on the first bold or large
-paragraph, the headline on the next line, a contact line (phone/email/location, mailto
-links), bold all-caps section headings, entries as a company line (optionally a tab or
-right-aligned location) followed by an italic/bold title line ending in a date range,
-numbered or glyph bullets, "•"/"|" separated skill lines and "Lead: text" bold lead-ins.
-"""
 from __future__ import annotations
 
 import io
@@ -27,6 +15,7 @@ from hiring_scraper.documents.schema import (
     CvDocument,
     DocumentLanguage,
     Entry,
+    EntryKind,
     Header,
     LockedEntry,
     PageSize,
@@ -64,7 +53,7 @@ _SECTION_KEYWORDS: tuple[tuple[SectionKind, tuple[str, ...]], ...] = (
 
 
 class DocxImportError(ImportError):
-    """The DOCX file is unsafe, malformed or contains no recognizable CV."""
+    pass
 
 
 @dataclass
@@ -120,7 +109,7 @@ class _Para:
 @dataclass
 class _EntryDraft:
     entry_id: str
-    kind: str
+    kind: EntryKind
     locked: LockedEntry
     intro: list[tuple[str, str]] = field(default_factory=list)
     units: list[tuple[str, str]] = field(default_factory=list)
@@ -305,7 +294,6 @@ def _page_size(root: ET.Element) -> PageSize:
     except ValueError:
         return 'a4'
     short = min(width, height)
-    # Letter is 12240 twips wide (8.5 in); A4 is 11906 (210 mm).
     return 'letter' if short and abs(short - 12240) < abs(short - 11906) else 'a4'
 
 
@@ -337,8 +325,6 @@ def _is_heading(para: _Para) -> bool:
 
 
 def _parse_dates(text: str) -> tuple[str, str | None, bool, int, int] | None:
-    """Return (start, end, current, match_start, match_end) of the last date range in ``text``."""
-
     def fmt(month: str | None, year: str) -> str:
         if month and month.isdigit() and 1 <= int(month) <= 12:
             return f'{year}-{int(month):02d}'
@@ -411,7 +397,6 @@ def _entry_from(head: _Para, title_line: _Para) -> tuple[str, str, LockedEntry] 
 
 
 def _entry_three(head: _Para, title_line: _Para, detail: _Para) -> tuple[str, str, LockedEntry] | None:
-    """Institution / title / ``detail · place · dates`` layout. Returns (company, detail, locked)."""
     if head.numbered or detail.numbered or not head.starts_bold or len(head.plain) > 160:
         return None
     parsed = _parse_dates(detail.raw)
@@ -435,7 +420,6 @@ def _entry_three(head: _Para, title_line: _Para, detail: _Para) -> tuple[str, st
 
 
 def _lead_in(para: _Para) -> tuple[str, str]:
-    """Split a leading bold ``Lead:`` prefix from the paragraph text."""
     runs = list(para.runs)
     prefix: list[str] = []
     index = 0
@@ -525,7 +509,6 @@ def _section_kind(title: str) -> SectionKind | None:
 
 
 def import_docx(data: bytes, *, language: DocumentLanguage | None = None) -> CvDocument:
-    """Parse a flowing single-column DOCX CV into a strict ``CvDocument``; never executes content."""
     parts = _read_archive(data)
     root = _parse_xml(parts['word/document.xml'], 'word/document.xml')
     rels = _relationships(parts.get('word/_rels/document.xml.rels'))
@@ -534,7 +517,6 @@ def import_docx(data: bytes, *, language: DocumentLanguage | None = None) -> CvD
     if not any(p.plain for p in paras):
         raise DocxImportError('The DOCX document contains no text.')
 
-    # ---- header: name, headline, contacts --------------------------------------------------
     texts = [i for i, p in enumerate(paras) if p.plain]
     name_index = next(
         (i for i in texts[:3] if paras[i].all_bold or paras[i].max_size >= 24),
@@ -564,7 +546,6 @@ def import_docx(data: bytes, *, language: DocumentLanguage | None = None) -> CvD
     photo = bool(parts.get('__has_media__')) and any(p.drawing for p in paras[: cursor + 1])
     contacts = _contacts(contact_paras)
 
-    # ---- body ----------------------------------------------------------------------------
     sections: list[_SectionDraft] = [_SectionDraft(title='', kind='profile', layout='paragraphs', paragraphs=True)]
     work_counter = 0
     study_counter = 0
@@ -575,12 +556,10 @@ def import_docx(data: bytes, *, language: DocumentLanguage | None = None) -> CvD
         para = body[index]
         section = sections[-1]
         nxt = body[index + 1] if index + 1 < len(body) else None
-        # Entries only after the first heading; the leading block is the profile.
         entry = _entry_from(para, nxt) if nxt is not None and len(sections) > 1 else None
         consumed = 2
         extra_intro = ''
         if entry is None and nxt is not None and len(sections) > 1 and index + 2 < len(body):
-            # Three-line variant: institution line, bold title line, detail line ending in dates.
             third = body[index + 2]
             if (nxt.starts_bold and not nxt.numbered and not _is_heading(para)
                     and _parse_dates(nxt.raw) is None and _entry_from(nxt, third) is None):
@@ -746,7 +725,7 @@ def _build(
                 for n, (lead, text) in enumerate(edraft.units[: max(budget, 0)], 1)
             ]
             budget -= len(bullets)
-            entries.append(Entry(id=edraft.entry_id, kind=edraft.kind, locked=edraft.locked,  # type: ignore[arg-type]
+            entries.append(Entry(id=edraft.entry_id, kind=edraft.kind, locked=edraft.locked,
                                  intro=intro, units=bullets))
         sections.append(Section(id=sid, kind=kind, title=draft.title if kind != 'profile' else '',
                                 group=draft.group if kind != 'profile' else '',

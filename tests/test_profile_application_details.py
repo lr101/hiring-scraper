@@ -1,4 +1,3 @@
-"""Application facts are validated and retained independently of profile labels."""
 import unittest
 from sqlalchemy.orm import Session
 from hiring_scraper.app import models

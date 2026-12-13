@@ -1,4 +1,3 @@
-"""Add a small, clearly synthetic starting point to an isolated app preview."""
 from __future__ import annotations
 
 import json

@@ -1,4 +1,3 @@
-"""Regression cases for a broad, evidence-backed project/product CV."""
 import unittest
 from unittest.mock import patch
 
@@ -22,7 +21,6 @@ CV = {
 
 class CvMatchingTests(unittest.TestCase):
 
-
     def test_cv_skill_vocabulary_recognizes_work_and_academic_evidence(self):
         skills = extract_profile_skills('Requirements gathering, product development, Figma, Trello, Kanban, '
                                         'process improvement, KPI monitoring, training and onboarding, '
@@ -32,7 +30,6 @@ class CvMatchingTests(unittest.TestCase):
                       'Fusion 360', '3D printing', 'SolidWorks', 'Prototyping'):
             self.assertIn(skill, skills)
 
-
     def test_optional_experience_and_employer_history_are_not_requirements(self):
         job = {'title': 'Project Coordinator', 'description':
                'We have 20 years of experience. Your tasks include project coordination. '
@@ -40,7 +37,6 @@ class CvMatchingTests(unittest.TestCase):
         enriched = enrich_job(job)
         self.assertIsNone(enriched['experience_years'])
         self.assertEqual(enriched['requirements'], [])
-
 
     def test_unrelated_required_duration_is_not_experience_or_a_skill_evidence_filter(self):
         for duration_clause in ('willingness to travel for six months',
@@ -54,13 +50,11 @@ class CvMatchingTests(unittest.TestCase):
                 self.assertTrue(any(row['value'] == 'Python' and row.get('kind') == 'skill'
                                     for row in enriched['requirements']))
 
-
     def test_large_html_prefix_does_not_hide_job_description(self):
         html = '<nav>' + ('Navigation item ' * 9000) + '</nav><main><h1>Projektkoordinatorin</h1>'
         html += '<p>German C1 required. Project management.</p></main>'
         extracted = plain_text(html)
         self.assertIn('German C1 required', extracted)
-
 
     def test_each_language_uses_its_own_cefr_level(self):
         result = enrich_job({'title': 'Project Coordinator', 'description':
@@ -79,7 +73,6 @@ class CvMatchingTests(unittest.TestCase):
                              'PV and construction experience required. Coordinate projects. ' * 10})
         self.assertEqual({row['value'].lower() for row in result['requirements']}, {'pv', 'construction'})
 
-
     def test_optional_and_mandatory_language_clauses_are_separate(self):
         for wording, expected in (
             ('German C1 preferred and English C1 required.', {'English': 'C1'}),
@@ -95,7 +88,6 @@ class CvMatchingTests(unittest.TestCase):
                                'Scrum preferred and PMP certification required.'})
         self.assertEqual(enriched['experience_years']['value'], 5)
         self.assertEqual({row['value'] for row in enriched['requirements']}, {'PMP', 'certification'})
-
 
     def test_german_tasks_heading_ends_requirement_section(self):
         enriched = enrich_job({'title': 'Project Coordinator', 'description':
@@ -118,7 +110,6 @@ class CvMatchingTests(unittest.TestCase):
         self.assertLessEqual(len(extracted), 240001)
         self.assertLessEqual(max(chunks), 120000)
 
-
     def test_comma_and_but_separate_optional_from_required_clauses(self):
         for text, expected in (
             ('German C1 preferred, English C1 required.', {'English': 'C1'}),
@@ -134,7 +125,6 @@ class CvMatchingTests(unittest.TestCase):
         qualifications = enrich_job({'title': 'Project Coordinator', 'description':
                                      'Scrum preferred, PMP certification required.'})
         self.assertEqual({row['value'] for row in qualifications['requirements']}, {'PMP', 'certification'})
-
 
     def test_punctuation_separated_language_levels_remain_explicit(self):
         for wording in ('German - C1 required', 'German: C1 required',
@@ -161,13 +151,11 @@ class CvMatchingTests(unittest.TestCase):
                 self.assertEqual({row['value']: row['level'] for row in enriched['languages']},
                                  {'German': 'C1'})
 
-
     def test_shared_required_cefr_list_keeps_both_languages(self):
         enriched = enrich_job({'title': 'Project Coordinator', 'description':
                                'German and English C1 required. Coordinate projects. ' * 10})
         self.assertEqual({row['value']: row['level'] for row in enriched['languages']},
                          {'German': 'C1', 'English': 'C1'})
-
 
     def test_shared_required_list_after_client_language_keeps_its_own_scope(self):
         enriched = enrich_job({'title': 'Project Coordinator', 'description':

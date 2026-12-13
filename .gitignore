@@ -9,7 +9,6 @@ frontend/dist/
 *.egg-info/
 *.sqlite3
 hiring.db
-# Scraper captures and local private inputs stay local.
 *.body
 data/
 .superpowers/

@@ -1,9 +1,3 @@
-"""Deterministic language and work-authorisation/visa ablation for offline eval.
-
-Removes language and work-authorisation/visa requirement sentences from a job's
-``description`` and structured ``raw_metadata`` fields without mutating the input
-job dictionary or dropping non-language/non-visa requirement sentences.
-"""
 from __future__ import annotations
 
 import copy
@@ -11,7 +5,6 @@ import copy
 import re
 from typing import Any
 
-# Common DE/EN abbreviations that end with a period and should not split sentences.
 _ABBREV_RE = re.compile(
     r"(?:"
     r"\b(?:z\.?\s*B|bzw|ca|Dr|Prof|etc|e\.g|i\.e|incl|inkl|min|mind|max|Nr|St|"
@@ -24,8 +17,6 @@ _ABBREV_RE = re.compile(
 
 _BULLET_RE = re.compile(r"^(\s*(?:[-*•–—]|\d+[.)])\s+)(.*)$")
 
-# Domain noun phrases where "German"/"English"/"Deutsch" is a domain qualifier,
-# NOT a language requirement (e.g. "German labour law", "German market").
 _NON_LANGUAGE_DOMAIN_RE = re.compile(
     r"\b(?:"
     r"(?:german|deutsch(?:e[nrms]?)?)\s+"
@@ -42,8 +33,6 @@ _NON_LANGUAGE_DOMAIN_RE = re.compile(
     re.I,
 )
 
-# Work-authorisation / visa / sponsorship patterns (DE + EN).
-# Carefully excludes software "authorization" (OAuth/API) and payment card "Visa".
 _VISA_WORK_AUTH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\bwork\s*[- ]?(?:permits?|authori[sz]ations?|eligibility|rights?)\b",
@@ -107,7 +96,6 @@ _VISA_WORK_AUTH_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-# Natural language names (DE + EN). Keep English "Polish" capitalized to avoid verb "polish".
 _LANG_NAME_CORE = (
     r"german|deutsch(?:e[nrms]?)?|"
     r"english|englisch(?:e[nrms]?)?|"
@@ -138,7 +126,6 @@ _LANG_NAME_CORE = (
 _LANG_NAME_RE = re.compile(rf"\b(?:{_LANG_NAME_CORE})\b", re.I)
 _POLISH_RE = re.compile(r"\bPolish\b")
 
-# Explicit language-skill compound nouns and working-language statements (always language).
 _EXPLICIT_LANG_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:deutsch|englisch|französisch|spanisch|italienisch|niederländisch|"
@@ -178,7 +165,6 @@ _EXPLICIT_LANG_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
-# CEFR levels (guarded against driving license classes like "Führerschein Klasse C1").
 _CEFR_LEVEL_RE = re.compile(
     r"(?<!Klasse\s)(?<!Autobahn\s)(?<!Bundesstraße\s)\b(?:A1|A2|B1|B2|C1|C2)\b"
 )
@@ -188,7 +174,6 @@ _DRIVING_LICENSE_RE = re.compile(
     re.I,
 )
 
-# Unambiguous fluency / proficiency words paired with a language name.
 _STRONG_FLUENCY_RE = re.compile(
     r"\b(?:"
     r"fluent|fluently|fluency|fließend\w*|fliessend\w*|flüssig\w*|fluessig\w*|"
@@ -207,7 +192,6 @@ _STRONG_FLUENCY_RE = re.compile(
     re.I,
 )
 
-# Quality/level adjectives or modality words immediately next to a language name.
 _QUALITY_ADJ = (
     r"(?:very\s+)?good|strong|excellent|outstanding|exceptional|solid|confident|"
     r"advanced|intermediate|basic|elementary|beginner|professional|business|"
@@ -237,7 +221,6 @@ _LANG_FOLLOWED_BY_QUAL_RE = re.compile(
     re.I,
 )
 
-# Short bare-language bullets like "- English", "- Deutsch und Englisch", "- English; basic German is helpful".
 _PURE_LANG_FILLER_RE = re.compile(
     rf"\b(?:{_LANG_NAME_CORE}|Polish|"
     r"and|or|und|oder|sowie|as\s+well\s+as|"
@@ -254,7 +237,6 @@ _PURE_LANG_FILLER_RE = re.compile(
     re.I,
 )
 
-# Structured raw_metadata keys dedicated to language or visa/work-authorisation.
 _META_DROP_KEY_RE = re.compile(
     r"^(?:languages?|language_requirements?|sprachkenntnisse|"
     r"visa|visa_sponsorship|sponsorship|work_permit|work_authorization|"
@@ -262,7 +244,6 @@ _META_DROP_KEY_RE = re.compile(
     re.I,
 )
 
-# Structured raw_metadata requirement fields that may contain text/lists of requirements.
 _META_REQUIREMENT_FIELDS: tuple[str, ...] = (
     "skills",
     "qualifications",
@@ -290,7 +271,6 @@ def _is_language_requirement(sentence: str) -> bool:
 
     has_lang = _has_language_name(cleaned)
 
-    # CEFR level (unless driving license sentence without a language name)
     if _CEFR_LEVEL_RE.search(cleaned):
         if has_lang or not _DRIVING_LICENSE_RE.search(cleaned):
             return True
@@ -306,7 +286,6 @@ def _is_language_requirement(sentence: str) -> bool:
     if _ADJ_BEFORE_LANG_RE.search(cleaned) or _LANG_FOLLOWED_BY_QUAL_RE.search(cleaned):
         return True
 
-    # Short bare language-list bullet (e.g. "English", "Deutsch und Englisch")
     residual = _PURE_LANG_FILLER_RE.sub(" ", cleaned)
     residual_words = re.findall(r"[A-Za-zÄÖÜäöüß0-9]+", residual)
     if not residual_words:
@@ -316,7 +295,6 @@ def _is_language_requirement(sentence: str) -> bool:
 
 
 def is_lang_visa_sentence(sentence: str) -> bool:
-    """Return True if ``sentence`` is a language or work-authorisation/visa requirement."""
     stripped = sentence.strip()
     if not stripped:
         return False
@@ -324,7 +302,6 @@ def is_lang_visa_sentence(sentence: str) -> bool:
 
 
 def _split_sentences(text: str) -> list[str]:
-    """Split a single line of text into sentences without breaking common abbreviations."""
     stripped = text.strip()
     if not stripped:
         return []
@@ -333,10 +310,8 @@ def _split_sentences(text: str) -> list[str]:
     for match in re.finditer(r"([.!?]+)(\s+)", stripped):
         end_punct = match.end(1)
         candidate = stripped[start:end_punct]
-        # Avoid splitting on abbreviations like "z.B.", "Dr.", "e.g.", or ordinal numbers "1."
         if match.group(1) == "." and _ABBREV_RE.search(candidate):
             continue
-        # Only split when the next token begins a new sentence (capital letter, digit, paren, quote)
         next_pos = match.end()
         if next_pos < len(stripped) and not re.match(r"[\"'(\[A-ZÄÖÜ0-9]", stripped[next_pos]):
             continue
@@ -348,8 +323,6 @@ def _split_sentences(text: str) -> list[str]:
     return parts
 
 
-# This evaluator uses its own recognizers and removes whole conjuncts. The
-# authored pairs separately test cases where heuristic editing is ambiguous.
 _COORDINATION = re.compile(
     r"\([^()]*\)|,\s*(?:and\s+|und\s+)?|"
     r"\s+(?:as well as|in addition to|sowie|and|und|plus)\s+", re.I,
@@ -363,7 +336,6 @@ _SHARED_SUFFIX = re.compile(
 
 
 def _filter_sentence(sentence: str) -> tuple[str | None, list[str]]:
-    """Remove independently detected language/authorization text for metric ablation."""
     if ";" in sentence:
         results = [_filter_sentence(part.strip()) for part in sentence.split(";") if part.strip()]
         removed = [quote for _, quotes in results for quote in quotes]
@@ -412,10 +384,6 @@ def _filter_sentence(sentence: str) -> tuple[str | None, list[str]]:
 
 
 def strip_lang_visa_text(text: str) -> tuple[str, list[str]]:
-    """Remove language and work-authorisation/visa sentences from ``text``.
-
-    Returns ``(cleaned_text, removed_sentences)``.
-    """
     if not text:
         return text, []
 
@@ -447,14 +415,12 @@ def strip_lang_visa_text(text: str) -> tuple[str, list[str]]:
         if kept_sentences:
             kept_lines.append(f"{prefix}{' '.join(kept_sentences)}")
 
-    # Collapse >2 consecutive blank lines and trim outer whitespace.
     joined = "\n".join(kept_lines)
     joined = re.sub(r"\n{3,}", "\n\n", joined).strip()
     return joined, removed
 
 
 def _ablate_structured_value(value: Any) -> tuple[Any, bool]:
-    """Recursively clean language/visa items from structured metadata values."""
     if isinstance(value, str):
         cleaned, removed = strip_lang_visa_text(value)
         return cleaned, bool(removed)
@@ -474,7 +440,6 @@ def _ablate_structured_value(value: Any) -> tuple[Any, bool]:
                 cleaned_item, item_changed = _ablate_item_dict(item)
                 if item_changed:
                     changed = True
-                # Drop dict entries whose sole content was removed or language/visa
                 if cleaned_item:
                     new_items.append(cleaned_item)
                 elif item:
@@ -488,8 +453,6 @@ def _ablate_structured_value(value: Any) -> tuple[Any, bool]:
 
 
 def _ablate_item_dict(item: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    """Clean a dict element inside a structured requirement list."""
-    # If the item has a text/name/value/description field that is itself a language/visa item, drop it.
     text_fields = ("text", "description", "value", "name", "label")
     cleaned: dict[str, Any] = {}
     changed = False
@@ -519,7 +482,6 @@ def _ablate_item_dict(item: dict[str, Any]) -> tuple[dict[str, Any], bool]:
 
 
 def _ablate_metadata_dict(meta: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    """Clean language/visa keys and requirement text fields inside a metadata dict."""
     result: dict[str, Any] = {}
     changed = False
     for key, val in meta.items():
@@ -548,12 +510,6 @@ ABLATED_MARKER = "_eval_ablated"
 
 
 def ablate_lang_visa(job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    """Return ``(ablated_job, changed)`` with language/visa requirements removed.
-
-    Does not mutate ``job``. ``changed`` is True iff at least one language or
-    work-authorisation/visa requirement was removed from ``description`` or
-    ``raw_metadata``.
-    """
     ablated = copy.deepcopy(job)
     changed = False
 
@@ -571,8 +527,6 @@ def ablate_lang_visa(job: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             ablated["raw_metadata"] = cleaned_meta
             changed = True
 
-    # Recorded model outputs of the original posting are reused for the ablated copy
-    # (the removed clauses are scored by the gates); tell the fixture loader so.
     if changed:
         ablated[ABLATED_MARKER] = True
     return ablated, changed

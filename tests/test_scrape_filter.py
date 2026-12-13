@@ -1,4 +1,3 @@
-"""The profile's deterministic filters apply when postings are scraped (scrape_filter)."""
 import unittest
 from unittest.mock import patch
 
@@ -112,9 +111,7 @@ class ScrapeFilterTests(unittest.TestCase):
                 with self.factory.begin() as session:
                     session.execute(models.Job.__table__.delete())
                 self.scan([NEAR, FAR, SALES, PARIS], path=path)
-                # Tier 1: a new posting that works only abroad is never stored.
                 self.assertEqual(set(self.ids()), {'near', 'far', 'sales'})
-                # Tier 2: stored postings the profile hides are marked and skip analysis.
                 self.assertEqual(self.verdicts(), {'far': 'outside_area', 'sales': 'gated_out'})
                 self.assertEqual(self.queued(), {'near'})
                 self.drain_matches()
@@ -125,7 +122,6 @@ class ScrapeFilterTests(unittest.TestCase):
             stored = models.Job(feed_id=self.feed_id, external_id='paris', title='Backend Developer',
                                 url='https://example.test/jobs/paris', description=DESCRIPTION)
             session.add(stored)
-        # A stored foreign posting is updated (and marked), never dropped or closed.
         self.scan([NEAR, PARIS])
         self.scan([NEAR, PARIS])
         with self.factory() as session:
@@ -136,28 +132,25 @@ class ScrapeFilterTests(unittest.TestCase):
 
     def test_widening_and_narrowing_the_area_rechecks_stored_postings_in_the_background(self):
         self.scan([NEAR, FAR])
-        self.reconcile()  # Initial sweep: nothing changes.
+        self.reconcile()
         self.drain_matches()
         self.assertEqual(self.verdicts(), {'far': 'outside_area'})
         far_id = self.ids()['far']
         self.set_area(radius_km=1000)
         self.assertGreater(self.reconcile(), 0)
         self.assertEqual(self.verdicts(), {})
-        # The widened posting is fresh, so it enters the analysis queue and is rematched.
         self.assertEqual(self.queued(), {'near', 'far'})
         with self.factory() as session:
             self.assertIsNotNone(session.get(models.MatchDirtyJob, far_id))
         self.drain_matches()
         self.assertEqual(self.matched(), {'near', 'far'})
 
-        # Narrow again: the untouched automatic entry and queue row go, user stages stay.
         with self.factory.begin() as session:
             session.add(models.JobApplication(profile_id=self.profile_id, job_id=self.ids()['near'],
                                               status='open'))
         self.set_area(radius_km=1, latitude=53.55, longitude=9.99, city='Hamburg')
         self.reconcile()
         self.assertEqual(self.verdicts(), {'near': 'outside_area'})
-        # The user saved the near posting: it keeps its queue row and match.
         self.assertEqual(self.queued(), {'near', 'far'})
         self.drain_matches()
         self.assertEqual(self.matched(), {'near', 'far'})
@@ -207,7 +200,6 @@ class ScrapeFilterTests(unittest.TestCase):
             session.add(models.JobAnalysisQueue(job_id=self.ids()['far'], queued_at=self.now))
         with patch.object(job_analysis_worker, 'SessionLocal', self.factory):
             job_analysis_worker.reconcile_queues()
-        # The stray row of the filtered posting is pruned and not re-inserted.
         self.assertEqual(self.queued(), {'near'})
 
     def test_switching_the_filter_off_and_on_rechecks_stored_postings(self):
@@ -216,7 +208,6 @@ class ScrapeFilterTests(unittest.TestCase):
         far_id = self.ids()['far']
         with patch.dict('os.environ', {'SCRAPE_FILTER': '0'}):
             with self.factory() as session:
-                # Stored verdicts stop hiding postings at once.
                 self.assertEqual(job_search._filtered_without_user_state(session, [far_id]), set())
             self.assertGreater(self.reconcile(), 0)
             self.assertEqual(self.verdicts(), {})
@@ -236,7 +227,6 @@ class ScrapeFilterTests(unittest.TestCase):
         with self.factory.begin() as session:
             company_id = session.get(models.JobFeed, self.feed_id).company_id
             source_changes.companies_changed(session, [company_id])
-        # Only location verdicts are marked; the verdict still applies until re-checked.
         self.assertEqual(self.spec_hashes(), {'far': scrape_filter.RECHECK_MARK, 'sales': current})
         self.assertEqual(self.verdicts(), {'far': 'outside_area', 'sales': 'gated_out'})
         self.assertGreater(self.reconcile(), 0)
@@ -251,7 +241,6 @@ class ScrapeFilterTests(unittest.TestCase):
         self.set_area(radius_km=1000)
         self.reconcile()
         self.assertEqual(self.verdicts(), {})
-        # An ingestion that loaded the old area commits its verdict after the sweep.
         with self.factory.begin() as session:
             session.add(models.JobFilter(job_id=far_id, reason='outside_area', spec_hash='old-spec'))
         self.assertGreater(self.reconcile(), 0)
@@ -295,7 +284,6 @@ class DropNewPostingTests(unittest.TestCase):
         self.assertFalse(scrape_filter.drop_new_posting(*self.fields('Somewhere', None), country='DE'))
         self.assertFalse(scrape_filter.drop_new_posting(*self.fields('Remote', None, remote=True), country='DE'))
         self.assertFalse(scrape_filter.drop_new_posting(*self.fields('Paris, France', 'FR'), country=''))
-        # Remote work restricted to a region the parser cannot resolve is kept.
         europe = ({'title': 'Developer', 'location_text': 'Remote', 'is_remote': True, 'work_arrangement': 'remote',
                    'raw_metadata': {'applicantLocationRequirements': {'@type': 'Country', 'name': 'Europe'}}}, [])
         self.assertFalse(scrape_filter.drop_new_posting(*europe, country='DE'))

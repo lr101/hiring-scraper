@@ -24,7 +24,6 @@ class DiscoveryWorkerTests(unittest.TestCase):
         self.patches = [
             patch.object(worker, "SessionLocal", self.factory),
             patch.object(feed_worker, "SessionLocal", self.factory),
-            # Process-wide sweep cursors: start each test as a fresh worker.
             patch.dict(worker._KNOWN_CAREER_CURSOR, {"id": 0, "next_at": 0.0}),
             patch.dict(worker._COUNTRY_QUEUE_CURSOR, {}, clear=True),
         ]
@@ -368,7 +367,6 @@ class DiscoveryWorkerTests(unittest.TestCase):
             self.assertEqual(runs[0].status, "career_content_found")
             self.assertEqual(runs[0].pages_checked, 1)
 
-
     def test_discovery_reserves_updated_and_omitted_jobs_across_all_boards(self):
         company_id = self._company()
         _, run_id = worker._claim_due_company()
@@ -458,7 +456,6 @@ class FeedWorkerSafetyTests(unittest.TestCase):
     def test_feed_edit_lock_serializes_with_in_flight_result_persistence(self):
         feed_id, run_id = self._feed_and_run(revision=1)
         api_session = self.factory()
-        # Mirror update_managed_feed: company first, then a full-strength feed lock.
         company_id = api_session.scalar(select(JobFeed.company_id).where(JobFeed.id == feed_id))
         api_session.scalar(select(Company.id).where(Company.id == company_id).with_for_update())
         api_session.scalar(select(JobFeed.id).where(JobFeed.id == feed_id).with_for_update())
@@ -466,7 +463,6 @@ class FeedWorkerSafetyTests(unittest.TestCase):
         worker_errors = []
 
         def observe_worker_update(_connection, _cursor, statement, _parameters, _context, _executemany):
-            # The writer queues on the company row before it reaches the feed.
             if (threading.current_thread().name == "feed-result-persist" and
                     "FROM COMPANIES" in statement.upper() and "FOR UPDATE" in statement.upper()):
                 worker_update_started.set()
@@ -479,7 +475,7 @@ class FeedWorkerSafetyTests(unittest.TestCase):
         def persist_old_response():
             try:
                 feed_worker._persist_result(feed_id, run_id, metadata, b"", source_revision=1)
-            except Exception as error:  # surfaced in the owning test thread below
+            except Exception as error:
                 worker_errors.append(error)
 
         thread = threading.Thread(target=persist_old_response, name="feed-result-persist")
@@ -540,7 +536,6 @@ class FeedWorkerSafetyTests(unittest.TestCase):
         feed_id, run_id = self._feed_and_run()
         with self.factory.begin() as session:
             profile = UserProfile(name='Concurrent closure', preferences={})
-            # One earlier complete miss: this scan is the one that closes the job.
             job = Job(feed_id=feed_id, external_id='closing', title='Closing role', url='https://acme.example/jobs/closing',
                       missing_complete_scans=1)
             session.add_all([profile, job])

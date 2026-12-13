@@ -1,4 +1,3 @@
-"""Journey feedback ranking, provider-consistent reuse, fair profile scheduling and SIGTERM drain."""
 import math
 import os
 import signal
@@ -31,7 +30,6 @@ class FeedbackCentroidTests(unittest.TestCase):
         self.assertTrue(two.active)
         self.assertIsNone(two.negative)
         self.assertAlmostEqual(math.sqrt(sum(x * x for x in two.positive)), 1.0)
-        # Interview counts double: the centroid leans towards it.
         self.assertGreater(two.positive[1], two.positive[0])
         self.assertAlmostEqual(two.positive[1] / two.positive[0], 2.0)
 
@@ -44,7 +42,7 @@ class FeedbackCentroidTests(unittest.TestCase):
         self.assertEqual((centroids.positive_count, centroids.negative_count), (0, 1))
         both = gate.feedback_centroids([('not_interested', axis(2)), ('not_interested', axis(2)),
                                         ('open', [0.0, 0.0, 0.0, 0.0]), ('open', None)])
-        self.assertIsNone(both.positive)  # Empty vectors do not count as samples.
+        self.assertIsNone(both.positive)
         self.assertEqual(both.negative, tuple(axis(2)))
 
     def test_vectors_of_another_dimension_are_never_mixed(self):
@@ -59,12 +57,11 @@ class FeedbackCentroidTests(unittest.TestCase):
                                          ('not_interested', axis(1)), ('not_interested', axis(1))])
         self.assertEqual(gate.feedback_adjustment(axis(0), liked), gate.FEEDBACK_MAX_PRERANK)
         self.assertEqual(gate.feedback_adjustment(axis(1), disliked), -gate.FEEDBACK_MAX_PRERANK)
-        self.assertEqual(gate.feedback_adjustment(axis(2), mixed), 0.0)  # Unrelated posting: no nudge.
+        self.assertEqual(gate.feedback_adjustment(axis(2), mixed), 0.0)
         self.assertEqual(gate.feedback_adjustment(axis(1), liked), 0.0)
         self.assertEqual(gate.feedback_adjustment(axis(0), gate.FeedbackCentroids()), 0.0)
         self.assertEqual(gate.feedback_adjustment(None, liked), 0.0)
         self.assertEqual(gate.feedback_adjustment(axis(0), None), 0.0)
-        # Just above neutral: a small, proportional nudge.
         near = [0.9, math.sqrt(1 - 0.81), 0.0, 0.0]
         self.assertAlmostEqual(gate.feedback_adjustment(near, liked),
                                gate.FEEDBACK_GAIN * (0.9 - gate.FEEDBACK_NEUTRAL_SIMILARITY))
@@ -103,7 +100,6 @@ class ScoreFeedbackTests(unittest.TestCase):
         self.assertEqual(boosted['score'], min(100, plain['score'] + 4))
         self.assertEqual(capped['score'], min(100, plain['score'] + int(FEEDBACK_MAX_POINTS)))
         self.assertEqual(lowered['score'], max(0, plain['score'] - int(FEEDBACK_MAX_POINTS)))
-        # The raw (pre-calibration) ledger total is unchanged: calibration never amplifies feedback.
         self.assertEqual(boosted['calibration']['raw'], plain['calibration']['raw'])
         entry = next(entry for entry in boosted['explanation'] if entry['signal'] == FEEDBACK_SIGNAL)
         self.assertEqual(entry['contribution'], 4.0)
@@ -126,7 +122,7 @@ class PrerankFeedbackWiringTests(unittest.TestCase):
         session.scalars.return_value.all.return_value = jobs
         centroids = {3: gate.feedback_centroids([('open', axis(0)), ('interview', axis(0)),
                                                  ('not_interested', axis(1)), ('not_interested', axis(1))]),
-                     99: gate.feedback_centroids([('open', axis(2)), ('open', axis(2))])}  # Deleted profile.
+                     99: gate.feedback_centroids([('open', axis(2)), ('open', axis(2))])}
         vectors = {1: axis(0), 2: axis(1), 3: axis(2)}
         with mock.patch.object(worker, '_profiles', return_value=[profile]), \
                 mock.patch.object(worker, 'analysis_rule_out', return_value=None), \
@@ -135,10 +131,10 @@ class PrerankFeedbackWiringTests(unittest.TestCase):
             first = worker._prerank_scores(session, {1: 0.82, 2: 0.82, 3: 0.82})
             second = worker._prerank_scores(session, {1: 0.82, 2: 0.82, 3: 0.82})
         self.assertEqual(first, second)
-        self.assertEqual(loaded.call_count, 1)  # Cached within the TTL.
+        self.assertEqual(loaded.call_count, 1)
         self.assertAlmostEqual(first[1], 0.82 + gate.FEEDBACK_MAX_PRERANK)
         self.assertAlmostEqual(first[2], 0.82 - gate.FEEDBACK_MAX_PRERANK)
-        self.assertAlmostEqual(first[3], 0.82)  # Only current profiles' feedback applies.
+        self.assertAlmostEqual(first[3], 0.82)
 
     def test_no_feedback_skips_the_embedding_query_and_a_failure_degrades_to_none(self):
         profile = SimpleNamespace(id=3, source_version=1, created_at=1, updated_at=1, preferences={},
@@ -183,7 +179,7 @@ class ProviderConsistencyTests(unittest.TestCase):
         self.assertNotIn('provider', reused)
 
         session = self._session_with([(2, luna_payload)])
-        self.assertIsNone(worker._reusable_payload(session, job, lines, ['t', 'd', 'r'], 'h'))  # Default local.
+        self.assertIsNone(worker._reusable_payload(session, job, lines, ['t', 'd', 'r'], 'h'))
         reused = worker._reusable_payload(session, job, lines, ['t', 'd', 'r'], 'h', 'luna')
         self.assertEqual((reused['reused_from'], reused['provider']), (2, 'luna'))
 
@@ -211,13 +207,12 @@ class ProviderConsistencyTests(unittest.TestCase):
                 worker._evidence_pair(1, 2, 't', embed_fn=None, rerank_fn=worker.rerank)
             return computed.call_count
 
-        self.assertEqual(run({'items': []}, luna_active=False), 0)  # Current local evidence: dropped.
+        self.assertEqual(run({'items': []}, luna_active=False), 0)
         self.assertEqual(run({'items': [], 'provider': 'luna'}, luna_active=True), 0)
-        self.assertEqual(run({'items': []}, luna_active=True), 1)  # Local evidence while Luna runs.
+        self.assertEqual(run({'items': []}, luna_active=True), 1)
         self.assertEqual(run({'items': [], 'provider': 'luna'}, luna_active=False), 1)
 
     def test_version_strings_stay_provider_free(self):
-        # The API and source tracking compare these exactly; the provider lives in the payload.
         self.assertNotIn(':luna', worker.ANALYSIS_VERSION)
         self.assertNotIn(':luna', worker.EVIDENCE_VERSION)
 
@@ -285,8 +280,8 @@ class StopDrainTests(unittest.TestCase):
         finished = []
 
         def cycle(**_kwargs):
-            worker.STOP.set()  # SIGTERM arrives mid-cycle ...
-            finished.append(True)  # ... and the cycle still completes.
+            worker.STOP.set()
+            finished.append(True)
             return True
 
         with mock.patch.object(worker, 'run_cycle', side_effect=cycle) as run, \
@@ -295,7 +290,7 @@ class StopDrainTests(unittest.TestCase):
             worker.run_forever(prune_interval=0.0)
         self.assertEqual(run.call_count, 1)
         self.assertEqual(finished, [True])
-        prune.assert_not_called()  # No new maintenance once draining.
+        prune.assert_not_called()
 
     def test_draining_run_cycle_starts_no_new_analysis_batch(self):
         worker.STOP.set()

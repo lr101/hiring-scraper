@@ -1,4 +1,3 @@
-"""Explicit CV board imports must not duplicate profiles or silently seed them."""
 import json
 import tempfile
 import unittest
@@ -49,7 +48,7 @@ class CVBoardImportTests(unittest.TestCase):
             profile.write_text(json.dumps({'name': 'Anonymous project profile', 'skills': ['Python'],
                 'summary': 'Software developer building data pipelines for research teams.'}))
             import_board(session, profile, [])
-            session.commit()  # strict mode fails here if the profile change is undeclared
+            session.commit()
             self.assertIsNone(session.get(UserProfile, profile_id).match_index_version)
 
     def test_invalid_profile_does_not_import_jobs(self):

@@ -1,4 +1,3 @@
-"""Write paths declare source changes; the detector reports any they forget."""
 import unittest
 from unittest.mock import patch
 
@@ -26,7 +25,6 @@ class SourceChangesTests(unittest.TestCase):
             self.job_id, self.profile_id, self.feed_id = job.id, self.profile.id, feed.id
 
     def application_write(self):
-        """Pretend a flush comes from application code, which strict mode verifies."""
         return patch.object(source_changes, '_from_test_code', return_value=False)
 
     def test_undeclared_application_write_fails_in_strict_mode(self):
@@ -74,11 +72,11 @@ class SourceChangesTests(unittest.TestCase):
                 self.factory() as session:
             session.get(Job, self.job_id).title = 'Renamed'
             source_changes.jobs_changed(session, [self.job_id])
-            with session.begin_nested():  # released savepoint: no early publication
+            with session.begin_nested():
                 session.execute(select(1))
             self.assertEqual(published, [])
             try:
-                with session.begin_nested():  # e.g. a deferred hold_profiles(wait=False)
+                with session.begin_nested():
                     raise RuntimeError('savepoint rolled back')
             except RuntimeError:
                 pass
@@ -109,14 +107,12 @@ class SourceChangesTests(unittest.TestCase):
             session.add(JobAnalysis(job_id=job.id, version=VERSION, source_hash=source_hash(lines), status='ok',
                                     payload={'lines': lines, 'duties': [], 'requirements': []}))
         with self.factory() as session:
-            # Unchanged inputs keep the analysis current.
             source_changes.jobs_changed(session, [self.job_id])
             session.commit()
             self.assertEqual(session.scalar(select(JobAnalysis.status)), 'ok')
             session.get(Job, self.job_id).description = 'You will coordinate clinical trials across several hospital sites.'
             source_changes.jobs_changed(session, [self.job_id])
             session.commit()
-            # The old analysis stays in use (refreshing) until the worker replaces it.
             row = session.scalar(select(JobAnalysis))
             self.assertEqual(row.status, 'stale')
             self.assertTrue(row.payload['lines'])
@@ -161,7 +157,6 @@ class SourceChangesTests(unittest.TestCase):
             self.assertEqual(search_snapshots.search_generation(session), before)
             self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [self.job_id])
 
-        # Updating a profile's search area queues its own prewarm without bumping global generation.
         with self.application_write(), self.factory() as session:
             profile = session.get(UserProfile, self.profile_id)
             profile.preferences = {
@@ -209,7 +204,6 @@ class SourceChangesTests(unittest.TestCase):
         with self.factory() as session:
             self.assertEqual(session.scalars(select(MatchDirtyJob.job_id)).all(), [])
 
-        # Match-relevant company edit queues only active jobs, not closed ones.
         with self.application_write(), self.factory() as session:
             feed = session.get(JobFeed, self.feed_id)
             feed.company.country_code = 'DE'
@@ -240,7 +234,6 @@ class SourceChangesTests(unittest.TestCase):
             self.assertEqual(row.raw_similarity, 0.85)
             self.assertEqual(row.profile_set_hash, 'profile-hash')
 
-        # Editing the title resets cached similarity so pre-rank re-scores it.
         with self.application_write(), self.factory() as session:
             job = session.get(Job, self.job_id)
             job.title = 'Principal Platform Engineer'

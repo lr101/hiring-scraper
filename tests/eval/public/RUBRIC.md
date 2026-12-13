@@ -23,7 +23,6 @@ the rank and stays visible.
 
 | Tag | Hide when |
 |---|---|
-| `hard_hide_cefr` | The posting states a CEFR minimum above the saved level for that language ("Deutsch C1", "English at C1 level is required"), or mandatory native-level German. |
 | `hard_hide_excluded_term` | The job title contains a term from the profile's `excluded_terms`. |
 | `hard_hide_declined_onsite` | The saved profile has `willing_to_work_onsite: false` and the posting text explicitly requires on-site presence ("five days a week in the office", "remote work is not possible"). |
 | `hard_hide_work_permit` | The posting requires an existing work permit or right to work for the named jurisdiction and excludes sponsorship, while the profile says `authorized_to_work: false` there. |
@@ -33,6 +32,7 @@ A hidden case is graded on content fit but capped at **grade 1**: an ineligible 
 
 Never hidden (the matcher must keep these visible), tagged accordingly:
 
+- `soft_cefr_gap` describes a stated minimum above the saved level. Penalize the gap without hiding the posting.
 - `qualitative_language`: fluency wording without a CEFR level.
 - `seniority_gap`: seniority or leadership above the profile.
 - `metadata_only_onsite`: `work_arrangement: onsite` metadata without any attendance text.

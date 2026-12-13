@@ -1,4 +1,3 @@
-"""Semantic search backfill stays bounded on PostgreSQL; use a disposable TEST_POSTGRES_URL."""
 import unittest
 from unittest.mock import patch
 
@@ -43,7 +42,6 @@ class SemanticBackfillTests(unittest.TestCase):
             item.stop()
 
     def seed(self, jobs, spacing=1):
-        """Create rows as if they predate the semantic index."""
         with self.factory.begin() as session:
             company = Company(source='test', source_id='c', name='Employer',
                               website_url='https://example.test/', career_status='unknown')
@@ -54,7 +52,6 @@ class SemanticBackfillTests(unittest.TestCase):
                                 title=f'Engineer {index}', url=f'https://example.test/{index}')
                             for index in range(jobs))
         with self.factory.begin() as session:
-            # Database triggers queue new rows; these must look like pre-index inventory.
             session.execute(text('DELETE FROM semantic_search_refreshes'))
 
     def indexed(self, entity_type):
@@ -76,7 +73,6 @@ class SemanticBackfillTests(unittest.TestCase):
         self.fail('backfill did not finish')
 
     def test_backfill_indexes_sparse_ids_across_windows_then_stops_scanning(self):
-        # Gaps wider than one window must not end the pass early.
         self.seed(30, spacing=370)
         with patch.object(worker, '_embedder', FakeEmbedder()):
             self.drain()
@@ -146,14 +142,12 @@ class SemanticBackfillTests(unittest.TestCase):
         self.assertEqual(self.indexed('company'), set(ids.values()))
         calls_after_initial = embedder.calls
 
-        # A no-op UPDATE on embedded columns must neither delete the vector nor queue a refresh.
         with self.factory.begin() as session:
             session.execute(text("UPDATE companies SET name = name WHERE id = :id"), {'id': ids['live']})
         with self.factory() as session:
             self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id)).all(), [])
             self.assertEqual(self.indexed('company'), set(ids.values()))
 
-        # A real edit removes the previous vector until the worker replaces it.
         with self.factory.begin() as session:
             session.execute(text("UPDATE companies SET name = 'Live Employer AG' WHERE id = :id"),
                             {'id': ids['live']})
@@ -161,7 +155,6 @@ class SemanticBackfillTests(unittest.TestCase):
             self.assertEqual(self.indexed('company'), set(ids.values()) - {ids['live']})
             self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id)).all(), [ids['live']])
 
-        # Re-queuing with unchanged content_hash skips embedding and upserting.
         with patch.object(worker, '_embedder', embedder):
             self.drain()
         self.assertGreater(embedder.calls, calls_after_initial)
@@ -174,7 +167,6 @@ class SemanticBackfillTests(unittest.TestCase):
         with self.factory() as session:
             self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id)).all(), [])
 
-        # Crawl metadata is independent of the embedded text.
         with self.factory.begin() as session:
             session.execute(text("UPDATE companies SET website_url = 'https://bakery.example/' WHERE id = :id"),
                             {'id': ids['no_site']})
@@ -195,7 +187,6 @@ class SemanticBackfillTests(unittest.TestCase):
         with self.factory() as session:
             self.assertEqual(self.indexed('job'), set())
             self.assertEqual(session.scalars(select(SemanticSearchRefresh.entity_id)).all(), [1])
-
 
     def test_edit_during_embedding_cannot_restore_stale_vector(self):
         self.seed(1)

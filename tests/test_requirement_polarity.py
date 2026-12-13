@@ -1,4 +1,3 @@
-"""Literal qualification wording must retain its local scope and polarity."""
 import unittest
 
 from hiring_scraper.requirements import qualification_rows, scoped_sentences, structured_text

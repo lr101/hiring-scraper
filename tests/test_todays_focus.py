@@ -1,4 +1,3 @@
-"""Today's focus offers three achievable next steps instead of the whole Journey."""
 import unittest
 from datetime import timedelta
 from unittest.mock import patch
@@ -45,7 +44,7 @@ class TodaysFocusTests(unittest.TestCase):
         self.track(self.jobs[1], score=90)
         self.track(self.jobs[2], score=70)
         self.track(self.jobs[3], 'open', score=20)
-        self.track(self.jobs[4], 'waiting_for_reply', score=99)  # already sent
+        self.track(self.jobs[4], 'waiting_for_reply', score=99)
         ready = self.jobs[0].id
         with patch.object(focus, '_documents_ready', side_effect=lambda _s, _p, job_id: job_id == ready):
             result = self.focus()
@@ -71,7 +70,6 @@ class TodaysFocusTests(unittest.TestCase):
         self.assertEqual(self.focus()['sent_today'], 0)
         self.track(self.jobs[0], 'waiting_for_reply')
         self.track(self.jobs[1], 'automated_application')
-        # Switching between sent stages must not count the same application twice.
         self.track(self.jobs[1], 'waiting_for_reply')
         result = self.focus()
         self.assertEqual(result['sent_today'], 2)

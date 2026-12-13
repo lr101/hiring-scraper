@@ -1,4 +1,3 @@
-"""Apply-session invariants: Radius never submits and the browser stays on public hosts."""
 from __future__ import annotations
 
 import json
@@ -116,8 +115,6 @@ class McpBridge(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')
 class BrowserGuard(unittest.TestCase):
-    """Drive the tools exactly as Codex would, on the fictional ATS fixture."""
-
     def setUp(self):
         os.environ['RADIUS_APPLY_ALLOW_PRIVATE'] = '1'
         SUBMISSIONS.clear()
@@ -130,7 +127,7 @@ class BrowserGuard(unittest.TestCase):
         while self.session.state != 'ready' and time.monotonic() < deadline:
             time.sleep(0.2)
         self.assertEqual(self.session.state, 'ready')
-        self.session._agent_active = True  # the tools refuse to act unless Codex is in control
+        self.session._agent_active = True
 
     def tearDown(self):
         self.session.close()
@@ -192,18 +189,15 @@ class BrowserGuard(unittest.TestCase):
         page = self.tool('observe')
         with self.assertRaises(apply_session.ToolRefused):
             self.tool('click', ref=self.ref(page, 'Bewerbung absenden'))
-        # Consent is the applicant's decision in both directions, via set_checked or click.
         privacy = self.ref(page, 'Datenschutzerklärung')
         for action in (lambda: self.tool('set_checked', ref=privacy, checked=True),
                        lambda: self.tool('click', ref=privacy)):
             with self.assertRaises(apply_session.ToolRefused):
                 action()
         self.assertFalse(self.session.call(self.session.page.is_checked('input[name=privacy]')))
-        # Enter in a filled text field would submit the form too.
         self.session.call(self.session.page.focus('input[name=first]'))
         with self.assertRaises(apply_session.ToolRefused):
             self.tool('press_key', key='Enter')
-        # Even a scripted submit is blocked at the network layer while Codex is in control.
         self.session.call(self.session.page.evaluate("document.getElementById('application').submit()"))
         time.sleep(1.5)
         self.assertEqual(SUBMISSIONS, [])
@@ -217,7 +211,6 @@ class BrowserGuard(unittest.TestCase):
         for label in ('Anrede', 'Vorname', 'Nachname', 'E-Mail'):
             self.assertIn(label, notes)
         self.assertIn('Check the draft wording.', notes)
-        # Optional blanks and fields on a later, hidden step are not current blockers.
         self.assertNotIn('Telefonnummer', notes)
         self.assertNotIn('Gehaltsvorstellung', notes)
         self.assertEqual(self.session.call(self.session.page.input_value('input[name=email]')), 'invalid-email')
@@ -324,7 +317,6 @@ class BrowserGuard(unittest.TestCase):
         self.assertIn('cv', field_names)
         self.assertNotIn('hidden_step_cv', field_names)
 
-        # 1. Hidden <input type="file"> inside a visible dropzone uploads directly.
         cv_ref = next(f['ref'] for f in page['frames'][0]['fields'] if f.get('name') == 'cv')
         upload_res = self.tool('upload_file', ref=cv_ref, document='cv')
         self.assertEqual(upload_res['uploaded'], 'cv.pdf')
@@ -335,7 +327,6 @@ class BrowserGuard(unittest.TestCase):
             ['cv.pdf'],
         )
 
-        # 2. Styled upload button that dynamically opens a file chooser works via expect_file_chooser.
         btn_ref = next(b['ref'] for b in page['frames'][0]['buttons'] if 'Datei vom Gerät wählen' in b['text'])
         dyn_res = self.tool('upload_file', ref=btn_ref, document='cv')
         self.assertEqual(dyn_res['uploaded'], 'cv.pdf')
@@ -344,12 +335,10 @@ class BrowserGuard(unittest.TestCase):
             'cv.pdf',
         )
 
-        # 3. Styled hidden checkbox toggles without failing scroll_into_view_if_needed.
         permit_ref = next(f['ref'] for f in page['frames'][0]['fields'] if f.get('name') == 'permit')
         self.tool('set_checked', ref=permit_ref, checked=True)
         self.assertTrue(self.session.call(self.session.page.is_checked('input[name=permit]')))
 
-        # 4. upload_file refuses final submit controls and never submits.
         submit_ref = next(b['ref'] for b in page['frames'][0]['buttons'] if 'Bewerbung absenden' in b['text'])
         with self.assertRaises(apply_session.ToolRefused):
             self.tool('upload_file', ref=submit_ref, document='cv')

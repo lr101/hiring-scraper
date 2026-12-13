@@ -62,11 +62,9 @@ class ImportMarkedTexTests(unittest.TestCase):
             ('email', 'maren.lindner@example.test', 'mailto:maren.lindner@example.test'),
         ])
 
-        # All imported units have origin='source' and deterministic IDs
         for unit in walk_units(doc):
             self.assertEqual(unit.origin, 'source')
 
-        # Profile joins wrapped lines, removes soft hyphen (Prozess- + analyse), keeps suspended hyphen (Planungs- und)
         profile = unit_by_id(doc, 'u-profile-1')
         self.assertIsNotNone(profile)
         self.assertEqual(
@@ -74,7 +72,6 @@ class ImportMarkedTexTests(unittest.TestCase):
             'Wirtschaftsingenieurin mit Schwerpunkt auf Prozessanalyse, Planungs- und Steuerungsprozessen sowie bereichsübergreifender Koordination in der Logistik.',
         )
 
-        # Experience entries preserve order, locked fields, joined bullets and LaTeX escapes
         exp_sec = next(s for s in doc.sections if s.kind == 'experience')
         self.assertEqual(exp_sec.title, 'BERUFSERFAHRUNG')
         self.assertEqual([e.id for e in exp_sec.entries], ['work-1', 'work-2'])
@@ -92,7 +89,6 @@ class ImportMarkedTexTests(unittest.TestCase):
             'Erstellte SQL-Auswertungen und Power BI Dashboards für Budget_Tracking (#42, ca. 500$ Einsparung pro Lauf).',
         )
 
-        # Education entries preserve label, intro prose and \textbf{Lead:} lead-ins
         edu_sec = next(s for s in doc.sections if s.kind == 'education')
         self.assertEqual(edu_sec.title, 'AUSBILDUNG')
         self.assertEqual([e.id for e in edu_sec.entries], ['study-1', 'study-2'])
@@ -110,7 +106,6 @@ class ImportMarkedTexTests(unittest.TestCase):
         self.assertEqual(study2.label, 'PRAKTIKUM')
         self.assertEqual(len(study2.units), 1)
 
-        # Remaining page-2 sections: publications, competencies, tools, minipage languages & certs
         by_title = {s.title: s for s in doc.sections}
         self.assertIn('VERÖFFENTLICHUNGEN', by_title)
         self.assertEqual(by_title['VERÖFFENTLICHUNGEN'].kind, 'text')
@@ -205,7 +200,6 @@ class ProjectTexInvariantTests(unittest.TestCase):
         self.assertEqual(_normalize_facts(career_facts_from_tex(projected)), _normalize_facts(career_facts_from_tex(source)))
         self.assertEqual(parse_tex_languages(projected), {'German': 'native', 'English': 'C1', 'Dutch': 'B1'})
 
-        # Round-trip importing projected flowing LaTeX preserves facts verbatim
         reimported = import_marked_tex(projected)
         self.assertEqual(career_facts_from_tex(project_tex(reimported)), career_facts_from_tex(projected))
 

@@ -1,4 +1,3 @@
-"""Language and work-authorization clause filtering for ablation-safe content features."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -81,7 +80,6 @@ _TRAILING_CLAUSE_CUE_RE = re.compile(
 
 
 def is_language_or_visa_clause(text: str) -> bool:
-    """Return True when a clause mentions applicant language proficiency or work-permit/visa."""
     if not text:
         return False
     if _DRIVING_LICENSE_RE.search(text):
@@ -92,7 +90,6 @@ def is_language_or_visa_clause(text: str) -> bool:
         return False
     if _PURE_LANG_OR_VISA_HINT.search(text):
         return True
-    # Catch natural-language mentions with CEFR/fluency/applicant cues (excluding non-applicant objects).
     if _LANGUAGE_PREFILTER.search(text) and (
         _CEFR_TOKEN_RE.search(text)
         or _NATIVE_LEVEL_RE.search(text)
@@ -110,19 +107,11 @@ def is_language_or_visa_clause(text: str) -> bool:
 
 
 def strip_language_or_visa_subclauses(sentence: str) -> str:
-    """Remove only language/visa sub-clauses from ``sentence``, keeping sibling requirement evidence.
-
-    Example:
-      "You must speak fluent German and have advanced Kubernetes experience."
-      -> "You must have advanced Kubernetes experience."
-    Pure language/visa sentences return ``""``.
-    """
     if not sentence:
         return ''
     if not is_language_or_visa_clause(sentence):
         return sentence
 
-    # Protect parentheticals so commas/ands inside parens stay attached to their sub-clause.
     protected: dict[str, str] = {}
     working = sentence.strip()
     trailing_punct = ''
@@ -131,8 +120,6 @@ def strip_language_or_visa_subclauses(sentence: str) -> str:
         working = working[:-1]
 
     for idx, m in reversed(list(enumerate(_PAREN_RE.finditer(working)))):
-        # Leave level-only parentheticals attached to their language, while
-        # removing self-contained language/permit asides in technical clauses.
         parenthetical = m.group()[1:-1]
         outside = f'{working[:m.start()]} {working[m.end():]}'
         if is_language_or_visa_clause(parenthetical):
@@ -149,9 +136,7 @@ def strip_language_or_visa_subclauses(sentence: str) -> str:
         working = working[lead_m.end():]
 
     tokens = _SUBCLAUSE_SEP_RE.split(working)
-    # tokens alternates: [part0, sep0, part1, sep1, part2, ...]
     if len(tokens) == 1:
-        # Single atomic clause — already known to be language/visa.
         cleaned = working
         for marker, original in protected.items():
             cleaned = cleaned.replace(marker, original)
@@ -166,8 +151,6 @@ def strip_language_or_visa_subclauses(sentence: str) -> str:
     seps = [tokens[i] for i in range(1, len(tokens), 2)]
 
     drop = [is_language_or_visa_clause(p) for p in parts]
-    # Also drop adjacent bare sibling language / modality tails (e.g. "English", "spoken", "in Schrift")
-    # directly coordinated with a dropped language sub-clause.
     changed = True
     while changed:
         changed = False
@@ -185,7 +168,6 @@ def strip_language_or_visa_subclauses(sentence: str) -> str:
         return _WHITESPACE_RE.sub(' ', lead_in + _restore(working)).strip() + trailing_punct
 
     kept_indices = [i for i, d in enumerate(drop) if not d]
-    # Reassemble kept sub-clauses preserving the original separators between kept siblings.
     out_chunks: list[str] = []
     for pos, idx in enumerate(kept_indices):
         if pos > 0:
@@ -194,8 +176,6 @@ def strip_language_or_visa_subclauses(sentence: str) -> str:
             out_chunks.append(sep)
         out_chunks.append(parts[idx].strip())
 
-    # If the final sub-clause was dropped and ended with a shared predicate ("required", "mit"),
-    # preserve it when the remaining text lacks that cue.
     trailing_cue = ''
     if drop[-1]:
         cue_m = _TRAILING_CLAUSE_CUE_RE.search(parts[-1])

@@ -17,7 +17,6 @@ def upgrade():
 
 
 def downgrade():
-    # Preserve tracked jobs and undo history when returning to the old stages.
     for column in ('status', 'previous_status'):
         op.execute(f"UPDATE job_applications SET {column} = CASE {column} "
                    "WHEN 'in_gots_hand' THEN 'open' "

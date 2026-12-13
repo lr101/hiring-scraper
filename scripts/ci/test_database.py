@@ -1,9 +1,3 @@
-"""Create the disposable PostgreSQL database named by TEST_POSTGRES_URL if it is missing.
-
-The CI quality container runs the unit suite against the stack's PostgreSQL
-image. The database name must start with ``hiring_test`` or ``radius_test`` so a
-misconfigured URL can never point the suite at a real database.
-"""
 from __future__ import annotations
 
 import os

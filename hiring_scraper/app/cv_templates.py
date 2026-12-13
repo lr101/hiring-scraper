@@ -1,4 +1,3 @@
-"""Edit text in the uploaded DOCX package and render that package to PDF."""
 from io import BytesIO
 import os
 from pathlib import Path
@@ -52,7 +51,6 @@ def _document(data):
 
 
 def _text_nodes(paragraph):
-    # Text boxes can contain nested paragraphs; don't edit their text twice.
     return [node for node in paragraph.iter(f'{{{W}}}t')
             if next(node.iterancestors(f'{{{W}}}p'), None) is paragraph]
 
@@ -80,8 +78,6 @@ def edit_template(data, changes):
         original = ''.join(node.text or '' for node in nodes)
         if text == original:
             continue
-        # Preserve every run, paragraph, table, section and relationship. Spread
-        # the replacement over existing runs, preserving their formatting spans.
         remaining = text.replace('\r', '').replace('\n', ' ')
         for position, node in enumerate(nodes):
             count = len(node.text or '') if position < len(nodes) - 1 else len(remaining)
@@ -96,7 +92,7 @@ def edit_template(data, changes):
 
 
 def render_pdf(data):
-    _document(data)  # Recheck before a document renderer sees external relationships.
+    _document(data)
     executable = shutil.which('libreoffice') or shutil.which('soffice')
     if not executable:
         raise RuntimeError('PDF conversion is unavailable. Download the DOCX and export it in your document editor.')

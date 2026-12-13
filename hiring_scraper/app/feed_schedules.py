@@ -1,4 +1,3 @@
-"""Queue managed public-source scans alongside scheduled discovery scopes."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -28,7 +27,6 @@ def search_scope_payload(job: DiscoveryJob) -> dict:
 
 
 def configured_location_scope_payload(location, scheduled_for: datetime | None = None) -> dict:
-    """Build the next adapter scope from a saved location schedule."""
     scheduled_for = scheduled_for or location.next_run_at or datetime.now(timezone.utc)
     payload = {
         "discovery_job_id": None,
@@ -45,7 +43,6 @@ def configured_location_scope_payload(location, scheduled_for: datetime | None =
 
 
 def germany_search_scope_payload(scheduled_for: datetime | None = None) -> dict:
-    """Represent an explicit unfiltered German search for the BA adapter."""
     scheduled_for = scheduled_for or datetime.now(timezone.utc)
     return {
         "discovery_job_id": None,
@@ -59,14 +56,12 @@ def germany_search_scope_payload(scheduled_for: datetime | None = None) -> dict:
 
 
 def is_synthetic_germany_scope(scope: dict) -> bool:
-    """Whether a Germany scope is only the adapter's no-schedule fallback."""
     return (scope.get("search_scope") == "country" and
             scope.get("configured_location_id") is None and
             scope.get("discovery_job_id") is None)
 
 
 def scope_due_at(scope: dict, fallback: datetime | None = None) -> datetime:
-    """Parse a queued scope's schedule time, treating absent/invalid values as due now."""
     fallback = fallback or datetime.now(timezone.utc)
     raw = scope.get("scheduled_for")
     if isinstance(raw, datetime):
@@ -87,7 +82,6 @@ def next_scope_due(scopes: list, fallback: datetime | None = None) -> datetime |
 
 def queue_arbeitsagentur_scope(session: Session, job: DiscoveryJob,
                                due_at: datetime, feed_id: int | None = None) -> int:
-    """Attach one durable scheduled search context to every managed BA adapter."""
     session.flush()
     scope = search_scope_payload(job)
     statement = select(JobFeed).join(Company).where(
@@ -107,8 +101,6 @@ def queue_arbeitsagentur_scope(session: Session, job: DiscoveryJob,
         if (scope.get("search_scope") != "country" or
                 scope.get("configured_location_id") is not None or
                 scope.get("discovery_job_id") is not None):
-            # Once a real saved or active search exists, discard the synthetic
-            # national fallback so it cannot keep running alongside it.
             pending = [item for item in pending if not (
                 isinstance(item, dict) and is_synthetic_germany_scope(item))]
         location_id = job.configured_location_id

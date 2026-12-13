@@ -1,9 +1,3 @@
-"""One company's crawl must fit the discovery worker's memory budget.
-
-Production workers have 768 MB. A career site linked a 1.5 MB PDF from a
-"Jobs" tag page; discovery parsed it as HTML, its ``<x`` byte runs opened ~900
-tags that never closed, and per-element text copies took the worker to 4 GB.
-"""
 import random
 import tracemalloc
 import unittest
@@ -15,9 +9,6 @@ from hiring_scraper.html_jobs import extract_html_jobs
 from hiring_scraper.html_tree import MAX_DEPTH, MAX_NODES, _TreeParser
 from tests.perf_baseline import assert_within_baselines
 
-# Generous for a 1.5 MB page (a few copies of it plus the tree); the unbounded
-# reader needed gigabytes for the same input. The committed baselines
-# (tests/perf_baselines.json) hold every peak to ±15 %.
 EXTRACTION_PEAK_BYTES = 150 * 2**20
 
 
@@ -31,7 +22,6 @@ def _depth(node):
 
 
 def _broken_markup(size=1_500_000, tags=900, seed=7):
-    """Deterministic markup shaped like that PDF: ~900 tags that never close, text between them."""
     rng = random.Random(seed)
     words = ["Stelle", "Pflege", "Mitarbeiter", "(m/w/d)", "Vollzeit", "Karlsruhe", "Team", "Jobs", "und", "mit"]
     text = " ".join(rng.choice(words) for _ in range(size // 7))
@@ -41,7 +31,6 @@ def _broken_markup(size=1_500_000, tags=900, seed=7):
 
 
 def _listing(jobs=300, seed=11):
-    """A well-formed career listing: job cards with title link, place, hours and a short teaser."""
     rng = random.Random(seed)
     roles = ["Pflegefachkraft", "Softwareentwickler", "Elektroniker", "Erzieher", "Buchhalter", "Lagerist", "Koch",
              "Vertriebsmitarbeiter"]
@@ -58,7 +47,6 @@ def _listing(jobs=300, seed=11):
 
 
 class _SiteClient:
-    """Serves fixed bodies with their content types; everything else is a 404."""
     max_requests = 100
 
     def __init__(self, bodies):
@@ -74,8 +62,6 @@ class _SiteClient:
 
 
 def _peak(function, *args, **kwargs):
-    # Warm up first: lazy imports and regex compilation would otherwise make the
-    # peak depend on which tests ran before.
     function(*args, **kwargs)
     tracemalloc.start()
     try:
@@ -101,7 +87,6 @@ class DocumentBodiesTests(unittest.TestCase):
                         "UTF-16 text has NUL bytes but is not binary")
 
     def test_linked_pdf_is_recorded_as_a_document_without_reading_it(self):
-        # Served where discovery always looks (a fallback career path), mislabelled as a download.
         home, pdf = "https://acme.example/", "https://acme.example/karriere"
         bodies = {
             home: ("text/html", b"<html><title>Acme</title><p>Willkommen</p></html>"),
@@ -122,16 +107,24 @@ class BrokenMarkupTests(unittest.TestCase):
         parser.close()
         self.assertLessEqual(_depth(parser.root), MAX_DEPTH + 1)
         self.assertEqual(parser.root.text(), "deep text")
-        # A self-closing tag at the cap must not close an ancestor of the same name.
         self.assertEqual(len(parser.stack), MAX_DEPTH)
 
     def test_an_end_tag_below_the_depth_cap_closes_nothing_above_it(self):
         parser = _TreeParser()
-        # The hidden <div> is the deepest retained element; the <div> inside it
-        # has no stack entry, and its end tag must not close the hidden one.
         parser.feed("<div>" * (MAX_DEPTH - 2) + "<div hidden><div>x</div>secret</div>shown")
         parser.close()
         self.assertEqual(parser.root.text(), "shown")
+
+    def test_node_budget_preserves_the_last_allowed_text_and_discards_the_tail(self):
+        with patch('hiring_scraper.html_tree.MAX_NODES', 3):
+            parser = _TreeParser()
+            parser.feed('<main><p>first</p><p>last</p>')
+            self.assertFalse(parser.truncated)
+            parser.feed('<p>overflow</p></main>')
+            parser.close()
+            self.assertTrue(parser.truncated)
+            self.assertEqual(parser.nodes, 3)
+            self.assertEqual(parser.root.text().split(), ['first', 'last'])
 
     def test_a_page_wider_than_the_node_budget_is_read_as_partial(self):
         body = "<html><body><h1>Jobs</h1>" + "<p>Text<br>" * 300_000
@@ -161,8 +154,6 @@ class BrokenMarkupTests(unittest.TestCase):
 
 
 class MemoryBaselineTests(unittest.TestCase):
-    """Peaks of the healthy path, so a regression in ordinary parsing shows up too."""
-
     def test_reading_a_career_listing_stays_at_its_baseline(self):
         result, peak = _peak(extract_html_jobs, _listing(), "https://acme.example/karriere/stellen")
         self.assertGreater(len(result["jobs"]), 100, "the listing is read")
@@ -170,7 +161,6 @@ class MemoryBaselineTests(unittest.TestCase):
             "memory.extract_html_jobs.listing_300_cards.peak_kib": (peak / 1024, "KiB")})
 
     def test_one_company_crawl_stays_at_its_baseline(self):
-        # A homepage, its career listing, a linked PDF and broken markup on another career path.
         home = "https://acme.example/"
         site = _SiteClient({
             home: ("text/html", b'<html><title>Acme GmbH</title><a href="/karriere">Karriere</a>'

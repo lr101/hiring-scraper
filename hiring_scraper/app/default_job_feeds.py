@@ -1,4 +1,3 @@
-"""Load maintained public RSS sources into the default feed scanner."""
 from __future__ import annotations
 
 import json
@@ -47,7 +46,6 @@ def _configured_feeds() -> list[dict]:
 
 
 def _ensure_default_job_feeds(session: Session, now) -> int:
-    # Concurrent replicas must not both observe a missing maintained source.
     session.execute(text('SELECT pg_advisory_xact_lock(85793011, 3)'))
     created = 0
     changed_companies: set[int] = set()
@@ -102,7 +100,6 @@ def _ensure_default_job_feeds(session: Session, now) -> int:
 
 
 def ensure_default_job_feeds(session: Session | None = None) -> int:
-    """Idempotently add newly configured defaults; existing pause state is retained."""
     now = utcnow()
     if session is not None:
         return _ensure_default_job_feeds(session, now)

@@ -1,12 +1,9 @@
-"""Eligibility gates: hard hides only for explicit, cited incompatibilities (via matcher v3)."""
 from __future__ import annotations
 
 import unittest
 
 from hiring_scraper.matching_v3 import match_job_v3
 
-# Gates do not depend on model output; every case uses one fixed, moderately
-# supported analysis so the full (non-pending) result shape is exercised.
 _ANALYSIS = {
     'occupation': 'product management', 'industry': 'software',
     'duties': [{'line': 1, 'text': 'Own the product roadmap and backlog'}],
@@ -130,7 +127,6 @@ def _strong_po_job(**overrides) -> dict:
 
 class TestGatesContractAndLedger(unittest.TestCase):
 
-
     def test_fit_tier_respects_unresolved_hard_review_flags(self) -> None:
         job = _strong_po_job()
         job['description'] = job['description'].replace(
@@ -141,8 +137,6 @@ class TestGatesContractAndLedger(unittest.TestCase):
         self.assertGreaterEqual(clean_res['score'], 65)
         self.assertEqual(clean_res['fit_tier'], 'recommended')
 
-        # Adding an unresolved qualitative language review flag prevents 'recommended'
-        # even while keeping score >= 65 and eligible=True.
         flagged_job = _strong_po_job(
             description=job['description'] + '\n- Business fluent German required.\n'
         )
@@ -280,7 +274,6 @@ class TestGatesMustNotHideCases(unittest.TestCase):
             self.assertNotEqual(res['gates']['language']['status'], 'fail', phrase)
 
     def test_language_or_alternatives_and_german_or_levels_not_bound_to_english(self) -> None:
-        # Per-language OR alternative: English C1 satisfies "German (C1) or English (C1)".
         profile = _base_profile(language_levels={'German': 'A2', 'English': 'C1'})
         job_or = _strong_po_job(
             description='Requirements:\n- German (C1) or English (C1) required.\n'
@@ -289,7 +282,6 @@ class TestGatesMustNotHideCases(unittest.TestCase):
         self.assertTrue(res_or['eligible'])
         self.assertEqual(res_or['gates']['language']['status'], 'pass')
 
-        # German OR-level "(C1 oder C2)" must NOT bind to English "(B2)".
         profile2 = _base_profile(language_levels={'German': 'C1', 'English': 'B2'})
         job_scoped = _strong_po_job(
             description='Anforderungen:\n- Deutsch (C1 oder C2) und Englisch (B2) erforderlich.\n'
@@ -349,7 +341,6 @@ class TestGatesMustNotHideCases(unittest.TestCase):
         self.assertTrue(res_spons['eligible'], 'Sponsorship alternative must produce unknown, not fail')
         self.assertEqual(res_spons['gates']['eligibility']['status'], 'unknown')
 
-        # Permit bound to Switzerland while profile denies Germany only -> unknown, not fail.
         other_jur_job = _strong_po_job(
             description='Requirements:\n- Valid work permit for Switzerland is required.\n'
         )
@@ -428,7 +419,6 @@ class TestReviewRegressions(unittest.TestCase):
             with self.subTest(sentence=sentence):
                 self.assertEqual(match_job_v2(_strong_po_job(description=sentence), profile)['eligible'], eligible)
 
-
     def test_language_floors_apply_to_applicants_and_each_explicit_or_arm(self):
         profile = _base_profile(language_levels={'English': 'B2', 'German': 'B2', 'French': 'B2'})
         for text, status in (
@@ -493,27 +483,21 @@ class TestReviewRegressions(unittest.TestCase):
                 self.assertTrue(match_job_v2(job, _base_profile(certifications=[other]))['eligible'])
                 self.assertTrue(match_job_v2(job, _base_profile(certifications=[expired, valid]))['eligible'])
 
-
     def test_language_gate_level_ranges_equivalents_and_mixed_or_and(self):
         b1_german = _base_profile(language_levels={'German': 'B1', 'English': 'C2'})
         b2_german = _base_profile(language_levels={'German': 'B2', 'English': 'C2'})
         c1_german = _base_profile(language_levels={'German': 'C1', 'English': 'C2'})
         for text, prof, expected_status in (
-            # Leading multi-level ranges: minimum is lower bound (B2 or C1 -> B2)
             ('B2 or C1 German is required for this role.', b1_german, 'unknown'),
             ('B2 or C1 German is required for this role.', b2_german, 'pass'),
             ('Native or C1 German is required.', b2_german, 'unknown'),
             ('Native or C1 German is required.', c1_german, 'pass'),
-            # Equivalence / higher qualifiers must still detect the CEFR shortfall
             ('Deutsch C1 oder vergleichbar erforderlich.', b2_german, 'unknown'),
             ('Deutsch C1 oder besser erforderlich.', b2_german, 'unknown'),
             ('German C1 or equivalent is required.', b2_german, 'unknown'),
-            # Trailing additive skill OR must not mask language requirement
             ('Deutsch auf C1-Niveau sowie AWS oder GCP erforderlich.', b2_german, 'unknown'),
-            # Level-internal OR combined with inter-language AND must stay AND
             ('German at C2 or native level and fluent English are required.', b2_german, 'unknown'),
             ('Deutsch auf C1- oder C2-Niveau sowie fließendes Englisch erforderlich.', b2_german, 'unknown'),
-            # Semicolon sentence with benefit second clause must still detect first clause shortfall
             ('German C1 is required; we offer language courses.', b1_german, 'unknown'),
         ):
             with self.subTest(text=text):
@@ -529,17 +513,14 @@ class TestReviewRegressions(unittest.TestCase):
     def test_onsite_gate_vacancy_subject_benefits_header_and_german_compounds(self):
         no_onsite = _base_profile(application_preferences={'willing_to_work_onsite': False})
         for text, expected_eligible in (
-            # Explicit vacancy subject and About us / Über uns sections must still enforce
             ('This vacancy requires 100% on-site presence in Berlin.', False),
             ('Diese Ausschreibung erfordert 100% Präsenz vor Ort.', False),
             ('About us\nThis role requires on-site presence in our Berlin office.', False),
             ('Über uns\nFür diese Position ist Anwesenheit am Standort München erforderlich.', False),
-            # Broadened explicit DE+EN mandatory onsite wordings
             ('On-site presence in Berlin is required for this role.', False),
             ('Tägliche Präsenz im Büro in Hamburg ist erforderlich.', False),
             ('This position is on-site 5 days/week.', False),
             ('Vor Ort 5 Tage/Woche, ohne Homeoffice.', False),
-            # Other staff (including German compound nouns) must NEVER hide
             ('Unsere Produktionsmitarbeiter arbeiten 5 Tage vor Ort; deine Stelle ist remote.', True),
             ('Unsere Vertriebsmitarbeiter sind 100% vor Ort beim Kunden tätig.', True),
             ('On-site support is handled by our operations team.', True),
@@ -569,7 +550,6 @@ class TestReviewRegressions(unittest.TestCase):
             ('About us\nCandidates must hold an existing work permit for Germany.', no_de, False),
             ('Existing German work permit, or EU work permit is required.', eu_auth, True),
             ('Existing German work permit, or EU work permit is required.', no_eu, False),
-            # Unsaved citizenship OR arm must stay fail-safe eligible (unknown), not hide
             ('Existing German work permit, or EU citizenship is required.', eu_auth, True),
             ('Existing German work permit, or EU citizenship is required.', no_de, True),
             ('Für diese Position benötigen Sie eine deutsche Arbeitserlaubnis; wir unterstützen beim Visum.', no_de, True),

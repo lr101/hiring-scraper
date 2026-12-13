@@ -14,8 +14,6 @@ class ApiRouteTests(unittest.TestCase):
         self.assertEqual(names, {'profile_ids', 'statuses', 'sort', 'offset', 'limit'})
 
     def test_no_route_takes_a_session_from_the_request(self):
-        # A route decorator placed on a helper turns its `session` argument into a
-        # required query parameter, and every request then fails with 422.
         for path, operations in self.paths.items():
             for method, operation in operations.items():
                 with self.subTest(route=f'{method.upper()} {path}'):

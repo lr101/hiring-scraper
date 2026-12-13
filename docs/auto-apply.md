@@ -1,11 +1,6 @@
 # Auto-apply
 
-Auto-apply submits email and website applications for well-matching jobs, with a shared maximum
-of **25 live attempts per UTC day**. It is opt-in: it starts **disabled** and in **dry run**. Website
-automation has a separate opt-in for submission, account creation and required terms/privacy consent. The workspace
-and settings live in the dedicated **Auto-apply** section (`/auto-apply`). Code: `app/auto_apply.py` (core), `app/auto_apply_api.py` (API),
-`app/auto_apply_worker.py` (service `auto-apply-worker`), `auto_apply_sheet.py` (sheet parsing).
-The read-only inbox is described in [auto-apply-inbox.md](auto-apply-inbox.md).
+Auto-apply starts disabled and in dry run. Configure it under **Auto-apply**. [Inbox polling](auto-apply-inbox.md) has its own switch.
 
 ## Hard rules
 
@@ -22,8 +17,7 @@ The read-only inbox is described in [auto-apply-inbox.md](auto-apply-inbox.md).
    earlier application to that company (whether waiting for a reply, sent, or rejected). Once 15 days
    have passed since the last application and no active engagement remains, applying to a different
    role at that company is allowed again. Interactive Apply Prep enforces the same 15-day company
-   limit as well. Scores at or above `manual_score` (85) are left to you; only `min_score` (60) to
-   84 is planned.
+   limit as well. By default, scores from 60 through 84 qualify for planning. You can change both thresholds.
 3. **Nothing reaches an employer** unless `enabled`, `mode = 'live'` **and** the server
    environment sets `RADIUS_AUTO_APPLY_LIVE=1`. Without the variable, `PUT mode=live` returns 409
    and the worker leaves live rows untouched.
@@ -33,19 +27,6 @@ The read-only inbox is described in [auto-apply-inbox.md](auto-apply-inbox.md).
    `needs_manual` / `form_ready` ("Open to complete") plus an optional reminder. With it, live mode
    uses a worker-owned Chromium session to complete and submit the application. Interactive Apply
    Prep on a job page keeps its review-only guards.
-
-A false "needs manual" or "skipped" is always acceptable; a duplicate application is not.
-
-## Pipeline
-
-Each worker cycle (back to back while there is work, every 10 s when idle):
-
-1. **Sheet import** when due (also while auto-apply is off).
-2. **Inbox poll** when switched on and due (every 5 minutes).
-3. **Reconcile:** `sending` rows older than 45 minutes become `uncertain`.
-4. When enabled: **plan**, **prepare**, **submit** at most one email or website application (in a dedicated
-   bounded sender thread so long website runs never stall sheet imports, inbox polling or digests; 30 s pause
-   after a submission), and send a **batched update digest** when the digest interval (default 12 h) is due.
 
 ### Eligibility
 
@@ -74,18 +55,6 @@ Reasons that clear by themselves (`daily_limit_reached`, `sheet_stale`, `smtp_no
 stale matches, active company blocks and the 15-day `company_cooldown`) defer a row. Any other
 reason skips it.
 
-### Channels
-
-`resolve_channel()` picks exactly one channel:
-
-* **email** if the description names exactly one address *with application wording in the same,
-  non-negated clause* ("Bewerbungen an …", "send your application to …") and SMTP is configured.
-  Addresses glued to surrounding text, without a known registrable domain, placeholders
-  (`example.com`) and `noreply`/privacy mailboxes never count. The job's `application_email`
-  metadata counts only with the same evidence in the text.
-* **form** if the job (or its `apply_url`) is a public http(s) link.
-* otherwise `needs_manual` (`ambiguous_channel`).
-
 ### Planning and preparation
 
 The planner walks the score band (highest first) with a rotating cursor and keeps at most five
@@ -100,40 +69,13 @@ documents route to `needs_manual` unless `require_approval` is enabled (in which
 `awaiting_approval` for explicit human sign-off). When ChatGPT is unavailable the row waits without using
 up an attempt.
 
-### Sending an email (live)
+## Email delivery
 
-1. Under the authorise lock: re-check gates, eligibility, target and document freshness; build the
-   message (CV and cover letter PDFs, plain-text body from the letter); persist the `Message-ID`.
-2. Outside any lock: SMTP connect, STARTTLS (or implicit TLS on 465), one AUTH attempt
-   (PLAIN, else LOGIN), `MAIL FROM`, `RCPT TO`. Plain socket timeouts (30 s) bound each step.
-3. Under the authorise lock: re-check everything again, then commit `sending`,
-   `send_attempted = true`, a claim token and the receipts. No network I/O happens while the
-   lock is held.
-4. One read-only snapshot re-check (gates, our claim, eligibility), then `DATA`.
+Radius commits the reservation before SMTP DATA. A transport failure before DATA releases this attempt's receipts. Retries wait 10 minutes and then one hour. The third failure ends the attempt. A failed final authorization check defers sending.
 
-Outcomes:
+Once DATA starts, an error leaves the application **uncertain**. Check your sent mail before resolving it. A successful send advances Journey. Failure to save a Sent copy cannot reverse it.
 
-* Failure **before `DATA`** → delete the receipts by claim token, back to `ready`, retry after
-  10 min, 1 h, 6 h; `failed` after three attempts. A change found by the last re-check defers the
-  row 5 minutes. The next attempt then usually skips it.
-* Any error **once `DATA` started** → `uncertain`. It is never retried. You check your sent mail
-  and resolve it.
-* Success → `sent`, Journey stage `automated_application` (only over an untouched row) and one
-  `applied` momentum event. Outside any lock, Radius then makes a best-effort IMAP `APPEND`
-  (with `\Seen`) so the sent application appears in your mailbox's Sent folder (e.g. GMX
-  `Gesendet` / `Sent`). This runs automatically when `RADIUS_APPLY_IMAP_HOST` is configured
-  (except Gmail/Outlook, whose SMTP servers already store sent copies) or when
-  `RADIUS_APPLY_SMTP_HOST` is a GMX host (`mail.gmx.net` / `mail.gmx.com`, inferring
-  `imap.gmx.net` / `imap.gmx.com` on port 993 with the SMTP credentials). The target folder is
-  auto-detected via IMAP `\Sent` (falling back to common names like `Gesendet` / `Sent`) unless
-  `RADIUS_APPLY_IMAP_SENT_FOLDER` is set. Set `RADIUS_APPLY_SAVE_SENT=0` to disable, or `1` to
-  force it on. An IMAP error is logged on the ledger row without changing the `sent` state.
-
-Dry run builds the same message and stops: the row becomes `dry_run_done` and SMTP is never contacted.
-Once you switch to **Live** mode (with `enabled`, `mode = 'live'`, and `RADIUS_AUTO_APPLY_LIVE=1`), you can
-queue all eligible dry-run applications in live mode at once via **Rerun dry-run in live**
-(`POST /api/v1/auto-apply/rerun-dry-run`). Every row is re-checked through `check_eligibility()` (including
-the 15-day same-company cooldown, daily cap, and never-apply-twice receipts) and dry-run history stays intact.
+Dry run sends no application. **Rerun dry-run in live** rechecks eligibility and retains the dry-run history.
 
 ### Completing a website (live)
 
@@ -195,28 +137,9 @@ job. Digests run while auto-apply is enabled and SMTP is configured; live mode i
 The recipient must equal `RADIUS_APPLY_FROM`, an address in `RADIUS_APPLY_ADDRESS_ALIASES`, or your
 profile email; otherwise digests stay off (log code `notify_to_not_owned`).
 
-The overview summarizes the last 24 hours: newly discovered postings (including how many remain
-active, meet `min_score`, and reach `manual_score`), completed company discoveries and feed scans,
-confirmed live auto-sends by channel, and employer inbox replies (when any arrived). Daily limit
-usage resets at midnight UTC and includes uncertain attempts, and queue counts show the current
-auto-apply backlog. These figures add context to existing updates and never trigger an email alone.
-
-Each batched email groups new updates since the previous digest into up to four sections:
-
-* **Applied** (`sent` email and website applications)
-* **Failed / Check status** (`failed` and `uncertain` rows)
-* **Needs your attention** (`needs_manual` rows, including `form_ready`, CAPTCHAs, verification codes, and hand-edited docs)
-* **High match scores** (open non-LinkedIn jobs at or above `manual_score` left for you to apply personally)
-
-Each ledger outcome is reported once, and each high-match or `form_ready` job is recorded in
-`auto_apply_notified_jobs` so it is not repeated. Failed digests retry with backoff (15 min worker
-cooldown, up to 5 attempts per row). `POST /api/v1/auto-apply/digest/send` triggers a batch on
-demand. Digest Message-IDs are recorded in `auto_apply_notifications` so the read-only inbox
-ignores them.
-
 ## Google Sheet of manual applications
 
-Paste a "anyone with the link can view" Google Sheets link. The worker imports it every
+Paste an "anyone with the link can view" Google Sheets link. The worker imports it every
 `sheet_interval_minutes` (default 30); *Import now* runs it at once. Fetch and matching run
 without locks. The rows are then published in one short transaction, replacing
 `external_applications`. A failed or empty import (when the previous one had rows) keeps the last
@@ -224,16 +147,7 @@ good rows and records the error.
 
 Rows match Radius jobs by normalised URL, or by company key plus normalised title. A matched row
 moves an untouched Journey row forward (planned → open, applied → waiting for reply, interview,
-accepted, rejected, closed) and never lowers a stage or overrides one you set. Dated rows count
-toward momentum once per row key, matched or not.
-
-Migration `0055_sheet_match_keys` backfills normalised title and URL lookup keys once, in bounded
-pages without loading descriptions. Source job writes maintain these keys in the same transaction.
-The initial backfill holds job writers until it commits. A database trigger retains later changes
-from older workers in a durable queue, which imports reconcile in short transactions before matching.
-Each import then queries only indexed URL/title candidates, reading company names live so renames
-and feed ownership changes take effect immediately. Unmatched sheet rows are retained for duplicate
-prevention and dated momentum; they do not create new job postings or Journey cards.
+accepted, rejected, closed) and never lowers a stage or overrides one you set. Dated rows count toward momentum once per row key.
 
 Live email is deferred (`sheet_stale`) while a configured sheet was never imported, failed its
 last attempt, or is older than max(2 × interval, 6 h).
@@ -252,20 +166,4 @@ last attempt, or is older than max(2 × interval, 6 h).
 | `RADIUS_AUTO_APPLY_NOTIFY_TO` | Batched job-update digest recipient (one of your own addresses). |
 | `AUTO_APPLY_POLL_SECONDS`, `AUTO_APPLY_SEND_PAUSE_SECONDS` | Worker pacing (10 s, 30 s). |
 
-Credentials and addresses come only from the environment. The API reports booleans only and never
-returns an address or secret. Radius has no built-in login: keep `APP_BIND=127.0.0.1` unless the
-app sits behind an authenticating proxy.
-
-## API
-
-| Endpoint | Purpose |
-|---|---|
-| `GET /api/v1/auto-apply` | Settings, gates, SMTP/notify/inbox/sheet status, counts. |
-| `PUT /api/v1/auto-apply` | Update settings (409 for live without the gate). |
-| `POST /api/v1/auto-apply/sheet/import` | Import the sheet now. |
-| `GET /api/v1/auto-apply/applications` | Ledger, filterable by state. |
-| `GET /api/v1/auto-apply/applications/{id}` | Sent/prepared application preview (email, attachments, receipt, replies, log). |
-| `GET /api/v1/auto-apply/applications/{id}/documents/{kind}/pdf` | Exact pinned CV or cover-letter PDF (`inline`, or `attachment` with `?download=true`). |
-| `POST /api/v1/auto-apply/applications/{id}/resolve` | Resolve `uncertain`/`needs_manual`. |
-
-Status, settings and ledger responses send `Cache-Control: no-store`.
+Radius has no built-in login. Set `APP_BIND=127.0.0.1` unless an authenticating proxy protects the service. Store credentials outside the repository.

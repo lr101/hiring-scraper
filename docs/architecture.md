@@ -1,174 +1,10 @@
 # Architecture
 
-Radius discovers German employers, finds their public career pages and job feeds,
-keeps those postings current, and ranks them against a saved profile. It also
-tracks applications and can prepare application documents through a connected
-ChatGPT subscription. This page describes how the pieces fit together; the
-[README](../README.md) covers setup and user-facing behavior.
-
-## Processes
-
-One application image runs every process. Compose starts each as its own
-container (`docker/entrypoint.py --api` or `--worker <module>`); in local
-development, run the same modules with `python -m hiring_scraper.app.<module>`.
-
-| Process | Module | Responsibility |
-| --- | --- | --- |
-| Migrations | `--migrate` | Prepares the database role and applies Alembic migrations before anything else starts. |
-| API | `app.api` | FastAPI HTTP API and the built React frontend. Reads cached data only; it never crawls or runs model inference inside a request. |
-| Feed worker | `app.worker` | Leases due job feeds one at a time, fetches them, and saves new, changed and closed postings. Seeds the default RSS sources. |
-| Discovery worker | `app.discovery_worker` | Runs search-area campaigns: finds employers from OpenStreetMap, resolves missing homepages, and discovers career pages and ATS feeds. |
-| Search snapshot worker | `app.search_snapshot_worker` | Rebuilds materialized job-search snapshots so browsing does not wait for ranking, and backfills stale precomputed Germany/state job scope columns (`job_location_scope.py`) in bounded batches. |
-| Semantic search worker | `app.semantic_search_worker` | Hosts the pinned local multilingual E5 embedding model and indexes companies and jobs. |
-| Job analysis worker | `app.job_analysis_worker` | Drains the job analysis and pair evidence queues with the model selected in Settings: GPT-6 Luna through the ChatGPT subscription, or the local `llm` and `llm-reranker` containers, or the same models on a laptop GPU in the VPN while it is enabled and online (parallel calls plus a second evidence thread; see `docs/local-models.md`). No automatic fallback between Luna and local. |
-| Model containers | `llm`, `llm-reranker` | llama.cpp servers for the pinned Qwen3.5-4B (posting analysis) and Qwen3-Reranker-0.6B (CV evidence checks). CPU only. Optional `local-models` compose profile. |
-| Profile match worker | `app.profile_match_worker` | Scores profiles against jobs from stored analyses and evidence (no inference), rebuilds stale matches, re-checks the scrape-time filter after profile edits (`app.scrape_filter`), and runs bounded background cleanup (`app.cleanup`). |
-| Application preparation worker | `app.application_preparation_worker` | Runs inference and PDF rendering on separate threads with independent PostgreSQL queues. |
-| Auto-apply worker | `app.auto_apply_worker` | Imports the optional manual-application Google Sheet, polls the optional read-only IMAP inbox every 5 minutes, plans eligible non-LinkedIn jobs, prepares AI documents, and submits at most one email or website application per cycle (opt-in, dry run by default). |
-
-PostgreSQL (with PostGIS and pgvector) is the only database. Development and tests use
-the same migrated schema and the same workers as production; requests never match,
-prepare documents or build search snapshots inline.
-
-## Data flow
-
-```mermaid
-flowchart LR
-    Area[Search area: city/radius, state or Germany] --> Disc[Discovery worker]
-    OSM[OpenStreetMap / Overpass] --> Disc
-    Disc --> Sites[Homepage verification<br/>Wikidata, email domain, optional search]
-    Sites --> Careers[Career page + ATS discovery]
-    Careers --> Feeds[(Job feeds)]
-    Manual[Job feeds page<br/>HTML, browser, RSS, ATS, BA] --> Feeds
-    Feeds --> FeedWorker[Feed worker]
-    FeedWorker --> Jobs[(Jobs + locations)]
-    Jobs --> Analysis[Job analysis worker<br/>LLM + reranker containers]
-    Semantic[Semantic search worker<br/>E5 embeddings] --> Analysis
-    Analysis --> Match[Profile match worker]
-    Jobs --> Match
-    Match --> Journey[Journey and job detail]
-    Jobs --> Snap[Search snapshot worker] --> API[API + frontend]
-```
-
-## Code layout
-
-- `hiring_scraper/` — source adapters and pure logic that does not depend on the database:
-  - Fetching: `http.py` (bounded, paced, SSRF-checked requests), `crawl_policy.py`,
-    `challenges.py` (bot/CAPTCHA detection, never solved), `browser.py` (headless Chromium).
-  - Discovery: `location_discovery.py`, `website_discovery.py`, `osm_websites.py`,
-    `discovery.py`, `pages.py`, `geography.py`.
-  - Job extraction: `ats.py` (Greenhouse, Lever, Personio, Ashby, Recruitee,
-    SmartRecruiters, RSS/Atom), `html_jobs.py`, `regional.py` (BA Jobsuche).
-    `description.py` turns every source's description into structured plain text
-    (headings, paragraphs, `- ` bullets) and the job page's display blocks;
-    `postings.py` merges rows that share a posting id before the workers save them.
-  - Matching: `job_analysis.py` (posting lines, LLM prompt and grammar, grounding of quotes),
-    `matching_v3/` (CV evidence units, reranker evidence, additive scorer and calibration),
-    `gates/` (eligibility: language, work permit, on-site, excluded titles, credentials),
-    `requirements.py` (sentence scoping), `matching.py` (job enrichment and skill vocabulary for
-    display) and `semantic_matching.py` (pinned E5 model identity). `election_data.py` supplies
-    optional city context.
-- `hiring_scraper/documents/` — database-free CV and letter schemas, marked TeX and
-  DOCX import, marked-text projection, evidence, grounding and editorial checks.
-- `hiring_scraper/app/` — persistence, API routers, workers and application preparation.
-  `models.py` is the schema; changes ship as Alembic migrations in
-  `app/migrations/versions/` (plus the rollback-safe step in `docker/entrypoint.py`,
-  which `scripts/dev/migrate.py` and the test harness apply too). Write sites declare source changes through
-  `source_changes.py`, which invalidates caches, queues rematching and publishes search generations. Routers live beside their domain: `journey.py`
-  (stages, Journey list, momentum), `focus.py` (Today's focus), `profiles.py`,
-  `application_documents_v2.py`, `apply_sessions.py` (live Codex form filling), `auto_apply_api.py` (auto-apply settings, sheet import and ledger); `api.py` keeps search, companies,
-  feeds and discovery.
-- `frontend/` — React + TypeScript + Vite single-page app.
-- `runtime/codex/` — pinned Codex CLI bundled for ChatGPT subscription access.
-- `fixtures/` — sanitized data for the seed command, CI smoke test and manual demos.
-
-## Application preparation
-
-The applicant confirms the imported base CV in the chosen language. The profile
-stores the structured source in `ProfileCV.variants[language].document` alongside
-marked text for matching and application preparation. The editor and bundled Vite
-`print.html` entry use the same React document views. The editor includes an
-inline review panel that steps through AI changes with word diffs, versioned
-source citations and unit findings, saving acceptance in the document JSON while
-excluding review metadata from rendered PDFs. Chromium loads the print
-bundle through intercepted local assets, verifies the extracted PDF text and
-reports page fill and overflow. Preparation uses these observations in Full review.
-Editorial heuristics pass through to review as findings. Structural violations,
-high-severity grounding checks and unsupported CV qualifiers can trigger retries.
-
-| Table | Key and purpose |
-| --- | --- |
-| `application_document_preparation_tasks` | Profile and job. One active inference task per pair, with kind `prepare` or `revise`, lease, attempts, retry timestamp and input-digest checkpoints. |
-| `application_documents` | Profile, job, kind and version. Stores the document JSON, findings, provenance and staleness. Keeps the latest 20 versions per kind. |
-| `application_document_renders` | Document key and template. Stores verified PDF bytes, page count and checks. |
-| `application_render_tasks` | Document key and template. Tracks the independent render lane, with a claim time, lease token and failure code. |
-
-Preparation publishes the CV and letter as the stages complete. A revision returns
-a suggestion for explicit acceptance. Automatic preparation uses the same queue
-for high-ranked New jobs once the base CV is confirmed. Inference retries
-transient task failures after two and ten minutes, for up to three attempts.
-
-A PDF download returns a cached version or queues a render and returns 202.
-The worker's dedicated render thread runs independently of inference. Transient
-render failures retry after 15 and 60 seconds. Applicants can retry an exhausted
-export from the editor.
-
-Removing the base CV clears the profile's inference tasks and document versions,
-including each version's render task and cached PDF by cascade. See the
-[application preparation guide](application-preparation.md).
-
-### Apply sessions
-
-`apply_session.py` runs one headless Chromium per session on its own asyncio
-thread inside the API process. The API runs a single uvicorn process, so the
-in-memory registry is authoritative. A CDP screencast feeds JPEG frames to
-`/api/v1/apply-sessions/{id}/live`, a WebSocket that also carries the viewer's
-clicks, wheel and keys. Codex runs as `codex exec` (`codex_runtime.run_tool_agent`)
-with shell, web and browser features disabled. Its only tools come from
-`apply_mcp.py`, a stdio MCP server that forwards calls over a private Unix socket
-to the session. Tools act by element ref from `observe`, by visible text
-(`click_text`), or browse the site (`navigate`, `go_back`, `switch_tab`, `scroll`).
-The session logs each action and enforces the guards: final-submit controls on a
-filled form are refused, Enter in a filled text field is refused, and while Codex
-drives, non-GET navigations are aborted unless they directly follow a click or
-key the guard approved (the next tool call closes that window). Requests to non-public addresses are always aborted.
-The request handler reads the profile, documents and cached verified PDFs once;
-the session never touches the database.
-
-## Auto-apply
-
-`app.auto_apply_worker` (service `auto-apply-worker`) imports the optional Google Sheet of manual
-applications, polls the optional read-only application inbox, and sends opt-in email
-and website applications for jobs in the score band. Website automation requires a separate opt-in;
-otherwise web forms remain "Open to complete" reminders. Both channels share a maximum of 25 live
-attempts per UTC day. It starts disabled and in dry run; live submission also needs `RADIUS_AUTO_APPLY_LIVE=1`.
-
-- **Never twice:** a per-job send receipt and `send_attempted` are committed under the authorise
-  advisory lock `(85793011, 12)` before SMTP `DATA`, with no network I/O while the lock is held.
-  Receipts have no profile key, and cleanup keeps receipted and reminded jobs. An error once
-  `DATA` started leaves the row `uncertain` for the applicant.
-- **Websites:** the worker commits a receipt before starting its own `AutonomousApplySession`.
-  Each mutation rechecks the live gate, website opt-in, claim, eligibility and documents. The explicit
-  final-submit tool allows one attempt; new visible receipt confirmation is required for `sent`.
-  Crashes and ambiguous outcomes retain receipts and become `uncertain`. Private origin/email-scoped
-  account-password files survive restarts through the `radius_codex` volume. API Apply Prep sessions
-  retain their manual-submission guards.
-- **One rule set:** `check_eligibility()` serves planning, preparation and both pre-send
-  re-checks (Journey, sheet, active company, score band, daily limit, sheet freshness).
-- **Batched digests:** `send_update_digest_once()` sends one batched email per `digest_interval_hours`
-  (default 12 h) to the verified own `RADIUS_AUTO_APPLY_NOTIFY_TO` address grouping applied,
-  failed/uncertain, needs-attention, and high-score (`>= manual_score`) updates, recording its
-  Message-ID so the inbox ignores it.
-- **Inbox:** strictly read-only IMAP (`EXAMINE`, `BODY.PEEK`). Each message is committed with its
-  cursor advance. Automatic stage changes only for thread replies or standard DSNs of mail Radius
-  sent, once per Message-ID (permanent effects log); everything else is a suggestion.
-
-Details: [auto-apply](auto-apply.md) and [application inbox](auto-apply-inbox.md).
+PostgreSQL with PostGIS and pgvector stores inventory, profile data, work queues and application history. [Compose](../compose.yaml) defines the processes. See [matching](local-models.md), [document preparation](application-preparation.md) and [auto-apply](auto-apply.md) for setup.
 
 ## Invariants
 
-- **Closure only after complete scans.** A job closes only when a successful,
-  complete scan omits it. Failed, blocked, partial, rolling or geographically
+- **Closure only after complete scans.** A job closes only when two consecutive complete scans omit it. Failed, blocked, partial, rolling or geographically
   filtered reads never close jobs. A reappearing job reopens the same record.
 - **Untrusted URLs.** Source URLs are restricted to public HTTP(S) hosts; each
   redirect is rechecked, and response size, redirects, time and request counts are bounded.
@@ -179,7 +15,7 @@ Details: [auto-apply](auto-apply.md) and [application inbox](auto-apply-inbox.md
   City and state searches show these independently.
 - **Provenance over guesses.** Homepages, employers and locations keep their source
   evidence; unknown values stay unknown. A shared domain alone does not merge employers.
-- **Reads never infer.** API requests use cached matches; local model inference (job analysis,
+- **Reads never infer.** API requests use cached matches; model inference (job analysis,
   evidence checks, embeddings) and application drafting run in workers, outside database
   transactions, and publish only if inputs are unchanged. The job detail API reads the
   posting analysis and its queue state independently of the profile match.
@@ -198,71 +34,17 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
   rows they change, in id order (`models.reserve_job_source_rows`), and never write
   `user_profiles`. The one exception is retiring jobs that have saved Journey stages: it
   holds the owning profiles `FOR SHARE` (through `before_publish`) while closing them.
+
 - **Declare every source change.** After editing jobs, feeds, companies, profiles or
   model outputs, call the matching `source_changes.*_changed()` function before
   commit. It drops caches whose inputs changed and queues rematching. Undeclared tracked
-  writes fail tests (strict mode) and log an error in production. Precomputed Germany/state
-  location scope columns (`job_location_scope.py`) fall back to live predicates when the
-  version is stale or a dirty mark exists. A change to `jobs.location_text` clears the
-  version in that row's update. Structured location edits enqueue a mark per job and
-  transaction in `job_location_scope_dirty`, which has no foreign key to jobs. The
-  snapshot worker recomputes scopes and clears the marks visible in the same SQL snapshot,
-  then services queued refreshes between backfill batches.
-- **Derived data is rebuilt from queues.** A declared job change is queued in `match_dirty_jobs` and, when its text
-  changed or it was never analysed, in `job_analysis_queue`; companies and jobs needing search vectors are queued
-  in `semantic_search_refreshes` by database triggers. Published analyses and changed CV evidence units queue pairs in
-  `match_evidence_queue`. Workers drain these queues. Only profile-wide scoring inputs
-  (career/matching preferences, `low_afd_vote_share_weight`, `search_area`, CV career facts, or the matcher version)
-  mark a whole profile stale via `_profile_index_version`.
-- **Presentation defaults avoid full rebuilds.** Changing only `matching_defaults.min_match_score` or
-  `matching_defaults.include_unknown` does not change `_profile_index_version` or clear `profile_job_matches`; saving those
-  fields calls `source_changes.profile_changed(..., presentation_only=True)` (bumping `source_version` to serialize against
-  in-flight workers without touching `match_index_version`) and runs
-  `reevaluate_profile_new_applications`, which shares `application_match_allowed` with the
-  workers, leaves user-decided stages untouched, and defers dirty/stale/legacy rows to `match_dirty_jobs` (`ON CONFLICT DO
-  NOTHING`).
-- **One match computation, single-snapshot reads, and version-stamped explanations.** Indexers (`job_search.py`) and
-  read fallbacks (`search_snapshots.py`, `journey.py`) share `match_compute.compute_match` (gates + stored analysis and evidence).
-  Every `profile_job_matches` upsert stores a JSONB-safe (NUL/surrogate/non-finite stripped) `explanation` bounded to
-  `<= 16 KiB` on the final `json.dumps(..., allow_nan=False)` wire bytes (including `requirement_observations` and
-  `local_context.city_election_results`), stamped with internal provenance `_stamp` (`job` revision and `sem`, the analysis and evidence hashes;
-  stripped before returning) and `score_version` (`current_score_version()`) with
-  `explanation['score'] == match_score`. Read paths validate `profile_job_matches`, `match_dirty_jobs`, `user_profiles`
-  and the `job_analyses`/`match_evidence` hashes
-  in ONE consistent SQL statement (`load_stored_match_snapshots`) for only the displayed `(profile_id, job_id)` pairs,
-  loading model output payloads only on fallback. Indexed search treats a missing `profile_job_matches` row as an
-  authoritative `profile_conflict` only when the profile index is current and the job is not dirty, and recomputes via
-  `compute_match` otherwise. Journey keeps rank and card score consistent, local-only: stale/dirty rows with a faithful
-  stored explanation render the same ranked stored card flagged `'refreshing': True` (with `matching_pending = True`);
-  rows without a faithful stored explanation keep their stored rank order — rendering a neutral `'refreshing': True`
-  card from the stored rank (or no score card when unranked) instead of recomputing or re-sorting on the displayed page,
-  while the profile match worker supplies the local explanation.
-- **Profiles are versioned, not locked by publishers.** Profile edits bump
-  `user_profiles.source_version` (through `source_changes`). Publishers of per-profile data
-  record the versions when they start, compute without locks, then call
-  `models.hold_profiles(session, {id: version}, wait=False)` before their derived writes.
-  It holds the rows `FOR SHARE` (publishers run side by side; edits wait) and raises
-  `ProfileIndexChanged` if a version moved or an edit is in flight; the work is retried.
-  The match worker passes expected versions.
-- **Lock order is jobs → profiles → derived rows.** Lock affected job rows first
-  (`reserve_job_source_rows`), then hold profiles, then write matches or Journey rows.
-  Profile editors write the profile row before derived rows, so neither side
-  can deadlock. Hold exclusively (`exclusive=True`) only to write the profile row itself.
-- **Preparation publishes with a fenced lease.** Inference renews its six-minute
-  lease through stage/checkpoint updates and periodic worker checks. Publication
-  holds the job and profile before the task row and verifies the lease token
-  and task ID before updating document versions. Retry waits keep the task active
-  until its next claim time. The render lane takes the document version before
-  the render task, verifies its two-minute lease token and publishes PDF bytes
-  against that exact version and template.
-- **Document versions use compare-and-set.** An editor saves against its observed
-  version. If another writer wins, the API returns 409 and the editor keeps the
-  local text. Preparation publishes over the version it started from or a
-  version it published itself. Otherwise it keeps the generated document with
-  the task so the applicant can review and adopt it explicitly. Input changes
-  during inference mark the result stale. CV saves and profile changes can mark
-  existing versions stale. CV removal takes the profile row before clearing
-  tasks and document versions, so expired workers cannot recreate them.
+  writes fail tests (strict mode) and log an error in production.
+
+- Queue derived work in the transaction that changes its inputs. Keep the last usable result until its replacement is ready. Pair evidence belongs to one exact analysis revision. A stale explanation must never describe a different stored score.
+- Compute outside transactions. Before publishing, verify source revisions and lease ownership. Hold jobs in ID order, then profiles, then derived rows. If an edit wins, retry from current inputs.
+- A preparation worker must verify the task ID and lease token. Preserve concurrent edits as separate drafts. Cache a PDF only for the document version, template and portrait that produced it.
+- Commit a send receipt before an external submission. An ambiguous outcome keeps the receipt. Commit inbox effects and cursor advancement together.
+
 - **Retry contention, don't discard work.** Wrap persistence of expensive results in
   `database.retry_transient()`, and log loop failures with `database.log_worker_failure()`
   (one warning line for contention, a traceback for bugs).
@@ -271,30 +53,8 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
   own queues, so an idle cycle costs O(1).
   `tests/test_postgres_idle_cost.py` measures every worker's idle cycle at two inventory
   sizes and fails if its cost grows; add new poll loops to it.
-- **Claims read a bounded window, never the inventory.** Discovery claims take up to
-  `CLAIM_WINDOW` of the oldest due companies from `ix_companies_discovery_due` (the
-  `IS NULL` and `<= now` halves as separate index ranges), then rank and lock inside
-  that window with `FOR UPDATE SKIP LOCKED`, claiming a whole batch per transaction.
-  Office aliases are canonicalized on the claim path and moved strictly past `now`;
-  parked companies' national tasks are skipped by a rate-limited keyset sweep.
-  `tests/test_postgres_discovery_claim_cost.py` fails if a claim's cost grows with the
-  company inventory or the campaign queue.
-- **One bounded browser pool per process.** `browser.py` runs at most
-  `BROWSER_RENDER_SLOTS` long-lived threads, each owning one Playwright driver and
-  Chromium (the sync API is thread-bound). Crawl threads hand renders to it and wait,
-  so the number of Chromium processes does not depend on crawl threads or batches.
-  Idle browsers close; a timed-out render stops using the caller's client.
-- **Only markup reaches the HTML readers, and they stay linear.** Discovery records
-  PDFs, images and archives as `document` pages without parsing them. The tree
-  parser nests at most 512 deep, and per-element text caches are capped.
-  Whole-subtree copies grow with depth × page size, and one broken page can
-  exceed a worker's memory (`tests/test_discovery_memory.py`).
-- **Workers back off and stop on time.** Empty polls stretch towards
-  `*_IDLE_POLL_MAX_SECONDS`; database failures (restart, recovery mode) back off
-  exponentially with jitter up to two minutes. After SIGTERM a worker stops claiming
-  and exits within `WORKER_STOP_GRACE_SECONDS`; leases recover abandoned work. Stale
-  campaign tasks are requeued only after their company lease expired, and a task whose
-  run was already saved is finished from that run. See `docs/operations-slow-disk.md`.
+
+- Bound browser slots per process and parser work per page. Treat truncated input as partial. On shutdown, stop claiming work and let expired leases recover unfinished tasks.
 
 ## Scrape-time filter
 
@@ -308,7 +68,7 @@ Journey are used, so nothing visible changes:
 | not stored | A **new** posting whose every stated workplace is outside `RADIUS_ANALYSIS_COUNTRY` (default `DE`) and that is not open to remote work from it. It still counts as seen, so the closure rule is unchanged; stored postings are never dropped. `INGEST_SKIP_FOREIGN_ONLY=0` keeps them. |
 | `foreign_only` | The same rule for a posting already stored. |
 | `expired` | Its stated deadline (`validThrough`) has passed. |
-| `gated_out` | The eligibility gates (excluded title terms, explicit language, location or work-permit conflicts) hide it. |
+| `gated_out` | The eligibility gates (excluded title terms, explicit location or work-permit conflicts) hide it. |
 | `outside_area` | The profile set a local search area (not a country- or state-wide one) and the posting is outside it after the unknown-location fallback Journey uses. |
 
 Verdicts live in `job_filters` (one row per filtered posting, written in
@@ -318,25 +78,6 @@ worker's startup reconcile, uses `scrape_filter.visible_clause`), leaves the ana
 `profile_job_matches` like a closed one, unless the user saved or progressed it
 (or asked for its analysis). The job page still scores it live when opened. Browse
 search and semantic vectors are unaffected.
-
-When the profile's filter inputs change (area, excluded terms, gate inputs),
-`scrape_filter.reconcile_once` re-checks active postings in 500-row keyset pages in
-the profile match worker. It locks and rewrites only postings whose verdict moves.
-Widened postings are rematched within minutes and queued for analysis like any
-other posting: only while fresh (14 days) or once the user saves one. A posting
-un-hidden after its freshness window therefore shows without an analysis until saved.
-Idle, it costs two single-row queries; edits that leave the filter inputs alone
-finish without a sweep. A feed or company edit that affects matching marks the
-location verdicts (`foreign_only`, `outside_area`) of its postings for a re-check
-(`job_filters.spec_hash = ''`, found through a partial index), because the area
-check falls back to the company's country and state; the sweep re-evaluates them
-in pages. Each verdict records the spec hash it was computed under. For 15 minutes
-after a sweep completes, verdicts with an older hash are re-checked, which catches
-an ingestion that loaded the profile before an edit and committed after the sweep.
-The `foreign_only` reason (and tier 1) is stricter than the board's country search:
-a remote posting counts as abroad only when every stated restriction resolves to
-other countries, so "Europe" or "EMEA" keeps it. `SCRAPE_FILTER=0` ignores stored verdicts at once, and the next sweep
-removes them; switching it back on sweeps again.
 
 ## Cleanup
 
@@ -369,48 +110,9 @@ a later tick. Shutdown stops the worker from starting another cleanup batch.
 when `CLEANUP_JOB_BATCH_SIZE` is unset. `CLEANUP_SNAPSHOT_BATCH_SIZE` is capped
 by the flat limit.
 
-Job deletion leaves all active jobs, momentum events and the jobs they refer
+Job deletion leaves receipted jobs, all active jobs, momentum events and the jobs they refer
 to, jobs with manual or progressed application states (including archived
 states), and jobs with edited or accepted documents, active/held preparation
 tasks, legacy preparation records, or queued/running render tasks. A vacancy
 group anchor survives while another job still belongs to the group. Company
 vectors stay indexed.
-
-## Matcher v3
-
-Matching is local and model-based; the static keyword matchers (v1, v2) are removed.
-`docs/local-models.md` describes the pipeline. In short: a local LLM lists each posting's
-duties and requirements as verbatim, line-cited quotes (benefits and company text are
-never items); a local reranker checks each item against the eight closest CV lines (at least three of them work or study bullets), reading
-the job's occupation and industry; `matching_v3.score` adds five evidence components,
-bounded penalties and a DEV-fitted monotone calibration.
-
-A job without a usable analysis or pair evidence is `pending`: stored with score 0,
-never turned into a Journey New card, and shown as analysing. A job whose analysis has no
-duties and no scored requirements (title only, unreadable description) is `unscorable`:
-score 0, labelled "Not enough text to score", and likewise never a Journey New card. After an edit, the
-previous analysis (status `stale`) and evidence stay in use until replaced; evidence
-is only joined to the exact analysis revision it was computed for.
-
-Visible language and work authorization flags can deduct up to two points combined.
-The matcher hides a job only when it can cite an explicit incompatibility in both
-the posting and saved profile. Stored explanations include gate citations, the
-contribution ledger and calibration within the same 16 KiB limit. When space is
-tight, the projection shortens quotes while preserving contribution totals.
-
-The evaluation (`tests/eval`) scores from recorded model outputs, so CI needs no
-models; regenerate them after a model, prompt or query change.
-
-## Testing
-
-Every database test runs on PostgreSQL through `tests/pg.py`: it migrates the database
-in `TEST_POSTGRES_URL` once per run (real triggers, generated columns and indexes) and
-empties every table before each test. `pg.isolated_engine()` gives migration and DDL
-tests a private schema; `pg.run_workers()`, `pg.list_jobs()` and `pg.list_applications()`
-drain the worker queues the way production does before a test reads results. Run the
-suite with `scripts/dev/postgres-sandbox.sh` (a throwaway local cluster),
-`scripts/ci/postgres-local.sh` (an existing local test server) or `scripts/ci/run.sh`. The application browser suite in
-`tests/browser/` needs `RADIUS_BROWSER_TESTS=1` and runs as two
-CI shards. Node checks for the frontend are listed in `scripts/ci/check.sh`.
-`tests/test_postgres_*.py` cover concurrency, lock ordering and idle worker cost.
-See the [CI guide](ci.md).

@@ -1,4 +1,3 @@
-"""Posting analysis on job details without an application profile."""
 import unittest
 
 from sqlalchemy import event

@@ -1,4 +1,3 @@
-"""Shared profile/job match computation, stored explanations and version checks."""
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -100,7 +99,6 @@ _CITY_ELECTION_SCALAR_FIELDS = (
 
 @dataclass(frozen=True)
 class MatchRowState:
-    """Immutable view of one ProfileJobMatch row for pure currency validation."""
     match_score: int
     match_tier: str
     match_uncertain: bool
@@ -110,7 +108,6 @@ class MatchRowState:
 
 @dataclass(frozen=True)
 class MatchSnapshot:
-    """Single-statement snapshot of a (profile, job) match row and all invalidation markers."""
     profile_id: int
     job_id: int
     profile_index_version: str | None
@@ -146,7 +143,6 @@ def _session_for(*objects):
 
 
 def apply_profile_match_scope(match: dict, scope: dict | None) -> dict:
-    """External geography remains authoritative after local scoring."""
     if scope is not None:
         scope_unknowns = scope.get('unknowns') or []
         match['unknowns'] = list(dict.fromkeys((match.get('unknowns') or []) + scope_unknowns))
@@ -173,12 +169,10 @@ def _compose_score_version(components: dict[str, str]) -> str:
 
 
 def current_score_version() -> str:
-    """Composite version stamping stored local explanations (<= 80 chars)."""
     return _compose_score_version({'matcher': active_matcher_version()})
 
 
 def job_revision(job, *, source: dict | None = None) -> str:
-    """Stable digest of a job's match-relevant source inputs and stored enrichment."""
     resolved_source = job_input(job) if source is None else source
     payload = {
         'source': resolved_source,
@@ -190,7 +184,6 @@ def job_revision(job, *, source: dict | None = None) -> str:
 
 
 def documents_evidence_stamp(documents, job_id: int | None, profile_id: int | None) -> str:
-    """Identity of the job analysis and pair evidence in a loaded MatchDocuments bundle."""
     return documents_stamp(documents, job_id, profile_id)
 
 
@@ -201,7 +194,6 @@ def provenance_stamp(
     *,
     source: dict | None = None,
 ) -> dict[str, Any]:
-    """Capture the exact job revision and model outputs that produced a stored match."""
     return {
         'job': job_revision(job, source=source),
         'sem': documents_evidence_stamp(documents, getattr(job, 'id', None), profile_id),
@@ -218,7 +210,6 @@ def match_input_hash(
     source: dict | None = None,
     job_rev: str | None = None,
 ) -> str:
-    """Stable SHA-256 digest of all inputs that determine a (profile, job) match and New status."""
     resolved_job_rev = job_revision(job, source=source) if job_rev is None else job_rev
     feed_company = getattr(getattr(job, 'feed', None), 'company', None)
     employer_company = getattr(job, 'employer_company', None)
@@ -274,7 +265,6 @@ def compute_match(
     enrichment: dict | None = None,
     matcher=None,
 ) -> dict:
-    """Single shared local match computation for indexers, detail views and Journey."""
     resolved_source = job_input(job) if source is None else source
     resolved_enrichment = current_enrichment(job) if enrichment is None else enrichment
     if documents is None:
@@ -292,7 +282,6 @@ def compute_match(
 
 
 def _sanitize_str(value: Any) -> str:
-    """Strip NUL and lone UTF-16 surrogates rejected by PostgreSQL JSONB."""
     if value is None:
         return ''
     text = value if isinstance(value, str) else str(value)
@@ -503,7 +492,6 @@ def _project_local_context(
 
 
 def serialize_explanation(payload: dict[str, Any]) -> str:
-    """Serialize with the same default json.dumps serializer SQLAlchemy/psycopg sends to JSONB."""
     return json.dumps(payload, allow_nan=False)
 
 
@@ -609,8 +597,6 @@ def _build_explanation_pass(
             'calibrated': score,
             'version': _trim_text(calibration.get('version'), 80),
         }
-        # The fixed-size v2 ledger always keeps every numeric contribution.
-        # Shorten citations as necessary so it still reconciles with the raw score.
         ledger = result.get('explanation') or []
         explanation['explanation'], ledger_trimmed = _project_cited_rows(
             ledger, ('signal', 'detail', 'job_quote', 'profile_source', 'profile_quote'),
@@ -618,8 +604,6 @@ def _build_explanation_pass(
             numeric_fields=('contribution', 'max_points', 'supported', 'total'),
         )
         truncated = truncated or ledger_trimmed
-    # Cited gate outcomes are kept for pending jobs too: an explicit conflict is shown
-    # before the local models have read the posting.
     explanation['prerequisite_conditions'], conditions_trimmed = _project_cited_rows(
         result.get('prerequisite_conditions'),
         ('kind', 'gate', 'status', 'reason', 'job_source', 'job_quote', 'profile_source', 'profile_quote'),
@@ -639,7 +623,6 @@ def build_explanation(
     max_bytes: int = EXPLANATION_MAX_BYTES,
     stamp: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Project a compact, JSONB-safe explanation bounded on its final serialized bytes."""
     tiers = (
         dict(list_limit=20, str_chars=260, duty_limit=14, obs_limit=14, city_limit=8,
              nested_chars=220, gate_chars=280, custom_limit=10),
@@ -657,8 +640,6 @@ def build_explanation(
         explanation = _build_explanation_pass(result, stamp=stamp, **params)
         if _encoded_size(explanation) <= max_bytes:
             return explanation
-    # Extreme fallback cascade: guarantees _encoded_size(explanation) <= max_bytes
-    # even for adversarial payloads with huge gate/key counts or non-ASCII text.
     explanation['truncated'] = True
     explanation['requirement_observations'] = []
     if isinstance(explanation.get('local_context'), dict):
@@ -716,7 +697,6 @@ def build_explanation(
 
 
 def public_explanation(explanation: dict[str, Any], *, scope: dict | None = None) -> dict[str, Any]:
-    """Return a caller-safe copy of a stored explanation with internal stamp stripped and scope applied."""
     copied = deepcopy(explanation)
     copied.pop(_STAMP_KEY, None)
     return apply_profile_match_scope(copied, scope)
@@ -734,7 +714,6 @@ def match_row_payload(
     stamp: dict[str, Any] | None = None,
     input_hash: str | None = None,
 ) -> dict[str, Any]:
-    """Build a ProfileJobMatch upsert row with guaranteed explanation.score == match_score."""
     resolved_stamp = stamp
     if resolved_stamp is None and job is not None:
         resolved_stamp = provenance_stamp(job, profile_id, documents, source=source)
@@ -760,7 +739,6 @@ def explanation_is_current(
     evidence_hash: str,
     expected_version: str | None = None,
 ) -> bool:
-    """Pure decision: whether a stored ProfileJobMatch explanation is current and faithful."""
     if match_row is None:
         return False
     explanation = getattr(match_row, 'explanation', None)
@@ -787,15 +765,6 @@ def select_journey_card(
     ranked_score: int,
     is_current: bool,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Pure decision for Journey card rendering that keeps rank and card score consistent.
-
-    Returns:
-      - ``('stored', card)`` when the stored explanation is current and matches ``ranked_score``.
-      - ``('refreshing', card)`` when the stored row is stale/dirty but its stored explanation is
-        faithful to ``ranked_score`` (shows the same score Journey ranked by, flagged refreshing).
-      - ``('recompute', None)`` when no faithful stored explanation matches ``ranked_score``
-        (missing/legacy row or concurrent score drift), so the caller computes a fallback card.
-    """
     if match_row is None:
         return 'recompute', None
     explanation = getattr(match_row, 'explanation', None)
@@ -810,22 +779,12 @@ def select_journey_card(
 
 
 def indexed_missing_match_action(*, profile_stale: bool, job_dirty: bool) -> str:
-    """Pure decision for a missing ProfileJobMatch row in indexed search.
-
-    Only treat a missing row as an authoritative ``profile_conflict`` when the
-    profile's index is current and the job is not dirty. Otherwise recompute.
-    """
     if profile_stale or job_dirty:
         return 'recompute'
     return 'profile_conflict'
 
 
 def build_stored_match_snapshot_query(pairs: list[tuple[int, int]]):
-    """Single-snapshot SQL query joining match rows with dirty and vector metadata.
-
-    Loads zero vector blobs or section JSON; all invalidation markers come from
-    the same PostgreSQL MVCC snapshot as ``ProfileJobMatch``.
-    """
     profile_ids = sorted({int(profile_id) for profile_id, _ in pairs})
     job_ids = sorted({int(job_id) for _, job_id in pairs})
     pair_filter = and_(
@@ -885,7 +844,6 @@ def load_stored_match_snapshots(
     *,
     batch_size: int = 400,
 ) -> dict[tuple[int, int], MatchSnapshot]:
-    """Load consistent single-statement match snapshots for exact ``(profile_id, job_id)`` pairs."""
     unique_pairs = sorted({
         (int(profile_id), int(job_id))
         for profile_id, job_id in pairs
@@ -932,7 +890,6 @@ def snapshot_explanation_is_current(
     expected_profile_index_version: str,
     job_rev: str | None = None,
 ) -> bool:
-    """Validate a loaded MatchSnapshot against live job/profile inputs using pure explanation_is_current."""
     if snapshot is None or snapshot.match is None:
         return False
     profile_stale = snapshot.profile_index_version != expected_profile_index_version
@@ -960,7 +917,6 @@ def stored_match_explanation(
     snapshot: MatchSnapshot | None = None,
     expected_profile_index_version: str | None = None,
 ) -> dict | None:
-    """Return caller-safe stored explanation (with scope applied) if current and faithful, else None."""
     if snapshot is not None:
         if expected_profile_index_version is None:
             from hiring_scraper.app.job_search import _profile_index_version

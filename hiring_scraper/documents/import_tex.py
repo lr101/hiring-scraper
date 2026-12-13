@@ -1,8 +1,3 @@
-"""Text-only importer for Radius marked LaTeX CVs -> CvDocument.
-
-Never executes TeX. Parses marker blocks, fixed-coordinate page-1 layouts and
-flowing sections into strict ``CvDocument`` structures with deterministic IDs.
-"""
 from __future__ import annotations
 
 import json
@@ -107,7 +102,7 @@ class _SectionDraft:
     kind: SectionKind
     layout: SectionLayout = 'bullets'
     group: str = ''
-    units: list[tuple[str, str]] = field(default_factory=list)  # (lead_in, text)
+    units: list[tuple[str, str]] = field(default_factory=list)
     entries: list[_EntryDraft] = field(default_factory=list)
 
 
@@ -124,7 +119,6 @@ def _line_of(source: str, offset: int) -> int:
 
 
 def _strip_comments_preserve_lines(text: str) -> str:
-    """Remove unescaped TeX comments while keeping line count identical."""
     out: list[str] = []
     for line in text.splitlines(keepends=True):
         ending = ''
@@ -150,7 +144,6 @@ def _strip_comments_preserve_lines(text: str) -> str:
 
 
 def _find_matching_brace(text: str, open_pos: int, base_line: int) -> int:
-    """Given ``text[open_pos] == '{'``, return index of matching ``'}'``."""
     if open_pos >= len(text) or text[open_pos] != '{':
         raise ImportError(f'Line {base_line + text.count(chr(10), 0, open_pos)}: Expected "{{" in LaTeX.')
     depth = 0
@@ -172,7 +165,6 @@ def _find_matching_brace(text: str, open_pos: int, base_line: int) -> int:
 
 
 def _skip_optional_bracket(text: str, pos: int) -> tuple[str | None, int]:
-    """If ``text[pos:]`` starts with ``[...]``, return ``(content, next_pos)``."""
     i = pos
     while i < len(text) and text[i] in ' \t':
         i += 1
@@ -214,7 +206,6 @@ def _check_macro_body_commands(body: str, lineno: int) -> None:
 
 
 def _validate_commands(text: str, allowed: frozenset[str], defined_macros: set[str], base_line: int) -> None:
-    """Reject unknown commands or environments anywhere in parsed LaTeX text."""
     i = 0
     n = len(text)
     while i < n:
@@ -251,7 +242,6 @@ def _validate_commands(text: str, allowed: frozenset[str], defined_macros: set[s
 
 
 def _unescape_tex(raw: str) -> str:
-    """Convert supported LaTeX formatting and escapes to clean plain Unicode."""
     text = raw
     placeholders: list[str] = []
 
@@ -268,7 +258,6 @@ def _unescape_tex(raw: str) -> str:
         ),
         text,
     )
-    # Strip known formatting/layout wrappers while preserving inner text.
     text = re.sub(r'\\href\{[^{}]*\}\{', '{', text)
     text = re.sub(r'\\fontsize\{[^{}]*\}\{[^{}]*\}\\selectfont\b', ' ', text)
     text = re.sub(r'\\color(?:\[[^\]]*\])?\{[^{}]*\}', ' ', text)
@@ -295,7 +284,6 @@ def _unescape_tex(raw: str) -> str:
 
 
 def _split_lead_in(raw_tex: str) -> tuple[str, str]:
-    """Extract ``\\textbf{Lead:} rest`` (or ``\\textbf{Lead}: rest``) into ``(lead_in, text)``."""
     stripped = raw_tex.lstrip()
     if stripped.startswith(r'\textbf{'):
         close = _find_matching_brace(stripped, len(r'\textbf'), 1)
@@ -314,7 +302,6 @@ def _split_lead_in(raw_tex: str) -> tuple[str, str]:
 
 
 def _join_raw_fragments(fragments: list[str]) -> str:
-    """Join wrapped line fragments with a single space, fixing soft hyphen line breaks."""
     cleaned = [frag.strip() for frag in fragments if frag.strip()]
     if not cleaned:
         return ''
@@ -383,12 +370,6 @@ def _parse_markers(source: str) -> tuple[
     list[_EntryMeta],
     dict[str, tuple[str, str, int]],
 ]:
-    """Parse ``% radius:*`` blocks from raw source.
-
-    Returns ``(profile_macros, profile_inline, entries, macro_index)`` where
-    ``macro_index`` maps macro name -> ``(owner, raw_body, lineno)`` with owner
-    being ``'profile'`` or ``entry.id``.
-    """
     profile_macros: list[tuple[str, str, int]] = []
     profile_inline: list[str] = []
     entries: list[_EntryMeta] = []
@@ -507,7 +488,6 @@ def _parse_markers(source: str) -> tuple[
 
 
 def _remove_helper_newcommand_defs(body: str, base_line: int) -> str:
-    """Strip known layout helper ``\\newcommand{\\CV...}[n]{...}`` definitions, preserving line numbers."""
     out: list[str] = []
     i = 0
     n = len(body)
@@ -585,7 +565,6 @@ def _parse_hbox_content(x: float, y: float, inner: str, lineno: int, defined_mac
 
 
 def _extract_picture_puts(picture_body: str, base_line: int) -> list[tuple[float, float, str, int]]:
-    """Extract all top-level ``\\put(x,y){...}`` calls inside a ``picture`` environment."""
     puts: list[tuple[float, float, str, int]] = []
     i = 0
     n = len(picture_body)
@@ -799,7 +778,6 @@ class _DocumentBuilder:
                 if item.is_bold and _is_uppercase_heading(item.text) and not self._is_known_company(item.text):
                     in_header = False
                     self.header_done = True
-                    # Fall through to section heading handling below.
                 else:
                     self.contacts.append(_classify_contact(item.text, item.href))
                     continue
@@ -824,15 +802,12 @@ class _DocumentBuilder:
         self.header_done = True
 
     def parse_flowing(self, content: str, base_line: int) -> None:
-        """Parse flowing LaTeX sections, rows, paragraphs, lists and minipages."""
-        # Unwrap a single outer page-level minipage if present.
         stripped_outer = content.strip()
         if stripped_outer.startswith(r'\begin{minipage}'):
             inner, end_pos = self._extract_environment(content, content.find(r'\begin{minipage}'), 'minipage', base_line)
             trailing = content[end_pos:].strip()
             if not trailing:
                 inner_line = base_line + content.count('\n', 0, content.find(r'\begin{minipage}'))
-                # Strip optional [t]{width} args right after \begin{minipage}
                 pos = 0
                 _, pos = _skip_optional_bracket(inner, pos)
                 while pos < len(inner) and inner[pos] in ' \t':
@@ -857,7 +832,6 @@ class _DocumentBuilder:
             if not raw:
                 return
 
-            # Check for pure profile macro reference(s)
             macro_refs = [m.group(1) for m in re.finditer(r'\\(Radius[A-Za-z]+)(?:\{\})?\b', raw)]
             if macro_refs:
                 remainder = _unescape_tex(re.sub(r'\\Radius[A-Za-z]+(?:\{\})?', '', raw))
@@ -874,7 +848,6 @@ class _DocumentBuilder:
                             draft.bullets.append(_split_lead_in(mbody))
                     return
 
-            # Standalone bold heading line: {\bfseries TITLE}
             bold_group_match = re.fullmatch(r'\{\\bfseries\s+(.+)\}', raw, re.DOTALL)
             if bold_group_match and r'\itshape' not in bold_group_match.group(1):
                 heading_text = _unescape_tex(bold_group_match.group(1))
@@ -882,7 +855,6 @@ class _DocumentBuilder:
                     if not self.header_done and not self.header_name:
                         self.header_name = heading_text
                         return
-                    # Inside experience/education, a short uppercase bold line before a company is an entry label.
                     if (
                         self.current_section is not None
                         and self.current_section.kind in ('experience', 'education')
@@ -904,7 +876,6 @@ class _DocumentBuilder:
                         self._start_section(heading_text)
                     return
 
-            # Header handling for pure flowing CVs (no Page 1 picture)
             if not self.header_done and self.header_name:
                 if r'\textbar' in raw or r'\href' in raw:
                     parts = re.split(r'\\textbar\\?\s*', raw)
@@ -924,7 +895,6 @@ class _DocumentBuilder:
                     self.headline_text = plain_hdr
                     return
 
-            # Flowing entry header: \textbf{Company} \hfill Location
             if raw.startswith(r'\textbf{'):
                 close = _find_matching_brace(raw, len(r'\textbf'), base_line)
                 bold_inner = raw[len(r'\textbf{'):close]
@@ -943,7 +913,6 @@ class _DocumentBuilder:
             skip_next_entry_title_line = False
             self.header_done = True
 
-            # Free prose around an open entry before its bullets -> Entry.intro
             if (
                 self.current_entry is not None
                 and self.current_section is not None
@@ -959,7 +928,6 @@ class _DocumentBuilder:
                 self._start_section('', kind='text', layout='paragraphs')
             assert self.current_section is not None
 
-            # Inline bullet-dot separated skills / competencies list
             plain_all = _unescape_tex(raw)
             if not plain_all:
                 return
@@ -980,7 +948,6 @@ class _DocumentBuilder:
                 self.current_section.units.append((lead, text))
 
         while i < n:
-            # Blank line flushes paragraph
             if content[i] == '\n':
                 j = i + 1
                 while j < n and content[j] in ' \t':
@@ -994,7 +961,6 @@ class _DocumentBuilder:
                 i += 1
                 continue
 
-            # \begin{minipage} ... \end{minipage}
             if content.startswith(r'\begin{minipage}', i):
                 flush_para()
                 inner, end_pos = self._extract_environment(content, i, 'minipage', base_line)
@@ -1010,7 +976,6 @@ class _DocumentBuilder:
                 i = end_pos
                 continue
 
-            # \begin{itemize} ... \end{itemize} or \CVListBegin ... \CVListEnd
             if content.startswith(r'\begin{itemize}', i):
                 flush_para()
                 inner, end_pos = self._extract_environment(content, i, 'itemize', base_line)
@@ -1031,7 +996,6 @@ class _DocumentBuilder:
                 i = end_idx + len(r'\CVListEnd')
                 continue
 
-            # Section / subsection commands
             sec_match = re.match(r'\\(CVSection|CVSubsection|section\*?|subsection\*?)\s*\{', content[i:])
             if sec_match:
                 flush_para()
@@ -1046,7 +1010,6 @@ class _DocumentBuilder:
                 i = close + 1
                 continue
 
-            # \CVRow{left}{right}
             if content.startswith(r'\CVRow', i) and (i + 6 >= n or not content[i + 6].isalpha()):
                 flush_para()
                 self.header_done = True
@@ -1068,7 +1031,6 @@ class _DocumentBuilder:
                 i = right_close + 1
                 continue
 
-            # Ignore pure layout commands / rules / spacing / penalties
             layout_skip = re.match(
                 r'(?:'
                 r'\\fontsize\{[^{}]*\}\{[^{}]*\}\\selectfont|'
@@ -1085,18 +1047,15 @@ class _DocumentBuilder:
                 i += layout_skip.end()
                 continue
 
-            # \par flushes current paragraph
             if content.startswith(r'\par', i) and (i + 4 >= n or not content[i + 4].isalpha()):
                 flush_para()
                 i += 4
                 continue
 
-            # Consume up to end of line or next major token
             line_end = content.find('\n', i)
             if line_end < 0:
                 line_end = n
             chunk = content[i:line_end]
-            # Check if a \par appears mid-line (common in cv-de.tex)
             par_match = re.search(r'\\par(?![A-Za-z])', chunk)
             if par_match:
                 before = chunk[:par_match.start()].strip()
@@ -1105,7 +1064,6 @@ class _DocumentBuilder:
                 flush_para()
                 i += par_match.end()
                 continue
-            # Check if \begin{ or \CVListBegin or \CVSection or \CVSubsection or \CVRow appears mid-line
             mid_match = re.search(
                 r'\\(?:begin\{(?:minipage|itemize)\}|CVListBegin\b|CVSection\b|CVSubsection\b|CVRow\b|section\*?\{|subsection\*?\{)',
                 chunk,
@@ -1194,7 +1152,6 @@ class _DocumentBuilder:
         profile_macros: list[tuple[str, str, int]],
         profile_inline: list[str],
     ) -> CvDocument:
-        # Fallback: ensure profile from markers is present if body didn't expand it.
         has_profile = any(sec.kind == 'profile' and sec.units for sec in self.sections)
         if not has_profile and (profile_macros or profile_inline):
             raw_frags = [body for _, body, _ in profile_macros] or profile_inline
@@ -1203,7 +1160,6 @@ class _DocumentBuilder:
             if lead or text:
                 self.sections.insert(0, _SectionDraft(title='', kind='profile', layout='paragraphs', units=[(lead, text)]))
 
-        # Ensure every entry from % radius:entry markers is present with its bullets.
         for meta in self.entries:
             if meta.id not in self.entry_drafts:
                 draft = self._ensure_entry(meta.id)
@@ -1226,7 +1182,6 @@ class _DocumentBuilder:
         if not self.header_name:
             raise ImportError('Line 1: Could not locate header name in LaTeX document.')
 
-        # Build deterministic IDs and strict Pydantic models.
         used_section_ids: set[str] = set()
         used_unit_ids: set[str] = {'u-headline'}
         built_sections: list[Section] = []
@@ -1351,7 +1306,6 @@ def import_marked_tex(
     *,
     language: DocumentLanguage | None = None,
 ) -> CvDocument:
-    """Parse a Radius marked LaTeX CV into a strict ``CvDocument`` without executing TeX."""
     if not isinstance(source, str) or not source.strip():
         raise ImportError('Line 1: LaTeX source must be a non-empty string.')
     if len(source) > MAX_SOURCE_CHARS:
@@ -1367,7 +1321,6 @@ def import_marked_tex(
 
     preamble_raw = source[:begin_match.start()]
     preamble_clean = _strip_comments_preserve_lines(preamble_raw)
-    # Check preamble for dangerous commands (e.g. \input, \write18, \catcode).
     for cmd_match in re.finditer(r'\\([A-Za-z]+)', preamble_clean):
         cmd = cmd_match.group(1)
         if cmd in _DANGEROUS_COMMANDS:
@@ -1387,7 +1340,6 @@ def import_marked_tex(
 
     builder = _DocumentBuilder(entries, macro_index)
 
-    # Walk top-level document body: handle \AddToShipoutPictureFG* picture blocks and flowing text.
     pos = 0
     n = len(body_clean)
     while pos < n:

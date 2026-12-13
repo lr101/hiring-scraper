@@ -1,10 +1,3 @@
-"""Today's focus: a small, achievable set of next applications.
-
-A long Journey list invites procrastination. Focus picks at most three roles to
-act on now: ones with documents already prepared come first (the fastest send),
-then roles the user marked Interested, then the strongest matches. Sending three
-applications completes the day; nothing here nags, penalizes or submits anything.
-"""
 from __future__ import annotations
 
 from datetime import timedelta
@@ -23,12 +16,11 @@ from hiring_scraper.app.board_scope import expiry
 router = APIRouter(prefix='/api/v1')
 DAILY_TARGET = 3
 ACTIONABLE = ('new', 'open')
-STRONG_MATCH_SCORE = 65  # the matcher's 'recommended' threshold
+STRONG_MATCH_SCORE = 65
 POSSIBLE_MATCH_SCORE = 30
 
 
 def _documents_ready(session: Session, profile_id: int, job_id: int) -> bool:
-    """Whether both latest document versions use current inputs."""
     for kind in ('cv', 'letter'):
         stale = session.scalar(select(ApplicationDocument.stale_inputs).where(
             ApplicationDocument.profile_id == profile_id,
@@ -41,7 +33,6 @@ def _documents_ready(session: Session, profile_id: int, job_id: int) -> bool:
 
 
 def _sent_today(session: Session) -> int:
-    """Distinct vacancies first marked applied since midnight UTC (matches weekly momentum)."""
     start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     logical_job_id = func.coalesce(JobVacancyGroup.vacancy_group_id, Job.id)
     first_applied = select(logical_job_id.label('job'), func.min(ApplicationMomentumEvent.occurred_at).label('first')).select_from(
@@ -69,7 +60,6 @@ def _reason(status: str, ready: bool, score: int | None) -> str:
 def todays_focus(session: Session, profile_id: int) -> dict:
     states = [state for state in canonical_application_states(session, [profile_id])
               if state.status in ACTIONABLE]
-    # Interested before New, then match, then freshest; readiness is checked lazily below.
     states.sort(key=lambda state: (state.status == 'open', state.match_rank, state.discovered_rank), reverse=True)
     candidates = []
     for start in range(0, len(states), 50):
@@ -81,7 +71,6 @@ def todays_focus(session: Session, profile_id: int) -> dict:
             if job is None or not job.is_active or expiry(job)['expired']:
                 continue
             candidates.append((state, job, _documents_ready(session, profile_id, job.id)))
-        # Ready roles jump the queue, so look a little beyond the first three.
         if len(candidates) >= DAILY_TARGET * 4:
             break
     candidates.sort(key=lambda item: (item[2], item[0].status == 'open', item[0].match_rank,

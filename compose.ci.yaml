@@ -1,4 +1,3 @@
-# Run through scripts/ci/run.sh: a unique project and fresh credentials isolate CI.
 services:
   db:
     image: ${HIRING_DB_IMAGE:-hiring-scraper-postgis-pgvector:ci}
@@ -13,13 +12,11 @@ services:
       context: .
       dockerfile: Dockerfile.ci
     environment:
-      # A separate disposable database on the stack's PostgreSQL/PostGIS/pgvector image.
       DATABASE_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD}@db:5432/hiring_test
       TEST_POSTGRES_URL: postgresql+psycopg://postgres:${POSTGRES_PASSWORD}@db:5432/hiring_test
     depends_on:
       db:
         condition: service_healthy
-    # Internal network: the database is reachable, the internet is not.
     networks: [checks]
     init: true
 

@@ -1,4 +1,3 @@
-"""Historical Journey cleanup preserves decisions, source data, and rollback."""
 import importlib
 import importlib.util
 import unittest
@@ -144,14 +143,13 @@ class ApplicationDeduplicationMigrationTests(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count()).select_from(models.JobApplicationDeduplicationArchive)), 0)
 
     def test_match_rebuild_and_incremental_refresh_do_not_recreate_automatic_duplicates(self):
-        # Match publication must also consolidate databases without a historical cleanup.
         models.JobApplicationDeduplicationArchive.__table__.create(self.engine, checkfirst=True)
         with Session(self.engine) as session:
             profiles = session.scalars(select(models.UserProfile)).all()
             job_search.ensure_profile_match_indexes(session, profiles)
             session.commit()
             self.assertEqual(session.scalar(select(func.count()).select_from(models.JobApplication).where(
-                models.JobApplication.profile_id == self.profile_id)), 3)  # two manual histories and one distinct role
+                models.JobApplication.profile_id == self.profile_id)), 3)
             job_search.refresh_application_matches_for_jobs(session, self.job_ids)
             session.commit()
             self.assertEqual(session.scalar(select(func.count()).select_from(models.JobApplication).where(

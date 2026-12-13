@@ -14,8 +14,6 @@ from hiring_scraper.documents import CvDocument
 
 
 def tearDownModule():
-    # Full host runs also exercise the real renderer. Do not leave its browser
-    # in the process when the discovery-browser lifecycle test measures children.
     from hiring_scraper.app.application_pdf import _RENDERER
     _RENDERER.shutdown()
 
@@ -46,7 +44,6 @@ def inputs(mode='full'):
 
 
 def profile_paragraph():
-    """The base profile is one paragraph, so the drafted sentences share one unit."""
     profile = cv_reply()['profile']
     return ' '.join(sentence['text'] for sentence in profile.values() if sentence)
 
@@ -111,7 +108,6 @@ def letter_reply():
 
 
 def slot_letter_reply(schema, reply):
-    """Translate the shared prose fixtures to the generated employer-slot schema."""
     defs = schema['$defs']
     fields = defs['LetterExamples']['properties']
     examples = dict.fromkeys(fields)
@@ -399,7 +395,6 @@ class PipelineTests(unittest.TestCase):
 
     def test_letter_checks_german_conditionals_and_english_contractions_vs_possessives(self):
         base = CvDocument.model_validate(self.inp.base_cv)
-        # Possessives are allowed; contractions like don't / let's / it's are rejected.
         possessive = letter_reply()
         possessive['paragraphs'][0]['text'] += " The museum's visitors explore new tools."
         letter = pipeline._letter_draft(possessive, self.inp, base)
@@ -418,7 +413,6 @@ class PipelineTests(unittest.TestCase):
         letter = pipeline._letter_draft(reply, self.inp, base)
         issues = pipeline._letter_prose_issues(letter, base, base, 'Wren Museum')
         self.assertTrue({'letter_conditional_count'} <= {issue.code for issue in issues})
-
 
     @patch.object(pipeline, 'SLEEP', lambda _: None)
     def test_cv_retries_explicit_first_person_and_preserves_project_lead_in(self):
@@ -674,7 +668,6 @@ class PipelineTests(unittest.TestCase):
         issues = pipeline._letter_prose_issues(letter, base, base, 'Wren Museum')
         self.assertTrue({'letter_company_mentions', 'letter_repeated_phrase'} <= {issue.code for issue in issues})
 
-
     def test_letter_checks_consecutive_openings_and_experience_length(self):
         base = CvDocument.model_validate(self.inp.base_cv)
         reply = letter_reply()
@@ -688,7 +681,6 @@ class PipelineTests(unittest.TestCase):
         issues = pipeline._letter_prose_issues(letter, base, base, 'Wren Museum')
         self.assertTrue({'letter_repeated_opening', 'letter_experience_length'} <= {issue.code for issue in issues})
 
-
     def test_german_letter_checks_repeated_fronted_first_person_openings(self):
         self.inp.language = 'de'
         base = CvDocument.model_validate(self.inp.base_cv)
@@ -701,7 +693,6 @@ class PipelineTests(unittest.TestCase):
         letter = pipeline._letter_draft(reply, self.inp, base)
         issues = pipeline._letter_prose_issues(letter, base, base, 'Wren Museum')
         self.assertTrue({'letter_repeated_opening'} <= {issue.code for issue in issues})
-
 
     def test_cv_rejects_a_separate_projects_summary(self):
         base = CvDocument.model_validate(self.inp.base_cv)
@@ -741,7 +732,6 @@ class PipelineTests(unittest.TestCase):
         doc, _ = draft_cv(reply, base)
         codes = {issue.code for issue in pipeline._cv_prose_issues(doc)}
         self.assertTrue({'cv_profile_repetition', 'cv_repeated_bullet_phrase'} <= codes)
-
 
     def test_cv_normalizes_legacy_internship_titles_and_preserves_tailored_qualified_skill_order(self):
         for language, label, qualifier in [('en', 'Internship', 'Basics'), ('de', 'Praktikum', 'Grundlagen')]:
@@ -979,7 +969,6 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(missing, {'3d'})
 
     def test_review_patch_rejects_newly_introduced_repeated_letter_ending(self):
-        # Paragraph 1 ends with 'I am eager to ...'; patching paragraph 3 to end with the same 3-word opener is rejected.
         patched_p3 = (
             'I am curious how your staff test activities with visitors before an exhibit opens. '
             'I am eager to bring practical setup habits to your gallery floor.'
@@ -1006,8 +995,6 @@ class PipelineTests(unittest.TestCase):
         bullets['u-base-bullet'] = {'relevance': 'high', 'text': 'Designed a hands-on workshop with librarians.',
                                     'source': 'cv:work-1:b1'}
         response.model_validate(draft)
-        # Any bullet may be rewritten, whatever its relevance; its main source stays its own base
-        # bullet, and support may only add evidence of this entry or the profile, never the job.
         for relevance in ('medium', 'low'):
             candidate = deepcopy(draft)
             candidate['entries']['work-1']['bullets']['u-base-bullet']['relevance'] = relevance
@@ -1052,7 +1039,6 @@ class PipelineTests(unittest.TestCase):
             {'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase'},
         ])
 
-        # Fresh state: rephrases that add an unsupported qualifier stay as manual suggestions.
         self.setUp()
         manual = self.run_with(review={'findings': [], 'patches': [{
             'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase',
@@ -1085,7 +1071,6 @@ class PipelineTests(unittest.TestCase):
         reply = cv_reply()
         entry = reply['entries']['work-1']
         entry['order'] = ['u-base-bullet', 'u-visit']
-        # Merge the survey into the workshop bullet and drop it; add two new bullets.
         entry['bullets']['u-base-bullet']['support'] = ['cv:work-1:b2']
         entry['bullets']['u-visit'] = {'relevance': 'low', 'drop': True}
         entry['added'] = [
@@ -1104,7 +1089,6 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([(u.id, u.origin) for u in dropped], [('u-visit', 'source')])
         self.assertTrue(any(f.unit_id == 'u-visit' for f in findings))
         self.assertEqual(len({u.id for u in units}), len(units))
-        # The fallback coverage pass keeps the drop and the additions.
         before = doc.model_copy(deep=True)
         self.assertEqual(pipeline._check_cv_coverage(doc, base, restore=True), [])
         self.assertEqual(doc, before)
@@ -1185,7 +1169,6 @@ class PipelineTests(unittest.TestCase):
             'Projekte im digitalen Umfeld.',
         )
 
-        # End-to-end _review() check on a German letter + CV pair.
         self.inp = replace(self.inp, language='de')
         de_letter = letter_reply()
         de_letter['contact_name'] = 'Michele Wagner'
@@ -1232,10 +1215,8 @@ class PipelineTests(unittest.TestCase):
         )
         self.assertEqual(len(result.telemetry['applied_patches']), 2)
         messages = [f['message'] for f in result.findings]
-        # Resolved non-high style/coverage findings on auto-patched units are dropped.
         self.assertNotIn('Tighten wording for the workshop bullet.', messages)
         self.assertNotIn('Make the opening punchier.', messages)
-        # High-severity and document-level findings remain visible.
         self.assertIn('Double-check workshop audience.', messages)
         self.assertIn('Mention overall project scope in summary.', messages)
 
@@ -1338,7 +1319,6 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.telemetry['attempts']['letter'], 1)
         self.assertEqual(result.telemetry['attempt_failures'], {})
 
-        # The safety net still reports coincidental overlap with the independently generated CV.
         self.checkpoints.clear()
         cv2 = cv_reply()
         copied_clause = 'built modular tactile exhibition kits with visiting schoolteachers and curators'
@@ -1385,10 +1365,8 @@ class PipelineTests(unittest.TestCase):
             {'attempt': 2, 'code': 'invalid_response', 'reasons': ['letter_contraction']},
             {'attempt': 3, 'code': 'timeout', 'reasons': ['timeout']},
         ])
-        # Review stage was allowed to fix the fallback prose issue and clear the prose finding.
         self.assertEqual(result.letter['paragraphs'][1]['text'], fixed_text)
         self.assertEqual([f for f in result.findings if f['document'] == 'letter' and f['code'] == 'review_style'], [])
-        # Telemetry never contains document text.
         self.assertNotIn('adapt the setup', json.dumps(result.telemetry))
 
     @patch.object(pipeline, 'SLEEP', lambda _: None)
@@ -1486,7 +1464,6 @@ class PipelineTests(unittest.TestCase):
         findings = [issue for issue in pipeline._cv_prose_issues(drafted) if issue.code == 'cv_repeated_opening_verb']
         self.assertEqual([issue.unit_id for issue in findings], ['u-w1-b3'])
 
-        # Distinct-verb bullets retain all four base sources.
         good_cv = cv_reply()
         good_cv['entries']['work-1'] = {
             'order': [f'u-w1-b{i}' for i in range(1, 5)],
@@ -1543,7 +1520,6 @@ class PipelineTests(unittest.TestCase):
         })
         self.assertNotIn('860', self.published[1][1]['paragraphs'][1]['text'])
 
-
     def test_competency_supports_german_compounds_and_rejects_long_phrases(self):
         from hiring_scraper.documents import editorial
 
@@ -1562,7 +1538,6 @@ class PipelineTests(unittest.TestCase):
             ['Analysierte Markt und Anforderungen im Team.'],
             'Analyse von Markt und Anforderungen',
         ))
-
 
     def test_letter_flags_repeated_endings_and_normalizes_german_salutation_case(self):
         from hiring_scraper.documents import editorial
@@ -1597,7 +1572,6 @@ class PipelineTests(unittest.TestCase):
         issues = pipeline._letter_prose_issues(letter, base, base, 'Wren Museum')
         self.assertTrue({'letter_repeated_ending'} <= {issue.code for issue in issues})
 
-
     def test_third_person_cv_pronouns_rejected_and_distinct_labelled_reordering_allowed(self):
         from hiring_scraper.documents import editorial
 
@@ -1614,7 +1588,6 @@ class PipelineTests(unittest.TestCase):
             'Built prototypes and tested them with gallery visitors.', 'en',
         ))
 
-        # Reordering a labelled project bullet ahead of a distinct unlabelled base bullet is NOT a split project.
         self.inp.base_cv['sections'][1]['entries'][0]['units'] = [
             {'id': 'u-w1-b1', 'lead_in': '', 'text': 'Participated in an annual gallery seminar.'},
             {'id': 'u-w1-b2', 'lead_in': 'Wayfinding:', 'text': 'Built tactile museum signage.'},
@@ -1677,8 +1650,6 @@ class PipelineTests(unittest.TestCase):
                 letter = pipeline._letter_draft(letter_reply(), self.inp, base)
                 self.assertEqual(letter.subject.text, expected)
 
-        # When the base CV has no static headline and the tailored CV holds an AI-cleaned
-        # target_job_title, the letter subject reuses that clean title (dropping locations/years).
         from hiring_scraper.documents.schema import Unit
 
         no_headline_base = deepcopy(self.inp.base_cv)
@@ -1740,7 +1711,6 @@ class PipelineTests(unittest.TestCase):
                     pipeline._letter_draft(reply, self.inp, base)
                 self.assertIn('letter_forbidden_punctuation', ctx.exception.codes)
 
-        # Standard grammatical English compound hyphens and hyphenated company names are allowed.
         self.inp.job['company_name'] = 'Wren-Harbor Museum'
         ok_reply = letter_reply()
         ok_reply['paragraphs'][0]['text'] = (
@@ -1754,7 +1724,6 @@ class PipelineTests(unittest.TestCase):
             [],
         )
 
-        # Review patches cannot introduce hyphens, dashes, or semicolons into a letter.
         self.inp.job['company_name'] = 'Wren Museum'
         result = self.run_with(review={
             'findings': [],
@@ -1794,7 +1763,6 @@ class PipelineTests(unittest.TestCase):
             prompts.append(prompt)
             if self.stages[-1] == 'cv':
                 return cv_reply()
-            # Dedicated Sprachen section stays in EVIDENCE, not as an employment/project slot.
             self.assertNotIn('cv:s-languages:u1', schema['$defs']['LetterExamples']['properties'])
             fit_sources = schema['$defs']['LetterFit']['properties']['sources']['items']['enum']
             for expected_id in (
@@ -1893,14 +1861,11 @@ class PipelineTests(unittest.TestCase):
                     pipeline._instructions('cv'),
                     'CUSTOM COMMON PROMPT\n\nCUSTOM CV PROMPT',
                 )
-            # Default remains unchanged once env var is cleared.
             self.assertEqual(pipeline.input_digest(inputs()), default_digest)
             self.assertNotIn('CUSTOM COMMON PROMPT', pipeline._instructions('cv'))
 
 
 class CvFormatTests(unittest.TestCase):
-    """Tailoring keeps the base headline and profile format and only changes the wording."""
-
     def test_pillar_headline_keeps_separator_and_part_count(self):
         from hiring_scraper.documents.schema import Unit
         base = CvDocument.model_validate(inputs().base_cv)
@@ -1987,7 +1952,6 @@ class CvFormatTests(unittest.TestCase):
         self.assertEqual(result.cv['headline']['origin'], 'source')
         self.assertEqual(result.cv['headline']['sources'], ['job'])
 
-        # Clean stripping of diverse German/English gender tags.
         self.assertEqual(pipeline._target_job_headline('Projektleiter (w/m/d) für Produktentwicklung'),
                          'Projektleiter für Produktentwicklung')
         self.assertEqual(pipeline._target_job_headline('Product Lead (all genders)'), 'Product Lead')
@@ -1995,8 +1959,6 @@ class CvFormatTests(unittest.TestCase):
 
 
 class TailoringContractTests(unittest.TestCase):
-    """Rewrites draw on profile evidence and posting terms; gaps become review notes."""
-
     def setUp(self):
         self.base = CvDocument.model_validate(inputs().base_cv)
         profile = {'skills': ['Exhibit planning'],
@@ -2041,7 +2003,6 @@ class TailoringContractTests(unittest.TestCase):
         self.assertFalse(any(f.severity == 'high' for f in pipeline.check_document(
             doc, evidence, language='en', profile={}, base_cv=base,
         )))
-        # A summary sentence must not blend unrelated projects or move their facts into a job.
         for extra in ('cv:s-projects:u2', 'cv:work-1:b1', 'cv:s-projects:u3', 'job'):
             with self.subTest(extra=extra):
                 candidate = deepcopy(reply)
@@ -2214,14 +2175,12 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertIn('attached my CV and cover letter', letter.email_body)
         self.assertIn('\n\n', letter.email_body)
 
-        # Ungrounded number in email_body is rejected.
         bad_number = deepcopy(output)
         bad_number['email_body']['paragraphs'][0] = 'With 12 years leading museum teams, I am applying for the Designer role.'
         with self.assertRaises(pipeline._InvalidResponse) as ctx:
             pipeline._letter_from_slots(bad_number, response, groups, evidence, inp, base, base)
         self.assertIn('unsupported_number', ctx.exception.codes)
 
-        # Duplicate greeting, sign-off/signature, phone, URL/email, gender tags, non-application openings, and missing attachments are rejected.
         for bad_paragraphs, expected_code in (
             ([], 'letter_email_empty'),
             (['One.', 'Two.', 'Three.'], 'letter_email_paragraph_count'),
@@ -2262,7 +2221,6 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertTrue(letter.email_body.startswith('ich bewerbe mich um die Stelle'))
         self.assertIn('E-Mail angehängt.', letter.email_body)
 
-        # Non-application German openings without application intent in sentence 1 are rejected.
         for bad_opening in (
             'Die Planung und Koordination von Produktentwicklungsprojekten spricht mich an, weil dabei Anforderungen und Teamabstimmung zusammenkommen.',
             'Ihre Stelle klingt interessant.',
@@ -2378,7 +2336,6 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertTrue(editorial.has_third_person_applicant(
             'Entwickelte einen Prototyp, nachdem sie für das Programm ausgewählt worden war.', 'de',
         ))
-        # Accusative plural "sie" referring to students must NOT be flagged.
         self.assertFalse(editorial.has_third_person_applicant(
             'Coachte etwa 15 Studierende für Projektpräsentationen und unterstützte sie bei Bewerbungsgesprächen.', 'de',
         ))
@@ -2429,7 +2386,6 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         letter = pipeline._letter_draft(letter_reply(), inp, base)
         docs = {'cv': doc, 'letter': letter}
 
-        # Valid 3-sentence rephrase on 3-sentence profile unit auto-applies.
         good_patch = {
             'findings': [],
             'patches': [{
@@ -2449,7 +2405,6 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertEqual(len(applied), 1)
         self.assertIn('Abstimmung interdisziplinärer Projektteams.', reviewed['cv'].sections[0].units[0].text)
 
-        # Changing sentence count (3 -> 2) is rejected as unsafe.
         bad_patch = {
             'findings': [],
             'patches': [{
@@ -2467,14 +2422,12 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
     def test_german_letter_allows_compound_hyphens_and_rejects_dashes_semicolons_and_spaced_hyphens(self):
         from hiring_scraper.documents import editorial
 
-        # Standard German compound and suspension hyphens are allowed in German letters.
         ok_de = (
             'Im Arbeitsalltag kommuniziere ich sicher auf Englisch (C2) und Deutsch (B2, laufender C1-Kurs). '
             'Im Studienprojekt habe ich 3D-Druck, CAD-Modelle sowie Markt- und Nutzerbedürfnisse verknüpft.'
         )
         self.assertEqual(editorial.forbidden_letter_punctuation(ok_de, language='de'), [])
 
-        # En-dashes, em-dashes, semicolons, and standalone spaced hyphens stay forbidden in German letters.
         for bad_de in (
             'Ich besitze eine Chancenkarte; der Wechsel gelingt direkt.',
             'Ich besitze eine Chancenkarte — der Wechsel gelingt direkt.',
@@ -2484,7 +2437,6 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             with self.subTest(bad_de=bad_de):
                 self.assertTrue(editorial.forbidden_letter_punctuation(bad_de, language='de'))
 
-        # Standard English compound hyphens are also permitted, while dashes/semicolons/spaced hyphens are forbidden.
         self.assertEqual(editorial.forbidden_letter_punctuation('I led hands-on, cross-functional prototypes.', language='en'), [])
         self.assertTrue(editorial.forbidden_letter_punctuation('I led prototypes - visitors engaged longer.', language='en'))
 
@@ -2627,11 +2579,8 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertNotIn('Cookies akzeptieren', brief)
         self.assertEqual(len(stub.calls), 2)
 
-        # Hosted job boards are skipped and network errors degrade cleanly.
         self.assertEqual(company_research.research_company_brief('https://www.stepstone.de/job/1'), '')
 
-        # Default Client instantiation (without a custom client_factory) must pass required `out`
-        # and fetch the About page even when the homepage brief is long.
         from unittest.mock import patch
         long_home = (
             b'<html><head><title>Kestrel</title></head><body><p>'
@@ -2654,7 +2603,6 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertIn('Independent engineering partner since 1998', real_client_brief)
         self.assertEqual(len(seen_urls), 2)
 
-        # Ephemeral company_research must not invalidate input_digest while flowing into letter prompt & grounding.
         inp_a = inputs()
         inp_a.job['company_profile'] = profile_summary
         digest_before = pipeline.input_digest(inp_a)
@@ -2670,7 +2618,6 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertIn('Modular robotics and vision systems', letter_prompt)
         self.assertNotIn('company_research', cv_prompt)
 
-        # Numbers & terms from company_profile / company_research pass grounding when sourced to 'job'.
         from hiring_scraper.documents.schema import LetterDocument, Sender, Unit
         letter_doc = LetterDocument(
             language='en', page='a4',
@@ -2710,7 +2657,6 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertEqual(doc.headline.text, 'Product Owner Digitalisierung')
         self.assertEqual(doc.headline.origin, 'source')
 
-        # Safety net still strips (m/w/n), (m/w/d), (all genders) if leaked or when falling back.
         reply_leaked = dict(reply, target_job_title='Junior Product Manager (m/w/n)')
         doc_leaked, _ = pipeline._cv_from_slots(reply_leaked, response, slot_map, base)
         self.assertEqual(doc_leaked.headline.text, 'Junior Product Manager')
@@ -2759,8 +2705,6 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertIn('cv_profile_language_level', codes)
         self.assertNotIn('cv_profile_language_level', pipeline._BLOCKING_PROSE_CODES)
 
-        # When 2+ example groups exist and the model leaves all `examples` slots null,
-        # _letter_from_slots emits an explicit `letter_missing_examples` retry error naming the slots.
         inp_two = inputs()
         inp_two.base_cv['sections'][1]['entries'].append({
             'id': 'work-2',
@@ -2797,7 +2741,6 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertIn('letter_missing_examples', ctx.exception.codes)
         self.assertIn('populate 1 or 2 distinct non-null slots inside the `examples` object', str(ctx.exception))
 
-        # Selecting 1 strong example (instead of padding a weak second slot) is allowed.
         one_example = deepcopy(bad_output)
         first_slot = next(slot for slot, info in groups.items() if 'work-1' in info['entries'])
         first_anchor = 'cv:work-1:b1'
@@ -2829,4 +2772,4 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             'sources': ['cv:work-1:b1', 'job'],
         }
         letter_one = pipeline._letter_from_slots(one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
-        self.assertEqual(len(letter_one.paragraphs), 4)  # motivation + 1 example + fit + closing
+        self.assertEqual(len(letter_one.paragraphs), 4)

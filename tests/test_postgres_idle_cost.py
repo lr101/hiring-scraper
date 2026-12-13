@@ -1,11 +1,3 @@
-"""Idle worker cycles must not scan the inventory; use a disposable TEST_POSTGRES_URL.
-
-Each background loop polls every few seconds. A query whose cost grows with the
-number of jobs is harmless in a small test database and a statement timeout in
-production. This test measures the buffers that every SELECT in one idle cycle
-touches (via EXPLAIN ANALYZE) at two inventory sizes and requires the cost to
-stay flat.
-"""
 import json
 import os
 import sys
@@ -29,8 +21,6 @@ from hiring_scraper.semantic_matching import MODEL_KEY
 from tests import pg
 
 SMALL, LARGE = 3000, 40000
-# Allowed growth from SMALL to LARGE jobs (13x more rows; SMALL exceeds bounded scan windows). B-tree depth may add a
-# page per index lookup; a scan would grow by orders of magnitude.
 GROWTH_FACTOR, GROWTH_SLACK = 1.5, 60
 
 
@@ -146,7 +136,6 @@ class IdleWorkerCostTests(unittest.TestCase):
                 session.add(SemanticSearchIndexState(entity_type=kind, model_revision=MODEL_KEY,
                                                      backfill_complete=True))
         with cls.factory.begin() as session:
-            # Saving the profile vector invalidates the index; mark it current afterwards.
             profile = session.get(UserProfile, profile_id)
             profile.match_index_version = job_search._profile_index_version(profile)
         with cls.engine.begin() as connection:
@@ -200,11 +189,8 @@ class IdleWorkerCostTests(unittest.TestCase):
                     SELECT '{kind}', id, 'h', :model, array_fill(0.01::real, ARRAY[384])::vector, now()
                     FROM {table} ON CONFLICT DO NOTHING"""), {'model': MODEL_KEY})
             connection.execute(text('DELETE FROM semantic_search_refreshes'))
-            # Production tables churn constantly: leave the visibility map stale, as feed scans do.
             connection.execute(text('UPDATE jobs SET last_seen_at = now()'))
         with cls.engine.connect().execution_options(isolation_level='AUTOCOMMIT') as connection:
-            # Autovacuum keeps statistics fresh and drained queues compact in production.
-            # Leave jobs unvacuumed on purpose: its stale visibility map is the scenario.
             for table in ('semantic_search_refreshes', 'match_dirty_jobs', 'job_search_snapshot_refreshes',
                           'job_analysis_queue', 'match_evidence_queue', 'job_location_scope_dirty'):
                 connection.execute(text(f'VACUUM {table}'))
@@ -220,8 +206,6 @@ class IdleWorkerCostTests(unittest.TestCase):
             statements = []
 
             def record(_connection, _cursor, statement, parameters, _context, many):
-                # Claims are often UPDATE ... WHERE id IN (SELECT ...). Measure DML too:
-                # every EXPLAIN ANALYZE runs in its own transaction and is rolled back.
                 if not many and statement.lstrip().upper().startswith(
                         ('SELECT', 'WITH', 'UPDATE', 'DELETE', 'INSERT')):
                     statements.append((statement, parameters))

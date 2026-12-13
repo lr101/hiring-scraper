@@ -1,7 +1,3 @@
-"""Private-instance ChatGPT subscription access through the official Codex CLI.
-
-Never reuse the developer's CODEX_HOME, inherited API credentials, or repo config.
-"""
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -58,8 +54,6 @@ def _binary():
 
 def _environment(root, workspace=None):
     home = _prepare(root)
-    # A whitelist prevents API-key billing, alternate gateways and inherited
-    # harness/tools from silently changing this subscription-only operation.
     result = {'PATH': '/usr/local/bin:' + os.defpath, 'LANG': 'C.UTF-8', 'NO_COLOR': '1',
               'HOME': str(workspace or home), 'CODEX_HOME': str(home)}
     for key in ('SSL_CERT_FILE', 'SSL_CERT_DIR', 'CODEX_CA_CERTIFICATE'):
@@ -102,8 +96,6 @@ def inference_concurrency():
 
 @contextmanager
 def _generation_lease(root):
-    # Shared account access prevents login/disconnect during inference. Independent
-    # slot locks bound actual subprocesses across all processes sharing this home.
     with _lock(root, shared=True) as account:
         for slot in range(inference_concurrency()):
             descriptor = os.open(root / f'inference-{slot}.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -236,9 +228,6 @@ def status():
         elif login.get('state') == 'error':
             data.update(login_state='error', login_error='Sign-in did not complete. Enable device code login in ChatGPT security settings, then try again.')
         if data['login_state'] == 'expired':
-            # The deadline can pass before the monitor kills the child and
-            # releases its inherited lease. Do not offer retry until cleanup
-            # finishes, including the brief interval after writing "expired".
             try:
                 with _lock(root):
                     pass
@@ -250,7 +239,6 @@ def status():
 
 
 def _stop(process):
-    # The session may still contain descendants after its leader has exited.
     try: os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError: pass
     process.wait(timeout=10)
@@ -261,8 +249,6 @@ def start_login():
     current = status()
     if current['enabled'] or current['login_state'] in {'starting', 'pending'}: return current
     root = _root()
-    # Acquire before starting a worker so concurrent HTTP requests cannot launch
-    # duplicate device grants, including when served by separate API processes.
     lease = _lock(root); descriptor = lease.__enter__()
     try:
         expires = time.time() + LOGIN_SECONDS
@@ -316,7 +302,6 @@ def logout():
 
 
 def subscription_usage(*, limit_percent=100):
-    """Read only Radius subscription limits; never start a model turn."""
     root = _root()
     try:
         with _lock(root, shared=True):
@@ -326,7 +311,6 @@ def subscription_usage(*, limit_percent=100):
 
 
 def _subscription_usage(root, *, limit_percent=100):
-    # The caller owns the runtime lease, including throughout guarded generation.
     unavailable = evaluate(None, limit_percent=limit_percent)
     if not (root / 'home/auth.json').is_file():
         return {**unavailable, 'reason': 'disconnected'}
@@ -391,7 +375,6 @@ def _subscription_usage(root, *, limit_percent=100):
 
 
 def _generation_failure(stderr, returncode):
-    """Report recognized failures without exposing prompts, credentials, or URLs."""
     diagnostic = _ansi.sub('', stderr).lower()
     if re.search(r'context (?:length|window).*exceed|too many tokens', diagnostic):
         return 'The application exceeds the model context limit. Reduce the CV or job description and try again.'
@@ -417,7 +400,6 @@ def _generation_failure(stderr, returncode):
 
 
 def _provider_error_detail(diagnostic, prompt):
-    """Expose bounded structured provider errors to the application owner, never logs."""
     decoder = json.JSONDecoder()
     for match in re.finditer(r'\{\s*"error"\s*:', diagnostic):
         try:
@@ -430,8 +412,6 @@ def _provider_error_detail(diagnostic, prompt):
         message = error['message']
         if prompt:
             message = message.replace(prompt, '[application context]')
-            # A provider may echo only a fragment of a much longer prompt.
-            # Suppress the whole message if it overlaps the private context.
             if any(message[i:i + 16] in prompt for i in range(max(0, len(message[:500]) - 15))):
                 message = '[provider message omitted because it contains application context]'
         message = message[:500]
@@ -527,12 +507,6 @@ TOOL_AGENT_MAX_EVENT_BYTES = 1024 * 1024
 
 def run_tool_agent(prompt, *, mcp_command, on_event, timeout=900, cancelled=None, started=None,
                    model=None, reasoning_effort='low'):
-    """Run one ``codex exec`` turn whose only tools come from a Radius MCP server.
-
-    Shell, web search, browser and computer use stay disabled; the MCP server is
-    the agent's whole world. ``on_event`` receives each ``--json`` event. Raises
-    ``HTTPException`` like ``generate`` on connection, timeout or runtime errors.
-    """
     root = _root()
     _binary()
     with _generation_lease(root) as descriptors:
@@ -549,7 +523,6 @@ def run_tool_agent(prompt, *, mcp_command, on_event, timeout=900, cancelled=None
                 '-c', 'mcp_servers.radius.args=' + json.dumps(mcp_command[1:]),
                 '-c', 'mcp_servers.radius.default_tools_approval_mode="approve"',
                 '-c', 'mcp_servers.radius.tool_timeout_sec=90']
-            # MCP tools are routed through the code-mode host in current Codex releases.
             for feature in _disabled:
                 if feature != 'code_mode_host':
                     command += ['-c', f'features.{feature}=false']

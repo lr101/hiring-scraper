@@ -20,8 +20,6 @@ def upgrade():
         sa.Column('cursor', sa.Integer(), nullable=False),
         sa.Column('high_water', sa.Integer(), nullable=False),
         sa.Column('advanced_at', sa.DateTime(timezone=True), nullable=False))
-    # An existing current profile may already have missed a failed ingestion
-    # refresh. Reconcile once after upgrade with bounded, restartable pages.
     op.execute('UPDATE user_profiles SET match_index_version = NULL')
 
 

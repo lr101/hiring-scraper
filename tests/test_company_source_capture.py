@@ -1,4 +1,3 @@
-"""Browsing capture attaches sources to a company without expanding profile scope."""
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier

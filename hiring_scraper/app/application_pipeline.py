@@ -1,4 +1,3 @@
-"""Prepare and revise structured application documents with resumable model stages."""
 from __future__ import annotations
 
 import hashlib
@@ -55,7 +54,6 @@ _EMAIL_BLOCKING_CODES = frozenset({
     'letter_email_missing_attachment',
 })
 
-# Editorial signals feed review. Only the constraints below can reject prose.
 _BLOCKING_PROSE_CODES = frozenset({
     'cv_headline_too_long',
     'cv_profile_first_person',
@@ -125,8 +123,6 @@ class PreparationInput:
     mode: Literal['full', 'fast'] = 'full'
     today: date = field(default_factory=date.today)
     prompts_dir: Path | None = None
-    # The matcher's duties and requirements of the posting (JobAnalysis payload). Optional and
-    # outside the input digest: a later analysis refresh does not mark documents stale.
     targets: dict | None = None
 
 
@@ -161,7 +157,6 @@ class _RewriteBullet(_Text):
 
 
 class _DropBullet(_Response):
-    """Leave a base bullet out of this CV; it stays hidden so the applicant can restore it."""
     relevance: Literal['high', 'medium', 'low']
     drop: Literal[True]
 
@@ -258,8 +253,6 @@ class _Fallback:
 
 
 class _InvalidResponse(ValueError):
-    """A fixed validation message safe to include in a retry prompt and telemetry."""
-
     def __init__(
         self,
         message: str,
@@ -393,7 +386,6 @@ _MAX_TARGETS = 25
 
 
 def posting_targets(inp: PreparationInput) -> dict:
-    """The posting's duties and requirements as the matcher extracted them (quoted from JOB)."""
     raw = inp.targets if isinstance(inp.targets, dict) else {}
     duties = [' '.join(str(item.get('text') if isinstance(item, dict) else item).split())
               for item in raw.get('duties') or []]
@@ -446,8 +438,6 @@ def _backoff(seconds: float, cancelled: Callable[[], bool]) -> None:
 
 
 def _all_required(schema):
-    """Ask the model for every property: strict structured output requires it, while
-    validation still tolerates an omitted optional list (its default)."""
     if isinstance(schema, dict):
         for value in schema.values():
             _all_required(value)
@@ -561,7 +551,6 @@ _MAX_PROFILE_SENTENCES = 4
 
 
 def _headline_separator(text: str) -> str | None:
-    """The separator a pillar-style headline uses, when it splits into 2–5 parts."""
     for separator in _HEADLINE_SEPARATORS:
         parts = [part for part in text.split(separator) if part.strip()]
         if 2 <= len(parts) <= 5 and len(parts) == text.count(separator) + 1:
@@ -570,17 +559,14 @@ def _headline_separator(text: str) -> str | None:
 
 
 def _headline_limit(base_text: str) -> int:
-    """Base headlines longer than one short line keep their length budget."""
     return max(70, len(base_text.strip()) + 10)
 
 
 def _has_base_headline(base: CvDocument) -> bool:
-    """Whether the base CV has a visible headline that tailoring should rewrite."""
     return not base.headline.hidden and bool(base.headline.text.strip())
 
 
 def cv_format(base: CvDocument) -> dict:
-    """Layout facts of the base headline and profile that tailoring keeps; only wording changes."""
     headline_format = None
     if _has_base_headline(base):
         headline = base.headline.text.strip()
@@ -604,7 +590,6 @@ def cv_format(base: CvDocument) -> dict:
 
 
 def _standalone_evidence(base: CvDocument, evidence: dict[str, str]) -> list[dict]:
-    """Keep standalone project, skill and credential facts identifiable by their section."""
     items = []
     for section in base.sections:
         if section.kind == 'profile':
@@ -619,7 +604,6 @@ def _standalone_evidence(base: CvDocument, evidence: dict[str, str]) -> list[dic
 
 
 def _is_reorderable_project_section(section) -> bool:
-    """Standalone project lists (e.g. Studienprojekte / Academic Projects) can be reordered per job."""
     if section.kind != 'list':
         return False
     visible = [u for u in section.units if not u.hidden and unit_full_text(u)]
@@ -630,18 +614,13 @@ def _is_reorderable_project_section(section) -> bool:
 
 
 def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tuple[list[dict], type[_CvSlots], dict[str, dict[str, tuple[str, Unit]]]]:
-    """Build per-entry bullet slots (keep, rewrite, drop, add) and source-cited profile sentences."""
     if evidence is None:
         evidence = build_evidence(base)
     profile_sources = {'cv:headline', 'profile:education', 'profile:certifications'}
     profile_sources.update(source for source in evidence if source.startswith('skill:'))
     general_sources = profile_sources.intersection(evidence)
     profile_scopes = [general_sources] if general_sources else []
-    # Each standalone project or credential remains its own scope, so a sentence cannot
-    # combine unrelated projects or attribute a study achievement to an employer.
     profile_scopes.extend(general_sources | {item['source']} for item in _standalone_evidence(base, evidence))
-    # Profile facts a bullet may cite next to its own base bullet (the prompt limits them to
-    # facts about the same role; grounding checks the result).
     bullet_support = sorted(source for source in evidence if source.startswith(('skill:', 'evidence:'))
                             or source == 'profile:certifications')
     entries_prompt: list[dict] = []
@@ -681,7 +660,6 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
                     item['lead_in'] = unit.lead_in.strip()
                 prompt_bullets.append(item)
                 rewrite_fields: dict = {'source': (Literal[source], ...)}
-                # Other bullets of this entry may be cited too, so two bullets can be merged.
                 bullet_extra = tuple(other for other in own_sources if other != source) + support
                 if bullet_extra:
                     rewrite_fields['support'] = (list[Literal[bullet_extra]], Field(default_factory=list))
@@ -708,7 +686,6 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
             slot_map[entry.id] = entry_slots
             entries_prompt[-1]['bullets'] = prompt_bullets
     entries_model = create_model('CvEntries', __base__=_Response, **entry_fields)
-    # Keep any scoped facts within one entry per sentence. General facts supply identity.
     if not profile_scopes:
         profile_scopes.append(set(evidence) or {'cv:headline'})
     sentence = Union[tuple(
@@ -726,7 +703,6 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
     headline_field: dict = {}
     if shape['headline'] is not None:
         if 'separator' in shape['headline']:
-            # Pillar headlines keep their separator and part count: the model writes the parts only.
             segments = shape['headline']['segments']
             headline_field['headline'] = (create_model(
                 'CvHeadlineSegments', __base__=_Response,
@@ -747,13 +723,6 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
 
 
 def _bullet_coverage(base: Entry, entry: Entry) -> tuple[dict[str, Unit], list[Unit]]:
-    """Find base bullets no output bullet cites, and the output bullets worth keeping.
-
-    Bullets may be rewritten, merged, split, added or dropped freely: every base source just
-    has to be cited by some bullet, visible or hidden (a dropped bullet stays hidden so the
-    applicant can restore it). A bullet without any citation, or one that cites a project
-    bullet as its main fact but lost its lead-in, is not kept.
-    """
     caption = editorial.study_project_intro(base)
     promoted = caption is not None and any(unit.id == caption.id and not unit.hidden for unit in entry.intro)
     base_bullets = {source: unit for source, unit in entry_bullets(base) if not (promoted and unit is caption)}
@@ -820,7 +789,6 @@ def _forbids_cv_semicolons(profile: dict | None) -> bool:
 
 
 def _target_job_headline(title: str) -> str:
-    """Clean target posting job title for use directly beneath the applicant's name."""
     return editorial.clean_job_title_for_prose(title, max_length=MAX_UNIT_TEXT)
 
 
@@ -911,7 +879,6 @@ def _cv_from_slots(
     profile = next((s for s in doc.sections if s.kind == 'profile'), None)
     if profile is not None:
         written = [_SourcedText.model_validate(sentence) for sentence in reply['profile'].values() if sentence is not None]
-        # Keep the base layout: as many paragraphs as the base profile, filled with the new sentences in order.
         paragraphs = min(shape['profile']['paragraphs'], len(written)) or 1
         size = -(-len(written) // paragraphs)
         groups = [written[start:start + size] for start in range(0, len(written), size)]
@@ -949,7 +916,7 @@ def _cv_from_slots(
                             suggestion='Show hidden units and restore it if you want to keep it.',
                         ))
                         continue
-                    if 'text' not in choice:  # kept verbatim, whatever its relevance
+                    if 'text' not in choice:
                         built_units.append(base_unit.model_copy(update={
                             'origin': 'source',
                             'sources': [base_source],
@@ -1026,7 +993,6 @@ def _visible_text(doc: Document) -> str:
 
 
 def _gap_findings(gaps: list[dict], doc: CvDocument) -> list[Finding]:
-    """Posting terms the model found no evidence for, unless the CV already shows them."""
     text = _visible_text(doc)
     findings, seen = [], set()
     for gap in gaps:
@@ -1051,7 +1017,6 @@ def _gap_findings(gaps: list[dict], doc: CvDocument) -> list[Finding]:
 
 
 def keyword_coverage(output: dict, doc: CvDocument) -> dict:
-    """Posting terms the model says it used, split by whether the CV text really contains them."""
     used = [str(term) for term in output.get('keywords') or [] if str(term).strip()]
     for entry in (output.get('entries') or {}).values():
         for choice in [*(entry.get('bullets') or {}).values(), *(entry.get('added') or [])]:
@@ -1325,7 +1290,6 @@ _PLACEHOLDER_LOCATIONS = frozenset({
 
 
 def _recipient_city(value: str) -> str:
-    # Posting locations commonly put the city before the region or work arrangement.
     city = value.split(',', 1)[0].split('(', 1)[0].strip()
     arrangement = _WORK_ARRANGEMENT.search(city)
     if arrangement:
@@ -1374,7 +1338,6 @@ def _salutation(inp: PreparationInput, company: str, proposed_name: str) -> str:
 
 
 def _quoted(text: str, tokens: tuple[str, ...]) -> str:
-    """The original wording of a matched word sequence, for quoting it back to the applicant."""
     pattern = r'[\W_]+'.join(re.escape(token) for token in tokens)
     match = re.search(pattern, text, flags=re.IGNORECASE)
     return match[0] if match else ' '.join(tokens)
@@ -1619,7 +1582,6 @@ _LETTER_STATUS_TEXT_RE = re.compile(
 
 
 def _letter_evidence(base: CvDocument, evidence: dict[str, str]) -> dict[str, str]:
-    """Keep profile/CV visa status, language skills, and practical status facts for the letter prompt."""
     kept: dict[str, str] = {key: evidence[key] for key in _LETTER_STATUS_KEYS if key in evidence}
     for item in _standalone_evidence(base, evidence):
         if item['kind'] == 'text':
@@ -1636,7 +1598,6 @@ def _letter_evidence(base: CvDocument, evidence: dict[str, str]) -> dict[str, st
 
 
 def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, type[_LetterSlots]]:
-    """Partition original facts into separate employment and study slots."""
     groups: dict[str, dict] = {}
     employer_slots: dict[tuple[str, str], str] = {}
     for section in base.sections:
@@ -1670,10 +1631,6 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
                 if len(group['entries']) == 1:
                     group['supplemental'][source] = fact
 
-    # Unmarked project and certification lists are not employment entries. Give each
-    # visible item its own example slot, retaining the section context without inventing
-    # an employer relationship or allowing another project's facts into its sentences.
-    # Dedicated language/visa/status sections stay in EVIDENCE rather than example slots.
     for item in _standalone_evidence(base, evidence):
         if item['kind'] != 'list' or _LETTER_STATUS_TITLE_RE.search(item['section_title']):
             continue
@@ -1818,7 +1775,6 @@ def _letter_from_slots(
 
 
 def _letter_sender_lines(contacts: list) -> list[str]:
-    """Keep direct contact lines (location, email, phone) in cover-letter headers; drop web/social links."""
     lines: list[str] = []
     for contact in contacts:
         if getattr(contact, 'kind', '') == 'link':
@@ -1834,7 +1790,6 @@ def _letter_sender_lines(contacts: list) -> list[str]:
 
 
 def _clean_letter_subject_title(inp: PreparationInput, cv: CvDocument | None, base: CvDocument) -> str:
-    """Use the AI-cleaned target job title from the CV headline when available, else clean JOB.title."""
     if cv is not None and not _has_base_headline(base) and cv.headline.origin == 'source':
         cleaned = _target_job_headline(cv.headline.text)
         if cleaned:
@@ -2018,7 +1973,6 @@ def _snapshot_sources(doc: Document, evidence: dict[str, str], inp: PreparationI
 
 
 def _cv_structure(doc: CvDocument) -> dict:
-    """Compact structural summary of the CV for ATS auditing (headings, chronology, contacts)."""
     return {
         'contacts': [contact.kind for contact in doc.header.contacts if contact.text.strip()],
         'sections': [
@@ -2307,7 +2261,6 @@ def prepare_documents(
         try:
             result = build(output)
         except _InvalidResponse as error:
-            # An imperfect but grounded draft can still be reviewed after retries.
             if error.candidate is not None:
                 doc = error.candidate[0] if isinstance(error.candidate, tuple) else error.candidate
                 require_grounding(doc)

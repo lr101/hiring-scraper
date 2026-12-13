@@ -37,18 +37,11 @@ x-runtime: &runtime
     CAREER_DISCOVERY_MAX_PAGES: ${CAREER_DISCOVERY_MAX_PAGES:-12}
     CAREER_DISCOVERY_MAX_DEPTH: ${CAREER_DISCOVERY_MAX_DEPTH:-3}
     CAREER_DISCOVERY_MAX_REQUESTS: ${CAREER_DISCOVERY_MAX_REQUESTS:-48}
-    # Idle workers stretch their poll up to this before claiming again.
     CAREER_DISCOVERY_IDLE_POLL_MAX_SECONDS: ${CAREER_DISCOVERY_IDLE_POLL_MAX_SECONDS:-30}
     SCAN_IDLE_POLL_MAX_SECONDS: ${SCAN_IDLE_POLL_MAX_SECONDS:-30}
-    # Chromium instances shared by all crawl threads of one process (each
-    # about 250 MB). An idle browser closes after BROWSER_IDLE_SECONDS.
     BROWSER_RENDER_SLOTS: ${BROWSER_RENDER_SLOTS:-1}
     BROWSER_IDLE_SECONDS: ${BROWSER_IDLE_SECONDS:-60}
-    # After SIGTERM a worker drains for this long, then exits; leased work is
-    # recovered when its lease expires. Keep below stop_grace_period.
     WORKER_STOP_GRACE_SECONDS: ${WORKER_STOP_GRACE_SECONDS:-8}
-    # Background workers commit asynchronously (whole transactions, redone
-    # from their leases after a database crash); the API never does.
     WORKER_SYNCHRONOUS_COMMIT: ${WORKER_SYNCHRONOUS_COMMIT:-off}
     # Threaded crawls otherwise get up to 8 malloc arenas per core, each
     # keeping freed page bodies as resident memory.
@@ -83,8 +76,6 @@ x-runtime: &runtime
   restart: unless-stopped
   init: true
   stop_grace_period: 15s
-  # The custom profiles allow Chromium's user-namespace sandbox while
-  # retaining Docker's seccomp allowlist for all other syscalls.
   security_opt:
     - apparmor=${HIRING_APPARMOR_PROFILE:-unconfined}
     - seccomp=${PWD}/docker/chromium-seccomp.json
@@ -97,9 +88,6 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Copy .env.example to .env and set POSTGRES_PASSWORD}
     restart: unless-stopped
-    # Tuned for a small host whose data directory may sit on a slow (even SMR)
-    # hard disk; see docs/operations-slow-disk.md. Every value can be
-    # overridden with POSTGRES_* variables in .env.
     command:
       - postgres
       - -c
@@ -114,8 +102,6 @@ services:
       # parallel scans compete for the one disk head.
       - -c
       - max_parallel_workers_per_gather=${POSTGRES_MAX_PARALLEL_WORKERS_PER_GATHER:-0}
-      # Fewer, larger and compressed checkpoints: fewer full-page images and
-      # random writes. Recovery replays at most about one checkpoint interval.
       - -c
       - wal_compression=${POSTGRES_WAL_COMPRESSION:-lz4}
       - -c
@@ -126,15 +112,12 @@ services:
       - max_wal_size=${POSTGRES_MAX_WAL_SIZE:-2GB}
       - -c
       - min_wal_size=${POSTGRES_MIN_WAL_SIZE:-256MB}
-      # Keep autovacuum from saturating a single spindle.
       - -c
       - autovacuum_max_workers=${POSTGRES_AUTOVACUUM_MAX_WORKERS:-2}
       - -c
       - autovacuum_vacuum_cost_delay=${POSTGRES_AUTOVACUUM_COST_DELAY:-10ms}
       - -c
       - vacuum_cost_page_miss=10
-      # Evidence for the next investigation: slow statements, temp files,
-      # lock waits, checkpoints, per-process names and I/O timing.
       - -c
       - shared_preload_libraries=pg_stat_statements
       - -c
@@ -213,9 +196,6 @@ services:
 
   job-analysis-worker:
     <<: *runtime
-    # Matching uses the model chosen in Settings: GPT-6 Luna through the shared ChatGPT
-    # login (default; needs no local model containers), or the local llm/llm-reranker,
-    # which start only with COMPOSE_PROFILES=local-models.
     volumes:
       - ${HIRING_DOTENV_FILE:-./.env}:/run/app-bootstrap.env:ro
       - radius_codex:/var/lib/radius/codex
@@ -224,19 +204,11 @@ services:
       SEMANTIC_EMBEDDING_URL: http://semantic-search-worker:8001/embed
       JOB_ANALYSIS_LLM_URL: http://llm:8080
       JOB_ANALYSIS_RERANK_URL: http://llm-reranker:8080
-      # Laptop GPU (Settings): parallel model calls plus an evidence thread need a few
-      # more short database sessions than the default pool.
       DB_POOL_SIZE: ${JOB_ANALYSIS_DB_POOL_SIZE:-8}
       JOB_ANALYSIS_MAX_PARALLEL: ${JOB_ANALYSIS_MAX_PARALLEL:-4}
     command: ["--worker", "job_analysis_worker"]
     restart: on-failure
 
-  # Local models for job analysis (see docs/local-models.md). Optional: they start
-  # only with COMPOSE_PROFILES=local-models (Settings -> Matching model "Local
-  # models"). CPU-only; together they stay within about 6 GB RAM. The worker
-  # calls them one at a time, so
-  # they share the same cores without competing. Weights download once, from a
-  # pinned Hugging Face revision, into the llm_models volume.
   llm:
     profiles: ["local-models"]
     image: ${LLM_SERVER_IMAGE:-ghcr.io/ggml-org/llama.cpp:server-b12098@sha256:ba68b6996ba6d27a49a9864452194128e118a1fcb96dd663f223a13e0a2857a8}
@@ -262,7 +234,6 @@ services:
       - --no-webui
     volumes:
       - llm_models:/models
-    # The server parses untrusted posting text: no extra kernel capabilities.
     init: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
@@ -302,7 +273,6 @@ services:
       - --no-webui
     volumes:
       - llm_models:/models
-    # The server parses untrusted posting text: no extra kernel capabilities.
     init: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

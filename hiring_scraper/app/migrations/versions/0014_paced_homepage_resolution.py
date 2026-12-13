@@ -21,8 +21,6 @@ def upgrade() -> None:
     op.create_index("ix_companies_homepage_resolution_next_at", "companies", ["homepage_resolution_next_at"])
     op.create_index("ix_companies_homepage_resolution_lease_until", "companies", ["homepage_resolution_lease_until"])
 
-    # Keep the oldest in-progress national inventory. The set-based update also
-    # works in Alembic's offline SQL-generation mode.
     op.execute(sa.text(
         "UPDATE discovery_jobs SET status = 'cancelled', stage = 'complete', "
         "finished_at = CURRENT_TIMESTAMP, error = 'Superseded by the active Germany inventory.' "

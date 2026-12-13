@@ -24,6 +24,5 @@ hiring.db
 **/*.py[cod]
 **/*.tsbuildinfo
 
-# Local research may contain private CVs and browser captures.
 poc
 dist

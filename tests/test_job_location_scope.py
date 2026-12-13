@@ -1,4 +1,3 @@
-"""Equivalence, fallback, backfill, concurrency, and trigger invalidation tests for job location scopes."""
 from __future__ import annotations
 
 import threading
@@ -35,7 +34,6 @@ from tests import pg
 
 
 def _legacy_state_text_candidates(state: str):
-    """Exact pre-refactor SQL predicate (OR'd ILIKEs + per-pattern EXISTS + bounds)."""
     patterns = state_text_patterns(state)
     candidates = [
         *(Job.location_text.ilike(pattern) for pattern in patterns),
@@ -51,7 +49,6 @@ def _legacy_state_text_candidates(state: str):
 
 
 def _legacy_germany_text_candidates():
-    """Exact pre-refactor Germany SQL predicate (OR'd ILIKEs + per-pattern EXISTS + bounds)."""
     patterns = germany_text_patterns()
     candidates = [
         *(Job.location_text.ilike(pattern) for pattern in patterns),
@@ -78,7 +75,6 @@ def _legacy_scoped_job_rows_statement(
     work_style: str,
     posting_status: str,
 ):
-    """Exact pre-refactor candidate/source query for Germany and state scopes."""
     employer_company = aliased(Company)
     filters = [search_snapshots.posting_status_filter(posting_status)]
     if company_id is not None:
@@ -143,7 +139,6 @@ class JobLocationScopeTests(unittest.TestCase):
         return total
 
     def _seed_equivalence_fixture(self) -> dict[str, int]:
-        """Seed a varied corpus covering PG C.UTF-8 ILIKE edge cases, DE forms, coords, remote, and traps."""
         with self.factory.begin() as session:
             foreign_co = Company(
                 source='test', source_id='foreign', name='Global Corp',
@@ -179,12 +174,9 @@ class JobLocationScopeTests(unittest.TestCase):
             session.add_all([foreign_feed, bavaria_feed, default_feed])
             session.flush()
 
-            # (key, feed, employer_company, location_text, locations, kwargs)
-            # location tuple: (label, country_code, lat, lon)
             bw_west, bw_south, bw_east, bw_north = german_state_bounds()['Baden-Württemberg']
             de_west, de_south, de_east, de_north = germany_bounds()
             cases = [
-                # German cities, umlauts, uppercase, transliterations, eszett / capital eszett / Turkish dotted I
                 ('city_munich_umlaut', foreign_feed, None, 'München', [], {}),
                 ('city_munich_upper', foreign_feed, None, 'MÜNCHEN, Office', [], {}),
                 ('city_muenchen_ascii', foreign_feed, None, 'Muenchen / Hybrid', [], {'work_arrangement': 'hybrid'}),
@@ -210,21 +202,18 @@ class JobLocationScopeTests(unittest.TestCase):
                 ('city_saarbruecken', foreign_feed, None, 'Saarbrücken', [], {}),
                 ('city_dresden_label', foreign_feed, None, 'Central Europe', [('Dresden Campus', None, None, None)], {}),
                 ('city_multiline_munich', foreign_feed, None, 'HQ\nMünchen', [], {}),
-                # Literal SQL LIKE special characters (_, %, \) in location_text and JobLocation.label
                 ('special_chars_berlin_text', foreign_feed, None, r'100%_Berlin\Office', [], {}),
                 ('special_chars_berlin_label', foreign_feed, None, 'EMEA', [(r'100%_Berlin\Office', None, None, None)], {}),
                 ('special_chars_paris_text', foreign_feed, None, r'Paris_100%\HQ', [], {}),
                 ('special_chars_paris_label', foreign_feed, None, 'EMEA', [(r'Paris_100%\HQ', None, None, None)], {}),
                 ('special_chars_de_backslash_text', foreign_feed, None, r'Branch\, DE', [], {}),
                 ('special_chars_de_backslash_label', foreign_feed, None, 'EMEA', [(r'Branch\, DE', None, None, None)], {}),
-                # State names and English / ASCII aliases
                 ('state_bavaria_en', foreign_feed, None, 'Bavaria', [], {}),
                 ('state_nrw_hyphen', foreign_feed, None, 'Nordrhein-Westfalen', [], {}),
                 ('state_bw_ascii', foreign_feed, None, 'Baden-Wuerttemberg', [], {}),
                 ('state_lower_saxony', foreign_feed, None, 'Lower Saxony', [], {}),
                 ('state_thuringia_label', foreign_feed, None, 'EMEA', [('Thuringia', None, None, None)], {}),
                 ('state_rhineland', foreign_feed, None, 'Rhineland-Palatinate', [], {}),
-                # DE country-code forms
                 ('de_exact', foreign_feed, None, 'DE', [], {}),
                 ('de_lower', foreign_feed, None, 'de', [], {}),
                 ('de_comma_suffix', foreign_feed, None, 'SomeTown, DE', [], {}),
@@ -237,7 +226,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 ('de_slash_prefix', foreign_feed, None, 'DE/AT', [], {}),
                 ('de_comma_period', foreign_feed, None, 'Office, DE.', [], {}),
                 ('de_label_only', foreign_feed, None, 'EMEA', [('Campus (DE)', None, None, None)], {}),
-                # Traps that MUST NOT match DE text patterns
                 ('trap_denver', foreign_feed, None, 'Denver, CO', [], {}),
                 ('trap_delaware', foreign_feed, None, 'Delaware, US', [], {}),
                 ('trap_code', foreign_feed, None, 'Code Valley', [], {}),
@@ -250,18 +238,15 @@ class JobLocationScopeTests(unittest.TestCase):
                 ('trap_vienna', foreign_feed, None, 'Vienna, Austria', [('Vienna', 'AT', 48.2082, 16.3738)], {}),
                 ('trap_empty', foreign_feed, None, '', [], {}),
                 ('trap_none', foreign_feed, None, None, [], {}),
-                # JobLocation.country_code
                 ('cc_de_upper', foreign_feed, None, 'Unlisted Village', [('Unlisted', 'DE', None, None)], {}),
                 ('cc_de_lower', foreign_feed, None, 'Unlisted Village', [('Unlisted', 'de', None, None)], {}),
                 ('cc_fr_only', foreign_feed, None, 'Unlisted Village', [('Unlisted', 'FR', None, None)], {}),
-                # Coordinates: inside state bbox, exact boundary, Germany bbox, outside, partial
                 ('coords_bayern', foreign_feed, None, 'Plant South', [('Plant', None, 48.1351, 11.5820)], {}),
                 ('coords_berlin', foreign_feed, None, 'Campus East', [('Campus', None, 52.5200, 13.4050)], {}),
                 ('coords_bw_edge', foreign_feed, None, 'Border Site', [('Edge', None, bw_south, bw_west)], {}),
                 ('coords_de_edge', foreign_feed, None, 'DE Edge', [('Edge', None, de_north, de_east)], {}),
                 ('coords_outside_london', foreign_feed, None, 'UK Office', [('UK', 'GB', 51.5072, -0.1276)], {}),
                 ('coords_partial_lat_only', foreign_feed, None, 'Unknown', [('Partial', None, 52.5200, None)], {}),
-                # Multi-location jobs
                 ('multi_foreign_and_hamburg', foreign_feed, None, 'Global', [
                     ('Paris', 'FR', 48.8566, 2.3522),
                     ('Hamburg', 'DE', 53.5511, 9.9937),
@@ -270,14 +255,11 @@ class JobLocationScopeTests(unittest.TestCase):
                     ('Kiel Office', None, None, None),
                     ('Erfurt Office', None, None, None),
                 ], {}),
-                # Remote / work_arrangement variants
                 ('remote_arrangement', foreign_feed, None, 'Anywhere', [], {'work_arrangement': 'remote'}),
                 ('remote_legacy_flag', foreign_feed, None, 'Anywhere', [], {'is_remote': True, 'work_arrangement': None}),
                 ('onsite_with_is_remote_true', foreign_feed, None, 'London', [], {'is_remote': True, 'work_arrangement': 'onsite'}),
                 ('hybrid_berlin', foreign_feed, None, 'Berlin', [], {'work_arrangement': 'hybrid'}),
-                # Inactive German job
                 ('inactive_munich', foreign_feed, None, 'München', [], {'is_active': False}),
-                # Company / employer membership overrides
                 ('bavaria_company_paris_job', bavaria_feed, None, 'Paris', [], {'title': 'Alpen Special Engineer'}),
                 ('default_feed_foreign_job', default_feed, None, 'Madrid', [], {}),
                 ('berlin_employer_foreign_job', foreign_feed, berlin_employer, 'Rome', [], {'title': 'Spree Special Engineer'}),
@@ -324,7 +306,6 @@ class JobLocationScopeTests(unittest.TestCase):
         id_to_key = {jid: key for key, jid in fixture['jobs'].items()}
 
         with self.factory() as session:
-            # 1. Germany text + country_code + bounds equivalence
             legacy_de = set(session.scalars(select(Job.id).where(or_(
                 Job.locations.any(func.lower(JobLocation.country_code) == 'de'),
                 _legacy_germany_text_candidates(),
@@ -344,7 +325,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 {id_to_key[i] for i in compact_de},
                 {id_to_key[i] for i in legacy_de},
             )
-            # Sanity-check tricky Unicode (Turkish dotted I, eszett, wildcards/backslash) and DE forms.
             matched_keys = {id_to_key[i] for i in precomputed_de}
             for must_match in (
                 'city_munich_umlaut', 'city_munich_upper', 'city_muenchen_ascii',
@@ -371,7 +351,6 @@ class JobLocationScopeTests(unittest.TestCase):
             ):
                 self.assertNotIn(must_not_match, matched_keys, must_not_match)
 
-            # Specifically verify BERLİN matches Berlin state in both location_text and JobLocation.label.
             berlin_keys = {
                 id_to_key[i]
                 for i in session.scalars(select(Job.id).where(
@@ -384,7 +363,6 @@ class JobLocationScopeTests(unittest.TestCase):
             self.assertIn('special_chars_berlin_text', berlin_keys)
             self.assertIn('special_chars_berlin_label', berlin_keys)
 
-            # 2. All 16 German states exact equivalence
             for state in GERMAN_STATES:
                 legacy_state = set(session.scalars(select(Job.id).where(
                     _legacy_state_text_candidates(state)
@@ -407,7 +385,6 @@ class JobLocationScopeTests(unittest.TestCase):
                     f'compact fallback mismatch for state {state}',
                 )
 
-            # 3. Full scoped query equivalence across filter combinations
             combos = [
                 dict(employer_country='DE', state=None, location_scope='area_remote', company_id=None, normalized_query=None, work_style='all', posting_status='open'),
                 dict(employer_country='DE', state=None, location_scope='area', company_id=None, normalized_query=None, work_style='all', posting_status='open'),
@@ -443,8 +420,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 company_id=None, normalized_query=None, work_style='all', posting_status='open',
             )).all()
 
-        # Deliberately corrupt precomputed values on NULL and older v1 rows to ensure
-        # the query falls back to SQL predicates and ignores stale values.
         null_ids = all_ids[:10]
         stale_ids = all_ids[10:18]
         with self.factory.begin() as session:
@@ -479,7 +454,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 )).all(),
                 expected_bayern,
             )
-            # Also verify semantic_jobs_page helpers honor fallback.
             fallback_de_ids = set(session.scalars(select(Job.id).where(
                 search_snapshots._job_germany_precomputed_or_fallback()
             )).all())
@@ -496,7 +470,6 @@ class JobLocationScopeTests(unittest.TestCase):
             )).all())
             self.assertEqual(fallback_bayern_ids, legacy_bayern_ids)
 
-        # Backfill in bounded batches of 5.
         batch_counts = []
         while True:
             updated = backfill_job_location_scopes_once(batch_size=5, session_factory=self.factory)
@@ -511,7 +484,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 search_snapshots._job_location_scope_stale_filter()
             ))
             self.assertEqual(stale_remaining, 0)
-            # Updating precomputed scope columns must NOT enqueue semantic refreshes.
             self.assertEqual(session.scalar(select(func.count(SemanticSearchRefresh.entity_id))), 0)
 
     def test_version_bump_triggers_fallback_and_worker_recompute(self):
@@ -546,7 +518,6 @@ class JobLocationScopeTests(unittest.TestCase):
             feed = JobFeed(company_id=company.id, provider='rss', feed_url='https://wp.example/feed', status='parsed')
             session.add(feed)
             session.flush()
-            # Core insert starts with location_scope_version = NULL; worker computes in SQL.
             job_id = session.execute(
                 insert(Job).values(
                     feed_id=feed.id,
@@ -570,7 +541,6 @@ class JobLocationScopeTests(unittest.TestCase):
             ).where(Job.id == job_id)).one()
             self.assertEqual(row, (False, [], LOCATION_SCOPE_VERSION))
 
-        # Non-location ORM update must keep the stamped scope version intact.
         with self.factory.begin() as session:
             job = session.get(Job, job_id)
             job.title = 'Senior Engineer'
@@ -581,8 +551,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 LOCATION_SCOPE_VERSION,
             )
 
-        # Mixed ORM title update + Core UPDATE of location_text -> trigger invalidates
-        # location_scope_version even without ORM history on location_text.
         with self.factory.begin() as session:
             job = session.get(Job, job_id)
             job.title = 'Lead Engineer'
@@ -592,7 +560,6 @@ class JobLocationScopeTests(unittest.TestCase):
 
         with self.factory() as session:
             self.assertIsNone(session.scalar(select(Job.location_scope_version).where(Job.id == job_id)))
-            # Immediate visibility via indexed NULL fallback before worker runs.
             berlin_ids = {
                 row[0] for row in session.execute(search_snapshots._scoped_job_rows_statement(
                     employer_country=None, state='Berlin', location_scope='area_remote',
@@ -608,7 +575,6 @@ class JobLocationScopeTests(unittest.TestCase):
             ).where(Job.id == job_id)).one()
             self.assertEqual(row, (True, ['Berlin'], LOCATION_SCOPE_VERSION))
 
-        # ORM location_text + replace_job_locations -> Bayern + Berlin after backfill.
         with self.factory.begin() as session:
             job = session.get(Job, job_id)
             job.location_text = 'München'
@@ -628,7 +594,6 @@ class JobLocationScopeTests(unittest.TestCase):
             self.assertEqual(states, ['Bayern', 'Berlin', 'Brandenburg'])
             self.assertEqual(version, LOCATION_SCOPE_VERSION)
 
-        # Move job outside Germany -> cleared immediately via trigger + backfill.
         with self.factory.begin() as session:
             job = session.get(Job, job_id)
             job.location_text = 'Lyon, France'
@@ -645,7 +610,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 (False, [], LOCATION_SCOPE_VERSION),
             )
 
-        # Mixed ORM title update + Core INSERT / UPDATE / DELETE on job_locations.
         with self.factory.begin() as session:
             job = session.get(Job, job_id)
             job.title = 'Staff Engineer'
@@ -667,7 +631,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 (True, ['Bayern'], LOCATION_SCOPE_VERSION),
             )
 
-        # Updating only a non-scope JobLocation column (precision) keeps the version intact.
         with self.factory.begin() as session:
             session.execute(update(JobLocation).where(JobLocation.id == loc_id).values(precision='city'))
         with self.factory() as session:
@@ -678,7 +641,6 @@ class JobLocationScopeTests(unittest.TestCase):
 
             self.assertIsNone(session.scalar(select(JobLocationScopeDirty.job_id)))
 
-        # Core UPDATE of JobLocation.label invalidates and recomputes to Hamburg.
         with self.factory.begin() as session:
             session.execute(update(JobLocation).where(JobLocation.id == loc_id).values(label='Hamburg Port'))
             source_changes.jobs_changed(session, [job_id])
@@ -695,7 +657,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 (True, ['Hamburg'], LOCATION_SCOPE_VERSION),
             )
 
-        # Core DELETE of JobLocation invalidates and recomputes back to non-German.
         with self.factory.begin() as session:
             session.execute(delete(JobLocation).where(JobLocation.id == loc_id))
             source_changes.jobs_changed(session, [job_id])
@@ -742,8 +703,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 jobs.append((key, job.id))
         job_ids = dict(jobs)
 
-        # Case 1: concurrent writer already holds a row lock on writer-first while backfill runs.
-        # Backfill must SKIP LOCKED writer-first, update unlocked-peer, and never overwrite writer-first.
         writer_locked = threading.Event()
         release_writer = threading.Event()
         writer_errors: list[Exception] = []
@@ -764,7 +723,6 @@ class JobLocationScopeTests(unittest.TestCase):
         thread.start()
         try:
             self.assertTrue(writer_locked.wait(3))
-            # Limit batch_size=2 so candidate_ids are [writer-first, unlocked-peer].
             updated = backfill_job_location_scopes_once(batch_size=2, session_factory=self.factory)
             self.assertEqual(updated, 1)
             release_writer.set()
@@ -774,7 +732,6 @@ class JobLocationScopeTests(unittest.TestCase):
             thread.join(6)
         self.assertEqual(writer_errors, [])
         with self.factory() as session:
-            # unlocked-peer is current (Paris); writer-first is NULL (Berlin), NOT Paris+current.
             self.assertEqual(
                 session.execute(select(
                     Job.germany_candidate, Job.location_states, Job.location_scope_version
@@ -784,7 +741,6 @@ class JobLocationScopeTests(unittest.TestCase):
             self.assertIsNone(session.scalar(
                 select(Job.location_scope_version).where(Job.id == job_ids['writer-first'])
             ))
-        # Drain writer-first so remaining NULL rows are backfill-first-text and backfill-first-loc.
         self.assertEqual(backfill_job_location_scopes_once(batch_size=1, session_factory=self.factory), 1)
         with self.factory() as session:
             self.assertEqual(
@@ -794,9 +750,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 (True, ['Berlin'], LOCATION_SCOPE_VERSION),
             )
 
-        # Text changes serialize on the parent lock and clear the version.
-        # Child edits can commit before the backfill does. Pause after its SQL
-        # statement to verify that a new edit survives the deletion of older marks.
         for target_key, writer_action in (
             (
                 'backfill-first-text',
@@ -990,7 +943,6 @@ class JobLocationScopeTests(unittest.TestCase):
 
         self.assertEqual(backfill_job_location_scopes_once(session_factory=self.factory), 1)
         with self.factory.begin() as editor:
-            # Managed-feed edits take this lock before trying to lock the jobs.
             editor.scalar(select(JobFeed.id).where(JobFeed.id == feed_id).with_for_update())
             with self.factory.begin() as writer:
                 writer.execute(text("SET LOCAL lock_timeout = '1s'"))
@@ -999,8 +951,6 @@ class JobLocationScopeTests(unittest.TestCase):
                 replace_job_locations(job, [{'label': 'Berlin'}])
                 source_changes.jobs_changed(writer, [job_id])
 
-            # Replacement records a dirty mark without a second Job UPDATE.
-            # Backfill recomputes the scope in its own transaction.
             with self.engine.begin() as connection:
                 connection.execute(text("SET LOCAL lock_timeout = '1s'"))
                 self.assertEqual(backfill_job_location_scopes_once(
@@ -1058,7 +1008,6 @@ class JobLocationScopeTests(unittest.TestCase):
             finally:
                 event.remove(self.engine, 'before_cursor_execute', record)
 
-            # No separate count(job_id) / count(distinct feed_id) query should execute.
             count_queries = [stmt for stmt in statements if 'count(distinct' in stmt.lower() and 'feed_id' in stmt.lower()]
             self.assertEqual(count_queries, [], f'duplicate source count query ran: {count_queries}')
             union_scope_queries = [stmt for stmt in statements if ' UNION ' in stmt and 'location_scope_version' in stmt]

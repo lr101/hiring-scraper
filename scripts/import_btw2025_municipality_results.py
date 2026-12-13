@@ -69,8 +69,6 @@ def aggregate(archive: Path) -> list[dict[str, str | int | float]]:
                 party_votes = {party: integer(row[index]) for party, index in party_vote_indexes.items()}
                 afd_votes = party_votes.get("AfD", 0)
                 valid_votes = integer(row[valid_votes_index])
-                # Berlin and Hamburg are split into borough codes in this release;
-                # their city-level result is the sum across all boroughs.
                 if row[1] == "02":
                     ags, city_name = "02000000", "Hamburg, Freie und Hansestadt"
                 elif row[1] == "11":
@@ -81,11 +79,8 @@ def aggregate(archive: Path) -> list[dict[str, str | int | float]]:
                                                   party_votes, valid_votes))
                         continue
                     if name.startswith("Briefwahl "):
-                        # These postal ballots were counted for a shared local
-                        # authority, so they cannot be assigned to one municipality.
                         shared_postal_groups.append(region)
                         continue
-                    # AGS is Land (2), Regierungsbezirk (1), Kreis (2), Gemeinde (3).
                     ags, city_name = state + district + county + row[5], municipality_name(name)
                 city = totals.setdefault(ags, {
                     "ags": ags, "name": city_name,
@@ -116,8 +111,6 @@ def aggregate(archive: Path) -> list[dict[str, str | int | float]]:
         if association != "0000":
             affected = (state, district, county, association)
         else:
-            # If a shared postal unit has no association code, suppress all
-            # municipality scores in its county rather than imply a complete total.
             affected = (state, district, county)
         for city in totals.values():
             if city["_region"][:len(affected)] == affected:

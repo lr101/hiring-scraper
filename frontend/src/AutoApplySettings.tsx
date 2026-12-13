@@ -219,7 +219,6 @@ function extractLiveStatus(data: AutoApplyStatusResponse): AutoApplyLiveStatus {
 
 export default function AutoApplySettings() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(readTabFromHash)
-  // Keep editable settings form state separate from live status/counts refreshes.
   const [savedSettings, setSavedSettings] = useState<AutoApplySettingsData | null>(null)
   const [liveStatus, setLiveStatus] = useState<AutoApplyLiveStatus | null>(null)
   const [loading, setLoading] = useState(true)
@@ -316,7 +315,6 @@ export default function AutoApplySettings() {
         setLiveStatus(extractLiveStatus(data))
       }
     } catch {
-      // Keep previous live status on abort or transient network error.
     }
   }, [])
 
@@ -327,7 +325,6 @@ export default function AutoApplySettings() {
         setScorecard((await response.json()) as ScorecardData)
       }
     } catch {
-      // Non-blocking telemetry summary.
     }
   }, [])
 
@@ -359,7 +356,6 @@ export default function AutoApplySettings() {
         setTotal(data.total ?? 0)
       })
       .catch(() => {
-        // Keep previous list on abort or transient read errors.
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingList(false)

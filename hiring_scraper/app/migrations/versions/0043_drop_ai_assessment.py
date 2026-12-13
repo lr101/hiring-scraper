@@ -35,10 +35,6 @@ _user_profiles = sa.table(
 def upgrade():
     for table in _DROP_TABLES:
         op.execute(f'DROP TABLE IF EXISTS {table}')
-    # Invalidate legacy derived match state so the profile match worker rebuilds
-    # locally without serving AI-derived scores/explanations during backfill.
-    # Mirrors job_search.clear_profile_match_scores: preserves all user-set
-    # Journey stages and user-created 'new' rows. Downgrade is a no-op for rows.
     op.execute(sa.delete(_profile_match_progress))
     op.execute(sa.delete(_profile_job_matches))
     op.execute(

@@ -1,4 +1,3 @@
-"""Validation of the voice-only settings consumed by application preparation."""
 import unittest
 
 from pydantic import ValidationError
@@ -22,7 +21,6 @@ class ApplicationVoiceTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             ApplicationPersonalization(style_exemplars=[
                 {'language': 'de', 'kind': 'cover_letter', 'text': 'x' * 16001}])
-
 
     def test_shared_voice_settings_survive_a_localized_personalization_override(self):
         shared = {'voice_notes': 'Use short sentences.', 'style_exemplars': [

@@ -1,4 +1,3 @@
-"""Prepare the highest ranked new applications in the background."""
 from __future__ import annotations
 
 import fcntl
@@ -24,10 +23,6 @@ RETRY_SECONDS = 3600
 
 
 def detect_posting_language(posting, *, allow_default: bool = True) -> str | None:
-    """Detect whether a posting expects German or English without falling back to stored CV variants.
-
-    When ``allow_default`` is False, sparse or tied postings return ``None`` instead of guessing.
-    """
     text = posting or ''
     if re.search(r'(?:apply|application|cv|resume|cover letter)[^.\n]{0,90}\bin (?:german|deutsch)\b|bewerbung[^.\n]{0,90}auf deutsch', text, re.I):
         return 'de'
@@ -43,7 +38,6 @@ def detect_posting_language(posting, *, allow_default: bool = True) -> str | Non
 
 
 def document_language(posting, variants):
-    """Follow the same posting-language heuristic as the preparation page."""
     language = detect_posting_language(posting, allow_default=True) or 'en'
     if variants and language not in variants:
         return 'de' if 'de' in variants else 'en'
@@ -52,7 +46,7 @@ def document_language(posting, variants):
 
 def _queue_structured(session, profile, job, language, current):
     if not (profile.cv.variants or {}).get(language, {}).get('document'):
-        return False  # Let the applicant review the imported base CV first.
+        return False
     if current and not current.get('automatic'):
         return False
     from hiring_scraper.app.application_pipeline import PreparationInput, input_digest

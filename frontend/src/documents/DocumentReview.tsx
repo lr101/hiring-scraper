@@ -23,7 +23,6 @@ const FINDING_TOPICS: Record<Finding['code'], string> = {
   review_format: 'Layout',
 }
 
-/** Plain-language heading for a finding: how urgent it is and what it is about. */
 export function findingTitle(finding: Finding): { urgency: string; topic: string } {
   const urgency = finding.severity === 'high' ? 'Needs attention' : finding.severity === 'medium' ? 'Check' : 'Tip'
   return { urgency, topic: FINDING_TOPICS[finding.code] ?? 'Review note' }

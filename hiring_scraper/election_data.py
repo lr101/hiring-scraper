@@ -1,4 +1,3 @@
-"""Municipality-level official election results used as optional job context."""
 from __future__ import annotations
 
 import csv
@@ -28,8 +27,6 @@ _ENGLISH_CITY_ALIASES = {
     "frankfurt main": "Frankfurt am Main", "frankfurt am main": "Frankfurt am Main",
 }
 _GERMANY_LABELS = {"de", "deu", "germany", "deutschland", "allemagne", "duitsland"}
-# ISO 3166-1 alpha-2 country codes. A two-letter component such as "BE" in
-# "Essen, BE" is enough to show that the location is outside Germany.
 _FOREIGN_COUNTRY_CODES = set((
     "ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd bf bg bh bi bj "
     "be bl bm bn bo bq br bs bt bv bw by bz ca cc cd cf cg ch ci ck cl cm cn co "
@@ -125,7 +122,6 @@ def _has_foreign_country_segment(label: str) -> bool:
 
 @lru_cache(maxsize=4096)
 def municipality_vote_result(label: str | None, country_code: str | None = None) -> dict | None:
-    """Resolve a city label only when it uniquely identifies a municipality."""
     if not label or country_code and country_code.casefold() not in {"de", "deu"}:
         return None
     if _has_foreign_country_segment(label):
@@ -136,8 +132,6 @@ def municipality_vote_result(label: str | None, country_code: str | None = None)
         return None
     state = _state_hint(label)
     candidates: set[str] = set()
-    # Location labels often contain a street or postal code before the city, or
-    # country/state names after it. Check comma-delimited locality components.
     for part in re.split(r"[,;|\n]", label):
         normalized = _normalize(part)
         if not normalized or re.match(r"^(?:regierungsbezirk|landkreis|kreis|bezirk|county)\b", normalized):
@@ -149,7 +143,6 @@ def municipality_vote_result(label: str | None, country_code: str | None = None)
         for start in range(len(words)):
             for end in range(start + 1, len(words) + 1):
                 candidates.update(aliases.get(" ".join(words[start:end]), set()))
-    # Also accept a complete normalized label for terse names such as Berlin.
     candidates.update(aliases.get(normalized_label, set()))
     if state:
         candidates = {ags for ags in candidates if by_ags[ags]["state"] == state}
@@ -175,7 +168,6 @@ def municipality_vote_result(label: str | None, country_code: str | None = None)
 
 
 def job_city_vote_results(job: dict) -> list[dict]:
-    """Return election context for every unambiguously matched job location."""
     locations = job.get("locations")
     if not isinstance(locations, list):
         locations = []

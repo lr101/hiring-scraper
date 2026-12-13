@@ -1,5 +1,3 @@
-"""Regressions for search snapshot refresh scheduling and prewarming."""
-
 import unittest
 
 
@@ -36,7 +34,6 @@ class SearchSnapshotWorkerTests(unittest.TestCase):
         class StopWorker(Exception):
             pass
 
-        # Run two full backfill batches, leaving one job in the rollout backlog.
         clock = SimpleNamespace(monotonic=Mock(side_effect=[0.0, 1.0, StopWorker()]))
         with (
             pg.patched_session_local(engine),

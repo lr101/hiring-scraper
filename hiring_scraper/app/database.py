@@ -1,4 +1,3 @@
-"""Database connection and session helpers."""
 from __future__ import annotations
 
 import logging
@@ -13,13 +12,10 @@ from sqlalchemy.exc import DBAPIError, OperationalError, TimeoutError as Databas
 from sqlalchemy.orm import Session, sessionmaker
 
 
-# PostgreSQL (with PostGIS and pgvector) is the only supported database. The
-# default uses libpq environment variables (PGHOST, PGUSER, ...) for database "hiring".
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg:///hiring")
 
 
 def create_runtime_engine(database_url: str):
-    """Budget each process's connections and bound PostgreSQL blocking waits."""
     if not database_url.startswith(('postgresql:', 'postgresql+')):
         raise RuntimeError('DATABASE_URL must be a PostgreSQL URL, for example postgresql+psycopg://user@host/hiring')
     postgres_settings = {
@@ -27,11 +23,6 @@ def create_runtime_engine(database_url: str):
         'statement_timeout': max(1, int(os.getenv('DB_STATEMENT_TIMEOUT_MS', '120000'))),
         'idle_in_transaction_session_timeout': max(1, int(os.getenv('DB_IDLE_TRANSACTION_TIMEOUT_MS', '120000'))),
     }
-    # Background workers commit asynchronously (set by the container
-    # entrypoint): a database crash can lose their last few hundred
-    # milliseconds of transactions, each wholly or not at all, and the leased
-    # work is redone. This saves an fsync per commit on slow disks. The API
-    # keeps synchronous commits for everything a person saves.
     synchronous_commit = os.getenv('DB_SYNCHRONOUS_COMMIT', '').strip().lower()
     if synchronous_commit in {'on', 'off', 'local', 'remote_write', 'remote_apply'}:
         postgres_settings['synchronous_commit'] = synchronous_commit
@@ -44,8 +35,6 @@ def create_runtime_engine(database_url: str):
         pool_recycle=1800,
         connect_args={
             'connect_timeout': max(1, int(os.getenv('DB_CONNECT_TIMEOUT_SECONDS', '5'))),
-            # One name per process so pg_stat_activity and server logs show
-            # which worker a backend belongs to.
             'application_name': (os.getenv('DB_APPLICATION_NAME') or 'radius')[:63],
             'options': ' '.join(f'-c {name}={value}' for name, value in postgres_settings.items()),
         },
@@ -53,13 +42,11 @@ def create_runtime_engine(database_url: str):
 
 
 def dialect_insert(_session: Session | None = None):
-    """Return PostgreSQL's ``insert`` construct, which supports ``on_conflict_*``."""
     from sqlalchemy.dialects.postgresql import insert
     return insert
 
 
 def is_transient_database_error(error: BaseException) -> bool:
-    """Retry contention/connection failures, while surfacing schema/code errors."""
     if isinstance(error, DatabasePoolTimeout):
         return True
     if not isinstance(error, DBAPIError):
@@ -78,7 +65,6 @@ LOG = logging.getLogger(__name__)
 
 
 def log_worker_failure(logger: logging.Logger, message: str, error: BaseException) -> None:
-    """Log expected contention as one warning line; keep tracebacks for real bugs."""
     if is_transient_database_error(error):
         reason = str(getattr(error, 'orig', None) or error).strip().splitlines()[0]
         logger.warning("%s (database contention: %s)", message, reason)
@@ -87,13 +73,6 @@ def log_worker_failure(logger: logging.Logger, message: str, error: BaseExceptio
 
 
 def retry_transient(operation, *, action: str, attempts: int = 4, retry_on: tuple = ()):
-    """Run ``operation`` again after lock timeouts, deadlocks or dropped connections.
-
-    Background writers usually hold expensive results (a crawled site, a parsed
-    feed). Retrying the short persistence transaction keeps that work instead
-    of discarding it and fetching the source again. Each retry gets a fresh
-    transaction, so ``operation`` must open its own session.
-    """
     for attempt in range(attempts):
         try:
             return operation()
@@ -107,9 +86,6 @@ def retry_transient(operation, *, action: str, attempts: int = 4, retry_on: tupl
             time.sleep(delay)
 
 
-# Additive, rollback-safe schema steps applied after Alembic by the container
-# entrypoint, the dev migrate script and the PostgreSQL test harness. They do not
-# advance Alembic's revision, so a previous image still starts on this database.
 RUNTIME_COLUMNS = (
     "ALTER TABLE auto_apply_settings ADD COLUMN IF NOT EXISTS form_automation BOOLEAN NOT NULL DEFAULT false",
     "ALTER TABLE auto_apply_settings ADD COLUMN IF NOT EXISTS digest_interval_hours INTEGER NOT NULL DEFAULT 12",
@@ -119,20 +95,14 @@ RUNTIME_COLUMNS = (
     "ADD COLUMN IF NOT EXISTS failure_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE job_search_snapshot_refreshes "
     "ADD COLUMN IF NOT EXISTS interactive BOOLEAN NOT NULL DEFAULT false",
-    # Semantic backfill resumes from its last committed id after a restart.
     "ALTER TABLE semantic_search_index_state "
     "ADD COLUMN IF NOT EXISTS backfill_cursor BIGINT NOT NULL DEFAULT 0",
 )
-# (name, CREATE INDEX statement). Built CONCURRENTLY so large tables keep
-# accepting writes; an INVALID leftover from an interrupted build is rebuilt.
 RUNTIME_INDEXES = (
-    # _claim_due_company groups due companies by lower(domain).
     ("ix_companies_lower_domain",
      "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_companies_lower_domain ON companies (lower(domain))"),
-    # Analysis reuse of an identical posting text.
     ("ix_job_analyses_source_hash",
      "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_job_analyses_source_hash ON job_analyses (source_hash)"),
-    # Analysis reuse of an identical description within one feed.
     ("ix_jobs_feed_description_md5",
      "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_jobs_feed_description_md5 "
      "ON jobs (feed_id, md5(description)) WHERE description IS NOT NULL"),
@@ -154,7 +124,6 @@ _RUNTIME_TABLE = re.compile(r"\b(?:ALTER TABLE|ON)\s+([a-z_][a-z0-9_]*)\b")
 
 
 def _table_exists(connection, statement: str) -> bool:
-    """Skip a step whose table is absent (an older schema, e.g. mid-rollback); the next start applies it."""
     table = _RUNTIME_TABLE.search(statement)
     if table is None:
         return True
@@ -162,7 +131,6 @@ def _table_exists(connection, statement: str) -> bool:
 
 
 def ensure_runtime_schema(database_url: str) -> None:
-    """Apply RUNTIME_COLUMNS and RUNTIME_INDEXES idempotently (safe to rerun)."""
     schema_engine = create_engine(database_url, isolation_level="AUTOCOMMIT")
     try:
         with schema_engine.connect() as connection:

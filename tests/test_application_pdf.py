@@ -15,7 +15,6 @@ from hiring_scraper.documents import (
     Unit,
 )
 
-# 1x1 transparent PNG
 PIXEL = base64.b64decode(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
 )
@@ -329,7 +328,7 @@ class RenderTests(unittest.TestCase):
                     ],
                 ))
                 result = application_pdf.render_document('cv', doc.model_dump())
-                self.assertIn(expected.upper(), result.text)  # role line is set in capitals
+                self.assertIn(expected.upper(), result.text)
                 self.assertEqual(result.text.upper().count('APPLIED CRAFT FELLOWSHIP'), 1)
 
     def test_four_bullet_entry_splits_to_fill_page_one(self):
@@ -422,7 +421,6 @@ class RenderTests(unittest.TestCase):
         self.assertFalse(any(line.endswith('•') for line in lines))
         self.assertFalse(any(line.startswith('/') for line in lines))
 
-        # An item longer than the line still wraps cleanly without failing verification.
         doc.sections[2].units.append(Unit(
             id='u-skill-long',
             text='Extremely Long Specialized Competency Description Spanning More Than One Full Printable A4 Line In Liberation Serif',
@@ -524,7 +522,6 @@ class RenderTests(unittest.TestCase):
         self.assertFalse(result.page_limit_exceeded)
         self.assertEqual(self._passed(result, 'entry_pagination'), 'passed')
         self.assertEqual(result.telemetry['orphan_entry_breaks'], [])
-        # Header, degree note, list-label intro, and all 3 projects stay together on page 2.
         for marker in (
             'EDUCATION',
             'Example Polytechnic Institute',
@@ -631,7 +628,6 @@ class RenderTests(unittest.TestCase):
 
     def test_pdfium_preserves_a_compound_at_the_wrap_boundary(self):
         doc = fictional_cv(bullets=1)
-        # Position the hyphen at a line break with the unprotected print layout.
         compound = 'CAD-Entwürfe'
         doc.sections[1].entries[0].units[0].text = 'Messung ' * 10 + compound + ' in einer Testreihe.'
         output = application_pdf.render_document('cv', doc.model_dump())
@@ -662,34 +658,29 @@ class PaginationCheckTests(unittest.TestCase):
             Unit(id='u-i2', text='Selected projects:'),
         ]
         bullets = [unit.text for unit in entry.units]
-        # Heading + header + intro on page 1 with 0 bullets while caption + bullets start page 2 -> flagged.
         header_only_pages = [
             '\n'.join(['BERUFSERFAHRUNG', entry.locked.company, entry.locked.title, entry.intro[0].text]),
             '\n'.join([entry.intro[1].text, *bullets]),
         ]
         self.assertEqual(application_pdf._orphan_entry_breaks(doc, header_only_pages), ['work-1'])
-        # Whole entry (heading + header + intro + caption + bullets) moved together to page 2 -> clean.
         whole_entry_pages = [
             'Prior section content.',
             '\n'.join(['BERUFSERFAHRUNG', entry.locked.company, entry.locked.title,
                        entry.intro[0].text, entry.intro[1].text, *bullets]),
         ]
         self.assertEqual(application_pdf._orphan_entry_breaks(doc, whole_entry_pages), [])
-        # Header + intro + caption + first bullet on page 1 and 2 remaining bullets on page 2 -> clean.
         clean_split_pages = [
             '\n'.join(['BERUFSERFAHRUNG', entry.locked.company, entry.locked.title,
                        entry.intro[0].text, entry.intro[1].text, bullets[0]]),
             '\n'.join(bullets[1:]),
         ]
         self.assertEqual(application_pdf._orphan_entry_breaks(doc, clean_split_pages), [])
-        # Dangling colon caption on page 1 with 0 bullets on page 1 -> flagged.
         dangling_pages = [
             '\n'.join(['BERUFSERFAHRUNG', entry.locked.company, entry.locked.title,
                        entry.intro[0].text, entry.intro[1].text]),
             '\n'.join(bullets),
         ]
         self.assertEqual(application_pdf._orphan_entry_breaks(doc, dangling_pages), ['work-1'])
-        # Section heading orphaned on page 1 while entry starts on page 2 -> flagged.
         orphan_heading = [
             'BERUFSERFAHRUNG',
             '\n'.join([entry.locked.company, entry.locked.title, entry.intro[0].text, entry.intro[1].text, *bullets]),
@@ -831,7 +822,6 @@ class ExportVerificationTests(unittest.TestCase):
             {'code': 'contacts_present', 'status': 'passed'},
         ]
         self.assertTrue(application_pdf.export_verified(base_passed + ok_checks))
-        # pdfium findings are advisory telemetry and never block an export.
         self.assertTrue(application_pdf.export_verified(base_passed + ctrl_checks))
         self.assertTrue(application_pdf.export_verified(base_passed + merged_checks))
 

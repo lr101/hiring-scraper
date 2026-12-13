@@ -1,4 +1,3 @@
-"""Local-LLM job analysis: numbered lines in, grounded duties and requirements out."""
 import unittest
 
 from hiring_scraper.job_analysis import (
@@ -6,7 +5,6 @@ from hiring_scraper.job_analysis import (
     result_hash, source_hash,
 )
 
-# The screenshot posting: merged bullets, no headings, benefits mixed in.
 CORROSION_JOB = {
     'title': 'Technischer Sachbearbeiter Oberflächentechnik (m/w/d)',
     'description': (
@@ -69,12 +67,12 @@ class GroundingTests(unittest.TestCase):
         output = '\n'.join([
             'OCC surface engineering technician', 'IND automotive fasteners', 'DUTIES',
             f'D {task_line} | Durchführung von Schulungen',
-            f'D {task_line} | Durchführung von Schulungen',  # duplicate
+            f'D {task_line} | Durchführung von Schulungen',
             f'D {req_line} | Invented duty that is not in the line',
             'REQUIREMENTS',
             f'R {req_line} must education | Technische Ausbildung',
             f'R {req_line} nice knowledge | galvanische sowie Lacksysteme',
-            'R 0 must skill | Job title',  # the title line is never a requirement
+            'R 0 must skill | Job title',
             'R 77 must skill | out of range',
             'END',
         ])
@@ -105,7 +103,6 @@ class ProfileUnitsTests(unittest.TestCase):
         self.assertTrue(any('Anlaufprojekten' in text for text in texts))
         self.assertIn('Skills: SAP PP, MS Project', texts)
         self.assertFalse(any('example.test' in text for text in texts))
-
 
 
 class ReviewHardeningTests(unittest.TestCase):
@@ -172,7 +169,6 @@ class P1GroundingAndTrimTests(unittest.TestCase):
         self.assertTrue(texts[0].startswith('Job title'))
         self.assertFalse(any(text.startswith('Benefit number') for text in texts))
         kept_duties = [text for text in texts if text.startswith('Duty number')]
-        # Lines are kept as one contiguous block from the start (no gap in the middle).
         self.assertEqual(kept_duties, [text for text in texts if text.startswith('Duty number')])
         self.assertTrue(any(text.startswith('Duty number 0 ') for text in texts))
         numbers = [int(text.split()[2]) for text in texts if text.startswith(('Duty number', 'Requirement number'))

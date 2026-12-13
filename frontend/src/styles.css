@@ -135,7 +135,6 @@ a { color: inherit; }
 .application-finish-card { padding: 30px; border: 1px solid var(--finish-line); border-radius: 12px; background: var(--finish-paper); }
 .application-finish-card h2:where(:not(.doc-page *)) { margin: 0 0 12px; font-size: 25px; line-height: 1.2; letter-spacing: -.6px; }
 .application-finish-card > p:not([role]) { max-width: 650px; color: var(--finish-muted); font-size: 14px; line-height: 1.7; }
-/* The document sheet styles its own small tools; keep page-sized buttons out of it. */
 .application-finish-card button:where(:not(.doc-editor-stage *)) { min-height: 44px; padding: 11px 16px; border: 1px solid var(--finish-line); border-radius: 7px; background: var(--finish-paper); color: var(--finish-ink); font-size: 13px; font-weight: 600; }
 .application-finish-card .primary-button, .detail-links .primary-button { display: inline-flex; align-items: center; justify-content: center; min-height: 46px; padding: 12px 18px; border: 1px solid #354e41; border-radius: 7px; background: #354e41; color: white; font-size: 13px; font-weight: 600; text-decoration: none; }
 .application-finish-card button:where(:not(.doc-editor-stage *)):disabled { opacity: .55; cursor: wait; }
@@ -656,7 +655,6 @@ tbody tr:last-child td { border-bottom: 0; }
 .profile-section .unknown-filter { flex-direction: row; }
 @media (max-width: 560px) { .board-coverage { padding: 14px; } .profile-section { padding: 12px; } .profile-language-grid, .profile-area-grid { grid-template-columns: 1fr; } }
 
-/* Mobile navigation and result cards use the same links and controls as desktop. */
 .navigation-icon, .mobile-nav-label, .mobile-field-label { display: none; }
 .company-cell strong a { color: inherit; text-decoration: none; }
 .company-cell strong a:hover { text-decoration: underline; }
@@ -831,7 +829,6 @@ tbody tr:last-child td { border-bottom: 0; }
   .feed-section-heading { align-items: flex-start; }
 }
 
-/* Job discovery and applications share a single card layout and interaction model. */
 .job-opportunity-list { display: grid; gap: 12px; padding: 0 12px 12px; }
 .job-original-link { display: inline-flex; min-height: 44px; align-items: center; justify-content: center; gap: 7px; padding: 0 13px; border: 1px solid #dce5d5; border-radius: 8px; background: #fff; color: #4f7147; font-size: 12px; font-weight: 600; text-decoration: none; white-space: nowrap; }
 .job-original-link:hover { border-color: #bdcfae; background: #f2f7ed; color: #345933; }
@@ -900,7 +897,6 @@ button, a, select, input { -webkit-tap-highlight-color: rgb(37 75 59 / 14%); }
   }
 }
 
-/* Keep application filters close to the page title and compact on small screens. */
 .applications-page { padding-top: 30px; }
 .applications-page .intro-row { margin: 0 3px 12px; }
 .application-filters { display: grid; gap: 8px; margin: 0 0 18px; }
@@ -1024,7 +1020,6 @@ html[data-theme="dark"] {
   --dark: #e1e7e9;
 }
 html[data-theme="dark"] body, html[data-theme="dark"] .app-shell { background: #171c20; color: #e1e6e9; }
-/* Documents render on white paper, so their headings keep the print colours. */
 html[data-theme="dark"] :is(h1, h2, h3, h4):where(:not(.doc-page *)), html[data-theme="dark"] .detail-panel > h2,
 html[data-theme="dark"] .settings-section-heading h2 { color: #e2eae3; }
 html[data-theme="dark"] .eyebrow, html[data-theme="dark"] .intro-copy,
@@ -1034,7 +1029,6 @@ html[data-theme="dark"] .brand { color: #e3e7e9; }
 html[data-theme="dark"] .primary-nav a { color: #a9b5ab; }
 html[data-theme="dark"] .primary-nav a:hover, html[data-theme="dark"] .primary-nav a.active { color: #e4eee5; background: #2c3840; }
 
-/* Application journey home: a campaign map built from the real application states. */
 .journey-page {
   --quest-ink: #2e3d46;
   --quest-muted: #728076;
@@ -1391,7 +1385,6 @@ html[data-theme="dark"] .settings-section-heading h2, html[data-theme="dark"] .a
   .detail-profile-context { align-items: flex-start; flex-direction: column; margin-top: -8px; }
 }
 
-/* Radius discovery workspace refinements. */
 :root {
   --ink: #29343c;
   font-family: 'Avenir Next', 'Segoe UI', sans-serif;
@@ -1538,7 +1531,6 @@ td { height: 68px; color: #4c5c51; font-size: 12px; }
 .detail-panel > h2 { text-transform: none; }
 .detail-panel > .eyebrow { margin-bottom: 8px; }
 .panel-subheading { font-size: 14px; }
-/* Role description: readable long-form text with the source's own sections. */
 .job-description { margin-top: 20px; padding-top: 18px; border-top: 1px solid #e7eaeb; }
 .job-description h2 { margin: 0 0 4px; font-size: 17px; }
 .job-description-body { position: relative; max-width: 72ch; color: #34443a; font-size: 15px; line-height: 1.65; overflow-wrap: anywhere; }
@@ -1685,7 +1677,6 @@ html[data-theme="dark"] .feed-page-heading > p:last-child,
 html[data-theme="dark"] .feed-create-form label,
 html[data-theme="dark"] .managed-feed-url { color: #adb7bd; }
 
-/* Keep the journey surface and two-item navigation above legacy page defaults. */
 .content.journey-page { padding-top: 34px; padding-bottom: 64px; }
 @media (max-width: 800px) {
   .content.journey-page { padding: 17px 16px 34px; }
@@ -1774,7 +1765,6 @@ html[data-theme="dark"] .quest-outcome-options { border-color: #4a565e; backgrou
 @media (prefers-reduced-motion: reduce) {
   ::view-transition-old(root), ::view-transition-new(root) { animation: none; }
 }
-
 
 .journey-momentum { display: grid; grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr); align-items: center; gap: 22px; margin-top: 14px; padding: 13px 19px; border: 1px solid #e2e6e8; border-left: 3px solid #89988f; border-radius: 13px; background: #f7f8f8; }
 .journey-momentum-week, .journey-momentum-streak { display: grid; min-width: 0; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 5px 14px; }
@@ -1915,7 +1905,6 @@ html[data-theme="dark"] .journey-reward-progress-label { color: #aab4b9; }
   .revision-mobile-picker button[aria-pressed=true] { border-color: var(--finish-ink); background: var(--finish-ink); color: var(--finish-paper); }
   .revision-comparison.revision-show-current .revision-proposed, .revision-comparison.revision-show-suggested .revision-current { display: none; }
 }
-/* Preparation focuses on one next action; progress reflects real server stages. */
 .prepare-main { max-width: 650px; padding: 8px 0 4px; }
 .prepare-main > p { color: var(--finish-muted); line-height: 1.6; margin: 0 0 20px; }
 .prepare-main .chatgpt-connection { margin: 0 0 14px; }
@@ -1929,7 +1918,6 @@ html[data-theme="dark"] .journey-reward-progress-label { color: #aab4b9; }
 
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-/* Match score build-up: earned vs possible points per part, then the item checklist. */
 .score-breakdown {
   --sb-surface: #fbfcfa; --sb-line: #e3e8e0; --sb-ink: #26352d; --sb-muted: #5d6b63;
   --sb-earned: #3c7051; --sb-track: #e6ece3; --sb-loss: #a9573f; --sb-loss-soft: #f3e1da;
@@ -2008,7 +1996,6 @@ html[data-theme="dark"] .score-breakdown {
 }
 html[data-theme="dark"] .fit-icon-none circle { stroke: #6f7d77; }
 
-/* Local matching progress in Settings: postings read and matches scored. */
 .analysis-progress {
   --ap-surface: #fbfcfa; --ap-line: #e3e8e0; --ap-ink: #26352d; --ap-muted: #5d6b63;
   --ap-done: #3c7051; --ap-queued: #dfe6dc; --ap-retrying: #c9a64b; --ap-failed: #a9573f;
@@ -2050,7 +2037,6 @@ html[data-theme="dark"] .analysis-progress {
 .fit-checklist-soft .fit-item { padding-left: 0; }
 .fit-checklist-soft .fit-item p { color: var(--sb-muted); }
 
-/* Settings: status first, then one section per job; label left, control right. */
 .settings-page {
   --st-ink: #26352d; --st-muted: #5d6b63; --st-line: #e3e8e0; --st-surface: #fbfcfa; --st-raised: #ffffff;
   --st-accent: #3c7051; --st-accent-soft: #e5efe6; --st-warn: #b8892e; --st-high: #a9573f; --st-page: #f6f3ef;
@@ -2157,8 +2143,6 @@ html[data-theme="dark"] .settings-page {
 .settings-row-control .finish-actions button:hover { border-color: var(--st-high); color: var(--st-high); }
 .settings-row-control .finish-actions button:disabled { opacity: 0.55; }
 
-/* Job page: decide at a glance, then read. Header (role, actions, fit), key
-   facts, then the posting with the application stage beside it. */
 .job-page {
   --sb-surface: #fbfcfa; --sb-line: #e3e8e0; --sb-ink: #26352d; --sb-muted: #5d6b63;
   --sb-earned: #3c7051; --sb-track: #e6ece3; --sb-loss: #a9573f; --sb-loss-soft: #f3e1da; --sb-partial: #8a9a5b;
@@ -2174,7 +2158,6 @@ html[data-theme="dark"] .settings-page {
 .job-page-title { min-width: 0; padding: 28px 30px 26px; }
 .job-page-title h1 { overflow-wrap: anywhere; text-wrap: balance; }
 .job-page-org { margin: 10px 0 0; color: var(--jp-muted); font-size: 15px; line-height: 1.55; }
-/* No-break space before the dot, ordinary space after: a wrapped line never starts with "·". */
 .job-page-org > * + *::before { content: "\00a0\00a0·  "; color: #a3ada6; white-space: pre-wrap; }
 .job-page-org a { color: var(--jp-link); font-weight: 600; text-decoration: none; }
 .job-page-org a:hover { text-decoration: underline; text-underline-offset: 3px; }
@@ -2233,8 +2216,6 @@ html[data-theme="dark"] .settings-page {
   padding: 20px 30px; border: 1px solid var(--jp-line); border-radius: 14px; background: var(--jp-surface);
 }
 .job-fact { min-width: 0; }
-/* Desktop: a two-row overview. Facts fill column by column, so each column
-   pairs related facts (location over work style, salary over employment…). */
 @media (min-width: 1001px) {
   .job-facts { grid-template-columns: none; grid-template-rows: repeat(2, auto); grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 14px 0; padding: 18px 0; }
   .job-fact { padding: 0 22px; border-left: 1px solid var(--jp-line); }
@@ -2276,7 +2257,6 @@ html[data-theme="dark"] .settings-page {
   .job-fit { border-top: 1px solid var(--jp-line); border-left: 0; padding: 20px 18px; }
   .job-page-title { padding: 22px 18px 20px; }
   .job-page-actions > a { flex: 1 1 auto; justify-content: center; }
-  /* Phones: always two compact columns; the long location spans both. */
   .job-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; padding: 14px 16px; }
   .job-fact-wide { grid-column: 1 / -1; }
   .job-fact dt { font-size: 11.5px; }
@@ -2300,11 +2280,6 @@ html[data-theme="dark"] .job-page-secondary:hover { border-color: #56655e; backg
 html[data-theme="dark"] .job-page-closed { border-color: #684c42; background: #352a27; color: #ecc0b3; }
 html[data-theme="dark"] .job-page-org > * + *::before { color: #6f7d77; }
 html[data-theme="dark"] .job-page ::selection { background: #3e5a45; color: #f0f6f1; }
-
-
-/* ==========================================================================
-   Round 1 UI/UX Overhaul: Skeletons, Navigation, Deduplication & Polish
-   ========================================================================== */
 
 :root {
   --sk-base: #e9ece6;
@@ -2390,7 +2365,6 @@ html[data-theme="dark"] {
   .skeleton-grid-2 { grid-template-columns: 1fr; }
 }
 
-/* Primary 2-tab header & mobile fit */
 .primary-nav { gap: 4px; }
 @media (max-width: 680px) {
   .topbar { padding-inline: 8px; }
@@ -2398,7 +2372,6 @@ html[data-theme="dark"] {
   .primary-nav a { justify-content: center; padding: 6px 8px; font-size: 12px; }
 }
 
-/* Settings: wrapping nav on mobile, disclosure for Laptop GPU, consistent buttons */
 .settings-nav { flex-wrap: wrap; overflow-x: visible; }
 .settings-inline-link {
   display: inline-flex;
@@ -2446,7 +2419,6 @@ html[data-theme="dark"] .settings-inline-link { color: #9fc8a8; }
 .connection-skeleton { display: flex; flex-direction: column; gap: 8px; }
 .connection-compact-disconnected { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
 
-/* Journey: Focus first, aligned Ready pill, compact momentum + rewards disclosure */
 .journey-focus-list li { display: block; }
 .journey-focus-list a {
   display: flex;
@@ -2504,7 +2476,6 @@ html[data-theme="dark"] .journey-rewards-disclosure { border-color: #303b42; bac
 html[data-theme="dark"] .journey-rewards-disclosure > summary { color: #dce6de; }
 html[data-theme="dark"] .journey-rewards-disclosure > summary small { color: #9eb0a5; }
 
-/* JobFeedCard: single-row badges, clean action footer, desktop-clean undo hint */
 .application-card-badges { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 .application-card-footer-links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .application-card-footer-undo { display: flex; align-items: center; gap: 8px; margin-left: auto; }
@@ -2531,7 +2502,6 @@ html[data-theme="dark"] .job-prepare-button:hover { background: #96c7a5; }
   .application-undo-hint { display: none; }
 }
 
-/* Discover: compact filter bar, interactive metric card, table spacing & tabular-nums */
 .metric-card-interactive {
   text-align: left;
   font: inherit;
@@ -2599,7 +2569,6 @@ html[data-theme="dark"] .discover-stage-filter > summary { color: #9fc2a7; }
   .discover-inline-filter select { flex: 1; max-width: none; }
 }
 
-/* Profiles overview: 1-row card footer */
 .saved-profile-actions {
   display: flex;
   flex-wrap: wrap;
@@ -2619,7 +2588,6 @@ html[data-theme="dark"] .discover-stage-filter > summary { color: #9fc2a7; }
 html[data-theme="dark"] .saved-profile-actions { border-color: #333f45; }
 html[data-theme="dark"] .saved-profile-actions .profile-edit-link { background: #7fb48f; border-color: #7fb48f; color: #14201a; }
 
-/* Locations & Feeds: aligned forms, secondary small buttons, disclosures, compact feed cards */
 .intro-row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .secondary-small-button {
   display: inline-flex;
@@ -2674,7 +2642,6 @@ html[data-theme="dark"] .info-disclosure, html[data-theme="dark"] .managed-feed-
 html[data-theme="dark"] .info-disclosure > summary { color: #9fc2a7; }
 html[data-theme="dark"] .managed-feed-subline { color: #9fb0a5; }
 
-/* Detail & Job pages: unified top utility bar, clean domain edit, balanced stage buttons */
 .detail-top-bar {
   display: flex;
   flex-wrap: wrap;
@@ -2701,16 +2668,10 @@ html[data-theme="dark"] .managed-feed-subline { color: #9fb0a5; }
 .job-page-aside .application-stage-buttons { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .job-page-aside .application-stage-button { width: 100%; justify-content: center; text-align: center; }
 
-/* Not Found fallback */
 .not-found-panel { margin: 48px auto; max-width: 480px; }
 .not-found-panel h1 { margin: 0 0 8px; font-size: 24px; }
 .not-found-actions { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 12px; margin-top: 16px; }
 
-/* ============================================================================
-   Round 2 UI/UX Polish
-   ============================================================================ */
-
-/* Skip-to-content accessibility link */
 .skip-link {
   position: fixed;
   top: 8px;
@@ -2728,10 +2689,8 @@ html[data-theme="dark"] .managed-feed-subline { color: #9fb0a5; }
 }
 .skip-link:focus { transform: translateY(0); outline: 2px solid #9ab38b; outline-offset: 2px; }
 
-/* Consistent header navigation weight (zero horizontal shift on active change) */
 .primary-nav a { font-weight: 600; }
 
-/* Unified primary button palette (#354e41 light / #7fb48f dark) */
 .primary-button {
   display: inline-flex;
   align-items: center;
@@ -2775,12 +2734,10 @@ html[data-theme="dark"] .primary-small-button:hover:not(:disabled),
 html[data-theme="dark"] .search-button:hover:not(:disabled) { background: #96c7a5; border-color: #96c7a5; color: #14201a; }
 html[data-theme="dark"] .text-danger { color: #e89a90; }
 
-/* Card separation & rhythm */
 .journey-focus { margin-top: 0; margin-bottom: 16px; }
 .journey-momentum-panel { margin-bottom: 18px; }
 .search-card { margin-bottom: 16px; }
 
-/* Journey: profile scope pill chevron, compact stages, mobile 2-column grid */
 .journey-profile-picker { width: fit-content; min-width: 0; }
 .journey-profile-picker summary {
   position: relative;
@@ -2828,7 +2785,6 @@ html[data-theme="dark"] .text-danger { color: #e89a90; }
   .detail-profile-context { flex-direction: row; flex-wrap: nowrap; align-items: center; width: auto; }
 }
 
-/* Visible rotating chevron affordance on custom <details> disclosures */
 .journey-rewards-disclosure > summary,
 .settings-laptop-disclosure > summary,
 .ranked-health-disclosure > summary {
@@ -2880,7 +2836,6 @@ html[data-theme="dark"] .settings-laptop-disclosure > summary::after,
 html[data-theme="dark"] .ranked-health-disclosure > summary::after,
 html[data-theme="dark"] .discover-stage-filter > summary::before { color: #9eb0a5; }
 
-/* Discover: filter label stability, tight table height, right-aligned distance */
 .job-feed-filter-group .job-feed-filter-label { flex: 0 0 auto; white-space: nowrap; }
 .table-scroll { min-height: 0; }
 .companies-table th:nth-child(4), .companies-table td:nth-child(4) { text-align: right; }
@@ -2890,7 +2845,6 @@ html[data-theme="dark"] .discover-stage-filter > summary::before { color: #9eb0a
   .companies-table td:nth-child(4) .distance-text { justify-content: flex-start; }
 }
 
-/* Settings: unstretched overview tiles, crisp left-aligned link rows, compact mobile anchor bar, danger disconnect */
 .settings-overview { align-items: start; }
 .settings-nav { margin-left: -12px; }
 .settings-link-rows a { padding-left: 0; padding-right: 4px; }
@@ -2903,11 +2857,9 @@ html[data-theme="dark"] .settings-row-control .finish-actions button.text-danger
   .settings-nav a { padding: 8px 9px; font-size: 12.5px; }
 }
 
-/* Profiles overview: top-aligned cards and legible primary CTA */
 .profile-overview-grid { align-items: start; }
 .saved-profile-actions .profile-edit-link { font-size: 13px; padding: 7px 14px; }
 
-/* Company detail & Feeds: full-span trailing metadata item, aligned domain heading */
 .metadata-grid .meta-item:last-child:nth-child(odd) { grid-column: 1 / -1; }
 .company-domain-head { align-items: baseline; }
 .company-domain-head .text-button { min-height: 0; padding: 0 2px; font-size: 12px; line-height: 1.2; }
@@ -2915,14 +2867,12 @@ html[data-theme="dark"] .settings-row-control .finish-actions button.text-danger
 .feed-list-heading h2 { margin: 0; }
 .feed-list-heading-meta { display: inline-flex; align-items: center; gap: 12px; }
 
-/* Skeleton helpers for Round 2 layout-matched loading states */
 .skeleton-focus-accent { border-left: 3px solid #6f9a86; }
 .skeleton-profile-steps { display: grid; gap: 6px; }
 @media (max-width: 800px) {
   .skeleton-profile-steps { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
 }
 
-/* Auto-apply dedicated section, overview cards, workspace tabs and activity ledger */
 .auto-apply-page-head {
   display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 14px 20px;
 }
@@ -3076,7 +3026,6 @@ html[data-theme="dark"] .auto-apply-chip-skipped { background: #2d363a; color: #
 .auto-apply-pager { display: flex; align-items: center; gap: 12px; }
 .auto-apply-empty { padding: 8px 0; }
 
-/* Auto-apply: application inbox and Today's focus alerts */
 .auto-apply-inbox { margin-top: 28px; padding-top: 18px; border-top: 1px solid var(--st-line); }
 .auto-apply-inbox-snippet {
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
@@ -3105,7 +3054,6 @@ html[data-theme="dark"] .auto-apply-inbox-chip-other { background: #2d363a; colo
 .journey-focus-badge-interview { background: #e3f2e7; color: #22663c; }
 html[data-theme="dark"] .journey-focus-badge-interview { background: #233b2d; color: #95d2aa; }
 
-/* Auto-apply sent application preview (shared by Settings activity and Job page) */
 .auto-apply-preview,
 .job-sent-application {
   --st-ink: #26352d; --st-muted: #5d6b63; --st-line: #e3e8e0; --st-surface: #fbfcfa; --st-raised: #ffffff;

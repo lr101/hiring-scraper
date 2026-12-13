@@ -1,4 +1,3 @@
-"""Database-free checks for application documents v2 storage math, queue policy and API validation."""
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
@@ -60,9 +59,9 @@ class VersionMathTests(unittest.TestCase):
 
     def test_ai_output_replaces_only_versions_the_task_started_from_or_published(self):
         self.assertTrue(documents.should_publish(None, 0, None))
-        self.assertTrue(documents.should_publish(3, 3, None))  # unchanged since the task started
-        self.assertTrue(documents.should_publish(5, 3, 5))  # the task's own CV stage output
-        self.assertFalse(documents.should_publish(4, 3, None))  # the user saved meanwhile
+        self.assertTrue(documents.should_publish(3, 3, None))
+        self.assertTrue(documents.should_publish(5, 3, 5))
+        self.assertFalse(documents.should_publish(4, 3, None))
         self.assertFalse(documents.should_publish(6, 3, 5))
 
     def test_validate_body_canonicalizes_and_rejects_unknown_fields(self):
@@ -297,8 +296,6 @@ class QueuePolicyTests(unittest.TestCase):
 
 
 class FakeSession:
-    """Just enough of a Session for routes that fail validation before touching storage."""
-
     def get(self, *_args, **_kwargs):
         return types.SimpleNamespace(id=1)
 

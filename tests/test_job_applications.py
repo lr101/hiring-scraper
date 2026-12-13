@@ -1,4 +1,3 @@
-"""Application tracking persists independently of vacancy and matching lifecycles."""
 import unittest
 import importlib
 from datetime import timedelta
@@ -24,19 +23,17 @@ class JobApplicationTests(unittest.TestCase):
 
     def setUp(self):
         self.engine = self.make_engine()
-        pg.create_isolated_schema(self.engine)  # no-op on the shared migrated schema
+        pg.create_isolated_schema(self.engine)
         self.session = Session(self.engine)
         self.profile = profiles.create_profile(profiles.ProfileRequest(name='Developer'), self.session)
         company = models.Company(source='test', source_id='employer', name='Employer')
         feed = models.JobFeed(company=company, provider='html_jobs', feed_url='https://example.test/jobs', status='parsed')
-        # A short duty line: title-only postings are unscorable and never reach Journey.
         self.jobs = [models.Job(feed=feed, external_id=str(index), title=f'Role {index}',
                                url=f'https://example.test/jobs/{index}', is_remote=True,
                                description='Build team services.')
                      for index in range(8)]
         self.session.add(company)
         self.session.flush()
-        # Ingestion declares new postings, which queues them for matching.
         source_changes.jobs_changed(self.session, [job.id for job in self.jobs])
         self.session.commit()
 
@@ -77,9 +74,6 @@ class JobApplicationTests(unittest.TestCase):
             page = api.list_applications(profile_ids=str(self.profile['id']), statuses='all',
                                          sort='match', offset=0, limit=1, session=self.session)
         self.assertEqual(page['items'][0]['id'], self.jobs[0].id)
-        # Pagination and display share one score: the stored rank the page was
-        # ordered by (99), never a freshly computed one. With no faithful stored
-        # explanation the card is neutral: refreshing, and no tier, source or skills.
         card = page['items'][0]['profile_match']
         self.assertEqual(card, {'score': 99, 'refreshing': True})
         self.assertTrue(page['matching_pending'])
@@ -109,7 +103,6 @@ class JobApplicationTests(unittest.TestCase):
         return duplicate
 
     def journey(self, **kwargs):
-        # Exercise the production read path without a synchronous match rebuild.
         return api.list_applications(profile_ids=str(self.profile['id']),
                                      statuses='all', session=self.session, **kwargs)
 
@@ -144,7 +137,6 @@ class JobApplicationTests(unittest.TestCase):
         self.assertEqual(new['total'], 0)
         self.assertEqual(new['counts']['new'], 0)
         self.assertEqual(new['counts']['interview'], 1)
-        # Reads preserve every source row and its saved history.
         self.assertEqual(self.session.scalar(select(func.count()).select_from(models.JobApplication)), 2)
 
     def test_detail_and_save_on_archived_duplicate_use_the_canonical_application(self):
@@ -235,7 +227,6 @@ class JobApplicationTests(unittest.TestCase):
 
         def rebuild_after_grouping(session, profile_ids):
             result = original(session, profile_ids)
-            # A worker publishes a new set of automatic application IDs.
             session.query(models.JobApplication).delete(synchronize_session=False)
             session.add(models.JobApplication(id=1000, profile_id=self.profile['id'],
                 job_id=self.jobs[0].id, status='new', auto_created=True))
@@ -257,8 +248,6 @@ class JobApplicationTests(unittest.TestCase):
                 self.session.add(models.ProfileJobMatch(profile_id=self.profile['id'], job_id=job.id,
                     match_score=index * 10, match_tier='possible', match_uncertain=False))
         self.session.commit()
-        # These explicit ranks represent a completed index; stale ranks are
-        # covered separately by the production rebuilding regression.
         profile = self.session.get(models.UserProfile, self.profile['id'])
         profile.match_index_version = job_search._profile_index_version(profile)
         self.session.commit()
@@ -380,8 +369,6 @@ class JobApplicationTests(unittest.TestCase):
             groups = session.execute(select(models.JobVacancyGroup.job_id,
                                            models.JobVacancyGroup.vacancy_group_id)).all()
 
-        # Emulate only PostgreSQL's advisory-lock boundary; all queue,
-        # checkpoint, match and application writes use the real database.
         busy = True
         def advisory_result(_connection, _cursor, statement, parameters, _context, _many):
             if 'pg_' in statement and 'advisory' in statement:
@@ -583,7 +570,6 @@ class JobApplicationTests(unittest.TestCase):
 
 
 class LegacyStageMigrationTests(unittest.TestCase):
-    """Run individual stage migrations against a private schema with legacy tables."""
     setUp = JobApplicationTests.setUp
     tearDown = JobApplicationTests.tearDown
     save = JobApplicationTests.save
@@ -614,13 +600,13 @@ class LegacyStageMigrationTests(unittest.TestCase):
     def closed_stage_upgrade_fixture(self):
         self.legacy_application_table()
         previous_migration = importlib.import_module('hiring_scraper.app.migrations.versions.0029_parallel_application_stages')
-        self.session.commit()  # end the test's read transaction before DDL
+        self.session.commit()
         with self.engine.begin() as connection, patch.object(previous_migration, 'op', Operations(MigrationContext.configure(connection))):
             previous_migration.upgrade()
         for job, status in zip(self.jobs[:5], ['waiting_for_reply', 'open', 'accepted', 'rejected', 'automated_application']):
             self.save(job, status)
             self.session.get(models.Job, job.id).is_active = False
-            self.session.flush()  # the fixture's own edit, not the save under test
+            self.session.flush()
         self.session.commit()
 
     def assert_closed_stage_upgrade(self):
@@ -634,11 +620,11 @@ class LegacyStageMigrationTests(unittest.TestCase):
     def test_alembic_closed_stage_upgrade_and_downgrade_preserve_tracking(self):
         self.closed_stage_upgrade_fixture()
         migration = importlib.import_module('hiring_scraper.app.migrations.versions.0030_closed_application_stage')
-        self.session.commit()  # end the test's read transaction before DDL
+        self.session.commit()
         with self.engine.begin() as connection, patch.object(migration, 'op', Operations(MigrationContext.configure(connection))):
             migration.upgrade()
         self.assert_closed_stage_upgrade()
-        self.session.commit()  # end the test's read transaction before DDL
+        self.session.commit()
         with self.engine.begin() as connection, patch.object(migration, 'op', Operations(MigrationContext.configure(connection))):
             migration.downgrade()
         self.session.expire_all()
@@ -649,12 +635,12 @@ class LegacyStageMigrationTests(unittest.TestCase):
         self.legacy_application_table()
         self.save(self.jobs[0], 'open')
         migration = importlib.import_module('hiring_scraper.app.migrations.versions.0029_parallel_application_stages')
-        self.session.commit()  # end the test's read transaction before DDL
+        self.session.commit()
         with self.engine.begin() as connection, patch.object(migration, 'op', Operations(MigrationContext.configure(connection))):
             migration.upgrade()
         self.save(self.jobs[0], 'in_gots_hand')
         self.save(self.jobs[0], 'automated_application')
-        self.session.commit()  # end the test's read transaction before DDL
+        self.session.commit()
         with self.engine.begin() as connection, patch.object(migration, 'op', Operations(MigrationContext.configure(connection))):
             migration.downgrade()
         self.session.expire_all()

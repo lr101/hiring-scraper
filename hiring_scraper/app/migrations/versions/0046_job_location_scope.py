@@ -39,7 +39,6 @@ _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
 
 
 def _ensure_concurrent_index(bind: sa.Connection, index_name: str, create_sql: str) -> None:
-    """Create an index concurrently, rebuilding it if a prior run left it INVALID."""
     row = bind.execute(
         sa.text("""
             SELECT i.indisvalid
@@ -61,11 +60,8 @@ def _run_short_ddl(apply: Callable[[], None]) -> None:
     attempts = 5
     for attempt in range(attempts):
         try:
-            # Roll back the entire DDL attempt and release its locks before retrying.
             with bind.begin_nested():
                 op.execute("SET LOCAL lock_timeout = '2s'")
-                # Wait for child writers before requesting the jobs lock. If
-                # ingestion owns jobs and is about to write locations, yield.
                 op.execute('LOCK TABLE job_locations IN ACCESS EXCLUSIVE MODE')
                 op.execute('LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE NOWAIT')
                 apply()
@@ -134,8 +130,6 @@ def _install_scope_triggers() -> None:
                 parent_ids := ARRAY[NEW.job_id];
             END IF;
 
-            -- Deduplicate within this transaction only. A writer invisible
-            -- to the scope calculation must leave its own mark.
             INSERT INTO job_location_scope_dirty (job_id, change_xid)
             SELECT job_id, pg_current_xact_id()::text
               FROM unnest(parent_ids) AS ids(job_id)
@@ -157,10 +151,6 @@ def upgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name == 'postgresql':
         _run_short_ddl(_install_scope_triggers)
-        # Commit the column/trigger transaction, then build indexes concurrently
-        # so jobs never holds ACCESS EXCLUSIVE across index builds. Existing rows
-        # stay NULL and are backfilled in bounded SQL batches by
-        # search_snapshot_worker while queries safely use the indexed fallback.
         with op.get_context().autocommit_block():
             autocommit_bind = op.get_bind()
             for index_name, create_sql in _CONCURRENT_INDEXES:

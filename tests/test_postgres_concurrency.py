@@ -1,4 +1,3 @@
-"""Real PostgreSQL regressions; use a disposable TEST_POSTGRES_URL database."""
 import os
 import threading
 import unittest
@@ -26,15 +25,12 @@ from hiring_scraper.app.models import (
 
 
 def _row_lock(statement):
-    """Whether SQL takes a row lock that excludes edits (publishers hold profiles FOR SHARE)."""
     normalized = statement.upper()
     return any(clause in normalized for clause in ('FOR UPDATE', 'FOR NO KEY UPDATE', 'FOR SHARE'))
 
 
 class PostgresConcurrencyTests(unittest.TestCase):
     def setUp(self):
-        # The shared, fully migrated test database (triggers, generated columns),
-        # emptied first; short lock waits make lock-order mistakes fail fast.
         self.engine = pg.engine(self, pool_size=8, max_overflow=0, connect_args={
             'options': '-c lock_timeout=1000 -c statement_timeout=5000'})
         self.factory = sessionmaker(self.engine, autoflush=False, expire_on_commit=False)
@@ -102,10 +98,8 @@ class PostgresConcurrencyTests(unittest.TestCase):
             queue.prune_finished()
             self.assertIsNone(json.loads(documents.preparation_task(profile_id, job_id, session=session).body)['task'])
 
-
     def test_job_edit_uses_fk_compatible_lock_during_profile_index_publication(self):
         self.assert_job_writer_compatible_with_profile_index('edit')
-
 
     def test_salary_edit_locks_job_before_profile_during_application_tracking(self):
         self.assert_salary_edit_lock_order('application')
@@ -194,9 +188,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
             self.assertTrue(application_at_profile.wait(3),
                             'Application tracking did not lock the later job before its profile')
             worker_thread.start()
-            # On the safe path, the feed writer locks both existing changed jobs
-            # before any profile invalidation; it waits on B while the application
-            # owns B. The old per-new-job flush updates the profile after A first.
             self.assertTrue(worker_waiting_for_job_b.wait(3),
                             'Feed persistence did not reserve the later changed job')
             self.assertFalse(worker_updated_profile.is_set(),
@@ -328,7 +319,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
             event.remove(self.engine, 'before_cursor_execute', before_cursor)
 
     def test_job_and_location_changes_requeue_one_job_without_profile_row_writes(self):
-        """Source edits queue the job without touching profiles."""
         from hiring_scraper.app.models import MatchDirtyJob
 
         _, feed_id, _ = self.seed_feed()
@@ -382,7 +372,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
         assert_job_requeued_without_profile_locks(change_location)
 
     def test_profile_publication_lock_does_not_block_foreign_key_inserts(self):
-        """A publisher holding a profile must not stall unrelated rows that reference it."""
         _, feed_id, _ = self.seed_feed()
         with self.factory.begin() as session:
             profile = UserProfile(name='Publisher', preferences={})
@@ -411,20 +400,17 @@ class PostgresConcurrencyTests(unittest.TestCase):
             profile_id = profile.id
         with self.factory() as session:
             expected = profile_source_versions(session, [profile_id])
-        # Shared holds let several publishers proceed together.
         with self.factory() as first, self.factory() as second:
             self.assertEqual(hold_profiles(first, expected, wait=False), expected)
             self.assertEqual(hold_profiles(second, expected, wait=False), expected)
             first.rollback()
             second.rollback()
-        # An in-flight edit defers a worker publication immediately.
         with self.factory() as editor:
             editor.get(UserProfile, profile_id).preferences = {'skills': ['Go']}
             source_changes.profile_changed(editor, profile_id)
             with self.factory() as publisher, self.assertRaises(ProfileIndexChanged):
                 hold_profiles(publisher, expected, wait=False)
             editor.commit()
-        # Once committed, the computed version is stale and publication is refused.
         with self.factory() as publisher:
             with self.assertRaisesRegex(ProfileIndexChanged, 'changed during matching'):
                 hold_profiles(publisher, expected)
@@ -455,7 +441,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
         event.listen(self.engine, 'before_cursor_execute', record)
         try:
             with self.factory.begin() as session:
-                # A writer locks every job it will write, bookkeeping included, in id order.
                 reserve_job_source_rows(session, [job_a_id, job_b_id])
                 session.get(Job, job_a_id).salary = '110000 USD'
                 session.get(Job, job_b_id).last_seen_at = utcnow()
@@ -757,16 +742,11 @@ class PostgresConcurrencyTests(unittest.TestCase):
             pending = api.list_applications(profile_ids=str(profile_id), statuses='all', session=session)
         self.assertTrue(pending['matching_pending'])
         self.assertEqual(pending['items'], [])
-        # The local models analyse the posting first (stand-ins in tests).
         analyse_all(self.engine, drain_rematch=False)
-        # Another replica's worker owns the backfill; this replica must
-        # return without blocking or touching the profile's index.
         with self.factory() as owner, patch.object(job_search, 'SessionLocal', self.factory):
             owner.execute(text('SELECT pg_advisory_xact_lock(85793011, 4)'))
             self.assertFalse(job_search.refresh_profile_match_indexes_once())
         with self.factory() as feed_initializer, patch.object(job_search, 'SessionLocal', self.factory):
-            # Feed bootstrap has a separate lock and must not prevent
-            # matching work (or be blocked by a long matching scan).
             feed_initializer.execute(text('SELECT pg_advisory_xact_lock(85793011, 3)'))
             self.assertTrue(job_search.refresh_profile_match_indexes_once())
             self.assertFalse(job_search.refresh_profile_match_indexes_once())
@@ -838,7 +818,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
                 thread.start()
                 try:
                     self.assertTrue(reached_company.wait(3))
-                    # Crawl persistence already owns Company before checking its campaign.
                     persistence.scalar(select(DiscoveryJob.id).where(
                         DiscoveryJob.id == campaign_id).with_for_update())
                     persistence.commit()
@@ -912,8 +891,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
             thread.start()
             try:
                 self.assertTrue(reached_lock.wait(3), 'feed finalizer did not reach its first lock')
-                # Discovery owns Company and must be able to touch its feed. The
-                # old Feed -> Company order creates a two-transaction cycle here.
                 discovery.execute(update(JobFeed).where(JobFeed.id == feed_id).values(job_count=2))
                 discovery.commit()
             finally:
@@ -1295,7 +1272,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
                 elif 'FROM JOBS' in normalized:
                     lock_order.append('jobs')
                     if not enrichment_holds_job.is_set():
-                        # Pause while holding the job row; retirement must queue behind it.
                         enrichment_holds_job.set()
                         if not release_enrichment.wait(6):
                             raise AssertionError('detail enrichment did not resume')
@@ -1337,8 +1313,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
             self.assertTrue(enrichment_holds_job.wait(3),
                             'detail enrichment did not lock its job row')
             retirement_thread.start()
-            # Retirement must wait for the enrichment job lock before it can
-            # refresh profiles. Reversing that order reintroduces the deadlock.
             if not retirement_done.wait(2):
                 self.assertTrue(retirement_at_job_lock.wait(2),
                                 'feed retirement neither completed nor reached its job lock')
@@ -1685,7 +1659,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
                     with bounded.begin() as waiting:
                         waiting.execute(text('SELECT pg_advisory_xact_lock(85793011, 9)'))
                 self.assertTrue(database.is_transient_database_error(failure.exception))
-            # The failed transaction returned its one connection to the pool.
             with bounded.connect() as recovered:
                 self.assertEqual(recovered.scalar(text('SELECT 1')), 1)
         finally:
@@ -1698,7 +1671,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
             jobs = [Job(feed_id=feed_id, external_id=f'page-{i}', title='Developer',
                         url=f'https://example.test/page-{i}', is_remote=True) for i in range(4)]
             session.add_all([profile, *jobs]); session.flush()
-            # Ingestion declares new postings, which queues them for matching.
             source_changes.jobs_changed(session, [job.id for job in jobs])
             return feed_id, run_id, profile.id, [job.id for job in jobs]
 
@@ -1709,8 +1681,6 @@ class PostgresConcurrencyTests(unittest.TestCase):
             index_vacancy_identities(identity_writer, job_ids)
             with self.factory() as observer:
                 previous_generation = search_snapshots.search_generation(observer)
-            # Keep actual identity writes uncommitted, as during deduplication
-            # and search-copy materialization. An unrelated source can commit.
             worker._persist_result(feed_id, run_id, {
                 'state': 'ok', 'status': 200, 'parsed_feed': {'complete': False, 'jobs': [{
                     'id': 'independent-new', 'title': 'Developer',

@@ -1,4 +1,3 @@
-"""Refresh queued job search snapshots outside API requests."""
 from __future__ import annotations
 
 import logging
@@ -39,7 +38,6 @@ def main() -> None:
             backfilled = backfill_job_location_scopes_once(batch_size=BACKFILL_BATCH_SIZE)
         except Exception:
             logging.getLogger(__name__).exception("Could not backfill job location scopes")
-        # Give queued requests a turn between full backfill batches.
         refreshed = process_search_snapshot_refresh_once()
         if not backfilled and not refreshed:
             time.sleep(POLL_SECONDS)

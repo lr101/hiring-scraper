@@ -1,18 +1,3 @@
-"""Versioned structured application documents: storage, API and worker publication.
-
-Documents are ``CvDocument`` / ``LetterDocument`` JSON (``hiring_scraper.documents``)
-stored per (profile, job, kind) as immutable versions. Saves use compare-and-set
-on ``expected_version``: the new row is ``expected_version + 1`` and a primary
-key conflict, or a newer row, is a 409. The newest ``KEEP_VERSIONS`` versions
-are kept; PDFs and render tasks of pruned versions cascade away.
-
-Preparation publication follows the lock order
-jobs -> profiles -> derived rows and never overwrites a user's edit made
-while the model was running: AI output replaces the latest version only when
-that version is the one the task started from or the one it published itself.
-Otherwise the output is *held* on the task record (``record.held[kind]``) for the
-user to compare and adopt with an ordinary save. Document text is never logged.
-"""
 from __future__ import annotations
 
 from datetime import date, timezone
@@ -42,8 +27,6 @@ NO_STORE = {'Cache-Control': 'no-store'}
 
 
 class NoStoreRoute(APIRoute):
-    """Mark every response private to this request, error responses included."""
-
     def get_route_handler(self):
         handler = super().get_route_handler()
 
@@ -71,25 +54,20 @@ Language = Literal['en', 'de']
 
 
 class VersionConflict(Exception):
-    """Another save created the version this save expected to create."""
+    pass
 
-
-# --- Pure helpers -----------------------------------------------------------------
 
 def next_version(expected_version: int) -> int:
-    """The version a save creates; ``0`` means "no version exists yet"."""
     if not isinstance(expected_version, int) or isinstance(expected_version, bool) or expected_version < 0:
         raise ValueError('expected_version must be a non-negative integer')
     return expected_version + 1
 
 
 def prune_floor(version: int, keep: int = KEEP_VERSIONS) -> int:
-    """Versions ``<=`` this are deleted after ``version`` is saved."""
     return version - keep
 
 
 def validate_body(kind: str, body) -> dict:
-    """Validate ``body`` as the document ``kind`` and return canonical JSON."""
     if kind not in MODELS:
         raise ValueError(f'Unknown document kind: {kind!r}')
     return MODELS[kind].model_validate(body).model_dump(mode='json')
@@ -104,7 +82,6 @@ def _unit_texts(kind, body) -> dict[str, tuple[str, str]]:
 
 
 def carry_findings(kind, previous_body, previous_findings, body) -> list[dict]:
-    """Keep findings whose unit is unchanged (and document-level ones) across a user save."""
     before, after = _unit_texts(kind, previous_body), _unit_texts(kind, body)
     kept = []
     for finding in previous_findings or []:
@@ -115,7 +92,6 @@ def carry_findings(kind, previous_body, previous_findings, body) -> list[dict]:
 
 
 def should_publish(latest_version, base_version, published_version) -> bool:
-    """Whether AI output may become the latest version (see module docstring)."""
     return latest_version is None or latest_version in {base_version or 0, published_version}
 
 
@@ -139,8 +115,6 @@ def public_task(record: dict | None) -> dict | None:
             task['revision'] = {key: request.get(key) for key in ('document', 'unit_id', 'instruction', 'base_version')}
     return task
 
-
-# --- Storage ----------------------------------------------------------------------
 
 def _version_identity(row):
     return {'version': row.version, 'revision': row.revision, 'created_at': row.created_at.astimezone(timezone.utc).isoformat(timespec='microseconds')}
@@ -195,11 +169,6 @@ def list_versions(session, profile_id, job_id, kind) -> list[dict]:
 
 def save_version(session, profile_id, job_id, kind, body, *, expected_version, origin,
                  findings=(), stale_inputs=False, input_digest=None) -> int:
-    """Insert ``expected_version + 1`` or raise ``VersionConflict``; the caller commits.
-
-    The max check rejects stale expectations even after old versions were
-    pruned; the primary key rejects two concurrent saves of the same version.
-    """
     document = validate_body(kind, body)
     version = next_version(expected_version)
     current = session.scalar(select(func.max(ApplicationDocument.version)).where(
@@ -222,7 +191,6 @@ def save_version(session, profile_id, job_id, kind, body, *, expected_version, o
 
 
 def revert(session, profile_id, job_id, kind, version, *, expected_version=None) -> int:
-    """Save a copy of an older version as the new latest version (origin ``user``)."""
     source = get_version(session, profile_id, job_id, kind, version)
     if source is None:
         raise HTTPException(404, 'This document version is no longer stored.')
@@ -235,7 +203,6 @@ def revert(session, profile_id, job_id, kind, version, *, expected_version=None)
 
 
 def mark_stale(session, profile_id, job_id=None) -> None:
-    """Flag stored documents whose inputs (base CV, profile) changed."""
     statement = update(ApplicationDocument).where(
         ApplicationDocument.profile_id == profile_id, ApplicationDocument.stale_inputs.is_(False))
     if job_id is not None:
@@ -246,8 +213,6 @@ def mark_stale(session, profile_id, job_id=None) -> None:
 def get_render(session, profile_id, job_id, kind, version, template) -> ApplicationDocumentRender | None:
     return session.get(ApplicationDocumentRender, (profile_id, job_id, kind, version, template))
 
-
-# --- Inputs -----------------------------------------------------------------------
 
 _LOCALIZED_KEYS = ('summary', 'custom_instructions', 'application_personalization', 'skills', 'skill_evidence',
                    'education', 'certifications')
@@ -262,7 +227,6 @@ def _has_localized_value(value) -> bool:
 
 
 def localized_preferences(preferences: dict | None, language: str) -> dict:
-    """Saved preferences with non-empty translated fields for ``language`` applied."""
     preferences = dict(preferences or {})
     translated = (preferences.get('localized_content') or {}).get(language) or {}
     base_personalization = dict(preferences.get('application_personalization') or {})
@@ -299,7 +263,6 @@ def localized_preferences(preferences: dict | None, language: str) -> dict:
 
 
 def base_cv_document(cv: ProfileCV | None, language: str) -> tuple[dict | None, str, list[str]]:
-    """``(document, source, errors)`` for the language's base CV, importing when not stored."""
     if cv is None:
         return None, 'imported', ['Attach a CV to this profile first.']
     variant = (cv.variants or {}).get(language)
@@ -311,15 +274,13 @@ def base_cv_document(cv: ProfileCV | None, language: str) -> tuple[dict | None, 
             return import_marked_tex(variant['text'], language=language).model_dump(mode='json'), 'imported', []
         if not variant and (cv.filename or '').lower().endswith('.docx'):
             from hiring_scraper.documents import import_docx
-            return import_docx.import_docx(cv.data, language=language).model_dump(mode='json'), 'imported', []
+            return import_docx(cv.data, language=language).model_dump(mode='json'), 'imported', []
     except (ImportError, ValueError) as error:
-        # import_tex reports unsupported LaTeX as ImportError with a line number.
         return None, 'imported', [str(error)[:500]]
     return None, 'imported', [f'Attach the {"English" if language == "en" else "German"} base CV first.']
 
 
 def posting_targets(session, job_id) -> dict | None:
-    """The matcher's duties and requirements for the posting, when its analysis is usable."""
     from hiring_scraper.app.match_documents import USABLE_ANALYSIS_STATUSES
     from hiring_scraper.app.models import JobAnalysis
 
@@ -330,7 +291,6 @@ def posting_targets(session, job_id) -> dict | None:
 
 
 def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple[dict, int]:
-    """Read the preparation inputs without locks; returns ``(input fields, profile source_version)``."""
     profile = session.get(UserProfile, profile_id)
     job = session.get(Job, job_id)
     if profile is None or job is None:
@@ -375,18 +335,14 @@ def _fresh_digest(session, profile_id, job_id, language):
     try:
         fields, _ = snapshot_inputs(session, profile_id, job_id, language)
     except queue.TaskError:
-        return None  # The job closed or the source CV was removed.
+        return None
     return input_digest(_preparation_input(fields))
 
 
 def _hold_publication(session, profile_id, job_id):
-    """Lock order jobs -> profiles; the caller then writes derived rows."""
-    # FOR SHARE conflicts with the crawler's FOR NO KEY UPDATE.
     session.execute(select(Job.id).where(Job.id == job_id).with_for_update(read=True))
     hold_profiles(session, [profile_id], wait=False)
 
-
-# --- Worker: prepare --------------------------------------------------------------
 
 def _publish_stage(profile_id, job_id, progress, digest, request, key, checkpoint, outputs):
     language = request['language']
@@ -401,7 +357,7 @@ def _publish_stage(profile_id, job_id, progress, digest, request, key, checkpoin
             record = row.record
             checkpoints = dict(record.get('checkpoints') or {})
             if checkpoint is not None and checkpoints.get(key) == checkpoint:
-                return checkpoints  # A previous commit can succeed before its connection drops.
+                return checkpoints
             published = dict(record.get('published') or {})
             published_revisions = dict(record.get('published_revisions') or {})
             held = dict(record.get('held') or {})
@@ -436,8 +392,6 @@ def run_prepare(profile_id, request, progress):
         photo = _photo(session, profile_id)
     inputs = _preparation_input(fields)
     digest = pipeline.input_digest(inputs)
-    # Research the employer's public website outside DB locks so cover letters can show
-    # genuine, grounded understanding of the company's product, industry and scale.
     company_website = str(inputs.job.get('company_website') or '').strip()
     if company_website and not progress.cancelled():
         from hiring_scraper.app.company_research import research_company_brief
@@ -466,8 +420,6 @@ def run_prepare(profile_id, request, progress):
             'input_digest': digest, 'telemetry': result.telemetry, 'stage_states': stage_states}
 
 
-# --- Worker: revise ---------------------------------------------------------------
-
 def run_revise(profile_id, request, progress):
     from hiring_scraper.app import application_pipeline as pipeline
     job_id, kind, unit_id = request['job_id'], request['document'], request['unit_id']
@@ -486,8 +438,6 @@ def run_revise(profile_id, request, progress):
             'sources': list(revision.get('sources') or []), 'findings': list(revision.get('findings') or [])}
 
 
-# --- Worker: render lane ----------------------------------------------------------
-
 def _photo(session, profile_id):
     photo = session.get(ProfilePhoto, profile_id)
     return photo.data if photo is not None else None
@@ -497,8 +447,6 @@ def render_key(session, profile_id, kind, body):
     template = body.get('template', 'classic-serif-v1')
     if kind != 'cv':
         return template
-    # The existing template column is the render discriminator. Include the
-    # exact portrait bytes (or absence) in that key for CVs.
     photo = _photo(session, profile_id) or b''
     return sha256(template.encode() + b'\x00' + photo).hexdigest()[:40]
 
@@ -511,8 +459,6 @@ def render_for_worker(profile_id, kind, body):
             photo = _photo(session, profile_id)
     return application_pdf.render_document(kind, body, photo_png=photo)
 
-
-# --- API ----------------------------------------------------------------------------
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
@@ -705,8 +651,6 @@ def document_pdf(profile_id: int, kind: Kind, job_id: int, version: int = Query(
     require_profile(profile_id, session)
     if kind == 'cv':
         hold_profiles(session, [profile_id])
-    # Queue inserts reference this version. Keep it through enqueue so a concurrent
-    # prune or CV deletion cannot leave the render task without its parent.
     document = session.get(ApplicationDocument, (profile_id, job_id, kind, version),
                            with_for_update={'read': True, 'key_share': True})
     if document is None:
@@ -767,7 +711,6 @@ def put_cv_structure(profile_id: int, request: StructureRequest, language: Langu
     cv.variants = {**(cv.variants or {}), language: {
         **variant, 'filename': variant.get('filename') or f'cv-{language}.tex', 'text': text, 'document': body}}
     cv.updated_at = utcnow()
-    # Profile (source) row first, then derived rows: the same order publishers use.
     source_changes.profile_changed(session, profile_id, career_facts_changed=_cv_career_facts(cv) != previous_facts)
     mark_stale(session, profile_id)
     revision = str(hold_profiles(session, [profile_id])[profile_id])

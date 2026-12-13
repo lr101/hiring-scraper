@@ -1,4 +1,3 @@
-"""Background writers keep expensive results through short database contention."""
 import logging
 import unittest
 from unittest.mock import patch

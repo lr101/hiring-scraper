@@ -1,4 +1,3 @@
-"""Shared helpers for materialized job search results and profile match state."""
 from __future__ import annotations
 
 import hashlib
@@ -55,7 +54,6 @@ _JOB_MATCH_FIELDS = {
 
 
 def job_search_signature(job: Job) -> str:
-    """Stable signature of values used by matching and search scope."""
     fields = {name: getattr(job, name) for name in _JOB_MATCH_FIELDS}
     locations = [(
         location.label, location.latitude, location.longitude,
@@ -67,7 +65,6 @@ def job_search_signature(job: Job) -> str:
 
 
 def replace_job_locations(job: Job, rows: list[dict]) -> None:
-    """Reuse equal locations so unchanged feed scans do not dirty search state."""
     def key(value):
         return tuple(value.get(name) for name in
                      ("label", "latitude", "longitude", "precision", "country_code"))
@@ -95,7 +92,6 @@ def replace_job_locations(job: Job, rows: list[dict]) -> None:
 
 
 def scoring_preferences(matching_preferences: dict) -> dict:
-    """Return matching preferences stripped of presentation-only defaults."""
     prefs = dict(matching_preferences or {})
     defaults = prefs.get("matching_defaults")
     if isinstance(defaults, dict):
@@ -127,7 +123,6 @@ def _match_worker_owner(session: Session) -> bool:
 
 
 def refresh_profile_match_indexes_once() -> bool:
-    """Commit one inventory page, rotating stale profiles between steps."""
     with SessionLocal() as session:
         if not _match_worker_owner(session):
             return False
@@ -136,12 +131,9 @@ def refresh_profile_match_indexes_once() -> bool:
         stale = [p for p in profiles if profile_match_index_stale(p)]
         pending = [p for p in profiles if p.presentation_refresh_pending and not profile_match_index_stale(p)]
         if pending:
-            # Self-heal a flag set against an index that has since become current.
             return _apply_pending_presentation_refresh(session, pending[0])
         if not stale:
             return False
-        # Unstarted profiles first, then least recently advanced. No profile can
-        # monopolize the worker while new jobs continue arriving.
         profile = min(stale, key=lambda p: (p.id in progress,
             progress[p.id].advanced_at.isoformat() if p.id in progress else '', p.id))
         version = _profile_index_version(profile)
@@ -152,14 +144,12 @@ def refresh_profile_match_indexes_once() -> bool:
         if state is None or state.version != version:
             state = ProfileMatchProgress(profile_id=profile.id, version=version, cursor=0,
                 high_water=int(session.scalar(select(func.max(Job.id)).where(Job.is_active.is_(True))) or 0))
-            # Persist only after the publication verifies the profile below.
         ids = session.scalars(select(Job.id).where(
             Job.is_active.is_(True),
             Job.id > state.cursor, Job.id <= state.high_water).order_by(Job.id)
             .limit(_MATCH_WORK_PAGE_SIZE)).all()
         _refresh_application_matches_for_jobs(session, ids, profile_ids=[profile.id], verify_sources=True,
                                               exclusive_profiles=True)
-        # Exclusive: this page may also mark the profile index current below.
         hold_profiles(session, expected_source, wait=False, exclusive=True)
         locked = session.get(UserProfile, profile.id, populate_existing=True)
         if locked is None or _profile_index_version(locked) != version:
@@ -169,19 +159,12 @@ def refresh_profile_match_indexes_once() -> bool:
                 ProfileMatchProgress.profile_id == profile.id)).one_or_none()
         if (tuple(persisted) if persisted is not None else None) != checkpoint:
             raise ProfileIndexChanged('Backfill checkpoint was reset during matching')
-        # Explicit rematch may keep the same preference hash. Verify checkpoint
-        # identity as well so an in-flight page cannot restore a deleted cursor.
         state.cursor = ids[-1] if ids else state.high_water
         state.advanced_at = utcnow()
         if len(ids) < _MATCH_WORK_PAGE_SIZE or state.cursor >= state.high_water:
             locked.match_index_version = version
-            # SessionLocal disables autoflush: persist the version first, or the
-            # snapshot queries below still see the old index and defer every row.
             session.flush()
             if locked.presentation_refresh_pending:
-                # A threshold/unknown-policy edit arrived mid-backfill: pages committed
-                # before it still hold the old presentation. Re-evaluate New rows now,
-                # in the transaction that publishes the index as current.
                 reevaluate_profile_new_applications(session, locked)
             session.execute(delete(ProfileMatchProgress).where(ProfileMatchProgress.profile_id == profile.id))
         else:
@@ -197,14 +180,12 @@ def _apply_pending_presentation_refresh(session: Session, profile: UserProfile) 
     if locked is None or not locked.presentation_refresh_pending:
         session.rollback()
         return False
-    # reevaluate_profile_new_applications defers again if the index went stale.
     reevaluate_profile_new_applications(session, locked)
     session.commit()
     return True
 
 
 def refresh_dirty_job_matches_once(session_factory=None) -> bool:
-    """Compute without row locks, then acknowledge exactly the verified revisions."""
     with (session_factory or SessionLocal)() as session:
         if not _match_worker_owner(session):
             return False
@@ -221,7 +202,6 @@ def refresh_dirty_job_matches_once(session_factory=None) -> bool:
 
 
 def _batch_source_snapshot(session: Session, ids, profile_ids) -> str:
-    """Read source/evidence values directly, bypassing the ORM identity cache."""
     job_feeds = select(Job.feed_id).where(Job.id.in_(ids))
     feed_companies = select(JobFeed.company_id).where(JobFeed.id.in_(job_feeds))
     employers = select(Job.employer_company_id).where(Job.id.in_(ids))
@@ -247,7 +227,6 @@ def _batch_source_snapshot(session: Session, ids, profile_ids) -> str:
 
 
 def _filtered_without_user_state(session: Session, job_ids) -> set[int]:
-    """Filtered postings without a saved or progressed Journey entry."""
     from hiring_scraper.app import scrape_filter
     if not scrape_filter.enabled():
         return set()
@@ -260,17 +239,14 @@ def _filtered_without_user_state(session: Session, job_ids) -> set[int]:
 
 
 def refresh_application_matches_for_jobs(session: Session, job_ids, *, before_publish=None, sources_reserved=False) -> None:
-    """Queue jobs for the match worker; run ``before_publish`` (job retirement) now."""
     ids = sorted({int(job_id) for job_id in job_ids if job_id is not None})
     if not ids:
         return
     if not sources_reserved:
         session.flush()
         reserve_job_source_rows(session, ids)
-    # Declare the jobs for rematching.
     source_changes.jobs_changed(session, ids)
     if before_publish is not None:
-        # Only owners of affected saved stages participate in short retirement.
         hold_profiles(session, session.scalars(select(JobApplication.profile_id).distinct()
                                                .where(JobApplication.job_id.in_(ids))).all())
         before_publish(session)
@@ -289,7 +265,6 @@ def _is_country_wide_area(area: dict) -> bool:
 
 
 def profile_area_scope(job: Job, preferences: dict) -> dict:
-    """The profile's default-area scope for a job, with the unknown-location fallback."""
     area = preferences.get("search_area") or {}
     area_country = area.get("country_code") or "DE"
     if _is_country_wide_area(area):
@@ -307,14 +282,11 @@ def profile_area_scope(job: Job, preferences: dict) -> dict:
         city, area_country,
     )
     if scope.get("reason") == "outside_area":
-        # A posting that states no workplace is shown in Journey, flagged as
-        # location unknown, when its employer is in the profile's country.
         scope = unknown_location_scope(job, country=area_country) or scope
     return scope
 
 
 def application_match_allowed(job: Job, profile: UserProfile, result: dict) -> bool:
-    """Apply the profile's default area and match threshold before creating user state."""
     preferences = profile.matching_preferences
     scope = profile_area_scope(job, preferences)
     defaults = preferences.get("matching_defaults") or {}
@@ -325,8 +297,6 @@ def application_match_allowed(job: Job, profile: UserProfile, result: dict) -> b
         min_score = 0
     include_unknown = defaults.get("include_unknown", True) is not False
     uncertain = bool(result.get("uncertain") or scope.get("unknowns"))
-    # Jobs the local models have not analysed yet stay hidden until they are; postings
-    # with no duties or requirements to compare (title only, badly parsed) never show.
     return bool(not result.get("pending") and not result.get("unscorable") and scope["eligible"] and result.get("eligible") and
                 result.get("score", 0) >= min_score and
                 (include_unknown or not uncertain))
@@ -339,12 +309,6 @@ def evaluate_stored_new_application(
     *,
     is_current: bool,
 ) -> str:
-    """Pure decision for presentation-only New-row re-evaluation.
-
-    Returns ``'defer'`` when the stored match is dirty, stale, legacy, or unfaithful
-    (leaving existing applications untouched for rematching), ``'qualifies'`` when the
-    current stored row passes ``application_match_allowed``, or ``'retract'`` otherwise.
-    """
     if not is_current or match_row is None:
         return "defer"
     explanation = getattr(match_row, "explanation", None)
@@ -363,7 +327,6 @@ def evaluate_stored_new_application(
 
 
 def upsert_new_match_states(session: Session, matches: list[dict]) -> None:
-    """Create New for newly visible matches without replacing user decisions."""
     if not matches:
         return
     insert = dialect_insert(session)(JobApplication)
@@ -429,7 +392,6 @@ def _iter_pending_batches(spool, batch_size: int = 500):
 
 
 def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) -> bool:
-    """Backfill stale profile indexes once; preserve user stages as matches change."""
     profile_ids = sorted({profile.id for profile in profiles})
     if not profile_ids:
         return False
@@ -447,9 +409,6 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
     expected_versions = {profile.id: _profile_index_version(profile) for profile in stale_profiles}
     expected_sources = {profile.id: profile.source_version for profile in stale_profiles}
     search_generation = int(session.scalar(select(func.max(JobSearchState.id))) or 0)
-    # Matching every active job can take much longer than a database lock
-    # timeout. Compute from the snapshot first, then lock and verify the
-    # profiles before replacing their derived rows.
     active_job_ids = session.scalars(
         select(Job.id).where(Job.is_active.is_(True)).order_by(Job.id)
     ).all()
@@ -515,14 +474,10 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
         for row in pending_states:
             _write_pending(state_spool, row)
 
-        # Serialize identity unions before row locks; never hold the generation
-        # commit fence through derived publication. New inventory is durably
-        # queued, while existing source/evidence writers share these row locks.
         if not reserve_vacancy_identity_writer(session, wait=False):
             raise ProfileIndexChanged('Vacancy identities are being indexed')
         index_vacancy_identities(session, active_job_ids)
         reserve_job_source_rows(session, active_job_ids)
-        # Do not publish if preferences or inventory changed during computation.
         hold_profiles(session, expected_sources, exclusive=True)
         locked_profiles = session.scalars(
             select(UserProfile).where(UserProfile.id.in_(list(expected_versions))).order_by(UserProfile.id)
@@ -544,8 +499,6 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
         if current_generation != search_generation:
             raise ProfileIndexChanged("Job inventory changed while profile matches were being rebuilt")
 
-        # The locked query refreshes ORM identities in place, but construct from
-        # the merged map so this remains correct if a caller passed detached rows.
         stable_profiles = [
             current_by_id[profile_id]
             for profile_id in expected_versions
@@ -560,7 +513,6 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
                 JobApplication.status == "new",
                 JobApplication.auto_created.is_(True),
             ))
-            # Replace rows from the verified snapshot in bounded batches.
             for batch in _iter_pending_batches(match_spool):
                 _upsert_profile_matches(session, [row for row in batch if row["profile_id"] in stable_ids])
             for batch in _iter_pending_batches(state_spool):
@@ -584,11 +536,9 @@ def _refresh_application_matches_for_jobs(
     verify_sources: bool = False,
     exclusive_profiles: bool = False,
 ) -> None:
-    """Refresh derived matches and create New only for newly visible default-area matches."""
     ids = sorted({int(job_id) for job_id in job_ids if job_id is not None})
     if not ids:
         return
-    # Make pending source updates visible before computing incremental matches.
     session.flush()
     profile_query = select(UserProfile).order_by(UserProfile.id).execution_options(populate_existing=True)
     if profile_ids is not None:
@@ -607,8 +557,6 @@ def _refresh_application_matches_for_jobs(
     search_generation = int(session.scalar(select(func.max(JobSearchState.id))) or 0)
     now = utcnow()
     explanation = ProfileJobMatch.explanation
-    # The presentation predicate only needs these flags. Keep the bounded
-    # refresh's in-memory batch independent of the size of full explanations.
     journey_flags = case(
         (func.jsonb_typeof(explanation) == "object", func.jsonb_strip_nulls(func.jsonb_build_object(
             "eligible", explanation["eligible"], "pending", explanation["pending"],
@@ -628,8 +576,6 @@ def _refresh_application_matches_for_jobs(
             match_documents = load_match_documents(session, jobs, profiles)
             score_version = current_score_version()
             matcher = None if match_job is _DEFAULT_MATCH_JOB else match_job
-            # Postings the profile filter hides (scrape_filter) are retired like closed
-            # ones unless the user acted on them, so no match rows are kept for them.
             hidden = _filtered_without_user_state(session, job_batch)
             matching_jobs = [
                 (job, job_input(job), current_enrichment(job))
@@ -723,25 +669,18 @@ def _refresh_application_matches_for_jobs(
                         "retract_app_pairs": retract_app_pairs,
                     })
 
-        # One invocation can span many batches. Keep the profile rows unlocked
-        # through computation and identity indexing. A busy union writer defers
-        # this transaction before it can block source editors or saved stages.
         if not reserve_vacancy_identity_writer(session, wait=False):
             raise ProfileIndexChanged('Vacancy identities are being indexed')
         changed_memberships: set[int] = set()
         affected_vacancy_groups = index_vacancy_identities(session, ids, changed_memberships=changed_memberships)
         if verify_sources:
             reserve_job_source_rows(session, ids)
-        # Workers verify versions and defer behind an in-flight profile edit;
-        # other callers publish only the profiles that did not change.
         held = hold_profiles(session, profile_sources if verify_sources else list(profile_sources),
                              wait=not verify_sources, exclusive=exclusive_profiles)
         current_profiles = session.scalars(select(UserProfile).where(
             UserProfile.id.in_(list(held))
         ).order_by(UserProfile.id).execution_options(populate_existing=True)).all()
         if before_publish is not None:
-            # Source retirement must update application rows only after profile
-            # locks are held, and before stale automatic New rows are retracted.
             before_publish(session)
         if verify_sources:
             if _batch_source_snapshot(session, ids, list(profile_versions)) != source_snapshot:
@@ -778,8 +717,6 @@ def _refresh_application_matches_for_jobs(
                             delete_match_pairs[start:start + 500]
                         )
                     ))
-            # Retract only untouched automatic New entries that are no longer a
-            # qualifying match. User-created New rows and every acted stage remain.
             if retract_app_pairs:
                 for start in range(0, len(retract_app_pairs), 500):
                     session.execute(delete(JobApplication).where(
@@ -801,7 +738,6 @@ def _refresh_application_matches_for_jobs(
 
 
 def clear_profile_match_scores(session: Session, profile_id: int) -> None:
-    """Remove derived matches and untouched New rows after profile edits."""
     session.execute(delete(ProfileMatchProgress).where(ProfileMatchProgress.profile_id == profile_id))
     session.execute(delete(ProfileJobMatch).where(ProfileJobMatch.profile_id == profile_id))
     session.execute(delete(JobApplication).where(
@@ -817,21 +753,10 @@ def reevaluate_profile_new_applications(
     *,
     batch_size: int = 200,
 ) -> dict[str, int]:
-    """Re-evaluate automatic Journey New rows from current stored ProfileJobMatch rows.
-
-    Used when only presentation preferences (``min_match_score``, ``include_unknown``)
-    change: shares the exact ``application_match_allowed`` predicate with workers,
-    never alters user-decided rows, and defers dirty/stale/legacy rows to rematching
-    instead of trusting or retracting them.
-    """
     expected_index_version = _profile_index_version(profile)
-    # The caller holds the profile row lock. Read the committed index state under
-    # it: a backfill page may have published the index after this profile was loaded.
     session.flush()
     session.refresh(profile, ['match_index_version'])
     if profile.match_index_version != expected_index_version:
-        # Backfill in progress: pages committed before this edit keep the old
-        # presentation. Remember it; the worker re-evaluates once the index is current.
         profile.presentation_refresh_pending = True
         return {"evaluated": 0, "added": 0, "retracted": 0, "deferred": 0}
     now = utcnow()
@@ -841,7 +766,6 @@ def reevaluate_profile_new_applications(
     retracted = 0
     deferred = 0
     while True:
-        # Page by id only; explanations are loaded once, by the snapshot query below.
         batch_job_ids = list(session.scalars(
             select(ProfileJobMatch.job_id)
             .join(Job, Job.id == ProfileJobMatch.job_id)

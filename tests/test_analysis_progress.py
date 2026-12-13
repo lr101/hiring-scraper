@@ -1,4 +1,3 @@
-"""Local matching progress: postings read, gated queue, skipped postings, and profile matches."""
 import unittest
 from datetime import timedelta
 
@@ -69,7 +68,6 @@ class AnalysisProgressTests(unittest.TestCase):
         self.assertEqual(progress['postings'],
                          {'done': 2, 'queued': 2, 'retrying': 1, 'failed': 1, 'skipped': 0, 'last_hour': 2,
                           'last_day': 3, 'out_of_reach': 0, 'awaiting_prerank': 0})
-        # old is re-queued, so only read counts as done; the closed posting's pair is excluded.
         self.assertEqual(progress['matches'], {'done': 1, 'queued': 2, 'retrying': 1, 'last_hour': 2})
 
     def test_gated_out_postings_count_as_skipped_not_queued(self):
@@ -87,7 +85,6 @@ class AnalysisProgressTests(unittest.TestCase):
         self.session.flush()
 
         progress = journey.analysis_progress(self.session, [self.profile.id])
-        # eligible + old_but_priority are queued; low_sim + too_old are skipped; awaiting is neither.
         self.assertEqual(progress['postings'],
                          {'done': 0, 'queued': 2, 'retrying': 0, 'failed': 0, 'skipped': 2, 'last_hour': 0,
                           'last_day': 0, 'out_of_reach': 0, 'awaiting_prerank': 1})
@@ -108,7 +105,6 @@ class AnalysisProgressTests(unittest.TestCase):
         self.session.add(models.JobAnalysisQueue(job_id=foreign.id))
         self.session.flush()
 
-        # A progress read does not classify the workplace on behalf of the worker.
         before = journey.analysis_progress(self.session, [self.profile.id])['postings']
         self.assertEqual(before['queued'], 0)
         self.assertEqual(before['skipped'], 0)
@@ -135,7 +131,6 @@ class AnalysisProgressTests(unittest.TestCase):
                                   (automatic, 'new', True)):
             self.session.add(models.JobApplication(profile_id=self.profile.id, job_id=job.id,
                                                     status=status, auto_created=auto))
-        # Evidence overlaps the eligible posting and also has an evidence-only posting.
         evidence_only = self.job('evidence-only')
         for job in (eligible, evidence_only, closed, backoff):
             self.session.add(models.MatchEvidenceQueue(

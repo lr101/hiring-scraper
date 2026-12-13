@@ -1,4 +1,3 @@
-"""Exercise the production application editor without live employer requests."""
 import os
 from pathlib import Path
 import socket
@@ -95,8 +94,6 @@ class ProductionPreparationTests(unittest.TestCase):
 
     def test_app_profile_details_survive_edit_and_reload(self):
         self.context.set_default_timeout(60000)
-        # The production fixture has a legacy profile with no preference lists.
-        # Single-profile mode opens directly into the profile workspace.
         self.page.goto(self.origin + '/profile')
         self.page.get_by_role('navigation', name='Profile setup').get_by_role('button', name='Application details', exact=False).click()
         self.page.get_by_label('First name', exact=True).fill('Alex')
@@ -128,12 +125,9 @@ class ProductionPreparationTests(unittest.TestCase):
                 timeout=30000,
             ) as rendered,
         ):
-            # Download starts the render directly, even with unreviewed AI changes.
             with application.expect_response(lambda response: '/letter/pdf?' in response.url) as first:
                 application.get_by_role('button', name='Download PDF', exact=True).click()
             self.assertEqual(first.value.status, 202)
-            # Claim the real queue row and run the shipped renderer without
-            # starting the long-lived inference worker or touching a subscription.
             subprocess.run([sys.executable, '-c', (
                 'from hiring_scraper.app.application_preparation_queue import process_render_once; '
                 'from hiring_scraper.app.application_preparation_worker import render; '
@@ -156,7 +150,6 @@ class ProductionPreparationTests(unittest.TestCase):
         endpoint = self.origin + '/api/v1/profiles/1/application-documents/letter?job_id=1574'
         saved = self.context.request.put(endpoint, data={'body': letter(), 'expected_version': 0})
         self.assertTrue(saved.ok, saved.text())
-        # Force the same editor path used by browsers without plaintext-only.
         self.page.add_init_script("""(() => {
           const property = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'contentEditable');
           Object.defineProperty(HTMLElement.prototype, 'contentEditable', {
@@ -199,8 +192,6 @@ class ProductionPreparationTests(unittest.TestCase):
         overwrite = self.page.get_by_role('button', name='Overwrite with my edits')
         expect(overwrite).to_be_enabled()
         overwrite.click()
-        # The version label is gone from the lean toolbar; the conflict notice clears and the
-        # editor reports the save once version 3 is stored.
         expect(self.page.get_by_text('Your local edits are still here.', exact=False)).to_have_count(0)
         expect(self.page.get_by_text('Saved', exact=True)).to_be_visible()
         saved = self.context.request.get(f'{api}?job_id=1574').json()['letter']

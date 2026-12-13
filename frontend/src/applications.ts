@@ -43,7 +43,6 @@ export function applicationStatusLabel(status?: ApplicationStatus | null) {
   return status ? applicationStatuses.find(item => item.value === status)?.label ?? 'Tracked' : 'Not tracked'
 }
 
-/** Resolve each horizontal gesture from the same stage map on every job surface. */
 export function applicationSwipeAction(
   application: Pick<Application, 'status' | 'previous_status'> | null | undefined,
   direction: SwipeDirection,
@@ -60,7 +59,6 @@ export type Application = {
   created_at: string; updated_at: string
 }
 
-/** A feed update can invalidate a rebuild; retry that read once from fresh state. */
 export async function fetchApplicationResults(base: string, query: URLSearchParams): Promise<Response> {
   const url = `${base}/api/v1/applications?${query}`
   const response = await fetch(url)

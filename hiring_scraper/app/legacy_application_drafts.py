@@ -1,4 +1,3 @@
-"""Recover or remove the files written by the previous preparation editor."""
 from contextlib import ExitStack, contextmanager, suppress
 import argparse
 import errno
@@ -15,8 +14,6 @@ _FOLDERS = (('application-jobs',), ('document-revisions', 'application-jobs'))
 
 @contextmanager
 def _open_folder(root, parts):
-    # Resolve each component relative to an already opened private directory.
-    # A legacy symlink must never redirect cleanup or export.
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
         try:

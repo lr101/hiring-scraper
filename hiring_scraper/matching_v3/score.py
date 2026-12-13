@@ -1,11 +1,3 @@
-"""v3 scoring: eligibility gates plus reranker-checked duty and requirement evidence.
-
-The score is an exact additive ledger over five components (duties, mandatory and
-preferred requirements, role and occupational field), each in [0, 1], followed by
-bounded soft penalties and a monotone calibration. Every component cites the job
-text and the CV line that supports it. Without a current job analysis and pair
-evidence the result is ``pending`` and Journey hides the job.
-"""
 from __future__ import annotations
 
 import math
@@ -30,8 +22,6 @@ _LIGHT_EMP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 _FULL_TIME = {'full-time', 'fulltime', 'permanent', 'vollzeit'}
 
-# Career level stated in a posting title (or its seniority field), highest first. An
-# optional marker such as "(Senior)" or "(Junior)" leaves the level unstated.
 _OPTIONAL_LEVEL_RE = re.compile(r'\(\s*(?:senior|sr\.?|junior|jr\.?)\s*\)', re.I)
 _TITLE_LEVELS: tuple[tuple[int, str, re.Pattern[str]], ...] = (
     (6, 'VP / C-level', re.compile(
@@ -52,7 +42,6 @@ _PROFILE_LEVELS = {'student': 0, 'junior': 1, 'senior': 3, 'lead': 4}
 
 
 def _stated_levels(job: dict) -> list[tuple[int, str, str]]:
-    """Every career level the title (else the seniority field) states, lowest first."""
     for field in ('title', 'seniority'):
         text = _OPTIONAL_LEVEL_RE.sub(' ', str(job.get(field) or ''))
         found = [(level, label, match.group(0)) for level, label, pattern in _TITLE_LEVELS
@@ -63,16 +52,11 @@ def _stated_levels(job: dict) -> list[tuple[int, str, str]]:
 
 
 def title_level(job: dict) -> tuple[int, str, str] | None:
-    """(level, label, quote) of the most accessible career level the title states, or None."""
     found = _stated_levels(job)
     return found[0] if found else None
 
 
 def seniority_penalty(job: dict, profile: dict) -> dict[str, Any] | None:
-    """Bounded raw-point deduction for a title level outside the profile's chosen levels.
-
-    A title naming several levels ("Junior / Senior Developer") is open to each of them,
-    so it is penalised only when none of them fits, by the closest one."""
     wanted = [_PROFILE_LEVELS[level] for level in profile.get('seniority_levels') or [] if level in _PROFILE_LEVELS]
     stated = _stated_levels(job)
     if not wanted or not stated:
@@ -104,16 +88,12 @@ _WORD_RE = re.compile(r'\w+')
 
 
 def _names_role(title: str, role: str) -> bool:
-    """Whether a past title is a variant of a target role: every role word starts a title word
-    ("Product Owner, card issuing" for "Product Owner", "Projektleiterin Produktionsanlauf"
-    for "Projektleiter Produktion")."""
     title_words = _WORD_RE.findall(title)
     role_words = _WORD_RE.findall(role)
     return bool(role_words) and all(any(word.startswith(part) for word in title_words) for part in role_words)
 
 
 def role_source(role: str, profile: dict) -> str:
-    """Where the matched role comes from: desired, secondary, past, or past_excluded."""
     key = ' '.join(str(role or '').split()).casefold()
     localized = [content for content in (profile.get('localized_content') or {}).values() if isinstance(content, dict)]
     for name, field in (('desired', 'desired_roles'), ('secondary', 'secondary_roles')):
@@ -131,7 +111,6 @@ _ROLE_SOURCE_FIELDS = {'desired': 'profile.desired_roles', 'secondary': 'profile
 
 
 def lightweight_enrichment(job: dict) -> dict[str, Any]:
-    """Work style and employment type when no stored enrichment is passed."""
     work_style = str(job.get('work_arrangement') or '').strip().lower()
     if not work_style:
         if job.get('is_remote') is True:
@@ -155,11 +134,9 @@ def lightweight_enrichment(job: dict) -> dict[str, Any]:
 
 
 def local_context(job: dict, profile: dict, gate_result: dict[str, Any]) -> dict[str, Any]:
-    """Election context near the workplace and the optional user-set adjustment."""
     fully_remote = (not gate_result['location'].get('onsite_evidence')
                     and (job.get('is_remote') is True or job.get('work_arrangement') == 'remote'))
     vote_results = [] if fully_remote else job_city_vote_results(job)
-    # Remote work does not depend on the office's surroundings: the adjustment stays neutral.
     remote = job.get('is_remote') is True or job.get('work_arrangement') == 'remote'
 
     scoring = [row for row in vote_results if row.get('postal_ballots_included')]
@@ -177,7 +154,6 @@ def local_context(job: dict, profile: dict, gate_result: dict[str, Any]) -> dict
 
 
 def support(probability: float | None) -> float:
-    """Map a reranker probability to [0, 1], linear in log-odds."""
     if probability is None:
         return 0.0
     p = min(max(float(probability), 1e-6), 1 - 1e-6)
@@ -215,7 +191,6 @@ def _status(value: float) -> str:
 
 
 def _items(analysis: dict, evidence: dict) -> tuple[list[dict], list[dict]]:
-    """Join extracted duties/requirements with their pair evidence by ref."""
     by_ref = {row['ref']: row for row in evidence.get('items') or [] if isinstance(row, dict)}
     duties, requirements = [], []
     for index, duty in enumerate(analysis.get('duties') or []):
@@ -281,8 +256,6 @@ def _penalties(job: dict, profile: dict, enriched: dict, gate_result: dict,
         if cefr_gaps:
             first = max(cefr_gaps, key=lambda f: int(f.get('gap_steps') or 1))
             max_steps = max(int(f.get('gap_steps') or 1) for f in cefr_gaps)
-            # Soft point deduction for explicit CEFR/native shortfall: 2.5 raw pts for 1 step
-            # (e.g. B2 -> C1), +1.0 per extra step, +0.5 if another flag is also present, capped at 5.0.
             amount = min(cap, 2.5 + 1.0 * max(0, max_steps - 1) + (0.5 if len(lang_visa_flags) > 1 else 0.0))
         else:
             first = lang_visa_flags[0]
@@ -306,7 +279,6 @@ def _penalties(job: dict, profile: dict, enriched: dict, gate_result: dict,
 
 
 def components(analysis: dict, evidence: dict) -> dict[str, Any]:
-    """Component values in [0, 1] (None when the posting gives no basis) and joined items."""
     duties, requirements = _items(analysis, evidence)
     scored_req = [row for row in requirements if not row['gated']]
     must = [row['support'] for row in scored_req if row.get('need') != 'nice']
@@ -339,7 +311,6 @@ def raw_score(values: Mapping[str, float | None], weights: Mapping[str, float] =
 
 
 def _gate_conditions(gate_result: dict) -> tuple[list[dict], list[dict]]:
-    """Cited gate outcomes as prerequisite conditions and conflict observations."""
     conditions: list[dict[str, Any]] = []
     for status, rows in (('fail', gate_result['hard_fails']), ('unknown', gate_result['flags']),
                          ('pass', [*(gate_result['authorization'].get('met_details') or []),
@@ -382,11 +353,6 @@ def _pending_result(job: dict, profile: dict, enriched: dict, gate_result: dict)
 
 def _unscorable_result(job: dict, profile: dict, enriched: dict, gate_result: dict,
                        analysis: dict) -> dict[str, Any]:
-    """The analysis found no duties or requirements (a title-only or badly parsed posting).
-
-    A score from the title alone would rank these above real matches, so they get none:
-    the job stays on the board and its page, but never becomes a Journey New card.
-    """
     result = _pending_result(job, profile, enriched, gate_result)
     context = {key: analysis.get(key) for key in ('occupation', 'industry') if analysis.get(key)}
     return {
@@ -398,15 +364,12 @@ def _unscorable_result(job: dict, profile: dict, enriched: dict, gate_result: di
     }
 
 
-# Journey feedback (``analysis_gate.feedback_score_points``) moves a score by at most this many
-# points: enough to reorder close fits, never enough to change a weak match into a strong one.
 FEEDBACK_MAX_POINTS = 6.0
 FEEDBACK_SIGNAL = 'feedback:journey'
 _POST_CALIBRATION_SIGNALS = frozenset({'local_context:afd_vote_share', FEEDBACK_SIGNAL})
 
 
 def clamp_feedback_points(value) -> float:
-    """``value`` limited to +-``FEEDBACK_MAX_POINTS``; 0.0 for missing or non-finite input."""
     try:
         points = float(value or 0.0)
     except (TypeError, ValueError):
@@ -428,11 +391,7 @@ def match_job_v3(
     tail_slope: float = W.CALIBRATION_TAIL_SLOPE,
     feedback_adjustment: float = 0.0,
 ) -> dict[str, Any]:
-    """Explainable v3 match. ``feedback_adjustment`` (score points, from the profile's own
-    Journey decisions) is clamped to ``FEEDBACK_MAX_POINTS`` and added after calibration, so
-    it nudges ties without overriding the evidence; 0.0 leaves the score unchanged."""
     if knots is None:
-        # Each evidence provider has its own calibration so scores stay comparable.
         luna = isinstance(evidence, dict) and evidence.get('provider') == 'luna'
         knots = W.LUNA_CALIBRATION_KNOTS if luna else W.CALIBRATION_KNOTS
     enriched = enrichment if isinstance(enrichment, dict) else lightweight_enrichment(job)
@@ -486,7 +445,6 @@ def match_job_v3(
     for name, contribution in contributions.items():
         detail, row = details[name]
         supported, total = counts.get(name, (None, None))
-        # max_points: what this component adds at full support, so the page can show earned vs possible.
         entry = {'signal': name, 'contribution': contribution, 'detail': detail,
                  'max_points': round(100.0 * weights[name] / present_weight, 2),
                  'supported': supported, 'total': total,
@@ -522,8 +480,6 @@ def match_job_v3(
                        f'in your Journey ({feedback:+.1f})'),
             'job_quote': '', 'profile_source': 'journey', 'profile_quote': '',
         })
-    # The optional election and Journey feedback adjustments are applied after calibration, in
-    # plain score points: added before, the steep middle of the calibration curve amplified them.
     total_raw = round(sum(entry['contribution'] for entry in explanation
                           if entry['signal'] not in _POST_CALIBRATION_SIGNALS), 2)
     score = int(round(max(0.0, min(100.0, calibrate(total_raw, knots, tail_slope)
@@ -614,7 +570,6 @@ def match_job_v3(
         },
         'semantic_match': None,
         'requirement_observations': requirement_observations,
-        # Personal traits are not scored: no CV line can prove them, the cover letter can show them.
         'soft_requirements': [{'text': row['text'][:240], 'modality': row.get('need', 'must')}
                               for row in analysis.get('requirements') or [] if is_soft_requirement(row)],
         'prerequisite_conditions': prerequisite_conditions,

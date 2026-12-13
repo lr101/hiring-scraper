@@ -1,17 +1,3 @@
-"""Discovery claims must not scan the company inventory; use a disposable TEST_POSTGRES_URL.
-
-Production keeps hundreds of thousands of companies and a national campaign
-with tens of thousands of queued tasks on a slow disk. A claim that ranks the
-whole inventory (GROUP BY domain, a join over every queued task, an OR that
-walks a whole index) is cheap in a small test database and a statement
-timeout there. This measures EXPLAIN (ANALYZE, BUFFERS) for every statement of
-a full claim batch at two inventory sizes and requires the cost to stay flat.
-
-The buffer counts are also held to committed baselines (±15 %,
-tests/perf_baselines.json). They are deterministic: the data is generated,
-statistics read every row, parallel plans are off, and vacuum runs at fixed
-points rather than whenever autovacuum wakes up.
-"""
 import json
 import os
 import re
@@ -28,10 +14,6 @@ from tests import pg
 from tests.perf_baseline import assert_within_baselines
 
 SMALL, LARGE = 3000, 40000
-# 13x more companies and queued tasks. B-tree depth adds a page or two per
-# lookup across the bounded window (a few hundred rows); the previous claims
-# grew with the inventory (about 5k and 13k+ pages at LARGE, 81k and 276k on
-# a 600k-company production-sized database).
 GROWTH_FACTOR, GROWTH_SLACK = 1.5, 2000
 
 
@@ -40,8 +22,6 @@ class DiscoveryClaimCostTests(unittest.TestCase):
     def setUpClass(cls):
         pg.reset()
         cls.engine = create_engine(pg.url(), pool_size=4, max_overflow=4,
-                                   # Planner settings pinned here (as in compose.yaml), so the
-                                   # sandbox, CI and the production database plan alike.
                                    connect_args={'options': '-c statement_timeout=60000 '
                                                              '-c max_parallel_workers_per_gather=0 '
                                                              '-c effective_cache_size=512MB -c work_mem=4MB '
@@ -70,10 +50,6 @@ class DiscoveryClaimCostTests(unittest.TestCase):
 
     @classmethod
     def add_companies(cls, first, last):
-        # One in twelve companies has a queued national task, one in five is
-        # parked and chains share a website. The due set stays fixed (claims
-        # are bounded by CLAIM_WINDOW, not by how much is due), so growth here
-        # can only come from scanning the inventory or the campaign queue.
         with cls.engine.begin() as connection:
             connection.execute(text("""
                 INSERT INTO companies(source, source_id, name, website_url, domain, career_status,
@@ -97,8 +73,6 @@ class DiscoveryClaimCostTests(unittest.TestCase):
                 UPDATE discovery_jobs SET candidate_total =
                     (SELECT count(*) FROM discovery_job_companies WHERE discovery_job_id = :job)
                 WHERE id = :job"""), {'job': cls.job_id})
-            # Companies without a website wait for a homepage search; the
-            # due ones are a fixed set, like the due crawl set above.
             connection.execute(text("""
                 INSERT INTO companies(source, source_id, name, career_status, crawl_priority, crawl_paused,
                                       country_code, discovery_attempt_count, size_evidence, irrelevant_checks,
@@ -110,8 +84,6 @@ class DiscoveryClaimCostTests(unittest.TestCase):
                             ELSE now() + (g % 60 + 1) * interval '1 day' END
                 FROM generate_series(CAST(:first AS integer), CAST(:last AS integer)) g
                 WHERE g % 3 = 0"""), {'first': first, 'last': last})
-        # Statistics from every row (no ANALYZE sampling) and an up-to-date
-        # visibility map, so plans and buffer counts repeat run after run.
         with cls.engine.connect().execution_options(isolation_level='AUTOCOMMIT') as connection:
             connection.execute(text('SET default_statistics_target = 1000'))
             for table in ('companies', 'discovery_job_companies', 'discovery_jobs'):
@@ -132,7 +104,6 @@ class DiscoveryClaimCostTests(unittest.TestCase):
 
         event.listen(cls.engine, 'before_cursor_execute', record)
         try:
-            # Exercise the parked-company sweep as well as both claims.
             with patch.dict(discovery_worker._PAUSED_SWEEP, {'next_at': 0.0}), \
                     patch.dict(discovery_worker._COUNTRY_QUEUE_CURSOR, {}, clear=True):
                 discovery_worker._claim_campaign_companies(8)
@@ -147,7 +118,6 @@ class DiscoveryClaimCostTests(unittest.TestCase):
     @classmethod
     def buffers(cls, statement, parameters, *, raw_sql=False):
         if not raw_sql:
-            # Named binds -> the driver's pyformat placeholders.
             statement = re.sub(r':(\w+)\b', r'%(\1)s', statement)
         raw = cls.engine.raw_connection()
         try:

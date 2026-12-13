@@ -106,7 +106,6 @@ class NationalDiscoveryWorkerTests(unittest.TestCase):
 
     def test_repeated_sections_count_missing_homepage_companies_once_and_queue_late_homepage(self):
         candidate={'source_id':'way/2','name':'Mapped company','website_url':None,'employee_count':None}
-        # Seed a company-only company from a completed map section.
         attempt=worker._claim_location_company_search()
         cursor={'state_index':1,'completed_sections':1,'pending':[[48.5,8.5,49,9,0]]}
         worker._persist_location_companies(self.job_id,attempt[1],[candidate],map_cursor=cursor,country_state='Baden-Württemberg')
@@ -265,9 +264,6 @@ class NationalDiscoveryWorkerTests(unittest.TestCase):
             self.assertEqual((item.company_id,item.status),(root_id,'queued'))
 
     def test_national_task_behind_a_full_due_window_is_still_claimed(self):
-        # Older due companies without a national task fill the whole window; a
-        # location-only worker never drains them, so the campaign must continue
-        # from its own queue instead of waiting forever.
         now=utcnow();self._career_campaign(1)
         with self.factory.begin() as session:
             session.add_all(Company(source='openstreetmap',source_id=f'way/older-{index}',name=f'Older {index}',
@@ -301,7 +297,6 @@ class NationalDiscoveryWorkerTests(unittest.TestCase):
             self.assertEqual(worker._claim_campaign_companies(4,now=now),[])
         with self.factory() as session:
             items=session.scalars(select(DiscoveryJobCompany).order_by(DiscoveryJobCompany.id)).all()
-            # One office now stands for the website; the other is a recorded duplicate.
             self.assertEqual(sorted(item.status for item in items),['queued','skipped'])
             self.assertEqual([item.company_id for item in items if item.status=='queued'],[root_id])
 
@@ -311,7 +306,6 @@ class NationalDiscoveryWorkerTests(unittest.TestCase):
         cancelled=[]
 
         def cancel_after_the_stale_query(_conn,_cursor,statement,*_):
-            # The API cancels the campaign right after recovery selected its task.
             if cancelled or 'started_at <' not in statement:
                 return
             cancelled.append(True)

@@ -24,7 +24,6 @@ class CompanyAddressLocationTests(unittest.TestCase):
         self.assertIsNone(_company_address_location(self.session(companies_on_domain=12), self.company()))
         self.assertIsNone(_company_address_location(self.session(), self.company(location_precision="city_centroid")))
         self.assertIsNone(_company_address_location(self.session(), self.company(country_code="AT")))
-        # No country and no German state is no evidence of a German site.
         self.assertIsNone(_company_address_location(self.session(), self.company(country_code=None, state=None)))
         self.assertIsNone(_company_address_location(self.session(), self.company(country_code=None, state="Tirol")))
         self.assertIsNotNone(_company_address_location(self.session(), self.company(country_code=None)))

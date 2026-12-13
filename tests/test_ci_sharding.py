@@ -1,4 +1,3 @@
-"""CI sharding must execute every discovered test exactly once and report failures."""
 from pathlib import Path
 import subprocess
 import sys

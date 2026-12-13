@@ -1,4 +1,3 @@
-"""Shared career-fact and job-fact projections used by profiles and application drafting."""
 from __future__ import annotations
 
 from hiring_scraper.app.enrichment import job_input
@@ -10,7 +9,6 @@ _CAPTURE_METADATA_FIELDS = frozenset({
 
 
 def _strip_capture_metadata(value):
-    """Strip capture bookkeeping while retaining job facts."""
     if isinstance(value, dict):
         return {key: _strip_capture_metadata(item) for key, item in value.items()
                 if not (isinstance(key, str) and
@@ -21,7 +19,6 @@ def _strip_capture_metadata(value):
 
 
 def cv_career_data(source):
-    """Use the same explicit CV fact projection as deterministic matching."""
     from hiring_scraper.app.tex_cv import career_facts_from_tex
     return career_facts_from_tex(source)
 
@@ -36,7 +33,6 @@ def _cv_source(profile, language: str | None = None):
 
 
 def profile_data(profile_or_preferences, *, language: str | None = None):
-    """Project career facts, goals and relevant logistics from a profile or preference dict."""
     preferences = (profile_or_preferences.preferences if isinstance(profile_or_preferences, UserProfile)
                    else profile_or_preferences) or {}
     fields = ('skills', 'desired_roles', 'secondary_roles', 'summary', 'skill_evidence',

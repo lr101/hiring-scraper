@@ -1,9 +1,3 @@
-"""Freshness, workplace, embedding pre-rank, and user-intent gates for job analysis.
-
-Every enqueue path, startup reconciliation, worker selection, and progress counter
-uses these helpers so gated-out postings neither consume LLM time nor inflate
-the remaining-work ETA.
-"""
 from __future__ import annotations
 
 import hashlib
@@ -28,15 +22,8 @@ from hiring_scraper.matching_v3.score import FEEDBACK_MAX_POINTS
 from hiring_scraper.semantic_matching import MODEL_KEY as EMBEDDING_MODEL_KEY
 
 DEFAULT_MAX_AGE_DAYS = 14
-# intfloat/multilingual-e5-small cosine similarities are anisotropic (concentrated
-# in ~0.75-0.93). On the public eval set, grade-3 fits score >= 0.831 and grade-2
-# fits score >= 0.808, while unrelated German postings cluster around 0.76-0.79.
-# 0.80 keeps full recall on relevant roles while dropping the unrelated tail;
-# descending similarity order keeps the ~800/day LLM budget on the best candidates.
 DEFAULT_MIN_SIMILARITY = 0.80
 ISO_DATE_PREFIX_PG = r'^[0-9]{4}-[0-9]{2}-[0-9]{2}'
-# Free-text evidence is limited to a named country or a single city, country pair.
-# Two-letter tokens in unstructured text could be state or region abbreviations.
 _FOREIGN_COUNTRY = (
     r"^([[:alpha:][:blank:].’'-]+,[[:blank:]]*)?"
     r'(argentina|argentinien|australia|australien|austria|belgien|belgium|brasilien|brazil|'
@@ -52,23 +39,16 @@ _FOREIGN_COUNTRY = (
 )
 _AMBIGUOUS_LOCATION = r'[/;|&+\n]|\m(and|or|und|oder|remote|anywhere|worldwide|germany|deutschland|de)\M'
 DISMISSED_APPLICATION_STATUSES = ('not_interested', 'rejected', 'closed')
-# Pre-rank score stored for a posting that cheap rules rule out (see ``analysis_rule_out``):
-# below any configurable threshold, so it is skipped exactly like a low-similarity posting.
 RULED_OUT_SIMILARITY = -2.0
-# Bump when ``analysis_rule_out`` changes so queued postings are checked again.
 RULE_OUT_VERSION = 'rule-out-3'
 DEFAULT_ANALYSIS_COUNTRY = 'DE'
-# Below this many description characters the model has nothing to read: the posting
-# would be "Not enough text to score" anyway.
 MIN_DESCRIPTION_CHARS = 40
 
-# Title and workplace fields read by analysis_rule_out and the pre-rank title boost.
 PRERANK_JOB_FIELDS = ('title', 'location_text', 'is_remote', 'work_arrangement')
 PRERANK_LOCATION_FIELDS = ('job_id', 'label', 'country_code', 'latitude', 'longitude')
 
 
 def rule_out_posting_text_inputs(description: str | None, metadata: dict | None) -> tuple:
-    """Inputs beyond title/workplace columns that can change analysis_rule_out."""
     from hiring_scraper.app.board_scope import REMOTE_SCOPE_METADATA_FIELDS
     from hiring_scraper.gates import job_requirement_texts
 
@@ -80,28 +60,15 @@ def rule_out_posting_text_inputs(description: str | None, metadata: dict | None)
     )
 
 
-# Pre-rank boost for a job title that names a target role. E5 similarities of whole postings
-# are compressed (unrelated engineering postings reach 0.84-0.87, like many real fits), while
-# the title is the clearest cheap signal of the role. 0.06 lifts a title naming a desired
-# role above almost every posting without one; partial or past-title matches get less.
 TITLE_BOOST = 0.06
-# Order of the LLM queue loses this much per day since first seen: a fresh posting is
-# open longer, so the same LLM time buys more days of a visible score.
 AGE_PENALTY_PER_DAY = 0.003
-# One LLM pick in this many from the scored queue is ordered by plain E5 similarity instead,
-# so postings that fit without naming a target role in their title ("Warehouse Team Leader"
-# for "Teamleiter Logistik") are still read while the queue exceeds capacity.
 DEFAULT_EXPLORE_EVERY = 4
 TITLE_ROLE_FACTORS = {'desired': 1.0, 'secondary': 0.85, 'past': 0.7, 'past_excluded': 0.0}
 _TITLE_WORD_RE = re.compile(r'\w+')
-# Level, gender and stop words carry no role meaning ("Senior", "(m/w/d)").
 _TITLE_NOISE = frozenset({
     'senior', 'sr', 'junior', 'jr', 'of', 'and', 'und', 'the', 'der', 'die', 'das', 'for', 'für', 'in', 'im',
     'm', 'w', 'd', 'f', 'x', 'mwd', 'all', 'genders', 'gn', 'r',
 })
-# German role-word stems and their English equivalents, so a role in one language finds a
-# title in the other: "Produktmanager" names "Product Manager", "Requirements Manager" names
-# "Anforderungsmanager". Words spelled the same in both (Manager, Analyst, Owner) need no entry.
 ROLE_WORDS_DE_EN = (
     ('anforderung', 'requirement'), ('analytiker', 'analyst'), ('berater', 'consultant'),
     ('beratung', 'consulting'), ('buchhalter', 'accountant'), ('daten', 'data'),
@@ -118,7 +85,6 @@ ROLE_WORDS_DE_EN = (
 
 def _translator(pairs, *, linking_s: bool):
     table = dict(pairs)
-    # Longest first, so "produktion" is not read as "produkt"; German compounds may add a linking s.
     keys = sorted(table, key=len, reverse=True)
     pattern = re.compile('(' + '|'.join(re.escape(key) for key in keys) + ')' + ('s?' if linking_s else ''))
     return lambda text: pattern.sub(lambda match: f' {table[match.group(1)]} ', text)
@@ -134,8 +100,6 @@ def _role_words(text: str) -> list[str]:
 
 
 def _role_variants(role: str) -> list[list[str]]:
-    """The role's words as written, read as English, and read as German. Leftover inflection
-    fragments of a split compound ("technisch|er") are dropped."""
     original = _role_words(role)
     variants = [original]
     for translate in (_TO_ENGLISH, _TO_GERMAN):
@@ -147,13 +111,10 @@ def _role_variants(role: str) -> list[list[str]]:
 
 
 def _word_found(part: str, title_words: list[str]) -> bool:
-    # German compounds: "Projektmanager" is in "IT-Projektmanagerin" and "Softwareentwickler"
-    # is in "Fullstack-Softwareentwickler"; short words must start a title word.
     return any(word.startswith(part) or (len(part) >= 5 and part in word) for word in title_words)
 
 
 def title_roles(preferences: dict) -> list[tuple[str, float]]:
-    """(role, factor) for each target role a title can name: desired, secondary, then past titles."""
     localized = [content for content in (preferences.get('localized_content') or {}).values()
                  if isinstance(content, dict)]
     roles: list[tuple[str, float]] = []
@@ -172,9 +133,6 @@ def title_roles(preferences: dict) -> list[tuple[str, float]]:
 
 
 def title_role_fit(title: str, roles: list[tuple[str, float]]) -> float:
-    """0..1: how fully the job title names a target role in English or German (role words
-    found in the title, squared so one shared generic word such as "Engineer" counts little),
-    times the role's factor."""
     title_words = _role_words(title)
     best = 0.0
     for role, factor in roles:
@@ -188,21 +146,11 @@ def title_role_fit(title: str, roles: list[tuple[str, float]]) -> float:
 
 
 def analysis_country() -> str | None:
-    """Country a workplace must be in (or open remotely to) for LLM analysis; empty disables."""
     value = os.getenv('RADIUS_ANALYSIS_COUNTRY', DEFAULT_ANALYSIS_COUNTRY).strip().upper()
     return value or None
 
 
 def analysis_rule_out(job: Job, profiles) -> str | None:
-    """Why the LLM should not read this posting, or None. Only cheap, rule-based reasons that
-    hide the posting for every profile regardless of what the model would extract:
-
-    - ``no_description``: nothing beyond the title to analyse;
-    - ``foreign_only``: every stated workplace is outside the analysis country and the
-      posting is not open to remote work from it (missing locations are not evidence);
-    - ``gated_out``: the eligibility gates (excluded title terms, explicit language,
-      location or work-permit conflicts) hide it for every profile.
-    """
     from hiring_scraper.app.board_scope import workplace_outside_country
     from hiring_scraper.app.enrichment import current_enrichment, job_input
     from hiring_scraper.gates import evaluate_gates
@@ -238,7 +186,6 @@ def min_similarity() -> float:
 
 
 def explore_every() -> int:
-    """Every Nth LLM pick from the scored queue ignores the title boost (0 disables)."""
     raw = os.getenv('RADIUS_ANALYSIS_EXPLORE_EVERY', str(DEFAULT_EXPLORE_EVERY)).strip()
     try:
         return max(0, int(raw))
@@ -247,9 +194,6 @@ def explore_every() -> int:
 
 
 def prerank_order(*, explore: bool = False):
-    """LLM queue order for pre-ranked postings: stored pre-rank score (plain E5 similarity for
-    an exploration slot), minus a small amount per day since first seen, so among similar fits
-    the posting with more open days left goes first."""
     age_days = func.extract('epoch', func.now() - Job.first_seen_at) / 86400.0
     score = JobAnalysisQueue.raw_similarity if explore else JobAnalysisQueue.similarity
     return (score - AGE_PENALTY_PER_DAY * age_days).desc().nulls_last()
@@ -257,32 +201,20 @@ def prerank_order(*, explore: bool = False):
 
 def prerank_score(similarity: float, title: str, roles_by_profile: list[list[tuple[str, float]]],
                   feedback: float = 0.0) -> float:
-    """Stored pre-rank score: best profile E5 similarity plus the title boost of the best profile,
-    plus the (bounded) Journey feedback adjustment from ``feedback_adjustment``."""
     fit = max((title_role_fit(title, roles) for roles in roles_by_profile), default=0.0)
     return float(similarity) + TITLE_BOOST * fit + _clamp_feedback(feedback)
 
 
-# --- Journey feedback ------------------------------------------------------------------
-# What the user does with postings is the most direct taste signal there is. Stages that show
-# interest pull similar postings up; "not interested" pushes similar ones down. Rejected and
-# closed are left out: the employer or a closed posting decided those, not the user's taste.
 POSITIVE_FEEDBACK_WEIGHTS = {
     'open': 1.0, 'in_gots_hand': 1.0, 'waiting_for_reply': 1.0, 'automated_application': 1.0,
     'interview': 2.0, 'accepted': 2.0,
 }
 NEGATIVE_FEEDBACK_WEIGHTS = {'not_interested': 1.0}
 FEEDBACK_STATUSES = tuple(sorted({*POSITIVE_FEEDBACK_WEIGHTS, *NEGATIVE_FEEDBACK_WEIGHTS}))
-# Fewer embedded examples than this on a side leave that side out: one stray click is noise.
 FEEDBACK_MIN_SAMPLES = 2
-# Most recent decisions per profile that shape the centroids (bounds the query and lets taste drift).
 FEEDBACK_MAX_EXAMPLES = 200
-# E5 cosines are compressed (~0.75-0.93, see DEFAULT_MIN_SIMILARITY); only similarity above this
-# to a centroid counts as "like those postings". At the gain below, 0.93 gives about +0.04.
 FEEDBACK_NEUTRAL_SIMILARITY = 0.85
 FEEDBACK_GAIN = 0.5
-# Bound in cosine space: below TITLE_BOOST, so feedback reorders close fits but never outranks
-# a title naming a target role on its own.
 FEEDBACK_MAX_PRERANK = 0.04
 
 
@@ -306,7 +238,6 @@ def _unit(vector: Sequence[float]) -> tuple[float, ...] | None:
 
 @dataclass(frozen=True)
 class FeedbackCentroids:
-    """Normalised weighted centroids of a profile's Journey decisions (None below the minimum)."""
     positive: tuple[float, ...] | None = None
     negative: tuple[float, ...] | None = None
     positive_count: int = 0
@@ -319,8 +250,6 @@ class FeedbackCentroids:
 
 def feedback_centroids(examples: Iterable[tuple[str, Sequence[float]]], *,
                        min_samples: int = FEEDBACK_MIN_SAMPLES) -> FeedbackCentroids:
-    """Centroids from ``(status, job embedding)`` pairs. Interview and accepted count double;
-    statuses outside the feedback sets (new, rejected, closed) and empty vectors are ignored."""
     sums: dict[str, list[float]] = {}
     counts = {'positive': 0, 'negative': 0}
     for status, vector in examples:
@@ -332,7 +261,7 @@ def feedback_centroids(examples: Iterable[tuple[str, Sequence[float]]], *,
             continue
         total = sums.setdefault(side, [0.0] * len(unit))
         if len(total) != len(unit):
-            continue  # A vector of another model; never mix dimensions.
+            continue
         for index, value in enumerate(unit):
             total[index] += weight * value
         counts[side] += 1
@@ -344,8 +273,6 @@ def feedback_centroids(examples: Iterable[tuple[str, Sequence[float]]], *,
 
 
 def feedback_adjustment(vector: Sequence[float] | None, centroids: FeedbackCentroids | None) -> float:
-    """Bounded pre-rank delta: closeness to liked postings minus closeness to dismissed ones,
-    counting only cosine above ``FEEDBACK_NEUTRAL_SIMILARITY``. 0.0 without enough feedback."""
     if vector is None or centroids is None or not centroids.active:
         return 0.0
     unit = _unit(vector)
@@ -361,18 +288,11 @@ def feedback_adjustment(vector: Sequence[float] | None, centroids: FeedbackCentr
 
 
 def feedback_score_points(adjustment: float) -> float:
-    """A pre-rank feedback delta in match-score points (``match_job_v3(feedback_adjustment=...)``)."""
     return round(_clamp_feedback(adjustment) / FEEDBACK_MAX_PRERANK * FEEDBACK_MAX_POINTS, 2)
 
 
 def load_feedback_centroids(session, profile_ids: Iterable[int] | None = None, *,
                             max_examples: int = FEEDBACK_MAX_EXAMPLES) -> dict[int, FeedbackCentroids]:
-    """Per-profile feedback centroids from Journey decisions joined to current job embeddings.
-
-    Auto-created ``new`` rows and untouched ``automated_application`` rows are excluded before
-    ranking so auto-apply's own mid-band selections never skew the applicant's taste centroid.
-    Employer-confirmed ``interview``/``accepted`` rows and user-progressed rows remain included.
-    """
     ranked = (
         select(
             JobApplication.profile_id.label('profile_id'),
@@ -403,13 +323,6 @@ def load_feedback_centroids(session, profile_ids: Iterable[int] | None = None, *
 
 
 def fresh_job_clause(max_days: int | None = None):
-    """SQL predicate for postings within the freshness window.
-
-    Uses ``jobs.date_posted`` when it starts with ``YYYY-MM-DD`` and compares as
-    TEXT against ``to_char(current_date - N, 'YYYY-MM-DD')`` without ever casting
-    ``date_posted`` to ``date`` (production contains invalid dates like
-    ``2026-98-12``). Falls back to ``jobs.first_seen_at`` otherwise.
-    """
     days = max_age_days() if max_days is None else max(0, int(max_days))
     cutoff_ts = utcnow() - timedelta(days=days)
     has_iso = and_(Job.date_posted.is_not(None), Job.date_posted.op('~')(ISO_DATE_PREFIX_PG))
@@ -422,7 +335,6 @@ def fresh_job_clause(max_days: int | None = None):
 
 
 def user_intent_job_exists(job_id_col=Job.id):
-    """Whether any profile saved or progressed this posting (excluding dismissed/terminal states)."""
     return exists(select(1).where(
         JobApplication.job_id == job_id_col,
         JobApplication.status.not_in(DISMISSED_APPLICATION_STATUSES),
@@ -431,7 +343,6 @@ def user_intent_job_exists(job_id_col=Job.id):
 
 
 def potentially_german_workplace_clause():
-    """Keep jobs unless every stated workplace provides positive foreign evidence."""
     location_text = func.btrim(func.coalesce(Job.location_text, ''))
     label = func.btrim(JobLocation.label)
     code = func.upper(func.btrim(func.coalesce(JobLocation.country_code, '')))
@@ -448,9 +359,6 @@ def potentially_german_workplace_clause():
                       JobLocation.longitude.between(west, east))),
         ))
     evidence.append(and_(code != 'DE', label.op('~*')(_FOREIGN_COUNTRY)))
-    # Keep these as per-job index lookups. Without the fence PostgreSQL can
-    # turn EXISTS into hashed subplans that regex-scan every location, even
-    # when only a handful of queued jobs pass the cheap gates.
     locations = select(1).where(JobLocation.job_id == Job.id).correlate(Job).offset(0)
     foreign_locations = and_(
         locations.exists(),
@@ -462,7 +370,6 @@ def potentially_german_workplace_clause():
                        location_text.op('~*')(_FOREIGN_COUNTRY))
     foreign_only = or_(
         and_(raw_foreign, ~locations.exists()),
-        # A separate raw location can advertise an additional workplace.
         and_(foreign_locations, or_(
             location_text == '',
             raw_foreign,
@@ -480,7 +387,6 @@ def queue_row_eligible_clause(
     profile_set_hash: str | None = None,
     require_current_hash: bool = False,
 ):
-    """Whether a ``job_analysis_queue`` row (joined to ``jobs``) passes the analysis gate."""
     threshold = min_similarity() if min_sim is None else float(min_sim)
     override = or_(JobAnalysisQueue.priority.is_(True), user_intent_job_exists(JobAnalysisQueue.job_id))
     scored = [
@@ -498,12 +404,6 @@ def queue_row_eligible_clause(
 
 
 def eligible_analysis_queue_statement(*, max_days: int | None = None, min_sim: float | None = None):
-    """Active eligible queue rows, narrowing on queue fields before loading jobs.
-
-    A single OR across priority, saved jobs and similarity makes PostgreSQL
-    assume a large fraction of the inventory matches and hash the whole jobs
-    table. UNION keeps the small candidate paths independently indexable.
-    """
     threshold = min_similarity() if min_sim is None else float(min_sim)
     intent_ids = select(JobApplication.job_id).where(
         JobApplication.status.not_in(DISMISSED_APPLICATION_STATUSES),
@@ -523,7 +423,6 @@ def eligible_analysis_queue_statement(*, max_days: int | None = None, min_sim: f
 
 
 def enqueue_priority_analysis(session, job_id: int) -> None:
-    """Queue a job with priority override so it bypasses the automatic gates."""
     statement = pg_insert(JobAnalysisQueue).values(
         job_id=job_id,
         queued_at=utcnow(),
@@ -537,7 +436,6 @@ def enqueue_priority_analysis(session, job_id: int) -> None:
 
 
 def enqueue_priority_if_needed(session, job_id: int, *, is_active: bool) -> bool:
-    """Priority-queue an active job unless it already has a current ``ok`` analysis."""
     if not is_active:
         return False
     has_current = session.scalar(select(JobAnalysis.job_id).where(
@@ -546,7 +444,6 @@ def enqueue_priority_if_needed(session, job_id: int, *, is_active: bool) -> bool
         JobAnalysis.status == 'ok',
     )) is not None
     if has_current:
-        # A posting the profile filter hid has no pair evidence yet: queue it now.
         from hiring_scraper.app.source_changes import queue_missing_evidence
         queue_missing_evidence(session, [job_id])
         return False
@@ -554,16 +451,12 @@ def enqueue_priority_if_needed(session, job_id: int, *, is_active: bool) -> bool
     return True
 
 
-# Characters of profile text for the pre-rank vector: about the 512-token window of the
-# shared multilingual E5 model (which truncates the rest), so work history is not cut off.
 PROFILE_EMBEDDING_CHARS = 1800
-# Per-snippet cap, so one long job description cannot crowd out the rest of the history.
 _PROFILE_SNIPPET_CHARS = 280
 _PROFILE_SUMMARY_CHARS = 420
 
 
 def _clip(text: str, limit: int) -> str:
-    """``text`` cut at a word boundary to at most ``limit`` characters."""
     text = ' '.join(text.split()).rstrip(' .')
     if len(text) <= limit:
         return text
@@ -573,11 +466,6 @@ def _clip(text: str, limit: int) -> str:
 
 
 def profile_embedding_text(preferences: dict) -> str:
-    """Compact career-fact query text for embedding a profile with the shared E5 model.
-
-    Target roles and skills come first, then the summary and every past role (title and
-    the start of its description), so the pre-rank similarity reflects the whole work
-    history, not only the first job, within the model's input window."""
     parts: list[str] = []
     roles = profile_roles(preferences)
     if roles:
@@ -603,7 +491,6 @@ def profile_embedding_text(preferences: dict) -> str:
 
 
 def profile_embedding_hash(text: str) -> str:
-    """Content digest matching the E5 ``query:`` representation."""
     return hashlib.sha256(f'query: {text}'.encode('utf-8')).hexdigest()
 
 
@@ -616,7 +503,6 @@ _PRERANK_APP_PREF_KEYS = (
 
 
 def profile_prerank_inputs(profile: UserProfile) -> dict:
-    """Only the profile fields that can change pre-rank scores or eligibility rule-outs."""
     prefs = profile.matching_preferences
     app_prefs = prefs.get('application_preferences') or {}
     return {
@@ -634,9 +520,6 @@ def profile_prerank_inputs(profile: UserProfile) -> dict:
 
 
 def current_profile_set_hash(session) -> str | None:
-    """Digest of everything a queued posting's pre-rank depends on: all current profile
-    embeddings, the profiles' title-role and gate/rule-out inputs, and the rule-out
-    constants. None when no profile is embedded."""
     rows = session.execute(
         select(SemanticSearchDocument.entity_id, SemanticSearchDocument.content_hash)
         .where(

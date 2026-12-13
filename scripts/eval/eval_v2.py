@@ -58,7 +58,6 @@ def _private_path(path: Path, root: Path = ROOT) -> Path:
 
 
 def extract_docx_text(docx_path: Path, language: str | None = None) -> str:
-    """Extract clean readable text from a DOCX CV using import_docx, with XML paragraph fallback."""
     raw = docx_path.read_bytes()
     try:
         doc = import_docx(raw, language=language)
@@ -78,7 +77,6 @@ def extract_docx_text(docx_path: Path, language: str | None = None) -> str:
 
 
 def render_pdf_to_pngs(pdf_path: Path, out_dir: Path, prefix: str, *, scale: float = 2.0) -> list[Path]:
-    """Render each page of a PDF to PNG using pypdfium2."""
     import pypdfium2 as pdfium
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -101,12 +99,7 @@ def render_pdf_to_pngs(pdf_path: Path, out_dir: Path, prefix: str, *, scale: flo
     return rendered
 
 
-# ---------------------------------------------------------------------------
-# Hard checks (Part A.2)
-# ---------------------------------------------------------------------------
-
 def evaluate_hard_checks(run_dir: Path) -> dict[str, Any]:
-    """Run automatic pass/fail hard checks on a single generation output directory."""
     telemetry_path = run_dir / 'telemetry.json'
     findings_path = run_dir / 'findings.json'
     if not telemetry_path.is_file() or not findings_path.is_file():
@@ -201,7 +194,6 @@ def evaluate_hard_checks(run_dir: Path) -> dict[str, Any]:
 
 
 def collect_hard_checks(runs_dir: Path, versions: list[str] | None = None) -> dict[str, Any]:
-    """Scan runs_dir/<version>/<case>/<n> and return structured hard-check results."""
     rows: list[dict[str, Any]] = []
     version_dirs = sorted(
         p for p in runs_dir.iterdir()
@@ -268,10 +260,6 @@ def format_hard_checks_markdown(report: dict[str, Any]) -> str:
             )
     return '\n'.join(lines) + '\n'
 
-
-# ---------------------------------------------------------------------------
-# Judge prompt writers (Part A.3)
-# ---------------------------------------------------------------------------
 
 PAIRWISE_RUBRIC_MD = """# Blind Pairwise Evaluation: Application Documents (v2)
 
@@ -433,10 +421,6 @@ Write your answer to the file named in your task as JSON:
 """
 
 
-# ---------------------------------------------------------------------------
-# Package builders (Part A.3)
-# ---------------------------------------------------------------------------
-
 def _materialize_side(
     spec: dict[str, Any], side: str, pair_dir: Path, *, render_scale: float = 2.0,
 ) -> dict[str, Any]:
@@ -477,7 +461,6 @@ def build_pairwise_package(
     root: Path = ROOT,
     render_scale: float = 2.0,
 ) -> dict[str, Any]:
-    """Build a blind A/B pairwise judging package with randomized order and a private key file."""
     out_dir.mkdir(parents=True, exist_ok=True)
     pairs_root = out_dir / 'pairs'
     if pairs_root.exists():
@@ -603,7 +586,6 @@ def build_calibration_package(
     profile_path: Path,
     root: Path = ROOT,
 ) -> dict[str, Any]:
-    """Build a calibration package of the user's own hand-tailored documents for the old JUDGE.md rubric."""
     out_dir.mkdir(parents=True, exist_ok=True)
     cases_root = out_dir / 'cases'
     if cases_root.exists():
@@ -673,10 +655,6 @@ def build_calibration_package(
     }
 
 
-# ---------------------------------------------------------------------------
-# Aggregation & acceptance rule (Part A.4)
-# ---------------------------------------------------------------------------
-
 def _tally(outcomes: list[str]) -> dict[str, Any]:
     total = len(outcomes)
     wins = sum(1 for x in outcomes if x == 'win')
@@ -704,7 +682,6 @@ def aggregate_judgements(
     min_vs_previous: float = 0.60,
     min_vs_user: float = 0.50,
 ) -> dict[str, Any]:
-    """Unblind pairwise judge answers, compute win/tie/loss rates, and evaluate adoption criteria."""
     primary = primary_label or key_payload.get('new_version') or 'new'
     key_pairs: dict[str, dict[str, Any]] = key_payload['pairs']
 
@@ -752,7 +729,6 @@ def aggregate_judgements(
                         'judge': judge,
                     })
 
-    # Pair-level majority of judges prefer-or-tie primary
     majority_by_comp: dict[str, dict[str, Any]] = {}
     for comp in sorted({m['comparison'] for m in key_pairs.values()}):
         comp_pair_ids = [pid for pid, m in key_pairs.items() if m['comparison'] == comp]
@@ -893,10 +869,6 @@ def format_aggregation_markdown(report: dict[str, Any]) -> str:
     return '\n'.join(lines) + '\n'
 
 
-# ---------------------------------------------------------------------------
-# Batch generation runner (Part A.5)
-# ---------------------------------------------------------------------------
-
 def run_generations(args: argparse.Namespace) -> int:
     cases_dir = _private_path(args.cases_dir)
     profile_path = _private_path(args.profile)
@@ -977,10 +949,6 @@ def run_generations(args: argparse.Namespace) -> int:
     }), flush=True)
     return 0 if failed == 0 else 1
 
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)

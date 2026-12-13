@@ -80,8 +80,6 @@ try {
   assert.equal(remainingLabel({ done: 0, queued: 5, retrying: 0, last_hour: 0 }), 'starting…')
   assert.equal(remainingLabel({ done: 5, queued: 10, retrying: 0, last_hour: 60 }), 'about 10 min left')
   assert.equal(remainingLabel({ done: 5, queued: 0, retrying: 0, skipped: 9999, last_hour: 60 }), null)
-  // A queue larger than the freshness window at the current pace: the time left covers only
-  // the postings it will reach, and the rest is shown as likely ageing out.
   assert.equal(remainingLabel({ done: 5, queued: 100_000, retrying: 0, last_hour: 60, last_day: 1400, out_of_reach: 80_400 }),
     'about 14 days left')
   const backlog = renderToStaticMarkup(React.createElement(AnalysisProgressView, { data: {
@@ -228,7 +226,6 @@ try {
   assert.match(breakdown, /aria-label="Nice-to-haves"[\s\S]*SAP S\/4HANA/)
   assert.match(breakdown, /Deutsch C1/)
   assert.match(breakdown, /Verify language proficiency/)
-  // The checklist already lists unmet must-haves, so the separate gap list is not repeated.
   assert.doesNotMatch(breakdown, /Qualification gaps to check/)
   assert.doesNotMatch(breakdown, /AI assessed|Local estimate/)
   console.log('Local match display assertions passed')
@@ -245,13 +242,11 @@ try {
         locked: { company: 'Other AG', title: 'Analyst', location: '', start: '2025-05', end: null, current: true } },
     ] }],
   } }))
-  // Role first with the location, then the employer with MM/YYYY dates.
   assert.match(cv, /doc-cv-entry-primary">Product Manager<\/span><span class="doc-cv-entry-location">Heidelberg/)
   assert.match(cv, /doc-cv-entry-secondary">Example GmbH<\/span><span class="doc-cv-entry-dates">07\/2023 – 04\/2025/)
   assert.match(cv, /doc-cv-entry-dates">05\/2025 – present/)
   console.log('CV entry header assertions passed')
 
-  // The theme helper reads the stored preference while rendering.
   globalThis.window ??= { localStorage: { getItem: () => null, setItem() {} } }
   const { default: SettingsPage } = await server.ssrLoadModule('/src/SettingsPage.tsx')
   const settings = renderToStaticMarkup(React.createElement(SettingsPage))
@@ -265,7 +260,6 @@ try {
   assert.doesNotMatch(settings, /Manage profiles|Companies &amp; jobs|Open Auto-apply/)
   assert.doesNotMatch(settings, /class="eyebrow"/)
 
-  // Before the first progress response the card keeps its loading frame instead of vanishing.
   const { default: AnalysisProgressCard } = await server.ssrLoadModule('/src/AnalysisProgress.tsx')
   const pendingTile = renderToStaticMarkup(React.createElement(AnalysisProgressCard, { base: '', profileIds: [1] }))
   assert.match(pendingTile, /id="matching-status-heading">Matching</)

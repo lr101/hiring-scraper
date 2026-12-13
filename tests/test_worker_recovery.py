@@ -1,4 +1,3 @@
-"""Database contention must back off a worker cycle without killing the service."""
 import unittest
 from unittest.mock import patch
 
@@ -59,7 +58,7 @@ class WorkerRecoveryTests(unittest.TestCase):
 
 
 class DiscoverySaveRetryTests(unittest.TestCase):
-    def test_a_retry_after_the_save_committed_keeps_the_saved_job_count(self):
+    def test_interruptions_before_and_after_save_reuse_crawl_and_committed_count(self):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
 
@@ -67,15 +66,17 @@ class DiscoverySaveRetryTests(unittest.TestCase):
         session.__enter__.return_value.get.side_effect = lambda model, _id: (
             SimpleNamespace(name='Acme', website_url='https://acme.example/', category=None, latitude=None,
                             longitude=None, source_id='1') if model is discovery_worker.Company else None)
-        # Finishing the campaign task fails once after the result was saved.
-        finish = MagicMock(side_effect=[ProfileIndexChanged('inventory changed'), None])
+        saves = [ProfileIndexChanged('inventory changed'), 7]
+        finish = MagicMock(side_effect=[ProfileIndexChanged('campaign changed'), None])
         with patch.object(discovery_worker, 'SessionLocal', MagicMock(return_value=session)), \
                 patch.object(discovery_worker, '_campaign_attempt_is_live', return_value=True), \
-                patch.object(discovery_worker, 'discover', return_value={'status': 'jobs_extracted', 'pages': []}), \
-                patch.object(discovery_worker, '_persist_discovery', return_value=7) as persist, \
+                patch.object(discovery_worker, 'discover', return_value={'status': 'jobs_extracted', 'pages': []}) as crawl, \
+                patch.object(discovery_worker, '_persist_discovery', side_effect=saves) as persist, \
                 patch.object(discovery_worker, '_finish_campaign_company', finish), \
                 patch('hiring_scraper.app.database.time.sleep'), \
                 self.assertLogs(level='WARNING'):
             self.assertTrue(discovery_worker._process_claimed_company((1, 2, 3, 4)))
-        self.assertEqual(persist.call_count, 1, 'the committed save is not repeated')
+        crawl.assert_called_once()
+        self.assertEqual(persist.call_count, 2)
+        self.assertEqual(persist.call_args_list[0], persist.call_args_list[1])
         self.assertEqual([call.kwargs['jobs_found'] for call in finish.call_args_list], [7, 7])

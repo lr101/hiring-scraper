@@ -1,14 +1,3 @@
-"""Auto-apply v1 tests, organised around the hard rules in docs/auto-apply.md.
-
-* Never send the same application twice (receipt before DATA; survives profile deletion).
-* Never apply where the applicant is already active (sheet, Journey, active company block);
-  the score band is [min_score, manual_score).
-* Nothing reaches an employer unless enabled, mode=live and RADIUS_AUTO_APPLY_LIVE=1.
-* Sheet notes are never stored or returned.
-* Website automation requires a separate opt-in and shares the email daily budget.
-
-All companies, people and addresses are invented.
-"""
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
@@ -122,8 +111,6 @@ def _job(description: str, *, url: str = 'https://kestrel-werke.de/jobs/1', meta
 
 
 class FakeSmtp:
-    """An SMTP server double. ``fail`` maps a step to an exception; ``hooks`` run before a step."""
-
     def __init__(self, *, fail: dict[str, BaseException] | None = None, hooks: dict[str, Any] | None = None,
                  data_reply: tuple[int, bytes] = (250, b'ok')):
         self.fail = fail or {}
@@ -167,8 +154,6 @@ class FakeSmtp:
     def close(self):
         self.calls.append('close')
 
-
-# --- Pure rules -----------------------------------------------------------------------------
 
 class SheetParsingTests(unittest.TestCase):
     def test_sheet_url_must_be_a_public_google_sheet(self):
@@ -236,16 +221,15 @@ class ChannelTests(unittest.TestCase):
             'Keine Bewerbungen an presse@kestrel-werke.de.',
             'No envíes tu candidatura a rrhh@kestrel-werke.es.',
             'Applications to jobs@kestrel-werke.de are not accepted.',
-            'Send your application to jobs@kestrel-werke.de.Send your CV as a PDF.',  # glued: ambiguous
-            'Send your application to jobs@kestrel-werke.de.Info below.',  # glued onto a real TLD
+            'Send your application to jobs@kestrel-werke.de.Send your CV as a PDF.',
+            'Send your application to jobs@kestrel-werke.de.Info below.',
             'Send your application to müller@kestrel-werke.de.',
-            'Send your application to jobs@co.uk',  # no registrable domain
+            'Send your application to jobs@co.uk',
             'Send your application to noreply@kestrel-werke.de.',
             'Send your application to jobs@example.com.',
         ):
             with self.subTest(description=description):
                 self.assertEqual(self._email(description), [])
-        # Structured metadata alone is not evidence.
         self.assertEqual(self._email('Apply online.', meta={'application_email': 'jobs@kestrel-werke.de'}), [])
 
     def test_resolve_channel(self):
@@ -441,7 +425,6 @@ class ChannelTests(unittest.TestCase):
         self.assertNotIn('Please find my CV and cover letter attached.', body)
         self.assertTrue(body.endswith('Kind regards,\nAda Müller\n'))
 
-        # Without email_body, fallback is concise, cleans (m/w/d) and (Junior) in prose, and keeps them in subject.
         fallback_letter = {**_letter_doc('de'), 'paragraphs': [{'id': 'p1', 'text': 'Firma XYZ baut seit zehn Jahren Shops.'}]}
         de_subject, de_body = auto_apply.compose_application_email_content(
             job_title='(Junior) Projektmanagerin (m/w/d)', language='de', letter_body=fallback_letter,
@@ -464,7 +447,6 @@ class ChannelTests(unittest.TestCase):
         self.assertIn('attached my CV and cover letter', en_fallback_body)
         self.assertTrue(en_fallback_body.endswith('Kind regards,\nAda Müller\n'))
 
-        # Long titles truncate without dropping reference number or applicant name.
         long_subject, _ = auto_apply.compose_application_email_content(
             job_title='Senior ' + ('Platform ' * 30) + 'Engineer', language='en',
             letter_body=_letter_doc('en'), applicant_name='Ada Müller',
@@ -509,8 +491,6 @@ class PreparationRenderRetryTests(unittest.TestCase):
                                       body=body, origin='ai', stale_inputs=False, input_digest='current')
             for kind, body in (('cv', _cv_doc()), ('letter', _letter_doc()))
         }
-        # Replace database reads only; exercise render keys, queue transitions,
-        # verification and the auto-apply state machine together.
         self.stored = {}
         self.session = Mock()
         self.session.get.side_effect = lambda model, key, **_kw: self.stored.get((model, key))
@@ -539,7 +519,6 @@ class PreparationRenderRetryTests(unittest.TestCase):
         self.assertEqual((self.row.state, self.row.attempts, self.task.state), ('preparing', 1, 'queued'))
         self.assertIsNotNone(self.row.next_attempt_at)
         self.assertGreater(self.row.next_attempt_at, utcnow())
-        # Polling the queued render must not consume another attempt.
         auto_apply.advance_documents(self.session, self.profile, self.job, self.row)
         self.assertEqual(self.row.attempts, 1)
         self._cache_pdf('cv')
@@ -651,14 +630,12 @@ class ApplicationQualityGateTests(unittest.TestCase):
     def test_high_severity_findings_and_strict_pdf_checks_route_to_needs_manual(self):
         from hiring_scraper.app import application_pdf
 
-        # High-severity grounding finding blocks auto-send.
         self.docs['letter'].findings = [{'id': 'f1', 'severity': 'high', 'code': 'unsupported_term', 'message': 'Unverified'}]
         self.assertIsNone(auto_apply.verified_documents(self.session, self.profile, self.job))
         self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, self.row))
         self.assertEqual(self.row.state, 'needs_manual')
         self.assertIn('high-severity', self.row.reason or '')
 
-        # Exceeding CV page limit (>2 pages) blocks auto-send.
         self.docs['letter'].findings = []
         self.row.state, self.row.reason = 'preparing', None
         self._cache_pdf('cv', pages=3, extra_checks=[{'code': 'page_count', 'status': 'warning', 'detail': '3 page(s); limit 2.'}])
@@ -667,7 +644,6 @@ class ApplicationQualityGateTests(unittest.TestCase):
         self.assertEqual(self.row.state, 'needs_manual')
         self.assertIn('3 pages (limit 2)', self.row.reason or '')
 
-        # Orphan entry break blocks auto-send.
         self.row.state, self.row.reason = 'preparing', None
         self._cache_pdf('cv', pages=2, extra_checks=[{'code': 'entry_pagination', 'status': 'failed', 'detail': '1 entry split.'}])
         self.assertIsNone(auto_apply.verified_documents(self.session, self.profile, self.job))
@@ -675,7 +651,6 @@ class ApplicationQualityGateTests(unittest.TestCase):
         self.assertEqual(self.row.state, 'needs_manual')
         self.assertIn('entry_pagination', self.row.reason or '')
 
-        # Heuristic pdfium_word_boundaries remains advisory so valid Chromium PDFs still pass.
         advisory_checks = [
             *[{'code': code, 'status': 'passed'} for code in (
                 'text_extractable', 'glyphs', 'special_characters', 'name_present', 'contacts_present',
@@ -726,7 +701,6 @@ class ApplicationQualityGateTests(unittest.TestCase):
         )
         self.assertIn('Ada Example', msg['From'])
         self.assertIn(APPLY_FROM, msg['From'])
-        # Non-code words after Kennziffer are never misread as reference numbers.
         self.assertIsNone(auto_apply._extract_posting_reference('Bitte unter Angabe der Kennziffer bewerben.'))
 
     def test_form_context_includes_job_description_tailored_cv_and_clean_letter_body(self):
@@ -835,13 +809,11 @@ class ApplicationQualityGateTests(unittest.TestCase):
         self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, live_row))
         self.assertEqual(live_row.state, 'awaiting_approval')
 
-        # User-edited document is allowed into awaiting_approval when require_approval is on...
         self.docs['letter'].origin = 'user'
         live_row2 = AutoApplication(state='preparing', channel='email', mode='live', attempts=0, log=[])
         self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, live_row2))
         self.assertEqual(live_row2.state, 'awaiting_approval')
 
-        # ...but unattended mode (require_approval=False) still routes user edits to needs_manual.
         settings.require_approval = False
         live_row3 = AutoApplication(state='preparing', channel='email', mode='live', attempts=0, log=[])
         self.assertIsNone(auto_apply.advance_documents(self.session, self.profile, self.job, live_row3))
@@ -895,7 +867,7 @@ class ApplicationQualityGateTests(unittest.TestCase):
             self.assertTrue(lane.maybe_start())
             self.assertTrue(started.wait(2.0))
             self.assertTrue(lane.is_running())
-            self.assertFalse(lane.maybe_start())  # bounded to one concurrent send
+            self.assertFalse(lane.maybe_start())
             release.set()
             lane.join(timeout=2.0)
         self.assertFalse(lane.is_running())
@@ -925,7 +897,6 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
         other_job = Job(id=50, title='Backend Engineer')
 
-        # Applied 14d 23h 59m ago: still blocked.
         waiting_recent = JobApplication(
             profile_id=1, job_id=50, status='waiting_for_reply',
             created_at=now - timedelta(days=14, hours=23, minutes=59),
@@ -939,7 +910,6 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         self.assertEqual(formatted['days_remaining'], 1)
         self.assertIn('15-day company limit', formatted['message'])
 
-        # Applied exactly 15 days ago: allowed for a different job at the same company.
         waiting_old = JobApplication(
             profile_id=1, job_id=50, status='waiting_for_reply',
             created_at=now - timedelta(days=15),
@@ -948,7 +918,6 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         )
         self.assertIsNone(auto_apply._journey_app_company_block(waiting_old, None, now))
 
-        # Rejected 2 days ago (applied 5 days ago): still blocked under company_cooldown.
         rejected_recent = JobApplication(
             profile_id=1, job_id=50, status='rejected',
             created_at=now - timedelta(days=5),
@@ -960,10 +929,8 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         self.assertEqual(block_rej.reason, 'company_cooldown')
         self.assertEqual(auto_apply._format_company_block(block_rej, 'Orbit Werke', now)['days_remaining'], 10)
 
-        # Rejected 2 days ago, but originally applied 15 days ago (momentum event): allowed.
         self.assertIsNone(auto_apply._journey_app_company_block(rejected_recent, now - timedelta(days=15), now))
 
-        # Closed without applying never blocks; closed after applying blocks for 15 days.
         closed_unapplied = JobApplication(
             profile_id=1, job_id=50, status='closed', previous_status='open',
             created_at=now - timedelta(days=2), updated_at=now - timedelta(days=2), job=other_job,
@@ -978,14 +945,12 @@ class CompanyCooldownUnitTests(unittest.TestCase):
             'company_cooldown',
         )
 
-        # Active interview/accepted always blocks even after 30 days.
         interview_old = JobApplication(
             profile_id=1, job_id=50, status='interview',
             created_at=now - timedelta(days=30), updated_at=now - timedelta(days=30), job=other_job,
         )
         self.assertEqual(auto_apply._journey_app_company_block(interview_old, None, now).reason, 'company_active_radius')
 
-        # Open draft blocks auto-apply (include_drafts=True) but not interactive apply (include_drafts=False).
         draft_app = JobApplication(
             profile_id=1, job_id=50, status='open',
             created_at=now - timedelta(days=1), updated_at=now - timedelta(days=1), job=other_job,
@@ -1000,7 +965,6 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
         today = now.date()
 
-        # Sheet applied: 14 days ago blocked, 15 days ago allowed.
         sheet_recent = ExternalApplication(
             row_key='s1', title='Ops', company='Orbit Werke', company_keys=['orbit werke'],
             status='applied', event_date=today - timedelta(days=14), first_seen_at=now,
@@ -1012,7 +976,6 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         )
         self.assertIsNone(auto_apply._sheet_row_company_block(sheet_old, now))
 
-        # Sheet rejected: with date < 15d blocked, >= 15d allowed, without date allowed.
         sheet_rej_recent = ExternalApplication(
             row_key='s3', title='Ops', company='Orbit Werke', company_keys=['orbit werke'],
             status='rejected', event_date=today - timedelta(days=6), first_seen_at=now,
@@ -1029,7 +992,6 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         )
         self.assertIsNone(auto_apply._sheet_row_company_block(sheet_rej_nodate, now))
 
-        # Ledger sent: 14d blocked under company_cooldown, 15d allowed; uncertain always blocked.
         sent_recent = AutoApplication(
             profile_id=1, job_id=60, vacancy_key='job:60', company_keys=['orbit werke'],
             channel='email', target='jobs@orbit-werke.de', mode='live', state='sent',
@@ -1049,7 +1011,6 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         )
         self.assertEqual(auto_apply._ledger_row_company_block(uncertain, 'live', now).reason, 'company_active_ledger')
 
-        # Stronger block picks active engagement over timed cooldown, and later unlock date over earlier.
         early = auto_apply._CompanyBlock('company_cooldown', 'journey', allow_after=now + timedelta(days=3))
         late = auto_apply._CompanyBlock('company_cooldown', 'sheet', allow_after=now + timedelta(days=12))
         active = auto_apply._CompanyBlock('company_active_radius', 'journey', allow_after=None)
@@ -1085,19 +1046,15 @@ class CompanyCooldownUnitTests(unittest.TestCase):
             self.assertEqual(payload['company_limit'], fake_limit)
 
     def test_fallback_application_email_selection_and_guards(self):
-        # Single contact email in description is used when web form fails.
         contact_job = _job('Fragen zur Stelle? Kontakt: m.wagner@orbit-werke.de')
         self.assertEqual(auto_apply.fallback_application_email(contact_job), 'm.wagner@orbit-werke.de')
 
-        # Prefers a recruiting mailbox when multiple addresses appear in the posting.
         multi_job = _job('Presse: presse@orbit-werke.de. Karriere: karriere@orbit-werke.de.')
         self.assertEqual(auto_apply.fallback_application_email(multi_job), 'karriere@orbit-werke.de')
 
-        # Never guesses between two unrelated non-recruiting mailboxes.
         ambig_job = _job('Kontakt A: alice@orbit-werke.de. Kontakt B: bob@orbit-werke.de.')
         self.assertIsNone(auto_apply.fallback_application_email(ambig_job))
 
-        # Uses email discovered by the browser on the employer's page (e.g. mailto or needs_user).
         no_desc_email = _job('Bitte nutzen Sie unser Karriereportal.')
         self.assertEqual(
             auto_apply.fallback_application_email(
@@ -1107,11 +1064,9 @@ class CompanyCooldownUnitTests(unittest.TestCase):
             'bewerbung@orbit-werke.de',
         )
 
-        # Respects explicit prohibition of email applications in the posting.
         forbidden = _job('Bitte senden Sie keine Bewerbungen per E-Mail. Kontakt: hr@orbit-werke.de')
         self.assertIsNone(auto_apply.fallback_application_email(forbidden))
 
-        # Never emails the applicant's own address or ignored privacy/noreply mailboxes.
         own_job = _job('Kontakt: ada@fictional-mailbox.invalid')
         self.assertIsNone(auto_apply.fallback_application_email(
             own_job, own=frozenset({'ada@fictional-mailbox.invalid'}),
@@ -1119,8 +1074,6 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         privacy_job = _job('Datenschutz: datenschutz@orbit-werke.de, noreply@orbit-werke.de')
         self.assertIsNone(auto_apply.fallback_application_email(privacy_job))
 
-
-# --- PostgreSQL ---------------------------------------------------------------------------------
 
 class AutoApplyPostgresTestCase(unittest.TestCase):
     def setUp(self):
@@ -1220,7 +1173,6 @@ class AutoApplyPostgresTestCase(unittest.TestCase):
         auto_apply.advance_preparing_once(session_factory=self.factory)
 
     def _ready_live_row(self, slug: str = 'kestrel', email_to: str = 'jobs@kestrel-werke.de') -> tuple[int, int]:
-        """A live email row in ``ready`` with verified documents."""
         job_id = self._add_job(slug, email_to=email_to)
         self._add_ready_docs(job_id)
         self._settings(enabled=True, mode='live')
@@ -1304,23 +1256,19 @@ class EligibilityTests(AutoApplyPostgresTestCase):
             session.add(app)
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(target).reason, 'company_active_radius')
-            # Rejecting the same day still keeps the 15-day company cooldown active.
             with self.factory.begin() as session:
                 row = session.scalar(select(JobApplication).where(JobApplication.job_id == other))
                 row.status = 'rejected'
             self.assertEqual(self._check(target).reason, 'company_cooldown')
-            # After 15 days, applying to a different role at the same company is allowed again.
             with self.factory.begin() as session:
                 row = session.scalar(select(JobApplication).where(JobApplication.job_id == other))
                 row.created_at = utcnow() - timedelta(days=15)
                 row.updated_at = utcnow() - timedelta(days=15)
             self.assertTrue(self._check(target).eligible)
-            # Even while still waiting_for_reply (no reply received), 15 days unlocks a different role.
             with self.factory.begin() as session:
                 row = session.scalar(select(JobApplication).where(JobApplication.job_id == other))
                 row.status = 'waiting_for_reply'
             self.assertTrue(self._check(target).eligible)
-            # Active interview still blocks regardless of age.
             with self.factory.begin() as session:
                 row = session.scalar(select(JobApplication).where(JobApplication.job_id == other))
                 row.status = 'interview'
@@ -1353,7 +1301,6 @@ class EligibilityTests(AutoApplyPostgresTestCase):
                 ledger_row = session.scalar(select(AutoApplication).where(AutoApplication.job_id == other))
                 ledger_row.state = 'uncertain'
             self.assertEqual(self._check(target).reason, 'company_active_ledger')
-            # Durable send receipt within 15 days also blocks even after ledger cleanup.
             with self.factory.begin() as session:
                 session.execute(AutoApplication.__table__.delete())
                 session.add(AutoApplySendReceipt(job_id=other, created_at=utcnow() - timedelta(days=7)))
@@ -1363,8 +1310,6 @@ class EligibilityTests(AutoApplyPostgresTestCase):
                 receipt.created_at = utcnow() - timedelta(days=15)
             self.assertTrue(self._check(target).eligible)
 
-            # Interactive company_application_limit: same job always blocked; current 'open' allowed;
-            # different job blocked within 15 days and allowed 15 days later.
             with self.factory.begin() as session:
                 session.add(JobApplication(profile_id=self.profile_id, job_id=target, status='open', auto_created=False))
                 self.assertIsNone(auto_apply.company_application_limit(session, self.profile_id, auto_apply._load_job(session, target)))
@@ -1401,7 +1346,7 @@ class EligibilityTests(AutoApplyPostgresTestCase):
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(job_id).reason, 'daily_limit_reached')
             self.assertTrue(self._check(job_id, mode='dry_run').eligible)
-            self._settings(daily_limit=5, sheet_url=SHEET_URL)  # configured but never imported
+            self._settings(daily_limit=5, sheet_url=SHEET_URL)
             self.assertEqual(self._check(job_id).reason, 'sheet_stale')
             imported_at = utcnow()
             self._settings(sheet_imported_url=SHEET_URL, sheet_last_import_at=imported_at, sheet_last_attempt_at=imported_at)
@@ -1459,7 +1404,6 @@ class EligibilityTests(AutoApplyPostgresTestCase):
                 session.get(Job, other_role).is_active = True
             self.assertTrue(self._check(other_role, mode='dry_run').eligible)
             self.assertTrue(self._check(other_role, mode='live').eligible)
-            # Rearming (confirm_not_sent=True) still allows re-planning.
             with self.factory.begin() as session:
                 db_row = session.get(AutoApplication, row.id)
                 db_row.state, db_row.reason, db_row.send_attempted = 'skipped', 'rearmed', False
@@ -1529,14 +1473,12 @@ class EligibilityTests(AutoApplyPostgresTestCase):
             session.add(JobApplication(profile_id=self.profile_id, job_id=tracked_a, status='rejected', auto_created=False))
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(tracked_b, mode='live').reason, 'already_tracked')
-            # Different role at the same company is blocked during the 15-day cooldown...
             self.assertEqual(self._check(tracked_other, mode='live').reason, 'company_cooldown')
         with self.factory.begin() as session:
             row = session.scalar(select(JobApplication).where(JobApplication.job_id == tracked_a))
             row.created_at = utcnow() - timedelta(days=15)
             row.updated_at = utcnow() - timedelta(days=15)
         with patch.dict(os.environ, LIVE_ENV):
-            # ...and allowed 15 days later, while the same role stays permanently blocked.
             self.assertEqual(self._check(tracked_b, mode='live').reason, 'already_tracked')
             self.assertTrue(self._check(tracked_other, mode='live').eligible)
 
@@ -1564,7 +1506,6 @@ class PreparationTests(AutoApplyPostgresTestCase):
         self._settings(enabled=True)
         old = utcnow() - timedelta(days=1)
         with self.factory.begin() as session:
-            # Five old rows in backoff plus a newer row whose work is due.
             for index, job_id in enumerate(job_ids):
                 session.add(AutoApplication(
                     profile_id=self.profile_id, job_id=job_id, vacancy_key=f'backoff-test:{job_id}',
@@ -1799,7 +1740,7 @@ class EmailSendTests(AutoApplyPostgresTestCase):
             self.assertIsNone(auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp))
             self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 0)
             with self.factory.begin() as session:
-                session.execute(JobApplication.__table__.delete())  # even if Journey forgets it
+                session.execute(JobApplication.__table__.delete())
             self.assertEqual(self._check(job_id).reason, 'already_sent')
         self.assertEqual(smtp.calls, [])
 
@@ -1819,6 +1760,19 @@ class EmailSendTests(AutoApplyPostgresTestCase):
         self.assertEqual([receipt.job_id for receipt in self._receipts()], [job_id])
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(job_id).reason, 'already_sent')
+
+    def test_retry_after_connection_loss_then_replay_delivers_once(self):
+        ledger_id, job_id = self._ready_live_row()
+        interrupted = FakeSmtp(fail={'connect': ConnectionRefusedError()})
+        self.assertEqual(self._send(ledger_id, interrupted), 'ready')
+        with self.factory.begin() as session:
+            session.get(AutoApplication, ledger_id).next_attempt_at = utcnow() - timedelta(seconds=1)
+        delivery, replay = FakeSmtp(), FakeSmtp()
+        self.assertEqual(self._send(ledger_id, delivery), 'sent')
+        self.assertEqual(self._send(ledger_id, replay), 'noop')
+        self.assertEqual((interrupted.calls + delivery.calls + replay.calls).count('data'), 1)
+        self.assertEqual(replay.calls, [])
+        self.assertIn(job_id, [receipt.job_id for receipt in self._receipts()])
 
     def test_failure_before_data_deletes_the_receipt_and_retries_later(self):
         for step, error in (('connect', ConnectionRefusedError()),
@@ -1950,7 +1904,6 @@ class ReminderTests(AutoApplyPostgresTestCase):
         again = FakeSmtp()
         self.assertEqual(self._notify(again), 0)
         self.assertEqual(again.calls, [])
-        # A second ledger row for an already reminded job is skipped, not mailed again.
         job_id = self._row(second).job_id
         with self.factory.begin() as session:
             session.get(AutoApplication, second).state = 'skipped'
@@ -2049,7 +2002,6 @@ class ReminderTests(AutoApplyPostgresTestCase):
         with self.factory() as session:
             self.assertIsNotNone(session.get(AutoApplyNotification, digest['Message-ID']))
             self.assertIsNotNone(session.get(AutoApplyNotifiedJob, high_job))
-        # Second run has nothing new to send.
         again = FakeSmtp()
         with patch.dict(os.environ, self.NOTIFY_ENV):
             self.assertEqual(auto_apply.send_update_digest_once(session_factory=self.factory, smtp_connect=again)['sent'], 0)
@@ -2064,14 +2016,12 @@ class ReminderTests(AutoApplyPostgresTestCase):
             session.add(AutoApplication(profile_id=self.profile_id, job_id=first_job, vacancy_key=f'job:{first_job}',
                                         channel='email', target='jobs@one.de', mode='live', state='sent',
                                         send_attempted=True, sent_at=now, updated_at=now, created_at=now))
-        # Fresh item (< 12h old) waits to accumulate into a batch rather than sending a single email immediately.
         early = FakeSmtp()
         with patch.dict(os.environ, self.NOTIFY_ENV):
             self.assertEqual(auto_apply.send_update_digest_once(
                 session_factory=self.factory, smtp_connect=early, respect_interval=True)['sent'], 0)
         self.assertEqual(early.calls, [])
 
-        # Add a second item and age the oldest pending item past 12 hours -> both go in ONE batch.
         with self.factory.begin() as session:
             first_row = self._rows(first_job)[0]
             row_in_db = session.get(AutoApplication, first_row.id)
@@ -2086,7 +2036,6 @@ class ReminderTests(AutoApplyPostgresTestCase):
         self.assertEqual(res['sent'], 2)
         self.assertEqual(len(batch.messages), 1)
 
-        # New item arriving right after a batch waits for the next 12h window.
         third_job = self._add_job('batch3', company='Three GmbH', score=93)
         too_soon = FakeSmtp()
         with patch.dict(os.environ, self.NOTIFY_ENV):
@@ -2094,7 +2043,6 @@ class ReminderTests(AutoApplyPostgresTestCase):
                 session_factory=self.factory, smtp_connect=too_soon, respect_interval=True)['sent'], 0)
         self.assertEqual(too_soon.calls, [])
 
-        # Once 12h have passed since digest_last_sent_at, the next batch sends.
         with self.factory.begin() as session:
             settings = session.get(AutoApplySettings, 1)
             settings.digest_last_sent_at = now - timedelta(hours=12, minutes=1)
@@ -2221,7 +2169,6 @@ class SheetImportTests(AutoApplyPostgresTestCase):
         self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 1).values()), [newer])
         with self.factory.begin() as session:
             session.get(Job, newer).is_active = False
-        # Even a closed URL match beats an active company/title candidate.
         self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 1).values()), [oldest])
         rows = parse_sheet_csv('Puesto,Empresa\nProduct Owner,Acme\n')
         self.assertEqual(list(auto_apply._match_sheet_rows(self.factory, rows, 1).values()), [pair])
@@ -2271,7 +2218,6 @@ class SheetImportTests(AutoApplyPostgresTestCase):
 
     def test_job_writes_from_an_older_worker_are_reconciled_before_matching(self):
         target = self._add_job('rolling', company='Acme', title='Old Role', url='https://acme.example.org/old')
-        # A worker from the previous release has no Python key-maintenance hook.
         with self.engine.begin() as connection:
             connection.execute(text("UPDATE jobs SET title = 'New Role', url = 'https://acme.example.org/new' "
                                     'WHERE id = :id'), {'id': target})
@@ -2339,7 +2285,7 @@ class SheetImportTests(AutoApplyPostgresTestCase):
         with self.assertRaises(RuntimeError):
             self._import(OSError('network down'))
         with self.assertRaises(RuntimeError):
-            self._import(b'Puesto,Empresa\n')  # an empty sheet after a good import is an error
+            self._import(b'Puesto,Empresa\n')
         with self.factory() as session:
             self.assertEqual(session.scalar(select(func.count()).select_from(ExternalApplication)), 5)
             settings = session.get(AutoApplySettings, 1)
@@ -2491,22 +2437,18 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
                     mode='dry_run', state='dry_run_done', created_at=now, updated_at=now,
                 ))
         client = self._client()
-        # Refused while still in dry_run mode.
         with patch.dict(os.environ, {**LIVE_ENV, **SMTP_ENV}):
             self.assertEqual(client.post('/api/v1/auto-apply/rerun-dry-run').status_code, 409)
             self._settings(enabled=True, mode='live')
             res = client.post('/api/v1/auto-apply/rerun-dry-run')
             self.assertEqual(res.status_code, 200)
             body = res.json()
-            # job_a and job_c are queued; job_b (same company as job_a) is skipped!
             self.assertEqual(body['queued'], 2)
             self.assertEqual(body['skipped'], 1)
             self.assertEqual(body['reasons'].get('company_active_ledger'), 1)
-            # Clicking a second time is idempotent.
             res2 = client.post('/api/v1/auto-apply/rerun-dry-run')
             self.assertEqual(res2.status_code, 200)
             self.assertEqual(res2.json()['queued'], 0)
-        # Dry-run history rows are preserved alongside the new live queued rows.
         self.assertEqual({r.mode for r in self._rows(job_a)}, {'dry_run', 'live'})
         self.assertEqual({r.mode for r in self._rows(job_c)}, {'dry_run', 'live'})
         self.assertEqual({r.mode for r in self._rows(job_b)}, {'dry_run'})
@@ -2673,7 +2615,6 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         ledger_id, _job_id = self._ready_live_row('retro-sent', email_to='hr@retro-werke.de')
         self.assertEqual(self._send(ledger_id, FakeSmtp()), 'sent')
 
-        # Simulate a sent row created before email_snapshot was persisted.
         with self.factory.begin() as session:
             row = session.get(AutoApplication, ledger_id)
             docs = dict(row.documents or {})
@@ -2739,13 +2680,11 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         (row,) = self._rows(job_id)
         self.assertEqual(row.state, 'awaiting_approval')
 
-        # Disabling require_approval never silently sends an already-waiting row.
         self._settings(require_approval=False)
         with patch.dict(os.environ, LIVE_ENV):
             self.assertIsNone(auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=FakeSmtp()))
         self.assertEqual(self._row(row.id).state, 'awaiting_approval')
 
-        # Explicit approval is idempotent and moves the row to ready without sending directly.
         client = self._client()
         with patch.dict(os.environ, LIVE_ENV):
             first = client.post(f'/api/v1/auto-apply/applications/{row.id}/approve')
@@ -2753,7 +2692,6 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         self.assertEqual((first.status_code, second.status_code), (200, 200))
         self.assertEqual(self._row(row.id).state, 'ready')
 
-        # A document edit after approval invalidates approval back to awaiting_approval instead of sending.
         with self.factory.begin() as session:
             digest = auto_apply._documents_fresh_digest(session, self.profile_id, job_id, 'de')
             body = {**_letter_doc('de'), 'signature': 'Ada Edited'}
@@ -2770,7 +2708,6 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
             self.assertEqual(self._send(row.id, FakeSmtp()), 'awaiting_approval')
         self.assertEqual(self._row(row.id).state, 'awaiting_approval')
 
-        # Re-approving the user-edited document pins v2 and allows sending.
         with patch.dict(os.environ, LIVE_ENV):
             reapproved = client.post(f'/api/v1/auto-apply/applications/{row.id}/approve')
             self.assertEqual(reapproved.status_code, 200)
@@ -2797,12 +2734,10 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         status = client.get('/api/v1/auto-apply').json()
         self.assertTrue(status['circuit_breaker']['paused'])
 
-        # Resume clears the pause.
         resumed = client.post('/api/v1/auto-apply/resume')
         self.assertEqual(resumed.status_code, 200)
         self.assertFalse(resumed.json()['circuit_breaker']['paused'])
 
-        # Scorecard returns structured aggregates without leaking secrets.
         scorecard = client.get('/api/v1/auto-apply/scorecard', params={'days': 30})
         self.assertEqual(scorecard.status_code, 200)
         data = scorecard.json()
