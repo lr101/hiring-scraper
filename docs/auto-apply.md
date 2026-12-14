@@ -27,6 +27,10 @@ Auto-apply starts disabled and in dry run. Configure it under **Auto-apply**. [I
    `needs_manual` / `form_ready` ("Open to complete") plus an optional reminder. With it, live mode
    uses a worker-owned Chromium session to complete and submit the application. Interactive Apply
    Prep on a job page keeps its review-only guards.
+6. **Live sending only runs between 07:00 and 22:00.** Live auto-apply emails and automated website
+   submissions are blocked outside `07:00–22:00` in `RADIUS_AUTO_APPLY_TIMEZONE` (falling back to
+   `TZ`, then `Europe/Berlin`). Planning, document preparation, approvals, dry runs, inbox polling,
+   and sheet imports continue outside the window; ready live applications wait until `07:00`.
 
 ### Eligibility
 
@@ -189,6 +193,7 @@ last attempt, or is older than max(2 × interval, 6 h).
 | Variable | Purpose |
 |---|---|
 | `RADIUS_AUTO_APPLY_LIVE=1` | Server gate for live email and website submission. |
+| `RADIUS_AUTO_APPLY_TIMEZONE` | IANA timezone for the `07:00–22:00` live sending window (defaults to `TZ`, then `Europe/Berlin`). |
 | `RADIUS_AUTO_APPLY_ACCOUNTS_DIR` | Private persistent account-password directory for website automation. |
 | `RADIUS_APPLY_SMTP_HOST`, `_PORT` (587), `_USER`, `_PASSWORD` or `_PASSWORD_FILE` | SMTP mailbox. |
 | `RADIUS_APPLY_FROM` | Sender address. |

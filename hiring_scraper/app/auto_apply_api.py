@@ -67,6 +67,7 @@ def _status_payload(session: Session) -> dict[str, Any]:
     return {
         'settings': auto_apply.settings_json(settings),
         'live_allowed': auto_apply.live_mode_allowed(),
+        'send_window': auto_apply.send_window_status_json(),
         'circuit_breaker': auto_apply.circuit_breaker_status_json(settings),
         'smtp': auto_apply.smtp_status(),
         'sent_copy': auto_apply.sent_copy_status(),

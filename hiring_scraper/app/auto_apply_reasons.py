@@ -39,6 +39,10 @@ REASON_COPY: dict[str, tuple[str, str]] = {
         'Paused by safety breaker',
         'Resume sending after reviewing recent bounces or uncertain submissions.',
     ),
+    'outside_send_window': (
+        'Waiting for sending hours',
+        'Live sending pauses overnight and resumes during the 07:00–22:00 window.',
+    ),
     'company_cooldown': (
         'Company cooldown active',
         'Recently applied to this company — another role unlocks after 15 days.',

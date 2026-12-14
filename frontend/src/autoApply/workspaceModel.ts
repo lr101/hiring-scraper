@@ -298,6 +298,7 @@ const FALLBACK_REASON_TITLES: Record<string, string> = {
   company_active_radius: 'Active in Journey',
   company_active_sheet: 'Active in tracking sheet',
   company_active_ledger: 'Another role in progress',
+  outside_send_window: 'Waiting for sending hours (07:00–22:00)',
 }
 
 export function getItemIssue(item: AutoApplicationItem): AutoApplicationIssue {

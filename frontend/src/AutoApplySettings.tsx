@@ -39,6 +39,14 @@ type CircuitBreakerStatus = {
   threshold: number
 }
 
+type SendWindowStatus = {
+  start_hour: number
+  end_hour: number
+  timezone: string
+  open: boolean
+  next_open_at: string | null
+}
+
 type ScorecardData = {
   window_days: number
   totals: Record<string, number>
@@ -54,6 +62,7 @@ type ScorecardData = {
 
 type AutoApplyLiveStatus = {
   live_allowed: boolean
+  send_window?: SendWindowStatus
   circuit_breaker?: CircuitBreakerStatus
   smtp: { configured: boolean }
   sent_copy?: {
@@ -88,9 +97,14 @@ function formatDate(iso: string | null): string {
   return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
+function formatHour(hour: number): string {
+  return `${String(hour).padStart(2, '0')}:00`
+}
+
 function extractLiveStatus(data: AutoApplyStatusResponse): AutoApplyLiveStatus {
   return {
     live_allowed: data.live_allowed ?? false,
+    send_window: data.send_window,
     circuit_breaker: data.circuit_breaker,
     smtp: data.smtp,
     sent_copy: data.sent_copy,
@@ -409,6 +423,7 @@ export default function AutoApplySettings() {
   const settings = savedSettings
   const { smtp, sent_copy: sentCopy, notify, inbox, sheet, counts } = liveStatus
   const liveAllowed = liveStatus.live_allowed
+  const sendWindow = liveStatus.send_window
   const breaker = liveStatus.circuit_breaker
   const notifyConfigured = Boolean(notify?.configured)
   const thresholdsDirty =
@@ -472,6 +487,23 @@ export default function AutoApplySettings() {
               <span className="aa-cap-fill" style={{ width: `${capPct}%` }} />
             </span>
           </span>
+          {sendWindow && (
+            <>
+              <span className="aa-dot" aria-hidden="true">·</span>
+              <span
+                className="aa-send-window"
+                title={
+                  sendWindow.open
+                    ? `Send hours: ${formatHour(sendWindow.start_hour)}–${formatHour(sendWindow.end_hour)} (${sendWindow.timezone})`
+                    : `Send hours: ${formatHour(sendWindow.start_hour)}–${formatHour(sendWindow.end_hour)} (${sendWindow.timezone}) · Resumes ${formatDate(sendWindow.next_open_at)}`
+                }
+              >
+                {sendWindow.open
+                  ? `${formatHour(sendWindow.start_hour)}–${formatHour(sendWindow.end_hour)}`
+                  : `Resumes ${formatDate(sendWindow.next_open_at)}`}
+              </span>
+            </>
+          )}
           <span className="aa-dot" aria-hidden="true">·</span>
           <span className="aa-outcomes-inline">
             30d: <strong>{scorecard?.totals.sent ?? counts.sent ?? 0}</strong> sent
@@ -597,7 +629,7 @@ export default function AutoApplySettings() {
           <div className="settings-row">
             <div className="settings-row-label">
               <h3 id="auto-apply-mode-heading">Mode &amp; channels</h3>
-              <p>Dry run prepares documents and previews applications without contacting employers. Live mode submits by email or website within the shared daily cap.</p>
+              <p>Dry run prepares documents and previews applications without contacting employers. Live mode submits by email or website between 07:00 and 22:00 within the shared daily cap.</p>
             </div>
             <div className="settings-row-control">
               <div className="settings-segmented" role="radiogroup" aria-labelledby="auto-apply-mode-heading">

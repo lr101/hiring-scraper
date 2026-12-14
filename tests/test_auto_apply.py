@@ -1075,6 +1075,179 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         self.assertIsNone(auto_apply.fallback_application_email(privacy_job))
 
 
+class SendWindowUnitTests(unittest.TestCase):
+    def test_berlin_window_boundaries_and_dst_transitions(self):
+        env = {'RADIUS_AUTO_APPLY_TIMEZONE': '', 'TZ': ''}
+        with patch.dict(os.environ, env):
+            self.assertEqual(auto_apply.send_window_timezone()[0], 'Europe/Berlin')
+
+            before_open_cet = datetime(2026, 12, 15, 5, 59, 59, tzinfo=timezone.utc)
+            at_open_cet = datetime(2026, 12, 15, 6, 0, 0, tzinfo=timezone.utc)
+            before_close_cet = datetime(2026, 12, 15, 20, 59, 59, tzinfo=timezone.utc)
+            at_close_cet = datetime(2026, 12, 15, 21, 0, 0, tzinfo=timezone.utc)
+            after_midnight_cet = datetime(2026, 12, 15, 23, 30, 0, tzinfo=timezone.utc)
+
+            self.assertFalse(auto_apply.within_send_window(before_open_cet))
+            self.assertEqual(auto_apply.next_send_window_start(before_open_cet), at_open_cet)
+            self.assertTrue(auto_apply.within_send_window(at_open_cet))
+            self.assertTrue(auto_apply.within_send_window(before_close_cet))
+            self.assertFalse(auto_apply.within_send_window(at_close_cet))
+            self.assertEqual(
+                auto_apply.next_send_window_start(at_close_cet),
+                datetime(2026, 12, 16, 6, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertFalse(auto_apply.within_send_window(after_midnight_cet))
+            self.assertEqual(
+                auto_apply.next_send_window_start(after_midnight_cet),
+                datetime(2026, 12, 16, 6, 0, 0, tzinfo=timezone.utc),
+            )
+
+            before_open_cest = datetime(2026, 7, 15, 4, 59, 59, tzinfo=timezone.utc)
+            at_open_cest = datetime(2026, 7, 15, 5, 0, 0, tzinfo=timezone.utc)
+            before_close_cest = datetime(2026, 7, 15, 19, 59, 59, tzinfo=timezone.utc)
+            at_close_cest = datetime(2026, 7, 15, 20, 0, 0, tzinfo=timezone.utc)
+
+            self.assertFalse(auto_apply.within_send_window(before_open_cest))
+            self.assertEqual(auto_apply.next_send_window_start(before_open_cest), at_open_cest)
+            self.assertTrue(auto_apply.within_send_window(at_open_cest))
+            self.assertTrue(auto_apply.within_send_window(before_close_cest))
+            self.assertFalse(auto_apply.within_send_window(at_close_cest))
+            self.assertEqual(
+                auto_apply.next_send_window_start(at_close_cest),
+                datetime(2026, 7, 16, 5, 0, 0, tzinfo=timezone.utc),
+            )
+
+            spring_eve = datetime(2026, 3, 28, 21, 0, 0, tzinfo=timezone.utc)
+            self.assertEqual(
+                auto_apply.next_send_window_start(spring_eve),
+                datetime(2026, 3, 29, 5, 0, 0, tzinfo=timezone.utc),
+            )
+            fall_eve = datetime(2026, 10, 24, 20, 0, 0, tzinfo=timezone.utc)
+            self.assertEqual(
+                auto_apply.next_send_window_start(fall_eve),
+                datetime(2026, 10, 25, 6, 0, 0, tzinfo=timezone.utc),
+            )
+
+    def test_timezone_precedence_and_invalid_fallback(self):
+        with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_TIMEZONE': 'UTC', 'TZ': 'Europe/Berlin'}):
+            self.assertEqual(auto_apply.send_window_timezone()[0], 'UTC')
+            self.assertTrue(auto_apply.within_send_window(datetime(2026, 12, 15, 21, 30, tzinfo=timezone.utc)))
+            self.assertFalse(auto_apply.within_send_window(datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)))
+        with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_TIMEZONE': '', 'TZ': ':UTC'}):
+            self.assertEqual(auto_apply.send_window_timezone()[0], 'UTC')
+        with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_TIMEZONE': 'Not/A_Zone', 'TZ': ''}):
+            self.assertEqual(auto_apply.send_window_timezone()[0], 'Europe/Berlin')
+
+    def test_send_window_status_json(self):
+        with patch.dict(os.environ, {'RADIUS_AUTO_APPLY_TIMEZONE': 'Europe/Berlin', 'TZ': ''}):
+            open_status = auto_apply.send_window_status_json(datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc))
+            self.assertEqual(open_status, {
+                'start_hour': 7, 'end_hour': 22, 'timezone': 'Europe/Berlin', 'open': True, 'next_open_at': None,
+            })
+            closed_status = auto_apply.send_window_status_json(datetime(2026, 12, 15, 21, 15, tzinfo=timezone.utc))
+            self.assertEqual(closed_status, {
+                'start_hour': 7, 'end_hour': 22, 'timezone': 'Europe/Berlin', 'open': False,
+                'next_open_at': '2026-12-16T06:00:00+00:00',
+            })
+
+    def test_live_send_gates_defer_outside_window_and_allow_dry_run(self):
+        late_night = datetime(2026, 12, 15, 21, 5, 0, tzinfo=timezone.utc)
+        next_open = datetime(2026, 12, 16, 6, 0, 0, tzinfo=timezone.utc)
+        settings = AutoApplySettings(enabled=True, mode='live', form_automation=True)
+
+        class FakeSession:
+            def __init__(self, row=None):
+                self.row = row
+                self.executed = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def connection(self, **_kwargs):
+                return None
+
+            def execute(self, stmt, *_args, **_kwargs):
+                self.executed.append(stmt)
+                return None
+
+            def get(self, model, _pk):
+                if model is AutoApplySettings:
+                    return settings
+                return None
+
+            def scalar(self, _stmt):
+                return self.row
+
+            def rollback(self):
+                return None
+
+        class FakeFactory:
+            def __init__(self, session):
+                self.session = session
+
+            def __call__(self):
+                return self.session
+
+            def begin(self):
+                return self.session
+
+        env = {**LIVE_ENV, 'RADIUS_AUTO_APPLY_TIMEZONE': 'Europe/Berlin', 'TZ': ''}
+        with patch.dict(os.environ, env), patch.object(auto_apply, 'utcnow', return_value=late_night):
+            email_row = AutoApplication(
+                id=1, profile_id=1, job_id=1, vacancy_key='job:1', company_keys=[], channel='email',
+                target='jobs@example.de', mode='live', state='ready', send_attempted=False, log=[],
+            )
+            outcome, profile, job = auto_apply._recheck_ready_row(FakeSession(), email_row, settings, late_night)
+            self.assertEqual((outcome, profile, job), ('deferred', None, None))
+            self.assertEqual((email_row.reason, email_row.next_attempt_at), ('outside_send_window', next_open))
+
+            form_row = AutoApplication(
+                id=2, profile_id=1, job_id=2, vacancy_key='job:2', company_keys=[], channel='form',
+                target='https://example.de/apply', mode='live', state='ready', send_attempted=False, log=[],
+            )
+            outcome, profile, job = auto_apply._recheck_ready_row(FakeSession(), form_row, settings, late_night)
+            self.assertEqual((outcome, profile, job), ('deferred', None, None))
+            self.assertEqual((form_row.reason, form_row.next_attempt_at), ('outside_send_window', next_open))
+
+            self.assertEqual(auto_apply._blocked_before_data(FakeFactory(FakeSession()), 1, 'tok'),
+                             'outside_send_window')
+
+            abort_row = AutoApplication(
+                id=3, profile_id=1, job_id=3, vacancy_key='job:3', company_keys=[], channel='email',
+                target='jobs@example.de', mode='live', state='sending', send_attempted=True,
+                claim_token='tok', log=[],
+            )
+            abort_session = FakeSession(row=abort_row)
+            self.assertEqual(
+                auto_apply._send_failed_before_data(
+                    FakeFactory(abort_session), 3, 'tok', auto_apply._AbortBeforeData('outside_send_window'),
+                ),
+                'deferred',
+            )
+            self.assertEqual(
+                (abort_row.state, abort_row.send_attempted, abort_row.claim_token,
+                 abort_row.reason, abort_row.next_attempt_at),
+                ('ready', False, None, 'outside_send_window', next_open),
+            )
+
+            live_session = FakeSession(row=email_row)
+            self.assertIsNone(auto_apply.send_next_ready_once(session_factory=FakeFactory(live_session)))
+
+            settings.mode = 'dry_run'
+            dry_row = AutoApplication(
+                id=4, profile_id=1, job_id=4, vacancy_key='job:4', company_keys=[], channel='email',
+                target='jobs@example.de', mode='dry_run', state='ready', send_attempted=False, log=[],
+            )
+            dry_session = FakeSession(row=dry_row)
+            with patch.object(auto_apply, 'execute_email_application', return_value='dry_run_done') as exec_email:
+                self.assertEqual(auto_apply.send_next_ready_once(session_factory=FakeFactory(dry_session)),
+                                 'dry_run_done')
+                exec_email.assert_called_once()
+
+
 class AutoApplyPostgresTestCase(unittest.TestCase):
     def setUp(self):
         self.engine = pg.engine(self)
@@ -1083,6 +1256,9 @@ class AutoApplyPostgresTestCase(unittest.TestCase):
         codex = patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': False})
         codex.start()
         self.addCleanup(codex.stop)
+        self._send_window_patch = patch('hiring_scraper.app.auto_apply.within_send_window', return_value=True)
+        self._send_window_patch.start()
+        self.addCleanup(self._send_window_patch.stop)
 
     def _make_profile(self) -> int:
         with self.factory.begin() as session:
@@ -1886,6 +2062,140 @@ class LiveGateTests(AutoApplyPostgresTestCase):
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()['settings']['mode'], 'live')
             self.assertEqual(client.put('/api/v1/auto-apply', json={'min_score': 90}).status_code, 422)
+
+
+class SendWindowTests(AutoApplyPostgresTestCase):
+    def setUp(self):
+        super().setUp()
+        self._send_window_patch.stop()
+
+    def _with_clock(self, current_utc: datetime, tz_name: str = 'Europe/Berlin'):
+        from contextlib import ExitStack
+        stack = ExitStack()
+        stack.enter_context(patch.dict(os.environ, {**LIVE_ENV, 'RADIUS_AUTO_APPLY_TIMEZONE': tz_name, 'TZ': ''}))
+        stack.enter_context(patch.object(auto_apply, 'utcnow', return_value=current_utc))
+        return stack
+
+    def test_outside_window_blocks_live_email_and_form_but_allows_prep_dry_run_and_resumes_at_7am(self):
+        email_job = self._add_job('nightemail', email_to='jobs@night-werke.de')
+        form_job = self._add_job('nightform', company='NightForm GmbH')
+        self._add_ready_docs(email_job)
+        self._add_ready_docs(form_job)
+        self._settings(enabled=True, mode='live', form_automation=True)
+
+        late_night = datetime(2026, 12, 15, 21, 5, 0, tzinfo=timezone.utc)
+        next_open = datetime(2026, 12, 16, 6, 0, 0, tzinfo=timezone.utc)
+        smtp = FakeSmtp()
+
+        with self._with_clock(late_night), \
+                patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
+                patch('hiring_scraper.app.auto_apply_browser.run_application', side_effect=AssertionError('browser opened')):
+            self._plan_and_prepare()
+            email_row = self._rows(email_job)[0]
+            form_row = self._rows(form_job)[0]
+            self.assertEqual((email_row.state, form_row.state), ('ready', 'ready'))
+            self.assertIsNone(auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp))
+            self.assertEqual(
+                auto_apply.execute_email_application(email_row.id, session_factory=self.factory, smtp_connect=smtp),
+                'deferred',
+            )
+            self.assertEqual(
+                auto_apply.execute_form_application(form_row.id, session_factory=self.factory, smtp_connect=smtp),
+                'deferred',
+            )
+
+        self.assertEqual(smtp.calls, [])
+        self.assertEqual(self._receipts(), [])
+        email_row = self._rows(email_job)[0]
+        form_row = self._rows(form_job)[0]
+        self.assertEqual((email_row.state, email_row.reason, email_row.next_attempt_at),
+                         ('ready', 'outside_send_window', next_open))
+        self.assertEqual((form_row.state, form_row.reason, form_row.next_attempt_at),
+                         ('ready', 'outside_send_window', next_open))
+
+        with self._with_clock(late_night):
+            status = self._client().get('/api/v1/auto-apply').json()
+        self.assertEqual(status['send_window'], {
+            'start_hour': 7, 'end_hour': 22, 'timezone': 'Europe/Berlin',
+            'open': False, 'next_open_at': next_open.isoformat(),
+        })
+
+        with self._with_clock(next_open), \
+                patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
+                patch('hiring_scraper.app.auto_apply_browser.run_application', return_value={
+                    'submitted': True, 'attempted': True, 'reason': 'Application received',
+                }):
+            first = auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp)
+            second = auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp)
+        self.assertEqual((first, second), ('sent', 'sent'))
+        self.assertEqual(len(smtp.messages), 1)
+        self.assertEqual((self._rows(email_job)[0].state, self._rows(form_job)[0].state), ('sent', 'sent'))
+
+    def test_dry_run_still_completes_outside_send_window(self):
+        email_job = self._add_job('drynightmail', email_to='jobs@drynight-werke.de')
+        form_job = self._add_job('drynightform', company='DryNight GmbH')
+        self._add_ready_docs(email_job)
+        self._add_ready_docs(form_job)
+        self._settings(enabled=True, mode='dry_run', form_automation=True)
+
+        late_night = datetime(2026, 12, 15, 22, 30, 0, tzinfo=timezone.utc)
+        smtp = FakeSmtp()
+        with self._with_clock(late_night), \
+                patch('hiring_scraper.app.auto_apply_browser.run_application', side_effect=AssertionError('browser opened')):
+            self._plan_and_prepare()
+            first = auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp)
+            second = auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp)
+        self.assertEqual((first, second), ('dry_run_done', 'dry_run_done'))
+        self.assertEqual(smtp.calls, [])
+
+    def test_crossing_close_hour_before_smtp_data_aborts_and_releases_receipts(self):
+        ledger_id, _job_id = self._ready_live_row('closingbell', 'jobs@closingbell-werke.de')
+        before_close = datetime(2026, 12, 15, 20, 59, 59, tzinfo=timezone.utc)
+        at_close = datetime(2026, 12, 15, 21, 0, 0, tzinfo=timezone.utc)
+        next_open = datetime(2026, 12, 16, 6, 0, 0, tzinfo=timezone.utc)
+        clock = {'now': before_close}
+        original_blocked = auto_apply._blocked_before_data
+
+        def cross_window_at_pre_data(factory, row_id, token):
+            clock['now'] = at_close
+            return original_blocked(factory, row_id, token)
+
+        smtp = FakeSmtp()
+        with patch.dict(os.environ, {**LIVE_ENV, 'RADIUS_AUTO_APPLY_TIMEZONE': 'Europe/Berlin', 'TZ': ''}), \
+                patch.object(auto_apply, 'utcnow', side_effect=lambda: clock['now']), \
+                patch.object(auto_apply, '_blocked_before_data', side_effect=cross_window_at_pre_data):
+            outcome = auto_apply.execute_email_application(ledger_id, session_factory=self.factory, smtp_connect=smtp)
+        self.assertEqual(outcome, 'deferred')
+        self.assertNotIn('data', smtp.calls)
+        self.assertIn('rset', smtp.calls)
+        self.assertEqual(self._receipts(), [])
+        row = self._row(ledger_id)
+        self.assertEqual((row.state, row.send_attempted, row.reason, row.next_attempt_at),
+                         ('ready', False, 'outside_send_window', next_open))
+
+    def test_crossing_close_hour_blocks_browser_authorise_check(self):
+        job_id = self._add_job('closingform', company='ClosingForm GmbH')
+        self._add_ready_docs(job_id)
+        self._settings(enabled=True, mode='live', form_automation=True)
+        before_close = datetime(2026, 12, 15, 20, 59, 59, tzinfo=timezone.utc)
+        at_close = datetime(2026, 12, 15, 21, 0, 0, tzinfo=timezone.utc)
+        clock = {'now': before_close}
+        seen = {}
+
+        def browser(**kwargs):
+            seen['before'] = kwargs['authorise']()
+            clock['now'] = at_close
+            seen['after'] = kwargs['authorise']()
+            return {'submitted': False, 'attempted': False, 'reason': 'Automatic application paused: outside_send_window.'}
+
+        with patch.dict(os.environ, {**LIVE_ENV, 'RADIUS_AUTO_APPLY_TIMEZONE': 'Europe/Berlin', 'TZ': ''}), \
+                patch.object(auto_apply, 'utcnow', side_effect=lambda: clock['now']), \
+                patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
+                patch('hiring_scraper.app.auto_apply_browser.run_application', side_effect=browser):
+            self._plan_and_prepare()
+            outcome = auto_apply.send_next_ready_once(session_factory=self.factory)
+        self.assertEqual(seen, {'before': None, 'after': 'outside_send_window'})
+        self.assertEqual(outcome, 'needs_manual')
 
 
 class EmailSendTests(AutoApplyPostgresTestCase):
