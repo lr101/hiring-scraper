@@ -68,7 +68,33 @@ TOOLS = [
 AUTONOMOUS_TOOLS = [
     {**tool, 'description': 'Click a non-final control, including registration/login. Use submit_application for final submission.'}
     if tool['name'] in {'click', 'click_text'} else
-    {**tool, 'description': 'Record the result and any blockers after confirming receipt or exhausting supported actions.'}
+    {
+        'name': 'finish',
+        'description': 'Record the result and any blockers after confirming receipt or exhausting supported actions.',
+        'inputSchema': {
+            'type': 'object',
+            'required': ['summary', 'needs_user'],
+            'properties': {
+                'summary': {'type': 'string', 'description': 'What you observed or filled, in one or two sentences.'},
+                'needs_user': {
+                    'type': 'array',
+                    'items': {'type': 'string'},
+                    'description': 'Each question, consent or blocker the applicant must handle.',
+                },
+                'posting_unavailable': {
+                    'type': 'boolean',
+                    'description': (
+                        'Set true ONLY when the posting is closed, expired, or returns 404/not found '
+                        'and no submission was attempted.'
+                    ),
+                },
+                'unavailable_evidence': {
+                    'type': 'string',
+                    'description': 'Exact visible text from the page confirming the posting is closed or not found.',
+                },
+            },
+        },
+    }
     if tool['name'] == 'finish' else tool for tool in TOOLS
 ] + [
     {'name': 'submit_application', 'description': 'Attempt the final application submission ONCE after validation and authorisation.',

@@ -283,6 +283,108 @@ try {
   assert.match(pendingTile, /id="matching-status-heading">Matching</)
   assert.match(pendingTile, /Loading matching progress/)
   console.log('Settings layout assertions passed')
+
+  const { renderPrintText } = await server.ssrLoadModule('/src/documents/viewShared.tsx')
+  const wrapHtml = text => renderToStaticMarkup(React.createElement('p', null, renderPrintText(text)))
+  assert.match(
+    wrapHtml('Ich nutze KI im Human-in-the-Loop-Ansatz für die Recherche.'),
+    /<span class="doc-nowrap">Human-in-the-Loop-Ansatz<\/span>/,
+  )
+  assert.match(
+    wrapHtml('Ihre E-Mail-Adresse und B2B-/B2C-Kunden.'),
+    /<span class="doc-nowrap">E-Mail-Adresse<\/span>/,
+  )
+  assert.doesNotMatch(
+    wrapHtml('Kontakt: elizabeth-torres-zafra@gmx.de und https://example.com/a-b-c'),
+    /doc-nowrap/,
+  )
+
+  const { default: QueueRow } = await server.ssrLoadModule('/src/autoApply/QueueRow.tsx')
+  const { default: Inspector } = await server.ssrLoadModule('/src/autoApply/Inspector.tsx')
+  const workspaceItem = {
+    id: 171,
+    job_id: 126472,
+    job_title: 'Projektmanager (w/m/d)',
+    company_name: 'Hisolutions AG',
+    channel: 'form',
+    target: 'https://karriere.hisolutions.com/jobs/67455282',
+    apply_url: 'https://karriere.hisolutions.com/jobs/67455282',
+    mode: 'live',
+    state: 'awaiting_approval',
+    planned_score: 74,
+    language: 'de',
+    send_attempted: false,
+    reason: 'Review before approving: Cover letter PDF check pdfium_control_chars failed.',
+    issue: {
+      title: 'Review flagged documents before sending',
+      action: '1 PDF check issue flagged.',
+      tone: 'error',
+      detail: 'Cover letter PDF check pdfium_control_chars failed.',
+    },
+    attempts: 0,
+    next_attempt_at: null,
+    created_at: '2026-12-11T06:12:06Z',
+    updated_at: '2026-12-14T00:30:56Z',
+    sent_at: null,
+    notified_at: null,
+    notification_status: null,
+    has_documents: true,
+    can_rerender: true,
+    can_recheck: false,
+    documents_summary: {
+      cv: {
+        filename: 'Lebenslauf.pdf',
+        pages: 2,
+        pdf_available: true,
+        pdf_verified: true,
+        pdf_issues: 0,
+        pdf_url: '/api/v1/auto-apply/applications/171/documents/cv/pdf',
+        download_url: '/api/v1/auto-apply/applications/171/documents/cv/pdf?download=true',
+      },
+      letter: {
+        filename: 'Anschreiben.pdf',
+        pages: 1,
+        pdf_available: true,
+        pdf_verified: true,
+        pdf_issues: 1,
+        pdf_url: '/api/v1/auto-apply/applications/171/documents/letter/pdf',
+        download_url: '/api/v1/auto-apply/applications/171/documents/letter/pdf?download=true',
+      },
+    },
+  }
+  const rowHtml = renderToStaticMarkup(React.createElement(QueueRow, {
+    item: workspaceItem,
+    selected: true,
+    onSelect() {},
+  }))
+  assert.match(rowHtml, /aa-score-pill[^>]*>74</)
+  assert.match(rowHtml, /href="\/api\/v1\/auto-apply\/applications\/171\/documents\/cv\/pdf"/)
+  assert.match(rowHtml, /href="\/api\/v1\/auto-apply\/applications\/171\/documents\/letter\/pdf"/)
+  assert.match(rowHtml, /⚠ 1/)
+
+  const inspectorHtml = renderToStaticMarkup(React.createElement(Inspector, {
+    item: workspaceItem,
+    activeDocTab: 'letter',
+    onSelectDocTab() {},
+    approveArmed: false,
+    busyAction: null,
+    hasPrev: false,
+    hasNext: true,
+    onPrev() {},
+    onNext() {},
+    onCloseMobile() {},
+    onApprove() {},
+    onSkip() {},
+    onMarkSent() {},
+    onConfirmNotSent() {},
+    onRecheck() {},
+    onRerender() {},
+  }))
+  assert.match(inspectorHtml, /Review flagged documents before sending/)
+  assert.match(inspectorHtml, /Approve despite 1 issue/)
+  assert.match(inspectorHtml, /Re-render PDFs/)
+  assert.match(inspectorHtml, /<iframe[^>]*src="\/api\/v1\/auto-apply\/applications\/171\/documents\/letter\/pdf#view=FitH"/)
+  console.log('Auto-apply workspace SSR & hyphen wrapping assertions passed')
 } finally {
   await server.close()
 }

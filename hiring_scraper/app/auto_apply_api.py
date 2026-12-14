@@ -7,7 +7,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from hiring_scraper.app import auto_apply, auto_apply_inbox
@@ -19,6 +19,9 @@ router = APIRouter(prefix='/api/v1/auto-apply', tags=['Auto-apply'])
 
 LedgerState = Literal['queued', 'preparing', 'awaiting_approval', 'ready', 'sending', 'sent',
                       'dry_run_done', 'needs_manual', 'failed', 'skipped', 'uncertain']
+WorkspaceLane = Literal['needs_you', 'in_progress', 'sent', 'skipped', 'dry_run']
+BlockerCategory = Literal['documents', 'form', 'channel', 'language', 'base_cv', 'edits', 'combined_pdf',
+                          'website', 'captcha', 'draft', 'findings', 'bounced', 'other']
 
 
 class AutoApplySettingsUpdate(BaseModel):
@@ -42,6 +45,7 @@ class ManualRecheckRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     mode: Literal['dry_run', 'live']
+    blockers: list[BlockerCategory] | None = None
 
 
 class ResolveRequest(BaseModel):
@@ -148,7 +152,7 @@ def _ledger_query():
 @router.post('/recheck-manual')
 def recheck_manual(payload: ManualRecheckRequest, response: Response, session: Session = Depends(get_session)) -> dict:
     response.headers['Cache-Control'] = 'no-store'
-    scan = auto_apply.request_manual_recheck(session, payload.mode)
+    scan = auto_apply.request_manual_recheck(session, payload.mode, blockers=payload.blockers)
     session.commit()
     return scan
 
@@ -157,45 +161,144 @@ def recheck_manual(payload: ManualRecheckRequest, response: Response, session: S
 def list_auto_applications(
     response: Response,
     state: LedgerState | None = None,
+    lane: WorkspaceLane | None = None,
     mode: Literal['dry_run', 'live'] | None = None,
-    blocker: Literal['documents', 'form', 'channel', 'language', 'base_cv', 'edits', 'combined_pdf',
-                     'website', 'captcha', 'draft', 'findings', 'bounced', 'other'] | None = None,
+    blocker: BlockerCategory | None = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 40,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     response.headers['Cache-Control'] = 'no-store'
-    filters = [AutoApplication.state == state] if state is not None else []
-    if mode:
-        filters.append(AutoApplication.mode == mode)
-    summary = {}
-    if blocker and state != 'needs_manual':
-        raise HTTPException(422, 'Select Needs manual to filter by reason.')
-    if state == 'needs_manual':
-        category = auto_apply.manual_blocker()
-        counts = {'live': 0, 'dry_run': 0}
-        blockers = {}
-        for group_mode, key, count in session.execute(
-            select(AutoApplication.mode, category, func.count()).where(AutoApplication.state == state)
-            .group_by(AutoApplication.mode, category)
-        ):
-            counts[group_mode] += count
-            if mode is None or group_mode == mode:
-                blockers[key] = blockers.get(key, 0) + count
-        settings = session.get(AutoApplySettings, 1)
-        summary = {'manual_counts': counts, 'blockers': blockers,
-                   'recheck': settings.manual_recheck if settings else None}
-        if blocker:
-            filters.append(category == blocker)
-        total = blockers.get(blocker, 0) if blocker else sum(blockers.values())
+    settings = session.get(AutoApplySettings, 1)
+    active_mode = auto_apply.effective_mode(settings.mode if settings is not None else 'dry_run')
+    category = auto_apply.manual_blocker()
+
+    if blocker and state != 'needs_manual' and lane != 'needs_you':
+        raise HTTPException(422, 'Select Needs manual or Needs you to filter by reason.')
+
+    manual_counts = {'live': 0, 'dry_run': 0}
+    blockers_by_mode: dict[str, dict[str, int]] = {'live': {}, 'dry_run': {}}
+    lanes = {
+        'needs_you': 0,
+        'needs_you_groups': {'uncertain': 0, 'awaiting_approval': 0, 'needs_manual': 0},
+        'in_progress': 0,
+        'sent': 0,
+        'skipped': 0,
+        'dry_run': 0,
+    }
+    for row_state, row_mode, row_blocker, count in session.execute(
+        select(AutoApplication.state, AutoApplication.mode, category, func.count())
+        .group_by(AutoApplication.state, AutoApplication.mode, category)
+    ).all():
+        n = int(count)
+        if row_state == 'needs_manual':
+            manual_counts[row_mode] = manual_counts.get(row_mode, 0) + n
+            blockers_by_mode.setdefault(row_mode, {})[row_blocker] = (
+                blockers_by_mode.setdefault(row_mode, {}).get(row_blocker, 0) + n
+            )
+        if row_mode == 'dry_run':
+            lanes['dry_run'] += n
+        if row_state == 'uncertain':
+            lanes['needs_you_groups']['uncertain'] += n
+            lanes['needs_you'] += n
+        elif row_state == 'awaiting_approval':
+            lanes['needs_you_groups']['awaiting_approval'] += n
+            lanes['needs_you'] += n
+        elif row_state == 'needs_manual' and row_mode == active_mode:
+            lanes['needs_you_groups']['needs_manual'] += n
+            lanes['needs_you'] += n
+        elif row_state in ('queued', 'preparing', 'ready', 'sending') and row_mode == active_mode:
+            lanes['in_progress'] += n
+        elif row_state == 'sent':
+            lanes['sent'] += n
+        elif row_state == 'skipped' and row_mode == active_mode:
+            lanes['skipped'] += n
+
+    filters = []
+    order_by = [AutoApplication.created_at.desc(), AutoApplication.id.desc()]
+    summary: dict[str, Any] = {'lanes': lanes, 'active_mode': active_mode}
+
+    if lane is not None:
+        if lane == 'needs_you':
+            if blocker:
+                filters.append(AutoApplication.state == 'needs_manual')
+                filters.append(AutoApplication.mode == active_mode)
+                filters.append(category == blocker)
+            else:
+                filters.append(or_(
+                    AutoApplication.state.in_(('uncertain', 'awaiting_approval')),
+                    and_(AutoApplication.state == 'needs_manual', AutoApplication.mode == active_mode),
+                ))
+            group_rank = case(
+                (AutoApplication.state == 'uncertain', 0),
+                (AutoApplication.state == 'awaiting_approval', 1),
+                else_=2,
+            )
+            order_by = [
+                group_rank,
+                case((AutoApplication.state == 'needs_manual', auto_apply.manual_blocker_rank()), else_=0),
+                AutoApplication.planned_score.desc().nullslast(),
+                AutoApplication.created_at.desc(),
+                AutoApplication.id.desc(),
+            ]
+            summary.update({
+                'manual_counts': manual_counts,
+                'blockers': dict(blockers_by_mode.get(active_mode, {})),
+                'recheck': settings.manual_recheck if settings else None,
+            })
+        elif lane == 'in_progress':
+            filters.append(AutoApplication.state.in_(('queued', 'preparing', 'ready', 'sending')))
+            filters.append(AutoApplication.mode == active_mode)
+        elif lane == 'sent':
+            filters.append(AutoApplication.state == 'sent')
+            order_by = [AutoApplication.sent_at.desc().nullslast(), AutoApplication.id.desc()]
+        elif lane == 'skipped':
+            filters.append(AutoApplication.state == 'skipped')
+            filters.append(AutoApplication.mode == active_mode)
+        elif lane == 'dry_run':
+            filters.append(AutoApplication.mode == 'dry_run')
+            summary.update({
+                'manual_counts': manual_counts,
+                'blockers': dict(blockers_by_mode.get('dry_run', {})),
+                'recheck': settings.manual_recheck if settings else None,
+            })
     else:
-        total = int(session.scalar(select(func.count()).select_from(AutoApplication).where(*filters)) or 0)
+        if state is not None:
+            filters.append(AutoApplication.state == state)
+        if mode:
+            filters.append(AutoApplication.mode == mode)
+        if state == 'needs_manual':
+            blockers = (
+                dict(blockers_by_mode.get(mode, {}))
+                if mode is not None
+                else {
+                    k: blockers_by_mode['live'].get(k, 0) + blockers_by_mode['dry_run'].get(k, 0)
+                    for k in set(blockers_by_mode['live']) | set(blockers_by_mode['dry_run'])
+                }
+            )
+            summary.update({
+                'manual_counts': manual_counts,
+                'blockers': blockers,
+                'recheck': settings.manual_recheck if settings else None,
+            })
+            if blocker:
+                filters.append(category == blocker)
+
+    total = int(session.scalar(select(func.count()).select_from(AutoApplication).where(*filters)) or 0)
     rows = session.scalars(_ledger_query().where(*filters)
-                           .order_by(AutoApplication.created_at.desc(), AutoApplication.id.desc())
+                           .order_by(*order_by)
                            .offset(offset).limit(limit)).unique().all()
     notify = auto_apply.notify_status(session)['configured']
-    return {**summary, 'items': [auto_apply.auto_application_json(row, notify) for row in rows],
-            'total': total, 'offset': offset, 'limit': limit}
+    profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
+    applicant_name = auto_apply._applicant_name(profile)
+    doc_summaries = auto_apply.batch_document_summaries(session, rows, applicant_name)
+    items = [
+        auto_apply.auto_application_json(
+            row, notify, include_log=False, doc_summary=doc_summaries.get(row.id),
+        )
+        for row in rows
+    ]
+    return {**summary, 'items': items, 'total': total, 'offset': offset, 'limit': limit}
 
 
 @router.get('/applications/{ledger_id}')
@@ -275,6 +378,26 @@ def approve_auto_application(ledger_id: int, response: Response,
                              session: Session = Depends(get_session)) -> dict[str, Any]:
     response.headers['Cache-Control'] = 'no-store'
     row = auto_apply.approve_auto_application(session, ledger_id)
+    session.commit()
+    loaded = session.scalars(_ledger_query().where(AutoApplication.id == row.id)).unique().one()
+    return auto_apply.auto_application_json(loaded, auto_apply.notify_status(session)['configured'])
+
+
+@router.post('/applications/{ledger_id}/recheck')
+def recheck_auto_application(ledger_id: int, response: Response,
+                             session: Session = Depends(get_session)) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    row = auto_apply.recheck_single_application(session, ledger_id)
+    session.commit()
+    loaded = session.scalars(_ledger_query().where(AutoApplication.id == row.id)).unique().one()
+    return auto_apply.auto_application_json(loaded, auto_apply.notify_status(session)['configured'])
+
+
+@router.post('/applications/{ledger_id}/rerender')
+def rerender_auto_application(ledger_id: int, response: Response,
+                              session: Session = Depends(get_session)) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    row = auto_apply.rerender_auto_application(session, ledger_id)
     session.commit()
     loaded = session.scalars(_ledger_query().where(AutoApplication.id == row.id)).unique().one()
     return auto_apply.auto_application_json(loaded, auto_apply.notify_status(session)['configured'])

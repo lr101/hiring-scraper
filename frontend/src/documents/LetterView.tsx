@@ -1,6 +1,6 @@
 import type { ReactNode, Ref } from 'react'
 import type { LetterDocument } from './types.ts'
-import { renderUnitContent } from './viewShared.tsx'
+import { renderPrintText, renderUnitContent } from './viewShared.tsx'
 import type { RenderUnit } from './viewShared.tsx'
 import './classic-serif-v1.css'
 
@@ -51,10 +51,10 @@ export function LetterView({
       {overlay}
       <div ref={contentRef} className="doc-page-content">
         <div className="doc-letter-sender">
-          <p className="doc-letter-sender-name">{doc.sender.name}</p>
+          <p className="doc-letter-sender-name">{renderPrintText(doc.sender.name)}</p>
           {doc.sender.lines.map((line, index) => (
             <p key={`sender-${index}`} className="doc-letter-sender-line">
-              {line}
+              {renderPrintText(line)}
             </p>
           ))}
         </div>
@@ -63,7 +63,7 @@ export function LetterView({
           <div className="doc-letter-recipient">
             {doc.recipient_lines.map((line, index) => (
               <p key={`recipient-${index}`} className="doc-letter-recipient-line">
-                {line}
+                {renderPrintText(line)}
               </p>
             ))}
           </div>
