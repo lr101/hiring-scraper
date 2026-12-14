@@ -1010,6 +1010,9 @@ class PostgresConcurrencyTests(unittest.TestCase):
                         self.assertEqual(refresh.lease_token, 'new')
 
     def test_default_feeds_initialize_concurrently_without_unique_failures(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
         config = [{'id': 'public', 'name': 'Public board', 'provider': 'rss',
             'feed_url': 'https://example.test/jobs.xml', 'source_page_url': 'https://example.test/jobs',
             'website_url': 'https://example.test'}]
@@ -1024,18 +1027,27 @@ class PostgresConcurrencyTests(unittest.TestCase):
                     rendezvous.wait(.2)
                 except threading.BrokenBarrierError:
                     pass
+        @contextmanager
+        def begin_default_feeds():
+            with self.factory.begin() as session:
+                session.execute(text("SET LOCAL lock_timeout = '8s'"))
+                yield session
         event.listen(self.engine, 'after_cursor_execute', synchronize)
         def initialize():
             try:
                 results.append(default_job_feeds.ensure_default_job_feeds())
             except Exception as error:
                 errors.append(error)
-        with patch.object(default_job_feeds, '_configured_feeds', return_value=config):
-            threads = [threading.Thread(target=initialize, name=f'default-feed-{i}') for i in range(2)]
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join(6)
+        try:
+            with patch.object(default_job_feeds, '_configured_feeds', return_value=config), \
+                    patch.object(default_job_feeds, 'SessionLocal', SimpleNamespace(begin=begin_default_feeds)):
+                threads = [threading.Thread(target=initialize, name=f'default-feed-{i}') for i in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(10)
+        finally:
+            event.remove(self.engine, 'after_cursor_execute', synchronize)
         self.assertTrue(all(not thread.is_alive() for thread in threads))
         self.assertEqual(errors, [])
         self.assertEqual(sorted(results), [0, 1])

@@ -397,47 +397,46 @@ class MultiProviderRuntimeTests(unittest.TestCase):
 
         app = FastAPI()
         app.include_router(application_generation.router)
-        client = TestClient(app)
+        with TestClient(app) as client:
+            res = client.put('/api/v1/application-preparation/provider', json={'provider': 'claude'})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()['active_provider'], 'claude')
+            self.assertEqual(res.json()['provider_id'], 'claude')
 
-        res = client.put('/api/v1/application-preparation/provider', json={'provider': 'claude'})
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json()['active_provider'], 'claude')
-        self.assertEqual(res.json()['provider_id'], 'claude')
+            res = client.post('/api/v1/application-preparation/login', json={'provider': 'claude'})
+            self.assertEqual(res.status_code, 200)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                poll = client.get('/api/v1/application-preparation?provider=claude').json()
+                if poll.get('verification_url'):
+                    break
+                time.sleep(0.03)
+            self.assertEqual(poll['login_state'], 'pending')
 
-        res = client.post('/api/v1/application-preparation/login', json={'provider': 'claude'})
-        self.assertEqual(res.status_code, 200)
-        deadline = time.monotonic() + 3
-        while time.monotonic() < deadline:
-            poll = client.get('/api/v1/application-preparation?provider=claude').json()
-            if poll.get('verification_url'):
-                break
-            time.sleep(0.03)
-        self.assertEqual(poll['login_state'], 'pending')
+            res = client.post('/api/v1/application-preparation/login/code', json={'provider': 'claude', 'code': 'valid-claude-code'})
+            self.assertEqual(res.status_code, 200)
+            self.assertTrue(res.json()['enabled'])
 
-        res = client.post('/api/v1/application-preparation/login/code', json={'provider': 'claude', 'code': 'valid-claude-code'})
-        self.assertEqual(res.status_code, 200)
-        self.assertTrue(res.json()['enabled'])
+            res = client.put('/api/v1/application-preparation/model', json={'provider': 'claude', 'model': 'opus'})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()['model'], 'opus')
 
-        res = client.put('/api/v1/application-preparation/model', json={'provider': 'claude', 'model': 'opus'})
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json()['model'], 'opus')
+            res = client.get('/api/v1/application-preparation/usage')
+            self.assertEqual(res.status_code, 200)
+            usage = res.json()
+            self.assertTrue(usage['connected'])
+            self.assertEqual(usage['provider_id'], 'claude')
+            self.assertTrue(usage['allowed'])
+            self.assertFalse(usage['metered'])
 
-        res = client.get('/api/v1/application-preparation/usage')
-        self.assertEqual(res.status_code, 200)
-        usage = res.json()
-        self.assertTrue(usage['connected'])
-        self.assertEqual(usage['provider_id'], 'claude')
-        self.assertTrue(usage['allowed'])
-        self.assertFalse(usage['metered'])
+            res = client.put('/api/v1/matching-model', json={'mode': 'claude'})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json(), {'mode': 'claude', 'ready': True, 'reason': ''})
 
-        res = client.put('/api/v1/matching-model', json={'mode': 'claude'})
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json(), {'mode': 'claude', 'ready': True, 'reason': ''})
-
-        res = client.put('/api/v1/matching-model', json={'mode': 'antigravity'})
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json()['mode'], 'antigravity')
-        self.assertFalse(res.json()['ready'])
+            res = client.put('/api/v1/matching-model', json={'mode': 'antigravity'})
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json()['mode'], 'antigravity')
+            self.assertFalse(res.json()['ready'])
 
 
 if __name__ == '__main__':
