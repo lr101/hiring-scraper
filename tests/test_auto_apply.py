@@ -417,7 +417,7 @@ class ChannelTests(unittest.TestCase):
             job_title='Data Engineer', language='en', letter_body=en_letter,
             applicant_name='Ada Müller',
         )
-        self.assertEqual(subject, 'Application for Data Engineer – Ada Müller')
+        self.assertEqual(subject, 'Application: Data Engineer – Ada Müller')
         self.assertIn('Dear Hiring Team,', body)
         self.assertIn('Data Engineer role', body)
         self.assertIn('I have attached my CV and cover letter', body)
@@ -430,19 +430,29 @@ class ChannelTests(unittest.TestCase):
             job_title='(Junior) Projektmanagerin (m/w/d)', language='de', letter_body=fallback_letter,
             applicant_name='Ada Müller',
         )
-        self.assertEqual(de_subject, 'Bewerbung als (Junior) Projektmanagerin (m/w/d) – Ada Müller')
-        self.assertIn('ich bewerbe mich um die Stelle als Junior Projektmanagerin.', de_body)
+        self.assertEqual(de_subject, 'Bewerbung als Junior Projektmanagerin – Ada Müller')
+        self.assertIn('für die Stelle als Junior Projektmanagerin', de_body)
         self.assertNotIn('(m/w/d)', de_body)
         self.assertIn('Lebenslauf und mein Anschreiben', de_body)
         self.assertNotIn('Firma XYZ baut seit zehn Jahren Shops.', de_body)
         self.assertTrue(de_body.endswith('Mit freundlichen Grüßen\nAda Müller\n'))
 
-        en_fallback_subject, en_fallback_body = auto_apply.compose_application_email_content(
-            job_title='Product Manager (all genders)', language='en', letter_body=_letter_doc('en'),
+        area_subject, area_body = auto_apply.compose_application_email_content(
+            job_title='Produktmanagement', language='de', letter_body=fallback_letter,
             applicant_name='Ada Müller',
         )
-        self.assertEqual(en_fallback_subject, 'Application for Product Manager (all genders) – Ada Müller')
-        self.assertIn('I am applying for the Product Manager position.', en_fallback_body)
+        self.assertEqual(area_subject, 'Bewerbung im Bereich Produktmanagement – Ada Müller')
+        self.assertIn('für den Bereich Produktmanagement', area_body)
+
+        en_fallback_subject, en_fallback_body = auto_apply.compose_application_email_content(
+            job_title='Product Manager - Platform & Creative Products (all genders)', language='en',
+            letter_body=_letter_doc('en'), applicant_name='Ada Müller',
+        )
+        self.assertEqual(
+            en_fallback_subject,
+            'Application: Product Manager, Platform & Creative Products – Ada Müller',
+        )
+        self.assertIn('Product Manager, Platform & Creative Products role', en_fallback_body)
         self.assertNotIn('(all genders)', en_fallback_body)
         self.assertIn('attached my CV and cover letter', en_fallback_body)
         self.assertTrue(en_fallback_body.endswith('Kind regards,\nAda Müller\n'))

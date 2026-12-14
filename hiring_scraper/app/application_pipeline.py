@@ -61,6 +61,7 @@ _BLOCKING_PROSE_CODES = frozenset({
     'cv_forbidden_semicolon',
     'letter_contraction',
     'letter_forbidden_punctuation',
+    'letter_repeated_location',
     *_EMAIL_BLOCKING_CODES,
 })
 
@@ -82,9 +83,26 @@ _EMAIL_URL_OR_ADDR_RE = re.compile(
     r'(?:https?://\S+|www\.\S+|\b[\w.+-]+@[\w-]+\.[\w.-]+\b|linkedin\.com/\S*)',
     re.I,
 )
-_EMAIL_OPENING_INTENT_RE = re.compile(
+_EMAIL_OPENING_ANCHOR_RE = re.compile(
     r'\b(?:bewerb\w*|bewerbungsunterlagen|anbei|im\s+anhang|'
-    r'apply\w*|application|submitting\s+my\s+application|attached\s+my|attaching\s+my|enclos\w*\s+my)\b',
+    r'stelle|position|rolle|bereich|ausschreibung|'
+    r'apply\w*|application|submitting\s+my\s+application|attached\s+my|attaching\s+my|enclos\w*\s+my|'
+    r'role|opening)\b',
+    re.I,
+)
+_EMAIL_CLICHE_OPENER_RE = re.compile(
+    r'(?:\bhiermit\s+bewerbe\s+ich\s+mich\b|'
+    r'\bmit\s+großem\s+interesse\s+habe\s+ich\b|'
+    r'\bmit\s+großer\s+begeisterung\b|'
+    r'\bklingt\s+(?:sehr\s+)?interessant\b|'
+    r'\bweckt\s+mein\s+interesse\b|'
+    r'\bsounds?\s+(?:very\s+)?interesting\b|'
+    r'\bi\s+hope\s+this\s+email\s+finds\s+you\s+well\b|'
+    r'\bi\s+am\s+writing\s+to\s+(?:apply|express\s+my\s+(?:strong\s+)?interest)\b|'
+    r'\bwould\s+love\s+to\s+apply\b|'
+    r'\bthis\s+role\s+excites\s+me\b|'
+    r'\b(?:speaks|appeals)\s+to\s+me\b|'
+    r'\bspricht\s+mich\s+(?:sehr\s+)?an\b)',
     re.I,
 )
 _EMAIL_ATTACHMENT_RE = re.compile(
@@ -492,10 +510,17 @@ def _generate(
             output = generate(retry_prompt, schema)
             _check_cancelled(cancelled)
             return accept(output)
-        except ValidationError:
+        except ValidationError as error:
             reason_codes = ('schema_invalid',)
             error_code = 'invalid_response'
-            message = 'Return a complete object matching the schema, with valid plain text and source ids.'
+            details = []
+            for err in error.errors()[:2]:
+                loc = '.'.join(str(part) for part in err.get('loc', ()))
+                inp_val = err.get('input')
+                snippet = f' (got {inp_val!r})' if isinstance(inp_val, str) and len(inp_val) <= 60 else ''
+                details.append(f'{loc}: {err.get("msg", "invalid")}{snippet}')
+            suffix = f' Issues: {"; ".join(details)}.' if details else ''
+            message = f'Return a complete object matching the schema, with valid plain text and source ids.{suffix}'
             failure = GenerationError('invalid_response', message, retryable=True, reasons=reason_codes)
         except _InvalidResponse as error:
             reason_codes = error.codes
@@ -1703,6 +1728,20 @@ def _letter_prose_issues(
             unit_id=unit.id,
         ))
     first_body = next((u for u in letter.paragraphs if not u.hidden and u.role != 'close'), None)
+    if first_body is not None and letter.place_date:
+        sender_city = letter.place_date.split(',', 1)[0].strip()
+        if len(sender_city) >= 4:
+            city_re = re.compile(rf'\b{re.escape(sender_city)}\b', re.I)
+            if city_re.search(first_body.text):
+                for unit in letter.paragraphs:
+                    if unit.id != first_body.id and not unit.hidden and unit.role == 'bring' and city_re.search(unit.text):
+                        issues.append(_ProseIssue(
+                            'letter_repeated_location',
+                            f'The readiness paragraph repeats the applicant city ({sender_city}) already stated in Paragraph 1; state location once.',
+                            'review_style',
+                            f'The readiness paragraph repeats “{sender_city}” from Paragraph 1.',
+                            unit_id=unit.id,
+                        ))
     if letter.language == 'de' and first_body is not None:
         if editorial.has_de_salutation_case_error(letter.salutation.text, first_body.text):
             issues.append(_ProseIssue(
@@ -1720,6 +1759,7 @@ _LETTER_STATUS_KEYS = (
     'profile:career_goals',
     'profile:language_levels',
     'profile:work_authorization',
+    'profile:relocation',
     'profile:additional_information',
     'profile:salary',
     'profile:notice_period',
@@ -1936,7 +1976,7 @@ def _letter_from_slots(
         })
     extra_issues: list[_ProseIssue] = []
     if len(groups) >= 1 and len(examples) == 0:
-        sample_slots = ', '.join(list(groups.keys())[:6])
+        sample_slots = ', '.join(list(groups.keys())[:16])
         extra_issues.append(_ProseIssue(
             'letter_missing_examples',
             f'Selected 0 example slots in `examples`; populate 1 or 2 distinct non-null slots inside the `examples` object (choose from: {sample_slots}) with priority 1 (and 2 when a second strong example adds value), and keep `motivation` concise without putting project examples inside `motivation`.',
@@ -2085,12 +2125,15 @@ def _letter_draft(
                 'The application email body contained a gender tag such as (m/w/d).',
             ))
         first_email_sentence = editorial.sentences(email_paragraphs[0])[0] if email_paragraphs else ''
-        if first_email_sentence and not _EMAIL_OPENING_INTENT_RE.search(first_email_sentence):
+        if first_email_sentence and (
+            _EMAIL_CLICHE_OPENER_RE.search(first_email_sentence)
+            or not _EMAIL_OPENING_ANCHOR_RE.search(first_email_sentence)
+        ):
             email_issues.append(_ProseIssue(
                 'letter_email_opening',
-                'Sentence 1 of email_body must open like a real job application email by directly stating that you are applying for (or sending your application for) the advertised role.',
+                'Sentence 1 of email_body must anchor directly to the advertised role/area with a concrete verified hook (no clichés like "Hiermit bewerbe ich mich", "Mit großem Interesse", "I hope this email finds you well", "I am writing to apply", or vague enthusiasm without substance).',
                 'review_format',
-                'The application email opening sentence did not state that the applicant is applying for the role.',
+                'The application email opening sentence used a cliché or lacked a clear role-anchored hook.',
             ))
         if email_body_text and not _EMAIL_ATTACHMENT_RE.search(email_body_text):
             email_issues.append(_ProseIssue(
@@ -2101,8 +2144,7 @@ def _letter_draft(
             ))
     title = _clean_letter_subject_title(inp, cv, base)
     if title:
-        prefix = 'Bewerbung als ' if inp.language == 'de' else 'Application for '
-        subject_text = title if title.casefold().startswith(prefix.casefold()) else f'{prefix}{title}'
+        subject_text = editorial.format_application_subject(title, inp.language, max_length=MAX_UNIT_TEXT)
         subject = Unit(id='u-letter-subject', text=subject_text[:MAX_UNIT_TEXT], sources=['job'])
     else:
         subject = _ai('u-letter-subject', _SourcedText(text=reply.subject.text, sources=['job']))
@@ -2504,7 +2546,17 @@ def prepare_documents(
         ]
         if project_sections:
             extra_blocks['project_sections'] = project_sections
-        cv_evidence = {k: v for k, v in evidence.items() if k != 'profile:personal_story'}
+        base_profile_section = next((s for s in base.sections if s.kind == 'profile'), None)
+        base_profile_text = ' '.join(
+            u.text.strip() for u in (base_profile_section.units if base_profile_section else [])
+            if not u.hidden and u.text.strip()
+        )
+        if base_profile_text:
+            extra_blocks['base_profile_reference'] = base_profile_text[:600]
+        cv_evidence = {
+            k: v for k, v in evidence.items()
+            if k != 'profile:personal_story' and not k.startswith('cv:profile:')
+        }
         prompt = _prompt('cv', inp, cv_evidence, targets=targets, keyword_plan=plan, format=cv_format(base),
                          entries=entries, skills=skills, summary_evidence=_standalone_evidence(base, evidence),
                          **extra_blocks)
@@ -2712,6 +2764,8 @@ def prepare_documents(
         'applied_patches': applied,
         'malformed_review_items': malformed,
     }
+    if isinstance(stages.get('cv', {}).get('keywords'), dict):
+        telemetry['cv_keyword_claims'] = stages['cv']['keywords']
     return PreparationResult(docs['cv'].model_dump(), docs['letter'].model_dump(), _numbered(findings),
                              telemetry, stages)
 

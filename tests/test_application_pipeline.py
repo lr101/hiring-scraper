@@ -99,7 +99,7 @@ def letter_reply():
         'closing': {'text': 'I would welcome a conversation about your upcoming exhibits.'},
         'email_body': {
             'paragraphs': [
-                'I saw your opening for the Designer role and would love to apply, as planning hands-on exhibits closely matches the public workshop design work I enjoy most.',
+                'For the Designer role, I bring hands-on public workshop design experience from Sedge Workshop.',
                 'I have attached my CV and cover letter for your review and would be glad to hear from you.',
             ],
             'sources': ['cv:work-1:b1', 'job'],
@@ -242,6 +242,28 @@ class PipelineTests(unittest.TestCase):
             'Anforderungen\nPower BI, C++ und Figma erforderlich.\nIhre Aufgaben\nKanban einsetzen.\n'
             'Wir bieten\nSchulungen zu Salesforce.')
         self.assertEqual([item['term'] for item in plan], ['Power BI', 'C++', 'Kanban'])
+
+    def test_keyword_plan_avoids_substring_false_positives_and_deduplicates_inflections(self):
+        base = CvDocument.model_validate(self.inp.base_cv)
+        base.headline.text = ''
+        base.sections[1].entries[0].locked = base.sections[1].entries[0].locked.model_copy(update={'title': 'Analyst'})
+        base.sections[1].entries[0].units[0].text = (
+            'Redesigned onboarding and analyzed Nutzerabläufe, Anforderungen, and Umweltbewertung.'
+        )
+        plan = pipeline.keywords.keyword_plan(
+            base,
+            pipeline.build_evidence(base, {}),
+            {},
+            'Responsibilities\n'
+            '- Work closely with designers during the Einführungs- und Umsetzungsphase.\n'
+            '- Analyse Abläufe und Optimierung von Abläufen sowie Anforderungen und Bewertung.\n',
+        )
+        terms = [item['term'].casefold() for item in plan]
+        self.assertNotIn('designers', terms)
+        self.assertNotIn('einführungs', terms)
+        self.assertNotIn('bewertung', terms)
+        self.assertIn('anforderungen', terms)
+        self.assertEqual(sum(1 for t in terms if t.startswith('abläuf')), 1)
 
     def test_revise_warns_only_when_last_visible_keyword_disappears(self):
         self.inp = replace(self.inp, targets={'requirements': [{'text': 'librarians', 'need': 'must'}]})
@@ -1220,7 +1242,7 @@ class PipelineTests(unittest.TestCase):
 
     def test_en_subject_uses_posting_title(self):
         result = self.run_with()
-        self.assertEqual(result.letter['subject']['text'], 'Application for Designer')
+        self.assertEqual(result.letter['subject']['text'], 'Application: Designer')
 
     def test_cv_flags_dropped_alphanumeric_source_detail(self):
         unit = pipeline.Unit(id='u-project', text='Built CAD prototypes.', sources=['cv:study-1:b1'])
@@ -1931,8 +1953,11 @@ class PipelineTests(unittest.TestCase):
         for language, title, expected in [
             ('de', 'Ausstellungsplanerin (m/w/d)', 'Bewerbung als Ausstellungsplanerin'),
             ('de', 'Bewerbung als Ausstellungsplanerin', 'Bewerbung als Ausstellungsplanerin'),
-            ('en', 'Workshop Designer (m/w/n)', 'Application for Workshop Designer'),
-            ('en', 'Application for Workshop Designer', 'Application for Workshop Designer'),
+            ('de', 'Produktmanagement', 'Bewerbung im Bereich Produktmanagement'),
+            ('de', 'Marketing Specialist (m/w/d)', 'Bewerbung als Marketing Specialist'),
+            ('en', 'Workshop Designer (m/w/n)', 'Application: Workshop Designer'),
+            ('en', 'Application for Workshop Designer', 'Application: Workshop Designer'),
+            ('en', 'Product Manager - Platform & Creative Products', 'Application: Product Manager, Platform & Creative Products'),
         ]:
             with self.subTest(language=language, title=title):
                 self.inp.language = language
@@ -2454,10 +2479,11 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
     def test_letter_prompt_guides_short_friendly_job_focused_email_without_phone(self):
         prompt = pipeline._instructions('letter')
         self.assertIn('`email_body`', prompt)
-        self.assertIn('Sentence 1 MUST open like a real job application email', prompt)
-        self.assertIn('ich bewerbe mich um die Stelle als', prompt)
-        self.assertIn('I am applying for the <Role> position.', prompt)
-        self.assertIn('Do NOT summarize, describe, or praise the company', prompt)
+        self.assertIn('Attention-Drawing Role + Value Hook', prompt)
+        self.assertIn('inbox preview snippet', prompt)
+        self.assertIn('für die Rolle als <Rolle>', prompt)
+        self.assertIn('For the <Role> role at <Company>', prompt)
+        self.assertIn('NEVER summarize or praise the', prompt)
         self.assertIn('Reference the attached CV and cover letter', prompt)
         self.assertIn('phone number', prompt)
         self.assertNotIn('NO bureaucratic hurdle or risk', prompt)

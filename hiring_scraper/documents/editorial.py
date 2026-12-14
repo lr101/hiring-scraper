@@ -261,8 +261,71 @@ def clean_job_title_for_prose(title: str, *, max_length: int = 300) -> str:
     cleaned = _INVISIBLE_TITLE_RE.sub('', str(title or ''))
     cleaned = _JOB_TITLE_GENDER_TAG_RE.sub(' ', cleaned)
     cleaned = _PAREN_QUALIFIER_RE.sub(r' \1 ', cleaned)
+    cleaned = re.sub(r'\s+[-–—]\s+', ', ', cleaned)
     cleaned = ' '.join(cleaned.split()).strip(' -–—,|/:;')
     return cleaned[:max_length]
+
+
+_SUBJECT_PREFIX_RE = re.compile(
+    r'^(?:bewerbung\s+(?:als|im\s+bereich|für(?:\s+die\s+stelle(?:\s+(?:als|im))?)?)|'
+    r'bewerbung\s*:\s*|application\s+for\s+|application\s*:\s*)',
+    re.I,
+)
+_DE_PERSON_ROLE_RE = re.compile(
+    r'(?:manager(?:in)?|berater(?:in)?|consultant|entwickler(?:in)?|ingenieur(?:in)?|'
+    r'engineer|developer|specialist|associate|'
+    r'analyst(?:in)?|owner|lead|coordinator|koordinator(?:in)?|spezialist(?:in)?|'
+    r'expert(?:e|in)?|trainee|assistenz|assistent(?:in)?|mitarbeiter(?:in)?|'
+    r'referent(?:in)?|werkstudent(?:in)?|praktikant(?:in)?|architect|architekt(?:in)?|'
+    r'designer(?:in)?|director|leiter(?:in)?|head|officer|recruiter(?:in)?|'
+    r'partner(?:in)?|product\s+manager|project\s+manager|scrum\s+master)\b',
+    re.I,
+)
+_DE_AREA_HEAD_RE = re.compile(
+    r'(?:management|entwicklung|beratung|vertrieb|einkauf|marketing|operations|'
+    r'logistik|development|analytics|research|engineering|design|consulting|'
+    r'support|commerce|resources|controlling|kommunikation|buchhaltung|'
+    r'personalwesen|verwaltung|qualitätssicherung|produktion|forschung)\b',
+    re.I,
+)
+
+
+def is_german_area_title(title: str) -> bool:
+    clean = clean_job_title_for_prose(title)
+    if not clean or _DE_PERSON_ROLE_RE.search(clean):
+        return False
+    return bool(_DE_AREA_HEAD_RE.search(clean))
+
+
+def format_application_subject(
+    title: str,
+    language: str,
+    *,
+    applicant_name: str = '',
+    ref_code: str | None = None,
+    max_length: int = 200,
+) -> str:
+    raw = _SUBJECT_PREFIX_RE.sub('', ' '.join(str(title or '').split())).strip()
+    clean = clean_job_title_for_prose(raw, max_length=max_length)
+    clean = re.sub(r'\s+[-–—]\s+', ', ', clean)
+    clean = ' '.join(clean.split()).strip(' -–—,|/:;')
+    if not clean:
+        clean = ' '.join(raw.split())[:max_length]
+    clean_name = ' '.join(str(applicant_name or '').split())[:120]
+    german = language == 'de'
+    if german:
+        prefix = 'Bewerbung im Bereich ' if is_german_area_title(clean) else 'Bewerbung als '
+    else:
+        prefix = 'Application: '
+    ref_suffix = ''
+    if ref_code and ref_code.casefold() not in clean.casefold():
+        ref_label = f'Kennziffer {ref_code}' if german else f'Ref. {ref_code}'
+        ref_suffix = f' ({ref_label})'
+    name_suffix = f' – {clean_name}' if clean_name and clean_name.casefold() not in clean.casefold() else ''
+    reserved = len(prefix) + len(ref_suffix) + len(name_suffix)
+    title_budget = max(20, max_length - reserved)
+    trimmed_title = clean[:title_budget].rstrip(' ,-–—/')
+    return f'{prefix}{trimmed_title}{ref_suffix}{name_suffix}'[:max_length].strip()
 
 
 _FORBIDDEN_LETTER_PUNCT = re.compile(
