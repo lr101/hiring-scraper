@@ -55,6 +55,7 @@ export type Profile = {
   localized_content?: Partial<Record<'en' | 'de', Partial<LocalizedProfileContent>>>
 
   application_personalization?: {
+    personal_story?: string
     career_evidence?: string; writing_samples?: string; cover_letter_example?: string; wording_to_avoid?: string
     career_goals?: string; work_preferences?: string
     voice_notes?: string; style_exemplars?: StyleExemplar[]

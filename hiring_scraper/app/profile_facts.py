@@ -41,7 +41,7 @@ def profile_data(profile_or_preferences, *, language: str | None = None):
     result = {key: preferences[key] for key in fields
               if preferences.get(key) or (key == 'experience_years' and preferences.get(key) == 0)}
     personalization = preferences.get('application_personalization') or {}
-    result.update({key: personalization[key] for key in ('career_evidence', 'career_goals', 'work_preferences')
+    result.update({key: personalization[key] for key in ('personal_story', 'career_evidence', 'career_goals', 'work_preferences')
                    if personalization.get(key)})
     details = preferences.get('application_details') or {}
     experiences = details.get('experiences') or []

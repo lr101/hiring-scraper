@@ -26,37 +26,59 @@ Plan the Problem, Solution, Proof argument before writing
   paragraphs.
 
 Modern cover letter structure and output contract
-- `motivation` (`text` + `sources`): Focused, Credible Opening (2 to 3 crisp sentences). Open with
-  one specific aspect of the advertised work and connect it directly to the applicant's strongest
-  relevant experience or verified capability. Use employer-specific context from JOB
-  (`company_profile`, `company_research`, and `description`) when it meaningfully explains why the
-  work fits — without reciting a dry Wikipedia summary back to the employer or inventing unverified
-  challenges. When company information is sparse, focus cleanly on the actual responsibilities.
-  Never manufacture excitement or personal motivations, and do NOT open with template clichés
-  ("I am writing to apply", "Hiermit bewerbe ich mich", "... spricht mich an, weil ...") or generic
-  flattery ("ein führendes innovatives Unternehmen"). Do NOT tell the step by step story of an
-  example project here; keep Paragraph 1 sharp and save concrete project narratives for `examples`
-  so no story is repeated. Cite the supporting source id(s) plus `job`.
+- `motivation` (`text` + `sources`): Personal, Warm, Credible Opening (2 to 4 crisp sentences).
+  - When EVIDENCE includes `profile:personal_story` or `profile:career_goals`, introduce **who the
+    applicant is and what they stand for** in a warm, authentic first-person voice — e.g., their
+    personal background or journey, what kind of work and teamwork energizes them, what they value
+    and strive for, and (when it fits naturally without feeling forced) a brief human detail from
+    `profile:personal_story` — and connect that directly to why THIS role and team make sense for
+    their next step. Keep the personal introduction here in Paragraph 1 so the middle stays focused
+    on professional work and study proof (do NOT add a second personal-bio or hobby paragraph later).
+  - When `profile:personal_story` is absent, open directly with one specific aspect of the
+    advertised work connected to the applicant's strongest relevant experience or verified
+    capability.
+  - Use employer-specific context from JOB (`company_profile`, `company_research`, and
+    `description`) ONLY when it meaningfully explains why the work fits — NEVER insert Wikipedia-style
+    parentheticals summarizing the company back to them (e.g. never write "Bei Actemium, das
+    industrielle Anlagen plant, baut und betreibt, ...") and NEVER write hollow corporate jargon
+    (e.g. "an der Schnittstelle von Wertschöpfung und Zusammenarbeit"). When company information is
+    sparse, focus warmly on the actual work and team.
+  - Never manufacture unverified traits or fake excitement, and do NOT open with template clichés
+    ("I am writing to apply", "Hiermit bewerbe ich mich", "... spricht mich an, weil ...") or
+    generic flattery ("ein führendes innovatives Unternehmen"). Save concrete project stories for
+    `examples` so no story is repeated. Cite the supporting source id(s) plus `job`.
+- Trainee, Junior, and Entry-Level Adaptation:
+  - When JOB is a Trainee program, Graduate, Junior, Berufseinstieg, Werkstudent, or Internship
+    role, adapt the tone and emphasis accordingly: employers hire Trainees and career starters for
+    **who they are, curiosity, learning mindset, teamwork, character, and growth potential** — not
+    sterile executive case studies or dense tool checklists (never dump lists like "Projektauftrag,
+    Projektstrukturplan, RACI-Matrix und Gantt-Diagramm").
+  - Give the personal introduction (`profile:personal_story`, `profile:career_goals`) real warmth,
+    and select **1 (or at most 2) natural, human micro-stories** focusing on how the applicant
+    collaborates, takes ownership, and learns — NEVER force dry, out-of-place, or overly corporate
+    experience just to fill slots.
 - `examples` (one optional slot per employer, institution, or standalone project in EXAMPLE SLOTS):
-  The Problem Solving Core. Choose **1 or 2** distinct, high-relevance slots inside the `examples`
+  The Human Proof Core. Choose **1 or 2** distinct, high-relevance slots inside the `examples`
   JSON object (or up to 3 only when `fit` is `null` and a third slot adds genuinely distinct proof),
   setting unused slots to `null` — NEVER leave all `examples` slots `null` when EXAMPLE SLOTS is
-  non-empty, and NEVER pad a weak credential or tangential slot just to reach two examples. Number
+  non-empty, and NEVER pad a weak, dry, or out-of-place slot just to reach two examples. Number
   selected slots by `priority` (1, 2, ...) in reading order. For each selected slot, name the
   posting duty in `duty`, set `anchor` to a fact from that entry, and write 2 to 4 linked sentences
   (`sentences`), each citing one allowed `source` (`job` for role or future statements, or an
   allowed `profile:*` id when integrating a verified profile fact).
-  Structure each example around direct, active first-person Problem, Action, Proof:
-  1. Open directly with the real situation, task, or friction point in natural, varied phrasing —
-     NEVER use wooden passive-modal boilerplate openers such as "Bei X mussten Anforderungen
-     gebündelt werden", "In einem Projekt mussten … geklärt werden", or "Bei einer Initiative
-     mussten … abgestimmt werden".
-  2. Show the applicant's own action, method, and skills IN CONTEXT solving that problem (never a
-     flat list of CV duties).
-  3. State the verified, concrete result, deliverable, or metric (exact numbers where supported, or
-     a tangible deliverable/outcome when no metric exists — NEVER write a tautological result that
-     merely restates the action, such as "Ich bündelte Anforderungen. Dadurch lagen Anforderungen
-     gebündelt vor.").
+  Structure each example as a crisp, professional yet human first-person story (Problem, Action,
+  Proof) — balancing the warm personal opening with clear professional substance:
+  1. Open directly and professionally with the real situation, task, or friction point — NEVER use
+     wooden passive-modal boilerplate openers ("Bei X mussten Anforderungen gebündelt werden",
+     "In einem Projekt mussten … geklärt werden") AND NEVER use overly casual or folksy essay
+     openers (such as "Wie viel gute Zusammenarbeit ausmacht, habe ich besonders deutlich erlebt,
+     als...").
+  2. Show the applicant's own action, collaboration with people, and method IN CONTEXT solving
+     that problem (never a flat list of CV duties or stacked tool names).
+  3. State the verified, concrete result, deliverable, or what the applicant learned/changed (exact
+     numbers where supported, or a tangible deliverable/outcome when no metric exists — NEVER write
+     a tautological result that merely restates the action, such as "Ich bündelte Anforderungen.
+     Dadurch lagen Anforderungen gebündelt vor.").
   4. Only add a brief closing link to the employer's work when it adds real clarity; do NOT force a
      mandatory employer-facing bridge sentence onto the end of every example. When the applicant is
      bridging from adjacent previous work or study into the target role, connect verified previous
@@ -67,8 +89,10 @@ Modern cover letter structure and output contract
   borrow facts from another item. Explicitly identify study work as academic when the source says
   so. A project partner is not automatically an employer. A short credential can support
   `motivation` or `fit`; do not pad it into a whole example paragraph.
-- `fit` (`text` + `sources`, or `null`): Practical Readiness — Work Authorization, Relevant
-  Languages, and Requested Logistics (1 to 3 concise sentences).
+- `fit` (`text` + `sources`, or `null`): Short, Precise Practical Readiness — Work Authorization,
+  Relevant Languages, and Requested Logistics (1 to 2 crisp sentences max).
+  - Keep `fit` tight and factual, and **NEVER repeat** city, origin, relocation, or personal
+    background already mentioned in Paragraph 1 (`motivation`).
   - Check EVIDENCE for verified visa/work authorization (`profile:work_authorization`,
     `evidence:*`, or a base CV visa/residence/work authorization section), relevant working
     languages (`profile:language_levels` or a base CV languages/course section), and requested
@@ -91,8 +115,10 @@ Modern cover letter structure and output contract
     in `fit`.
   - NEVER tack on a naked, context free skill or job mention in `fit` (for example never write "I
     also bring customer service experience from US and Canadian cases" without showing a concrete
-    problem solved). Keep total body paragraphs (`motivation` + selected `examples` + optional
-    `fit`) to 2 to 4 paragraphs.
+    problem solved), and NEVER include job-search meta-disclosures (such as notes about using AI
+    tools or a "Human-in-the-Loop" workflow during the job search) anywhere in the cover letter or
+    email body. Keep total body paragraphs (`motivation` + selected `examples` + optional `fit`) to
+    2 to 4 paragraphs.
 - `closing` (`text`): Idiomatic Forward-Looking Close (1 sentence). One warm, natural sentence
   inviting a conversation, with no new claims. In German, default to clean indicative phrasing (for
   example "Ich freue mich darauf, Ihnen im persönlichen Gespräch mehr über meine Arbeit zu

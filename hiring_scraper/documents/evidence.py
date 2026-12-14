@@ -191,6 +191,15 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
                 ev_idx += 1
                 evidence[f'evidence:{ev_idx}'] = line
 
+    for field_name, ev_key in (('personal_story', 'profile:personal_story'), ('career_goals', 'profile:career_goals')):
+        val = ''
+        if isinstance(loc_personalization, Mapping) and str(loc_personalization.get(field_name) or '').strip():
+            val = str(loc_personalization[field_name]).strip()
+        elif isinstance(personalization, Mapping) and str(personalization.get(field_name) or '').strip():
+            val = str(personalization[field_name]).strip()
+        if val:
+            evidence[ev_key] = val
+
     summary = str(localized.get('summary') or prof.get('summary') or '').strip()
     if summary:
         evidence['profile:summary'] = summary

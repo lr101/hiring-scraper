@@ -2292,6 +2292,57 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertIn('EMAIL BODY', review_prompts[0])
         self.assertIn('attached my CV and cover letter', review_prompts[0])
 
+    def test_personal_story_and_career_goals_reach_letter_only_and_strip_ai_job_search_meta(self):
+        inp = inputs()
+        inp.profile['application_personalization'] = {
+            'personal_story': 'Originally from Mexico, living in Heidelberg; I love animals and collaborative teams.',
+            'career_goals': 'Grow into project coordination through a structured Trainee program.',
+        }
+        inp.profile['application_details'] = {
+            'additional_information': (
+                'Ich lebe in Heidelberg und habe eine deutsche Chancenkarte. '
+                'In meiner Jobsuche nutze ich KI-Werkzeuge im Human-in-the-Loop-Ansatz: '
+                'Sie unterstützen Recherche und Strukturierung, während finale Entscheidungen bei mir liegen.'
+            ),
+        }
+        base = CvDocument.model_validate(inp.base_cv)
+        evidence = pipeline.build_evidence(base, inp.profile)
+        self.assertIn('profile:personal_story', evidence)
+        self.assertIn('profile:career_goals', evidence)
+
+        letter_ev = pipeline._letter_evidence(base, evidence)
+        self.assertEqual(letter_ev.get('profile:personal_story'), evidence['profile:personal_story'])
+        self.assertEqual(letter_ev.get('profile:career_goals'), evidence['profile:career_goals'])
+        self.assertIn('Chancenkarte', letter_ev.get('profile:additional_information', ''))
+        self.assertNotIn('Human-in-the-Loop', letter_ev.get('profile:additional_information', ''))
+        self.assertNotIn('KI-Werkzeuge', letter_ev.get('profile:additional_information', ''))
+
+        # Personal story reaches the letter prompt (and is citeable) while staying out of the CV prompt.
+        seen_prompts: dict[str, str] = {}
+
+        def fake_generate(prompt, schema):
+            if 'Tailor the CV' in prompt:
+                seen_prompts['cv'] = prompt
+                return cv_reply()
+            if 'Write a focused, one page cover letter' in prompt:
+                seen_prompts['letter'] = prompt
+                return slot_letter_reply(schema, letter_reply())
+            seen_prompts['review'] = prompt
+            return {'findings': [], 'patches': []}
+
+        hooks = pipeline.StageHooks(lambda _: None, lambda *_: None, lambda *_: None, lambda: False)
+        pipeline.prepare_documents(inp, fake_generate, hooks)
+        self.assertNotIn('profile:personal_story', seen_prompts['cv'])
+        self.assertNotIn('love animals', seen_prompts['cv'])
+        self.assertIn('profile:personal_story', seen_prompts['letter'])
+        self.assertIn('profile:career_goals', seen_prompts['letter'])
+        self.assertIn('Trainee, Junior, and Entry-Level Adaptation', seen_prompts['letter'])
+        self.assertIn('1 to 2 crisp sentences max', seen_prompts['letter'])
+        self.assertIn('NEVER repeat', seen_prompts['letter'])
+        evidence_section = seen_prompts['letter'].split('\nEVIDENCE\n', 1)[1]
+        self.assertNotIn('Human-in-the-Loop', evidence_section)
+        self.assertNotIn('KI-Werkzeuge', evidence_section)
+
 
 class GermanCvQualityRegressionTests(unittest.TestCase):
     def test_voice_passes_custom_instructions_to_prompt(self):

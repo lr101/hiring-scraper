@@ -55,7 +55,8 @@ class ProfileIntegrationTests(unittest.TestCase):
 
     def test_application_personalization_is_saved_preserved_and_explicitly_cleared(self):
         profiles = self.profile_api()
-        context = dict(career_evidence='Built an academic prototype; reduced test time by 20%.',
+        context = dict(personal_story='Originally from Mexico, living in Heidelberg; love teamwork and animals.',
+                       career_evidence='Built an academic prototype; reduced test time by 20%.',
                        writing_samples='I explain the work in direct sentences.', cover_letter_example='',
                        wording_to_avoid='passionate, perfect fit', career_goals='Move into research coordination.',
                        work_preferences='Small teams, clear expectations; no regular travel.')
@@ -73,7 +74,7 @@ class ProfileIntegrationTests(unittest.TestCase):
     def test_application_personalization_rejects_unknown_and_oversized_fields(self):
         from pydantic import ValidationError
         profiles = self.profile_api()
-        for context in [{'career_evidence': 'x' * 12001}, {'writing_samples': 'x' * 12001},
+        for context in [{'personal_story': 'x' * 5001}, {'career_evidence': 'x' * 12001}, {'writing_samples': 'x' * 12001},
                         {'career_goals': 'x' * 5001}, {'work_preferences': 'x' * 5001},
                         {'wording_to_avoid': 'x' * 3001}, {'invented_credentials': True}]:
             with self.subTest(context=list(context)), self.assertRaises(ValidationError):
