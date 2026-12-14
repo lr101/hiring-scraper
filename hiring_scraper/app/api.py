@@ -49,6 +49,9 @@ from hiring_scraper.app.feed_schedules import (
     is_synthetic_germany_scope, next_scope_due, queue_arbeitsagentur_scope,
 )
 from hiring_scraper.app.default_job_feeds import ensure_default_job_feeds
+from hiring_scraper.app.feed_deduplication import (
+    RETIRED_FEED_STATUSES, canonical_feed_key, find_active_feed_by_canonical_key,
+)
 from hiring_scraper.app.company_identity import company_domain, find_company_by_website, is_hosted_job_site
 from hiring_scraper.geography import GERMAN_STATES, normalize_german_state
 from hiring_scraper.app.profiles import router as profiles_router, require_profile
@@ -1533,7 +1536,7 @@ def list_feeds(session: Session = Depends(get_session), *,
                company_id: Annotated[int | None, Query(ge=1)] = None,
                offset: Annotated[int, Query(ge=0)] = 0,
                limit: Annotated[int, Query(ge=1, le=100)] = 100) -> dict[str, Any]:
-    filters = [JobFeed.provider != "manual_job"]
+    filters = [JobFeed.provider != "manual_job", JobFeed.status != "duplicate"]
     if company_id is not None:
         filters.append(JobFeed.company_id == company_id)
     total = session.scalar(select(func.count(JobFeed.id)).where(*filters))
@@ -1581,8 +1584,18 @@ def create_managed_feed(request: ManagedFeedCreate,
     if company is None and website_url:
         company = find_company_by_website(session, website_url)
     if company is None and not request.company_id:
+        lookup_key = canonical_feed_key(
+            provider=source["provider"], feed_url=source["feed_url"],
+            board_url=source["board_url"], source_config=source_config,
+            company_source="managed_feed",
+        )
+        match_clause = (
+            or_(JobFeed.feed_url == source["feed_url"], JobFeed.canonical_feed_key == lookup_key)
+            if lookup_key else JobFeed.feed_url == source["feed_url"]
+        )
         source_company = session.scalar(select(Company).join(JobFeed).where(
-            JobFeed.feed_url == source["feed_url"]).order_by(Company.id).limit(1))
+            match_clause, JobFeed.status.notin_(tuple(RETIRED_FEED_STATUSES)),
+        ).order_by(Company.id).limit(1))
         if source_company is not None and (not request.website_url or not source_company.domain):
             company = source_company
     company_created = company is None
@@ -1629,30 +1642,47 @@ def create_managed_feed(request: ManagedFeedCreate,
             company.career_status = "jobs_feed_found"
         if company.website_url and not company.crawl_paused:
             company.next_discovery_at = utcnow()
+    feed_canonical_key = canonical_feed_key(
+        provider=source["provider"], feed_url=source["feed_url"],
+        board_url=source["board_url"], source_config=source_config,
+        company_id=company.id, company_source=company.source,
+    )
     duplicate = session.scalar(select(JobFeed).where(
         JobFeed.company_id == company.id, JobFeed.provider == source["provider"],
         JobFeed.feed_url == source["feed_url"]))
+    if duplicate is None and feed_canonical_key:
+        duplicate = find_active_feed_by_canonical_key(session, feed_canonical_key)
     company_edited = company_created or source_changes.tracked_values(company) != company_before
     if duplicate:
-        if track_company:
+        if track_company and duplicate.company_id == company.id:
             if company_edited:
                 source_changes.companies_changed(session, [company.id])
             session.commit()
             return {**_managed_feed_json(duplicate), "company_created": False, "already_tracked": True}
-        raise HTTPException(status_code=409, detail="This page is already managed for this company")
+        detail = ("This page is already managed for this company"
+                  if duplicate.company_id == company.id
+                  else "This page is already managed as a job feed")
+        raise HTTPException(status_code=409, detail=detail)
     now = utcnow()
     feed_values = dict(company_id=company.id, provider=source["provider"], tenant=source["tenant"],
-                   source_config=source_config, board_url=source["board_url"], feed_url=source["feed_url"], status="pending",
+                   source_config=source_config, board_url=source["board_url"], feed_url=source["feed_url"],
+                   canonical_feed_key=feed_canonical_key, status="pending",
                    enabled=True, job_count=0,
                    next_scan_at=now if source["provider"] != "arbeitsagentur" else None)
-    feed_id = session.scalar(insert(JobFeed).values(**feed_values).on_conflict_do_nothing(
-        index_elements=['company_id', 'provider', 'feed_url']).returning(JobFeed.id))
+    feed_id = session.scalar(insert(JobFeed).values(**feed_values).on_conflict_do_nothing().returning(JobFeed.id))
     already_tracked = feed_id is None
-    if already_tracked and not track_company:
-        raise HTTPException(status_code=409, detail="This page is already managed for this company")
-    feed = (session.get(JobFeed, feed_id) if feed_id is not None else
-            session.scalar(select(JobFeed).where(JobFeed.company_id == company.id,
-                JobFeed.provider == source['provider'], JobFeed.feed_url == source['feed_url'])))
+    if already_tracked:
+        feed = (find_active_feed_by_canonical_key(session, feed_canonical_key)
+                if feed_canonical_key else None) or session.scalar(select(JobFeed).where(
+                    JobFeed.company_id == company.id,
+                    JobFeed.provider == source['provider'], JobFeed.feed_url == source['feed_url']))
+        if not track_company or feed is None or feed.company_id != company.id:
+            detail = ("This page is already managed for this company"
+                      if feed is not None and feed.company_id == company.id
+                      else "This page is already managed as a job feed")
+            raise HTTPException(status_code=409, detail=detail)
+    else:
+        feed = session.get(JobFeed, feed_id)
     if source["provider"] == "arbeitsagentur" and not already_tracked:
         _schedule_managed_arbeitsagentur_feed(session, feed, now)
     if company_edited:
@@ -1670,6 +1700,8 @@ def update_managed_feed(feed_id: int, request: ManagedFeedUpdate,
         JobFeed.id == feed_id)).first()
     if feed is None:
         raise HTTPException(status_code=404, detail="Job feed not found")
+    if request.enabled is True and feed.status == "duplicate":
+        raise HTTPException(status_code=409, detail="This duplicate feed was consolidated into another feed")
     if (request.enabled is True and feed.provider == "arbeitsagentur" and
             not _is_managed_arbeitsagentur_feed(feed)):
         raise HTTPException(status_code=409, detail="This is an imported snapshot. Add a regional adapter from Job feeds to schedule searches.")
@@ -1715,14 +1747,26 @@ def update_managed_feed(feed_id: int, request: ManagedFeedUpdate,
     new_board_url = source["board_url"]
     new_tenant = source["tenant"]
     new_source_config = source_config
+    new_canonical_key = canonical_feed_key(
+        provider=new_provider, feed_url=new_url, board_url=new_board_url,
+        source_config=new_source_config, company_id=feed.company_id,
+        company_source=feed.company.source,
+    )
     if (new_url != feed.feed_url or new_provider != feed.provider or
             new_board_url != feed.board_url or new_tenant != feed.tenant or
             new_source_config != (feed.source_config or {})):
         duplicate = session.scalar(select(JobFeed).where(
             JobFeed.company_id == feed.company_id, JobFeed.provider == new_provider,
             JobFeed.feed_url == new_url, JobFeed.id != feed.id))
+        if duplicate is None and new_canonical_key:
+            duplicate = find_active_feed_by_canonical_key(
+                session, new_canonical_key, exclude_feed_id=feed.id,
+            )
         if duplicate:
-            raise HTTPException(status_code=409, detail="This page is already managed for this company")
+            detail = ("This page is already managed for this company"
+                      if duplicate.company_id == feed.company_id
+                      else "This page is already managed as a job feed")
+            raise HTTPException(status_code=409, detail=detail)
     changed_source = (new_url != feed.feed_url or new_provider != feed.provider or
                       new_board_url != feed.board_url or new_tenant != feed.tenant or
                       new_source_config != (feed.source_config or {}))
@@ -1783,6 +1827,7 @@ def update_managed_feed(feed_id: int, request: ManagedFeedUpdate,
         replacement = JobFeed(
             company_id=feed.company_id, provider=new_provider, tenant=new_tenant,
             source_config=new_source_config, board_url=new_board_url, feed_url=new_url,
+            canonical_feed_key=new_canonical_key,
             status="pending" if replacement_enabled else "paused", enabled=replacement_enabled,
             source_revision=1, job_count=0,
             next_scan_at=now if replacement_enabled and new_provider != "arbeitsagentur" else None,

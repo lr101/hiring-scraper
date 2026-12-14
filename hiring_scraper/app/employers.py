@@ -10,6 +10,9 @@ from sqlalchemy.orm import Session
 
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import dialect_insert
+from hiring_scraper.app.feed_deduplication import (
+    canonical_feed_key, find_active_feed_by_canonical_key,
+)
 from hiring_scraper.app.models import Company, JobFeed, utcnow
 
 _THIRD_PARTY_COMPANY_HOSTS = {
@@ -127,25 +130,39 @@ def _register_direct_feed(session: Session, company: Company, url: str, now: dat
     if provider == "personio":
         feed_parts = urlsplit(feed_url)
         board_url = f"{feed_parts.scheme}://{feed_parts.netloc}"
+    c_key = canonical_feed_key(
+        provider=provider, feed_url=feed_url, board_url=board_url,
+        company_id=company.id, company_source=company.source,
+    )
     feed = session.scalar(select(JobFeed).where(
         JobFeed.company_id == company.id, JobFeed.provider == provider,
         JobFeed.feed_url == feed_url))
+    if feed is None and c_key:
+        existing = find_active_feed_by_canonical_key(session, c_key)
+        if existing is not None:
+            if existing.company_id != company.id:
+                if not company.career_url_manual:
+                    company.career_url = board_url
+                    company.career_status = "jobs_feed_found"
+                return True
+            feed = existing
     if not company.career_url_manual:
         company.career_url = board_url
         company.career_status = "jobs_feed_found"
     if feed is None:
         statement = dialect_insert(session)(JobFeed).values(
             company_id=company.id, provider=provider, tenant=identified.get("tenant"),
-            board_url=board_url, feed_url=feed_url,
+            board_url=board_url, feed_url=feed_url, canonical_feed_key=c_key,
             status="pending", job_count=0, next_scan_at=now,
-        ).on_conflict_do_nothing(index_elements=[
-            JobFeed.company_id, JobFeed.provider, JobFeed.feed_url,
-        ])
+        ).on_conflict_do_nothing()
         feed_id = session.scalar(statement.returning(JobFeed.id))
         if feed_id is not None:
             feed = session.get(JobFeed, feed_id)
         else:
-            feed = session.scalar(select(JobFeed).where(
+            existing = find_active_feed_by_canonical_key(session, c_key) if c_key else None
+            if existing is not None and existing.company_id != company.id:
+                return True
+            feed = existing or session.scalar(select(JobFeed).where(
                 JobFeed.company_id == company.id, JobFeed.provider == provider,
                 JobFeed.feed_url == feed_url))
         if feed is None:
@@ -231,16 +248,21 @@ def upsert_job_employer(session: Session, feed: JobFeed, job_data: dict,
             not company.career_url_manual):
         company.career_url = career_url
         company.career_status = "career_page_found"
+        page_key = canonical_feed_key(
+            provider="html_jobs", feed_url=career_url, board_url=career_url,
+            company_id=company.id, company_source=company.source,
+        )
         page_feed = session.scalar(select(JobFeed).where(
             JobFeed.company_id == company.id, JobFeed.provider == "html_jobs",
             JobFeed.feed_url == career_url))
+        if page_feed is None and page_key:
+            page_feed = find_active_feed_by_canonical_key(session, page_key)
         if page_feed is None:
             statement = dialect_insert(session)(JobFeed).values(
                 company_id=company.id, provider="html_jobs", board_url=career_url,
-                feed_url=career_url, status="pending", job_count=0, next_scan_at=now,
-            ).on_conflict_do_nothing(index_elements=[
-                JobFeed.company_id, JobFeed.provider, JobFeed.feed_url,
-            ])
+                feed_url=career_url, canonical_feed_key=page_key, status="pending",
+                job_count=0, next_scan_at=now,
+            ).on_conflict_do_nothing()
             session.execute(statement)
     if company.website_url and (is_new or website_added):
         due = company.next_discovery_at

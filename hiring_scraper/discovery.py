@@ -414,12 +414,17 @@ def discover(seed, client, max_pages=24, max_depth=5):
         if direct:
             ats.insert(0,{**direct,'evidence_url':final,'evidence_kind':'redirect_or_board_page'})
         for provider in ats:
-            key = (provider['provider'], provider['tenant'] if provider['provider'] == 'telekom' else provider['board_url'])
-            source_key = (provider['provider'], provider.get('feed_url') or provider['board_url'])
             is_personio = provider['provider'] == 'personio'
-            existing_personio_board = personio_source_boards.get(source_key) if is_personio else None
             personio_scope = (re.fullmatch(r'/job/(\d+)/?', urlsplit(provider['board_url']).path)
                               if is_personio else None)
+            if is_personio and provider.get('tenant'):
+                tenant_key = provider['tenant'].casefold()
+                key = ('personio', tenant_key, personio_scope[1] if personio_scope else None)
+                source_key = ('personio', tenant_key)
+            else:
+                key = (provider['provider'], provider['tenant'] if provider['provider'] == 'telekom' else provider['board_url'])
+                source_key = (provider['provider'], provider.get('feed_url') or provider['board_url'])
+            existing_personio_board = personio_source_boards.get(source_key) if is_personio else None
             if key in board_keys or (existing_personio_board is None and (
                     len(result['boards']) >= 3 or
                     (source_key not in board_sources and len(board_sources) >= 3))):
