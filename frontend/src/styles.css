@@ -2114,7 +2114,7 @@ html[data-theme="dark"] .settings-page {
 .settings-link-rows a:hover { background: var(--st-accent-soft); }
 .settings-link-rows strong { display: block; font-size: 14px; font-weight: 650; }
 .settings-link-rows small { display: block; margin-top: 3px; color: var(--st-muted); font-size: 13px; }
-.settings-segmented { display: inline-flex; padding: 3px; border: 1px solid var(--st-line); border-radius: 9px; background: var(--st-surface); }
+.settings-segmented { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; border: 1px solid var(--st-line); border-radius: 9px; background: var(--st-surface); }
 .settings-segmented button {
   padding: 6px 14px; border: 0; border-radius: 7px; background: transparent; color: var(--st-muted); font: inherit; font-size: 13px; font-weight: 600;
   transition: background 150ms ease, color 150ms ease;

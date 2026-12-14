@@ -9,6 +9,9 @@ const CACHE_TTL_MS = 30_000
 type Usage = {
   connected: boolean
   available: boolean
+  provider?: string
+  label?: string
+  metered?: boolean
   used_percent: number | null
   resets_at: number | null
   long_used_percent: number | null
@@ -181,7 +184,7 @@ export default function StatusPopover() {
 
         <section className="usage-tile" aria-labelledby="header-usage-heading">
           <div className="usage-tile-head">
-            <h2 id="header-usage-heading">ChatGPT subscription</h2>
+            <h2 id="header-usage-heading">{usage?.provider || 'AI subscription'}</h2>
             <span>{usage?.connected ? 'Connected' : usage ? 'Not connected' : usageFailed ? 'Unavailable' : 'Checking…'}</span>
           </div>
           {usage?.connected && usage.available && usage.used_percent != null ? <>
@@ -189,8 +192,10 @@ export default function StatusPopover() {
             {weekly && usage.long_used_percent != null && <UsageMeter label={weekly} percent={usage.long_used_percent} resets={usage.long_resets_at} />}
           </> : <p className="usage-tile-empty">
             {usage && !usage.connected
-              ? <>Connect ChatGPT in <a href="/settings#ai" onClick={() => setOpen(false)}>Settings</a> to draft documents.</>
-              : usageFailed ? 'Usage limits are not available right now.' : 'Reading subscription limits…'}
+              ? <>Connect {usage.label || 'an AI provider'} in <a href="/settings#ai" onClick={() => setOpen(false)}>Settings</a> to draft documents.</>
+              : usage?.connected && usage.metered === false
+                ? `${usage.label || 'This provider'} is connected. Check quota in your provider account.`
+                : usageFailed ? 'Usage limits are not available right now.' : 'Reading subscription limits…'}
           </p>}
         </section>
       </div>

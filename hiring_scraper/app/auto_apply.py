@@ -1861,7 +1861,8 @@ def _enqueue_layout_repair(factory, spec):
                 or effective_mode(settings.mode) != row.mode):
             return
         request = {'job_id': row.job_id, 'language': spec['language'], 'mode': 'full',
-                   'model': codex_runtime.selected_model() or '', 'layout_repair': spec['layout_repair'],
+                   'model': codex_runtime.selected_model() or '',
+                   'provider': codex_runtime.selected_provider(), 'layout_repair': spec['layout_repair'],
                    'input_digest': spec['digest']}
         application_preparation_queue.enqueue_repair(
             session, row.profile_id, row.job_id, request, spec['revisions'], spec['task_id'])
@@ -3397,7 +3398,8 @@ def advance_preparing_once(*, session_factory=None) -> int:
             application_preparation_queue.enqueue_task(
                 spec['profile_id'], spec['job_id'], 'prepare',
                 {'job_id': spec['job_id'], 'language': spec['language'], 'mode': 'full',
-                 'model': codex_runtime.selected_model() or ''},
+                 'model': codex_runtime.selected_model() or '',
+                 'provider': codex_runtime.selected_provider()},
                 automatic=True, extra={'base_revisions': spec['revisions']},
             )
         except (HTTPException, application_preparation_queue.TaskError) as error:

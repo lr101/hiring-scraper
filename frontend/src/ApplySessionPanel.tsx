@@ -36,7 +36,7 @@ type Session = {
 }
 
 const STATE_LABEL: Record<Session['state'], string> = {
-  starting: 'Opening', ready: 'Ready', filling: 'Codex is filling', review: 'Ready for your review',
+  starting: 'Opening', ready: 'Ready', filling: 'AI is filling', review: 'Ready for your review',
   user: 'You are in control', failed: 'Stopped', closed: 'Closed',
 }
 const SPECIAL_KEYS = new Set(['Enter', 'Backspace', 'Tab', 'Escape', 'Delete', 'ArrowUp', 'ArrowDown', 'ArrowLeft',
@@ -246,7 +246,7 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
     <div className="apply-session-head">
       <div>
         <h2 id="apply-session-heading">Fill the application form</h2>
-        <p className="finish-help">Codex opens the employer's form here and fills it from your profile and documents.
+        <p className="finish-help">The connected AI assistant opens the employer's form here and fills it from your profile and documents.
           You watch, review and submit it yourself. Radius never submits for you.</p>
       </div>
       {session && !ended && <span className={`apply-session-state state-${session.state}`} role="status">{STATE_LABEL[session.state]}</span>}
@@ -257,9 +257,9 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
       <SkeletonBlock width={210} height={42} radius={8} />
     </div> : (!session || ended) && <div className="preparation-actions">
       <button type="button" className="primary-button" disabled={!connected || closed || Boolean(busy) || Boolean(companyLimit?.blocked)} onClick={() => void start()}>
-        {busy || (ended ? 'Start a new session' : 'Fill application with Codex')}
+        {busy || (ended ? 'Start a new session' : 'Fill application with AI')}
       </button>
-      {!connected && <a className="settings-inline-link" href="/settings#applications">Connect ChatGPT in Settings →</a>}
+      {!connected && <a className="settings-inline-link" href="/settings#applications">Connect AI in Settings →</a>}
       {ended && session?.message && <span className="finish-help">{session.message}</span>}
     </div>}
     {(!session || ended) && companyLimit?.blocked && <p className="preparation-warning" role="status">{companyLimit.message}</p>}
@@ -329,7 +329,7 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
             }}
             onPaste={event => { if (interactive) send({ type: 'text', text: event.clipboardData.getData('text') }) }} />
           {session.agent_running && <div className="apply-session-overlay">
-            <span>Codex is filling in the form…</span>
+            <span>AI is filling in the form…</span>
             <button type="button" onClick={() => void action('/takeover')}>Take over</button>
           </div>}
         </div>
@@ -346,9 +346,9 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
       <div className="preparation-actions">
         {!session.agent_running && session.state !== 'starting' && <>
           <input ref={instructionInput} className="apply-session-instruction" value={instruction} maxLength={1000}
-            placeholder="Optional note for Codex, e.g. “I logged in, continue”"
+            placeholder="Optional note for the assistant, e.g. “I logged in, continue”"
             onChange={event => setInstruction(event.target.value)} />
-          <button type="button" onClick={() => { void action('/resume', { instruction }); setInstruction('') }}>Let Codex continue</button>
+          <button type="button" onClick={() => { void action('/resume', { instruction }); setInstruction('') }}>Let AI continue</button>
         </>}
         <button ref={endSessionButton} type="button" onClick={() => { if (window.confirm('Close the browser session? Unsent form data is lost.')) void action('') }}>
           End session

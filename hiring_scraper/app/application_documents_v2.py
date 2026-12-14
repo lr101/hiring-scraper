@@ -409,7 +409,11 @@ def _run_layout_repair(profile_id, request, progress, inputs, digest, photo):
         return application_pdf.render_document(kind, body, photo_png=photo if kind == 'cv' else None)
 
     progress('review')
-    generate = pipeline.codex_generate(model=request.get('model') or None, cancelled=progress.cancelled)
+    generate = pipeline.codex_generate(
+        model=request.get('model') or None,
+        cancelled=progress.cancelled,
+        provider=request.get('provider') or None,
+    )
     used = (progress.load('layout_attempts') or {}).get('used', 0)
     for attempt in range(used + 1, pipeline.LAYOUT_REPAIR_ATTEMPTS + 1):
         progress.checkpoint('layout_attempts', {'used': attempt})
@@ -460,7 +464,11 @@ def run_prepare(profile_id, request, progress):
         commit=lambda key, checkpoint, outputs: _publish_stage(
             profile_id, job_id, progress, digest, request, key, checkpoint, outputs),
     )
-    generate = pipeline.codex_generate(model=request.get('model') or None, cancelled=progress.cancelled)
+    generate = pipeline.codex_generate(
+        model=request.get('model') or None,
+        cancelled=progress.cancelled,
+        provider=request.get('provider') or None,
+    )
     result = pipeline.prepare_documents(inputs, generate, hooks, render)
     stage_states = {name: stats.get('state') for name, stats in (result.stages or {}).items()
                     if isinstance(stats, dict)}
@@ -478,7 +486,11 @@ def run_revise(profile_id, request, progress):
         body = source.body
         fields, _ = snapshot_inputs(session, profile_id, job_id, source.language)
     progress('revising')
-    generate = pipeline.codex_generate(model=request.get('model') or None, cancelled=progress.cancelled)
+    generate = pipeline.codex_generate(
+        model=request.get('model') or None,
+        cancelled=progress.cancelled,
+        provider=request.get('provider') or None,
+    )
     revision = pipeline.revise_unit(body, kind, unit_id, request['instruction'], _preparation_input(fields), generate)
     original = unit_by_id(MODELS[kind].model_validate(body), unit_id)
     return {'applied': False, 'document': kind, 'base_version': request['base_version'],
@@ -577,8 +589,10 @@ def _base_revisions(session, profile_id, job_id):
 @router.post('/{profile_id}/application-documents/prepare', status_code=202)
 def start_preparation(profile_id: int, request: PrepareRequest, session: Session = Depends(get_session)):
     from hiring_scraper.app import codex_runtime
-    if not codex_runtime.status()['enabled']:
-        raise HTTPException(503, 'Connect ChatGPT in Radius settings before preparing documents.')
+    state = codex_runtime.status()
+    if not state['enabled']:
+        label = state.get('label') or 'your AI provider'
+        raise HTTPException(503, f'Connect {label} in Radius settings before preparing documents.')
     require_profile(profile_id, session)
     try:
         snapshot_inputs(session, profile_id, request.job_id, request.language, request.mode)
@@ -587,7 +601,11 @@ def start_preparation(profile_id: int, request: PrepareRequest, session: Session
         raise HTTPException(status, error.message) from None
     base_revisions = _base_revisions(session, profile_id, request.job_id)
     session.rollback()
-    payload = {**request.model_dump(), 'model': codex_runtime.selected_model() or ''}
+    payload = {
+        **request.model_dump(),
+        'model': codex_runtime.selected_model() or '',
+        'provider': codex_runtime.selected_provider(),
+    }
     task = queue.enqueue_task(profile_id, request.job_id, 'prepare', payload, extra={'base_revisions': base_revisions})
     return _json({'task': public_task(task)}, 202)
 
@@ -675,8 +693,10 @@ def revert_document(profile_id: int, kind: Kind, job_id: int, request: RevertReq
 def revise_document(profile_id: int, kind: Kind, job_id: int, request: ReviseRequest,
                     session: Session = Depends(get_session)):
     from hiring_scraper.app import codex_runtime
-    if not codex_runtime.status()['enabled']:
-        raise HTTPException(503, 'Connect ChatGPT in Radius settings before revising documents.')
+    state = codex_runtime.status()
+    if not state['enabled']:
+        label = state.get('label') or 'your AI provider'
+        raise HTTPException(503, f'Connect {label} in Radius settings before revising documents.')
     require_profile(profile_id, session)
     current = latest(session, profile_id, job_id, kind)
     if current is None:
@@ -686,7 +706,9 @@ def revise_document(profile_id: int, kind: Kind, job_id: int, request: ReviseReq
     if unit_by_id(MODELS[kind].model_validate(current.body), request.unit_id) is None:
         raise HTTPException(422, 'This part of the document no longer exists. Reload to continue.')
     payload = {'job_id': job_id, 'document': kind, 'unit_id': request.unit_id, 'instruction': request.instruction,
-               'base_version': current.version, 'base_revision': current.revision, 'model': codex_runtime.selected_model() or ''}
+               'base_version': current.version, 'base_revision': current.revision,
+               'model': codex_runtime.selected_model() or '',
+               'provider': codex_runtime.selected_provider()}
     session.rollback()
     task = queue.enqueue_task(profile_id, job_id, 'revise', payload)
     return _json({'task': public_task(task)}, 202)

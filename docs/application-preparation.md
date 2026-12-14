@@ -6,10 +6,7 @@ the imported base CV and choose **Confirm and save base CV**. Radius stores the
 structured document and projects its career facts for matching. The history
 IDs, employers and dates must agree across translations.
 
-Connect a subscription through **Continue with ChatGPT** on the application page
-or in Settings. Radius uses the bundled Codex runtime and the connected
-account's entitlement. Device sign-in can require permission from the account
-or workspace. The device code expires after 15 minutes.
+Choose an AI provider in Settings (**ChatGPT**, **Claude**, or **Google Antigravity**) and connect its subscription through **Continue with ChatGPT**, **Continue with Claude**, or **Continue with Google Antigravity**. Radius uses the bundled subscription runtimes (`codex`, `claude`, and `agy`) and the connected account's entitlement — no API key is needed. ChatGPT uses a 15-minute device code sign-in; Claude and Google Antigravity open a browser OAuth URL and complete sign-in when you paste the authorization code (or callback URL) back into Settings.
 
 **Prepare documents** creates a CV and then a cover letter. **Full** mode also
 reviews the pair. **Fast** skips model review. The worker keeps completed
@@ -79,11 +76,11 @@ starts without saved cookies, so an employer login lasts only for that session.
 ## Data and deployment
 
 - Radius sends the selected base CV, relevant profile preferences and job
-  context to the connected Codex runtime. Voice notes and language-matched
+  context to the connected AI runtime (ChatGPT/Codex, Claude, or Google Antigravity). Voice notes and language-matched
   style examples guide wording. Profile photos are used by the local renderer.
-- `RADIUS_CODEX_BIN` can point a local API or worker to the pinned Codex binary
-  from `runtime/codex`. `RADIUS_CODEX_STATE_DIR` selects its private persistent
-  state directory. Compose mounts the state volume at `/var/lib/radius/codex`.
+- `RADIUS_CODEX_BIN`, `RADIUS_CLAUDE_BIN`, and `RADIUS_ANTIGRAVITY_BIN` can point a local API or worker to the pinned runtimes
+  from `runtime/codex`, `runtime/claude`, and `runtime/antigravity`. `RADIUS_AI_PROVIDER` selects the default provider (`codex`, `claude`, or `antigravity`). `RADIUS_CODEX_STATE_DIR` selects the private persistent
+  state directory shared across providers. Compose mounts the state volume at `/var/lib/radius/codex`.
   Use a private Radius deployment with its existing access controls. An
   authenticated connection can invoke the server's connected subscription.
 - The structured documents and verified PDFs are stored in PostgreSQL. Radius

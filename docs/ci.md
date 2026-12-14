@@ -80,6 +80,19 @@ The value must be a positive whole number of seconds. It changes the stack start
 
 [Container CI](../.github/workflows/container-images.yml) runs on pull requests, pushes to `main`, pushes of `v*` tags, and manual dispatch. It has no path filters, so documentation-only pull requests also produce the required check. Require both stable **Container checks** and **Radius browser** statuses in a ruleset or branch protection rule for `main`; optionally require review and an up-to-date branch. Repository administrators configure those GitHub settings separately from the workflow.
 
+### Heavy dependency layers and caching
+
+`Dockerfile` isolates large, infrequently changing dependencies into dedicated build stages ahead of `pyproject.toml`, `uv.lock`, application code, and the frontend bundle:
+
+- `chromium-runtime`: installs Playwright Chromium and its OS shared libraries pinned by `runtime/playwright/requirements.txt` (verified against `uv.lock` in `tests/test_docker_layers.py`).
+- `semantic-model-build`: fetches and SHA-256-verifies `intfloat/multilingual-e5-small` from `runtime/semantic-model/manifest.json`.
+- `codex-build`, `claude-build`, and `antigravity-build`: export the pinned native Linux binaries from `runtime/codex`, `runtime/claude`, and `runtime/antigravity`.
+- `runtime-base`: assembles those immutable layers so normal code or frontend edits only rebuild the final lightweight `app` layers.
+
+In GitHub Actions, `publish` warms GHCR registry build caches (`buildcache-runtime-base`, `buildcache-app`, `buildcache-db`) alongside GHA caches, and the `application-browser` job caches Playwright Chromium (keyed on `runtime/playwright/requirements.txt`) and the exported AI runtimes (keyed on their lockfiles/manifests).
+
+Dependabot checks base Docker images monthly and ignores weekly `playwright` bumps. The monthly [Upgrade heavy runtime dependencies](../.github/workflows/upgrade-heavy-deps.yml) workflow (also triggerable manually) runs `scripts/ci/upgrade_heavy_deps.py --apply` to upgrade Codex, Claude, Antigravity, and Playwright together on an occasional cadence.
+
 ### Browser checks
 
 To reproduce the browser jobs after installing the locked Python/frontend dependencies, and full Playwright Chromium with its OS dependencies, install the pinned Codex runtime and run both shards in the same shell:

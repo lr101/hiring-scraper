@@ -61,11 +61,11 @@ export function taskErrorMessage(task: Task) {
     case 'not_connected':
     case 'auth_required':
     case 'not_authenticated':
-    case 'http_401': return 'Reconnect ChatGPT, then retry.'
-    case 'usage_limit': return 'The connected ChatGPT account has reached its usage limit. Try again when the limit resets.'
-    case 'runtime_unavailable': return 'The ChatGPT connection is unavailable. Check the connection and retry.'
-    case 'timeout': return 'ChatGPT did not respond in time.'
-    case 'busy': return 'The ChatGPT connection is busy.'
+    case 'http_401': return 'Reconnect your AI provider in Settings, then retry.'
+    case 'usage_limit': return 'The connected AI account has reached its usage limit. Try again when the limit resets.'
+    case 'runtime_unavailable': return 'The AI connection is unavailable. Check the connection and retry.'
+    case 'timeout': return 'The AI provider did not respond in time.'
+    case 'busy': return 'The AI connection is busy.'
     case 'provider_error': return 'The AI service returned an error.'
     case 'invalid_json':
     case 'invalid_response': return 'The AI service returned an invalid response.'

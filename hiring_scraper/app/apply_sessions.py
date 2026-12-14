@@ -125,8 +125,10 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
     existing = apply_session.find(profile_id, request.job_id)
     if existing is not None:
         return existing.snapshot()
-    if not codex_runtime.status()['enabled']:
-        raise HTTPException(503, 'Connect ChatGPT in Radius settings before filling applications.')
+    state = codex_runtime.status()
+    if not state['enabled']:
+        label = state.get('label') or 'your AI provider'
+        raise HTTPException(503, f'Connect {label} in Radius settings before filling applications.')
     job = auto_apply._load_job(session, request.job_id)
     if job is None:
         raise HTTPException(404, 'Job not found')

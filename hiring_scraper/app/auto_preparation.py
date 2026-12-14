@@ -63,7 +63,9 @@ def _queue_structured(session, profile, job, language, current):
     session.rollback()
     application_preparation_queue.enqueue_task(
         profile_id, job_id, 'prepare',
-        {'job_id': job_id, 'language': language, 'mode': 'full', 'model': codex_runtime.selected_model() or ''},
+        {'job_id': job_id, 'language': language, 'mode': 'full',
+         'model': codex_runtime.selected_model() or '',
+         'provider': codex_runtime.selected_provider()},
         automatic=True, extra={'base_revisions': revisions},
     )
     return True
