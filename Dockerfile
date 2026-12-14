@@ -1,18 +1,18 @@
-FROM node:26-alpine@sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94 AS codex-build
+FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS codex-build
 WORKDIR /codex-build
 COPY runtime/codex/package.json runtime/codex/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
 COPY runtime/codex/export-runtime.mjs ./
 RUN node export-runtime.mjs /codex-runtime
 
-FROM node:26-bookworm-slim@sha256:bc0a2afd3b74ce12222fc8bab99271e66257f021078f5f4a5d687a77d280c1d9 AS claude-build
+FROM node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS claude-build
 WORKDIR /claude-build
 COPY runtime/claude/package.json runtime/claude/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
 COPY runtime/claude/export-runtime.mjs ./
 RUN node export-runtime.mjs /claude-runtime
 
-FROM node:26-bookworm-slim@sha256:bc0a2afd3b74ce12222fc8bab99271e66257f021078f5f4a5d687a77d280c1d9 AS antigravity-build
+FROM node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f AS antigravity-build
 WORKDIR /antigravity-build
 COPY runtime/antigravity/manifest.json runtime/antigravity/export-runtime.mjs ./
 RUN node export-runtime.mjs /antigravity-runtime
@@ -22,7 +22,7 @@ WORKDIR /semantic-model-build
 COPY runtime/semantic-model/manifest.json runtime/semantic-model/fetch.py ./
 RUN python fetch.py /opt/models/multilingual-e5-small
 
-FROM node:26-alpine@sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94 AS frontend-build
+FROM node:26-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS frontend-build
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
