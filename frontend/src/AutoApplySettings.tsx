@@ -48,6 +48,14 @@ type CircuitBreakerStatus = {
   threshold: number
 }
 
+type SendWindowStatus = {
+  start_hour: number
+  end_hour: number
+  timezone: string
+  open: boolean
+  next_open_at: string | null
+}
+
 type ScorecardData = {
   window_days: number
   totals: Record<string, number>
@@ -63,6 +71,7 @@ type ScorecardData = {
 
 type AutoApplyLiveStatus = {
   live_allowed: boolean
+  send_window?: SendWindowStatus
   circuit_breaker?: CircuitBreakerStatus
   smtp: { configured: boolean }
   sent_copy?: {
@@ -185,6 +194,9 @@ function formatReason(item: AutoApplicationItem): string | null {
   if (item.reason === 'circuit_breaker_paused') {
     return 'Sending paused by the safety circuit breaker.'
   }
+  if (item.reason === 'outside_send_window') {
+    return 'Waiting for the sending window (07:00–22:00).'
+  }
   if (item.reason === 'company_cooldown') {
     return 'Recently applied to this company — another role is allowed 15 days later.'
   }
@@ -207,9 +219,14 @@ function formatDate(iso: string | null): string {
   return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 }
 
+function formatHour(hour: number): string {
+  return `${String(hour).padStart(2, '0')}:00`
+}
+
 function extractLiveStatus(data: AutoApplyStatusResponse): AutoApplyLiveStatus {
   return {
     live_allowed: data.live_allowed ?? false,
+    send_window: data.send_window,
     circuit_breaker: data.circuit_breaker,
     smtp: data.smtp,
     sent_copy: data.sent_copy,
@@ -648,6 +665,7 @@ export default function AutoApplySettings() {
   const settings = savedSettings
   const { smtp, sent_copy: sentCopy, notify, inbox, sheet, counts } = liveStatus
   const liveAllowed = liveStatus.live_allowed
+  const sendWindow = liveStatus.send_window
   const breaker = liveStatus.circuit_breaker
   const notifyConfigured = Boolean(notify?.configured)
   const thresholdsDirty =
@@ -759,6 +777,14 @@ export default function AutoApplySettings() {
         </p>
         <p className="auto-apply-stat-meta">
           {activeChannelsLabel} · Scores {settings.min_score}–{Math.max(settings.min_score, settings.manual_score - 1)}
+          {sendWindow && (
+            <>
+              <br />
+              {sendWindow.open
+                ? `Send hours: ${formatHour(sendWindow.start_hour)}–${formatHour(sendWindow.end_hour)} (${sendWindow.timezone})`
+                : `Send hours: ${formatHour(sendWindow.start_hour)}–${formatHour(sendWindow.end_hour)} (${sendWindow.timezone}) · Resumes ${formatDate(sendWindow.next_open_at)}`}
+            </>
+          )}
         </p>
       </div>
 
@@ -1173,7 +1199,7 @@ export default function AutoApplySettings() {
           <div className="settings-row">
             <div className="settings-row-label">
               <h3 id="auto-apply-mode-heading">Mode &amp; channels</h3>
-              <p>Dry run prepares documents and previews applications without contacting employers. Live mode submits by email or website within the shared daily cap.</p>
+              <p>Dry run prepares documents and previews applications without contacting employers. Live mode submits by email or website between 07:00 and 22:00 within the shared daily cap.</p>
             </div>
             <div className="settings-row-control">
               <div className="settings-segmented" role="radiogroup" aria-labelledby="auto-apply-mode-heading">
