@@ -248,6 +248,24 @@ try {
   console.log('CV entry header assertions passed')
 
   globalThis.window ??= { localStorage: { getItem: () => null, setItem() {} } }
+  const { default: ManualQueue } = await server.ssrLoadModule('/src/ManualQueue.tsx')
+  const manual = (mode, recheck, disabledReason = '') => renderToStaticMarkup(React.createElement(ManualQueue, {
+    summary: { manual_counts: { live: 27, dry_run: 3 }, blockers: { documents: 21, captcha: 6 }, recheck },
+    mode, blocker: 'documents', disabledReason, requireApproval: false,
+  }))
+  const live = manual('live', null)
+  assert.match(live, /Live \(27\)/)
+  assert.match(live, /Dry run \(3\)/)
+  assert.match(live, /aria-pressed="true">PDF layout \(21\)/)
+  assert.match(live, /CAPTCHA \(6\)/)
+  assert.match(live, /Eligible applications may be sent automatically/)
+  assert.match(manual('dry_run', null), /No applications will be sent/)
+  assert.match(manual('live', null, 'Paused'), /disabled=""[^>]*>Re-evaluate all/)
+  const running = manual('live', { mode: 'live', running: true, checked: 23, queued: 4 })
+  assert.match(running, /23 checked · 4 queued for preparation/)
+  assert.doesNotMatch(running, /Re-evaluate all<\/button>/)
+  console.log('Manual queue assertions passed')
+
   const { default: SettingsPage } = await server.ssrLoadModule('/src/SettingsPage.tsx')
   const settings = renderToStaticMarkup(React.createElement(SettingsPage))
   const order = ['<h1>Settings</h1>', 'aria-label="Settings sections"', 'id="ai-heading"',

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import ManualQueue, { type ManualSummary } from './ManualQueue'
 import AutoApplicationPreview from './AutoApplicationPreview'
 import AutoApplyInbox, { type InboxStatusData } from './AutoApplyInbox'
 import { SkeletonBlock, SkeletonLine } from './Skeleton'
@@ -167,6 +168,8 @@ function formatReason(item: AutoApplicationItem): string | null {
   if (item.reason === 'very_fitting_manual') {
     return 'Very fitting match — left for you to apply personally.'
   }
+  if (item.reason === 'ambiguous_channel') return 'No clear application email or website was found.'
+  if (item.reason === 'bounced') return 'The email bounced. Check the recipient before applying again.'
   if (item.reason === 'form_ready') {
     return 'Web-form application — open the apply link to complete manually.'
   }
@@ -250,6 +253,11 @@ export default function AutoApplySettings() {
   const [total, setTotal] = useState(0)
   const [page, setPage] = useState(0)
   const [stateFilter, setStateFilter] = useState<string>('all')
+  const [manual, setManual] = useState<ManualSummary | null>(null)
+  const [listError, setListError] = useState('')
+  const [modeFilter, setModeFilter] = useState<AutoApplyMode | null>(null)
+  const [blocker, setBlocker] = useState('')
+  const manualMode = stateFilter === 'needs_manual' ? modeFilter ?? savedSettings?.mode ?? 'dry_run' : null
   const [listReloadKey, setListReloadKey] = useState(0)
   const [loadingList, setLoadingList] = useState(false)
   const [resolvingId, setResolvingId] = useState<number | null>(null)
@@ -343,29 +351,66 @@ export default function AutoApplySettings() {
     setLoadingList(true)
     const params = new URLSearchParams({ offset: String(page * pageSize), limit: String(pageSize) })
     if (stateFilter !== 'all') params.set('state', stateFilter)
+    if (manualMode) {
+      params.set('mode', manualMode)
+      if (blocker) params.set('blocker', blocker)
+    }
     fetch(`${API}/api/v1/auto-apply/applications?${params.toString()}`, {
       cache: 'no-store',
       signal: controller.signal,
     })
       .then(response => {
         if (!response.ok) throw new Error()
-        return response.json() as Promise<{ items: AutoApplicationItem[]; total: number }>
+        return response.json() as Promise<{ items: AutoApplicationItem[]; total: number } & ManualSummary>
       })
       .then(data => {
+        if (controller.signal.aborted) return
+        setListError('')
+        setManual(stateFilter === 'needs_manual' ? data : null)
+        if (page > 0 && data.total <= page * pageSize) setPage(0)
+        if (stateFilter === 'needs_manual' && blocker && !data.blockers[blocker]) setBlocker('')
         setItems(data.items ?? [])
         setTotal(data.total ?? 0)
       })
       .catch(() => {
+        if (!controller.signal.aborted) {
+          setListError('Could not refresh applications. Try again.')
+          setItems([])
+          setTotal(0)
+        }
       })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingList(false)
       })
     return () => controller.abort()
-  }, [stateFilter, page, listReloadKey])
+  }, [stateFilter, page, listReloadKey, manualMode, blocker])
 
   const reloadActivity = useCallback(() => {
     setListReloadKey(prev => prev + 1)
   }, [])
+
+  useEffect(() => {
+    if (activeTab !== 'queue' || stateFilter !== 'needs_manual' || !manual?.recheck?.running) return
+    const timer = window.setInterval(() => {
+      reloadActivity()
+      void refreshLiveStatus()
+    }, 10000)
+    return () => window.clearInterval(timer)
+  }, [activeTab, stateFilter, manual?.recheck?.running, reloadActivity, refreshLiveStatus])
+
+  async function recheckManual() {
+    const response = await fetch(`${API}/api/v1/auto-apply/recheck-manual`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: manualMode }),
+    })
+    const data = await response.json().catch(() => null)
+    if (!response.ok) throw new Error(data?.detail || 'Could not start re-evaluation.')
+    setManual(prev => prev && { ...prev, recheck: data })
+    setPage(0)
+    setBlocker('')
+    reloadActivity()
+  }
 
   const handleInboxChanged = useCallback(async () => {
     reloadActivity()
@@ -547,6 +592,8 @@ export default function AutoApplySettings() {
   }
 
   function jumpToQueueFilter(filter: string) {
+    setModeFilter(null)
+    setBlocker('')
     setStateFilter(filter)
     setPage(0)
     selectTab('queue')
@@ -615,6 +662,7 @@ export default function AutoApplySettings() {
   const awaitingCount = counts.awaiting_approval ?? 0
   const uncertainCount = counts.uncertain ?? 0
   const manualCount = counts.needs_manual ?? 0
+  const manualLabel = `${counts.manual_live ?? 0} live · ${counts.manual_dry_run ?? 0} dry run`
   const inboxSuggestions = inbox?.counts.suggestions ?? 0
   const attentionTotal = awaitingCount + uncertainCount + inboxSuggestions
   const totalLedger =
@@ -656,7 +704,7 @@ export default function AutoApplySettings() {
     { value: 'all', label: 'All' },
     { value: 'awaiting_approval', label: `Awaiting approval (${awaitingCount})` },
     { value: 'uncertain', label: `Check status (${uncertainCount})` },
-    { value: 'needs_manual', label: `Needs manual (${manualCount})` },
+    { value: 'needs_manual', label: `Needs manual (${manualLabel})` },
     { value: 'sent', label: `Sent (${counts.sent ?? 0})` },
     { value: 'dry_run_done', label: `Dry run (${counts.dry_run_done ?? 0})` },
     { value: 'skipped', label: `Left for you (${counts.skipped ?? 0})` },
@@ -738,7 +786,7 @@ export default function AutoApplySettings() {
           )}
           {manualCount > 0 && (
             <button type="button" className="auto-apply-inline-pill" onClick={() => jumpToQueueFilter('needs_manual')}>
-              {manualCount} needs manual
+              Needs manual · {manualLabel}
             </button>
           )}
           {attentionTotal === 0 && manualCount === 0 && (
@@ -878,18 +926,37 @@ export default function AutoApplySettings() {
                 role="tab"
                 aria-selected={stateFilter === tab.value}
                 className={stateFilter === tab.value ? 'active' : ''}
-                onClick={() => {
-                  setStateFilter(tab.value)
-                  setPage(0)
-                }}
+                onClick={() => jumpToQueueFilter(tab.value)}
               >
                 {tab.label}
               </button>
             ))}
           </div>
 
-          {items.length === 0 ? (
-            <p className="settings-note auto-apply-empty">No auto-apply activity in this view yet.</p>
+          {listError && <p className="settings-error" role="alert">{listError}</p>}
+          {manualMode && manual && !listError && (
+            <ManualQueue
+              key={manualMode + String(settings.require_approval)}
+              summary={manual}
+              mode={manualMode}
+              blocker={blocker}
+              requireApproval={settings.require_approval}
+              disabledReason={manualMode !== settings.mode ? 'Only the configured mode can be re-evaluated.'
+                : !settings.enabled ? 'Enable auto-apply to re-evaluate these applications.'
+                : manualMode === 'live' && (!liveAllowed || breaker?.paused) ? 'Live sending is locked or paused.'
+                : ''}
+              onFilter={(mode, reason) => {
+                if (mode !== manualMode) setManual(null)
+                if (mode !== manualMode || reason !== blocker) setItems([])
+                setModeFilter(mode)
+                setBlocker(reason)
+                setPage(0)
+              }}
+              onRecheck={recheckManual}
+            />
+          )}
+          {listError ? null : items.length === 0 ? (
+            <p className="settings-note auto-apply-empty">{loadingList ? 'Loading applications…' : 'No auto-apply activity in this view yet.'}</p>
           ) : (
             <ul className="auto-apply-list">
               {items.map(item => {

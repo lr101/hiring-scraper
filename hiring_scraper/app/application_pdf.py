@@ -61,6 +61,14 @@ class RenderResult:
     telemetry: dict = field(default_factory=dict)
 
 
+LAYOUT_FINDINGS = frozenset({
+    'extra_page',
+    'cv_page_limit',
+    'letter_page_limit',
+    'overflow',
+})
+
+
 AUTO_APPLY_STRICT_CHECKS = frozenset({
     'page_count',
     'overflow',

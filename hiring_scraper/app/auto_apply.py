@@ -409,12 +409,14 @@ def live_sends_today(session: Session, profile_id: int, *, ignore_ledger_id: int
 def ledger_counts(session: Session, profile_id: int | None, settings: AutoApplySettings | None) -> dict[str, int]:
     counts = dict.fromkeys(ALL_LEDGER_STATES, 0)
     if profile_id is not None:
-        for state, count in session.execute(
-            select(AutoApplication.state, func.count())
+        for state, mode, count in session.execute(
+            select(AutoApplication.state, AutoApplication.mode, func.count())
             .where(AutoApplication.profile_id == profile_id)
-            .group_by(AutoApplication.state)
+            .group_by(AutoApplication.state, AutoApplication.mode)
         ).all():
-            counts[state] = int(count)
+            counts[state] += int(count)
+            if state == 'needs_manual':
+                counts[f'manual_{mode}'] = int(count)
     counts['sent_today'] = live_sends_today(session, profile_id) if profile_id is not None else 0
     counts['daily_limit'] = min(int(settings.daily_limit), 25) if settings is not None else 25
     return counts
@@ -1675,14 +1677,6 @@ def _skip(row: AutoApplication, reason: str, now: datetime) -> str:
     return 'skipped'
 
 
-_BLOCKING_FINDING_CODES = frozenset({
-    'extra_page',
-    'cv_page_limit',
-    'letter_page_limit',
-    'overflow',
-})
-
-
 def _language(profile: UserProfile, job: Job) -> str | None:
     return auto_preparation.detect_posting_language(job.description or job.title, allow_default=False)
 
@@ -1729,7 +1723,7 @@ def _task_is_active(task: dict[str, Any] | None) -> bool:
 
 
 def _task_matches_prepare(task: dict[str, Any] | None, language: str) -> bool:
-    if not task or task.get('kind') != 'prepare':
+    if not task or task.get('kind') != 'prepare' or (task.get('request') or {}).get('layout_repair'):
         return False
     req_language = (task.get('request') or {}).get('language')
     return not req_language or req_language == language
@@ -1770,7 +1764,7 @@ def _document_finding_issues(kind: str, doc: ApplicationDocument) -> list[str]:
         issues.append(f'{label} has {len(high)} high-severity finding(s) ({codes}).')
     blocking_codes = list(dict.fromkeys(
         str(item.get('code')) for item in findings
-        if item.get('severity') != 'high' and item.get('code') in _BLOCKING_FINDING_CODES
+        if item.get('severity') != 'high' and item.get('code') in application_pdf.LAYOUT_FINDINGS
     ))
     if blocking_codes:
         issues.append(f'{label} has blocking layout finding(s) ({", ".join(blocking_codes)}).')
@@ -1834,6 +1828,46 @@ def verified_documents(
     ):
         return None
     return meta
+
+
+def _layout_targets(latest, renders):
+    targets = {}
+    for kind, doc in latest.items():
+        render = renders[kind]
+        codes = {c['code'] for c in render.checks if c.get('status') != 'passed'
+                 and c.get('code') in application_pdf.AUTO_APPLY_STRICT_CHECKS}
+        if codes - {'page_count', 'entry_pagination', 'overflow'}:
+            return {}
+        for finding in doc.findings or ():
+            if not isinstance(finding, dict) or finding.get('severity') == 'high':
+                return {}
+            if finding.get('code') in application_pdf.LAYOUT_FINDINGS:
+                codes.add(finding['code'])
+        if render.pages > application_pdf.PAGE_LIMITS[kind]:
+            codes.add('page_count')
+        if codes:
+            targets[kind] = {'pages': render.pages, 'limit': application_pdf.PAGE_LIMITS[kind],
+                             'issues': sorted(codes)}
+    return targets
+
+
+def _enqueue_layout_repair(factory, spec):
+    with factory.begin() as session:
+        acquire_authorise_lock(session)
+        row = session.get(AutoApplication, spec['ledger_id'], with_for_update=True)
+        settings = session.get(AutoApplySettings, 1)
+        if (row is None or row.state != 'preparing' or row.send_attempted or row.claim_token
+                or row.layout_repair_digest == spec['digest'] or not settings or not settings.enabled
+                or effective_mode(settings.mode) != row.mode):
+            return
+        request = {'job_id': row.job_id, 'language': spec['language'], 'mode': 'full',
+                   'model': codex_runtime.selected_model() or '', 'layout_repair': spec['layout_repair'],
+                   'input_digest': spec['digest']}
+        application_preparation_queue.enqueue_repair(
+            session, row.profile_id, row.job_id, request, spec['revisions'], spec['task_id'])
+        row.layout_repair_digest = spec['digest']
+        row.reason = 'Repairing PDF layout'
+        append_log(row, 'system', f'Repairing PDF layout for {", ".join(spec["layout_repair"])}.')
 
 
 def advance_documents(session: Session, profile: UserProfile, job: Job, row: AutoApplication) -> dict | None:
@@ -1929,6 +1963,16 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         if len(renders) == 2:
             issues = _documents_quality_issues(latest, renders, task=task, language=language, digest=digest)
             if issues:
+                if (settings and row.mode == effective_mode(settings.mode)
+                        and not has_user_edits and not row.send_attempted and not row.claim_token
+                        and row.layout_repair_digest != digest and not (task or {}).get('held')
+                        and not _task_used_fallback(task, language, digest)
+                        and (targets := _layout_targets(latest, renders))
+                        and codex_runtime.status().get('enabled')):
+                    return {'ledger_id': row.id, 'profile_id': profile.id, 'job_id': job.id,
+                            'language': language, 'digest': digest, 'layout_repair': targets,
+                            'task_id': (task or {}).get('id'),
+                            'revisions': {kind: doc.revision for kind, doc in latest.items()}}
                 if approval_required:
                     row.documents = {
                         'language': language,
@@ -1954,11 +1998,11 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         append_log(row, 'system', reason)
         return None
 
-    if not codex_runtime.status().get('enabled') or not codex_runtime.subscription_usage().get('allowed'):
+    if not codex_runtime.status().get('enabled'):
         row.next_attempt_at = now + timedelta(minutes=10)
         return None
     append_log(row, 'system', f'Queueing automatic document preparation ({language}).')
-    return {'profile_id': profile.id, 'job_id': job.id, 'language': language,
+    return {'ledger_id': row.id, 'profile_id': profile.id, 'job_id': job.id, 'language': language,
             'revisions': {kind: doc.revision for kind, doc in latest.items() if doc is not None}}
 
 
@@ -3119,6 +3163,125 @@ def _planner_candidates(session: Session, profile_id: int, settings: AutoApplySe
     return [(job, int(score)) for job, score in session.execute(stmt).unique().all()]
 
 
+def manual_blocker():
+    reason = AutoApplication.reason
+    return case(
+        (reason == 'bounced', 'bounced'),
+        (and_(AutoApplication.send_attempted.is_(True), reason.ilike('%captcha%')), 'captcha'),
+        (AutoApplication.send_attempted.is_(True), 'website'),
+        (reason == FORM_READY, 'form'),
+        (reason == 'ambiguous_channel', 'channel'),
+        (reason.startswith('Prepared documents need manual review: Document preparation fell back'), 'draft'),
+        (and_(reason.startswith('Prepared documents need manual review:'),
+              reason.contains('high-severity')), 'findings'),
+        (reason.startswith('Prepared documents need manual review:'), 'documents'),
+        (reason.startswith('No confirmed base CV in '), 'base_cv'),
+        (reason.startswith('Could not determine posting language'), 'language'),
+        (or_(reason.startswith('Documents for this job were edited by hand'),
+             reason.startswith('Hand-edited documents')), 'edits'),
+        (reason.startswith('Posting requests a single combined PDF'), 'combined_pdf'),
+        else_='other',
+    )
+
+
+def request_manual_recheck(session: Session, mode: str) -> dict:
+    acquire_authorise_lock(session)
+    settings = get_or_create_settings(session, for_update=True)
+    if not settings.enabled or mode != settings.mode or mode != effective_mode(settings.mode):
+        raise HTTPException(409, 'Enable auto-apply in the selected mode before re-evaluating applications.')
+    if mode == 'live' and settings.paused_at:
+        raise HTTPException(409, 'Live sending is paused.')
+    current = settings.manual_recheck
+    if current and current['running']:
+        return current
+    profile_id = session.scalar(select(UserProfile.id).order_by(UserProfile.id).limit(1))
+    if profile_id is None:
+        raise HTTPException(404, 'Profile not found.')
+    settings.manual_recheck = {
+        'profile_id': profile_id, 'mode': mode, 'started_at': utcnow().isoformat(),
+        'running': True, 'after_id': 0, 'checked': 0, 'queued': 0,
+    }
+    return settings.manual_recheck
+
+
+def _verified_replacement(session, profile_id, job_id, language, latest):
+    task = application_preparation_queue.status(session, profile_id, job_id)
+    if not _task_matches_prepare(task, language) or task.get('state') != 'completed':
+        return False
+    result = task.get('result') or {}
+    digest = result.get('input_digest')
+    stages = result.get('stage_states') or {}
+    published = task.get('published_revisions') or {}
+    return (bool(digest) and not _task_used_fallback(task, language, digest)
+            and all(stages.get(name) in ('completed', 'resumed') for name in ('cv', 'letter', 'review'))
+            and all(doc and doc.revision == published.get(kind) and _document_is_current(doc, language, digest)
+                    for kind, doc in latest.items()))
+
+
+def _recheck_manual_batch(session, settings, profile, mode, budget):
+    scan = settings.manual_recheck
+    if (not scan or not scan['running'] or scan['mode'] != mode or scan['profile_id'] != profile.id
+            or (mode == 'live' and settings.paused_at)):
+        return 0
+    scan = dict(scan)
+    rows = session.execute(
+        select(AutoApplication, manual_blocker(), select(AutoApplySendReceipt.job_id).where(
+            AutoApplySendReceipt.auto_application_id == AutoApplication.id,
+        ).exists())
+        .where(
+            AutoApplication.profile_id == profile.id, AutoApplication.mode == mode,
+            AutoApplication.state == 'needs_manual', AutoApplication.id > scan['after_id'],
+            AutoApplication.updated_at <= datetime.fromisoformat(scan['started_at']),
+        )
+        .order_by(AutoApplication.id).limit(PLAN_BATCH_LIMIT).with_for_update()
+    ).all()
+    queued = 0
+    for row, blocker, reserved in rows:
+        scan['after_id'] = row.id
+        scan['checked'] += 1
+        if (blocker not in ('form', 'channel', 'documents', 'draft', 'findings',
+                            'base_cv', 'language', 'edits', 'combined_pdf')
+                or reserved or row.send_attempted or row.claim_token
+                or row.sending_started_at or row.sent_at or row.message_id or row.job_id is None
+                or (row.documents or {}).get('approval')
+                or (blocker == 'form' and not settings.form_automation)):
+            continue
+        job = _load_job(session, row.job_id)
+        if job is None:
+            continue
+        check = check_eligibility(session, profile, job, settings, mode=mode, own_row=row)
+        if not check.eligible or sorted(row.company_keys or []) != sorted(check.company_keys):
+            continue
+        if blocker != 'channel' and not _target_matches_row(row, check, settings):
+            continue
+        if check.channel == 'email' and _email_posting_blocker(job):
+            continue
+        language = _language(profile, job)
+        variants = (profile.cv.variants or {}) if profile.cv else {}
+        if not language or not variants.get(language, {}).get('document'):
+            continue
+        latest = {kind: documents.latest(session, profile.id, job.id, kind) for kind in documents.KINDS}
+        if blocker == 'draft' and not _verified_replacement(session, profile.id, job.id, language, latest):
+            continue
+        if not (mode == 'live' and settings.require_approval) and any(
+            doc and doc.origin != 'ai' for doc in latest.values()
+        ):
+            continue
+        if blocker == 'channel':
+            row.channel, row.target = check.channel, check.target
+        row.state, row.reason, row.next_attempt_at, row.updated_at = 'queued', None, None, utcnow()
+        _reset_notification(row)
+        append_log(row, 'user', 'Re-evaluated and queued for fresh document and eligibility checks.')
+        session.flush()
+        queued += 1
+        if queued == budget:
+            break
+    scan['running'] = len(rows) == PLAN_BATCH_LIMIT or bool(rows and scan['after_id'] < rows[-1][0].id)
+    scan['queued'] += queued
+    settings.manual_recheck = scan
+    return queued
+
+
 def plan_candidates_once(*, session_factory=None) -> int:
     factory = session_factory or SessionLocal
     planned = 0
@@ -3136,6 +3299,10 @@ def plan_candidates_once(*, session_factory=None) -> int:
             AutoApplication.state.in_(IN_FLIGHT_STATES))) or 0)
         if budget <= 0:
             return 0
+        planned = _recheck_manual_batch(session, settings, profile, mode, budget)
+        budget -= planned
+        if not budget:
+            return planned
         cursor = None
         if settings.planner_cursor_score is not None and settings.planner_cursor_job_id is not None:
             cursor = (int(settings.planner_cursor_score), int(settings.planner_cursor_job_id))
@@ -3215,8 +3382,18 @@ def advance_preparing_once(*, session_factory=None) -> int:
                 elif (spec := advance_documents(session, profile, job, row)) is not None:
                     to_enqueue.append(spec)
             advanced += (row.state, row.reason) != before
+    if to_enqueue and not codex_runtime.subscription_usage().get('allowed'):
+        with factory.begin() as session:
+            for spec in to_enqueue:
+                row = session.get(AutoApplication, spec['ledger_id'], with_for_update=True)
+                if row and row.state == 'preparing':
+                    row.next_attempt_at = utcnow() + timedelta(minutes=10)
+        return advanced
     for spec in to_enqueue:
         try:
+            if spec.get('layout_repair'):
+                _enqueue_layout_repair(factory, spec)
+                continue
             application_preparation_queue.enqueue_task(
                 spec['profile_id'], spec['job_id'], 'prepare',
                 {'job_id': spec['job_id'], 'language': spec['language'], 'mode': 'full',

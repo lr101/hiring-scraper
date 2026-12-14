@@ -14,6 +14,7 @@
 - Manage English and German CVs in one profile, track applications in Journey and follow weekly progress.
 - Review tailored CVs and letters, export PDFs, attach supporting files and fill website forms for manual submission.
 - Opt into dry-run application planning, email or website delivery, digest reminders, read-only sheet imports and employer reply tracking.
+- Filter paused applications by reason and mode, then re-evaluate the backlog after fixing a blocker. Radius can also shorten AI drafts to fix PDF layout problems.
 
 ### Changed
 

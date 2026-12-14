@@ -1500,6 +1500,255 @@ class EligibilityTests(AutoApplyPostgresTestCase):
             self.assertTrue(self._check(receipt_other, mode='live').eligible)
 
 
+class ManualRecoveryTests(AutoApplyPostgresTestCase):
+    def _manual(self, slug, reason='Prepared documents need manual review: CV PDF has 3 pages.', **values):
+        job_id = self._add_job(slug, email_to=f'jobs@{slug}-werke.de')
+        with self.factory.begin() as session:
+            job = auto_apply._load_job(session, job_id)
+            row = AutoApplication(profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                                  company_keys=list(auto_apply.job_company_keys(job)), state='needs_manual',
+                                  reason=reason, channel='email', target=f'jobs@{slug}-werke.de',
+                                  mode=values.pop('mode', 'dry_run'), **values)
+            session.add(row)
+            session.flush()
+            return row.id
+
+    def test_manual_breakdown_is_mode_scoped_and_independent_of_page(self):
+        self._manual('first')
+        self._manual('second', 'ambiguous_channel')
+        self._manual('third', 'bounced', mode='live', send_attempted=True)
+        client = self._client()
+        params = dict(state='needs_manual', mode='dry_run', limit=1, blocker='channel')
+        data = client.get('/api/v1/auto-apply/applications', params=params).json()
+        self.assertEqual(data['total'], 1)
+        self.assertEqual(data['items'][0]['reason'], 'ambiguous_channel')
+        self.assertEqual(data['blockers'], {'documents': 1, 'channel': 1})
+        self.assertEqual(data['manual_counts'], {'dry_run': 2, 'live': 1})
+        counts = client.get('/api/v1/auto-apply').json()['counts']
+        self.assertEqual((counts['manual_dry_run'], counts['manual_live']), (2, 1))
+        self.assertEqual(client.get('/api/v1/auto-apply/applications',
+                                    params={**params, 'blocker': 'unknown'}).status_code, 422)
+
+    def test_recheck_resumes_in_batches_and_never_resets_attempts_or_receipts(self):
+        self._settings(enabled=True)
+        attempted = self._manual('attempted', send_attempted=True)
+        reserved = self._manual('reserved')
+        other = self._manual('other', mode='live')
+        blocked = self._manual('blocked', 'CAPTCHA required')
+        with self.factory.begin() as session:
+            row = session.get(AutoApplication, reserved)
+            session.add(AutoApplySendReceipt(job_id=row.job_id, auto_application_id=row.id))
+        eligible = [self._manual(f'valid{i}') for i in range(auto_apply.MAX_IN_FLIGHT + 1)]
+        client = self._client()
+        url = '/api/v1/auto-apply/recheck-manual'
+        self.assertEqual(client.post(url, json={'mode': 'live'}).status_code, 409)
+        result = client.post(url, json={'mode': 'dry_run'})
+        self.assertEqual(result.status_code, 200)
+        late = self._manual('later')
+        with patch.object(auto_apply, '_planner_candidates', return_value=[]):
+            with patch.object(auto_apply, 'append_log', side_effect=RuntimeError('interrupt')):
+                with self.assertRaises(RuntimeError):
+                    auto_apply.plan_candidates_once(session_factory=self.factory)
+            self.assertTrue(all(self._row(key).state == 'needs_manual' for key in eligible))
+            self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), auto_apply.MAX_IN_FLIGHT)
+            self.assertEqual(client.post(url, json={'mode': 'dry_run'}).json()['queued'], auto_apply.MAX_IN_FLIGHT)
+            self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 0)
+            with self.factory.begin() as session:
+                session.get(AutoApplication, eligible[0]).state = 'dry_run_done'
+            self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 1)
+        self.assertTrue(all(self._row(key).state == 'needs_manual'
+                            for key in [reserved, attempted, late, other, blocked]))
+        self.assertTrue(self._row(attempted).send_attempted)
+        self.assertEqual([r.auto_application_id for r in self._receipts()], [reserved])
+        self.assertEqual(self._row(eligible[-1]).state, 'queued')
+
+    def test_expired_fallback_history_and_changed_destinations_are_not_released(self):
+        self._settings(enabled=True)
+        fallback = self._manual('fallback', 'Prepared documents need manual review: '
+                                'Document preparation fell back to an unverified draft.')
+        changed = self._manual('changed')
+        resolved = self._manual('resolved', 'ambiguous_channel')
+        for key in (fallback, changed, resolved):
+            self._add_ready_docs(self._row(key).job_id)
+        with self.factory.begin() as session:
+            session.get(AutoApplication, changed).target = 'old@changed-werke.de'
+            session.get(AutoApplication, resolved).target = 'https://careers.kestrel-werke.de/resolved'
+        client = self._client()
+        client.post('/api/v1/auto-apply/recheck-manual', json={'mode': 'dry_run'})
+        self._plan_and_prepare()
+        self.assertEqual(self._row(fallback).state, 'needs_manual')
+        self.assertEqual(self._row(changed).state, 'needs_manual')
+        self.assertEqual(self._row(resolved).state, 'ready')
+        self.assertEqual(self._row(resolved).target, 'jobs@resolved-werke.de')
+        self.assertFalse(self._receipts())
+
+    def test_recheck_respects_live_gates_and_cancels_pending_scan_on_mode_change(self):
+        client = self._client()
+        url = '/api/v1/auto-apply/recheck-manual'
+        row_id = self._manual('locked', mode='live')
+        self._settings(enabled=True, mode='live')
+        with patch.dict(os.environ, GATE_OFF_ENV):
+            self.assertEqual(client.post(url, json={'mode': 'live'}).status_code, 409)
+        with patch.dict(os.environ, LIVE_ENV):
+            self._settings(paused_at=utcnow())
+            self.assertEqual(client.post(url, json={'mode': 'live'}).status_code, 409)
+            self._settings(paused_at=None)
+            self.assertEqual(client.post(url, json={'mode': 'live'}).status_code, 200)
+            self.assertEqual(client.put('/api/v1/auto-apply', json={'mode': 'dry_run'}).status_code, 200)
+            self._settings(mode='live')
+            self._plan_and_prepare()
+            self.assertEqual(self._row(row_id).state, 'needs_manual')
+            self.assertFalse(self._receipts())
+
+    def test_recovered_form_goes_to_approval_with_no_submission(self):
+        job_id = self._add_job('approvalform')
+        self._add_ready_docs(job_id)
+        self._settings(enabled=True, mode='live', require_approval=True)
+        with patch.dict(os.environ, LIVE_ENV):
+            self._plan_and_prepare()
+            row = self._rows(job_id)[0]
+            self.assertEqual(row.reason, 'form_ready')
+            self._settings(form_automation=True)
+            result = self._client().post('/api/v1/auto-apply/recheck-manual', json={'mode': 'live'})
+            self.assertEqual(result.status_code, 200)
+            self._plan_and_prepare()
+            self.assertEqual(self._row(row.id).state, 'awaiting_approval')
+            self.assertIsNone(auto_apply.send_next_ready_once(session_factory=self.factory))
+            self.assertFalse(self._receipts())
+
+    def test_layout_repair_checkpoints_attempts_and_publishes_only_verified_letter(self):
+        from hiring_scraper.app import application_pdf, application_pipeline as pipeline
+        from hiring_scraper.app import application_preparation_queue as queue
+        job_id = self._add_job('shorten', email_to='jobs@shorten-werke.de')
+        self._add_ready_docs(job_id)
+        self._settings(enabled=True)
+        with self.factory.begin() as session:
+            letter = documents.latest(session, self.profile_id, job_id, 'letter')
+            letter.body = {**letter.body, 'paragraphs': [
+                {'id': 'p1', 'origin': 'ai', 'sources': ['job'],
+                 'text': 'Ich möchte mich hiermit für die ausgeschriebene Stelle als Produktmanager bewerben.'}]}
+            letter.findings = [{'code': 'extra_page', 'severity': 'medium'}]
+            session.scalar(select(ApplicationDocumentRender).where(
+                ApplicationDocumentRender.kind == 'letter')).pages = 2
+        checks = [{'code': c, 'status': 'passed'} for c in (
+            'text_extractable', 'glyphs', 'special_characters', 'name_present', 'contacts_present')]
+        rendered = application_pdf.RenderResult(b'fake', 1, '', checks, False)
+        generate = Mock(side_effect=[
+            pipeline.GenerationError('timeout', retryable=True),
+            {'findings': [], 'patches': [{'kind': 'shorten', 'document': 'letter', 'unit_id': 'p1',
+                                          'text': 'ich bewerbe mich als Produktmanager.'}]},
+        ])
+        with patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
+                patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}), \
+                patch.object(queue, 'SessionLocal', self.factory), patch.object(documents, 'SessionLocal', self.factory), \
+                patch.object(application_pdf, 'available', return_value=True), \
+                patch.object(application_pdf, 'render_document', return_value=rendered), \
+                patch.object(pipeline, 'codex_generate', return_value=generate):
+            self._plan_and_prepare()
+            self.assertTrue(queue.process_once(documents.run_prepare))
+            with self.factory.begin() as session:
+                task = session.get(queue.Task, (self.profile_id, job_id))
+                self.assertEqual(task.record['checkpoints']['layout_attempts'], {'used': 1})
+                task.next_attempt_at = None
+            key, token, record = queue._claim()
+            progress = queue.Progress(key, token, record['checkpoints'], task_id=record['id'], record=record)
+            result = documents.run_prepare(self.profile_id, record['request'], progress)
+            self.assertTrue(result['repaired'])
+            with self.factory.begin() as session:
+                task = session.get(queue.Task, (self.profile_id, job_id))
+                task.lease_until = utcnow() - timedelta(seconds=1)
+            self.assertTrue(queue.process_once(documents.run_prepare))
+            self.assertEqual(generate.call_count, 2)
+            with self.factory() as session:
+                letter = documents.latest(session, self.profile_id, job_id, 'letter')
+                self.assertEqual(letter.version, 2)
+                self.assertEqual(letter.findings, [])
+                self.assertEqual(documents.latest(session, self.profile_id, job_id, 'cv').version, 1)
+            auto_apply.advance_preparing_once(session_factory=self.factory)
+            self.assertTrue(queue.process_render_once(lambda *_: rendered))
+            auto_apply.advance_preparing_once(session_factory=self.factory)
+            self.assertEqual(self._rows(job_id)[0].state, 'ready')
+
+    def test_batch_limit_and_replay_with_unresolved_blockers(self):
+        self._settings(enabled=True)
+        with self.factory.begin() as session:
+            for index in range(auto_apply.PLAN_BATCH_LIMIT + 1):
+                session.add(AutoApplication(profile_id=self.profile_id, vacancy_key=f'old:{index}',
+                                            state='needs_manual', reason='unknown', channel='form',
+                                            target='', mode='dry_run'))
+        client = self._client()
+        client.post('/api/v1/auto-apply/recheck-manual', json={'mode': 'dry_run'})
+        for checked, running in [(auto_apply.PLAN_BATCH_LIMIT, True), (auto_apply.PLAN_BATCH_LIMIT + 1, False)]:
+            self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 0)
+            data = client.get('/api/v1/auto-apply/applications', params={'state': 'needs_manual'}).json()
+            self.assertEqual(data['recheck']['checked'], checked)
+            self.assertEqual(data['recheck']['running'], running)
+            self.assertEqual(data['total'], auto_apply.PLAN_BATCH_LIMIT + 1)
+
+    def test_layout_repair_cannot_replace_manual_edits_saved_during_generation(self):
+        from hiring_scraper.app import application_pdf, application_pipeline as pipeline
+        from hiring_scraper.app import application_preparation_queue as queue
+        job_id = self._add_job('concurrent', email_to='jobs@concurrent-werke.de')
+        self._add_ready_docs(job_id)
+        self._settings(enabled=True)
+        with self.factory.begin() as session:
+            session.scalar(select(ApplicationDocumentRender).where(
+                ApplicationDocumentRender.kind == 'letter')).pages = 2
+
+        def concurrent_edit(*_):
+            with self.factory.begin() as session:
+                documents.save_version(session, self.profile_id, job_id, 'letter', _letter_doc(),
+                                       expected_version=1, origin='user')
+            return {'letter': _letter_doc()}
+
+        with patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
+                patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}), \
+                patch.object(queue, 'SessionLocal', self.factory), patch.object(documents, 'SessionLocal', self.factory), \
+                patch.object(application_pdf, 'available', return_value=True), \
+                patch.object(pipeline, 'repair_layout', side_effect=concurrent_edit):
+            self._plan_and_prepare()
+            self.assertTrue(queue.process_once(documents.run_prepare))
+            auto_apply.advance_preparing_once(session_factory=self.factory)
+            self.assertEqual(self._rows(job_id)[0].state, 'needs_manual')
+            with self.factory() as session:
+                letter = documents.latest(session, self.profile_id, job_id, 'letter')
+                self.assertEqual((letter.version, letter.origin), (2, 'user'))
+                self.assertEqual(queue.status(session, self.profile_id, job_id)['error_code'], 'documents_changed')
+
+    def test_layout_repair_is_queued_once_and_exhaustion_returns_to_review(self):
+        from hiring_scraper.app import application_preparation_queue as queue
+        job_id = self._add_job('layout', email_to='jobs@layout-werke.de')
+        self._add_ready_docs(job_id)
+        self._settings(enabled=True)
+        with self.factory.begin() as session:
+            session.scalar(select(ApplicationDocumentRender).where(
+                ApplicationDocumentRender.kind == 'letter')).pages = 2
+        with patch.object(auto_apply.codex_runtime, 'status', return_value={'enabled': True}), \
+                patch.object(auto_apply.codex_runtime, 'subscription_usage', return_value={'allowed': True}), \
+                patch.object(queue, 'SessionLocal', self.factory):
+            self._plan_and_prepare()
+            row = self._rows(job_id)[0]
+            self.assertEqual(row.state, 'preparing')
+            auto_apply.advance_preparing_once(session_factory=self.factory)
+            with self.factory() as session:
+                task = queue.status(session, self.profile_id, job_id)
+                self.assertEqual(list(task['request']['layout_repair']), ['letter'])
+            from hiring_scraper.app import application_pdf, application_pipeline as pipeline
+            generate = Mock(return_value={'findings': [], 'patches': []})
+            with patch.object(documents, 'SessionLocal', self.factory), \
+                    patch.object(application_pdf, 'available', return_value=True), \
+                    patch.object(pipeline, 'codex_generate', return_value=generate):
+                self.assertTrue(queue.process_once(documents.run_prepare))
+            self.assertEqual(generate.call_count, 2)
+            auto_apply.advance_preparing_once(session_factory=self.factory)
+            self.assertEqual(self._row(row.id).state, 'needs_manual')
+            self._client().post('/api/v1/auto-apply/recheck-manual', json={'mode': 'dry_run'})
+            self._plan_and_prepare()
+            self.assertEqual(self._row(row.id).state, 'needs_manual')
+            with self.factory() as session:
+                self.assertEqual(queue.status(session, self.profile_id, job_id)['id'], task['id'])
+
+
 class PreparationTests(AutoApplyPostgresTestCase):
     def test_pdf_backoff_checks_do_not_starve_due_preparations(self):
         job_ids = [self._add_job(f'pdf-wait-{index}') for index in range(6)]
