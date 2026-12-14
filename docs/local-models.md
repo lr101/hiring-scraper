@@ -1,10 +1,10 @@
 # Models for job matching
 
-Radius ranks jobs either with GPT-6 Luna through your ChatGPT subscription (default) or
+Radius ranks jobs either with a connected subscription (**GPT-6 Luna** via ChatGPT, default; **Claude**; or **Google Antigravity**) or
 with two small local models; you switch by hand (see [Choosing the matching model](#choosing-the-matching-model)).
 The local models run on CPU in their own containers, served by
 [llama.cpp](https://github.com/ggml-org/llama.cpp), and start only with the
-`local-models` Compose profile. Local matching uses no ChatGPT quota. Other features, including application preparation, can still send data to ChatGPT.
+`local-models` Compose profile. Local matching uses no subscription quota. Other features, including application preparation, can still send data to your connected AI provider.
 
 | Container | Model | Size | Job |
 |---|---|---|---|
@@ -60,8 +60,10 @@ the worker replaces them, so edits do not empty Journey.
 
 ## Choosing the matching model
 
-Settings → Matching → **Matching model** chooses **GPT-6 Luna** (default) or **Local
+Settings → AI & Models → **Matching model** chooses **GPT-6 Luna** (default), **Claude**, **Antigravity**, or **Local
 models**. Only the selected model needs to run. Radius never switches models automatically.
+
+- **GPT-6 Luna / Claude / Google Antigravity:** `job-analysis-worker` sends the posting analysis and CV-evidence prompts through the matching connected subscription (`gpt-6-luna`, `haiku`, or `gemini-4-hydrogen` by default, overridable via `RADIUS_MATCHING_LUNA_MODEL`, `RADIUS_MATCHING_CLAUDE_MODEL`, and `RADIUS_MATCHING_ANTIGRAVITY_MODEL`). The `llm` and `llm-reranker` containers can stay stopped.
 
 The background worker samples shared ChatGPT usage between cycles, caching each
 reading for 60 seconds. At 85% of either the five-hour or weekly window it reserves

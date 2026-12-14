@@ -1,0 +1,82 @@
+name: Upgrade heavy runtime dependencies
+
+on:
+  schedule:
+    # Run once a month on the 1st at 06:00 UTC so heavy layers (Chromium and AI CLIs)
+    # stay cached across normal development and only churn occasionally.
+    - cron: '0 6 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upgrade-heavy-deps
+  cancel-in-progress: false
+
+jobs:
+  upgrade:
+    name: Refresh AI runtimes and Playwright Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: '0.12.23'
+
+      - name: Upgrade pinned runtimes and Playwright
+        id: upgrade
+        run: |
+          summary=$(python3 scripts/ci/upgrade_heavy_deps.py --apply)
+          echo "$summary"
+          if git diff --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "summary<<EOF"
+              echo "$summary"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update pull request
+        if: steps.upgrade.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SUMMARY: ${{ steps.upgrade.outputs.summary }}
+        run: |
+          branch="chore/upgrade-heavy-deps"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add runtime/codex/package.json runtime/codex/package-lock.json \
+                  runtime/claude/package.json runtime/claude/package-lock.json \
+                  runtime/antigravity/manifest.json \
+                  runtime/playwright/requirements.txt uv.lock
+          git commit -m "chore(deps): upgrade pinned AI runtimes and Playwright"
+          git push --force-with-lease origin "$branch"
+          if gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr edit "$branch" --body "$SUMMARY"
+          else
+            gh pr create --head "$branch" --base main \
+              --title "chore(deps): upgrade pinned AI runtimes and Playwright" \
+              --body "$SUMMARY"
+          fi

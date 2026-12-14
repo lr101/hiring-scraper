@@ -14,9 +14,25 @@ from hiring_scraper.matching_v3.evidence import _job_context, scored_items
 
 LOG = logging.getLogger(__name__)
 MODEL = 'gpt-6-luna'
-MODES = ('luna', 'local')
+MODES = ('luna', 'claude', 'antigravity', 'local')
+REMOTE_MODES = ('luna', 'claude', 'antigravity')
 DEFAULT_MODE = 'luna'
 _LEGACY_MODES = {'luna_first': 'luna'}
+_MODE_PROVIDER = {
+    'luna': 'codex',
+    'claude': 'claude',
+    'antigravity': 'antigravity',
+}
+_MODE_MODEL_DEFAULTS = {
+    'luna': ('RADIUS_MATCHING_LUNA_MODEL', MODEL),
+    'claude': ('RADIUS_MATCHING_CLAUDE_MODEL', 'haiku'),
+    'antigravity': ('RADIUS_MATCHING_ANTIGRAVITY_MODEL', 'gemini-4-hydrogen'),
+}
+_MODE_LABELS = {
+    'luna': 'ChatGPT',
+    'claude': 'Claude',
+    'antigravity': 'Google Antigravity',
+}
 CALL_TIMEOUT_SECONDS = 240
 WORK_UNIT_SOURCES = ('cv.', 'experience', 'summary')
 
@@ -54,22 +70,43 @@ def set_mode(value: str) -> str:
 
 
 def use_luna() -> bool:
-    return mode() == 'luna'
+    return mode() in REMOTE_MODES
 
 
-def _connected() -> bool:
+def active_runtime_provider(current_mode: str | None = None) -> str | None:
+    resolved = mode() if current_mode is None else current_mode
+    return _MODE_PROVIDER.get(resolved)
+
+
+def matching_model_for(current_mode: str | None = None) -> str:
+    resolved = mode() if current_mode is None else current_mode
+    env_name, default = _MODE_MODEL_DEFAULTS.get(resolved, ('', MODEL))
+    return (os.getenv(env_name, '').strip() if env_name else '') or default
+
+
+def _connected(provider: str | None = None) -> bool:
     try:
-        return bool(codex_runtime.status().get('enabled'))
+        if provider is None or provider == 'codex':
+            state = codex_runtime.status() if provider is None else codex_runtime.status(provider='codex')
+        else:
+            state = codex_runtime.status(provider=provider)
+        return bool(state.get('enabled'))
     except Exception:
         return False
 
 
 def status() -> dict:
-    if not use_luna():
+    current = mode()
+    if current == 'local':
         return {'mode': 'local', 'ready': True, 'reason': ''}
-    connected = _connected()
-    return {'mode': 'luna', 'ready': connected,
-            'reason': '' if connected else 'Connect ChatGPT below; matching waits until then.'}
+    provider = _MODE_PROVIDER[current]
+    connected = _connected(None if current == 'luna' else provider)
+    label = _MODE_LABELS[current]
+    return {
+        'mode': current,
+        'ready': connected,
+        'reason': '' if connected else f'Connect {label} below; matching waits until then.',
+    }
 
 
 def usage_limit_percent() -> int | None:
@@ -84,9 +121,15 @@ def usage_limit_percent() -> int | None:
 
 
 def _generate(prompt: str, schema: dict) -> dict:
-    kwargs: dict[str, Any] = {'timeout': CALL_TIMEOUT_SECONDS, 'model': MODEL}
+    current = mode()
+    provider = _MODE_PROVIDER.get(current, 'codex')
+    kwargs: dict[str, Any] = {'timeout': CALL_TIMEOUT_SECONDS, 'model': matching_model_for(current)}
+    if current != 'luna':
+        kwargs['provider'] = provider
+    elif codex_runtime.selected_provider() != 'codex':
+        kwargs['provider'] = 'codex'
     limit = usage_limit_percent()
-    if limit is not None:
+    if limit is not None and provider == 'codex':
         kwargs['usage_limit_percent'] = limit
     try:
         return codex_runtime.generate(prompt, schema, **kwargs)
@@ -134,16 +177,19 @@ def evidence_prompt(analysis: dict, title: str, source: dict) -> str:
             f'"{field or "this field"}" and its probability. Return JSON only.')
 
 
-def evidence_from_reply(reply: dict, analysis: dict, title: str, source: dict) -> dict:
+def evidence_from_reply(reply: dict, analysis: dict, title: str, source: dict, *, provider: str | None = None) -> dict:
     units, roles = source['units'], source['roles']
+    resolved_provider = provider if provider in REMOTE_MODES else (mode() if mode() in REMOTE_MODES else 'luna')
+
     def clamp(value) -> float:
         try:
             number = float(value)
         except (TypeError, ValueError):
             return 0.0
         return max(0.0, min(1.0, number)) if number == number else 0.0
+
     by_ref = {row.get('ref'): row for row in reply.get('items') or [] if isinstance(row, dict)}
-    result: dict[str, Any] = {'items': [], 'role': None, 'domain': None, 'provider': 'luna',
+    result: dict[str, Any] = {'items': [], 'role': None, 'domain': None, 'provider': resolved_provider,
                               'context': _job_context(analysis, clean_text(title))}
     for item in scored_items(analysis):
         row = by_ref.get(item['ref'])
@@ -177,5 +223,6 @@ def _is_work_unit(unit: dict) -> bool:
 
 
 def compute_evidence(analysis: dict, title: str, source: dict) -> dict:
+    current = mode()
     reply = _generate(evidence_prompt(analysis, title, source), EVIDENCE_SCHEMA)
-    return evidence_from_reply(reply, analysis, title, source)
+    return evidence_from_reply(reply, analysis, title, source, provider=current if current in REMOTE_MODES else 'luna')

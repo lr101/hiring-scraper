@@ -23,6 +23,8 @@ class Budget:
 
 
 def classify(usage: dict) -> Budget:
+    if usage.get('reason') == 'unmetered' and usage.get('allowed'):
+        return Budget()
     if not usage.get('available') or usage.get('used_percent') is None:
         return Budget('paused', 'usage_unavailable')
     hard = remote_matching.usage_limit_percent() or 97
@@ -52,7 +54,10 @@ class Monitor:
             self.budget = Budget()
         elif now >= self.next_check:
             try:
-                self.budget = classify(codex_runtime.subscription_usage())
+                provider = remote_matching.active_runtime_provider()
+                usage = (codex_runtime.subscription_usage() if provider in (None, 'codex')
+                         else codex_runtime.subscription_usage(provider=provider))
+                self.budget = classify(usage)
             except Exception:
                 LOG.warning('Could not read matching quota. Retrying in %ds', CHECK_SECONDS)
                 self.budget = Budget('paused', 'usage_unavailable')

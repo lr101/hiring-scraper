@@ -177,7 +177,7 @@ function formatReason(item: AutoApplicationItem): string | null {
     return 'Waiting for a fresh import of your manual-applications sheet.'
   }
   if (item.reason === 'chatgpt_not_connected') {
-    return 'Waiting for ChatGPT to be connected in Settings.'
+    return 'Waiting for your AI provider to be connected in Settings.'
   }
   if (item.reason === 'form_automation_off') {
     return 'Website automation is turned off.'
@@ -1481,7 +1481,7 @@ export default function AutoApplySettings() {
         </section>
 
         <p className="settings-note auto-apply-config-footer">
-          Looking for ChatGPT connection, application model or matching settings? Manage them in{' '}
+          Looking for AI provider connection, application model or matching settings? Manage them in{' '}
           <a className="auto-apply-inbox-link" href="/settings#applications">Settings</a>.
         </p>
       </div>

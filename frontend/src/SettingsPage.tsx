@@ -4,6 +4,7 @@ import SiteHeader from './SiteHeader'
 import { getThemePreference, setThemePreference } from './theme'
 import type { ThemePreference } from './theme'
 import ChatGPTConnection from './ChatGPTConnection'
+import type { ProviderId } from './ChatGPTConnection'
 import { SkeletonBlock, SkeletonLine } from './Skeleton'
 import { navigateTo } from './router'
 
@@ -26,7 +27,38 @@ const sourceLinks = [
   { href: '/feeds', label: 'Job feeds', detail: 'Employer career pages, RSS feeds, and job-search adapters.' },
 ]
 
-const modelChoices = ['gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']
+const providerOptions: { value: ProviderId; label: string }[] = [
+  { value: 'codex', label: 'ChatGPT' },
+  { value: 'claude', label: 'Claude' },
+  { value: 'antigravity', label: 'Google Antigravity' },
+]
+
+const providerModelOptions: Record<ProviderId, { defaultLabel: string; choices: { value: string; label: string }[] }> = {
+  codex: {
+    defaultLabel: 'Codex default',
+    choices: [
+      { value: 'gpt-6.1-sol', label: 'GPT-6.1 Sol' },
+      { value: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
+      { value: 'gpt-6-luna', label: 'GPT-6 Luna' },
+    ],
+  },
+  claude: {
+    defaultLabel: 'Claude default',
+    choices: [
+      { value: 'sonnet', label: 'Claude Sonnet' },
+      { value: 'opus', label: 'Claude Opus' },
+      { value: 'haiku', label: 'Claude Haiku' },
+    ],
+  },
+  antigravity: {
+    defaultLabel: 'Antigravity default',
+    choices: [
+      { value: 'gemini-4-neon', label: 'Gemini 4 Neon' },
+      { value: 'gemini-4-carbon', label: 'Gemini 4 Carbon' },
+      { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+    ],
+  },
+}
 
 function Chevron() {
   return <svg className="settings-chevron" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
@@ -44,9 +76,9 @@ function Row({ title, help, children, id }: { title: string; help?: ReactNode; c
   </div>
 }
 
-type MatchingStatus = { mode: 'luna' | 'local'; ready: boolean; reason: string }
+type MatchingStatus = { mode: 'luna' | 'claude' | 'antigravity' | 'local'; ready: boolean; reason: string }
 
-function MatchingModel() {
+function MatchingModel({ refreshKey }: { refreshKey: number }) {
   const [state, setState] = useState<MatchingStatus | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -57,7 +89,7 @@ function MatchingModel() {
       .then((data: MatchingStatus) => setState(data))
       .catch(() => { if (!controller.signal.aborted) setError('Could not load the matching model.') })
     return () => controller.abort()
-  }, [])
+  }, [refreshKey])
   async function choose(mode: MatchingStatus['mode']) {
     setSaving(true); setError('')
     try {
@@ -70,24 +102,32 @@ function MatchingModel() {
     finally { setSaving(false) }
   }
   const options: { value: MatchingStatus['mode']; label: string }[] = [
-    { value: 'luna', label: 'GPT-6 Luna' }, { value: 'local', label: 'Local models' },
+    { value: 'luna', label: 'GPT-6 Luna' },
+    { value: 'claude', label: 'Claude' },
+    { value: 'antigravity', label: 'Antigravity' },
+    { value: 'local', label: 'Local models' },
   ]
   if (!state && !error) {
     return <div className="settings-model" aria-busy="true">
       <span className="visually-hidden">Loading matching model…</span>
-      <SkeletonBlock width={226} height={38} radius={9} />
+      <SkeletonBlock width={320} height={38} radius={9} />
       <SkeletonLine width={280} height={12} />
     </div>
   }
+  const readyLabel = state?.mode === 'luna'
+    ? 'Luna scores new postings. Local model containers can stay stopped.'
+    : state?.mode === 'claude'
+      ? 'Claude scores new postings. Local model containers can stay stopped.'
+      : state?.mode === 'antigravity'
+        ? 'Google Antigravity scores new postings. Local model containers can stay stopped.'
+        : 'Local containers score new postings, or your laptop GPU while it is online.'
   return <div className="settings-model">
     <div className="settings-segmented" role="radiogroup" aria-labelledby="matching-model-heading">
       {options.map(option => <button type="button" role="radio" key={option.value} disabled={!state || saving}
         aria-checked={state?.mode === option.value} onClick={() => void choose(option.value)}>{option.label}</button>)}
     </div>
     {state && <p className="settings-note" role="status">
-      {state.mode === 'luna'
-        ? state.ready ? 'Luna scores new postings. Local model containers can stay stopped.' : state.reason
-        : 'Local containers score new postings, or your laptop GPU while it is online.'}
+      {state.mode === 'local' ? readyLabel : state.ready ? readyLabel : state.reason}
     </p>}
     {error && <p className="settings-error" role="alert">{error}</p>}
     {state?.mode === 'local' && <LaptopGpu />}
@@ -172,7 +212,35 @@ function LaptopGpu() {
   </details>
 }
 
-function ApplicationModel({ onSaved }: { onSaved: () => void }) {
+function ApplicationProvider({
+  value,
+  loading,
+  saving,
+  error,
+  onSelect,
+}: {
+  value: ProviderId
+  loading: boolean
+  saving: boolean
+  error: string
+  onSelect: (provider: ProviderId) => void
+}) {
+  if (loading) {
+    return <div className="settings-model" aria-busy="true">
+      <span className="visually-hidden">Loading AI provider…</span>
+      <SkeletonBlock width={310} height={38} radius={9} />
+    </div>
+  }
+  return <div className="settings-model">
+    <div className="settings-segmented" role="radiogroup" aria-labelledby="application-provider-heading">
+      {providerOptions.map(option => <button type="button" role="radio" key={option.value} disabled={saving}
+        aria-checked={value === option.value} onClick={() => onSelect(option.value)}>{option.label}</button>)}
+    </div>
+    {error && <p className="settings-error" role="alert">{error}</p>}
+  </div>
+}
+
+function ApplicationModel({ provider, onSaved }: { provider: ProviderId; onSaved: () => void }) {
   const [choice, setChoice] = useState('')
   const [custom, setCustom] = useState('')
   const [savedChoice, setSavedChoice] = useState('')
@@ -184,16 +252,21 @@ function ApplicationModel({ onSaved }: { onSaved: () => void }) {
   const [saveError, setSaveError] = useState('')
   const [retryKey, setRetryKey] = useState(0)
 
+  const config = providerModelOptions[provider]
+  const knownIds = config.choices.map(item => item.value)
+
   useEffect(() => {
     const controller = new AbortController()
     setLoading(true)
     setLoadError('')
-    fetch(`${API}/api/v1/application-preparation`, { cache: 'no-store', signal: controller.signal })
+    setMessage('')
+    setSaveError('')
+    fetch(`${API}/api/v1/application-preparation?provider=${encodeURIComponent(provider)}`, { cache: 'no-store', signal: controller.signal })
       .then(response => { if (!response.ok) throw new Error(); return response.json() })
       .then(data => {
         const model = typeof data.model === 'string' ? data.model : null
-        const nextChoice = model ? (modelChoices.includes(model) ? model : 'custom') : ''
-        const nextCustom = model && !modelChoices.includes(model) ? model : ''
+        const nextChoice = model ? (knownIds.includes(model) ? model : 'custom') : ''
+        const nextCustom = model && !knownIds.includes(model) ? model : ''
         setChoice(nextChoice)
         setCustom(nextCustom)
         setSavedChoice(nextChoice)
@@ -201,7 +274,7 @@ function ApplicationModel({ onSaved }: { onSaved: () => void }) {
         setLoading(false)
       }).catch(() => { if (!controller.signal.aborted) { setLoadError('Could not load the model setting.'); setLoading(false) } })
     return () => controller.abort()
-  }, [retryKey])
+  }, [retryKey, provider])
 
   async function save(next: string, nextCustom = custom) {
     const model = next === 'custom' ? nextCustom.trim() : next
@@ -211,7 +284,8 @@ function ApplicationModel({ onSaved }: { onSaved: () => void }) {
     setSaving(true); setSaveError(''); setMessage('')
     try {
       const response = await fetch(`${API}/api/v1/application-preparation/model`, {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: model || null }),
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: model || null, provider }),
       })
       const data = await response.json().catch(() => null)
       if (!response.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not save the model.')
@@ -239,8 +313,8 @@ function ApplicationModel({ onSaved }: { onSaved: () => void }) {
       setChoice(event.target.value); setMessage(''); setSaveError('')
       if (event.target.value !== 'custom') void save(event.target.value)
     }}>
-      <option value="">Codex default</option>
-      <option value="gpt-6.1-sol">GPT-6.1 Sol</option><option value="gpt-6.1-terra">GPT-6.1 Terra</option><option value="gpt-6-luna">GPT-6 Luna</option>
+      <option value="">{config.defaultLabel}</option>
+      {config.choices.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
       <option value="custom">Other model…</option>
     </select>
     {choice === 'custom' && <form className="settings-inline-form" onSubmit={event => { event.preventDefault(); void save('custom') }}>
@@ -256,7 +330,12 @@ function ApplicationModel({ onSaved }: { onSaved: () => void }) {
 
 export default function SettingsPage() {
   const [theme, setTheme] = useState<ThemePreference>(getThemePreference)
+  const [activeProvider, setActiveProvider] = useState<ProviderId>('codex')
+  const [providerLoading, setProviderLoading] = useState(true)
+  const [providerSaving, setProviderSaving] = useState(false)
+  const [providerError, setProviderError] = useState('')
   const [modelRevision, setModelRevision] = useState(0)
+  const [connectionRevision, setConnectionRevision] = useState(0)
 
   useEffect(() => {
     if (window.location.hash === '#auto-apply') {
@@ -264,10 +343,55 @@ export default function SettingsPage() {
     }
   }, [])
 
+  useEffect(() => {
+    const controller = new AbortController()
+    fetch(`${API}/api/v1/application-preparation`, { cache: 'no-store', signal: controller.signal })
+      .then(response => { if (!response.ok) throw new Error(); return response.json() })
+      .then(data => {
+        const current = data.active_provider ?? data.provider_id
+        if (current === 'codex' || current === 'claude' || current === 'antigravity') {
+          setActiveProvider(current)
+        }
+        setProviderLoading(false)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setProviderError('Could not load the active AI provider.')
+          setProviderLoading(false)
+        }
+      })
+    return () => controller.abort()
+  }, [])
+
+  async function chooseProvider(next: ProviderId) {
+    if (next === activeProvider) return
+    const previous = activeProvider
+    setActiveProvider(next)
+    setProviderSaving(true)
+    setProviderError('')
+    try {
+      const response = await fetch(`${API}/api/v1/application-preparation/provider`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: next }),
+      })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not save the AI provider.')
+      setModelRevision(value => value + 1)
+    } catch (reason) {
+      setActiveProvider(previous)
+      setProviderError(reason instanceof Error ? reason.message : 'Could not save the AI provider.')
+    } finally {
+      setProviderSaving(false)
+    }
+  }
+
   function chooseTheme(value: ThemePreference) {
     setThemePreference(value)
     setTheme(value)
   }
+
+  const providerLabel = providerOptions.find(item => item.value === activeProvider)?.label ?? 'ChatGPT'
 
   return <div className="app-shell">
     <SiteHeader active="settings" />
@@ -287,14 +411,28 @@ export default function SettingsPage() {
         <span id="applications" className="settings-anchor" />
         <h2 id="ai-heading">AI &amp; Models</h2>
         <Row id="matching-model-heading" title="Matching model"
-          help="GPT-6 Luna uses your ChatGPT subscription. Local models run on your server or laptop GPU. Switching applies to new work with no automatic fallback.">
-          <MatchingModel />
+          help="GPT-6 Luna, Claude, or Google Antigravity use their connected subscriptions. Local models run on your server or laptop GPU. Switching applies to new work with no automatic fallback.">
+          <MatchingModel refreshKey={connectionRevision} />
         </Row>
-        <Row title="ChatGPT connection" help="Your existing subscription drafts tailored CVs and cover letters. No API key needed.">
-          <ChatGPTConnection refreshKey={modelRevision} />
+        <Row id="application-provider-heading" title="Application AI provider"
+          help="Chooses which subscription drafts CVs, cover letters, inbox replies, and assisted form fills.">
+          <ApplicationProvider
+            value={activeProvider}
+            loading={providerLoading}
+            saving={providerSaving}
+            error={providerError}
+            onSelect={value => void chooseProvider(value)}
+          />
         </Row>
-        <Row id="application-model-heading" title="Application model" help="Used for new preparations and revisions. Availability depends on your subscription.">
-          <ApplicationModel onSaved={() => setModelRevision(value => value + 1)} />
+        <Row title={`${providerLabel} connection`} help="Your existing subscription drafts tailored CVs and cover letters. No API key needed.">
+          <ChatGPTConnection
+            provider={activeProvider}
+            refreshKey={modelRevision}
+            onChange={() => setConnectionRevision(value => value + 1)}
+          />
+        </Row>
+        <Row id="application-model-heading" title="Application model" help="Used for new preparations and revisions with the selected provider. Availability depends on your subscription.">
+          <ApplicationModel provider={activeProvider} onSaved={() => setModelRevision(value => value + 1)} />
         </Row>
       </section>
 

@@ -36,11 +36,19 @@ jobs:
           fi
           python3 scripts/ci/release_notes.py --tag "$RELEASE_TAG"
 
+      - name: Normalize image repository
+        id: repository
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: echo "name=${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build check and production images with shared caches
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        env:
+          REGISTRY_CACHE_REPO: ${{ steps.repository.outputs.name }}
         with:
           files: |
             compose.ci.yaml
@@ -113,6 +121,7 @@ jobs:
           cache-dependency-path: |
             frontend/package-lock.json
             runtime/codex/package-lock.json
+            runtime/claude/package-lock.json
 
       - name: Set up locked Python environment
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
@@ -129,12 +138,35 @@ jobs:
             'https://security.ubuntu.com/ubuntu/' 2 \
             | sudo tee /etc/apt/apt-mirrors.txt > /dev/null
 
+      - name: Read pinned Playwright version
+        id: playwright-version
+        run: |
+          version=$(sed -n 's/^playwright==//p' runtime/playwright/requirements.txt)
+          if [[ -z "$version" ]]; then
+            echo 'Missing pinned Playwright version in runtime/playwright/requirements.txt' >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-ubuntu-24.04-${{ steps.playwright-version.outputs.version }}
+
       - name: Install dependencies and full Chromium
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
           uv sync --locked
           npm --prefix frontend ci
-          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/radius-playwright"
-          uv run python -m playwright install --with-deps chromium
+          export PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ms-playwright"
+          if [[ "$PLAYWRIGHT_CACHE_HIT" == "true" ]]; then
+            uv run python -m playwright install-deps chromium
+          else
+            uv run python -m playwright install --with-deps chromium
+          fi
           printf 'PLAYWRIGHT_BROWSERS_PATH=%s\n' "$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"
 
       - name: Allow the PDF renderer to use the Chromium sandbox
@@ -156,17 +188,42 @@ jobs:
           }
           EOF
 
-      - name: Install pinned Codex subscription runtime
+      - name: Restore cached AI subscription runtimes
+        id: ai-runtimes-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/radius-ai-runtimes
+          key: ai-runtimes-linux-x64-${{ hashFiles('runtime/codex/package-lock.json', 'runtime/claude/package-lock.json', 'runtime/antigravity/manifest.json') }}
+
+      - name: Install pinned AI subscription runtimes
+        env:
+          AI_RUNTIMES_CACHE_HIT: ${{ steps.ai-runtimes-cache.outputs.cache-hit }}
         run: |
-          npm --prefix runtime/codex ci --ignore-scripts
-          codex_runtime_dir="$RUNNER_TEMP/radius-codex-runtime"
+          runtimes_dir="$HOME/.cache/radius-ai-runtimes"
+          codex_runtime_dir="$runtimes_dir/codex"
+          claude_runtime_dir="$runtimes_dir/claude"
+          antigravity_runtime_dir="$runtimes_dir/antigravity"
+          if [[ "$AI_RUNTIMES_CACHE_HIT" != "true" ]]; then
+            rm -rf "$runtimes_dir"
+            mkdir -p "$runtimes_dir"
+            npm --prefix runtime/codex ci --ignore-scripts
+            node runtime/codex/export-runtime.mjs "$codex_runtime_dir"
+            npm --prefix runtime/claude ci --ignore-scripts
+            node runtime/claude/export-runtime.mjs "$claude_runtime_dir"
+            node runtime/antigravity/export-runtime.mjs "$antigravity_runtime_dir"
+          fi
           codex_state_dir="$RUNNER_TEMP/radius-codex-state"
-          node runtime/codex/export-runtime.mjs "$codex_runtime_dir"
           mkdir -p "$codex_state_dir"
           chmod 700 "$codex_state_dir"
           "$codex_runtime_dir/bin/codex" --version
-          printf 'RADIUS_CODEX_BIN=%s/bin/codex\nRADIUS_CODEX_STATE_DIR=%s\n' \
-            "$codex_runtime_dir" "$codex_state_dir" >> "$GITHUB_ENV"
+          "$claude_runtime_dir/bin/claude" --version
+          "$antigravity_runtime_dir/bin/agy" --version
+          {
+            printf 'RADIUS_CODEX_BIN=%s/bin/codex\n' "$codex_runtime_dir"
+            printf 'RADIUS_CLAUDE_BIN=%s/bin/claude\n' "$claude_runtime_dir"
+            printf 'RADIUS_ANTIGRAVITY_BIN=%s/bin/agy\n' "$antigravity_runtime_dir"
+            printf 'RADIUS_CODEX_STATE_DIR=%s\n' "$codex_state_dir"
+          } >> "$GITHUB_ENV"
 
       - name: Build production frontend
         run: npm --prefix frontend run build
@@ -280,6 +337,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Refresh shared heavy runtime layer cache
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          target: runtime-base
+          push: false
+          platforms: linux/amd64
+          cache-from: |
+            type=gha,scope=hiring-scraper-runtime-base
+            type=registry,ref=ghcr.io/${{ steps.repository.outputs.name }}/hiring-scraper:buildcache-runtime-base
+          cache-to: |
+            type=gha,mode=max,scope=hiring-scraper-runtime-base
+            type=registry,ref=ghcr.io/${{ steps.repository.outputs.name }}/hiring-scraper:buildcache-runtime-base,mode=max
+
       - name: Build and publish
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -289,8 +361,14 @@ jobs:
           platforms: linux/amd64
           tags: ${{ steps.metadata.outputs.tags }}
           labels: ${{ steps.metadata.outputs.labels }}
-          cache-from: type=gha,scope=hiring-scraper-app
-          cache-to: type=gha,mode=max,scope=hiring-scraper-app
+          cache-from: |
+            type=gha,scope=hiring-scraper-app
+            type=gha,scope=hiring-scraper-runtime-base
+            type=registry,ref=ghcr.io/${{ steps.repository.outputs.name }}/hiring-scraper:buildcache-app
+            type=registry,ref=ghcr.io/${{ steps.repository.outputs.name }}/hiring-scraper:buildcache-runtime-base
+          cache-to: |
+            type=gha,mode=max,scope=hiring-scraper-app
+            type=registry,ref=ghcr.io/${{ steps.repository.outputs.name }}/hiring-scraper:buildcache-app,mode=max
 
       - name: Build and publish PostgreSQL/PostGIS with pgvector
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -301,8 +379,12 @@ jobs:
           platforms: linux/amd64
           tags: ${{ steps.db-metadata.outputs.tags }}
           labels: ${{ steps.db-metadata.outputs.labels }}
-          cache-from: type=gha,scope=hiring-scraper-db
-          cache-to: type=gha,mode=max,scope=hiring-scraper-db
+          cache-from: |
+            type=gha,scope=hiring-scraper-db
+            type=registry,ref=ghcr.io/${{ steps.repository.outputs.name }}/hiring-scraper:buildcache-db
+          cache-to: |
+            type=gha,mode=max,scope=hiring-scraper-db
+            type=registry,ref=ghcr.io/${{ steps.repository.outputs.name }}/hiring-scraper:buildcache-db,mode=max
 
   release:
     name: Create GitHub Release

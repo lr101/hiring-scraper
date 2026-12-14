@@ -43,6 +43,6 @@ test('the original posting link only accepts a web URL without credentials', () 
 })
 
 test('connection and quota errors describe actions even without a server message', () => {
-  assert.match(taskErrorMessage({ error_code: 'not_connected' }), /Reconnect ChatGPT/)
+  assert.match(taskErrorMessage({ error_code: 'not_connected' }), /Reconnect your AI provider/)
   assert.match(taskErrorMessage({ error_code: 'usage_limit' }), /limit resets/)
 })

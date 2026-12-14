@@ -2814,18 +2814,21 @@ def revise_unit(
     return {'unit_id': unit_id, 'text': revised.text, 'sources': revised.sources, 'findings': _numbered(findings)}
 
 
-def codex_generate(*, model: str | None, cancelled: Callable[[], bool] | None) -> Generate:
+def codex_generate(*, model: str | None, cancelled: Callable[[], bool] | None, provider: str | None = None) -> Generate:
     from fastapi import HTTPException
 
     from hiring_scraper.app import codex_runtime
 
     def generate(prompt: str, schema: dict) -> dict:
         try:
-            return codex_runtime.generate(prompt, schema, model=model, cancelled=cancelled)
+            kwargs = {'model': model, 'cancelled': cancelled}
+            if provider is not None:
+                kwargs['provider'] = provider
+            return codex_runtime.generate(prompt, schema, **kwargs)
         except HTTPException as error:
             if cancelled is not None:
                 _check_cancelled(cancelled)
-            if error.status_code == 502 and str(error.detail).startswith('ChatGPT returned an incomplete application.'):
+            if error.status_code == 502 and 'returned an incomplete application.' in str(error.detail):
                 raise GenerationError('invalid_json', retryable=True) from None
             code, retryable = {
                 401: ('not_connected', False), 409: ('busy', True),

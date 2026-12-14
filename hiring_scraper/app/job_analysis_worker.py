@@ -605,12 +605,21 @@ def _analyse_fitting(lines: list[str], scopes: list[str], analyse) -> dict:
         return analysis_payload(lines, output, scopes)
 
 
+_REMOTE_PROVIDERS = frozenset({'luna', 'claude', 'antigravity'})
+
+
 def payload_provider(payload) -> str:
-    return 'luna' if isinstance(payload, dict) and payload.get('provider') == 'luna' else 'local'
+    if isinstance(payload, dict) and payload.get('provider') in _REMOTE_PROVIDERS:
+        return payload['provider']
+    return 'local'
 
 
 def active_provider(*, injected: bool = False) -> str:
-    return 'luna' if _luna_selected(injected) else 'local'
+    if not _luna_selected(injected):
+        return 'local'
+    from hiring_scraper.app import remote_matching
+    current = remote_matching.mode()
+    return current if current in _REMOTE_PROVIDERS else 'luna'
 
 
 def _reusable_payload(session, job, lines: list[str], scopes: list[str], digest: str,
@@ -655,7 +664,8 @@ def _analyse(lines: list[str], scopes: list[str], analyse) -> dict:
                 raise ModelRequestRejected(str(error)) from error
 
         payload = _analyse_fitting(lines, scopes, luna)
-        payload['provider'] = 'luna'
+        current = remote_matching.mode()
+        payload['provider'] = current if current in _REMOTE_PROVIDERS else 'luna'
         return payload
     return _analyse_fitting(lines, scopes, _homelab_gated('llm', analyse) if analyse is analyse_lines else analyse)
 
@@ -992,7 +1002,8 @@ _ROUTE: tuple | None = None
 def _model_route() -> tuple:
     from hiring_scraper.app import remote_matching
     if remote_matching.use_luna():
-        return ('luna',)
+        current = remote_matching.mode()
+        return (current if current in _REMOTE_PROVIDERS else 'luna',)
     return ('local', laptop_gpu.serving())
 
 

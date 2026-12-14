@@ -855,8 +855,10 @@ class ApplySession:
 
     def _run_agent(self, instruction: str):
         from hiring_scraper.app import codex_runtime
+        provider = codex_runtime.selected_provider()
+        agent_name = {'codex': 'Codex', 'claude': 'Claude', 'antigravity': 'Google Antigravity'}.get(provider, 'AI')
         try:
-            self.log('system', 'Codex started filling in the form.')
+            self.log('system', f'{agent_name} started filling in the form.')
             codex_runtime.run_tool_agent(
                 self.agent_prompt(instruction),
                 mcp_command=self.agent_mcp_command(),
@@ -865,18 +867,18 @@ class ApplySession:
                 model=os.environ.get('RADIUS_APPLY_MODEL') or codex_runtime.selected_model() or None)
             if self.state == 'filling' and not getattr(self, '_finished', False):
                 self.state = 'user'
-                self.message = 'Codex stopped before finishing. Check the form, continue by hand or let Codex continue.'
-                self.log('system', 'Codex ended without finishing the form.')
+                self.message = f'{agent_name} stopped before finishing. Check the form, continue by hand or let {agent_name} continue.'
+                self.log('system', f'{agent_name} ended without finishing the form.')
             elif self.state == 'filling':
                 self.state = 'review'
-                self.message = ('Codex needs your help with a few fields.' if self.needs_user
+                self.message = (f'{agent_name} needs your help with a few fields.' if self.needs_user
                                 else 'Filled. Review every field, then submit it yourself.')
         except Exception as error:
             detail = getattr(error, 'detail', None) or f'{type(error).__name__}'
             if self.state == 'filling':
                 self.state = 'user'
-                self.message = f'Codex stopped: {detail} You can continue by hand.'
-            self.log('system', f'Codex stopped: {detail}')
+                self.message = f'{agent_name} stopped: {detail} You can continue by hand.'
+            self.log('system', f'{agent_name} stopped: {detail}')
         finally:
             self._agent_active = False
             self._agent_process = None
