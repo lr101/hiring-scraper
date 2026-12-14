@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 import math
 from email import policy as email_policy
 from email.message import EmailMessage
@@ -20,6 +20,7 @@ import threading
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 import uuid
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import HTTPException
 from sqlalchemy import and_, case, delete, func, not_, or_, select, text, tuple_
@@ -109,6 +110,9 @@ MAX_IN_FLIGHT = 5
 CIRCUIT_BREAKER_THRESHOLD = 3
 COMPANY_COOLDOWN_DAYS = 15
 COMPANY_COOLDOWN = timedelta(days=COMPANY_COOLDOWN_DAYS)
+SEND_WINDOW_START_HOUR = 7
+SEND_WINDOW_END_HOUR = 22
+DEFAULT_SEND_TIMEZONE = 'Europe/Berlin'
 
 ACTIVE_ENGAGEMENT_RADIUS_STATUSES = ('open', 'in_gots_hand', 'interview', 'accepted')
 APPLIED_COOLDOWN_RADIUS_STATUSES = ('waiting_for_reply', 'automated_application', 'rejected')
@@ -122,7 +126,7 @@ TERMINAL_STAGES = frozenset({'rejected', 'closed', 'not_interested'})
 TRANSIENT_REASONS = frozenset({
     'daily_limit_reached', 'sheet_stale', 'smtp_not_configured', 'profile_match_stale', 'job_match_dirty',
     'company_active_radius', 'company_active_sheet', 'company_active_ledger', 'company_cooldown',
-    'circuit_breaker_paused',
+    'circuit_breaker_paused', 'outside_send_window',
 })
 SMTP_ERROR_CATEGORIES = frozenset({
     'auth_failed', 'connect_failed', 'recipient_refused', 'sender_refused', 'data_error', 'timeout', 'other',
@@ -139,6 +143,51 @@ def live_mode_allowed() -> bool:
 
 def effective_mode(mode: str | None) -> str:
     return 'live' if mode == 'live' and live_mode_allowed() else 'dry_run'
+
+
+def send_window_timezone() -> tuple[str, tzinfo]:
+    for key in ('RADIUS_AUTO_APPLY_TIMEZONE', 'TZ'):
+        raw = (os.environ.get(key) or '').strip()
+        if not raw:
+            continue
+        candidate = raw.lstrip(':') if key == 'TZ' else raw
+        try:
+            return candidate, ZoneInfo(candidate)
+        except (ZoneInfoNotFoundError, ValueError):
+            LOG.warning('Invalid %s=%r; falling back to %s', key, raw, DEFAULT_SEND_TIMEZONE)
+    try:
+        return DEFAULT_SEND_TIMEZONE, ZoneInfo(DEFAULT_SEND_TIMEZONE)
+    except (ZoneInfoNotFoundError, ValueError):
+        return 'UTC', timezone.utc
+
+
+def within_send_window(now: datetime | None = None) -> bool:
+    _, tz = send_window_timezone()
+    local = _as_utc(now or utcnow()).astimezone(tz)
+    return SEND_WINDOW_START_HOUR <= local.hour < SEND_WINDOW_END_HOUR
+
+
+def next_send_window_start(now: datetime | None = None) -> datetime:
+    _, tz = send_window_timezone()
+    local = _as_utc(now or utcnow()).astimezone(tz)
+    target_date = local.date() if local.hour < SEND_WINDOW_START_HOUR else local.date() + timedelta(days=1)
+    return datetime(
+        target_date.year, target_date.month, target_date.day,
+        SEND_WINDOW_START_HOUR, 0, 0, tzinfo=tz,
+    ).astimezone(timezone.utc)
+
+
+def send_window_status_json(now: datetime | None = None) -> dict[str, Any]:
+    tz_name, _ = send_window_timezone()
+    current = _as_utc(now or utcnow())
+    allowed = within_send_window(current)
+    return {
+        'start_hour': SEND_WINDOW_START_HOUR,
+        'end_hour': SEND_WINDOW_END_HOUR,
+        'timezone': tz_name,
+        'open': allowed,
+        'next_open_at': None if allowed else next_send_window_start(current).isoformat(),
+    }
 
 
 _ATEXT = r"A-Z0-9!#$%&'*+/=?^_`{|}~-"
@@ -1666,6 +1715,8 @@ def _defer(row: AutoApplication, reason: str, now: datetime) -> None:
     row.updated_at = now
     if reason == 'daily_limit_reached':
         row.next_attempt_at = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    elif reason == 'outside_send_window':
+        row.next_attempt_at = next_send_window_start(now)
     else:
         row.next_attempt_at = now + timedelta(minutes=15)
     append_log(row, 'system', f'Deferred ({reason}).')
@@ -2323,6 +2374,9 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
         if getattr(settings, 'paused_at', None) is not None:
             _defer(row, 'circuit_breaker_paused', now)
             return 'deferred', None, None
+        if not within_send_window(now):
+            _defer(row, 'outside_send_window', now)
+            return 'deferred', None, None
     profile = session.get(UserProfile, row.profile_id)
     job = _load_job(session, row.job_id)
     if profile is None or job is None:
@@ -2390,6 +2444,8 @@ def _blocked_before_data(factory, ledger_id: int, claim_token: str) -> str | Non
                     return 'gate_closed'
                 if getattr(settings, 'paused_at', None) is not None:
                     return 'circuit_breaker_paused'
+                if not within_send_window():
+                    return 'outside_send_window'
                 row = session.get(AutoApplication, ledger_id)
                 if row is None or row.state != 'sending' or row.claim_token != claim_token:
                     return 'claim_lost'
@@ -2443,9 +2499,15 @@ def _send_failed_before_data(factory, ledger_id: int, claim_token: str | None, e
             return 'noop'
         row.state, row.send_attempted, row.claim_token, row.sending_started_at = 'ready', False, None, None
         if isinstance(error, _AbortBeforeData):
-            row.updated_at = utcnow()
-            row.next_attempt_at = row.updated_at + timedelta(minutes=5)
-            append_log(row, 'system', f'Not sent: {error.reason} changed before DATA; deferred 5 minutes.')
+            now = utcnow()
+            row.updated_at = now
+            if error.reason == 'outside_send_window':
+                row.reason = 'outside_send_window'
+                row.next_attempt_at = next_send_window_start(now)
+                append_log(row, 'system', 'Not sent: outside send window (07:00–22:00); deferred until next window.')
+            else:
+                row.next_attempt_at = now + timedelta(minutes=5)
+                append_log(row, 'system', f'Not sent: {error.reason} changed before DATA; deferred 5 minutes.')
             return 'deferred'
         record_transient_failure(row, format_smtp_error(error), fallback_state='ready')
         return row.state
@@ -3591,6 +3653,8 @@ def send_next_ready_once(*, session_factory=None, smtp_connect=None, imap_connec
             return None
         mode = effective_mode(settings.mode)
         if mode == 'live' and getattr(settings, 'paused_at', None) is not None:
+            return None
+        if mode == 'live' and not within_send_window(now):
             return None
         ready = AutoApplication.state == 'ready'
         if settings.form_automation and not (mode == 'live' and getattr(settings, 'require_approval', False)):
