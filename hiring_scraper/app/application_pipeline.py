@@ -38,7 +38,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.30'
+PIPELINE_VERSION = 'application-documents-v2.31'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -1554,6 +1554,8 @@ def _letter_prose_issues(
 
 
 _LETTER_STATUS_KEYS = (
+    'profile:personal_story',
+    'profile:career_goals',
     'profile:language_levels',
     'profile:work_authorization',
     'profile:additional_information',
@@ -1561,6 +1563,23 @@ _LETTER_STATUS_KEYS = (
     'profile:notice_period',
     'profile:available_from',
 )
+_JOB_SEARCH_AI_META_RE = re.compile(
+    r'\b(?:'
+    r'human[- ]in[- ]the[- ]loop|'
+    r'(?:in\s+meiner\s+jobsuche|bei\s+meiner\s+jobsuche|in\s+my\s+job\s+search)\b[^.\n]{0,140}\b(?:ki\w*|ai|llm|chatgpt|claude)|'
+    r'(?:ki[- ]werkzeuge\w*|ai\s+tools?)\b[^.\n]{0,140}\b(?:jobsuche|job\s+search|bewerbungsprozess|application\s+process)'
+    r')\b',
+    re.I,
+)
+
+
+def _sanitize_letter_additional_info(text: str) -> str:
+    """Drop job-search AI-tool meta-disclosures so they never bleed into cover letter prose."""
+    kept_sentences = [
+        sentence for sentence in editorial.sentences(text)
+        if not _JOB_SEARCH_AI_META_RE.search(sentence)
+    ]
+    return ' '.join(kept_sentences).strip()
 _LETTER_STATUS_TITLE_RE = re.compile(
     r'\b(?:'
     r'language\w*|sprache\w*|fremdsprache\w*|'
@@ -1582,7 +1601,16 @@ _LETTER_STATUS_TEXT_RE = re.compile(
 
 
 def _letter_evidence(base: CvDocument, evidence: dict[str, str]) -> dict[str, str]:
-    kept: dict[str, str] = {key: evidence[key] for key in _LETTER_STATUS_KEYS if key in evidence}
+    kept: dict[str, str] = {}
+    for key in _LETTER_STATUS_KEYS:
+        if key not in evidence:
+            continue
+        if key == 'profile:additional_information':
+            cleaned = _sanitize_letter_additional_info(evidence[key])
+            if cleaned:
+                kept[key] = cleaned
+        else:
+            kept[key] = evidence[key]
     for item in _standalone_evidence(base, evidence):
         if item['kind'] == 'text':
             kept[item['source']] = evidence[item['source']]
@@ -2309,7 +2337,8 @@ def prepare_documents(
         ]
         if project_sections:
             extra_blocks['project_sections'] = project_sections
-        prompt = _prompt('cv', inp, evidence, targets=posting_targets(inp), format=cv_format(base),
+        cv_evidence = {k: v for k, v in evidence.items() if k != 'profile:personal_story'}
+        prompt = _prompt('cv', inp, cv_evidence, targets=posting_targets(inp), format=cv_format(base),
                          entries=entries, skills=skills, summary_evidence=_standalone_evidence(base, evidence),
                          **extra_blocks)
         last_render = None

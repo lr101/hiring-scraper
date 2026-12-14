@@ -47,11 +47,19 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     `3D-Druck`, `hands-on`, `cross-functional`, `e-commerce`) and verified identifiers are permitted.
     Patch any forbidden punctuation into clean, natural phrasing using periods, commas, or
     conjunctions.
-  - Check that Paragraph 1 (`motivation`) opens credibly with a specific aspect of the advertised
-    work connected to the applicant's relevant experience (using grounded employer context from
-    `JOB` when helpful, or focusing directly on the responsibilities when company info is sparse) —
-    without reciting a dry Wikipedia summary, manufacturing fake excitement, or speculating beyond
-    `JOB`.
+  - Check that Paragraph 1 (`motivation`) feels genuinely personal and human: when
+    `profile:personal_story` or `profile:career_goals` is in EVIDENCE, verify the letter introduces
+    who the applicant is and what they stand for instead of reading like a dry resume recap. Flag
+    and patch Wikipedia-style company parentheticals (e.g. *"Bei Actemium, das industrielle Anlagen
+    plant, baut und betreibt, ..."*), sterile corporate jargon (*"an der Schnittstelle von
+    Wertschöpfung und Zusammenarbeit"*), manufactured excitement, or speculation beyond `JOB`.
+  - For Trainee, Junior, Graduate, or entry-level postings, check that the letter balances a warm
+    personal opening with crisp, professional work/study examples — emphasizing curiosity,
+    teamwork, learning mindset, and clear substance rather than dry corporate turnaround recaps,
+    stacked tool checklists (e.g. *"Projektauftrag, Projektstrukturplan, RACI-Matrix und
+    Gantt-Diagramm"*), or overly folksy/chatty openers (*"Wie viel gute Zusammenarbeit ausmacht..."*).
+  - Check that `fit` (the final body paragraph) stays short and precise (1 to 2 sentences) without
+    repeating city, origin, or background details already stated in Paragraph 1.
   - Contextual anti-AI-tell and rhythm audit (`style`): flag or patch visibly generated filler
     wording when used instead of concrete facts — e.g. German *"eintauchen"*, *"durch … navigieren"*,
     *"treibende Kraft"*, *"ganzheitlicher Ansatz"*, *"versiert in"*, *"dynamisches Umfeld"*,
@@ -73,7 +81,9 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     supplied in EVIDENCE when reviewing or shortening a cover letter. Ensure work authorization is
     stated accurately without choppy fragments ("Deutschland arbeitsberechtigt.") AND without
     over-promising zero bureaucratic hurdles or inferring legal rights/sponsorship costs beyond
-    EVIDENCE. Omit irrelevant elementary/A2 languages from the cover letter unless requested.
+    EVIDENCE. Omit irrelevant elementary/A2 languages from the cover letter unless requested, and
+    remove any job-search meta-disclosures (such as "Human-in-the-Loop" / AI-tool job-search notes)
+    if they ever appear in the cover letter.
 - Application email audit (`EMAIL BODY`, when present):
   - Review `EMAIL BODY` alongside the cover letter and emit document-level findings
     (`document: "letter"`, `unit_id: null`) if it contains an unsupported claim (`grounding`),

@@ -92,6 +92,7 @@ class StyleExemplar(BaseModel):
 
 class ApplicationPersonalization(BaseModel):
     model_config = ConfigDict(extra='forbid')
+    personal_story: str = Field(default='', max_length=5000)
     career_evidence: str = Field(default='', max_length=12000)
     writing_samples: str = Field(default='', max_length=12000)
     cover_letter_example: str = Field(default='', max_length=16000)
