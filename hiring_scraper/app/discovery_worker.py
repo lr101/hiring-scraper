@@ -24,7 +24,11 @@ from hiring_scraper.app.applications import (
 from hiring_scraper.app.board_scope import resolve_german_city_centroid
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import (
-    SessionLocal, is_transient_database_error, log_worker_failure, retry_transient,
+    SessionLocal, dialect_insert, is_transient_database_error, log_worker_failure, retry_transient,
+)
+from hiring_scraper.app.feed_deduplication import (
+    RETIRED_FEED_STATUSES, canonical_feed_key, canonical_feed_key_for_feed,
+    find_active_feed_by_canonical_key,
 )
 from hiring_scraper.app.crawl_ranking import refresh_company_rank, next_company_due, next_feed_due
 from hiring_scraper.app.national_discovery import advance_map_cursor
@@ -625,8 +629,19 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
         if career_url and not company.career_url_manual:
             company.career_url = career_url
 
-        feed_by_key = {(feed.provider, feed.feed_url): feed for feed in session.scalars(
-            select(JobFeed).where(JobFeed.company_id == company_id)).all()}
+        company_feeds = session.scalars(
+            select(JobFeed).where(JobFeed.company_id == company_id)).all()
+        feed_by_key = {(feed.provider, feed.feed_url): feed for feed in company_feeds}
+        feed_by_canonical: dict[str, JobFeed] = {}
+        for existing_feed in company_feeds:
+            if existing_feed.status in RETIRED_FEED_STATUSES:
+                continue
+            existing_canonical = (
+                existing_feed.canonical_feed_key
+                or canonical_feed_key_for_feed(existing_feed, company_source=company.source)
+            )
+            if existing_canonical:
+                feed_by_canonical.setdefault(existing_canonical, existing_feed)
         new_feeds: list[JobFeed] = []
         if not parsed_boards:
             for page in career_pages:
@@ -635,10 +650,36 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                 if (page.get("classification") != "career_content" or not url or key in feed_by_key or
                         not trusted_html_source(seed, page, result.get("pages", []))):
                     continue
-                feed = JobFeed(company_id=company_id, provider="html_jobs", board_url=url,
-                               feed_url=url, status="pending", job_count=0, next_scan_at=now)
-                session.add(feed)
+                c_key = canonical_feed_key(
+                    provider="html_jobs", feed_url=url, board_url=url,
+                    company_id=company_id, company_source=company.source,
+                )
+                if c_key and c_key in feed_by_canonical:
+                    continue
+                if c_key:
+                    other = find_active_feed_by_canonical_key(session, c_key)
+                    if other is not None:
+                        if other.company_id == company_id:
+                            feed_by_canonical[c_key] = other
+                        else:
+                            LOG.info("Skipping duplicate html_jobs feed for company %s: already tracked by company %s (%s)",
+                                     company_id, other.company_id, url)
+                        continue
+                inserted_id = session.scalar(
+                    dialect_insert(session)(JobFeed).values(
+                        company_id=company_id, provider="html_jobs", board_url=url,
+                        feed_url=url, canonical_feed_key=c_key, status="pending",
+                        job_count=0, next_scan_at=now,
+                    ).on_conflict_do_nothing().returning(JobFeed.id)
+                )
+                if inserted_id is None:
+                    continue
+                feed = session.get(JobFeed, inserted_id)
+                if feed is None:
+                    continue
                 feed_by_key[key] = feed
+                if c_key:
+                    feed_by_canonical[c_key] = feed
                 new_feeds.append(feed)
         observed_job_ids: set[int] = set()
         touched_job_ids: set[int] = set()
@@ -657,7 +698,14 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                 if not jobs:
                     continue
             key = (board["provider"], board["feed_url"])
+            c_key = canonical_feed_key(
+                provider=board["provider"], feed_url=board["feed_url"],
+                board_url=board.get("board_url"), company_id=company_id,
+                company_source=company.source,
+            )
             feed = feed_by_key.get(key)
+            if feed is None and c_key:
+                feed = feed_by_canonical.get(c_key)
             if feed is None and board["provider"] in {"html_jobs", "browser_html"}:
                 legacy_key = next((existing_key for existing_key in feed_by_key
                                    if existing_key[1] == board["feed_url"] and
@@ -665,9 +713,25 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                 if legacy_key is not None:
                     feed = feed_by_key.pop(legacy_key)
                     feed_by_key[key] = feed
+            if feed is None and c_key:
+                other = find_active_feed_by_canonical_key(session, c_key)
+                if other is not None:
+                    if other.company_id == company_id:
+                        feed = other
+                        feed_by_canonical[c_key] = other
+                    else:
+                        LOG.info("Skipping duplicate %s feed for company %s: already tracked by company %s (%s)",
+                                 board["provider"], company_id, other.company_id, board["feed_url"])
+                        continue
             if feed is None:
-                feed = JobFeed(company_id=company_id, provider=board["provider"], feed_url=board["feed_url"])
+                feed = JobFeed(
+                    company_id=company_id, provider=board["provider"],
+                    feed_url=board["feed_url"], board_url=board.get("board_url"),
+                    canonical_feed_key=c_key,
+                )
                 feed_by_key[key] = feed
+                if c_key:
+                    feed_by_canonical[c_key] = feed
             complete = bool(board.get("complete"))
             prepared = None
             if feed.id is not None:
@@ -687,19 +751,55 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                 ]
         for board, feed, jobs, complete, prepared in prepared_boards:
             if feed.id is None:
+                c_key = canonical_feed_key(
+                    provider=board["provider"], feed_url=board["feed_url"],
+                    board_url=board.get("board_url"), company_id=company_id,
+                    company_source=company.source,
+                )
+                persisted = feed_by_key.get((board["provider"], board["feed_url"]))
+                if (persisted is None or persisted.id is None) and c_key:
+                    persisted = feed_by_canonical.get(c_key)
+                if persisted is not None and persisted.id is not None:
+                    feed = persisted
+            if feed.id is None:
                 if board["provider"] in NATIVE_ATS_PROVIDERS and _defer_native_feed(session, company_id, jobs):
                     LOG.info("Deferred new %s feed for company %s: active HTML jobs lack verified aliases (%s)",
                              board["provider"], company_id, board["feed_url"])
                     continue
-                feed.provider = board["provider"]
-                feed.tenant = board.get("tenant")
-                feed.board_url = board.get("board_url")
-                feed.status = "parsed"
-                feed.last_checked_at = now
-                feed.next_scan_at = now + timedelta(hours=FEED_INTERVAL_HOURS)
-                session.add(feed)
-                session.flush()
-                changed_feeds.append(feed)
+                inserted_id = session.scalar(
+                    dialect_insert(session)(JobFeed).values(
+                        company_id=company_id,
+                        provider=board["provider"],
+                        tenant=board.get("tenant"),
+                        board_url=board.get("board_url"),
+                        feed_url=board["feed_url"],
+                        canonical_feed_key=c_key,
+                        status="parsed",
+                        last_checked_at=now,
+                        next_scan_at=now + timedelta(hours=FEED_INTERVAL_HOURS),
+                    ).on_conflict_do_nothing().returning(JobFeed.id)
+                )
+                if inserted_id is None:
+                    existing = find_active_feed_by_canonical_key(session, c_key) or session.scalar(
+                        select(JobFeed).where(
+                            JobFeed.company_id == company_id,
+                            JobFeed.provider == board["provider"],
+                            JobFeed.feed_url == board["feed_url"],
+                        )
+                    )
+                    if existing is None or existing.company_id != company_id:
+                        LOG.info("Skipping duplicate %s feed for company %s after concurrent insert (%s)",
+                                 board["provider"], company_id, board["feed_url"])
+                        continue
+                    feed = existing
+                else:
+                    feed = session.get(JobFeed, inserted_id)
+                    if feed is None:
+                        continue
+                    changed_feeds.append(feed)
+                feed_by_key[(board["provider"], board["feed_url"])] = feed
+                if c_key:
+                    feed_by_canonical[c_key] = feed
             else:
                 if feed.lease_until is None and feed.provider != board["provider"]:
                     feed.provider = board["provider"]
@@ -1157,15 +1257,42 @@ def _register_known_career_pages(session, now, company_ids=None) -> None:
     )
     if company_ids is not None:
         statement = statement.where(Company.id.in_(company_ids))
-    created = []
-    for company in session.scalars(statement.with_for_update()).all():
-        feed = JobFeed(company_id=company.id, provider="html_jobs",
-                       board_url=company.career_url, feed_url=company.career_url,
-                       status="pending", job_count=0, next_scan_at=now)
-        session.add(feed)
-        created.append(feed)
+    companies = session.scalars(statement.with_for_update()).all()
+    if not companies:
+        return
+    candidate_keys = {
+        company.id: canonical_feed_key(
+            provider="html_jobs", feed_url=company.career_url, board_url=company.career_url,
+            company_id=company.id, company_source=company.source,
+        )
+        for company in companies
+    }
+    lookup_keys = sorted({key for key in candidate_keys.values() if key})
+    existing_keys = set(session.scalars(
+        select(JobFeed.canonical_feed_key).where(
+            JobFeed.canonical_feed_key.in_(lookup_keys),
+            JobFeed.status.notin_(tuple(RETIRED_FEED_STATUSES)),
+        )
+    ).all()) if lookup_keys else set()
+    created_ids: list[int] = []
+    for company in companies:
+        c_key = candidate_keys[company.id]
+        if c_key and c_key in existing_keys:
+            continue
+        inserted_id = session.scalar(
+            dialect_insert(session)(JobFeed).values(
+                company_id=company.id, provider="html_jobs",
+                board_url=company.career_url, feed_url=company.career_url,
+                canonical_feed_key=c_key, status="pending", job_count=0, next_scan_at=now,
+            ).on_conflict_do_nothing().returning(JobFeed.id)
+        )
+        if inserted_id is not None:
+            created_ids.append(int(inserted_id))
+            if c_key:
+                existing_keys.add(c_key)
     session.flush()
-    source_changes.feeds_changed(session, [feed.id for feed in created])
+    if created_ids:
+        source_changes.feeds_changed(session, created_ids)
 
 
 KNOWN_CAREER_SLICE = 2000

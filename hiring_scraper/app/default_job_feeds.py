@@ -9,6 +9,9 @@ from sqlalchemy.orm import Session
 
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import SessionLocal
+from hiring_scraper.app.feed_deduplication import (
+    canonical_feed_key, find_active_feed_by_canonical_key,
+)
 from hiring_scraper.app.models import Company, JobFeed, utcnow
 
 
@@ -85,10 +88,18 @@ def _ensure_default_job_feeds(session: Session, now) -> int:
 
         feed = session.scalar(select(JobFeed).where(
             JobFeed.company_id == company.id, JobFeed.tenant == item["id"]))
+        c_key = canonical_feed_key(
+            provider=item["provider"], feed_url=item["feed_url"],
+            board_url=item["source_page_url"], company_id=company.id,
+            company_source="default_job_feed",
+        )
+        if feed is None and c_key:
+            feed = find_active_feed_by_canonical_key(session, c_key)
         if feed is None:
             feed = JobFeed(
                 company_id=company.id, provider=item["provider"], tenant=item["id"],
                 board_url=item["source_page_url"], feed_url=item["feed_url"],
+                canonical_feed_key=c_key,
                 status="pending", enabled=True, job_count=0, next_scan_at=now,
             )
             session.add(feed)

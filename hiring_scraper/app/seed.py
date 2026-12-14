@@ -15,6 +15,9 @@ from sqlalchemy.orm import selectinload
 from hiring_scraper.app.enrichment import refresh_enrichment, preserve_verified_detail
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import SessionLocal
+from hiring_scraper.app.feed_deduplication import (
+    RETIRED_FEED_STATUSES, canonical_feed_key, canonical_feed_key_for_feed,
+)
 from hiring_scraper.app.models import Company, Job, JobFeed, LocationCache, as_utc, reserve_job_source_rows
 from hiring_scraper.app.job_search import (
     job_search_signature, refresh_application_matches_for_jobs, replace_job_locations,
@@ -145,24 +148,45 @@ def import_fixture(company_path: Path, career_path: Path) -> dict[str, int]:
                                                          .where(JobFeed.company_id.in_(seeded_company_ids))).all())
         written_feed_ids: set[int] = set()
 
-        feeds = {(feed.company_id, feed.provider, feed.feed_url): feed
-                 for feed in session.scalars(select(JobFeed)).all()}
+        existing_feeds = session.scalars(select(JobFeed)).all()
+        feeds = {(feed.company_id, feed.provider, feed.feed_url): feed for feed in existing_feeds}
+        feeds_by_canonical = {}
+        for existing_feed in existing_feeds:
+            if existing_feed.status in RETIRED_FEED_STATUSES:
+                continue
+            existing_c_key = existing_feed.canonical_feed_key or canonical_feed_key_for_feed(existing_feed)
+            if existing_c_key:
+                feeds_by_canonical.setdefault(existing_c_key, existing_feed)
         for source_id, extra in career_by_key.items():
             company = by_source_id.get(source_id)
             if not company:
                 continue
             for feed_data in extra.get("feeds", []):
                 key = (company.id, feed_data["provider"], feed_data["feed_url"])
+                c_key = canonical_feed_key(
+                    provider=feed_data["provider"], feed_url=feed_data["feed_url"],
+                    board_url=feed_data.get("board_url"), company_id=company.id,
+                    status=feed_data.get("status"), company_source=company.source,
+                )
                 feed_observed_at = _datetime(feed_data.get("last_checked_at")) or observed_at
                 feed = feeds.get(key)
+                if feed is None and c_key:
+                    other = feeds_by_canonical.get(c_key)
+                    if other is not None:
+                        if other.company_id != company.id:
+                            continue
+                        feed = other
                 if feed is None:
                     feed = JobFeed(company_id=company.id, provider=feed_data["provider"],
                                    tenant=feed_data.get("tenant"), board_url=feed_data.get("board_url"),
-                                   feed_url=feed_data["feed_url"], status=feed_data["status"],
+                                   feed_url=feed_data["feed_url"], canonical_feed_key=c_key,
+                                   status=feed_data["status"],
                                    job_count=feed_data.get("job_count"), last_checked_at=feed_observed_at,
                                    next_scan_at=datetime.now(timezone.utc))
                     session.add(feed)
                     feeds[key] = feed
+                    if c_key:
+                        feeds_by_canonical[c_key] = feed
                 else:
                     if (as_utc(feed.last_checked_at) is not None and
                             as_utc(feed.last_checked_at) > feed_observed_at):

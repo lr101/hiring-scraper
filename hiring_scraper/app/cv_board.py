@@ -73,10 +73,24 @@ def import_employer_snapshot(session, snapshot_path):
                 setattr(company, key, row[key])
         company.career_status = row.get('career_status', 'jobs_feed_found')
         written_companies.add(company.id)
+        from hiring_scraper.app.feed_deduplication import (
+            canonical_feed_key, find_active_feed_by_canonical_key,
+        )
         for feed_row in row.get('feeds', []):
+            c_key = canonical_feed_key(
+                provider=feed_row['provider'], feed_url=feed_row['feed_url'],
+                board_url=feed_row.get('board_url'), company_id=company.id,
+                status=feed_row.get('status', 'parsed'), company_source=company.source,
+            )
             feed = session.scalar(select(JobFeed).where(JobFeed.company_id == company.id, JobFeed.provider == feed_row['provider'], JobFeed.feed_url == feed_row['feed_url']))
+            if feed is None and c_key:
+                other = find_active_feed_by_canonical_key(session, c_key)
+                if other is not None:
+                    if other.company_id != company.id:
+                        continue
+                    feed = other
             if feed is None:
-                feed = JobFeed(company_id=company.id, provider=feed_row['provider'], feed_url=feed_row['feed_url'], status=feed_row.get('status', 'parsed'))
+                feed = JobFeed(company_id=company.id, provider=feed_row['provider'], feed_url=feed_row['feed_url'], board_url=feed_row.get('board_url'), canonical_feed_key=c_key, status=feed_row.get('status', 'parsed'))
                 session.add(feed)
                 session.flush()
             written_feeds.add(feed.id)

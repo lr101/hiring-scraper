@@ -206,7 +206,15 @@ class DiscoveryJobCompany(Base):
 
 class JobFeed(Base):
     __tablename__ = "job_feeds"
-    __table_args__ = (UniqueConstraint("company_id", "provider", "feed_url", name="uq_job_feed_source"),)
+    __table_args__ = (
+        UniqueConstraint("company_id", "provider", "feed_url", name="uq_job_feed_source"),
+        Index(
+            "uq_job_feeds_canonical_feed_key",
+            "canonical_feed_key",
+            unique=True,
+            postgresql_where=text("canonical_feed_key IS NOT NULL AND status NOT IN ('source_replaced', 'duplicate')"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     company_id: Mapped[int] = mapped_column(ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -217,6 +225,7 @@ class JobFeed(Base):
         JSON, nullable=False, default=list, server_default=text("'[]'"))
     board_url: Mapped[str | None] = mapped_column(Text)
     feed_url: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_feed_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     status: Mapped[str] = mapped_column(String(40), nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     source_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text("1"))
@@ -1183,4 +1192,4 @@ class ApplicationEmail(Base):
     job: Mapped[Job | None] = relationship()
 
 
-from hiring_scraper.app import source_changes  # noqa: E402,F401
+from hiring_scraper.app import feed_deduplication, source_changes  # noqa: E402,F401
