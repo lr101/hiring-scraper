@@ -143,6 +143,19 @@ def enqueue_task(profile_id, job_id, kind, request, *, extra=None, automatic=Fal
         return row.record
 
 
+def enqueue_repair(session, profile_id, job_id, request, revisions, previous_id):
+    session.execute(text('SELECT pg_advisory_xact_lock(85793011, 8)'))
+    row = session.get(Task, (profile_id, job_id), with_for_update=True, populate_existing=True)
+    previous = row.record if row else {}
+    if previous.get('id') != previous_id or previous.get('held') or (row and row.state in ACTIVE):
+        raise HTTPException(409, 'Document preparation changed.')
+    _check_capacity(session)
+    row = _reset_row(session, row, profile_id, job_id)
+    _store(row, id=uuid4().hex, kind='prepare', state='running', stage='queued',
+           started_at=time.time(), request=request, automatic=True, base_revisions=revisions,
+           attempts=0, next_attempt_at=None, error_code=None, error=None, stages={})
+
+
 def status(session, profile_id, job_id):
     row = session.get(Task, (profile_id, job_id))
     return row.record if row else None

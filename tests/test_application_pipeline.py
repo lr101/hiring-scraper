@@ -1139,6 +1139,29 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual({f['code'] for f in result.findings}, {'extra_page', 'review_format', 'overflow'})
         self.assertEqual(result.telemetry['render']['cv']['pages'], 3)
 
+    def test_layout_repair_requires_grounded_shortening_and_a_clean_render(self):
+        result = self.run_with()
+        bodies = {'letter': result.letter, 'cv': result.cv}
+        targets = {'cv': {'pages': 3, 'limit': 2, 'issues': ['page_count']}}
+        checks = [{'code': c, 'status': 'passed'} for c in (
+            'text_extractable', 'glyphs', 'special_characters', 'name_present', 'contacts_present')]
+        render = Mock(return_value=RenderResult(b'fake', 2, '', checks, False))
+        bullet = result.cv['sections'][1]['entries'][0]['units'][0]
+        def repair(text, unit_id=bullet['id']):
+            reply = {'findings': [], 'patches': [{'kind': 'shorten', 'document': 'cv',
+                                                  'unit_id': unit_id, 'text': text}]}
+            return pipeline.repair_layout(self.inp, bodies, targets, 1, lambda *_: reply, render)
+        self.assertFalse(repair('Led 80 projects.'))
+        self.assertFalse(repair('Designer', 'u-headline'))
+        self.assertFalse(repair('Built Kubernetes clusters.'))
+        render.assert_not_called()
+        shorter = 'Designed a workshop with librarians.'
+        self.assertEqual(set(repair(shorter)), {'cv'})
+        render.return_value = RenderResult(b'fake', 3, '', checks, True)
+        self.assertFalse(repair(shorter))
+        self.assertTrue(render.called)
+        self.assertEqual(bullet['text'], 'Designed a public workshop with librarians.')
+
     def test_review_cannot_push_a_fitting_cv_over_two_pages(self):
         def render(kind, doc):
             pages = 1

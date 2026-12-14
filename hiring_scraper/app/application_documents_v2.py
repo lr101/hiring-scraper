@@ -358,6 +358,10 @@ def _publish_stage(profile_id, job_id, progress, digest, request, key, checkpoin
             checkpoints = dict(record.get('checkpoints') or {})
             if checkpoint is not None and checkpoints.get(key) == checkpoint:
                 return checkpoints
+            if request.get('layout_repair') and (
+                fresh != digest or _base_revisions(session, profile_id, job_id) != record['base_revisions']
+            ):
+                raise queue.TaskError('documents_changed', 'The documents changed during layout repair.')
             published = dict(record.get('published') or {})
             published_revisions = dict(record.get('published_revisions') or {})
             held = dict(record.get('held') or {})
@@ -384,6 +388,44 @@ def _publish_stage(profile_id, job_id, progress, digest, request, key, checkpoin
         attempt, action='publishing an application document stage', retry_on=(ProfileIndexChanged, VersionConflict))
 
 
+def _run_layout_repair(profile_id, request, progress, inputs, digest, photo):
+    from hiring_scraper.app import application_pdf, application_pipeline as pipeline
+
+    if progress.load('layout_done'):
+        return progress.load('layout_done')
+    job_id = request['job_id']
+    if digest != request['input_digest'] or not application_pdf.available():
+        return {'repaired': False}
+    with SessionLocal() as session:
+        pair = {kind: latest(session, profile_id, job_id, kind) for kind in KINDS}
+        if any(not doc or doc.origin != 'ai' or doc.stale_inputs or doc.input_digest != digest
+               or doc.revision != progress.record['base_revisions'].get(kind)
+               for kind, doc in pair.items()):
+            return {'repaired': False}
+        bodies = {kind: doc.body for kind, doc in pair.items()}
+        findings = {kind: doc.findings for kind, doc in pair.items()}
+
+    def render(kind, body):
+        return application_pdf.render_document(kind, body, photo_png=photo if kind == 'cv' else None)
+
+    progress('review')
+    generate = pipeline.codex_generate(model=request.get('model') or None, cancelled=progress.cancelled)
+    used = (progress.load('layout_attempts') or {}).get('used', 0)
+    for attempt in range(used + 1, pipeline.LAYOUT_REPAIR_ATTEMPTS + 1):
+        progress.checkpoint('layout_attempts', {'used': attempt})
+        repaired = pipeline.repair_layout(inputs, bodies, request['layout_repair'], attempt, generate, render)
+        if repaired:
+            outputs = []
+            for kind, body in repaired.items():
+                carried = carry_findings(kind, bodies[kind], findings[kind], body)
+                kept = [f for f in carried if f.get('code') not in application_pdf.LAYOUT_FINDINGS]
+                outputs.append((kind, body, kept))
+            result = {'repaired': True, 'input_digest': digest, 'attempts': attempt}
+            _publish_stage(profile_id, job_id, progress, digest, request, 'layout_done', result, outputs)
+            return result
+    return {'repaired': False, 'attempts': pipeline.LAYOUT_REPAIR_ATTEMPTS}
+
+
 def run_prepare(profile_id, request, progress):
     from hiring_scraper.app import application_pipeline as pipeline
     job_id, language, mode = request['job_id'], request['language'], request.get('mode', 'full')
@@ -392,6 +434,8 @@ def run_prepare(profile_id, request, progress):
         photo = _photo(session, profile_id)
     inputs = _preparation_input(fields)
     digest = pipeline.input_digest(inputs)
+    if request.get('layout_repair'):
+        return _run_layout_repair(profile_id, request, progress, inputs, digest, photo)
     company_website = str(inputs.job.get('company_website') or '').strip()
     if company_website and not progress.cancelled():
         from hiring_scraper.app.company_research import research_company_brief

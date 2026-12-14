@@ -38,6 +38,12 @@ class AutoApplySettingsUpdate(BaseModel):
     inbox_enabled: bool | None = None
 
 
+class ManualRecheckRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    mode: Literal['dry_run', 'live']
+
+
 class ResolveRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -96,6 +102,8 @@ def update_auto_apply(payload: AutoApplySettingsUpdate, response: Response,
             row.sheet_url, row.sheet_last_error = cleaned, None
     if 'channels' in values:
         values['channels'] = list(dict.fromkeys(values['channels']))
+    if values.get('mode', row.mode) != row.mode or values.get('enabled') is False:
+        row.manual_recheck = None
     for key, value in values.items():
         setattr(row, key, value)
     row.updated_at = utcnow()
@@ -137,22 +145,56 @@ def _ledger_query():
     )
 
 
+@router.post('/recheck-manual')
+def recheck_manual(payload: ManualRecheckRequest, response: Response, session: Session = Depends(get_session)) -> dict:
+    response.headers['Cache-Control'] = 'no-store'
+    scan = auto_apply.request_manual_recheck(session, payload.mode)
+    session.commit()
+    return scan
+
+
 @router.get('/applications')
 def list_auto_applications(
     response: Response,
     state: LedgerState | None = None,
+    mode: Literal['dry_run', 'live'] | None = None,
+    blocker: Literal['documents', 'form', 'channel', 'language', 'base_cv', 'edits', 'combined_pdf',
+                     'website', 'captcha', 'draft', 'findings', 'bounced', 'other'] | None = None,
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 40,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     response.headers['Cache-Control'] = 'no-store'
     filters = [AutoApplication.state == state] if state is not None else []
-    total = int(session.scalar(select(func.count()).select_from(AutoApplication).where(*filters)) or 0)
+    if mode:
+        filters.append(AutoApplication.mode == mode)
+    summary = {}
+    if blocker and state != 'needs_manual':
+        raise HTTPException(422, 'Select Needs manual to filter by reason.')
+    if state == 'needs_manual':
+        category = auto_apply.manual_blocker()
+        counts = {'live': 0, 'dry_run': 0}
+        blockers = {}
+        for group_mode, key, count in session.execute(
+            select(AutoApplication.mode, category, func.count()).where(AutoApplication.state == state)
+            .group_by(AutoApplication.mode, category)
+        ):
+            counts[group_mode] += count
+            if mode is None or group_mode == mode:
+                blockers[key] = blockers.get(key, 0) + count
+        settings = session.get(AutoApplySettings, 1)
+        summary = {'manual_counts': counts, 'blockers': blockers,
+                   'recheck': settings.manual_recheck if settings else None}
+        if blocker:
+            filters.append(category == blocker)
+        total = blockers.get(blocker, 0) if blocker else sum(blockers.values())
+    else:
+        total = int(session.scalar(select(func.count()).select_from(AutoApplication).where(*filters)) or 0)
     rows = session.scalars(_ledger_query().where(*filters)
                            .order_by(AutoApplication.created_at.desc(), AutoApplication.id.desc())
                            .offset(offset).limit(limit)).unique().all()
     notify = auto_apply.notify_status(session)['configured']
-    return {'items': [auto_apply.auto_application_json(row, notify) for row in rows],
+    return {**summary, 'items': [auto_apply.auto_application_json(row, notify) for row in rows],
             'total': total, 'offset': offset, 'limit': limit}
 
 

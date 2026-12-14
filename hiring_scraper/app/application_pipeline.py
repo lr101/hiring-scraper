@@ -17,7 +17,7 @@ from typing import Literal, Union
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
-from hiring_scraper.app.application_pdf import PAGE_LIMITS, RenderResult
+from hiring_scraper.app.application_pdf import PAGE_LIMITS, RenderResult, auto_apply_verified
 from hiring_scraper.documents import editorial
 from hiring_scraper.documents.evidence import build_evidence, entry_bullets
 from hiring_scraper.documents.grounding import check_document
@@ -2506,6 +2506,65 @@ def prepare_documents(
     }
     return PreparationResult(docs['cv'].model_dump(), docs['letter'].model_dump(), _numbered(findings),
                              telemetry, stages)
+
+
+LAYOUT_REPAIR_ATTEMPTS = 2
+
+
+def repair_layout(inp: PreparationInput, bodies: dict, targets: dict, attempt: int, generate: Generate, render):
+    base = CvDocument.model_validate(inp.base_cv)
+    evidence = build_evidence(base, inp.profile)
+    docs = {'cv': CvDocument.model_validate(bodies['cv']), 'letter': LetterDocument.model_validate(bodies['letter'])}
+    prompt = _prompt('review', inp, evidence, targets=posting_targets(inp), cv_structure=_cv_structure(docs['cv']),
+                     documents={k: _units(d) for k, d in docs.items()}, render=targets)
+    prompt += (
+        '\n\nRepair the listed PDF layout problems using only shorten patches in the affected documents. '
+        'Shorten AI-written wording, keeping evidence, numbers, qualifications and every entry intact. '
+        'Do not change names, dates, greetings, headings, contact details or signatures. '
+        'Use compact wording throughout the overflowing document.'
+    )
+    if attempt > 1:
+        prompt += ' The previous repair did not pass. Shorten more substantially while preserving facts.'
+    output = generate(prompt, _all_required(_ReviewResponse.model_json_schema()))
+    try:
+        reply = _ReviewResponse.model_validate(output)
+    except ValidationError:
+        return {}
+    if len(reply.patches) > 24 or any(f.severity == 'high' for f in reply.findings):
+        return {}
+    allowed = {'letter': {p.id for p in docs['letter'].paragraphs},
+               'cv': {u['id'] for u in _units(docs['cv']) if u['context'].get('section') != 'skills'
+                      and u['context'].get('section')}}
+    patches = []
+    for patch in reply.patches:
+        kind = patch.document
+        if kind not in targets or patch.kind != 'shorten' or patch.unit_id not in allowed[kind]:
+            continue
+        unit = unit_by_id(docs[kind], patch.unit_id)
+        if (unit and unit.origin == 'ai' and len(patch.text) < len(unit.text)
+                and re.findall(r'\d+', patch.text) == re.findall(r'\d+', unit.text)):
+            patches.append(patch.model_dump())
+
+    def ground(doc):
+        return _ground(doc, evidence, inp, base)
+
+    reviewed, findings, applied, _ = _review(
+        {'findings': [], 'patches': patches}, docs, ground, base, evidence,
+        ' '.join(str(inp.job.get(key) or '') for key in ('title', 'description')),
+        str(inp.job.get('company_name') or ''), forbid_semicolons=_forbids_cv_semicolons(inp.profile),
+    )
+    if not applied or findings:
+        return {}
+    repaired = {}
+    for kind in targets:
+        doc = reviewed[kind]
+        if doc == docs[kind] or _high(ground(doc)):
+            return {}
+        telemetry, issues = _render(kind, doc, render)
+        if (issues or not auto_apply_verified(kind, telemetry.get('pages'), telemetry.get('checks'))):
+            return {}
+        repaired[kind] = doc.model_dump()
+    return repaired
 
 
 def revise_unit(

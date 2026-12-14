@@ -805,8 +805,10 @@ class HistoricalUpgradeTests(unittest.TestCase):
                     if not at_head and table_name == 'auto_apply_settings':
                         expected_cols -= {
                             'form_automation', 'digest_interval_hours', 'digest_last_sent_at', 'digest_last_attempt_at',
-                            'require_approval', 'paused_at', 'pause_reason', 'pause_resumed_at',
+                            'require_approval', 'paused_at', 'pause_reason', 'pause_resumed_at', 'manual_recheck',
                         }
+                    if not at_head and table_name == 'auto_applications':
+                        expected_cols.remove('layout_repair_digest')
                     self.assertEqual(cols(table_name), expected_cols, table_name)
                     indexes = query("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() "
                                     "AND tablename = :t", t=table_name)
@@ -824,6 +826,11 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertTrue(expected_tables.isdisjoint(tables()))
             self.assertFalse({'sheet_row_key', 'source'} & cols('application_momentum_events'))
 
+            command.upgrade(self.config, 'head')
+            assert_schema_matches_models(at_head=True)
+            command.downgrade(self.config, '0059_country_snapshot_inputs')
+            self.assertNotIn('layout_repair_digest', cols('auto_applications'))
+            self.assertNotIn('manual_recheck', cols('auto_apply_settings'))
             command.upgrade(self.config, 'head')
             assert_schema_matches_models(at_head=True)
 

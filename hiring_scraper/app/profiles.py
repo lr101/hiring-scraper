@@ -414,6 +414,7 @@ def delete_profile(profile_id: int, session: Session = Depends(get_session)):
     if settings is not None:
         settings.enabled = False
         settings.mode = 'dry_run'
+        settings.manual_recheck = None
         settings.updated_at = utcnow()
     session.delete(profile)
     source_changes.profile_changed(session, profile_id)

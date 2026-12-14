@@ -69,6 +69,37 @@ documents route to `needs_manual` unless `require_approval` is enabled (in which
 `awaiting_approval` for explicit human sign-off). When ChatGPT is unavailable the row waits without using
 up an attempt.
 
+### Recovering applications in Needs manual
+
+Open **Auto-apply → Queue & activity → Needs manual**. Select **Live** or **Dry run** and
+select a reason to see the affected applications. Counts cover every page. The reason under
+each title gives the specific problem.
+
+After fixing a blocker, such as a missing base CV, choose **Re-evaluate all**. This checks every
+reason in the configured mode, even when a reason filter is selected. **Confirm live re-evaluation**
+can lead to automatic submissions when approval is off. Mark any applications you already finished
+outside Radius as sent first. Dry runs stay in dry run.
+
+The worker scans the existing backlog in batches, saving progress together with the rows it
+queues. Repeating the request during a scan returns its progress. Switching modes or turning off
+auto-apply cancels the remaining scan. The queued count measures applications returned to preparation.
+Each one must still pass the normal checks. If approval is required, review **Awaiting approval**
+to free up space for more jobs. A job that still fails eligibility stays on hold and can be
+checked again later.
+
+Radius leaves attempted, reserved, bounced and uncertain applications alone. It never clears a
+receipt during re-evaluation. A previously ambiguous application route must now resolve clearly.
+A changed recipient on an already addressed application requires personal review. For an unverified
+draft, run full document preparation again before re-evaluating. A missing preparation record
+cannot establish that a replacement was verified.
+
+With ChatGPT connected, Radius can try up to two targeted edits for page limits, overflow or
+entry breaks on current AI-generated documents. Only shorter wording in the affected document
+is considered. Each attempt is recorded before generation. A replacement must pass grounding
+and PDF checks before publication, and the worker checks the saved versions again before sending.
+Repeating a scan does not reset the repair allowance for the same application and inputs.
+Hand edits, fallback drafts and high-severity findings remain subject to review.
+
 ## Email delivery
 
 Radius commits the reservation before SMTP DATA. A transport failure before DATA releases this attempt's receipts. Retries wait 10 minutes and then one hour. The third failure ends the attempt. A failed final authorization check defers sending.
@@ -116,8 +147,9 @@ blocker becomes `needs_manual` and retains its reservation and daily slot: some 
 data on intermediate steps or uploads. The daily budget therefore counts started website attempts,
 including blocked ones. Only explicit `confirm_not_sent` resolution releases a reservation.
 
-Existing `form_ready` rows of the current mode are picked up when website automation is enabled.
-Other blocked or uncertain rows require resolution. Dry run records the intended website action
+Existing `form_ready` rows of the current mode are picked up when website automation is enabled
+and live approval is off. With live approval on, use **Re-evaluate all** to route them to approval.
+Started website attempts and uncertain outcomes require resolution. Dry run records the intended website action
 as `dry_run_done` without opening a website, creating accounts, accepting terms or submitting.
 
 ### Resolving rows
