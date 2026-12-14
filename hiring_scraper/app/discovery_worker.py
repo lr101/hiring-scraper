@@ -630,7 +630,8 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
             company.career_url = career_url
 
         company_feeds = session.scalars(
-            select(JobFeed).where(JobFeed.company_id == company_id)).all()
+            select(JobFeed).where(JobFeed.company_id == company_id).options(
+                undefer(JobFeed.canonical_feed_key))).all()
         feed_by_key = {(feed.provider, feed.feed_url): feed for feed in company_feeds}
         feed_by_canonical: dict[str, JobFeed] = {}
         for existing_feed in company_feeds:

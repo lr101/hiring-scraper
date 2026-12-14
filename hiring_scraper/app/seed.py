@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, undefer
 
 from hiring_scraper.app.enrichment import refresh_enrichment, preserve_verified_detail
 from hiring_scraper.app import source_changes
@@ -148,7 +148,8 @@ def import_fixture(company_path: Path, career_path: Path) -> dict[str, int]:
                                                          .where(JobFeed.company_id.in_(seeded_company_ids))).all())
         written_feed_ids: set[int] = set()
 
-        existing_feeds = session.scalars(select(JobFeed)).all()
+        existing_feeds = session.scalars(
+            select(JobFeed).options(undefer(JobFeed.canonical_feed_key))).all()
         feeds = {(feed.company_id, feed.provider, feed.feed_url): feed for feed in existing_feeds}
         feeds_by_canonical = {}
         for existing_feed in existing_feeds:

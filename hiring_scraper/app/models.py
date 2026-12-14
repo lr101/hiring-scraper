@@ -225,7 +225,7 @@ class JobFeed(Base):
         JSON, nullable=False, default=list, server_default=text("'[]'"))
     board_url: Mapped[str | None] = mapped_column(Text)
     feed_url: Mapped[str] = mapped_column(Text, nullable=False)
-    canonical_feed_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    canonical_feed_key: Mapped[str | None] = mapped_column(String(64), nullable=True, deferred=True)
     status: Mapped[str] = mapped_column(String(40), nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     source_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default=text("1"))
