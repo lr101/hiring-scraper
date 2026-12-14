@@ -184,6 +184,9 @@ Strict punctuation and writing principles
   supported by EVIDENCE). When experience is transferable rather than with the employer's exact
   platform, name the tool actually used and explain the method; never imply experience with an
   unsupported product or claim a guaranteed learning speed.
+- Use KEYWORD PLAN to select the most relevant example with a matching source in EXAMPLE SLOTS.
+  Verify the source in context and preserve its qualifications. A literal match alone cannot
+  establish experience. Ignore incidental mentions and never move a skill to another employer.
 - Integrate keywords through concrete problem solving actions and outcomes, never as stacked names
   or acronym lists. Name a tool in the example that demonstrates it, then refer back naturally. In
   the opening use at most one all capital abbreviation apart from a necessary company name. Do not

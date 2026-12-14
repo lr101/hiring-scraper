@@ -416,11 +416,15 @@ def _run_layout_repair(profile_id, request, progress, inputs, digest, photo):
         repaired = pipeline.repair_layout(inputs, bodies, request['layout_repair'], attempt, generate, render)
         if repaired:
             outputs = []
+            result = {'repaired': True, 'input_digest': digest, 'attempts': attempt}
             for kind, body in repaired.items():
                 carried = carry_findings(kind, bodies[kind], findings[kind], body)
                 kept = [f for f in carried if f.get('code') not in application_pdf.LAYOUT_FINDINGS]
+                if kind == 'cv':
+                    report, losses = pipeline.audit_repaired_cv(inputs, bodies[kind], body)
+                    result['telemetry'] = {'cv_keywords': report}
+                    kept.extend(losses)
                 outputs.append((kind, body, kept))
-            result = {'repaired': True, 'input_digest': digest, 'attempts': attempt}
             _publish_stage(profile_id, job_id, progress, digest, request, 'layout_done', result, outputs)
             return result
     return {'repaired': False, 'attempts': pipeline.LAYOUT_REPAIR_ATTEMPTS}

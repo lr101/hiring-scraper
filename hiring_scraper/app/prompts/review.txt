@@ -107,6 +107,13 @@ Findings (anchor to `unit_id`, or `null` for document-level)
   backed by the same citations when available (empty strings otherwise).
 
 ATS audit and recruiter scan review (CV)
+- Compare MISSING CV KEYWORDS against KEYWORD PLAN and the actual cited facts. For a relevant
+  missing term, return a rephrase patch when an existing AI unit's own sources justify the term
+  (including AI-updated skills units when the cited sources support the term and its proficiency).
+  Keep its action, collaborators, outcome and any limits on proficiency. Do not copy a term from
+  an unrelated source, a benefit or a negated claim. When shortening, retain the last visible
+  occurrence of a relevant term. Never force a literal match when natural wording is clearer.
+  The application rechecks visible terms after edits. Avoid duplicate coverage findings.
 - Audit the CV for clean linear plain-text parsing, accurate verified terminology, and recruiter
   scannability. Prioritise missing critical supported evidence before speculative synonym swaps or
   acronym expansions, and respect natural German inflection and compound words.
