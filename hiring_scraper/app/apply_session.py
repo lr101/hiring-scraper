@@ -198,8 +198,9 @@ _OBSERVE_JS = r"""
     }
     if (el.name) item.name = clean(el.name, 80);
     if (el.required || el.getAttribute('aria-required') === 'true') item.required = true;
-    if (el.matches(':disabled') || el.readOnly || el.getAttribute('aria-disabled') === 'true' ||
-        el.getAttribute('aria-readonly') === 'true') item.disabled = true;
+    if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') item.disabled = true;
+    if (el.readOnly || el.getAttribute('aria-readonly') === 'true') item.readonly = true;
+    if (el.dataset && el.dataset.radiusTouched === '1') item.touched = true;
     if (choice || role === 'checkbox' || role === 'radio' || role === 'switch') {
       item.checked = choice ? el.checked : el.getAttribute('aria-checked') === 'true';
       if (choice && el.value && el.value !== 'on') item.value = clean(el.value, 80);
@@ -221,9 +222,11 @@ _OBSERVE_JS = r"""
     }
     const customMissing = !el.required && item.required &&
       (typeof item.checked === 'boolean' ? !item.checked : !item.value);
-    const message = el.validationMessage || (el.getAttribute('aria-invalid') === 'true' ? 'Invalid value.' : '') ||
+    const nativeMsg = clean(el.validationMessage || '', 120);
+    if (nativeMsg && !item.disabled) item.native_error = nativeMsg;
+    const message = nativeMsg || (el.getAttribute('aria-invalid') === 'true' ? 'Invalid value.' : '') ||
       (customMissing ? 'Required answer is missing.' : '');
-    if (message && !item.disabled) item.error = clean(message, 120);
+    if (message && !item.disabled && !item.readonly) item.error = clean(message, 120);
     if (fields.length < maxFields) fields.push(item);
   }
   const key = /bewerb|apply|application|karriere|career|stelle|job|position|kontakt|contact|mailto:/i;
@@ -278,6 +281,9 @@ class ApplySession:
         self._agent_active = False
         self._refs: dict[str, object] = {}
         self._post_allowed_until = 0.0
+        self._last_http_status: int | None = None
+        self._last_agent_message: str = ''
+        self.stopped_without_finish: bool = False
         self._folder = Path(tempfile.mkdtemp(prefix='radius-apply-', dir='/tmp' if os.path.isdir('/tmp') else None))
         self._folder.chmod(0o700)
         self.socket_path = str(self._folder / 'tools.sock')
@@ -347,6 +353,8 @@ class ApplySession:
         self.message = 'Codex is filling in the form.'
         self.needs_user, self.summary = [], ''
         self._finished = False
+        self._last_agent_message = ''
+        self.stopped_without_finish = False
         self._agent_thread = threading.Thread(target=self._run_agent, args=(instruction,),
                                               name=f'apply-agent-{self.id[:6]}', daemon=True)
         self._agent_thread.start()
@@ -382,7 +390,8 @@ class ApplySession:
                 page = await self.browser_context.new_page()
                 await self._attach(page)
                 try:
-                    await page.goto(self.start_url, wait_until='domcontentloaded', timeout=45_000)
+                    response = await page.goto(self.start_url, wait_until='domcontentloaded', timeout=45_000)
+                    self._last_http_status = response.status if response is not None else None
                 except PlaywrightError as error:
                     self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
                 await self._settle()
@@ -553,10 +562,25 @@ class ApplySession:
         if name == 'finish':
             self.summary = str(args.get('summary') or '')[:2000]
             observed = await self._observe(0)
-            validation = [f"{field.get('group') or field.get('label') or field.get('name') or 'Field'}: "
-                          f"{field['error']}"
-                          for frame in observed['frames'] for field in frame['fields'] if field.get('error')]
-            notes = validation + [str(item)[:1500] for item in (args.get('needs_user') or [])]
+            explicit_needs = [str(item).strip()[:1500] for item in (args.get('needs_user') or []) if str(item).strip()]
+            touched_errors: list[str] = []
+            untouched_missing: list[str] = []
+            for frame in observed['frames']:
+                for field in frame['fields']:
+                    if not field.get('error'):
+                        continue
+                    label = str(field.get('group') or field.get('label') or field.get('name') or 'Field').strip()
+                    if field.get('touched') or field.get('native_error'):
+                        touched_errors.append(f'{label}: {field["error"]}')
+                    else:
+                        untouched_missing.append(label)
+            notes = list(explicit_needs)
+            notes.extend(touched_errors)
+            if untouched_missing and not explicit_needs:
+                unique_missing = list(dict.fromkeys(untouched_missing))
+                preview = ', '.join(unique_missing[:4])
+                suffix = '…' if len(unique_missing) > 4 else ''
+                notes.append(f'{len(untouched_missing)} required field(s) not filled: {preview}{suffix}')
             self.needs_user = list(dict.fromkeys(notes))[:30]
             self._finished = True
             self.log('agent', 'Finished: ' + self.summary)
@@ -580,8 +604,10 @@ class ApplySession:
             if not public_url(url):
                 raise ToolRefused('Only public http(s) URLs can be opened.')
             try:
-                await self.page.goto(url, wait_until='domcontentloaded', timeout=30_000)
+                response = await self.page.goto(url, wait_until='domcontentloaded', timeout=30_000)
+                self._last_http_status = response.status if response is not None else None
             except PlaywrightError as error:
+                self._last_http_status = None
                 self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
             await self._settle(4000)
             self.log('click', f'Opened {_preview(url, 120)}')
@@ -634,6 +660,7 @@ class ApplySession:
             value = str(args.get('value') or '')
             await locator.click(timeout=6000)
             await locator.press_sequentially(value, delay=40, timeout=20000)
+            await locator.evaluate('el => { el.dataset.radiusTouched = "1"; }')
             await asyncio.sleep(0.8)
             self.log('fill', f'{label}: {_preview(value)}')
         elif name == 'select_option':
@@ -642,6 +669,7 @@ class ApplySession:
                 await locator.select_option(label=option, timeout=4000)
             except PlaywrightError:
                 await locator.select_option(value=option, timeout=4000)
+            await locator.evaluate('el => { el.dataset.radiusTouched = "1"; }')
             self.log('fill', f'{label}: {option}')
         elif name == 'set_checked':
             checked = bool(args.get('checked', True))
@@ -866,6 +894,7 @@ class ApplySession:
                 started=lambda process: setattr(self, '_agent_process', process),
                 model=os.environ.get('RADIUS_APPLY_MODEL') or codex_runtime.selected_model() or None)
             if self.state == 'filling' and not getattr(self, '_finished', False):
+                self.stopped_without_finish = True
                 self.state = 'user'
                 self.message = f'{agent_name} stopped before finishing. Check the form, continue by hand or let {agent_name} continue.'
                 self.log('system', f'{agent_name} ended without finishing the form.')
@@ -886,6 +915,7 @@ class ApplySession:
     def _agent_event(self, event: dict):
         item = event.get('item') or {}
         if event.get('type') == 'item.completed' and item.get('type') == 'agent_message' and item.get('text'):
+            self._last_agent_message = str(item['text']).strip()
             self.log('agent', item['text'])
         elif event.get('type') == 'item.completed' and item.get('type') == 'mcp_tool_call' and item.get('error'):
             self.log('system', 'Tool error: ' + str(item['error'].get('message', ''))[:200])
@@ -920,6 +950,8 @@ How to work:
    dropzone buttons) with document "cv", "cover_letter", or any available
    additional document key (e.g. "attachment_<id>" for Arbeitszeugnisse, Zeugnisse, Zertifikate,
    portfolio or weitere Unterlagen) when the form provides upload slots for them.
+   Inputs marked `readonly` are usually datepickers or custom dropdowns: click the field or its
+   picker icon and choose from the widget rather than treating it as disabled.
 4. For multi-step forms, fill the step completely, then click "Next"/"Weiter" and continue.
 5. `observe` again after each step to verify values and fix validation errors.
 6. When every step you can complete is done (or you are truly blocked), call `finish` exactly once.

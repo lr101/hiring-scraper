@@ -32,7 +32,15 @@ _CONFIRMATION = re.compile(
     r'|\bbewerbung\s+(?:(?:ist|wurde|erfolgreich|bei uns)\s+)*(?:eingegangen|eingereicht|erhalten|versandt|gesendet)\b'
     r'|\b(?:we have|we\x27ve) received your application\b'
     r'|\bvielen dank (?:für|fuer) (?:ihre|deine|die) bewerbung[.!]?$'
-    r'|\bthank you for (?:applying|submitting your application)[.!]?$', re.I)
+    r'|\bthank you for (?:applying|submitting your application|your application)[.!]?$', re.I)
+
+_POSTING_UNAVAILABLE = re.compile(
+    r'\b(?:no longer (?:open|available|accepting|active)|vacancy has (?:now )?expired|job (?:has )?expired|'
+    r'position (?:has been |is )?(?:filled|closed)|page not found|job not found|404\b|'
+    r'seite nicht gefunden|stelle(?:nanzeige)? (?:ist |wurde )?(?:leider )?(?:nicht mehr|bereits|abgelaufen)|'
+    r'nicht mehr (?:verfügbar|verfuegbar|aktuell|aktiv|besetzt|offen)|bereits besetzt|nicht erreichbar)\b',
+    re.I,
+)
 
 AUTONOMOUS_PROMPT = """You complete ONE job application end to end using only the radius tools.
 The applicant opted in to automatic website applications, creating necessary applicant accounts,
@@ -53,8 +61,13 @@ Answer quality (critical — employers read these directly without human review)
   the field explicitly asks for a full cover letter; never paste address blocks, salutations,
   subject lines or signatures into a motivation field.
 - Keep names, addresses, dates and phone numbers in the format the field expects.
+- Inputs marked `readonly` are usually datepickers or custom dropdowns: click the field or its
+  picker icon to choose from the widget rather than treating it as disabled.
 - If a mandatory screening question cannot be answered truthfully from the provided facts, do NOT
   guess or fabricate; stop and call finish(summary, needs_user) describing the missing answer.
+- If the employer page clearly states the posting is closed, expired, or 404/not found (and you
+  have NOT submitted), call finish(summary, needs_user=[], posting_unavailable=true,
+  unavailable_evidence="<exact visible text>") rather than guessing another job.
 
 Accounts: use the applicant contact email. For password and password-confirmation inputs call
 account_password(ref), which creates or reuses a stored password for THIS origin and email.
@@ -130,6 +143,8 @@ class AutonomousApplySession(apply_session.ApplySession):
         self.submission_attempted = False
         self.submitted = False
         self.confirmation = ''
+        self.posting_unavailable = False
+        self.unavailable_evidence = ''
         self._before_submit_text = ''
         self._passwords: set[str] = set()
         self._uploaded_documents: set[str] = set()
@@ -230,6 +245,24 @@ class AutonomousApplySession(apply_session.ApplySession):
                 raise apply_session.ToolRefused('Submission was already attempted. Observe the outcome; never retry.')
         self.touched = time.monotonic()
         self._post_allowed_until = 0.0
+        if name == 'finish':
+            result = await super()._tool(name, args)
+            if bool(args.get('posting_unavailable')) and not self.submission_attempted:
+                observed = await self._observe(0)
+                text = ' '.join(observed['text'].split())
+                evidence = ' '.join(str(args.get('unavailable_evidence') or '').split())
+                http_gone = self._last_http_status in {404, 410}
+                text_confirmed = (
+                    len(evidence) >= 8
+                    and evidence.casefold() in text.casefold()
+                    and bool(_POSTING_UNAVAILABLE.search(evidence))
+                )
+                if http_gone or text_confirmed:
+                    self.posting_unavailable = True
+                    self.unavailable_evidence = (
+                        evidence[:300] if text_confirmed else f'HTTP {self._last_http_status}'
+                    )
+            return result
         if name == 'confirm_submission':
             observed = await self._observe(0)
             text = ' '.join(observed['text'].split())
@@ -339,6 +372,8 @@ class AutonomousApplySession(apply_session.ApplySession):
         return {
             'uploaded_documents': sorted(self._uploaded_documents),
             'confirmation': self.confirmation[:500] if self.confirmation else None,
+            'final_url': str(getattr(self, 'page_url', '') or '')[:500] or None,
+            'stopped_without_finish': bool(getattr(self, 'stopped_without_finish', False)),
             'actions': actions,
         }
 
@@ -370,10 +405,22 @@ def run_application(*, authorise, **kwargs) -> dict:
                     page_emails = [str(item)[:254] for item in raw if isinstance(item, str)]
             except (PlaywrightError, apply_session.SessionError, TimeoutError):
                 page_emails = []
-        return {'submitted': session.submitted, 'attempted': session.submission_attempted,
-                'reason': session.confirmation or '; '.join(session.needs_user) or session.summary or session.message,
-                'page_emails': page_emails,
-                'audit': session.audit_summary()}
+        fallback_reason = (
+            session._last_agent_message[:500]
+            if session.stopped_without_finish and session._last_agent_message
+            else ('Automatic form assistant stopped before finishing. Check the employer portal.'
+                  if session.stopped_without_finish else session.message)
+        )
+        return {
+            'submitted': session.submitted,
+            'attempted': session.submission_attempted,
+            'posting_unavailable': session.posting_unavailable and not session.submission_attempted,
+            'unavailable_evidence': session.unavailable_evidence,
+            'stopped_without_finish': bool(session.stopped_without_finish),
+            'reason': session.confirmation or '; '.join(session.needs_user) or session.summary or fallback_reason,
+            'page_emails': page_emails,
+            'audit': session.audit_summary(),
+        }
     finally:
         session.close()
         session._thread.join(15)

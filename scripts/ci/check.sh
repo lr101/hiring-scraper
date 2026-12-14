@@ -32,3 +32,4 @@ node tests/frontend_application_documents.mjs
 node tests/frontend_documents_editing.mjs
 node tests/frontend_documents_types.mjs
 node tests/frontend_todays_focus.mjs
+node tests/frontend_auto_apply_workspace.mjs

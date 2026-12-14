@@ -52,6 +52,8 @@ export type AutoApplicationDocumentInfo = {
   available: boolean
   pdf_available: boolean
   pdf_verified: boolean
+  pdf_issues?: number
+  pdf_issue_details?: string[]
   pages: number | null
   size_bytes: number | null
   pdf_url: string | null

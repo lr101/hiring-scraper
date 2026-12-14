@@ -25,7 +25,7 @@ export interface UnitRenderContext {
 export type RenderUnit = (context: UnitRenderContext) => ReactNode
 
 const HYPHEN_TOKEN_RE =
-  /([A-Za-z0-9\u00C0-\u024F]{2,24}-\s+(?:und|oder|sowie|and|or)\b|[A-Za-z0-9\u00C0-\u024F]{1,20}(?:-[A-Za-z0-9\u00C0-\u024F]{1,20}){1,3})/gu
+  /([\p{L}\p{N}]{2,24}-\s+(?:und|oder|sowie|and|or)\b|[\p{L}\p{N}]{1,24}(?:-[\p{L}\p{N}]{1,24})+)/gu
 
 function surroundingWhitespaceToken(text: string, start: number, end: number): string {
   let left = start
@@ -52,7 +52,7 @@ export function renderPrintText(text: string): ReactNode {
     const validBoundary =
       (!prevChar || /[\s([{"'„“«»–—/]/.test(prevChar)) &&
       (!nextChar || /[\s.,;:!?)}\]"'”»«–—/]/.test(nextChar))
-    if (!validBoundary || token.length > 36) {
+    if (!validBoundary || token.length > 48) {
       continue
     }
     const word = surroundingWhitespaceToken(text, start, end)
