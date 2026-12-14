@@ -226,7 +226,7 @@ _OBSERVE_JS = r"""
     if (nativeMsg && !item.disabled) item.native_error = nativeMsg;
     const message = nativeMsg || (el.getAttribute('aria-invalid') === 'true' ? 'Invalid value.' : '') ||
       (customMissing ? 'Required answer is missing.' : '');
-    if (message && !item.disabled) item.error = clean(message, 120);
+    if (message && !item.disabled && !item.readonly) item.error = clean(message, 120);
     if (fields.length < maxFields) fields.push(item);
   }
   const key = /bewerb|apply|application|karriere|career|stelle|job|position|kontakt|contact|mailto:/i;
@@ -577,8 +577,9 @@ class ApplySession:
             notes = list(explicit_needs)
             notes.extend(touched_errors)
             if untouched_missing and not explicit_needs:
-                preview = ', '.join(dict.fromkeys(untouched_missing)[:4])
-                suffix = '…' if len(dict.fromkeys(untouched_missing)) > 4 else ''
+                unique_missing = list(dict.fromkeys(untouched_missing))
+                preview = ', '.join(unique_missing[:4])
+                suffix = '…' if len(unique_missing) > 4 else ''
                 notes.append(f'{len(untouched_missing)} required field(s) not filled: {preview}{suffix}')
             self.needs_user = list(dict.fromkeys(notes))[:30]
             self._finished = True

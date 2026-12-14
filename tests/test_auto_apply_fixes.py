@@ -143,6 +143,15 @@ class AutoApplyErrorReductionUnitTests(unittest.TestCase):
         self.assertIn('E-Mail: Invalid email', session.needs_user)
         self.assertFalse(any('Vorname' in item for item in session.needs_user))
 
+        asyncio.run(session._tool('finish', {
+            'summary': 'Ready for review.',
+            'needs_user': [],
+        }))
+        joined = '\n'.join(session.needs_user)
+        self.assertIn('E-Mail: Invalid email', joined)
+        self.assertIn('Vorname', joined)
+        self.assertIn('Nachname', joined)
+
     def test_autonomous_finish_verifies_posting_unavailable_and_blocks_after_submit(self):
         session = auto_apply_browser.AutonomousApplySession(
             profile_id=1, job_id=1, url='https://example.com/jobs/1', title='Role',
