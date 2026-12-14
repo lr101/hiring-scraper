@@ -16,6 +16,26 @@ reviews the pair. **Fast** skips model review. The worker keeps completed
 stages across retries. Open the page again to check progress and review any
 documents already published.
 
+### Posting keywords
+
+Radius compares the posting's requirements and duties with skills, tools and phrases
+in the base CV and profile. If matcher analysis is unavailable it uses the job
+description. It gives the writer up to 20 matching terms with source references,
+prioritizing required skills. The writer checks those sources and uses relevant
+wording in the achievement or project that demonstrates it, and may also update the
+skills section (reordering items, mirroring verified posting terms, or adding up to
+four grounded skills from CV or profile evidence while keeping proficiency qualifiers
+and citations intact). A skill on its own does not establish where it was used or how
+proficient the applicant is.
+
+Fast and Full check the visible draft for these terms. Full also asks the reviewer
+to restore missing wording where the existing citations support it, then checks
+the result again. Keyword notes in the review panel are advisory. A different
+inflection or a synonym can be appropriate, especially in German. An unsupported
+qualification should stay out of the application. The preparation result records
+the terms present, newly introduced and missing under `telemetry.cv_keywords`.
+These lists describe literal text coverage and do not predict a hiring decision.
+
 Use the inline review panel in the editor to step through AI changes in document
 order, inspect word diffs against the original wording, check versioned source
 citations and act on findings (accept, edit, restore original wording, or apply a

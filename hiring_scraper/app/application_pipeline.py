@@ -18,7 +18,7 @@ from typing import Literal, Union
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 
 from hiring_scraper.app.application_pdf import PAGE_LIMITS, RenderResult, auto_apply_verified
-from hiring_scraper.documents import editorial
+from hiring_scraper.documents import editorial, keywords
 from hiring_scraper.documents.evidence import build_evidence, entry_bullets
 from hiring_scraper.documents.grounding import check_document
 from hiring_scraper.documents.schema import (
@@ -38,7 +38,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.31'
+PIPELINE_VERSION = 'application-documents-v2.32'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -170,9 +170,28 @@ class _Gap(_Response):
     need: Literal['must', 'nice', 'context']
 
 
+_MAX_ADDED_SKILLS = 4
+
+
+class _SectionOrder(_Response):
+    section_id: str
+    unit_ids: list[str]
+
+
+class _SkillUpdate(_SourcedText):
+    unit_id: str
+    sources: list[str] = Field(min_length=1)
+
+
+class _AddedSkill(_SourcedText):
+    sources: list[str] = Field(min_length=1)
+
+
 class _Skills(_Response):
     section_id: str
     unit_ids: list[str]
+    updates: list[_SkillUpdate] = Field(default_factory=list)
+    added: list[_AddedSkill] = Field(default_factory=list)
 
 
 class _CvSlots(_Response):
@@ -279,6 +298,7 @@ class _Checkpoint(_Response):
 class _CvCheckpoint(_Checkpoint):
     document: CvDocument
     draft_findings: list[Finding]
+    keyword_plan: list[dict]
     fallback: bool = False
 
 
@@ -406,7 +426,7 @@ def posting_targets(inp: PreparationInput) -> dict:
 def _prompt(stage: str, inp: PreparationInput, evidence: dict, **blocks) -> str:
     language = {'en': 'English', 'de': 'German'}[inp.language]
     job = {key: inp.job.get(key) or '' for key in ('title', 'company_name', 'location', 'description')}
-    job['description'] = str(job['description'])[:12000]
+    job['description'] = str(job['description'])[:keywords.MAX_DESCRIPTION]
     company_profile = str(inp.job.get('company_profile') or '').strip()
     if company_profile:
         job['company_profile'] = company_profile[:600]
@@ -714,7 +734,7 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
         headline_field['target_job_title'] = (str, Field(default='', max_length=120))
     project_field: dict = {}
     if any(_is_reorderable_project_section(s) for s in base.sections):
-        project_field['project_sections'] = (list[_Skills], Field(default_factory=list))
+        project_field['project_sections'] = (list[_SectionOrder], Field(default_factory=list))
     response = create_model(
         'CvDraft', __base__=_CvSlots, entries=(entries_model, ...), profile=(profile, ...),
         **headline_field, **project_field,
@@ -792,9 +812,43 @@ def _target_job_headline(title: str) -> str:
     return editorial.clean_job_title_for_prose(title, max_length=MAX_UNIT_TEXT)
 
 
+def _skill_evidence_sources(evidence: dict[str, str]) -> set[str]:
+    return {
+        key for key in evidence
+        if key.startswith(('cv:', 'skill:', 'evidence:')) or key == 'profile:certifications'
+    }
+
+
+def _skills_prompt_payload(base: CvDocument, evidence: dict[str, str]) -> list[dict]:
+    sections = []
+    for section in base.sections:
+        if section.kind != 'skills':
+            continue
+        units = []
+        u_idx = 0
+        for unit in section.units:
+            if unit.hidden:
+                continue
+            data = unit.model_dump()
+            if unit_full_text(unit):
+                u_idx += 1
+                source = f'cv:{section.id}:u{u_idx}'
+                if source in evidence:
+                    data['source'] = source
+            units.append(data)
+        sections.append({
+            'section_id': section.id,
+            'title': section.title,
+            'layout': section.layout,
+            'units': units,
+        })
+    return sections
+
+
 def _cv_from_slots(
     output: dict, response: type[_CvSlots], slot_map: dict[str, dict[str, tuple[str, Unit]]],
     base: CvDocument, *, forbid_semicolons: bool = False, target_title: str = '',
+    evidence: dict[str, str] | None = None,
 ) -> tuple[CvDocument, list[Finding]]:
     reply = response.model_validate(output).model_dump(by_alias=True)
     findings: list[Finding] = []
@@ -836,8 +890,8 @@ def _cv_from_slots(
             skills[proposed.section_id] = proposed
 
     project_section_ids = {s.id for s in base.sections if _is_reorderable_project_section(s)}
-    project_orders: dict[str, _Skills] = {}
-    for proposed in (_Skills.model_validate(section) for section in reply.get('project_sections') or []):
+    project_orders: dict[str, _SectionOrder] = {}
+    for proposed in (_SectionOrder.model_validate(section) for section in reply.get('project_sections') or []):
         if proposed.section_id not in project_section_ids:
             unknown('The CV response referred to an unknown project section.')
         elif proposed.section_id in project_orders:
@@ -966,7 +1020,74 @@ def _cv_from_slots(
             order = dict.fromkeys(proposed.unit_ids + list(by_id))
             for _ in dict.fromkeys(key for key in proposed.unit_ids if key not in by_id):
                 unknown('The CV response referred to an unknown skill unit.')
-            section.units = [by_id[key] for key in order if key in by_id]
+            allowed_skill_sources = _skill_evidence_sources(
+                evidence if evidence is not None else build_evidence(base),
+            )
+            updated_by_id: dict[str, Unit] = {}
+            for update in proposed.updates:
+                if update.unit_id in updated_by_id:
+                    raise _InvalidResponse(
+                        f'Skill unit {update.unit_id} appeared more than once in updates.',
+                        code='cv_duplicate_skill_update',
+                    )
+                base_unit = by_id.get(update.unit_id)
+                if base_unit is None or base_unit.hidden:
+                    raise _InvalidResponse(
+                        f'Skill update referred to an unknown or hidden unit {update.unit_id}.',
+                        code='cv_unknown_skill_unit',
+                    )
+                bad_sources = [src for src in update.sources if src not in allowed_skill_sources]
+                if bad_sources:
+                    raise _InvalidResponse(
+                        f'Skill update for {update.unit_id} cited unsupported source(s): {", ".join(bad_sources)}.',
+                        code='cv_invalid_skill_source',
+                    )
+                text = _plain(update.text)
+                lead_in = base_unit.lead_in
+                if lead_in and text.casefold().startswith(lead_in.casefold()):
+                    text = text[len(lead_in):].lstrip(' :·•-–—') or text
+                changed = text != base_unit.text
+                updated_by_id[update.unit_id] = (
+                    Unit(
+                        id=base_unit.id, text=text, lead_in=lead_in, origin='ai',
+                        original_text=base_unit.text, role=base_unit.role, hidden=False,
+                        sources=list(dict.fromkeys(update.sources)),
+                    )
+                    if changed else base_unit
+                )
+            if len(proposed.added) > _MAX_ADDED_SKILLS:
+                raise _InvalidResponse(
+                    f'Skills section {section.id} added {len(proposed.added)} skills; add at most {_MAX_ADDED_SKILLS}.',
+                    code='cv_too_many_added_skills',
+                )
+            ordered_units = [updated_by_id.get(key, by_id[key]) for key in order if key in by_id]
+            existing_texts = {
+                unit_full_text(u).casefold()
+                for u in ordered_units if not u.hidden and unit_full_text(u)
+            }
+            added_units: list[Unit] = []
+            for added in proposed.added:
+                bad_sources = [src for src in added.sources if src not in allowed_skill_sources]
+                if bad_sources:
+                    raise _InvalidResponse(
+                        f'Added skill in {section.id} cited unsupported source(s): {", ".join(bad_sources)}.',
+                        code='cv_invalid_skill_source',
+                    )
+                limit = 80 if section.layout == 'inline' else MAX_UNIT_TEXT
+                text = _plain(added.text, limit)
+                if text.casefold() in existing_texts:
+                    continue
+                existing_texts.add(text.casefold())
+                added_units.append(Unit(
+                    id=new_id(('u-' + re.sub(r'[^a-z0-9-]+', '-', section.id.lower()))[:50] + '-new'),
+                    text=text, origin='ai', sources=list(dict.fromkeys(added.sources)),
+                ))
+            if added_units:
+                visible_units = [u for u in ordered_units if not u.hidden]
+                hidden_units = [u for u in ordered_units if u.hidden]
+                section.units = [*visible_units, *added_units, *hidden_units]
+            else:
+                section.units = ordered_units
         if section.id in project_orders:
             proposed = project_orders[section.id]
             by_id = {unit.id: unit for unit in section.units}
@@ -997,7 +1118,7 @@ def _gap_findings(gaps: list[dict], doc: CvDocument) -> list[Finding]:
     findings, seen = [], set()
     for gap in gaps:
         term = ' '.join(str(gap.get('term') or '').split())[:120]
-        if not term or term.casefold() in seen or term.casefold() in text:
+        if not term or term.casefold() in seen or keywords.term_pattern(term).search(text):
             continue
         seen.add(term.casefold())
         if gap.get('need') == 'context':
@@ -1021,10 +1142,30 @@ def keyword_coverage(output: dict, doc: CvDocument) -> dict:
     for entry in (output.get('entries') or {}).values():
         for choice in [*(entry.get('bullets') or {}).values(), *(entry.get('added') or [])]:
             used.extend(str(term) for term in choice.get('keywords') or [] if str(term).strip())
-    text = _visible_text(doc)
-    terms = list(dict.fromkeys(' '.join(term.split()) for term in used))
-    return {'used': [term for term in terms if term.casefold() in text],
-            'claimed_missing': [term for term in terms if term.casefold() not in text]}
+    terms = {}
+    for raw in used:
+        term = ' '.join(raw.split())
+        if len(term) <= keywords.MAX_TERM_CHARS:
+            terms.setdefault(term.casefold(), term)
+        if len(terms) >= keywords.MAX_KEYWORDS:
+            break
+    present = keywords.visible_terms(doc, list(terms.values()))
+    return {'used': present, 'claimed_missing': [term for term in terms.values() if term not in present]}
+
+
+def _keyword_findings(plan: list[dict], doc: CvDocument, *, before: CvDocument | None = None,
+                      unit_id: str | None = None) -> list[Finding]:
+    if before is not None:
+        original = keywords.visible_terms(before, [item['term'] for item in plan])
+        plan = [item for item in plan if item['term'] in original]
+    present = keywords.visible_terms(doc, [item['term'] for item in plan])
+    return [
+        _finding('cv', 'review_coverage',
+                 f'The posting uses “{item["term"]}”. This wording is missing from the visible CV.',
+                 unit_id=unit_id,
+                 suggestion=f'Check {item["source"]} and use the term in context if it accurately describes your work.')
+        for item in plan if item['term'] not in present and item['priority'] != 'mention'
+    ]
 
 
 def _new_cv(base: CvDocument) -> CvDocument:
@@ -1204,6 +1345,18 @@ def _cv_prose_issues(doc: CvDocument, *, forbid_semicolons: bool = False) -> lis
                             'A CV bullet uses an awkward German phrasing or calque.',
                             unit_id=unit.id,
                         ))
+        elif section.kind == 'skills':
+            for unit in section.units:
+                if unit.hidden or unit.origin != 'ai':
+                    continue
+                if forbid_semicolons and ';' in unit.text:
+                    issues.append(_ProseIssue(
+                        'cv_forbidden_semicolon',
+                        f'Skills unit {unit.id} contains a semicolon; follow the applicant rule forbidding semicolons and use commas or middle dots instead.',
+                        'review_style',
+                        'A skills unit contains a semicolon despite the applicant preference against semicolons.',
+                        unit_id=unit.id,
+                    ))
     for verb, count, unit_id in editorial.repeated_opening_verbs(doc):
         issues.append(_ProseIssue(
             'cv_repeated_opening_verb',
@@ -1243,6 +1396,15 @@ def _qualifier_findings(doc: CvDocument, evidence: dict[str, str]) -> list[Findi
                         'A profile unit adds a qualifier that does not appear in its cited evidence.',
                         unit_id=unit.id,
                         suggestion='Keep qualifiers strictly grounded in the cited evidence.',
+                    ))
+        elif section.kind == 'skills':
+            for unit in section.units:
+                if unit.origin == 'ai' and not unit.hidden and editorial.added_unsupported_qualifiers(unit, evidence):
+                    findings.append(_finding(
+                        'cv', 'review_grounding',
+                        'An updated skill adds a qualifier that does not appear in its cited evidence.',
+                        unit_id=unit.id,
+                        suggestion='Keep skill proficiency and scope strictly grounded in the cited evidence.',
                     ))
         elif section.kind in ('experience', 'education'):
             for entry in section.entries:
@@ -2205,7 +2367,10 @@ def _valid_review_edit(
             if section.kind == 'skills':
                 updated = next((u for u in section.units if u.id == unit.id), None)
                 if updated is not None:
-                    return _supported_competency(updated, evidence, posting)
+                    if section.layout == 'inline':
+                        return _supported_competency(updated, evidence, posting)
+                    allowed = _skill_evidence_sources(evidence)
+                    return bool(updated.sources) and all(key in allowed for key in updated.sources)
     return True
 
 
@@ -2319,17 +2484,19 @@ def prepare_documents(
     forbid_semicolons = _forbids_cv_semicolons(inp.profile)
 
     started, key, stats = start('cv')
+    targets = posting_targets(inp)
     checkpoint = _load(hooks, key, _CvCheckpoint)
     cv_state = 'completed'
     if checkpoint is not None:
         cv, cv_findings, renders['cv'] = checkpoint.document, checkpoint.findings, checkpoint.render
         draft_findings = checkpoint.draft_findings
+        plan = checkpoint.keyword_plan
         cv_state = 'fallback' if checkpoint.fallback else 'completed'
         resume(stats, checkpoint, fallback=checkpoint.fallback)
     else:
+        plan = keywords.keyword_plan(base, evidence, targets, str(inp.job.get('description') or ''))
         entries, cv_response, slot_map = _cv_contract(base, evidence)
-        skills = [{'section_id': s.id, 'title': s.title, 'units': [u.model_dump() for u in s.units]}
-                  for s in base.sections if s.kind == 'skills']
+        skills = _skills_prompt_payload(base, evidence)
         extra_blocks: dict = {}
         project_sections = [
             {'section_id': s.id, 'title': s.title, 'units': [u.model_dump() for u in s.units if not u.hidden]}
@@ -2338,7 +2505,7 @@ def prepare_documents(
         if project_sections:
             extra_blocks['project_sections'] = project_sections
         cv_evidence = {k: v for k, v in evidence.items() if k != 'profile:personal_story'}
-        prompt = _prompt('cv', inp, cv_evidence, targets=posting_targets(inp), format=cv_format(base),
+        prompt = _prompt('cv', inp, cv_evidence, targets=targets, keyword_plan=plan, format=cv_format(base),
                          entries=entries, skills=skills, summary_evidence=_standalone_evidence(base, evidence),
                          **extra_blocks)
         last_render = None
@@ -2350,6 +2517,7 @@ def prepare_documents(
                     reply, cv_response, slot_map, base,
                     forbid_semicolons=forbid_semicolons,
                     target_title=str(inp.job.get('title') or ''),
+                    evidence=cv_evidence,
                 ),
                 output,
             )
@@ -2387,6 +2555,7 @@ def prepare_documents(
             renders['cv'], render_findings = _render('cv', cv, render)
         cv_findings = (
             draft_findings
+            + _keyword_findings(plan, cv)
             + _issues_to_findings('cv', _cv_prose_issues(cv, forbid_semicolons=forbid_semicolons))
             + _detail_findings(cv, evidence)
             + _qualifier_findings(cv, evidence)
@@ -2396,7 +2565,7 @@ def prepare_documents(
         timing = complete(stats, started, cv_state)
         _snapshot_sources(cv, evidence, inp)
         saved = _CvCheckpoint(document=cv, findings=cv_findings, draft_findings=draft_findings,
-                              render=renders['cv'], fallback=cv_state == 'fallback', **timing)
+                              keyword_plan=plan, render=renders['cv'], fallback=cv_state == 'fallback', **timing)
         commit(key, saved, {'cv': cv}, cv_findings)
 
     started, key, stats = start('letter')
@@ -2410,7 +2579,13 @@ def prepare_documents(
     else:
         groups, response = _letter_contract(base, evidence)
         letter_ev = _letter_evidence(base, evidence)
-        prompt = _prompt('letter', inp, letter_ev, targets=posting_targets(inp), example_slots=groups)
+        letter_sources = set(letter_ev)
+        for group in groups.values():
+            letter_sources.update(group['supplemental'])
+            for entry in group['entries'].values():
+                letter_sources.update(entry['facts'])
+        prompt = _prompt('letter', inp, letter_ev, targets=targets,
+                         keyword_plan=[item for item in plan if item['source'] in letter_sources], example_slots=groups)
         letter_outcome = _generate(
             generate, prompt, response,
             lambda output: accept_grounded(
@@ -2460,7 +2635,9 @@ def prepare_documents(
             resume(stats, checkpoint)
         else:
             review_blocks: dict[str, Any] = {
-                'targets': posting_targets(inp),
+                'targets': targets,
+                'keyword_plan': plan,
+                'missing_cv_keywords': keywords.coverage(plan, base, cv)['missing'],
                 'cv_structure': _cv_structure(cv),
                 'documents': {k: _units(d) for k, d in docs.items()},
                 'findings': _numbered(findings),
@@ -2499,6 +2676,7 @@ def prepare_documents(
                 if isinstance(doc, CvDocument):
                     final_findings[kind] = (
                         draft_findings
+                        + _keyword_findings(plan, doc)
                         + _issues_to_findings('cv', _cv_prose_issues(doc, forbid_semicolons=forbid_semicolons))
                         + _detail_findings(doc, evidence)
                         + _qualifier_findings(doc, evidence)
@@ -2522,6 +2700,7 @@ def prepare_documents(
     _check_cancelled(hooks.cancelled)
     hooks.stage('finalize')
     telemetry = {
+        'cv_keywords': keywords.coverage(plan, base, docs['cv']),
         'attempts': {name: stats['attempts'] for name, stats in stages.items()},
         'stage_seconds': {name: stats['seconds'] for name, stats in stages.items()},
         'attempt_failures': {
@@ -2540,17 +2719,30 @@ def prepare_documents(
 LAYOUT_REPAIR_ATTEMPTS = 2
 
 
+def audit_repaired_cv(inp: PreparationInput, previous: dict, repaired: dict) -> tuple[dict, list[dict]]:
+    base = CvDocument.model_validate(inp.base_cv)
+    evidence = build_evidence(base, inp.profile)
+    plan = keywords.keyword_plan(base, evidence, posting_targets(inp), str(inp.job.get('description') or ''))
+    doc = CvDocument.model_validate(repaired)
+    losses = _keyword_findings(plan, doc, before=CvDocument.model_validate(previous))
+    return keywords.coverage(plan, base, doc), [
+        {**finding.model_dump(), 'id': f'f-layout-keyword-{index}'} for index, finding in enumerate(losses, 1)
+    ]
+
+
 def repair_layout(inp: PreparationInput, bodies: dict, targets: dict, attempt: int, generate: Generate, render):
     base = CvDocument.model_validate(inp.base_cv)
     evidence = build_evidence(base, inp.profile)
     docs = {'cv': CvDocument.model_validate(bodies['cv']), 'letter': LetterDocument.model_validate(bodies['letter'])}
-    prompt = _prompt('review', inp, evidence, targets=posting_targets(inp), cv_structure=_cv_structure(docs['cv']),
+    posting_data = posting_targets(inp)
+    plan = keywords.keyword_plan(base, evidence, posting_data, str(inp.job.get('description') or ''))
+    prompt = _prompt('review', inp, evidence, targets=posting_data, keyword_plan=plan, cv_structure=_cv_structure(docs['cv']),
                      documents={k: _units(d) for k, d in docs.items()}, render=targets)
     prompt += (
         '\n\nRepair the listed PDF layout problems using only shorten patches in the affected documents. '
         'Shorten AI-written wording, keeping evidence, numbers, qualifications and every entry intact. '
         'Do not change names, dates, greetings, headings, contact details or signatures. '
-        'Use compact wording throughout the overflowing document.'
+        'Preserve the visible terms from KEYWORD PLAN. Use compact wording throughout the overflowing document.'
     )
     if attempt > 1:
         prompt += ' The previous repair did not pass. Shorten more substantially while preserving facts.'
@@ -2606,7 +2798,9 @@ def revise_unit(
     base = CvDocument.model_validate(inp.base_cv)
     evidence = build_evidence(base, inp.profile)
     context = next(item for item in _units(doc, include_empty_headline=True) if item['id'] == unit_id)
-    prompt = _prompt('revise', inp, evidence, targets=posting_targets(inp), unit=context, instruction=instruction)
+    targets = posting_targets(inp)
+    plan = keywords.keyword_plan(base, evidence, targets, str(inp.job.get('description') or ''))
+    prompt = _prompt('revise', inp, evidence, targets=targets, keyword_plan=plan, unit=context, instruction=instruction)
 
     def accept(output: dict) -> Unit:
         reply = _SourcedText.model_validate(output)
@@ -2615,6 +2809,8 @@ def revise_unit(
     revised = _generate(generate, prompt, _SourcedText, accept, {}, lambda: False)
     candidate = apply_patch(doc, unit_id, revised.text, 'ai', sources=revised.sources)
     findings = [f for f in _ground(candidate, evidence, inp, base) if f.unit_id == unit_id]
+    if kind == 'cv':
+        findings.extend(_keyword_findings(plan, candidate, before=doc, unit_id=unit_id))
     return {'unit_id': unit_id, 'text': revised.text, 'sources': revised.sources, 'findings': _numbered(findings)}
 
 

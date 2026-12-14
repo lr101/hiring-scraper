@@ -73,7 +73,7 @@ def cv_reply():
 
 def draft_cv(reply, base, evidence=None, posting=''):
     _, response, slot_map = pipeline._cv_contract(base, evidence)
-    return pipeline._cv_from_slots(reply, response, slot_map, base)
+    return pipeline._cv_from_slots(reply, response, slot_map, base, evidence=evidence)
 
 
 def letter_reply():
@@ -167,6 +167,95 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.cv['review_sources']['cv:work-1:b1'], bullet['original_text'])
         self.assertIn('Plan hands-on exhibits.', result.letter['review_sources']['job'])
         self.assertEqual(result.telemetry['attempts'], {'cv': 1, 'letter': 1, 'review': 1})
+
+    def test_keywords_are_planned_from_evidence_and_checked_after_review_and_resume(self):
+        self.inp = replace(self.inp, profile={'skills': ['public workshop', 'Power BI', 'Java']},
+                           targets={'requirements': [
+                               {'text': 'JavaScript and Kubernetes', 'need': 'must'},
+                               {'text': 'Power BI', 'need': 'nice'},
+                               {'text': 'Public workshop', 'need': 'must'},
+                           ], 'duties': ['Facilitation']})
+        prompts = []
+        replies = iter([cv_reply(), letter_reply(), {'findings': [], 'patches': [{
+            'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase',
+            'text': 'Planned a workshop with librarians.',
+        }]}])
+
+        def generate(prompt, schema):
+            prompts.append(prompt)
+            return next(replies)
+
+        result = self.prepare(generate, self.hooks)
+        plan = json.loads(prompts[0].split('\n\nKEYWORD PLAN\n')[1].split('\n\n')[0])
+        self.assertEqual([item['term'] for item in plan], ['Public workshop', 'Facilitation', 'Power BI'])
+        self.assertEqual(plan[0]['source'], 'skill:public-workshop')
+        self.assertIn('\n\nKEYWORD PLAN\n', prompts[1])
+        self.assertIn('\n\nMISSING CV KEYWORDS\n', prompts[2])
+        self.assertEqual(result.telemetry['cv_keywords'], {
+            'present': ['Facilitation'], 'added': [], 'missing': ['Public workshop', 'Power BI'],
+        })
+        self.assertTrue(any(f['code'] == 'review_coverage' and 'Public workshop' in f['message']
+                            for f in self.published[-2][2]))
+        resumed = self.prepare(lambda *_: self.fail('unexpected regeneration'), self.hooks)
+        self.assertEqual(resumed.telemetry['cv_keywords'], result.telemetry['cv_keywords'])
+        self.assertEqual(resumed.findings, result.findings)
+
+    def test_review_can_add_missing_term_using_a_cited_source_and_clear_the_note(self):
+        self.inp.base_cv['sections'][1]['entries'][0]['units'][0]['text'] = 'Designed a public workshop with librarians.'
+        self.inp = replace(self.inp, targets={'requirements': [{'text': 'Public workshop', 'need': 'must'}]})
+        reply = cv_reply()
+        reply['entries']['work-1']['bullets']['u-base-bullet']['text'] = 'Planned a workshop with librarians.'
+        result = self.run_with(cv=reply, review={'findings': [], 'patches': [{
+            'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase',
+            'text': 'Planned a public workshop with librarians.',
+        }]})
+        self.assertTrue(any('Public workshop' in f['message'] for f in self.published[0][2]))
+        self.assertEqual(result.telemetry['cv_keywords']['present'], ['Public workshop'])
+        self.assertFalse(any('Public workshop' in f['message'] for f in result.findings))
+
+    def test_fast_keyword_check_excludes_benefits_waivers_and_unverified_tools(self):
+        self.inp = replace(inputs('fast'), profile={'skills': ['Power BI', 'Figma', 'Trello', 'public workshop']},
+                           job={**self.inp.job, 'description': 'Requirements\nPower BI and AutoCAD required. '
+                                'No Trello experience required.\nResponsibilities\nRun a public workshop.\nBenefits\nFigma training.'})
+        result = self.run_with()
+        self.assertEqual(result.telemetry['cv_keywords'], {
+            'present': ['public workshop'], 'added': ['public workshop'], 'missing': ['Power BI'],
+        })
+        self.assertTrue(any('Power BI' in f['message'] and f['severity'] == 'info' for f in result.findings))
+        self.assertEqual(result.telemetry['attempts'], {'cv': 1, 'letter': 1})
+
+    def test_keyword_plan_is_bounded_and_prioritizes_required_terms(self):
+        for size in (20, 21):
+            skills = [f'Tool{i}' for i in range(size)]
+            self.inp = replace(inputs('fast'), profile={'skills': skills}, targets={'requirements': [
+                {'text': term, 'need': 'nice' if i == 0 else 'must'} for i, term in enumerate(skills)
+            ]})
+            self.checkpoints.clear()
+            report = self.run_with().telemetry['cv_keywords']
+            self.assertEqual(report['missing'], (skills[1:] + skills[:1])[:20])
+
+    def test_german_keyword_plan_keeps_compounds_and_excludes_negative_evidence(self):
+        base = CvDocument.model_validate(self.inp.base_cv)
+        base.sections[-1].units[0].text = 'Werkzeuge · Power BI, C++, Kanban'
+        base.sections[1].entries[0].units[0].text = 'Keine Erfahrung mit Figma.'
+        plan = pipeline.keywords.keyword_plan(base, pipeline.build_evidence(base, {}), {},
+            'Anforderungen\nPower BI, C++ und Figma erforderlich.\nIhre Aufgaben\nKanban einsetzen.\n'
+            'Wir bieten\nSchulungen zu Salesforce.')
+        self.assertEqual([item['term'] for item in plan], ['Power BI', 'C++', 'Kanban'])
+
+    def test_revise_warns_only_when_last_visible_keyword_disappears(self):
+        self.inp = replace(self.inp, targets={'requirements': [{'text': 'librarians', 'need': 'must'}]})
+        def shorten(text):
+            def generate(prompt, schema):
+                self.assertIn('KEYWORD PLAN', prompt)
+                return {'text': text, 'sources': ['cv:work-1:b1']}
+            return pipeline.revise_unit(self.inp.base_cv, 'cv', 'u-base-bullet', 'Shorten this.',
+                                        self.inp, generate)['findings']
+        self.assertFalse(shorten('Ran a workshop with librarians.'))
+        findings = shorten('Ran a workshop.')
+        self.assertEqual([(f['code'], f['unit_id']) for f in findings], [('review_coverage', 'u-base-bullet')])
+        self.inp.base_cv['sections'][-1]['units'][0]['text'] = 'Training for librarians'
+        self.assertFalse(shorten('Ran a workshop.'))
 
     def test_wording_finding_marks_claim_and_offers_whole_unit_replacement(self):
         report = {'document': 'cv', 'unit_id': 'u-headline', 'category': 'grounding',
@@ -575,6 +664,178 @@ class PipelineTests(unittest.TestCase):
         reply['skills'][0]['hidden_ids'] = ['u-python']
         with self.assertRaises(ValidationError):
             draft_cv(reply, base)
+
+    def test_cv_skills_section_allows_grounded_updates_and_preserves_lead_in(self):
+        self.inp.base_cv['sections'][2]['layout'] = 'bullets'
+        self.inp.base_cv['sections'][2]['units'] = [
+            {'id': 'u-skill', 'lead_in': 'Methods:', 'text': 'Facilitation, Prototyping'},
+            {'id': 'u-tools', 'text': 'Tools · Figma, Trello'},
+        ]
+        self.inp = replace(
+            self.inp,
+            mode='fast',
+            profile={'skills': ['Power BI', 'User research']},
+            targets={'requirements': [{'text': 'Power BI', 'need': 'must'}, {'text': 'User research', 'need': 'must'}]},
+        )
+        reply = cv_reply()
+        reply['skills'] = [{
+            'section_id': 's-skills',
+            'unit_ids': ['u-tools', 'u-skill'],
+            'updates': [
+                {
+                    'unit_id': 'u-skill',
+                    'text': 'Methods: User research, Facilitation, Prototyping',
+                    'sources': ['cv:s-skills:u1', 'skill:user-research'],
+                },
+                {
+                    'unit_id': 'u-tools',
+                    'text': 'Tools · Power BI, Figma, Trello',
+                    'sources': ['cv:s-skills:u2', 'skill:power-bi'],
+                },
+            ],
+        }]
+        result = self.run_with(cv=reply)
+        units = result.cv['sections'][2]['units']
+        self.assertEqual([u['id'] for u in units], ['u-tools', 'u-skill'])
+        self.assertEqual(units[0]['text'], 'Tools · Power BI, Figma, Trello')
+        self.assertEqual(units[0]['origin'], 'ai')
+        self.assertEqual(units[0]['original_text'], 'Tools · Figma, Trello')
+        self.assertEqual(units[1]['lead_in'], 'Methods:')
+        self.assertEqual(units[1]['text'], 'User research, Facilitation, Prototyping')
+        self.assertEqual(units[1]['origin'], 'ai')
+        self.assertEqual(result.telemetry['cv_keywords']['present'], ['Power BI', 'User research'])
+        self.assertFalse(any(f['code'] == 'review_coverage' and 'Power BI' in f['message'] for f in result.findings))
+
+        unchanged_reply = cv_reply()
+        unchanged_reply['skills'] = [{
+            'section_id': 's-skills',
+            'unit_ids': ['u-skill', 'u-tools'],
+            'updates': [{
+                'unit_id': 'u-tools',
+                'text': 'Tools · Figma, Trello',
+                'sources': ['cv:s-skills:u2'],
+            }],
+        }]
+        base = CvDocument.model_validate(self.inp.base_cv)
+        doc, _ = draft_cv(unchanged_reply, base)
+        self.assertEqual(doc.sections[2].units[1].origin, 'source')
+
+    def test_cv_skills_section_bounds_added_skills_and_rejects_ungrounded_sources(self):
+        self.inp.base_cv['sections'][2]['layout'] = 'inline'
+        self.inp.base_cv['sections'][2]['units'].append({'id': 'u-hidden-skill', 'text': 'Hidden', 'hidden': True})
+        base = CvDocument.model_validate(self.inp.base_cv)
+        profile = {
+            'skills': ['Figma', 'Trello', 'HubSpot', 'Salesforce', 'Python'],
+            'application_personalization': {'personal_story': 'I enjoy hiking.'},
+        }
+        evidence = pipeline.build_evidence(base, profile)
+
+        at_limit = cv_reply()
+        at_limit['skills'] = [{
+            'section_id': 's-skills',
+            'unit_ids': ['u-skill'],
+            'added': [
+                {'text': 'Facilitation', 'sources': ['cv:s-skills:u1']},
+                {'text': 'Figma', 'sources': ['skill:figma']},
+                {'text': 'Trello', 'sources': ['skill:trello']},
+                {'text': 'HubSpot', 'sources': ['skill:hubspot']},
+            ],
+        }]
+        doc, _ = draft_cv(at_limit, base, evidence=evidence)
+        visible = [u.text for u in doc.sections[2].units if not u.hidden]
+        self.assertEqual(visible, ['Facilitation', 'Figma', 'Trello', 'HubSpot'])
+        self.assertTrue(doc.sections[2].units[-1].hidden)
+
+        over_limit = cv_reply()
+        over_limit['skills'] = [{
+            'section_id': 's-skills',
+            'unit_ids': ['u-skill'],
+            'added': [
+                {'text': name, 'sources': [f'skill:{name.lower()}']}
+                for name in ('Figma', 'Trello', 'HubSpot', 'Salesforce', 'Python')
+            ],
+        }]
+        with self.assertRaises(pipeline._InvalidResponse) as ctx:
+            draft_cv(over_limit, base, evidence=evidence)
+        self.assertEqual(ctx.exception.code, 'cv_too_many_added_skills')
+
+        for bad_source in ('job', 'profile:personal_story', 'skill:nonexistent'):
+            bad = cv_reply()
+            bad['skills'] = [{
+                'section_id': 's-skills',
+                'unit_ids': ['u-skill'],
+                'updates': [{'unit_id': 'u-skill', 'text': 'Figma', 'sources': [bad_source]}],
+            }]
+            with self.assertRaises(pipeline._InvalidResponse) as ctx:
+                draft_cv(bad, base, evidence=evidence)
+            self.assertEqual(ctx.exception.code, 'cv_invalid_skill_source')
+
+        for bad_updates, expected_code in (
+            ([{'unit_id': 'u-hidden-skill', 'text': 'Figma', 'sources': ['skill:figma']}], 'cv_unknown_skill_unit'),
+            ([{'unit_id': 'u-missing', 'text': 'Figma', 'sources': ['skill:figma']}], 'cv_unknown_skill_unit'),
+            ([
+                {'unit_id': 'u-skill', 'text': 'Figma', 'sources': ['skill:figma']},
+                {'unit_id': 'u-skill', 'text': 'Trello', 'sources': ['skill:trello']},
+            ], 'cv_duplicate_skill_update'),
+        ):
+            bad = cv_reply()
+            bad['skills'] = [{'section_id': 's-skills', 'unit_ids': ['u-skill'], 'updates': bad_updates}]
+            with self.assertRaises(pipeline._InvalidResponse) as ctx:
+                draft_cv(bad, base, evidence=evidence)
+            self.assertEqual(ctx.exception.code, expected_code)
+
+    def test_review_can_patch_grouped_skill_row_and_keeps_inline_competency_guard(self):
+        self.inp.base_cv['sections'][2]['layout'] = 'bullets'
+        self.inp.base_cv['sections'][2]['units'] = [
+            {'id': 'u-skill', 'text': 'Tools · Figma, Trello, HubSpot, Salesforce, Excel'},
+        ]
+        self.inp = replace(
+            self.inp,
+            profile={'skills': ['Power BI']},
+            targets={'requirements': [{'text': 'Power BI', 'need': 'must'}]},
+        )
+        reply = cv_reply()
+        reply['skills'] = [{
+            'section_id': 's-skills',
+            'unit_ids': ['u-skill'],
+            'updates': [{
+                'unit_id': 'u-skill',
+                'text': 'Tools · Figma, HubSpot, Trello, Salesforce, Excel',
+                'sources': ['cv:s-skills:u1', 'skill:power-bi'],
+            }],
+        }]
+        result = self.run_with(cv=reply, review={'findings': [], 'patches': [{
+            'document': 'cv',
+            'unit_id': 'u-skill',
+            'kind': 'rephrase',
+            'text': 'Tools · Power BI, Figma, HubSpot, Trello, Salesforce, Excel',
+        }]})
+        self.assertEqual(
+            result.cv['sections'][2]['units'][0]['text'],
+            'Tools · Power BI, Figma, HubSpot, Trello, Salesforce, Excel',
+        )
+        self.assertEqual(result.telemetry['cv_keywords']['present'], ['Power BI'])
+
+        self.checkpoints.clear()
+        self.inp.base_cv['sections'][2]['layout'] = 'inline'
+        self.inp.base_cv['sections'][2]['units'] = [{'id': 'u-skill', 'text': 'Facilitation'}]
+        inline_reply = cv_reply()
+        inline_reply['skills'] = [{
+            'section_id': 's-skills',
+            'unit_ids': ['u-skill'],
+            'updates': [{
+                'unit_id': 'u-skill',
+                'text': 'Power BI',
+                'sources': ['skill:power-bi'],
+            }],
+        }]
+        inline_result = self.run_with(cv=inline_reply, review={'findings': [], 'patches': [{
+            'document': 'cv',
+            'unit_id': 'u-skill',
+            'kind': 'rephrase',
+            'text': 'Structured enterprise business intelligence analytics dashboards and Power BI',
+        }]})
+        self.assertEqual(inline_result.cv['sections'][2]['units'][0]['text'], 'Power BI')
 
     def test_study_degree_moves_to_the_header_without_losing_the_intro_details(self):
         self.inp.base_cv['sections'].append({
@@ -1140,6 +1401,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.telemetry['render']['cv']['pages'], 3)
 
     def test_layout_repair_requires_grounded_shortening_and_a_clean_render(self):
+        self.inp = replace(self.inp, profile={'skills': ['public workshop']},
+                           targets={'requirements': [{'text': 'public workshop', 'need': 'must'}]})
         result = self.run_with()
         bodies = {'letter': result.letter, 'cv': result.cv}
         targets = {'cv': {'pages': 3, 'limit': 2, 'issues': ['page_count']}}
@@ -1156,7 +1419,11 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(repair('Built Kubernetes clusters.'))
         render.assert_not_called()
         shorter = 'Designed a workshop with librarians.'
-        self.assertEqual(set(repair(shorter)), {'cv'})
+        repaired = repair(shorter)
+        self.assertEqual(set(repaired), {'cv'})
+        report, notes = pipeline.audit_repaired_cv(self.inp, result.cv, repaired['cv'])
+        self.assertEqual(report['missing'], ['public workshop'])
+        self.assertEqual([note['code'] for note in notes], ['review_coverage'])
         render.return_value = RenderResult(b'fake', 3, '', checks, True)
         self.assertFalse(repair(shorter))
         self.assertTrue(render.called)
@@ -2120,6 +2387,14 @@ class TailoringContractTests(unittest.TestCase):
             'used': ['public participation', 'Facilitation'], 'claimed_missing': ['Power BI'],
         })
         self.response.model_validate(reply)
+
+    def test_keyword_matches_respect_token_boundaries_and_ignore_hidden_units(self):
+        doc = self.base.model_copy(deep=True)
+        doc.sections[-1].units[0].text = 'JavaScript, C++, SAP, Power BI'
+        doc.sections[1].entries[0].units[0].hidden = True
+        self.assertEqual(pipeline.keyword_coverage(
+            {'keywords': ['Java', 'C', 'C++', 'SAP', 'sap', 'librarians', 'Power BI']}, doc),
+            {'used': ['C++', 'SAP', 'Power BI'], 'claimed_missing': ['Java', 'C', 'librarians']})
 
     def test_rewrite_cites_its_base_bullet_first_then_support(self):
         reply = self.reply(text='Planned hands-on exhibits and designed a workshop with librarians.',

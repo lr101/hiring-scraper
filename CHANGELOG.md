@@ -15,6 +15,7 @@
 - Review tailored CVs and letters, export PDFs, attach supporting files and fill website forms for manual submission.
 - Opt into dry-run application planning, email or website delivery, digest reminders, read-only sheet imports and employer reply tracking.
 - Filter paused applications by reason and mode, then re-evaluate the backlog after fixing a blocker. Radius can also shorten AI drafts to fix PDF layout problems.
+- Review missing job keywords that match your CV or profile, and allow grounded updates to the CV skills section during tailoring. Radius checks the wording again after AI edits and flags omissions for review.
 
 ### Changed
 

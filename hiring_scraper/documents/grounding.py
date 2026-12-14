@@ -202,7 +202,7 @@ def extract_numbers(text: str) -> list[tuple[str, str]]:
     return results
 
 
-def _extract_tech_tokens(text: str) -> list[str]:
+def extract_tech_tokens(text: str) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
 
@@ -546,7 +546,7 @@ def check_document(
         tech_severity: FindingSeverity = (
             'info' if doc_kind == 'letter' and unit.role in ('motivation', 'bring') else 'medium'
         )
-        for token in _extract_tech_tokens(full_text):
+        for token in extract_tech_tokens(full_text):
             if token.casefold() not in _LEGAL_FORMS and not _token_in_corpus(token, term_corpus):
                 add_finding(
                     unit.id,

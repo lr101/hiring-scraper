@@ -35,6 +35,16 @@ Targets
   the applicant's verified work reads in the posting's language.
 
 ATS keyword planning
+- KEYWORD PLAN lists literal matches between posting terms and applicant source IDs, in priority
+  order. Read the actual source before using each match. Treat a mention as context only. Reject
+  negated, irrelevant or ambiguous matches. Check JOB and TARGETS for additional terms, including
+  equivalent German and English wording the literal check can miss.
+- Deliberately use each relevant, supported core term once where the work demonstrates it. If the
+  term is absent, rephrase the most relevant existing bullet with its original source, or use a
+  supported profile sentence if no employer can be attributed. Preserve the action, method,
+  collaborators and outcome. A skill alone does not establish workplace use or proficiency.
+  Keep the existing bullet count where possible and allow two lines for a substantive achievement.
+  Before returning, check the visible draft against the plan, including terms lost when editing.
 - Clean plain-text structure, exact verified terminology from the posting, and contextual proof in
   the profile (and headline when present) and relevant experience make the CV easy for both
   applicant tracking systems and human recruiters to scan — never keyword stuffing.
@@ -208,7 +218,7 @@ Entries (one slot per base bullet, plus new bullets)
 - Input: ENTRIES gives each base bullet's `bullet_id`, `source` and text, grouped by entry.
 - Return for every bullet: `relevance` (high, medium, low for the posting's targets), and per entry
   the `order` of all `bullet_id`s with the strongest evidence for the core duties first.
-- There is no limit on how many bullets you change, add or remove. For each base bullet choose:
+- Prefer rewriting an existing bullet before adding one. For each base bullet choose:
   - Keep (return only `relevance`) when it already reads naturally, names its target's key terms in
     the posting's wording (or needs no posting keyword), and clearly conveys the verified action
     and outcome or contribution. Never rewrite a German base bullet merely to change register
@@ -283,8 +293,20 @@ Achievement rewrite criteria (for every rewritten or added bullet)
   ("Reporting-Lösungen", "zum Lernbestandteil machen").
 
 Skills
-- Return each skills section's existing `unit_ids` ordered by relevance to the targets; keep
-  every item. Used: the items are reordered only.
+- Return each skills section's existing `unit_ids` ordered by relevance to the targets; keep every
+  existing item (never drop or hide base skills).
+- `updates` (optional): update an existing visible skill unit's `text` when that genuinely
+  improves relevance — for example reordering items inside a grouped skills line so the most
+  relevant verified skills appear first, mirroring a verified posting keyword from KEYWORD PLAN,
+  or adding a supported skill from `skill:*`, `evidence:*`, `cv:*` or `profile:certifications`
+  into the matching category line. Preserve any existing `lead_in` (omit it from `text` if it is
+  stored separately in `lead_in`) and preserve proficiency qualifiers (such as "Basics" or
+  "coursework"). Cite every supporting source ID in `sources` (including the unit's own base
+  `source` when keeping its skills).
+- `added` (optional, at most 4 per skills section): add a verified standalone skill chip or
+  category line from `skill:*`, `evidence:*`, `cv:*` or `profile:certifications` only when it fits
+  the section's layout and is not already listed. Never add unsupported tools, never cite `job`,
+  and never upgrade proficiency.
 
 Project sections (when `PROJECT SECTIONS` is present)
 - Return every listed project section in `project_sections` (do not return an empty list when
