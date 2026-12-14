@@ -1,0 +1,551 @@
+from __future__ import annotations
+
+import logging
+import re
+import tempfile
+import time
+from collections import OrderedDict
+from html.parser import HTMLParser
+from pathlib import Path
+from threading import Lock
+from typing import Any
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+from hiring_scraper import challenges, pages
+from hiring_scraper.app.company_identity import website_domain
+from hiring_scraper.description import description_text
+from hiring_scraper.html_jobs import extract_html_jobs
+from hiring_scraper.html_tree import _Element, _TreeParser, _clean_text, _visible_text
+from hiring_scraper.http import Client
+
+logger = logging.getLogger(__name__)
+
+_CACHE_MAX_SIZE = 256
+_CACHE_TTL_SECONDS = 6 * 3600
+_CACHE: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+_CACHE_LOCK = Lock()
+
+MAX_HTML_BYTES = 1_500_000
+MAX_POSTING_CHARS = 10_000
+_THIN_DESCRIPTION_CHARS = 900
+_MIN_ENRICHED_CHARS = 350
+_MIN_GAIN_CHARS = 150
+_STRUCTURAL_EXEMPT_TAGS = frozenset({'html', 'body', 'main', 'article'})
+_VOID_TAGS = frozenset({
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+    'param', 'source', 'track', 'wbr',
+})
+_STRIP_BEFORE_CAP_RE = re.compile(
+    r'<(script|style|svg|noscript)\b[^>]*>.*?</\1>',
+    re.I | re.S,
+)
+
+_TRUNCATION_TAIL_RE = re.compile(
+    r'(?:\.\.\.|…|'
+    r'\b(?:details|read\s+more|mehr\s+erfahren|mehr\s+dazu|mehr\s+infos?|'
+    r'weiterlesen|zur\s+stellenanzeige|zur\s+stelle|view\s+job|learn\s+more|see\s+more)\s*[→»›>]*)'
+    r'\s*$',
+    re.I,
+)
+_DETAIL_CTA_RE = re.compile(
+    r'^(?:details|read\s+more|mehr\s+erfahren|mehr\s+dazu|mehr\s+infos?|mehr|'
+    r'weiterlesen|zur\s+stellenanzeige|zur\s+stelle|view\s+job|view\s+role|'
+    r'learn\s+more|see\s+more|stellenbeschreibung|job\s+details|full\s+description)$',
+    re.I,
+)
+_BOILERPLATE_TAGS = frozenset({
+    'nav', 'header', 'footer', 'aside', 'form', 'script', 'style', 'noscript',
+    'svg', 'iframe', 'template', 'dialog', 'button',
+})
+_BOILERPLATE_CLASS_RE = re.compile(
+    r'(?:^|[-_\s])(?:cookie|consent|borlabs|usercentrics|onetrust|cmp|gdpr|'
+    r'navbar|nav-bar|main-nav|site-header|site-footer|breadcrumbs?|'
+    r'newsletter|social-share|share-buttons?)(?:$|[-_\s])',
+    re.I,
+)
+_TAIL_STOP_HEADING_RE = re.compile(
+    r'^##\s+(?:ähnliche\s+stellen|weitere\s+(?:stellen|jobs|offene\s+positionen)|'
+    r'jobs\s+aus\s+dem\s+bereich|'
+    r'similar\s+(?:jobs|roles|positions)|more\s+(?:jobs|openings)|'
+    r'to\s+apply\s+for\s+this\s+position|'
+    r'nichts\s+passendes\s+gefunden|datenschutz|impressum|cookie[- ]?einstellungen|'
+    r'bewerbungsformular|jetzt\s+online\s+bewerben)\b',
+    re.I,
+)
+_GENDER_TAG_RE = re.compile(r'\s*\((?:m/w/d|w/m/d|d/m/w|m/f/d|f/m/d|all\s+genders?)\)', re.I)
+_LOGIN_WALL_RE = re.compile(
+    r'\b(?:sign\s+in\s+to\s+view|log\s+in\s+to\s+continue|please\s+log\s+in|'
+    r'bitte\s+melden\s+sie\s+sich\s+an|access\s+denied|enable\s+javascript\s+and\s+cookies)\b',
+    re.I,
+)
+
+
+def _normalize_fetch_url(raw_url: str | None) -> tuple[str, str]:
+    if not raw_url or not isinstance(raw_url, str):
+        return '', ''
+    text = raw_url.strip()
+    if not text:
+        return '', ''
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return '', ''
+    if parts.scheme not in {'http', 'https'} or not parts.hostname or parts.username or parts.password:
+        return '', ''
+    fetch_url = urlunsplit((parts.scheme, parts.netloc, parts.path or '/', parts.query, ''))
+    return fetch_url, parts.fragment or ''
+
+
+def needs_full_posting_fetch(description: str | None, url: str | None) -> bool:
+    fetch_url, fragment = _normalize_fetch_url(url)
+    if not fetch_url:
+        return False
+    desc = (description or '').strip()
+    if fragment.casefold().startswith('role-'):
+        return True
+    if len(desc) < _THIN_DESCRIPTION_CHARS:
+        return True
+    if _TRUNCATION_TAIL_RE.search(desc):
+        return True
+    return False
+
+
+def _decode_html(body: bytes) -> str:
+    raw = body[:MAX_HTML_BYTES * 2]
+    text = ''
+    for encoding in ('utf-8', 'latin-1'):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        text = raw.decode('utf-8', errors='replace')
+    cleaned = _STRIP_BEFORE_CAP_RE.sub('', text)
+    return cleaned[:MAX_HTML_BYTES]
+
+
+def _norm_title_tokens(title: str) -> set[str]:
+    cleaned = _GENDER_TAG_RE.sub('', title or '')
+    cleaned = re.sub(r':in\b', '', cleaned, flags=re.I)
+    return {
+        tok for tok in re.findall(r'[a-zäöüß0-9]{3,}', cleaned.casefold())
+        if tok not in {'und', 'and', 'for', 'für', 'the', 'der', 'die', 'das', 'mit', 'with'}
+    }
+
+
+def _title_match_score(candidate: str, target: str) -> float:
+    if not candidate or not target:
+        return 0.0
+    c_clean = _clean_text(_GENDER_TAG_RE.sub('', candidate)).casefold()
+    t_clean = _clean_text(_GENDER_TAG_RE.sub('', target)).casefold()
+    if not c_clean or not t_clean:
+        return 0.0
+    if c_clean == t_clean or t_clean in c_clean:
+        return 1.0
+    if c_clean in t_clean and len(c_clean) >= max(12, int(len(t_clean) * 0.7)):
+        return 0.95
+    c_toks = _norm_title_tokens(candidate)
+    t_toks = _norm_title_tokens(target)
+    if not c_toks or not t_toks:
+        return 0.0
+    overlap = len(c_toks & t_toks)
+    return overlap / max(len(t_toks), 1)
+
+
+def _in_boilerplate_ancestor(node: _Element) -> bool:
+    cur = node.parent
+    while cur is not None:
+        if cur.tag in _BOILERPLATE_TAGS:
+            return True
+        if cur.tag not in _STRUCTURAL_EXEMPT_TAGS:
+            cls = cur.attrs.get('class') or ''
+            el_id = cur.attrs.get('id') or ''
+            role = (cur.attrs.get('role') or '').casefold()
+            if role in {'navigation', 'banner', 'contentinfo'} or _BOILERPLATE_CLASS_RE.search(f'{cls} {el_id}'):
+                return True
+        cur = cur.parent
+    return False
+
+
+def _walk_elements(node: _Element):
+    yield node
+    for child in node.children:
+        if isinstance(child, _Element):
+            yield from _walk_elements(child)
+
+
+def _find_card_detail_url(html_text: str, page_url: str, job_title: str) -> str | None:
+    if not job_title.strip():
+        return None
+    parser = _TreeParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        return None
+    root = parser.root
+    base_host = website_domain(page_url)
+    page_clean, _ = _normalize_fetch_url(page_url)
+
+    heading_tags = {'h1', 'h2', 'h3', 'h4', 'h5', 'strong', 'a'}
+    best_node: _Element | None = None
+    best_score = 0.0
+    for node in _walk_elements(root):
+        if node.tag not in heading_tags or _in_boilerplate_ancestor(node):
+            continue
+        text = _visible_text(node)
+        if not text or len(text) > 180:
+            continue
+        score = _title_match_score(text, job_title)
+        if score > best_score and score >= 0.65:
+            best_score = score
+            best_node = node
+            if score == 1.0 and node.tag in {'h1', 'h2', 'h3', 'h4'}:
+                break
+
+    if best_node is None:
+        return None
+
+    # If the matched heading itself is an anchor to a detail page, prefer it directly.
+    if best_node.tag == 'a' and best_node.attrs.get('href'):
+        resolved = _resolve_same_site_detail(page_url, page_clean, base_host, best_node.attrs['href'])
+        if resolved:
+            return resolved
+
+    # Walk up from the heading to a compact card container (stop before wrapping multiple job headings).
+    card = best_node
+    parent = best_node.parent
+    for _ in range(5):
+        if parent is None or parent.tag in {'body', 'html', 'main'}:
+            break
+        sibling_headings = [
+            el for el in _walk_elements(parent)
+            if el is not best_node and el.tag == best_node.tag and len(_visible_text(el)) >= 8
+        ]
+        if len(sibling_headings) >= 1:
+            break
+        if len(_visible_text(parent)) > 3000:
+            break
+        card = parent
+        parent = parent.parent
+
+    # Look for a detail CTA link inside the card first, then any link containing a matching slug.
+    title_tokens = _norm_title_tokens(job_title)
+    best_link: str | None = None
+    best_link_score = 0
+    for node in _walk_elements(card):
+        if node.tag != 'a':
+            continue
+        href = (node.attrs.get('href') or '').strip()
+        resolved = _resolve_same_site_detail(page_url, page_clean, base_host, href)
+        if not resolved:
+            continue
+        label = _visible_text(node)
+        score = 0
+        if _DETAIL_CTA_RE.match(label):
+            score += 5
+        elif _title_match_score(label, job_title) >= 0.6:
+            score += 4
+        path = urlsplit(resolved).path.casefold()
+        slug_hits = sum(1 for tok in title_tokens if len(tok) >= 4 and tok in path)
+        if slug_hits:
+            score += 2 + min(slug_hits, 3)
+        if re.search(r'/(?:job|jobs|stellenangebote?|karriere|careers?|position|vacanc)', path):
+            score += 1
+        if score > best_link_score:
+            best_link_score = score
+            best_link = resolved
+    return best_link if best_link_score >= 3 else None
+
+
+def _resolve_same_site_detail(page_url: str, page_clean: str, base_host: str, href: str) -> str | None:
+    if not href or href.startswith(('#', 'mailto:', 'tel:', 'javascript:')):
+        return None
+    resolved = urljoin(page_url, href)
+    clean_resolved, _ = _normalize_fetch_url(resolved)
+    if not clean_resolved or clean_resolved == page_clean:
+        return None
+    if base_host and website_domain(clean_resolved) != base_host:
+        return None
+    path = urlsplit(clean_resolved).path.casefold()
+    if path.endswith(('.pdf', '.doc', '.docx', '.png', '.jpg', '.jpeg', '.svg', '.zip')):
+        return None
+    if pages.NON_CAREER_PATH.search(path):
+        return None
+    return clean_resolved
+
+
+class _CleanContentFilter(HTMLParser):
+    """Strip navigation, header, footer, cookie banners, forms, and scripts before description extraction."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.chunks: list[str] = []
+        self._skip_stack: list[str] = []
+
+    def _is_boilerplate(self, tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+        if tag in _BOILERPLATE_TAGS:
+            return True
+        if tag in _STRUCTURAL_EXEMPT_TAGS:
+            return False
+        for name, val in attrs:
+            key = name.lower()
+            if key in {'id', 'class', 'role', 'aria-label'} and val:
+                if key == 'role' and val.casefold() in {'navigation', 'banner', 'contentinfo', 'dialog', 'complementary'}:
+                    return True
+                if _BOILERPLATE_CLASS_RE.search(val):
+                    return True
+        return False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        if self._skip_stack:
+            if tag_l not in _VOID_TAGS:
+                self._skip_stack.append(tag_l)
+            return
+        if self._is_boilerplate(tag_l, attrs):
+            if tag_l not in _VOID_TAGS:
+                self._skip_stack.append(tag_l)
+            return
+        self.chunks.append(self.get_starttag_text() or f'<{tag_l}>')
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._skip_stack:
+            return
+        if self._is_boilerplate(tag.lower(), attrs):
+            return
+        self.chunks.append(self.get_starttag_text() or f'<{tag.lower()}/>')
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if self._skip_stack:
+            if self._skip_stack[-1] == tag_l:
+                self._skip_stack.pop()
+            elif tag_l in self._skip_stack:
+                while self._skip_stack and self._skip_stack[-1] != tag_l:
+                    self._skip_stack.pop()
+                if self._skip_stack:
+                    self._skip_stack.pop()
+            return
+        self.chunks.append(f'</{tag_l}>')
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_stack:
+            self.chunks.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if not self._skip_stack:
+            self.chunks.append(f'&{name};')
+
+    def handle_charref(self, name: str) -> None:
+        if not self._skip_stack:
+            self.chunks.append(f'&#{name};')
+
+
+def _strip_boilerplate_html(html_text: str) -> str:
+    filt = _CleanContentFilter()
+    try:
+        filt.feed(html_text)
+        filt.close()
+    except Exception:
+        return html_text
+    return ''.join(filt.chunks)
+
+
+_LEADING_EMOJI_RE = re.compile(r'^[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+\s*')
+
+
+_SIBLING_ROLE_HEADING_RE = re.compile(
+    r'^##\s+(?:senior\s+|junior\s+|lead\s+)?'
+    r'(?:software\s+engineer|product\s+manager|project\s+manager|projektmanager|'
+    r'account\s+executive|customer\s+success|sales\s+development|softwareentwickler|'
+    r'it-(?:support|administrator)|data\s+(?:engineer|scientist|analyst)|'
+    r'business\s+analyst|ux/?ui\s+designer|frontend|backend|full[- ]?stack|'
+    r'devops|marketing\s+manager|hr\s+manager|recruiter)\b',
+    re.I,
+)
+
+
+def _trim_around_posting(text: str, job_title: str) -> str:
+    if not text:
+        return ''
+    lines = text.splitlines()
+    start_idx = 0
+    if job_title.strip():
+        for idx, line in enumerate(lines):
+            stripped = line.lstrip('# ').strip()
+            if stripped and len(stripped) <= 180 and _title_match_score(stripped, job_title) >= 0.75:
+                start_idx = idx
+                break
+    trimmed: list[str] = []
+    char_count = 0
+    for offset, line in enumerate(lines[start_idx:]):
+        cleaned_line = _LEADING_EMOJI_RE.sub('', line)
+        if cleaned_line != line and 3 <= len(cleaned_line.strip()) <= 65 and not cleaned_line.strip().endswith('.'):
+            cleaned_line = f'## {cleaned_line.strip()}'
+        stripped_line = cleaned_line.strip()
+        if char_count >= 500 and _TAIL_STOP_HEADING_RE.match(stripped_line):
+            break
+        if (
+            offset > 0
+            and char_count >= 250
+            and _SIBLING_ROLE_HEADING_RE.match(stripped_line)
+            and _title_match_score(stripped_line.lstrip('# ').strip(), job_title) < 0.5
+        ):
+            break
+        trimmed.append(cleaned_line)
+        char_count += len(cleaned_line) + 1
+        if char_count >= MAX_POSTING_CHARS:
+            break
+    # Drop trailing blank lines and dangling short fragment (e.g. truncated heading like "What Yo").
+    while trimmed and not trimmed[-1].strip():
+        trimmed.pop()
+    while len(trimmed) >= 2 and trimmed[-1].strip() and len(trimmed[-1].strip()) <= 16 and not trimmed[-1].strip().endswith(('.', '!', '?')) and not trimmed[-2].strip():
+        trimmed.pop()
+        while trimmed and not trimmed[-1].strip():
+            trimmed.pop()
+    result = '\n'.join(trimmed).strip()
+    if len(result) > MAX_POSTING_CHARS:
+        result = result[: MAX_POSTING_CHARS - 1].rsplit('\n', 1)[0].rstrip()
+    return result
+
+
+def extract_full_posting_text(
+    body: bytes,
+    page_url: str,
+    job_title: str = '',
+) -> str:
+    html_text = _decode_html(body)
+    if challenges.is_bot_challenge(html_text):
+        return ''
+
+    candidates: list[str] = []
+
+    # 1. Check structured extraction (JSON-LD JobPosting / microdata / detail sections).
+    try:
+        extracted = extract_html_jobs(body[:MAX_HTML_BYTES], page_url)
+    except Exception:
+        extracted = {}
+    jobs_found = extracted.get('jobs') or []
+    best_structured = ''
+    best_structured_score = 0.0
+    for item in jobs_found:
+        desc = str(item.get('description') or '').strip()
+        if not desc:
+            continue
+        score = _title_match_score(str(item.get('title') or ''), job_title) if job_title else 0.8
+        if len(jobs_found) == 1 and score == 0.0:
+            score = 0.7
+        if score >= 0.6 and (score > best_structured_score or (score == best_structured_score and len(desc) > len(best_structured))):
+            best_structured = desc
+            best_structured_score = score
+    if best_structured and not _TRUNCATION_TAIL_RE.search(best_structured):
+        candidates.append(_trim_around_posting(best_structured, job_title))
+
+    # 2. Clean main-content extraction with nav/header/footer/cookie boilerplate stripped.
+    cleaned_html = _strip_boilerplate_html(html_text)
+    cleaned_text = description_text(cleaned_html) or ''
+    if cleaned_text:
+        focused = _trim_around_posting(cleaned_text, job_title)
+        if focused:
+            candidates.append(focused)
+
+    # Pick the richest valid candidate that isn't a login wall and relates to the posting.
+    title_tokens = _norm_title_tokens(job_title)
+    valid = []
+    for cand in candidates:
+        if len(cand) < _MIN_ENRICHED_CHARS or _LOGIN_WALL_RE.search(cand[:800]):
+            continue
+        if title_tokens:
+            cand_fold = cand.casefold()
+            if not any(tok in cand_fold for tok in title_tokens):
+                continue
+        valid.append(cand)
+    if not valid:
+        return ''
+    return max(valid, key=len)
+
+
+def fetch_full_posting_description(
+    url: str | None,
+    *,
+    job_title: str = '',
+    existing_description: str = '',
+    force: bool = False,
+    client_factory: Any = None,
+) -> str | None:
+    """Fetch and extract the full job posting description when the stored description is thin or truncated.
+
+    Must only be called outside DB write transactions. Fails open (returns None) on any network,
+    SSRF, bot-challenge, or parsing error so application preparation degrades gracefully.
+    """
+    if not force and not needs_full_posting_fetch(existing_description, url):
+        return None
+    fetch_url, _ = _normalize_fetch_url(url)
+    if not fetch_url:
+        return None
+
+    cache_key = (fetch_url, _clean_text(job_title).casefold())
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _CACHE.get(cache_key)
+        if cached is not None and now - cached[0] < _CACHE_TTL_SECONDS:
+            _CACHE.move_to_end(cache_key)
+            result = cached[1]
+            return result if result and len(result) >= len(existing_description.strip()) + _MIN_GAIN_CHARS else None
+
+    extracted = ''
+    try:
+        client = (
+            client_factory()
+            if client_factory is not None
+            else Client(
+                Path(tempfile.gettempdir()) / 'radius-posting-fetch',
+                timeout=6,
+                delay=0.2,
+                max_requests=6,
+                persist_captures=False,
+            )
+        )
+        record, body = client.get(fetch_url)
+        content_type = str(record.get('content_type') or '').casefold()
+        if record.get('state') != 'ok' or not body or (content_type and 'html' not in content_type):
+            return None
+        final_url = str(record.get('final_url') or fetch_url)
+        html_text = _decode_html(body)
+        if challenges.is_bot_challenge(html_text):
+            return None
+
+        # Check if this is a multi-role listing card pointing to a dedicated detail page.
+        detail_url = _find_card_detail_url(html_text, final_url, job_title)
+        if detail_url:
+            detail_rec, detail_body = client.get(detail_url)
+            detail_ct = str(detail_rec.get('content_type') or '').casefold()
+            if (
+                detail_rec.get('state') == 'ok'
+                and detail_body
+                and (not detail_ct or 'html' in detail_ct)
+            ):
+                extracted = extract_full_posting_text(
+                    detail_body,
+                    str(detail_rec.get('final_url') or detail_url),
+                    job_title=job_title,
+                )
+
+        if not extracted:
+            extracted = extract_full_posting_text(body, final_url, job_title=job_title)
+    except Exception as exc:
+        logger.debug('Full posting fetch skipped for %s: %s', fetch_url, exc)
+        return None
+
+    with _CACHE_LOCK:
+        _CACHE[cache_key] = (now, extracted)
+        _CACHE.move_to_end(cache_key)
+        while len(_CACHE) > _CACHE_MAX_SIZE:
+            _CACHE.popitem(last=False)
+
+    existing_len = len((existing_description or '').strip())
+    if extracted and len(extracted) >= max(_MIN_ENRICHED_CHARS, existing_len + _MIN_GAIN_CHARS):
+        return extracted
+    return None

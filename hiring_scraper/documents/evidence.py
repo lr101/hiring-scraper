@@ -253,5 +253,10 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
             work_auth = _format_work_authorization(prefs)
             if work_auth:
                 evidence['profile:work_authorization'] = work_auth
+            relocate = prefs.get('willing_to_relocate')
+            if relocate is True:
+                evidence['profile:relocation'] = 'Willing to relocate for the role'
+            elif relocate is False:
+                evidence['profile:relocation'] = 'Not willing to relocate'
 
     return evidence

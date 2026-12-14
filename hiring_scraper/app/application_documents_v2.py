@@ -444,6 +444,32 @@ def run_prepare(profile_id, request, progress):
     digest = pipeline.input_digest(inputs)
     if request.get('layout_repair'):
         return _run_layout_repair(profile_id, request, progress, inputs, digest, photo)
+    posting_url = str(inputs.job.get('url') or '').strip()
+    posting_fetch_info: dict[str, Any] = {'attempted': False, 'fetched': False}
+    if posting_url and not progress.cancelled():
+        from hiring_scraper.app.posting_fetch import fetch_full_posting_description, needs_full_posting_fetch
+
+        previous_description = str(inputs.job.get('description') or '')
+        if needs_full_posting_fetch(previous_description, posting_url):
+            posting_fetch_info = {
+                'attempted': True,
+                'fetched': False,
+                'chars_before': len(previous_description),
+            }
+            fetched_description = fetch_full_posting_description(
+                posting_url,
+                job_title=str(inputs.job.get('title') or ''),
+                existing_description=previous_description,
+            )
+            if fetched_description:
+                inputs.job['description'] = fetched_description
+                posting_fetch_info['fetched'] = True
+                posting_fetch_info['chars_after'] = len(fetched_description)
+                existing_targets = inputs.targets or {}
+                req_count = len(existing_targets.get('requirements') or [])
+                duty_count = len(existing_targets.get('duties') or [])
+                if (req_count == 0 or req_count + duty_count < 3) and len(fetched_description) >= len(previous_description) + 400:
+                    inputs.targets = None
     company_website = str(inputs.job.get('company_website') or '').strip()
     if company_website and not progress.cancelled():
         from hiring_scraper.app.company_research import research_company_brief
@@ -472,8 +498,11 @@ def run_prepare(profile_id, request, progress):
     result = pipeline.prepare_documents(inputs, generate, hooks, render)
     stage_states = {name: stats.get('state') for name, stats in (result.stages or {}).items()
                     if isinstance(stats, dict)}
+    telemetry = dict(result.telemetry or {})
+    if posting_fetch_info.get('attempted'):
+        telemetry['posting_fetch'] = posting_fetch_info
     return {'published': progress.record.get('published') or {}, 'held': sorted(progress.record.get('held') or {}),
-            'input_digest': digest, 'telemetry': result.telemetry, 'stage_states': stage_states}
+            'input_digest': digest, 'telemetry': telemetry, 'stage_states': stage_states}
 
 
 def run_revise(profile_id, request, progress):

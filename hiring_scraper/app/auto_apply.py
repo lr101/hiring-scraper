@@ -2166,26 +2166,36 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
     clean_name = _header(applicant_name, 120)
     german = language == 'de'
     ref_code = _extract_posting_reference(job_description)
-    prefix = 'Bewerbung als ' if german else 'Application for '
-    ref_suffix = ''
-    if ref_code and ref_code.casefold() not in title.casefold():
-        ref_label = f'Kennziffer {ref_code}' if german else f'Ref. {ref_code}'
-        ref_suffix = f' ({ref_label})'
-    name_suffix = f' – {clean_name}' if clean_name and clean_name.casefold() not in title.casefold() else ''
-    reserved = len(prefix) + len(ref_suffix) + len(name_suffix)
-    title_budget = max(20, 200 - reserved)
-    trimmed_title = title[:title_budget].rstrip()
-    subject = _header(f'{prefix}{trimmed_title}{ref_suffix}{name_suffix}', 200)
     body = letter_body if isinstance(letter_body, dict) else {}
+    letter_subject = str((body.get('subject') or {}).get('text') or '').strip() if isinstance(body.get('subject'), dict) else ''
+    generic_subjects = {'bewerbung', 'application', 'anschreiben', 'cover letter'}
+    use_letter_subject = bool(
+        letter_subject
+        and letter_subject.casefold() not in generic_subjects
+        and (not title or letter_subject.casefold().startswith(('bewerbung ', 'application')))
+    )
+    subject_title = _header(letter_subject) if use_letter_subject else title
+    subject = _header(
+        editorial.format_application_subject(
+            subject_title or title, language,
+            applicant_name=clean_name, ref_code=ref_code, max_length=200,
+        ),
+        200,
+    )
     salutation = str((body.get('salutation') or {}).get('text') or '').strip() if isinstance(body.get('salutation'), dict) else ''
     email_text = str(body.get('email_body') or '').strip()
     prose_title = editorial.clean_job_title_for_prose(title) or title
     if german:
         greeting = salutation or 'Sehr geehrte Damen und Herren,'
         closing = 'Mit freundlichen Grüßen'
-        opener = 'ich' if greeting.rstrip().endswith(',') else 'Ich'
+        opener = 'für' if greeting.rstrip().endswith(',') else 'Für'
+        role_phrase = (
+            f'den Bereich {prose_title}'
+            if editorial.is_german_area_title(prose_title)
+            else f'die Stelle als {prose_title}'
+        )
         fallback_body = (
-            f'{opener} bewerbe mich um die Stelle als {prose_title}.\n\n'
+            f'{opener} {role_phrase} sende ich Ihnen heute meine Bewerbungsunterlagen.\n\n'
             'Meinen Lebenslauf und mein Anschreiben finden Sie im Anhang. '
             'Ich freue mich auf ein persönliches Gespräch.'
         )
@@ -2193,7 +2203,7 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
         greeting = salutation or 'Dear Hiring Team,'
         closing = 'Kind regards,'
         fallback_body = (
-            f'I am applying for the {prose_title} position.\n\n'
+            f'I am sharing my application for the {prose_title} role.\n\n'
             'I have attached my CV and cover letter. '
             'I look forward to discussing the role with you.'
         )

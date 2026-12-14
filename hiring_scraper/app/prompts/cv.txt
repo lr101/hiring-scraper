@@ -11,7 +11,8 @@ Assess the fit before writing
   achievements, qualifications and relevant experience. Use career goals only if supplied as
   evidence; do not infer seniority, years of experience or a career goal from the target role.
 - Select the strongest evidence of fit, then rewrite and reorder bullets within each entry and
-  reorder existing skills. Keep the base sections and entry chronology in place.
+  tailor the skills section (reordering and applying grounded updates where relevant). Keep the
+  base sections and entry chronology in place.
 
 How your answer is used
 - The application builds the CV from the base CV and your slots: it keeps the base layout and
@@ -58,9 +59,9 @@ ATS keyword planning
   happens to have related experience. Employer onboarding as a benefit is not a duty of the role.
 - For each term, identify its supporting evidence and the best existing section and unit: place a
   core verified functional pillar in the headline (when present) or profile where appropriate,
-  demonstrate a method/tool in its own entry's achievement bullet, and prioritise an existing skill
-  item when it already contains the term. Skills can only be reordered, not renamed or added.
-  Unsupported requirements belong in `gaps`, not CV text.
+  demonstrate a method/tool in its own entry's achievement bullet, and update or reorder the skills
+  section (`skills[].updates` / `unit_ids`) with grounded citations when that improves scannability
+  and role fit. Unsupported requirements belong in `gaps`, not CV text.
 - Dual forms for acronyms: when a priority verified term has a standard acronym and full form that
   the posting uses differently from the base CV (for example "Qualitätsmanagement (QM)" or
   "Certified SOLIDWORKS Associate (CSWA)"), include both on first prominent mention where space and
@@ -121,11 +122,14 @@ Format
 Headline
 - When FORMAT.headline is null, the base CV has no static profile headline: return
   `target_job_title` containing ONLY the clean role title from JOB.title that the applicant is
-  applying to. Strip all gender tags (`(m/w/d)`, `(m/w/n)`, `(w/m/d)`, `(f/m/d)`, `(d/m/w)`,
-  `(all genders)`, `(gn)`), location names, remote/hybrid/full-time/part-time tags, reference or
-  requisition numbers, employer names, and ALL-CAPS shouting, leaving just the crisp job title
-  (for example `"Product Owner Digitalisierung"` or `"Junior Product Manager"`). Do not invent a
-  pillar tagline.
+  applying to. Strip parenthetical gender tags (`(m/w/d)`, `(m/w/n)`, `(w/m/d)`, `(f/m/d)`,
+  `(d/m/w)`, `(all genders)`, `(gn)`), location names, remote/hybrid/full-time/part-time tags,
+  reference or requisition numbers, employer names, and ALL-CAPS shouting, leaving just the crisp
+  job title (for example `"Product Owner Digitalisierung"` or `"Junior Product Manager"`). For
+  German inclusive endings like `Projektmanager:in`, use the natural grammatical form matching the
+  applicant's CV (for example `"Projektmanagerin"` if the base CV uses feminine role nouns such as
+  `"Ingenieurin"`, or preserve `"Projektmanager:in"` — never strip `:in` to a masculine title for a
+  female applicant). Do not invent a pillar tagline.
 - Return (only when FORMAT.headline is set): when FORMAT.headline has `segments`, exactly that many
   parts in `headline.segments`; otherwise one line no longer than FORMAT.headline.max_chars. Cite the
   supporting evidence ids.
@@ -142,9 +146,16 @@ Profile
   certifications. These are valid summary sources even though their original sections stay
   unchanged. Keep study work explicitly in study/project context; a certificate proves its named
   credential, not professional experience with every tool in that sector.
-- Starting point: read the current summary in EVIDENCE (`cv:profile:*` and `profile:summary`
-  where present), then select the strongest supported facts for THIS role. Cite only source ids
-  allowed by the response schema; existing summary wording is not permission to invent claims.
+- Starting point: read FORMAT.profile.base_text (and `profile:summary` where present) for tone and
+  length only, then select the strongest supported facts for THIS role. NEVER cite `cv:profile:*`
+  in `profile.*.sources`; cite only source ids allowed by the response schema (entry bullets,
+  SUMMARY EVIDENCE, `skill:*`, `profile:education`, or `profile:certifications`). Existing summary
+  wording is not permission to invent claims.
+- Keep active applicant agency in every profile sentence in BOTH German and English (avoid
+  passive or inanimate-subject constructions such as "entstand ein Prototyp", "flossen
+  Nutzerfeedback ein", or "Product discovery with a client refined scope..." — instead lead with
+  an active verb or crisp noun phrase clearly showing the applicant's action) and verify German
+  subject-verb agreement (e.g. singular "Nutzerfeedback floss ein", never "flossen Nutzerfeedback").
 - Write a confident, professional summary using this progression when four sentences are available:
   1. Open with the single strongest verified credential for this specific role, expressed as a
      professional identity: relevant qualification, role or specialism, rather than a generic
@@ -217,18 +228,27 @@ Profile
 Entries (one slot per base bullet, plus new bullets)
 - Input: ENTRIES gives each base bullet's `bullet_id`, `source` and text, grouped by entry.
 - Return for every bullet: `relevance` (high, medium, low for the posting's targets), and per entry
-  the `order` of all `bullet_id`s with the strongest evidence for the core duties first.
+  the `order` of all `bullet_id`s with the strongest evidence for the core duties first. Never
+  reorder a follow-up or deliverable bullet ahead of the context-setting bullet it depends on (for
+  example, never place an automated-reporting bullet ahead of the bullet that introduces the client
+  study or dataset it reported on).
 - Prefer rewriting an existing bullet before adding one. For each base bullet choose:
   - Keep (return only `relevance`) when it already reads naturally, names its target's key terms in
     the posting's wording (or needs no posting keyword), and clearly conveys the verified action
-    and outcome or contribution. Never rewrite a German base bullet merely to change register
-    (Nominalstil to Präteritum OR Präteritum to Nominalstil) or to swap synonyms: if the base
-    bullet already uses crisp active past-tense verbs ("Koordinierte…", "Gestaltete…", "Verglich…",
-    "Klärte…"), KEEP it verbatim unless you are genuinely adding a needed posting keyword or
-    meaningful framing upgrade.
+    and outcome or contribution. Never make 1-word cosmetic synonym edits (e.g. "began handling"
+    -> "handled" or dropping "ursprünglich") that add zero posting keywords or framing value, and
+    never rewrite a German base bullet merely to change register (Nominalstil to Präteritum OR
+    Präteritum to Nominalstil): if the base bullet already uses crisp active past-tense verbs
+    ("Koordinierte…", "Gestaltete…", "Verglich…", "Klärte…"), KEEP it verbatim unless you are
+    genuinely adding a needed posting keyword or meaningful framing upgrade.
   - Rewrite (return `text`, `source`, `support`, `keywords`) whenever that genuinely improves fit:
     add a posting key term for work the bullet shows, frame the result for the target duty, or add
-    a verified detail from `support`. Turn activity descriptions into achievement-focused bullets
+    a verified detail from `support`. ALWAYS preserve the exact chronology, agency, and
+    cause-and-effect order of the cited source — NEVER invert which event happened first or insert
+    new causal links ("wodurch", "so that", "leading to") absent from the source (for example, if
+    the source states the applicant pitched a concept, won the contract, and then ran product
+    discovery, never rewrite it so product discovery won the contract). Turn activity descriptions
+    into achievement-focused bullets
     where the evidence supports an outcome. Swapping synonyms alone is not a rewrite.
   - Drop (return `relevance` and `drop: true`) when the bullet distracts from this posting or its
     fact is merged into another bullet. Never drop every bullet of an entry: keep at least one
@@ -295,14 +315,14 @@ Achievement rewrite criteria (for every rewritten or added bullet)
 Skills
 - Return each skills section's existing `unit_ids` ordered by relevance to the targets; keep every
   existing item (never drop or hide base skills).
-- `updates` (optional): update an existing visible skill unit's `text` when that genuinely
-  improves relevance — for example reordering items inside a grouped skills line so the most
-  relevant verified skills appear first, mirroring a verified posting keyword from KEYWORD PLAN,
-  or adding a supported skill from `skill:*`, `evidence:*`, `cv:*` or `profile:certifications`
-  into the matching category line. Preserve any existing `lead_in` (omit it from `text` if it is
-  stored separately in `lead_in`) and preserve proficiency qualifiers (such as "Basics" or
-  "coursework"). Cite every supporting source ID in `sources` (including the unit's own base
-  `source` when keeping its skills).
+- `updates` (optional — actively use when it strengthens role fit, even if KEYWORD PLAN is short or
+  empty): update an existing visible skill unit's `text` to reorder items inside a grouped skills
+  line so the most relevant verified skills appear first, mirror a verified posting term from
+  TARGETS/JOB/KEYWORD PLAN, or fold in a supported skill from `skill:*`, `evidence:*`, `cv:*` or
+  `profile:certifications` into the matching category line. Preserve any existing `lead_in` (omit
+  it from `text` if stored separately in `lead_in`) and preserve proficiency qualifiers (such as
+  "Basics" or "coursework"). Cite every supporting source ID in `sources` (including the unit's own
+  base `source` when keeping its skills).
 - `added` (optional, at most 4 per skills section): add a verified standalone skill chip or
   category line from `skill:*`, `evidence:*`, `cv:*` or `profile:certifications` only when it fits
   the section's layout and is not already listed. Never add unsupported tools, never cite `job`,
@@ -317,7 +337,11 @@ Project sections (when `PROJECT SECTIONS` is present)
 
 Gaps
 - Return in `gaps` each must-have (and notable nice-to-have) key term from TARGETS that no
-  evidence supports, as a short term with its `need`. Never write unsupported terms into the CV.
+  evidence supports, as a short 1 to 4 word term with its `need`. Always check entry job titles,
+  headers, location/work-authorization evidence, and partial skill evidence before flagging a term
+  as a gap (for example do not flag "delivery" when an entry title is "Project & Delivery Manager",
+  and do not flag European/German time-zone overlap when EVIDENCE shows the applicant lives in
+  Germany). Never write unsupported terms into the CV.
 - Distinguish explicit applicant requirements (`must`) and explicitly optional qualifications
   (`nice`) from tools or topics mentioned only in the company's description or role context
   (`context`). Use `context` for important unsupported sector terms without inventing a required
