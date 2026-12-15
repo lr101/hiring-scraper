@@ -1608,13 +1608,23 @@ def _salutation(inp: PreparationInput, company: str, proposed_name: str) -> str:
                 and re.fullmatch(rf'{_NAME_WORD}(?: {_NAME_WORD})*', bare_name)
                 and bare_name.split()[0].casefold() not in {'mr', 'ms', 'mrs', 'miss', 'mx', 'dr', 'prof', 'frau', 'herr', 'herrn'}):
             match = re.search(
-                rf'(?<!\w)(Frau|Herrn?)\s+((?:(?:Prof\.?|Dr\.?)\s+){{0,2}}{re.escape(bare_name)})(?!\w)',
+                rf'(?<!\w)(Frau|Herrn?)\s+((?:(?:Prof\.?|Dr\.?)\s+){{0,2}}){re.escape(bare_name)}(?!\w)',
                 description,
             )
-            if match:
-                honorific = 'Sehr geehrte Frau' if match.group(1) == 'Frau' else 'Sehr geehrter Herr'
-                person = ' '.join(match.group(2).split())
-                return f'{honorific} {person},'
+            # "Ansprechpartnerin: Marit Lucas" states the form of address as clearly as "Frau".
+            role = None if match or len(bare_name.split()) < 2 else re.search(
+                rf'(?<!\w)Ansprechpartner(in)?(?!\w|[:*/_][iI]n(?!\w)|\([iI]n\))\s*(?:[:\-–]|ist)?\s*{re.escape(bare_name)}(?!\w)',
+                description,
+            )
+            if match or role:
+                female = match.group(1) == 'Frau' if match else bool(role.group(1))
+                titles = ' '.join(match.group(2).split()) if match else ''
+                words = bare_name.split()
+                cut = len(words) - 1
+                while cut > 1 and words[cut - 1].islower():  # keep particles: "von Berg"
+                    cut -= 1
+                honorific = 'Sehr geehrte Frau' if female else 'Sehr geehrter Herr'
+                return f'{honorific} {" ".join(filter(None, (titles, *words[cut:])))},'
         return 'Sehr geehrte Damen und Herren,'
     if (name and len(name) <= 200 and re.fullmatch(rf'{_NAME_WORD}(?: {_NAME_WORD})*', name)
             and name.split()[0].casefold() not in {'mr', 'ms', 'mrs', 'miss', 'mx', 'dr', 'prof', 'frau', 'herr'}

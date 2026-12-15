@@ -943,8 +943,15 @@ class PipelineTests(unittest.TestCase):
             ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan Frost', 'de', 'Sehr geehrte Damen und Herren,'),
             ('Recruiting: Morgan. Collaborate with designer Avery Frost.', '', 'de', 'Sehr geehrte Damen und Herren,'),
             ('Kontakt: Morgan Alder', 'Morgan Alder', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Kontakt: Frau Michele Wagner', 'Michele Wagner', 'de', 'Sehr geehrte Frau Michele Wagner,'),
-            ('Ansprechpartner: Herrn Dr. Max Mustermann', 'Max Mustermann', 'de', 'Sehr geehrter Herr Dr. Max Mustermann,'),
+            ('Ansprechpartnerin: Robin Hale, Tel. 0221 123', 'Robin Hale', 'de', 'Sehr geehrte Frau Hale,'),
+            ('Ihr Ansprechpartner Robin Hale', 'Robin Hale', 'de', 'Sehr geehrter Herr Hale,'),
+            ('Ansprechpartnerin: Anna von Berg', 'Anna von Berg', 'de', 'Sehr geehrte Frau von Berg,'),
+            ('Ansprechpartner:in: Robin Hale', 'Robin Hale', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Ansprechpartnerin: Avery Frost. Fragen an Robin Hale', 'Robin Hale', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Ansprechpartnerin: Robin Hale', 'Kim Hale', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Ansprechpartnerin: Robin', 'Robin', 'de', 'Sehr geehrte Damen und Herren,'),
+            ('Kontakt: Frau Michele Wagner', 'Michele Wagner', 'de', 'Sehr geehrte Frau Wagner,'),
+            ('Ansprechpartner: Herrn Dr. Max Mustermann', 'Max Mustermann', 'de', 'Sehr geehrter Herr Dr. Mustermann,'),
             ('Kontakt: Morgan Alder', 'Morgan Alder', 'en', 'Dear Morgan Alder,'),
         ]:
             with self.subTest(name=name, language=language, description=description):
@@ -2647,10 +2654,11 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
     def test_letter_prompt_guides_short_friendly_job_focused_email_without_phone(self):
         prompt = pipeline._instructions('letter')
         self.assertIn('`email_body`', prompt)
-        self.assertIn('Attention-Drawing Role + Value Hook', prompt)
+        self.assertIn('Nice Personal Opening + Role Link', prompt)
         self.assertIn('inbox preview snippet', prompt)
-        self.assertIn('für die Rolle als <Rolle>', prompt)
-        self.assertIn('For the <Role> role at <Company>', prompt)
+        self.assertIn('"I am Eli" → "ich bin Eli"', prompt)
+        self.assertIn('ich bin <Vorname>', prompt)
+        self.assertIn('`contact_name`', prompt)
         self.assertIn('NEVER summarize or praise the', prompt)
         self.assertIn('Reference the attached CV and cover letter', prompt)
         self.assertIn('phone number', prompt)
