@@ -40,12 +40,14 @@ ATS keyword planning
   order. Read the actual source before using each match. Treat a mention as context only. Reject
   negated, irrelevant or ambiguous matches. Check JOB and TARGETS for additional terms, including
   equivalent German and English wording the literal check can miss.
-- Deliberately use each relevant, supported core term once where the work demonstrates it. If the
-  term is absent, rephrase the most relevant existing bullet with its original source, or use a
-  supported profile sentence if no employer can be attributed. Preserve the action, method,
-  collaborators and outcome. A skill alone does not establish workplace use or proficiency.
-  Keep the existing bullet count where possible and allow two lines for a substantive achievement.
-  Before returning, check the visible draft against the plan, including terms lost when editing.
+- Deliberately use each relevant, supported core term where the work demonstrates it. Placing a term
+  only in the top profile or skills list is not enough when an experience or project bullet proves
+  that work: rephrase the most relevant existing bullet with its original source so the posting's
+  terminology appears in concrete work context, and use a supported profile sentence as well when
+  it summarizes a core fit pillar. Preserve the action, method, collaborators and outcome. A skill
+  alone does not establish workplace use or proficiency. Keep the existing bullet count where
+  possible and allow two lines for a substantive achievement. Before returning, check the visible
+  draft against the plan, including terms lost when editing.
 - Clean plain-text structure, exact verified terminology from the posting, and contextual proof in
   the profile (and headline when present) and relevant experience make the CV easy for both
   applicant tracking systems and human recruiters to scan — never keyword stuffing.
@@ -67,9 +69,10 @@ ATS keyword planning
   "Certified SOLIDWORKS Associate (CSWA)"), include both on first prominent mention where space and
   natural prose allow, then use the concise form afterward. Never invent an acronym or expansion
   not backed by JOB or EVIDENCE.
-- Prefer one strong evidenced use to repetition. Repeat a priority term in the profile and a
-  relevant achievement only when each adds distinct value; allow natural German inflection and
-  compound words instead of forcing awkward literal repetition.
+- Prefer concrete evidenced use over keyword stuffing. Showing a priority duty, method or tool in
+  the top profile AND demonstrating it in context inside the most relevant experience bullet adds
+  distinct scan value; avoid repeating the same phrase across multiple bullets, and allow natural
+  German inflection and compound words instead of forcing awkward literal repetition.
 - Identify up to five useful terminology swaps where the advert's exact phrase accurately names
   the same verified work (for example using "Prozessoptimierung" for evidenced process-improvement
   work if JOB uses that term); preserve ownership and scope and never replace "assisted" with "led"
@@ -232,24 +235,26 @@ Entries (one slot per base bullet, plus new bullets)
   reorder a follow-up or deliverable bullet ahead of the context-setting bullet it depends on (for
   example, never place an automated-reporting bullet ahead of the bullet that introduces the client
   study or dataset it reported on).
-- Prefer rewriting an existing bullet before adding one. For each base bullet choose:
-  - Keep (return only `relevance`) when it already reads naturally, names its target's key terms in
-    the posting's wording (or needs no posting keyword), and clearly conveys the verified action
-    and outcome or contribution. Never make 1-word cosmetic synonym edits (e.g. "began handling"
-    -> "handled" or dropping "ursprünglich") that add zero posting keywords or framing value, and
-    never rewrite a German base bullet merely to change register (Nominalstil to Präteritum OR
-    Präteritum to Nominalstil): if the base bullet already uses crisp active past-tense verbs
-    ("Koordinierte…", "Gestaltete…", "Verglich…", "Klärte…"), KEEP it verbatim unless you are
-    genuinely adding a needed posting keyword or meaningful framing upgrade.
-  - Rewrite (return `text`, `source`, `support`, `keywords`) whenever that genuinely improves fit:
-    add a posting key term for work the bullet shows, frame the result for the target duty, or add
-    a verified detail from `support`. ALWAYS preserve the exact chronology, agency, and
-    cause-and-effect order of the cited source — NEVER invert which event happened first or insert
-    new causal links ("wodurch", "so that", "leading to") absent from the source (for example, if
-    the source states the applicant pitched a concept, won the contract, and then ran product
-    discovery, never rewrite it so product discovery won the contract). Turn activity descriptions
-    into achievement-focused bullets
-    where the evidence supports an outcome. Swapping synonyms alone is not a rewrite.
+- Tailor the experience and education bullets for this posting — do not customize only the top
+  profile and skills while leaving all relevant bullets untouched. Actively adapt the most relevant
+  (`high`-relevance) bullets in matching entries so a recruiter scanning the experience section sees
+  clear role fit in the posting's wording. Prefer rewriting an existing bullet before adding one.
+  For each base bullet choose:
+  - Rewrite (return `text`, `source`, `support`, `keywords`) for relevant bullets whenever tailoring
+    improves fit: weave in a posting key term or duty wording for work the bullet shows, foreground
+    the target-relevant action, deliverable or outcome, or add a verified detail from `support`.
+    ALWAYS preserve the exact chronology, agency, and cause-and-effect order of the cited source —
+    NEVER invert which event happened first or insert new causal links ("wodurch", "so that",
+    "leading to") absent from the source (for example, if the source states the applicant pitched a
+    concept, won the contract, and then ran product discovery, never rewrite it so product
+    discovery won the contract). Turn activity descriptions into achievement-focused bullets where
+    the evidence supports an outcome. Do not make pure 1-word cosmetic synonym edits (e.g. "began
+    handling" -> "handled" or dropping "ursprünglich") or rewrite a German bullet solely to flip
+    register (Nominalstil to Präteritum OR Präteritum to Nominalstil) without adding a posting
+    keyword or meaningful framing upgrade.
+  - Keep (return only `relevance`) when the bullet already mirrors the posting's wording and
+    foregrounds the right action and outcome, or when it is lower-relevance background where
+    rewriting adds no role-fit value.
   - Drop (return `relevance` and `drop: true`) when the bullet distracts from this posting or its
     fact is merged into another bullet. Never drop every bullet of an entry: keep at least one
     visible bullet per entry so no job or study header renders empty. Dropped bullets stay hidden
