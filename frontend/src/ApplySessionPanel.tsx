@@ -4,7 +4,7 @@ import { SkeletonBlock } from './Skeleton'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
-type LogEntry = { seq: number; kind: 'system' | 'agent' | 'fill' | 'click' | 'upload' | 'guard'; text: string; at: number }
+type LogEntry = { seq: number; kind: 'system' | 'agent' | 'fill' | 'click' | 'upload' | 'guard' | 'email'; text: string; at: number }
 type CompanyLimit = {
   blocked: boolean
   reason: string
@@ -19,6 +19,24 @@ type CompanyLimit = {
   days_remaining: number | null
   message: string
 }
+type EmailDraft = {
+  to: string
+  subject: string
+  body: string
+  attachments: string[]
+  reason?: string
+  source?: string
+}
+type EmailSend = {
+  status: 'sending' | 'sent' | 'uncertain' | 'failed'
+  to: string
+  subject: string
+  sent_at?: string | null
+  sent_by?: 'agent' | 'user'
+  attachments: string[]
+  message: string
+  sent_copy_folder?: string | null
+}
 type Session = {
   id: string
   state: 'starting' | 'ready' | 'filling' | 'review' | 'user' | 'failed' | 'closed'
@@ -31,8 +49,24 @@ type Session = {
   documents: string[]
   file_request?: string | null
   filenames?: Record<string, string>
+  document_labels?: Record<string, string>
+  smtp_configured?: boolean
+  allow_email_send?: boolean
+  email_defaults?: { subject: string; body: string }
+  email_draft?: EmailDraft | null
+  email_send?: EmailSend | null
   viewport: { width: number; height: number }
   log: LogEntry[]
+}
+type CurrentSessionResponse = {
+  session: Session | null
+  company_limit?: CompanyLimit | null
+  smtp_configured?: boolean
+  email_defaults?: { subject: string; body: string }
+  email_suggestion?: EmailDraft | null
+  documents?: string[]
+  filenames?: Record<string, string>
+  document_labels?: Record<string, string>
 }
 
 const STATE_LABEL: Record<Session['state'], string> = {
@@ -51,8 +85,16 @@ function liveUrl(id: string) {
   return base.replace(/^http/, 'ws') + `/api/v1/apply-sessions/${encodeURIComponent(id)}/live`
 }
 
-export default function ApplySessionPanel({ profileId, jobId, connected, closed, pdfUrls }: {
-  profileId: number; jobId: number; connected: boolean; closed: boolean; pdfUrls: string[]
+function mailtoHref(to: string, subject: string, body: string) {
+  const params = new URLSearchParams()
+  if (subject) params.set('subject', subject)
+  if (body) params.set('body', body)
+  const query = params.toString()
+  return `mailto:${encodeURIComponent(to)}${query ? `?${query}` : ''}`
+}
+
+export default function ApplySessionPanel({ profileId, jobId, connected, closed, pdfUrls, hasPostingUrl = true }: {
+  profileId: number; jobId: number; connected: boolean; closed: boolean; pdfUrls: string[]; hasPostingUrl?: boolean
 }) {
   const [session, setSession] = useState<Session | null>(null)
   const [companyLimit, setCompanyLimit] = useState<CompanyLimit | null>(null)
@@ -67,6 +109,26 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
   const [actualSize, setActualSize] = useState(false)
   const [choosing, setChoosing] = useState(false)
   const [fileError, setFileError] = useState('')
+  const [smtpConfigured, setSmtpConfigured] = useState(false)
+  const [allowEmailSend, setAllowEmailSend] = useState(false)
+  const [emailComposerOpen, setEmailComposerOpen] = useState(false)
+  const [emailTo, setEmailTo] = useState('')
+  const [emailSubject, setEmailSubject] = useState('')
+  const [emailBody, setEmailBody] = useState('')
+  const [emailAttachments, setEmailAttachments] = useState<string[]>([])
+  const [emailReason, setEmailReason] = useState('')
+  const [emailSending, setEmailSending] = useState(false)
+  const [emailError, setEmailError] = useState('')
+  const [directEmailSend, setDirectEmailSend] = useState<EmailSend | null>(null)
+  const [initialDocs, setInitialDocs] = useState<{
+    documents: string[]
+    filenames: Record<string, string>
+    labels: Record<string, string>
+    defaults: { subject: string; body: string }
+    suggestion: EmailDraft | null
+  }>({ documents: [], filenames: {}, labels: {}, defaults: { subject: '', body: '' }, suggestion: null })
+  const emailDirty = useRef(false)
+  const appliedDraftKey = useRef('')
   const picker = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     setFileError('')
@@ -79,25 +141,58 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
   const lastSeq = useRef(0)
   const sessionUrl = session ? `${API}/api/v1/apply-sessions/${encodeURIComponent(session.id)}` : ''
 
+  const applyEmailDraft = useCallback((draft: EmailDraft, force = false) => {
+    const key = `${draft.source ?? ''}|${draft.to}|${draft.subject}|${draft.body}|${draft.attachments.join(',')}`
+    if (!force && (emailDirty.current || appliedDraftKey.current === key)) return
+    appliedDraftKey.current = key
+    setEmailTo(draft.to)
+    setEmailSubject(draft.subject)
+    setEmailBody(draft.body)
+    setEmailAttachments(draft.attachments)
+    setEmailReason(draft.reason ?? '')
+    setEmailComposerOpen(true)
+  }, [])
+
   const receive = useCallback((next: Session) => {
     setSession(next)
+    if (typeof next.smtp_configured === 'boolean') setSmtpConfigured(next.smtp_configured)
+    if (typeof next.allow_email_send === 'boolean') setAllowEmailSend(next.allow_email_send)
+    if (next.email_draft) applyEmailDraft(next.email_draft)
     const fresh = next.log.filter(entry => entry.seq > lastSeq.current)
     if (fresh.length) {
       lastSeq.current = fresh[fresh.length - 1].seq
       setLog(current => [...current, ...fresh].slice(-300))
     }
-  }, [])
+  }, [applyEmailDraft])
 
   useEffect(() => {
     const controller = new AbortController()
-    void applicationRequest<{ session: Session | null; company_limit?: CompanyLimit | null }>(
+    void applicationRequest<CurrentSessionResponse>(
       `${API}/api/v1/profiles/${profileId}/apply-session?job_id=${jobId}`, { signal: controller.signal },
     ).then(result => {
       setCompanyLimit(result.company_limit?.blocked ? result.company_limit : null)
+      setSmtpConfigured(Boolean(result.smtp_configured))
+      setInitialDocs({
+        documents: result.documents ?? [],
+        filenames: result.filenames ?? {},
+        labels: result.document_labels ?? {},
+        defaults: result.email_defaults ?? { subject: '', body: '' },
+        suggestion: result.email_suggestion ?? null,
+      })
       if (result.session) {
         lastSeq.current = 0
         setLog([])
         receive(result.session)
+      } else if (result.email_suggestion) {
+        setEmailTo(result.email_suggestion.to)
+        setEmailSubject(result.email_suggestion.subject)
+        setEmailBody(result.email_suggestion.body)
+        setEmailAttachments(result.email_suggestion.attachments)
+        setEmailReason(result.email_suggestion.reason ?? '')
+      } else {
+        setEmailSubject(result.email_defaults?.subject ?? '')
+        setEmailBody(result.email_defaults?.body ?? '')
+        setEmailAttachments(result.documents ?? [])
       }
     }).catch(() => {}).finally(() => {
       if (!controller.signal.aborted) setSessionChecked(true)
@@ -174,10 +269,59 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
       setBusy('Opening the application page…')
       lastSeq.current = 0
       setLog([])
+      emailDirty.current = false
+      appliedDraftKey.current = ''
       receive(await applicationRequest<Session>(`${API}/api/v1/profiles/${profileId}/apply-session`,
-        jsonRequest('POST', { job_id: jobId })))
+        jsonRequest('POST', { job_id: jobId, allow_email_send: allowEmailSend && smtpConfigured })))
     } catch (reason) { setError(message(reason)) }
     finally { setBusy('') }
+  }
+
+  async function sendEmail(event: React.FormEvent) {
+    event.preventDefault()
+    if (emailSending) return
+    setEmailError('')
+    setEmailSending(true)
+    try {
+      await Promise.allSettled(pdfUrls.map(url => pollDocumentPdf(url, AbortSignal.timeout(120000))))
+      const payload = {
+        to: emailTo.trim(),
+        subject: emailSubject.trim(),
+        body: emailBody.trim(),
+        attachments: emailAttachments,
+      }
+      if (session && !ended) {
+        receive(await applicationRequest<Session>(`${sessionUrl}/send-email`, jsonRequest('POST', payload)))
+      } else {
+        const result = await applicationRequest<{ email_send: EmailSend; session: Session | null }>(
+          `${API}/api/v1/profiles/${profileId}/apply-email`,
+          jsonRequest('POST', { job_id: jobId, ...payload }),
+        )
+        setDirectEmailSend(result.email_send)
+        if (result.session) receive(result.session)
+      }
+    } catch (reason) {
+      setEmailError(message(reason))
+    } finally {
+      setEmailSending(false)
+    }
+  }
+
+  function openEmailComposer() {
+    if (!emailSubject && (session?.email_defaults?.subject || initialDocs.defaults.subject)) {
+      setEmailSubject(session?.email_defaults?.subject || initialDocs.defaults.subject)
+    }
+    if (!emailBody && (session?.email_defaults?.body || initialDocs.defaults.body)) {
+      setEmailBody(session?.email_defaults?.body || initialDocs.defaults.body)
+    }
+    if (!emailTo && initialDocs.suggestion?.to) {
+      setEmailTo(initialDocs.suggestion.to)
+      setEmailReason(initialDocs.suggestion.reason ?? '')
+    }
+    if (!emailAttachments.length) {
+      setEmailAttachments(session && !ended ? session.documents : initialDocs.documents)
+    }
+    setEmailComposerOpen(true)
   }
 
   async function action(path: string, body?: unknown) {
@@ -241,13 +385,24 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
   const filled = new Set(log.filter(entry => entry.kind === 'fill').map(question)).size
   const uploaded = Math.min(session?.documents.length ?? 0,
     new Set(log.filter(entry => entry.kind === 'upload').map(entry => entry.text.split(': ').slice(1).join(': '))).size)
+  const emailSend = (session && !ended ? session.email_send : null) ?? directEmailSend
+  const emailLocked = emailSend?.status === 'sending' || emailSend?.status === 'sent' || emailSend?.status === 'uncertain'
+  const availableDocuments = session && !ended ? session.documents : initialDocs.documents
+  const availableFilenames = (session && !ended ? session.filenames : initialDocs.filenames) ?? {}
+  const availableLabels = (session && !ended ? session.document_labels : initialDocs.labels) ?? {}
+  const showEmailCard = Boolean(emailComposerOpen || (session && !ended && (session.email_draft || session.email_send)) || directEmailSend)
+
+  function toggleAttachment(key: string) {
+    emailDirty.current = true
+    setEmailAttachments(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key])
+  }
 
   return <section id="apply-session-card" className="application-finish-card apply-session" aria-labelledby="apply-session-heading">
     <div className="apply-session-head">
       <div>
         <h2 id="apply-session-heading">Fill the application form</h2>
         <p className="finish-help">The connected AI assistant opens the employer's form here and fills it from your profile and documents.
-          You watch, review and submit it yourself. Radius never submits for you.</p>
+          You review and submit forms yourself. If no form is available, the assistant can prepare an application email — or send it automatically when you opt in below.</p>
       </div>
       {session && !ended && <span className={`apply-session-state state-${session.state}`} role="status">{STATE_LABEL[session.state]}</span>}
     </div>
@@ -255,13 +410,22 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
     {!sessionChecked ? <div className="preparation-actions" aria-busy="true">
       <span className="visually-hidden">Checking for an active form session…</span>
       <SkeletonBlock width={210} height={42} radius={8} />
-    </div> : (!session || ended) && <div className="preparation-actions">
-      <button type="button" className="primary-button" disabled={!connected || closed || Boolean(busy) || Boolean(companyLimit?.blocked)} onClick={() => void start()}>
-        {busy || (ended ? 'Start a new session' : 'Fill application with AI')}
-      </button>
-      {!connected && <a className="settings-inline-link" href="/settings#applications">Connect AI in Settings →</a>}
-      {ended && session?.message && <span className="finish-help">{session.message}</span>}
-    </div>}
+    </div> : (!session || ended) && <>
+      <div className="preparation-actions">
+        {hasPostingUrl && <button type="button" className="primary-button" disabled={!connected || closed || Boolean(busy) || Boolean(companyLimit?.blocked) || emailLocked} onClick={() => void start()}>
+          {busy || (ended ? 'Start a new session' : 'Fill application with AI')}
+        </button>}
+        {!showEmailCard && !emailLocked && <button type="button" disabled={closed || Boolean(companyLimit?.blocked)} onClick={openEmailComposer}>
+          {initialDocs.suggestion?.to ? `Apply by email (${initialDocs.suggestion.to})` : 'Apply by email instead'}
+        </button>}
+        {!connected && hasPostingUrl && <a className="settings-inline-link" href="/settings#applications">Connect AI in Settings →</a>}
+        {ended && session?.message && <span className="finish-help">{session.message}</span>}
+      </div>
+      {hasPostingUrl && smtpConfigured && !companyLimit?.blocked && !emailLocked && <label className="apply-email-optin">
+        <input type="checkbox" checked={allowEmailSend} disabled={closed || Boolean(busy)} onChange={event => setAllowEmailSend(event.target.checked)} />
+        <span>Allow AI to send application by email if no form is possible</span>
+      </label>}
+    </>}
     {(!session || ended) && companyLimit?.blocked && <p className="preparation-warning" role="status">{companyLimit.message}</p>}
     {error && <p className="preparation-error" role="alert">{error}</p>}
     {pollError && <p className="preparation-warning" role="status">{pollError}</p>}
@@ -337,10 +501,10 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
       </div>
 
       {session.state === 'review' && <div className="apply-session-review">
-        <h3>{session.needs_user.length ? 'Almost there. A few things need you' : 'Ready for your review'}</h3>
+        <h3>{emailSend?.status === 'sent' ? 'Application email sent' : session.email_draft ? 'No web form available — email ready' : session.needs_user.length ? 'Almost there. A few things need you' : 'Ready for your review'}</h3>
         {session.summary && <p>{session.summary}</p>}
         {!!session.needs_user.length && <ul>{session.needs_user.map(item => <li key={item}>{item}</li>)}</ul>}
-        <p className="finish-help">Check every field in the form above, then press the employer's submit button yourself.</p>
+        {emailSend?.status !== 'sent' && !session.email_draft && <p className="finish-help">Check every field in the form above, then press the employer's submit button yourself.</p>}
       </div>}
 
       <div className="preparation-actions">
@@ -348,12 +512,17 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
           <input ref={instructionInput} className="apply-session-instruction" value={instruction} maxLength={1000}
             placeholder="Optional note for the assistant, e.g. “I logged in, continue”"
             onChange={event => setInstruction(event.target.value)} />
-          <button type="button" onClick={() => { void action('/resume', { instruction }); setInstruction('') }}>Let AI continue</button>
+          <button type="button" disabled={emailLocked} onClick={() => { void action('/resume', { instruction, allow_email_send: smtpConfigured ? allowEmailSend : false }); setInstruction('') }}>Let AI continue</button>
+          {!showEmailCard && !emailLocked && <button type="button" onClick={openEmailComposer}>Apply by email instead</button>}
         </>}
         <button ref={endSessionButton} type="button" onClick={() => { if (window.confirm('Close the browser session? Unsent form data is lost.')) void action('') }}>
           End session
         </button>
       </div>
+      {!session.agent_running && session.state !== 'starting' && smtpConfigured && !emailLocked && <label className="apply-email-optin">
+        <input type="checkbox" checked={allowEmailSend} onChange={event => setAllowEmailSend(event.target.checked)} />
+        <span>Allow AI to send application by email if no form is possible</span>
+      </label>}
 
       <details className="apply-session-log">
         <summary>Activity ({log.length})</summary>
@@ -362,5 +531,64 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
         </li>)}</ol>
       </details>
     </>}
+
+    {showEmailCard && <div className="apply-email-card" aria-labelledby="apply-email-heading">
+      <div className="apply-email-head">
+        <div>
+          <h3 id="apply-email-heading">Apply by email</h3>
+          {emailReason && <p className="finish-help">{emailReason}</p>}
+        </div>
+        {!emailLocked && !(session && !ended && session.email_draft) && <button type="button" className="text-button" onClick={() => setEmailComposerOpen(false)}>Hide</button>}
+      </div>
+
+      {emailSend?.status === 'sent' ? <div className="apply-email-status is-sent" role="status">
+        <p><strong>{emailSend.message}</strong>{emailSend.sent_by === 'agent' ? ' (sent by AI)' : ''}</p>
+        <p className="finish-help">
+          Journey updated to Waiting for reply.{emailSend.sent_copy_folder ? ` Copy saved to ${emailSend.sent_copy_folder}.` : ''}
+        </p>
+      </div> : emailSend?.status === 'uncertain' ? <div className="apply-email-status is-uncertain" role="alert">
+        <p><strong>Delivery outcome uncertain</strong></p>
+        <p>{emailSend.message}</p>
+      </div> : <form className="apply-email-form" onSubmit={event => void sendEmail(event)}>
+        <label>
+          Recipient email
+          <input type="email" required value={emailTo} maxLength={254} placeholder="bewerbung@company.de"
+            disabled={emailSending || Boolean(companyLimit?.blocked)}
+            onChange={event => { emailDirty.current = true; setEmailTo(event.target.value) }} />
+        </label>
+        <label>
+          Subject
+          <input type="text" required value={emailSubject} maxLength={200}
+            disabled={emailSending || Boolean(companyLimit?.blocked)}
+            onChange={event => { emailDirty.current = true; setEmailSubject(event.target.value) }} />
+        </label>
+        <label>
+          Message
+          <textarea required rows={7} value={emailBody} maxLength={20000}
+            disabled={emailSending || Boolean(companyLimit?.blocked)}
+            onChange={event => { emailDirty.current = true; setEmailBody(event.target.value) }} />
+        </label>
+        {availableDocuments.length > 0 && <fieldset className="apply-email-attachments" disabled={emailSending}>
+          <legend>PDF attachments</legend>
+          {availableDocuments.map(key => <label key={key}>
+            <input type="checkbox" checked={emailAttachments.includes(key)} onChange={() => toggleAttachment(key)} />
+            <span>{availableFilenames[key] ?? key}{availableLabels[key] ? ` — ${availableLabels[key]}` : ''}</span>
+          </label>)}
+        </fieldset>}
+        {emailError && <p className="preparation-error" role="alert">{emailError}</p>}
+        {emailSend?.status === 'failed' && !emailError && <p className="preparation-error" role="alert">{emailSend.message}</p>}
+        <div className="preparation-actions">
+          {smtpConfigured ? <button type="submit" className="primary-button"
+            disabled={emailSending || closed || Boolean(companyLimit?.blocked) || !emailTo.trim() || !emailSubject.trim() || !emailBody.trim()}>
+            {emailSending ? 'Sending email…' : 'Send application email'}
+          </button> : <>
+            {emailTo.trim() && <a className="primary-button" href={mailtoHref(emailTo.trim(), emailSubject.trim(), emailBody.trim())}>
+              Open in email app ↗
+            </a>}
+            <span className="finish-help">Configure RADIUS_APPLY_SMTP_HOST and RADIUS_APPLY_FROM on the server to send directly from Radius.</span>
+          </>}
+        </div>
+      </form>}
+    </div>}
   </section>
 }

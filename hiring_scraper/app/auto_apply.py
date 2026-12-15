@@ -2218,18 +2218,14 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
     return subject, text_body
 
 
-def build_application_email(*, from_address: str, to_address: str, job_title: str, language: str,
-                            letter_body: dict | None, applicant_name: str,
-                            files: dict[str, tuple[str, bytes]], message_id: str,
-                            sent_at: datetime | None = None,
-                            job_description: str = '') -> EmailMessage:
+def build_custom_application_email(*, from_address: str, to_address: str, subject: str,
+                                   text_body: str, applicant_name: str,
+                                   files: dict[str, tuple[str, bytes]], message_id: str,
+                                   sent_at: datetime | None = None) -> EmailMessage:
     clean_from, clean_to, clean_id = _header(from_address), _header(to_address), _header(message_id)
-    if not clean_from or not clean_to or not clean_id:
-        raise ValueError('From, To and Message-ID must be set.')
-    subject, text_body = compose_application_email_content(
-        job_title=job_title, language=language, letter_body=letter_body,
-        applicant_name=applicant_name, job_description=job_description,
-    )
+    clean_subject = _header(subject, 200)
+    if not clean_from or not clean_to or not clean_id or not clean_subject:
+        raise ValueError('From, To, Subject and Message-ID must be set.')
     msg_date = sent_at or utcnow()
     if msg_date.tzinfo is None:
         msg_date = msg_date.replace(tzinfo=timezone.utc)
@@ -2238,10 +2234,11 @@ def build_application_email(*, from_address: str, to_address: str, job_title: st
     msg['From'] = formataddr((clean_name, clean_from)) if clean_name else clean_from
     msg['Reply-To'] = clean_from
     msg['To'] = clean_to
-    msg['Subject'] = subject
+    msg['Subject'] = clean_subject
     msg['Date'] = format_datetime(msg_date)
     msg['Message-ID'] = clean_id
-    msg.set_content(text_body, charset='utf-8')
+    body_text = text_body if text_body.endswith('\n') else f'{text_body}\n'
+    msg.set_content(body_text, charset='utf-8')
     used_names: set[str] = set()
     ordered_keys = [k for k in ('cv', 'cover_letter') if k in files] + [
         k for k in files if k not in ('cv', 'cover_letter')
@@ -2260,6 +2257,22 @@ def build_application_email(*, from_address: str, to_address: str, job_title: st
         used_names.add(clean_filename.casefold())
         msg.add_attachment(pdf, maintype='application', subtype='pdf', filename=clean_filename)
     return msg
+
+
+def build_application_email(*, from_address: str, to_address: str, job_title: str, language: str,
+                            letter_body: dict | None, applicant_name: str,
+                            files: dict[str, tuple[str, bytes]], message_id: str,
+                            sent_at: datetime | None = None,
+                            job_description: str = '') -> EmailMessage:
+    subject, text_body = compose_application_email_content(
+        job_title=job_title, language=language, letter_body=letter_body,
+        applicant_name=applicant_name, job_description=job_description,
+    )
+    return build_custom_application_email(
+        from_address=from_address, to_address=to_address, subject=subject,
+        text_body=text_body, applicant_name=applicant_name, files=files,
+        message_id=message_id, sent_at=sent_at,
+    )
 
 
 MAX_EMAIL_EXTRA_ATTACHMENT_BYTES = 18 * 1024 * 1024
@@ -2715,6 +2728,194 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         mark_job_applied_on_sent(session, profile_id, job_id, now)
     _save_sent_email_copy(factory, ledger_id, raw_message, sent_at=now, imap_connect=imap_connect)
     return 'sent'
+
+
+class InteractiveEmailError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _save_sent_copy_best_effort(raw_message: bytes, *, sent_at: datetime,
+                                imap_connect=None) -> tuple[str | None, str | None]:
+    from hiring_scraper.auto_apply_inbox import ImapPollError, append_sent_email, sent_imap_config
+
+    cfg = sent_imap_config()
+    if cfg is None:
+        return None, None
+    try:
+        return append_sent_email(cfg, raw_message, sent_at=sent_at, connect=imap_connect), None
+    except ImapPollError as error:
+        return None, f'imap:{error.category}'
+    except Exception:
+        return None, 'imap:other'
+
+
+def send_interactive_application_email(
+    *,
+    profile_id: int,
+    job_id: int,
+    to_address: str,
+    subject: str,
+    body: str,
+    files: dict[str, tuple[str, bytes]],
+    session_factory=None,
+    smtp_connect=None,
+    imap_connect=None,
+    strict_employer_address: bool = False,
+) -> dict[str, Any]:
+    factory = session_factory or SessionLocal
+    connect = smtp_connect or _smtp_connect
+    cfg = smtp_config()
+    if cfg is None:
+        raise InteractiveEmailError(
+            422, 'SMTP is not configured on the server. Set RADIUS_APPLY_SMTP_HOST and RADIUS_APPLY_FROM first.'
+        )
+    clean_to = _employer_address(to_address) if strict_employer_address else clean_address(to_address)
+    if not clean_to:
+        raise InteractiveEmailError(
+            422,
+            'This email address is not a valid employer application address.'
+            if strict_employer_address else 'Enter a valid recipient email address.',
+        )
+    clean_subject = _header(subject, 200)
+    clean_body = str(body or '').strip()
+    if not clean_subject:
+        raise InteractiveEmailError(422, 'Enter an email subject before sending.')
+    if not clean_body:
+        raise InteractiveEmailError(422, 'Enter an email message before sending.')
+    if len(clean_body) > 20_000:
+        raise InteractiveEmailError(422, 'Email message is too long (maximum 20,000 characters).')
+
+    total_attachment_bytes = sum(len(blob) for _, blob in files.values())
+    if total_attachment_bytes > MAX_EMAIL_EXTRA_ATTACHMENT_BYTES + 10 * 1024 * 1024:
+        raise InteractiveEmailError(422, 'Selected PDF attachments exceed the 28 MB email limit.')
+
+    now = utcnow()
+    with factory() as session:
+        profile = session.get(UserProfile, profile_id)
+        if profile is None:
+            raise InteractiveEmailError(404, 'Profile not found.')
+        job = _load_job(session, job_id)
+        if job is None:
+            raise InteractiveEmailError(404, 'Job not found.')
+        own = own_addresses(session)
+        if clean_to.casefold() in own:
+            raise InteractiveEmailError(422, 'Recipient address cannot be one of your own email addresses.')
+        if strict_employer_address:
+            if _EMAIL_FORBIDDEN_RE.search(job.description or ''):
+                raise InteractiveEmailError(409, 'This posting states that applications by email are not accepted.')
+            if blocker := _email_posting_blocker(job):
+                raise InteractiveEmailError(422, blocker)
+        limit = company_application_limit(session, profile_id, job, now=now)
+        if limit is not None:
+            raise InteractiveEmailError(409, limit['message'])
+        applicant_name = _applicant_name(profile)
+        message_id = make_msgid(domain=cfg.from_address.rsplit('@', 1)[-1])
+        message = build_custom_application_email(
+            from_address=cfg.from_address,
+            to_address=clean_to,
+            subject=clean_subject,
+            text_body=clean_body,
+            applicant_name=applicant_name,
+            files=files,
+            message_id=message_id,
+            sent_at=now,
+        )
+        raw_message = message.as_bytes(policy=email_policy.SMTP)
+        attached_names = [filename for filename, _ in files.values()]
+        session.rollback()
+
+    server = None
+    claim_token: str | None = None
+    data_started = False
+    try:
+        server = connect(cfg)
+        _smtp_envelope(server, cfg.from_address, clean_to)
+        with factory.begin() as session:
+            session.execute(text('SET LOCAL synchronous_commit = on'))
+            acquire_authorise_lock(session)
+            job = _load_job(session, job_id)
+            if job is None:
+                raise InteractiveEmailError(404, 'Job not found.')
+            now = utcnow()
+            limit = company_application_limit(session, profile_id, job, now=now)
+            if limit is not None:
+                raise InteractiveEmailError(409, limit['message'])
+            claim_token = str(uuid.uuid4())
+            session.add_all(
+                AutoApplySendReceipt(
+                    job_id=vacancy_job_id,
+                    claim_token=claim_token,
+                    auto_application_id=None,
+                    created_at=now,
+                )
+                for vacancy_job_id in sorted(vacancy_scope(session, job)[1])
+            )
+        data_started = True
+        code, response = server.data(raw_message)
+        if code != 250:
+            raise smtplib.SMTPDataError(code, response)
+    except Exception as error:
+        if not data_started:
+            if server is not None:
+                _smtp_rset(server)
+            if claim_token:
+                try:
+                    with factory.begin() as session:
+                        acquire_authorise_lock(session)
+                        session.execute(
+                            delete(AutoApplySendReceipt).where(AutoApplySendReceipt.claim_token == claim_token)
+                        )
+                except Exception:
+                    LOG.warning('Could not release pre-DATA receipt for job=%s', job_id)
+            if isinstance(error, InteractiveEmailError):
+                raise
+            if isinstance(error, IntegrityError):
+                raise InteractiveEmailError(409, 'An application has already been sent for this vacancy.') from None
+            reason = format_smtp_error(error)
+            raise InteractiveEmailError(502, f'Could not send email ({reason}). Nothing was sent; you can try again.') from None
+        reason = format_smtp_error(error)
+        LOG.warning('Interactive email send failed after DATA started for job=%s: %s', job_id, reason)
+        return {
+            'status': 'uncertain',
+            'to': clean_to,
+            'subject': clean_subject,
+            'message_id': message_id,
+            'sent_at': None,
+            'attachments': attached_names,
+            'message': f'{reason}; check your Sent mailbox before deciding whether to retry.',
+            'sent_copy_folder': None,
+            'sent_copy_error': None,
+        }
+    finally:
+        _smtp_close(server)
+
+    sent_at = utcnow()
+    with factory.begin() as session:
+        acquire_authorise_lock(session)
+        job = session.get(Job, job_id)
+        if job is not None:
+            _upsert_job_application(
+                session, profile_id, _canonical_job_id(session, profile_id, job), 'waiting_for_reply', sent_at
+            )
+            record_momentum_once_returning_id(session, profile_id, job, 'applied', occurred_at=sent_at)
+
+    saved_folder, copy_error = _save_sent_copy_best_effort(raw_message, sent_at=sent_at, imap_connect=imap_connect)
+    if copy_error is not None:
+        LOG.warning('Could not save interactive sent email copy for job=%s (%s)', job_id, copy_error)
+    return {
+        'status': 'sent',
+        'to': clean_to,
+        'subject': clean_subject,
+        'message_id': message_id,
+        'sent_at': sent_at.isoformat(),
+        'attachments': attached_names,
+        'message': f'Application email sent to {clean_to}.',
+        'sent_copy_folder': saved_folder,
+        'sent_copy_error': copy_error,
+    }
 
 
 def build_form_ready_notification_email(*, from_address: str, to_address: str, items: list[dict[str, Any]],
@@ -4025,6 +4226,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
             if (job is not None and 'email' in (settings.channels or ()) and smtp_config() is not None
                     and not _email_posting_blocker(job)):
                 browser_texts = [
+                    *( [str(result['fallback_email'])] if result.get('fallback_email') else [] ),
                     form_reason,
                     *(str(item) for item in (result.get('page_emails') or ())),
                     *(str(a.get('text') or '') for a in (audit or {}).get('actions', ()) if a.get('kind') == 'agent'),

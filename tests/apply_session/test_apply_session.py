@@ -108,9 +108,169 @@ class McpBridge(unittest.TestCase):
         replies = [json.loads(line) for line in process.stdout.splitlines()]
         self.assertEqual({tool['name'] for tool in replies[1]['result']['tools']},
                          {tool['name'] for tool in apply_mcp.TOOLS})
+        self.assertIn('prepare_email', {tool['name'] for tool in apply_mcp.TOOLS})
+        self.assertNotIn('send_email', {tool['name'] for tool in apply_mcp.TOOLS})
         self.assertNotIn('submit', {tool['name'] for tool in apply_mcp.TOOLS})
         echoed = json.loads(replies[2]['result']['content'][0]['text'])['echo']
         self.assertEqual(echoed, {'tool': 'fill', 'args': {'ref': 'f0e1', 'value': 'x'}})
+
+    def test_mcp_flags_control_send_email_and_autonomous_tools(self):
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        path = f'/tmp/radius-mcp-flags-{os.getpid()}.sock'
+        server.bind(path)
+        server.listen(2)
+        self.addCleanup(os.unlink, path)
+        self.addCleanup(server.close)
+
+        def accept_two():
+            for _ in range(2):
+                conn, _ = server.accept()
+                conn.close()
+
+        threading.Thread(target=accept_two, daemon=True).start()
+        msgs = [
+            {'jsonrpc': '2.0', 'id': 0, 'method': 'initialize', 'params': {'protocolVersion': '2025-06-18'}},
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
+        ]
+        raw_input = ''.join(json.dumps(m) + '\n' for m in msgs)
+
+        p_email = subprocess.run(
+            [sys.executable, '-m', 'hiring_scraper.app.apply_mcp', path, '--allow-email-send'],
+            timeout=20, input=raw_input, capture_output=True, text=True,
+        )
+        email_tools = {t['name'] for t in [json.loads(l) for l in p_email.stdout.splitlines()][1]['result']['tools']}
+        self.assertIn('send_email', email_tools)
+        self.assertIn('prepare_email', email_tools)
+
+        p_auto = subprocess.run(
+            [sys.executable, '-m', 'hiring_scraper.app.apply_mcp', path, '--autonomous'],
+            timeout=20, input=raw_input, capture_output=True, text=True,
+        )
+        auto_tools_list = [json.loads(l) for l in p_auto.stdout.splitlines()][1]['result']['tools']
+        auto_tools = {t['name']: t for t in auto_tools_list}
+        self.assertNotIn('prepare_email', auto_tools)
+        self.assertNotIn('send_email', auto_tools)
+        self.assertIn('fallback_email', auto_tools['finish']['inputSchema']['properties'])
+
+
+class AgentEmailFallback(unittest.TestCase):
+    def _make_session(self, **kwargs):
+        defaults = dict(
+            profile_id=-3,
+            job_id=-3,
+            url='https://floth.example/jobs/projektmanager',
+            title='Projektmanager/in',
+            context={'job': {'title': 'Projektmanager/in', 'description': 'Bewerbung per E-Mail an karriere@floth-real-estate.de'}},
+            files={'cv': ('Lebenslauf.pdf', b'%PDF-1.4\n%%EOF\n'), 'cover_letter': ('Anschreiben.pdf', b'%PDF-1.4\n%%EOF\n')},
+            autostart=False,
+            smtp_configured=True,
+            email_defaults={'subject': 'Bewerbung als Projektmanager/in', 'body': 'Sehr geehrte Damen und Herren,\n\nanbei meine Unterlagen.'},
+            own_emails=frozenset({'applicant@personal.de'}),
+        )
+        defaults.update(kwargs)
+        session = apply_session.ApplySession(**defaults)
+        self.addCleanup(lambda: __import__('shutil').rmtree(session._folder, ignore_errors=True))
+        session._agent_active = True
+        return session
+
+    def _run_tool(self, session, name, args):
+        import asyncio
+        return asyncio.run(session._tool(name, args))
+
+    def test_prepare_email_sets_draft_without_sending(self):
+        sender = mock.Mock()
+        session = self._make_session(allow_email_send=False, email_sender=sender)
+        result = self._run_tool(session, 'prepare_email', {'to': 'karriere@floth-real-estate.de', 'reason': 'No form on site.'})
+        self.assertIn('review and send', result)
+        sender.assert_not_called()
+        snap = session.snapshot()
+        self.assertEqual(snap['email_draft']['to'], 'karriere@floth-real-estate.de')
+        self.assertEqual(snap['email_draft']['subject'], 'Bewerbung als Projektmanager/in')
+        self.assertEqual(snap['email_draft']['attachments'], ['cv', 'cover_letter'])
+        self.assertIsNone(snap['email_send'])
+
+    def test_send_email_refused_without_opt_in(self):
+        sender = mock.Mock()
+        session = self._make_session(allow_email_send=False, email_sender=sender)
+        with self.assertRaises(apply_session.ToolRefused):
+            self._run_tool(session, 'send_email', {'to': 'karriere@floth-real-estate.de'})
+        sender.assert_not_called()
+        self.assertNotIn('--allow-email-send', session.agent_mcp_command())
+        self.assertIn('prepare_email', session.agent_prompt(''))
+        self.assertNotIn('call `send_email', session.agent_prompt(''))
+
+    def test_send_email_with_opt_in_sends_once_and_blocks_replay(self):
+        calls = []
+
+        def fake_sender(to, subject, body, attachments, *, strict=False):
+            calls.append((to, subject, body, attachments, strict))
+            return {
+                'status': 'sent', 'to': to, 'subject': subject,
+                'sent_at': '2026-12-15T08:00:00+00:00', 'message': f'Application email sent to {to}.',
+                'sent_copy_folder': 'Gesendet',
+            }
+
+        session = self._make_session(allow_email_send=True, email_sender=fake_sender)
+        self.assertIn('--allow-email-send', session.agent_mcp_command())
+        self.assertIn('call `send_email', session.agent_prompt(''))
+
+        res = self._run_tool(session, 'send_email', {'to': 'karriere@floth-real-estate.de', 'reason': 'Email only.'})
+        self.assertIn('sent', res.lower())
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][4])
+        self.assertEqual(session.snapshot()['email_send']['status'], 'sent')
+        self.assertEqual(session.snapshot()['email_send']['sent_by'], 'agent')
+
+        with self.assertRaises(apply_session.ToolRefused):
+            self._run_tool(session, 'send_email', {'to': 'karriere@floth-real-estate.de'})
+        self.assertEqual(len(calls), 1)
+
+    def test_send_email_rejects_privacy_own_and_missing_cv(self):
+        sender = mock.Mock()
+        session = self._make_session(allow_email_send=True, email_sender=sender)
+        for bad_args in (
+            {'to': 'datenschutz@floth-real-estate.de'},
+            {'to': 'applicant@personal.de'},
+            {'to': 'karriere@floth-real-estate.de', 'attachments': ['cover_letter']},
+        ):
+            with self.assertRaises(apply_session.ToolRefused):
+                self._run_tool(session, 'send_email', bad_args)
+        sender.assert_not_called()
+
+    def test_send_email_preserves_draft_on_pre_data_error_and_locks_on_uncertain(self):
+        from hiring_scraper.app import auto_apply
+
+        def fail_pre_data(*_a, **_k):
+            raise auto_apply.InteractiveEmailError(502, 'SMTP connection timed out.')
+
+        session = self._make_session(allow_email_send=True, email_sender=fail_pre_data)
+        with self.assertRaises(apply_session.ToolRefused):
+            self._run_tool(session, 'send_email', {'to': 'karriere@floth-real-estate.de'})
+        self.assertEqual(session.snapshot()['email_draft']['to'], 'karriere@floth-real-estate.de')
+        self.assertEqual(session.snapshot()['email_send']['status'], 'failed')
+
+        def uncertain_sender(to, subject, *_a, **_k):
+            return {'status': 'uncertain', 'to': to, 'subject': subject, 'sent_at': None,
+                    'message': 'Connection dropped during DATA; check Sent mail.', 'sent_copy_folder': None}
+
+        session.email_sender = uncertain_sender
+        res = self._run_tool(session, 'send_email', {'to': 'karriere@floth-real-estate.de'})
+        self.assertIn('uncertain', res.lower())
+        self.assertEqual(session.snapshot()['email_send']['status'], 'uncertain')
+        with self.assertRaises(apply_session.ToolRefused):
+            self._run_tool(session, 'send_email', {'to': 'karriere@floth-real-estate.de'})
+
+    def test_finish_auto_detects_email_draft_when_agent_only_lists_it_in_needs_user(self):
+        session = self._make_session(allow_email_send=False)
+        session._observe = mock.AsyncMock(return_value={'frames': [], 'text': ''})
+        self._run_tool(session, 'finish', {
+            'summary': 'No online form found on Floth Real Estate.',
+            'needs_user': ['Send your application to bewerbung@floth-real-estate.de.'],
+        })
+        draft = session.snapshot()['email_draft']
+        self.assertIsNotNone(draft)
+        self.assertEqual(draft['to'], 'bewerbung@floth-real-estate.de')
+        self.assertEqual(draft['source'], 'detected')
 
 
 @unittest.skipUnless(os.environ.get('RADIUS_APPLY_BROWSER_TESTS') == '1', 'set RADIUS_APPLY_BROWSER_TESTS=1')

@@ -71,6 +71,17 @@ any time. **Let Codex continue** resumes from the current page, for example afte
 you sign in, with an optional note. You press the employer's submit button
 yourself. Radius refuses final-submit clicks during assisted filling.
 
+If the employer does not provide a working web application form and accepts
+applications by email, Codex prepares an application email draft (recipient,
+subject, cover message and verified PDFs) right below the live view so you can
+review and send it through Radius's configured SMTP mailbox (`RADIUS_APPLY_SMTP_*`
+and `RADIUS_APPLY_FROM`). You can also open **Apply by email instead** directly,
+or tick **Allow AI to send application by email if no form is possible** before
+starting or resuming a session to let the assistant send the fallback email once
+automatically. Every email send enforces the 15-day company limit, writes durable
+send receipts before SMTP `DATA`, saves a Sent copy when IMAP is configured, and
+moves the job in Journey to `waiting_for_reply`.
+
 Sessions run in the API process, at most two at a time. A session closes after
 20 minutes without a viewer. The browser reaches only public hosts. Each session
 starts without saved cookies, so an employer login lasts only for that session.

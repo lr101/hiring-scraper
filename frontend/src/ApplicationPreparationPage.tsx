@@ -393,10 +393,11 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       </div>
     </section>}
 
-    {postingUrl && <ApplySessionPanel profileId={profile.id!} jobId={job.id} connected={connected} closed={closed}
+    <ApplySessionPanel profileId={profile.id!} jobId={job.id} connected={connected} closed={closed}
+      hasPostingUrl={Boolean(postingUrl)}
       pdfUrls={[cv, letter].flatMap((draft, index) => draft.draft ? [
         `${documentsUrl}/${KINDS[index]}/pdf${query}&version=${draft.draft.saved.version}&revision=${draft.draft.saved.revision}`,
-      ] : [])} />}
+      ] : [])} />
   </div>
 }
 
