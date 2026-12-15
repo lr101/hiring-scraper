@@ -107,6 +107,23 @@ class ProductionPreparationTests(unittest.TestCase):
         self.page.reload()
         expect(self.page.get_by_role('navigation', name='Profile setup').get_by_role('button', name='Application details', exact=False)).to_have_attribute('aria-current', 'step')
         expect(self.page.get_by_label('First name', exact=True)).to_have_value('Alex', timeout=60000)
+    def test_journey_search_filters_roles_and_keeps_the_query_in_the_url(self):
+        saved = self.context.request.put(self.origin + '/api/v1/profiles/1/applications/1574', data={'status': 'open'})
+        self.assertTrue(saved.ok, saved.text())
+        self.page.goto(self.origin + '/?profile_ids=1&statuses=all')
+        role = self.page.locator('#journey-roles').get_by_text('Research project manager', exact=True)
+        expect(role).to_be_visible(timeout=30000)
+        search = self.page.get_by_role('searchbox', name='Search your Journey')
+        search.fill('nowhere labs')
+        expect(self.page.get_by_role('heading', name='No roles match “nowhere labs”')).to_be_visible()
+        expect(role).to_be_hidden()
+        self.assertIn('q=nowhere+labs', self.page.url)
+        search.fill('research LABS')
+        expect(role).to_be_visible()
+        self.page.reload()
+        expect(self.page.get_by_role('searchbox', name='Search your Journey')).to_have_value('research LABS')
+        expect(role).to_be_visible()
+
     def test_preparation_downloads_a_verified_pdf(self):
         from pypdf import PdfReader
         from tests.test_application_documents_v2_unit import letter

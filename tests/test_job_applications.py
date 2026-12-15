@@ -106,6 +106,38 @@ class JobApplicationTests(unittest.TestCase):
         return api.list_applications(profile_ids=str(self.profile['id']),
                                      statuses='all', session=self.session, **kwargs)
 
+    def test_journey_search_matches_every_word_across_title_employer_and_location(self):
+        self.jobs[0].title, self.jobs[0].location_text = 'Junior Manager Marketing', 'München'
+        self.jobs[1].title, self.jobs[1].raw_metadata = 'Product Owner', {'company_name': 'Juve Verlag'}
+        self.jobs[2].title = '100%_Remote Analyst'
+        self.session.commit()
+        for job, status in zip(self.jobs[:4], ('waiting_for_reply', 'waiting_for_reply', 'open', 'interview')):
+            self.save(job, status)
+        for query, expected in (('manager münchen', [self.jobs[0]]), ('EMPLOYER marketing', [self.jobs[0]]),
+                                ('juve', [self.jobs[1]]), ('100%_', [self.jobs[2]]), ('100%x', []),
+                                ('role 3', [self.jobs[3]]), ('manager nowhere', []),
+                                ('   ', self.jobs[:4])):
+            with self.subTest(query=query):
+                page = self.journey(q=query)
+                self.assertEqual(sorted(item['id'] for item in page['items']), sorted(job.id for job in expected))
+                self.assertEqual(page['total'], len(expected))
+                self.assertEqual(sum(page['counts'].values()), len(expected))
+        applied_only = api.list_applications(profile_ids=str(self.profile['id']), statuses='waiting_for_reply',
+                                             q='employer', session=self.session)
+        self.assertEqual(applied_only['counts']['open'], 1)
+        self.assertEqual(sorted(item['id'] for item in applied_only['items']),
+                         sorted(job.id for job in self.jobs[:2]))
+
+    def test_journey_search_checks_large_journeys_in_bounded_batches(self):
+        statements = []
+        event.listen(self.engine, 'before_cursor_execute',
+                     lambda *args: statements.append(args[2]) if 'concat_ws' in args[2] else None)
+        found = journey.journey_search_job_ids(self.session, set(range(1, 2502)), 'role')
+        self.assertEqual(found, {job.id for job in self.jobs})
+        self.assertEqual(len(statements), 3)
+        self.assertEqual(journey.journey_search_job_ids(self.session, {self.jobs[0].id}, ' '.join(
+            ['role'] * 50 + ['nowhere'])), set(), 'duplicate words must not crowd out later terms')
+
     def test_journey_deduplicates_tracking_urls_before_counts_and_pagination(self):
         duplicate = self.duplicate_job(self.jobs[0])
         self.save(self.jobs[0])

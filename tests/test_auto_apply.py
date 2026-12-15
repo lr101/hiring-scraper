@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import email
+import re
 from email import policy
 import os
 import smtplib
@@ -2443,7 +2444,8 @@ class EmailSendTests(AutoApplyPostgresTestCase):
 
 
 class ReminderTests(AutoApplyPostgresTestCase):
-    NOTIFY_ENV = {**SMTP_ENV, 'RADIUS_AUTO_APPLY_NOTIFY_TO': APPLY_FROM}
+    NOTIFY_ENV = {**SMTP_ENV, 'RADIUS_AUTO_APPLY_NOTIFY_TO': APPLY_FROM,
+                  'RADIUS_PUBLIC_URL': 'https://radius.example.org/'}
 
     def _form_ready(self, slug: str) -> int:
         job_id = self._add_job(slug)
@@ -2552,22 +2554,34 @@ class ReminderTests(AutoApplyPostgresTestCase):
         self.assertIn('1 high match', digest['Subject'])
         plain = digest.get_body(preferencelist=('plain',)).get_content()
         rich = digest.get_body(preferencelist=('html',)).get_content()
-        self.assertIn('New postings in the last 24 hours: 4 (4 still active, 4 matching >= 60, 1 high matches >= 85)', plain)
-        self.assertIn('New postings in the last 24 hours: 4 (4 still active, 4 matching &gt;= 60, 1 high matches &gt;= 85)', rich)
-        for expected in ('Discovery & scans in the last 24 hours: 1 companies checked, 1 feeds scanned',
-                         'Confirmed auto-sends in the last 24 hours: 1 (1 by email, 0 via website)',
-                         'Live attempts today (UTC): 1/',
-                         '0 awaiting approval, 1 needs manual, 1 uncertain, 1 failed',
-                         'Inbox replies in the last 24 hours: 2 (1 interview, 1 acknowledgement)',
-                         now.strftime('sent %Y-%m-%d %H:%M UTC')):
-            self.assertIn(expected, plain)
-            self.assertIn(expected.replace('&', '&amp;'), rich)
+        self.assertIn('New postings (24h): 4 · 4 active · 4 ≥ 60 · 1 ≥ 85', plain)
+        for label, value in (('New postings (24h)', '4 · 4 active · 4 ≥ 60 · 1 ≥ 85'),
+                             ('Checked (24h)', '1 companies · 1 feeds'),
+                             ('Auto-sent (24h)', '1 · 1 email · 0 website'),
+                             ('Queue (dry run)', '1 needs manual · 1 uncertain · 1 failed'),
+                             ('Inbox replies (24h)', '2 · 1 interview · 1 acknowledgement')):
+            self.assertIn(f'{label}: {value}', plain)
+            self.assertRegex(rich, rf'<th[^>]*>{re.escape(label)}</th><td[^>]*>{re.escape(value)}</td>')
+        self.assertIn('Live attempts today (UTC): 1/', plain)
+        self.assertIn(now.strftime('sent %Y-%m-%d %H:%M UTC'), plain)
         self.assertIn('Berlin & <Remote>', plain)
         self.assertIn('Berlin &amp; &lt;Remote&gt;', rich)
-        for expected in ('Applied (1)', 'Backend Engineer', 'Failed / Check status (2)', 'Platform Engineer',
-                         'Data Engineer', 'Needs your attention (1)', 'CAPTCHA required',
-                         'High match scores (1)', 'Principal Engineer', 'match score: 92'):
-            self.assertIn(expected, plain)
+        self.assertIn('<th style=', rich)
+        self.assertEqual(rich.count('<tr><td'), 5, 'one table row per role')
+        for status, job_id, title in (('Applied', sent_job, 'Backend Engineer'),
+                                      ('Failed', failed_job, 'Platform Engineer'),
+                                      ('Check status', uncertain_job, 'Data Engineer'),
+                                      ('Needs attention', attention_job, 'Product Engineer'),
+                                      ('High match', high_job, 'Principal Engineer')):
+            link = f'https://radius.example.org/jobs/{job_id}?profile_id={self.profile_id}'
+            self.assertRegex(plain, rf'{re.escape(status)}\s+\d+\s+{re.escape(title)} — ')
+            self.assertIn(link, plain)
+            self.assertRegex(rich, rf'<td[^>]*>{status}</td><td[^>]*><a href="{re.escape(link)}">{title}</a></td>')
+        self.assertIn('CAPTCHA required', plain)
+        self.assertNotIn('Applications submitted automatically', plain)
+        for employer_link in ('gamma.example.org', 'delta.example.org', 'careers.kestrel-werke.de'):
+            self.assertNotIn(employer_link, plain)
+            self.assertNotIn(employer_link, rich)
         with self.factory() as session:
             self.assertIsNotNone(session.get(AutoApplyNotification, digest['Message-ID']))
             self.assertIsNotNone(session.get(AutoApplyNotifiedJob, high_job))
@@ -2657,6 +2671,19 @@ class ReminderTests(AutoApplyPostgresTestCase):
             )
         self.assertEqual(result['needs_attention'], 1)
         self.assertEqual(result['high_matches'], 0, (result, dup_high, tracked_b))
+
+
+class RadiusJobUrlTests(unittest.TestCase):
+    def test_links_need_a_public_base_url(self):
+        for base, expected in (('https://jobs.example.org/', 'https://jobs.example.org/jobs/7?profile_id=1'),
+                               ('https://jobs.example.org/radius', 'https://jobs.example.org/radius/jobs/7?profile_id=1'),
+                               ('', ''), ('javascript:alert(1)', ''), ('https://user:pw@jobs.example.org', ''),
+                               ('https://jobs.example.org/?x=1', '')):
+            with self.subTest(base=base), patch.dict(os.environ, {'RADIUS_PUBLIC_URL': base}):
+                self.assertEqual(auto_apply.radius_job_url(7, 1), expected)
+        with patch.dict(os.environ, {'RADIUS_PUBLIC_URL': 'https://jobs.example.org'}):
+            self.assertEqual(auto_apply.radius_job_url(7), 'https://jobs.example.org/jobs/7')
+            self.assertEqual(auto_apply.radius_job_url(None, 1), '')
 
 
 class SheetImportTests(AutoApplyPostgresTestCase):

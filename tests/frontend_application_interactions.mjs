@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { applicationSwipeAction, nextApplicationStages, trackJobInteraction } from '../frontend/src/applications.ts'
+import {
+  JOURNEY_SEARCH_MAX_LENGTH, applicationSwipeAction, nextApplicationStages, normalizeJourneySearch, trackJobInteraction,
+} from '../frontend/src/applications.ts'
+
+assert.equal(normalizeJourneySearch('  Juve   Verlag\n München '), 'Juve Verlag München')
+assert.equal(normalizeJourneySearch('   '), '')
+assert.equal(normalizeJourneySearch('a'.repeat(JOURNEY_SEARCH_MAX_LENGTH + 20)).length, JOURNEY_SEARCH_MAX_LENGTH)
+assert.equal(normalizeJourneySearch(`${'a'.repeat(JOURNEY_SEARCH_MAX_LENGTH - 1)} b`), 'a'.repeat(JOURNEY_SEARCH_MAX_LENGTH - 1),
+  'a search cut at the limit must not end in a space')
 
 let application = null
 let writes = 0

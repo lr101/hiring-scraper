@@ -2971,7 +2971,7 @@ def _digest_reason(reason: str | None) -> str:
     if not reason:
         return ''
     if reason == FORM_READY:
-        return 'Open the apply link to complete manually.'
+        return 'Complete the web form manually.'
     if reason == 'chatgpt_not_connected':
         return 'Waiting for ChatGPT to be connected in Settings.'
     if reason == 'form_automation_off':
@@ -2979,7 +2979,8 @@ def _digest_reason(reason: str | None) -> str:
     return _header(reason, 300)
 
 
-def _digest_overview(session: Session, profile_id: int, settings: AutoApplySettings, now: datetime) -> list[str]:
+def _digest_overview(session: Session, profile_id: int, settings: AutoApplySettings,
+                     now: datetime) -> list[tuple[str, str]]:
     since = now - timedelta(hours=24)
     discovered, active = session.execute(
         select(func.count(), func.count().filter(Job.is_active)).where(Job.first_seen_at.between(since, now))
@@ -3022,42 +3023,25 @@ def _digest_overview(session: Session, profile_id: int, settings: AutoApplySetti
         ).group_by(ApplicationEmail.kind)
     ).all())
     counts = ledger_counts(session, profile_id, settings)
-    queue_parts = [
-        f'{counts["queued"]} queued',
-        f'{counts["preparing"]} preparing',
-        f'{counts["ready"]} ready',
-        f'{counts["awaiting_approval"]} awaiting approval',
-        f'{counts["needs_manual"]} needs manual',
-    ]
-    if counts['uncertain']:
-        queue_parts.append(f'{counts["uncertain"]} uncertain')
-    if counts['failed']:
-        queue_parts.append(f'{counts["failed"]} failed')
+    queue = ' · '.join(
+        f'{counts[key]} {label}' for key, label in (
+            ('queued', 'queued'), ('preparing', 'preparing'), ('ready', 'ready'),
+            ('awaiting_approval', 'awaiting approval'), ('needs_manual', 'needs manual'),
+            ('uncertain', 'uncertain'), ('failed', 'failed'),
+        ) if counts[key]
+    ) or 'empty'
     overview = [
-        f'New postings in the last 24 hours: {discovered} ({active} still active, '
-        f'{matched_new} matching >= {settings.min_score}, {high_new} high matches >= {settings.manual_score})',
-        f'Discovery & scans in the last 24 hours: {companies_checked} companies checked, {feeds_scanned} feeds scanned',
-        f'Confirmed auto-sends in the last 24 hours: {sum(sends.values())} '
-        f'({sends.get("email", 0)} by email, {sends.get("form", 0)} via website)',
-        f'Live attempts today (UTC): {counts["sent_today"]}/{counts["daily_limit"]} including uncertain attempts',
-        f'Auto-apply ({settings.mode.replace("_", " ")}): {", ".join(queue_parts)}',
+        ('New postings (24h)', f'{discovered} · {active} active · {matched_new} ≥ {settings.min_score} · '
+                               f'{high_new} ≥ {settings.manual_score}'),
+        ('Checked (24h)', f'{companies_checked} companies · {feeds_scanned} feeds'),
+        ('Auto-sent (24h)', f'{sum(sends.values())} · {sends.get("email", 0)} email · {sends.get("form", 0)} website'),
+        ('Live attempts today (UTC)', f'{counts["sent_today"]}/{counts["daily_limit"]}'),
+        (f'Queue ({settings.mode.replace("_", " ")})', queue),
     ]
     if inbox_counts:
-        labels = (
-            ('interview', 'interview', 'interviews'),
-            ('acknowledgement', 'acknowledgement', 'acknowledgements'),
-            ('rejection', 'rejection', 'rejections'),
-            ('bounce', 'bounce', 'bounces'),
-            ('other', 'other', 'other'),
-        )
-        reply_bits = [
-            f'{inbox_counts[kind]} {singular if inbox_counts[kind] == 1 else plural}'
-            for kind, singular, plural in labels
-            if inbox_counts.get(kind)
-        ]
-        overview.append(
-            f'Inbox replies in the last 24 hours: {sum(inbox_counts.values())} ({", ".join(reply_bits)})'
-        )
+        reply_bits = [f'{inbox_counts[kind]} {kind}' for kind in
+                      ('interview', 'acknowledgement', 'rejection', 'bounce', 'other') if inbox_counts.get(kind)]
+        overview.append(('Inbox replies (24h)', ' · '.join([str(sum(inbox_counts.values())), *reply_bits])))
     return overview
 
 
@@ -3070,7 +3054,7 @@ def build_update_digest_email(
     needs_attention: list[dict[str, Any]],
     high_matches: list[dict[str, Any]],
     message_id: str,
-    overview: list[str] | None = None,
+    overview: list[tuple[str, str]] | None = None,
 ) -> EmailMessage:
     parts = []
     if applied:
@@ -3091,59 +3075,57 @@ def build_update_digest_email(
     msg['Message-ID'] = _header(message_id)
     msg['Auto-Submitted'] = 'auto-generated'
 
-    sections: list[tuple[str, str, list[dict[str, Any]]]] = [
-        ('Applied', 'Applications submitted automatically:', applied),
-        ('Failed / Check status', 'Applications that failed or need status verification before retrying:', failed),
-        ('Needs your attention', 'Applications paused for your input or manual completion:', needs_attention),
-        ('High match scores', 'Strong matches left for you to apply personally:', high_matches),
+    rows: list[tuple[str, dict[str, Any]]] = [
+        *(('Applied', item) for item in applied),
+        *((item.get('status_label') or 'Failed', item) for item in failed),
+        *(('Needs attention', item) for item in needs_attention),
+        *(('High match', item) for item in high_matches),
     ]
+    cell = 'padding:4px 10px 4px 0;border-bottom:1px solid #ddd;vertical-align:top;text-align:left'
     lines = ['Radius job update', '']
-    html_sections = ['<h2>Radius job update</h2>']
-    if overview:
-        lines.extend([*overview, ''])
-        html_sections.append('<ul>' + ''.join(f'<li>{html.escape(line)}</li>' for line in overview) + '</ul>')
-
-    for heading, subtitle, items in sections:
-        if not items:
-            continue
-        lines.append(f'{heading} ({len(items)}) — {subtitle}')
-        html_items = []
-        for index, item in enumerate(items, start=1):
-            title = _header(item.get('title') or 'Untitled role', 300)
-            company = _header(item.get('company') or 'Unknown company', 300)
-            meta_bits = [_header(item['location'], 120)] if item.get('location') else []
-            if item.get('sent_at'):
-                meta_bits.append(item['sent_at'].astimezone(timezone.utc).strftime('sent %Y-%m-%d %H:%M UTC'))
-            if item.get('score') is not None:
-                meta_bits.append(f'match score: {int(item["score"])}')
-            if item.get('channel'):
-                meta_bits.append('website' if item['channel'] == 'form' else str(item['channel']))
-            if item.get('status_label'):
-                meta_bits.append(str(item['status_label']))
-            meta = f' ({", ".join(meta_bits)})' if meta_bits else ''
-            reason = _digest_reason(item.get('reason'))
-            raw_url = str(item.get('apply_url') or '')
-            url = raw_url if apply_session.public_url(raw_url) else ''
-            lines.append(f'{index}. {title} — {company}{meta}')
-            if reason:
-                lines.append(f'   Note: {reason}')
-            if url:
-                lines.append(f'   Link: {url}')
-            detail_html = f'<br><span>{html.escape(reason)}</span>' if reason else ''
-            link_html = f'<br><a href="{html.escape(url, quote=True)}">Open link</a>' if url else ''
-            html_items.append(
-                f'<li><strong>{html.escape(title)}</strong> &mdash; {html.escape(company + meta)}'
-                f'{detail_html}{link_html}</li>'
-            )
-        lines.append('')
-        html_sections.append(
-            f'<h3>{html.escape(heading)} ({len(items)})</h3>'
-            f'<p>{html.escape(subtitle)}</p>'
-            f'<ol>{"".join(html_items)}</ol>'
+    html_rows = []
+    for status, item in rows:
+        title = _header(item.get('title') or 'Untitled role', 300)
+        company = _header(item.get('company') or 'Unknown company', 300)
+        location = _header(item.get('location') or '', 120)
+        score = str(int(item['score'])) if item.get('score') is not None else '–'
+        notes = []
+        if item.get('sent_at'):
+            notes.append(item['sent_at'].astimezone(timezone.utc).strftime('sent %Y-%m-%d %H:%M UTC'))
+        if item.get('channel') and status != 'High match':
+            notes.append('website' if item['channel'] == 'form' else str(item['channel']))
+        if reason := _digest_reason(item.get('reason')):
+            notes.append(reason)
+        note = ' · '.join(notes)
+        raw_url = str(item.get('url') or '')
+        url = raw_url if apply_session.public_url(raw_url) else ''
+        where = f'{company}, {location}' if location else company
+        lines.append(f'{status:<15} {score:>3}  {title} — {where}')
+        if note:
+            lines.append(f'{"":<20}{note}')
+        if url:
+            lines.append(f'{"":<20}{url}')
+        role_html = (f'<a href="{html.escape(url, quote=True)}">{html.escape(title)}</a>' if url
+                     else html.escape(title))
+        html_rows.append(
+            f'<tr><td style="{cell}">{html.escape(status)}</td><td style="{cell}">{role_html}</td>'
+            f'<td style="{cell}">{html.escape(where)}</td><td style="{cell};text-align:right">{score}</td>'
+            f'<td style="{cell}">{html.escape(note)}</td></tr>'
         )
-
-    footer = 'Review details, resolve uncertain items, or adjust your digest schedule in Radius Settings.'
-    lines.append(footer)
+    html_sections = ['<h2>Radius job update</h2>']
+    if html_rows:
+        head = ''.join(f'<th style="{cell}">{name}</th>' for name in ('Status', 'Role', 'Company', 'Score', 'Note'))
+        html_sections.append(f'<table style="border-collapse:collapse"><tr>{head}</tr>{"".join(html_rows)}</table>')
+    if overview:
+        lines.extend(['', *(f'{label}: {value}' for label, value in overview)])
+        html_sections.append(
+            '<h3>Last 24 hours</h3><table style="border-collapse:collapse">' + ''.join(
+                f'<tr><th style="{cell}">{html.escape(label)}</th><td style="{cell}">{html.escape(value)}</td></tr>'
+                for label, value in overview
+            ) + '</table>'
+        )
+    footer = 'Open a role to see its details and Journey status in Radius.'
+    lines.extend(['', footer])
     html_sections.append(f'<p>{html.escape(footer)}</p>')
     msg.set_content('\n'.join(lines) + '\n', charset='utf-8')
     msg.add_alternative(f'<!doctype html><html><body>{"".join(html_sections)}</body></html>',
@@ -3151,11 +3133,13 @@ def build_update_digest_email(
     return msg
 
 
-def _public_job_link(job: Job) -> str:
-    for candidate in ((job.raw_metadata or {}).get('apply_url'), job.url):
-        if isinstance(candidate, str) and apply_session.public_url(candidate.strip()):
-            return candidate.strip()
-    return ''
+def radius_job_url(job_id: int | None, profile_id: int | None = None) -> str:
+    """Link to the job's page in Radius, or '' when RADIUS_PUBLIC_URL is not a public http(s) URL."""
+    base = (os.environ.get('RADIUS_PUBLIC_URL') or '').strip().rstrip('/')
+    if job_id is None or not apply_session.public_url(base) or urlsplit(base).query or urlsplit(base).fragment:
+        return ''
+    query = f'?profile_id={int(profile_id)}' if profile_id is not None else ''
+    return f'{base}/jobs/{int(job_id)}{query}'
 
 
 def _high_match_digest_candidates(
@@ -3221,7 +3205,7 @@ def _high_match_digest_candidates(
             'company': job_company_name(job),
             'score': int(score),
             'location': job.location_text,
-            'apply_url': _public_job_link(job),
+            'url': radius_job_url(job.id, profile_id),
         })
     return items, notified_ids, oldest_at
 
@@ -3304,9 +3288,6 @@ def send_update_digest_once(
                     ProfileJobMatch.profile_id == row.profile_id, ProfileJobMatch.job_id == job.id))
             title = job.title if job is not None else 'Job no longer available'
             company = job_company_name(job) if job is not None else 'Unknown company'
-            apply_url = row.target if row.channel == 'form' and apply_session.public_url(row.target) else (
-                _public_job_link(job) if job is not None else ''
-            )
             entry = {
                 'title': title,
                 'company': company,
@@ -3314,11 +3295,10 @@ def send_update_digest_once(
                 'channel': row.channel,
                 'reason': row.reason,
                 'location': job.location_text if job else None,
-                'apply_url': apply_url,
+                'url': radius_job_url(job.id, row.profile_id) if job is not None else '',
             }
             if row.state == 'sent':
                 entry['sent_at'] = row.sent_at
-                entry['apply_url'] = ''
                 applied.append(entry)
             elif row.state in ('failed', 'uncertain'):
                 entry['status_label'] = 'Check status' if row.state == 'uncertain' else 'Failed'
