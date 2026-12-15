@@ -52,9 +52,18 @@ def cv_reply():
     return {
         'headline': {'text': 'Exhibit and workshop designer', 'sources': ['cv:headline']},
         'profile': {
-            'first': {'text': 'Workshop designer focused on public participation.', 'sources': ['cv:headline']},
-            'second': {'text': 'Experience developing activities with library staff.', 'sources': ['cv:work-1:b1']},
-            'third': None,
+            'first': {
+                'sources': ['cv:headline'],
+                'text': 'Workshop designer focused on public participation, hands-on craft tables, and welcoming community gallery experiences for varied visitor groups.',
+            },
+            'second': {
+                'sources': ['cv:work-1:b1'],
+                'text': 'Partnered with local librarians to plan an accessible community activity with clear tabletop instructions and practical materials.',
+            },
+            'third': {
+                'sources': ['cv:work-1:b1'],
+                'text': 'Brings structured facilitation habits and iterative prototyping so newcomers can begin exploring unfamiliar craft tools independently right away.',
+            },
             'fourth': None,
         },
         'entries': {'work-1': {
@@ -84,17 +93,25 @@ def letter_reply():
             {'role': 'motivation', 'sources': ['job'],
              'text': 'I am drawn to the museum because your exhibits ask visitors to make something for themselves. '
                      'I am eager to design activities that make it easy for visitors to try a new material, '
-                     'ask a question and take that interest home with them.'},
+                     'ask a question and take that interest home with them. '
+                     'Your commitment to welcoming families and newcomers into tactile gallery spaces matches '
+                     'how I approach educational design, turning unfamiliar tools and raw craft supplies into '
+                     'approachable hands-on experiences that spark lasting curiosity across generations long '
+                     'after a single afternoon visit concludes.'},
             {'role': 'experience', 'sources': ['cv:work-1:b1'],
              'text': 'At Sedge Workshop I worked with librarians to design a public workshop. '
                      'That experience is the reason I am interested in how exhibit teams set visitors up '
-                     'to participate. A small decision about what to put on the table can make it easier '
-                     'for people to join in at their own pace.'},
+                     'to participate with clear visual prompts and approachable table layouts. '
+                     'A small decision about what to put on the table can make it easier for people to join '
+                     'in at their own pace without waiting for repeated explanations from nearby facilitators.'},
             {'role': 'bring', 'sources': ['job'],
              'text': 'I am curious how your staff test activities with visitors before an exhibit opens. '
                      'My focus is on the practical details, from the way the first instruction '
                      'is worded to how people know they are welcome to explore the materials. '
-                     'I also ask the floor staff what they hear when people get stuck during an activity.'},
+                     'I also ask the floor staff what they hear when people get stuck during an activity. '
+                     'Bringing that observant, collaborative habit into your team will keep every hands-on '
+                     'exhibit clear, inviting, dependable, and resilient across busy weekend schedules, '
+                     'seasonal workshops, and varied community audiences.'},
         ],
         'closing': {'text': 'I would welcome a conversation about your upcoming exhibits.'},
         'email_body': {
@@ -2259,15 +2276,109 @@ class CvFormatTests(unittest.TestCase):
         from hiring_scraper.documents.schema import Unit
         base = CvDocument.model_validate(inputs().base_cv)
         base.sections[0].units = [Unit(id='u-profile', text='Designer of workshops. Works with libraries. Builds exhibits.')]
-        self.assertEqual(pipeline.cv_format(base)['profile'], {'paragraphs': 1, 'sentences': 3, 'words': 8})
+        self.assertEqual(
+            pipeline.cv_format(base)['profile'],
+            {'paragraphs': 1, 'sentences': 3, 'words': {'min': 51, 'max': 75}},
+        )
+        base_short = CvDocument.model_validate(inputs().base_cv)
+        base_short.sections[0].units = [Unit(id='u-profile', text='Workshop designer with library experience.')]
+        self.assertEqual(
+            pipeline.cv_format(base_short)['profile'],
+            {'paragraphs': 1, 'sentences': 3, 'words': {'min': 51, 'max': 75}},
+        )
+        base_four = CvDocument.model_validate(inputs().base_cv)
+        base_four.sections[0].units = [Unit(id='u-profile', text='One. Two. Three. Four.')]
+        self.assertEqual(
+            pipeline.cv_format(base_four)['profile'],
+            {'paragraphs': 1, 'sentences': 4, 'words': {'min': 68, 'max': 100}},
+        )
         _, response, slot_map = pipeline._cv_contract(base)
+        schema = pipeline._all_required(response.model_json_schema())
+        first_branch = schema['$defs']['CvProfileSentence1']
+        self.assertEqual(list(first_branch['properties'].keys()), ['sources', 'text'])
+        self.assertIn('cv:work-1:b1', first_branch['properties']['sources']['items']['enum'])
+
+        evidence = pipeline.build_evidence(
+            base,
+            {
+                'experience_years': 5,
+                'application_personalization': {'career_evidence': 'Ran seasonal craft sessions with regional libraries.'},
+            },
+        )
+        _, rich_response, _ = pipeline._cv_contract(base, evidence)
+        rich_schema = pipeline._all_required(rich_response.model_json_schema())
+        branch_enums = rich_schema['$defs']['CvProfileSentence1']['properties']['sources']['items']['enum']
+        self.assertIn('profile:experience_years', branch_enums)
+        self.assertTrue(any(src.startswith('evidence:') for src in branch_enums))
+
         reply = cv_reply()
-        reply['profile']['third'] = {'text': 'Builds prototypes with visitors.', 'sources': ['cv:headline']}
         doc, _ = pipeline._cv_from_slots(reply, response, slot_map, base)
         profile = [unit for unit in doc.sections[0].units if not unit.hidden]
         base_profile = [unit for unit in base.sections[0].units if not unit.hidden]
         self.assertEqual(len(profile), len(base_profile))
         self.assertEqual(len(pipeline.editorial.sentences(profile[0].text)), 3)
+
+    def test_profile_thin_finding_review_word_floor_and_locked_title_qualifier(self):
+        inp = inputs()
+        base = CvDocument.model_validate(inp.base_cv)
+        base.sections[1].entries[0].locked.title = 'Software Engineer'
+        evidence = pipeline.build_evidence(base, {'experience_years': 5})
+        _, response, slot_map = pipeline._cv_contract(base, evidence)
+
+        thin_reply = cv_reply()
+        thin_reply['profile'] = {
+            'first': {'sources': ['cv:headline'], 'text': 'Workshop designer with facilitation skills.'},
+            'second': None,
+            'third': None,
+            'fourth': None,
+        }
+        thin_doc, _ = pipeline._cv_from_slots(thin_reply, response, slot_map, base)
+        self.assertIn('cv_profile_thin', [issue.code for issue in pipeline._cv_prose_issues(thin_doc)])
+
+        full_reply = cv_reply()
+        full_reply['profile']['first'] = {
+            'sources': ['cv:work-1:b1'],
+            'text': 'Software engineer focused on public participation, hands-on craft tables, and welcoming community gallery experiences for varied visitor groups.',
+        }
+        full_doc, _ = pipeline._cv_from_slots(full_reply, response, slot_map, base)
+        self.assertNotIn('cv_profile_thin', [issue.code for issue in pipeline._cv_prose_issues(full_doc)])
+        self.assertEqual(pipeline._qualifier_findings(full_doc, evidence), [])
+
+        letter = pipeline._letter_draft(letter_reply(), inp, base)
+        docs = {'cv': full_doc, 'letter': letter}
+        target_unit = full_doc.sections[0].units[0]
+        too_short = pipeline.apply_patch(
+            full_doc,
+            target_unit.id,
+            'Software engineer in workshops. Planned public tables. Guides newcomers.',
+            'ai',
+        )
+        self.assertFalse(
+            pipeline._valid_review_edit(
+                too_short, docs, target_unit, base, evidence,
+                inp.job['description'], inp.job['company_name'],
+            )
+        )
+        self.assertTrue(
+            pipeline.editorial.has_third_person_applicant(
+                'Im Kundenbetrieb dokumentierte sie Kernprozesse und senkte Rückfragen um 30 Prozent.', 'de',
+            )
+        )
+        self.assertTrue(
+            pipeline.editorial.has_third_person_applicant(
+                'Geschäfts- und Nutzeranforderungen übersetzte sie gemeinsam mit Produkt-Teams in Spezifikationen.', 'de',
+            )
+        )
+        self.assertFalse(
+            pipeline.editorial.has_third_person_applicant(
+                'Dokumentierte Kernprozesse im Kundenbetrieb und senkte offene Rückfragen um 30 Prozent.', 'de',
+            )
+        )
+        self.assertFalse(
+            pipeline.editorial.has_third_person_applicant(
+                'Erhob Geschäfts- und Nutzeranforderungen und übersetzte sie mit Figma in Spezifikationen.', 'de',
+            )
+        )
 
     def test_missing_or_hidden_base_headline_skips_headline_generation(self):
         from hiring_scraper.documents.schema import Unit
@@ -2695,7 +2806,8 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertIn('profile:personal_story', seen_prompts['letter'])
         self.assertIn('profile:career_goals', seen_prompts['letter'])
         self.assertIn('Trainee, Junior, and Entry-Level Adaptation', seen_prompts['letter'])
-        self.assertIn('1 to 2 crisp sentences max', seen_prompts['letter'])
+        self.assertIn('1 to 3 concise sentences', seen_prompts['letter'])
+        self.assertIn('280 to 360 words', seen_prompts['letter'])
         self.assertIn('NEVER repeat', seen_prompts['letter'])
         evidence_section = seen_prompts['letter'].split('\nEVIDENCE\n', 1)[1]
         self.assertNotIn('Human-in-the-Loop', evidence_section)
@@ -3171,12 +3283,14 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         with self.assertRaises(pipeline._InvalidResponse) as ctx:
             pipeline._letter_from_slots(bad_output, letter_response, groups, evidence_two, inp_two, base_two, base_two)
         self.assertIn('letter_missing_examples', ctx.exception.codes)
-        self.assertIn('populate 1 or 2 distinct non-null slots inside the `examples` object', str(ctx.exception))
+        self.assertIn('populate 2 distinct non-null slots inside the `examples` object', str(ctx.exception))
 
-        one_example = deepcopy(bad_output)
+        short_one_example = deepcopy(bad_output)
         first_slot = next(slot for slot, info in groups.items() if 'work-1' in info['entries'])
+        second_slot = next(slot for slot, info in groups.items() if 'work-2' in info['entries'])
         first_anchor = 'cv:work-1:b1'
-        one_example['motivation'] = {
+        second_anchor = 'cv:work-2:b1'
+        short_one_example['motivation'] = {
             'text': (
                 'Building clear public craft exhibits matches the participatory museum work I have led with '
                 'librarians and local educators. Wren Museum focuses on tactile visitor learning, and I bring '
@@ -3185,7 +3299,7 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             ),
             'sources': ['cv:work-1:b1', 'job'],
         }
-        one_example['examples'][first_slot] = {
+        short_one_example['examples'][first_slot] = {
             'priority': 1,
             'duty': 'Exhibit planning',
             'anchor': first_anchor,
@@ -3196,12 +3310,74 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
                 {'text': 'This hands-on facilitation experience directly supports your upcoming participatory exhibit calendar.', 'source': 'job'},
             ],
         }
-        one_example['fit'] = {
+        short_one_example['fit'] = {
             'text': (
                 'I am authorized to work in Germany and communicate fluently in English while strengthening my '
                 'German in daily project work across cross-functional museum and community workshop teams.'
             ),
             'sources': ['cv:work-1:b1', 'job'],
         }
-        letter_one = pipeline._letter_from_slots(one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
-        self.assertEqual(len(letter_one.paragraphs), 4)
+        with self.assertRaises(pipeline._InvalidResponse) as short_ctx:
+            pipeline._letter_from_slots(short_one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+        self.assertIn('letter_word_count', short_ctx.exception.codes)
+
+        two_examples = deepcopy(short_one_example)
+        two_examples['examples'][second_slot] = {
+            'priority': 2,
+            'duty': 'Activity iteration',
+            'anchor': second_anchor,
+            'sentences': [
+                {'text': 'At Second Co, product teams lacked a clear view of which onboarding steps slowed users down across weekly feature releases and partner demos.', 'source': second_anchor},
+                {'text': 'I built analytics dashboards that highlighted recurring drop-off points, grouped visitor friction patterns by workflow stage, and reviewed the findings directly with stakeholders before each planning cycle.', 'source': second_anchor},
+                {'text': 'Those structured feedback loops gave teams a reliable basis for refining workflows, and I apply the same disciplined observation when iterating on participatory visitor exhibits.', 'source': second_anchor},
+            ],
+        }
+        letter_two = pipeline._letter_from_slots(two_examples, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+        self.assertEqual(len(letter_two.paragraphs), 5)
+
+        short_two_paragraphs = deepcopy(short_one_example)
+        short_two_paragraphs['fit'] = None
+        with self.assertRaises(pipeline._InvalidResponse) as para_ctx:
+            pipeline._letter_from_slots(short_two_paragraphs, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+        self.assertIn('letter_paragraph_count', para_ctx.exception.codes)
+
+        base_one = CvDocument.model_validate(inputs().base_cv)
+        evidence_one = pipeline.build_evidence(base_one, inputs().profile)
+        groups_one, resp_one = pipeline._letter_contract(base_one, evidence_one)
+        sparse_letter = {
+            **short_one_example,
+            'examples': {next(iter(groups_one)): short_one_example['examples'][first_slot]},
+        }
+        sparse_result = pipeline._letter_from_slots(sparse_letter, resp_one, groups_one, evidence_one, inputs(), base_one, base_one)
+        self.assertEqual(len(sparse_result.paragraphs), 4)
+
+    def test_review_shorten_patch_cannot_shrink_cover_letter_below_minimum_word_floor(self):
+        inp = inputs()
+        base = CvDocument.model_validate(inp.base_cv)
+        evidence = pipeline.build_evidence(base, inp.profile)
+        letter = pipeline._letter_draft(letter_reply(), inp, base)
+        docs = {'cv': base, 'letter': letter}
+        target_unit = letter.paragraphs[1]
+        shortened = pipeline.apply_patch(letter, target_unit.id, 'At Sedge Workshop I designed a workshop.', 'ai')
+        self.assertFalse(
+            pipeline._valid_review_edit(
+                shortened, docs, target_unit, base, evidence,
+                inp.job['description'], inp.job['company_name'],
+            )
+        )
+        preserved = pipeline.apply_patch(
+            letter,
+            target_unit.id,
+            'At Sedge Workshop I partnered with librarians to create a public workshop for local visitors. '
+            'That collaboration shaped how I prepare exhibit teams so visitors feel welcome to participate '
+            'with clear visual prompts and approachable workbench layouts. '
+            'Thoughtful choices about table materials make it simpler for guests to join in at their own '
+            'pace without waiting for repeated explanations from nearby facilitators.',
+            'ai',
+        )
+        self.assertTrue(
+            pipeline._valid_review_edit(
+                preserved, docs, target_unit, base, evidence,
+                inp.job['description'], inp.job['company_name'],
+            )
+        )

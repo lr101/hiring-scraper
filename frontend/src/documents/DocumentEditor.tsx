@@ -655,11 +655,30 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     const printableHeightPx = (pageHeightMm - PAGE_VERTICAL_MARGIN_MM * 2) * pxPerMm
     const contentHeightPx = contentEl.scrollHeight
 
-    const pageCount = Math.max(1, Math.ceil(Math.max(0, contentHeightPx - 1) / printableHeightPx))
+    let pageCount = Math.max(1, Math.ceil(Math.max(0, contentHeightPx - 1) / printableHeightPx))
     const targetPages = value.format === CV_FORMAT ? 2 : 1
     const guideOffsetsPx: number[] = []
-    for (let pageIdx = 1; pageIdx < pageCount; pageIdx += 1) {
-      guideOffsetsPx.push(PAGE_VERTICAL_MARGIN_MM * pxPerMm + pageIdx * printableHeightPx)
+    if (value.format === CV_FORMAT && pageCount > 1) {
+      const expSections = contentEl.querySelectorAll<HTMLElement>('.doc-cv-section--experience')
+      const lastExp = expSections.length > 0 ? expSections[expSections.length - 1] : null
+      let nextSection = lastExp?.nextElementSibling as HTMLElement | null
+      while (nextSection && !nextSection.classList.contains('doc-cv-section')) {
+        nextSection = nextSection.nextElementSibling as HTMLElement | null
+      }
+      if (lastExp && nextSection) {
+        const expBottom = lastExp.offsetTop + lastExp.offsetHeight
+        const nextTop = nextSection.offsetTop
+        const afterExpHeight = contentHeightPx - nextTop
+        if (expBottom <= printableHeightPx + 1 && afterExpHeight <= printableHeightPx + 1) {
+          pageCount = 2
+          guideOffsetsPx.push(PAGE_VERTICAL_MARGIN_MM * pxPerMm + (expBottom + nextTop) / 2)
+        }
+      }
+    }
+    if (guideOffsetsPx.length === 0) {
+      for (let pageIdx = 1; pageIdx < pageCount; pageIdx += 1) {
+        guideOffsetsPx.push(PAGE_VERTICAL_MARGIN_MM * pxPerMm + pageIdx * printableHeightPx)
+      }
     }
 
     setMetrics((prev) => {

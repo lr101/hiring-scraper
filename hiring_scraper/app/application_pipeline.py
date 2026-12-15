@@ -38,9 +38,11 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.33'
+PIPELINE_VERSION = 'application-documents-v2.34'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
+_MIN_LETTER_BODY_WORDS = 220
+_MAX_LETTER_BODY_WORDS = 450
 DocumentKind = Literal['cv', 'letter']
 Document = CvDocument | LetterDocument
 Generate = Callable[[str, dict], dict]
@@ -592,7 +594,9 @@ def _issues_to_findings(kind: DocumentKind, issues: tuple[_ProseIssue, ...] | li
 
 
 _HEADLINE_SEPARATORS = (' | ', ' · ', ' • ', ' – ', ' — ', ' / ')
+_MIN_PROFILE_SENTENCES = 3
 _MAX_PROFILE_SENTENCES = 4
+_MIN_PROFILE_WORDS = 35
 
 
 def _headline_separator(text: str) -> str | None:
@@ -623,13 +627,18 @@ def cv_format(base: CvDocument) -> dict:
     profile = next((s for s in base.sections if s.kind == 'profile'), None)
     units = [unit for unit in (profile.units if profile else []) if not unit.hidden and unit.text.strip()]
     text = ' '.join(unit.text.strip() for unit in units)
-    count = len(editorial.sentences(text)) if text else 2
+    base_words = len(text.split()) if text else 0
+    count = len(editorial.sentences(text)) if text else 0
+    sentences = max(_MIN_PROFILE_SENTENCES, min(_MAX_PROFILE_SENTENCES, count))
     return {
         'headline': headline_format,
         'profile': {
             'paragraphs': max(1, len(units)),
-            'sentences': max(1, min(_MAX_PROFILE_SENTENCES, count)),
-            'words': len(text.split()) if text else 45,
+            'sentences': sentences,
+            'words': {
+                'min': 17 * sentences,
+                'max': max(25 * sentences, min(base_words, 28 * sentences)),
+            },
         },
     }
 
@@ -661,11 +670,19 @@ def _is_reorderable_project_section(section) -> bool:
 def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tuple[list[dict], type[_CvSlots], dict[str, dict[str, tuple[str, Unit]]]]:
     if evidence is None:
         evidence = build_evidence(base)
-    profile_sources = {'cv:headline', 'profile:education', 'profile:certifications'}
-    profile_sources.update(source for source in evidence if source.startswith('skill:'))
+    profile_sources = {'cv:headline', 'profile:education', 'profile:certifications', 'profile:experience_years'}
+    profile_sources.update(source for source in evidence if source.startswith(('skill:', 'evidence:')))
+    standalone_items = _standalone_evidence(base, evidence)
+    for item in standalone_items:
+        if item['kind'] == 'skills':
+            profile_sources.add(item['source'])
     general_sources = profile_sources.intersection(evidence)
-    profile_scopes = [general_sources] if general_sources else []
-    profile_scopes.extend(general_sources | {item['source']} for item in _standalone_evidence(base, evidence))
+    entry_profile_scopes: list[set[str]] = []
+    standalone_profile_scopes = [
+        general_sources | {item['source']}
+        for item in standalone_items
+        if item['kind'] != 'skills'
+    ]
     bullet_support = sorted(source for source in evidence if source.startswith(('skill:', 'evidence:'))
                             or source == 'profile:certifications')
     entries_prompt: list[dict] = []
@@ -682,7 +699,7 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
             )}
             entry_sources = set(intros) | {source for source, _ in bank}
             if entry_sources:
-                profile_scopes.append(general_sources | entry_sources)
+                entry_profile_scopes.append(general_sources | entry_sources)
             entries_prompt.append({
                 'entry_id': entry.id,
                 'kind': entry.kind,
@@ -731,12 +748,18 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
             slot_map[entry.id] = entry_slots
             entries_prompt[-1]['bullets'] = prompt_bullets
     entries_model = create_model('CvEntries', __base__=_Response, **entry_fields)
+    profile_scopes = [
+        *entry_profile_scopes,
+        *standalone_profile_scopes,
+        *([general_sources] if general_sources else []),
+    ]
     if not profile_scopes:
         profile_scopes.append(set(evidence) or {'cv:headline'})
     sentence = Union[tuple(
         create_model(
-            f'CvProfileSentence{index}', __base__=_Text,
+            f'CvProfileSentence{index}', __base__=_Response,
             sources=(list[Literal[tuple(sorted(sources))]], Field(min_length=1)),
+            text=(str, ...),
         )
         for index, sources in enumerate(profile_scopes, 1)
     )]
@@ -1285,6 +1308,16 @@ def _cv_prose_issues(doc: CvDocument, *, forbid_semicolons: bool = False) -> lis
     for section in doc.sections:
         if section.kind == 'profile':
             profile_units = [unit for unit in section.units if not unit.hidden and unit.origin == 'ai']
+            if profile_units:
+                total_profile_words = sum(len(editorial.words(unit.text)) for unit in profile_units)
+                if total_profile_words < _MIN_PROFILE_WORDS:
+                    issues.append(_ProseIssue(
+                        'cv_profile_thin',
+                        f'The CV profile has only {total_profile_words} words; write concrete, evidence-backed sentences naming specific objects, methods/tools, and verified deliverables or results.',
+                        'review_style',
+                        'The CV profile is too brief to give concrete evidence of role fit.',
+                        unit_id=profile_units[0].id,
+                    ))
             for idx, unit in enumerate(profile_units, 1):
                 if forbid_semicolons and ';' in unit.text:
                     issues.append(_ProseIssue(
@@ -1468,14 +1501,27 @@ def _qualifier_findings(doc: CvDocument, evidence: dict[str, str]) -> list[Findi
             ))
     for section in doc.sections:
         if section.kind == 'profile':
+            entry_headers = {
+                entry.id: f'{entry.locked.company} {entry.locked.title}'
+                for sec in doc.sections
+                if sec.kind in ('experience', 'education')
+                for entry in sec.entries
+            }
             for unit in section.units:
-                if unit.origin == 'ai' and not unit.hidden and editorial.added_unsupported_qualifiers(unit, evidence):
-                    findings.append(_finding(
-                        'cv', 'review_grounding',
-                        'A profile unit adds a qualifier that does not appear in its cited evidence.',
-                        unit_id=unit.id,
-                        suggestion='Keep qualifiers strictly grounded in the cited evidence.',
-                    ))
+                if unit.origin == 'ai' and not unit.hidden:
+                    cited_headers = ' '.join(
+                        entry_headers[entry_id]
+                        for src in unit.sources
+                        if (match := re.fullmatch(r'cv:([^:]+):[bi]\d+', src))
+                        and (entry_id := match.group(1)) in entry_headers
+                    )
+                    if editorial.added_unsupported_qualifiers(unit, evidence, cited_headers):
+                        findings.append(_finding(
+                            'cv', 'review_grounding',
+                            'A profile unit adds a qualifier that does not appear in its cited evidence.',
+                            unit_id=unit.id,
+                            suggestion='Keep qualifiers strictly grounded in the cited evidence.',
+                        ))
         elif section.kind == 'skills':
             for unit in section.units:
                 if unit.origin == 'ai' and not unit.hidden and editorial.added_unsupported_qualifiers(unit, evidence):
@@ -2033,7 +2079,7 @@ def _letter_from_slots(
         sample_slots = ', '.join(list(groups.keys())[:16])
         extra_issues.append(_ProseIssue(
             'letter_missing_examples',
-            f'Selected 0 example slots in `examples`; populate 1 or 2 distinct non-null slots inside the `examples` object (choose from: {sample_slots}) with priority 1 (and 2 when a second strong example adds value), and keep `motivation` concise without putting project examples inside `motivation`.',
+            f'Selected 0 example slots in `examples`; populate 2 distinct non-null slots inside the `examples` object (or 1 when only 1 relevant slot applies; choose from: {sample_slots}) with priority 1 (and 2 when a second example adds distinct proof), and keep `motivation` concise without putting project examples inside `motivation`.',
             'review_format',
             'The cover letter did not include an experience or project example paragraph.',
         ))
@@ -2214,26 +2260,26 @@ def _letter_draft(
         email_body=email_body_text,
     )
     issues: list[_ProseIssue] = [*email_issues, *(extra_issues or ())]
-    if not (1 if sparse else 2) <= len(reply.paragraphs) <= 4:
+    if not (1 if sparse else 3) <= len(reply.paragraphs) <= 4:
         issues.append(_ProseIssue(
             'letter_paragraph_count',
-            f'Returned {len(reply.paragraphs)} body paragraphs; return 2 to 4 body paragraphs total (`motivation` + 1 to 2 distinct non-null slots in `examples` + optional `fit`) plus the closing sentence.',
+            f'Returned {len(reply.paragraphs)} body paragraphs; return 3 to 4 body paragraphs total (`motivation` + 2 distinct non-null slots in `examples` + optional `fit`) plus the closing sentence.',
             'review_format',
-            'The letter body should contain 2 to 4 paragraphs plus a closing sentence.',
+            'The letter body should contain 3 to 4 paragraphs plus a closing sentence.',
         ))
     if reply.paragraphs[0].role != 'motivation' or any(p.role == 'motivation' for p in reply.paragraphs[1:]):
         issues.append(_ProseIssue(
             'letter_motivation_position',
-            'Open with one focused opening paragraph (Paragraph 1, role="motivation"), then give 1 or 2 relevant examples.',
+            'Open with one focused opening paragraph (Paragraph 1, role="motivation"), then give 2 relevant examples (or 1 when sparse).',
             'review_format',
             'The letter should open with a single motivation paragraph.',
         ))
-    if not (0 if sparse else 150) <= body_words <= 450:
+    if not (0 if sparse else _MIN_LETTER_BODY_WORDS) <= body_words <= _MAX_LETTER_BODY_WORDS:
         issues.append(_ProseIssue(
             'letter_word_count',
-            f'Body has {body_words} words; keep the body between 150 and 450 words, ideally 220 to 300 words including the closing.',
+            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (ideally 280 to 360 words including the closing) with two well-developed examples.',
             'review_format',
-            'The letter body length is outside the 150 to 450 word range.',
+            f'The letter body length is outside the {_MIN_LETTER_BODY_WORDS} to {_MAX_LETTER_BODY_WORDS} word range.',
         ))
     issues.extend(issue for issue in _letter_prose_issues(letter, cv if cv is not None else base, base, company)
                   if issue.code in _BLOCKING_PROSE_CODES)
@@ -2397,6 +2443,19 @@ def _valid_review_edit(
 ) -> bool:
     if isinstance(candidate, CvDocument):
         expected_sentences = len(editorial.sentences(unit.text))
+        min_profile_words = cv_format(base)['profile']['words']['min']
+        old_profile_words = sum(
+            len(editorial.words(u.text))
+            for section in docs['cv'].sections if section.kind == 'profile'
+            for u in section.units if not u.hidden
+        )
+        new_profile_words = sum(
+            len(editorial.words(u.text))
+            for section in candidate.sections if section.kind == 'profile'
+            for u in section.units if not u.hidden
+        )
+        if old_profile_words >= min_profile_words and new_profile_words < min_profile_words:
+            return False
         for section in candidate.sections:
             if section.kind == 'profile' and any(
                 u.id == unit.id and len(editorial.sentences(u.text)) != expected_sentences
@@ -2423,6 +2482,7 @@ def _valid_review_edit(
         'cv_de_awkward_verb',
         'cv_de_clunky_profile_sentence',
         'cv_profile_language_level',
+        'cv_profile_thin',
         'cv_repeated_opening_verb',
     })
     old_cv_style = {(issue.code, issue.unit_id) for issue in old_cv_all if issue.code in _cv_no_regress}
@@ -2450,6 +2510,15 @@ def _valid_review_edit(
     new_style = {(issue.code, issue.unit_id) for issue in new_letter_all if issue.code in _no_regress}
     if new_style - old_style:
         return False
+    if isinstance(candidate, LetterDocument):
+        old_words = sum(
+            len(u.text.split()) for u in docs['letter'].paragraphs if not u.hidden and u.role != 'close'
+        )
+        new_words = sum(
+            len(u.text.split()) for u in candidate.paragraphs if not u.hidden and u.role != 'close'
+        )
+        if old_words >= _MIN_LETTER_BODY_WORDS and new_words < _MIN_LETTER_BODY_WORDS:
+            return False
     if isinstance(candidate, CvDocument):
         before = {(f.unit_id, f.message) for f in _qualifier_findings(docs['cv'], evidence)}
         after = {(f.unit_id, f.message) for f in _qualifier_findings(candidate, evidence)}
@@ -2654,8 +2723,9 @@ def prepare_documents(
             if any(finding.code == 'extra_page' for finding in render_findings):
                 issue = _ProseIssue(
                     'cv_page_limit',
-                    'The rendered CV exceeded two pages. Shorten sentences and eliminate redundant wording '
-                    'throughout the profile and bullets. Retain every bullet, project and quantified result.',
+                    'The rendered CV exceeded two pages. Shorten bullets first while keeping the profile '
+                    'within FORMAT.profile.words and eliminating redundant wording. Retain every bullet, '
+                    'project and quantified result.',
                     'extra_page',
                     'The CV draft exceeded two pages.',
                 )

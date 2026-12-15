@@ -358,7 +358,7 @@ class RenderTests(unittest.TestCase):
         self.assertGreaterEqual(ratios[0], 0.80)
         self.assertLessEqual(ratios[0], 1.0)
 
-    def test_education_starts_on_page_one_when_underfilled(self):
+    def test_cv_breaks_page_after_professional_experience_before_education(self):
         from pypdf import PdfReader
 
         doc = fictional_cv(bullets=12)
@@ -381,12 +381,16 @@ class RenderTests(unittest.TestCase):
             ],
         ))
         result = application_pdf.render_document('cv', doc.model_dump())
-        pages = [page.extract_text() for page in PdfReader(BytesIO(result.pdf)).pages]
+        pages = [page.extract_text() or '' for page in PdfReader(BytesIO(result.pdf)).pages]
         self.assertEqual(len(pages), 2)
-        self.assertIn('AUSBILDUNG', pages[0])
-        self.assertIn('Beispielhochschule', pages[0])
-        self.assertIn('Schwerpunkt auf Batteriemodule', pages[0])
-        self.assertGreaterEqual(result.telemetry['page_fill_ratios'][0], 0.80)
+        self.assertTrue(result.telemetry['page_break_after_experience'])
+        self.assertIn('BERUFSERFAHRUNG', pages[0])
+        self.assertNotIn('AUSBILDUNG', pages[0])
+        self.assertTrue(pages[1].lstrip().startswith('AUSBILDUNG'))
+        self.assertIn('Beispielhochschule', pages[1])
+        self.assertIn('Schwerpunkt auf Batteriemodule', pages[1])
+        for n in range(1, 4):
+            self.assertIn(f'Projekt {n}:', pages[1])
         self.assertEqual(self._passed(result, 'entry_pagination'), 'passed')
 
     def test_inline_skills_keep_items_unbroken_unless_longer_than_line(self):
@@ -457,10 +461,11 @@ class RenderTests(unittest.TestCase):
         self.assertFalse(any(line == '(NPIASE)' for line in lines), f'Short tail stranded: {lines!r}')
         self.assertTrue(any('Northampton, UK' in line for line in lines))
 
-    def test_underfilled_page_keeps_first_education_project_with_header(self):
+    def test_multi_project_education_starts_cleanly_on_page_two_after_experience(self):
         from pypdf import PdfReader
 
         doc = fictional_cv(bullets=13)
+        doc.sections[1].title = 'PROFESSIONAL EXPERIENCE'
         doc.sections.insert(2, Section(
             id='s-education', kind='education', title='EDUCATION', entries=[
                 Entry(
@@ -474,7 +479,7 @@ class RenderTests(unittest.TestCase):
                     units=[
                         Unit(id=f'u-study-b{n}', lead_in=f'Project Alpha {n}:',
                              text='Built a compact test rig, logged thermal stability readings, and validated component tolerances. ' * 4)
-                        for n in range(1, 4)
+                        for n in range(1, 6)
                     ],
                 ),
             ],
@@ -482,15 +487,29 @@ class RenderTests(unittest.TestCase):
         result = application_pdf.render_document('cv', doc.model_dump())
         pages = [page.extract_text() or '' for page in PdfReader(BytesIO(result.pdf)).pages]
         self.assertEqual(len(pages), 2)
-        p1_projects = [n for n in range(1, 4) if f'Project Alpha {n}:' in pages[0]]
-        p2_projects = [n for n in range(1, 4) if f'Project Alpha {n}:' in pages[1]]
-        self.assertEqual(p1_projects, [1])
-        self.assertEqual(p2_projects, [2, 3])
-        for marker in ('EDUCATION', 'Example Technical College', 'Focused on thermal storage',
-                       'Selected Engineering Projects:'):
-            self.assertIn(marker, pages[0])
-        self.assertGreaterEqual(result.telemetry['page_fill_ratios'][0], 0.80)
+        self.assertTrue(result.telemetry['page_break_after_experience'])
+        self.assertIn('PROFESSIONAL EXPERIENCE', pages[0])
+        self.assertNotIn('EDUCATION', pages[0])
+        self.assertTrue(pages[1].lstrip().startswith('EDUCATION'))
+        for marker in ('Example Technical College', 'Focused on thermal storage',
+                       'Selected Engineering Projects:', 'Project Alpha 1:', 'Project Alpha 5:'):
+            self.assertIn(marker, pages[1])
         self.assertEqual(self._passed(result, 'entry_pagination'), 'passed')
+
+    def test_one_page_cv_does_not_force_page_break_after_experience(self):
+        doc = fictional_cv(bullets=3)
+        doc.sections.insert(2, Section(
+            id='s-education', kind='education', title='EDUCATION', entries=[
+                Entry(
+                    id='study-1', kind='study',
+                    locked=LockedEntry(company='Example College', title='B.S. Engineering', start='2018', end='2021'),
+                    units=[Unit(id='u-study-b1', text='Completed capstone lab project.')],
+                ),
+            ],
+        ))
+        result = application_pdf.render_document('cv', doc.model_dump())
+        self.assertEqual(result.pages, 1)
+        self.assertFalse(result.telemetry['page_break_after_experience'])
 
     def test_education_entry_does_not_strand_header_and_degree_note_without_bullets_on_page_one(self):
         from pypdf import PdfReader
