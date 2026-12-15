@@ -68,6 +68,10 @@ Answer quality (critical — employers read these directly without human review)
 - If the employer page clearly states the posting is closed, expired, or 404/not found (and you
   have NOT submitted), call finish(summary, needs_user=[], posting_unavailable=true,
   unavailable_evidence="<exact visible text>") rather than guessing another job.
+- If no working web application form is available (for example, the posting only accepts
+  applications by email, or the form is blocked before submission) and the employer page gives an
+  application email address, do NOT claim submission; call finish(summary, needs_user,
+  fallback_email="<exact employer email>") so Radius can fall back to email if enabled.
 
 Accounts: use the applicant contact email. For password and password-confirmation inputs call
 account_password(ref), which creates or reuses a stored password for THIS origin and email.
@@ -145,6 +149,7 @@ class AutonomousApplySession(apply_session.ApplySession):
         self.confirmation = ''
         self.posting_unavailable = False
         self.unavailable_evidence = ''
+        self.fallback_email = ''
         self._before_submit_text = ''
         self._passwords: set[str] = set()
         self._uploaded_documents: set[str] = set()
@@ -247,6 +252,10 @@ class AutonomousApplySession(apply_session.ApplySession):
         self._post_allowed_until = 0.0
         if name == 'finish':
             result = await super()._tool(name, args)
+            if not self.submission_attempted:
+                raw_fallback = str(args.get('fallback_email') or '').strip()[:254]
+                if raw_fallback:
+                    self.fallback_email = raw_fallback
             if bool(args.get('posting_unavailable')) and not self.submission_attempted:
                 observed = await self._observe(0)
                 text = ' '.join(observed['text'].split())
@@ -310,6 +319,10 @@ class AutonomousApplySession(apply_session.ApplySession):
             self.log('submit', 'Application submission attempted; checking confirmation.')
             await self._settle(6000)
             return 'Submission attempted. Observe and confirm receipt; never submit again.'
+        if name in {'prepare_email', 'send_email'}:
+            raise apply_session.ToolRefused(
+                'Autonomous browser sessions do not send email directly; call finish with fallback_email instead.'
+            )
         if name == 'observe':
             observed = await super()._tool(name, args)
             if any(_field_requires_cv_upload(f)
@@ -393,7 +406,7 @@ def run_application(*, authorise, **kwargs) -> dict:
             return {'submitted': False, 'attempted': True,
                     'reason': 'Browser application timed out; check status.',
                     'audit': session.audit_summary()}
-        page_emails: list[str] = []
+        page_emails: list[str] = list(getattr(session, '_page_emails', ()) or ())
         if not session.submitted and not session.submission_attempted and session.state not in {'failed', 'closed'}:
             try:
                 raw = session.call(session.page.evaluate(
@@ -402,9 +415,11 @@ def run_application(*, authorise, **kwargs) -> dict:
                     ".filter(Boolean).slice(0, 10)"
                 ), timeout=5)
                 if isinstance(raw, list):
-                    page_emails = [str(item)[:254] for item in raw if isinstance(item, str)]
+                    for item in raw:
+                        if isinstance(item, str) and item[:254] not in page_emails:
+                            page_emails.append(item[:254])
             except (PlaywrightError, apply_session.SessionError, TimeoutError):
-                page_emails = []
+                pass
         fallback_reason = (
             session._last_agent_message[:500]
             if session.stopped_without_finish and session._last_agent_message
@@ -418,6 +433,7 @@ def run_application(*, authorise, **kwargs) -> dict:
             'unavailable_evidence': session.unavailable_evidence,
             'stopped_without_finish': bool(session.stopped_without_finish),
             'reason': session.confirmation or '; '.join(session.needs_user) or session.summary or fallback_reason,
+            'fallback_email': session.fallback_email if not session.submission_attempted else '',
             'page_emails': page_emails,
             'audit': session.audit_summary(),
         }

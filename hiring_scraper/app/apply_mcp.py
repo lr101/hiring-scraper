@@ -57,6 +57,18 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'required': ['key'], 'properties': {'key': {'type': 'string'}}}},
     {'name': 'wait', 'description': 'Wait for the page to update (max 8 seconds).',
      'inputSchema': {'type': 'object', 'properties': {'seconds': {'type': 'number'}}}},
+    {'name': 'prepare_email', 'description': (
+        'Prepare an application email draft when no working web application form is available '
+        '(e.g. the employer only accepts applications by email, or the form is broken/blocked) and '
+        'an employer application email address is shown. Leave subject/body empty to use Radius defaults; '
+        'the applicant reviews and sends it in Radius.'),
+     'inputSchema': {'type': 'object', 'required': ['to'], 'properties': {
+         'to': {'type': 'string', 'description': 'Employer application email address from the posting or site.'},
+         'subject': {'type': 'string', 'description': 'Optional subject line (e.g. with reference number). Leave empty for Radius default.'},
+         'body': {'type': 'string', 'description': 'Optional email body. Leave empty for Radius default crafted from the cover letter.'},
+         'attachments': {'type': 'array', 'items': {'type': 'string'},
+                         'description': 'Optional document keys from "Documents you can upload" (defaults to all available documents).'},
+         'reason': {'type': 'string', 'description': 'Short explanation why applying by email instead of a web form.'}}}},
     {'name': 'finish', 'description': (
         'Call once when done or blocked. The applicant then reviews and submits.'),
      'inputSchema': {'type': 'object', 'required': ['summary', 'needs_user'], 'properties': {
@@ -64,6 +76,29 @@ TOOLS = [
          'needs_user': {'type': 'array', 'items': {'type': 'string'},
                         'description': 'Each question, consent or blocker the applicant must handle.'}}}},
 ]
+
+EMAIL_SEND_TOOL = {
+    'name': 'send_email',
+    'description': (
+        'Send the application by email ONCE when no working web application form is available '
+        '(e.g. the posting only accepts email applications or the form cannot be completed before submission) '
+        'and an employer application email address is given. The applicant explicitly enabled email sending '
+        'for this session. Uses the applicant\'s prepared PDFs; never call when a usable web form exists '
+        'or more than once.'
+    ),
+    'inputSchema': {
+        'type': 'object',
+        'required': ['to'],
+        'properties': {
+            'to': {'type': 'string', 'description': 'Employer application email address from the posting or site.'},
+            'subject': {'type': 'string', 'description': 'Optional subject line (e.g. with reference number). Leave empty for Radius default.'},
+            'body': {'type': 'string', 'description': 'Optional email body. Leave empty for Radius default crafted from the cover letter.'},
+            'attachments': {'type': 'array', 'items': {'type': 'string'},
+                            'description': 'Optional document keys from "Documents you can upload" (defaults to all available documents).'},
+            'reason': {'type': 'string', 'description': 'Short explanation why applying by email instead of a web form.'},
+        },
+    },
+}
 
 AUTONOMOUS_TOOLS = [
     {**tool, 'description': 'Click a non-final control, including registration/login. Use submit_application for final submission.'}
@@ -81,6 +116,13 @@ AUTONOMOUS_TOOLS = [
                     'items': {'type': 'string'},
                     'description': 'Each question, consent or blocker the applicant must handle.',
                 },
+                'fallback_email': {
+                    'type': 'string',
+                    'description': (
+                        'If no web application form is available (or the form is blocked before submission) '
+                        'and the employer page provides an application email address, put that exact email address here.'
+                    ),
+                },
                 'posting_unavailable': {
                     'type': 'boolean',
                     'description': (
@@ -95,7 +137,7 @@ AUTONOMOUS_TOOLS = [
             },
         },
     }
-    if tool['name'] == 'finish' else tool for tool in TOOLS
+    if tool['name'] == 'finish' else tool for tool in TOOLS if tool['name'] != 'prepare_email'
 ] + [
     {'name': 'submit_application', 'description': 'Attempt the final application submission ONCE after validation and authorisation.',
      'inputSchema': {'type': 'object', 'required': ['ref'], 'properties': {'ref': _REF}}},
@@ -106,7 +148,7 @@ AUTONOMOUS_TOOLS = [
 ]
 
 
-def main(path: str, autonomous: bool = False) -> None:
+def main(path: str, autonomous: bool = False, allow_email_send: bool = False) -> None:
     connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     connection.connect(path)
     stream = connection.makefile('rwb')
@@ -126,7 +168,13 @@ def main(path: str, autonomous: bool = False) -> None:
                 'protocolVersion': (message.get('params') or {}).get('protocolVersion', '2025-06-18'),
                 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'radius-apply', 'version': '1'}}})
         elif method == 'tools/list':
-            send({'jsonrpc': '2.0', 'id': identifier, 'result': {'tools': AUTONOMOUS_TOOLS if autonomous else TOOLS}})
+            if autonomous:
+                tools = AUTONOMOUS_TOOLS
+            elif allow_email_send:
+                tools = [*TOOLS, EMAIL_SEND_TOOL]
+            else:
+                tools = TOOLS
+            send({'jsonrpc': '2.0', 'id': identifier, 'result': {'tools': tools}})
         elif method == 'tools/call':
             params = message.get('params') or {}
             stream.write(json.dumps({'tool': params.get('name'), 'args': params.get('arguments') or {}}).encode() + b'\n')
@@ -141,4 +189,8 @@ def main(path: str, autonomous: bool = False) -> None:
 
 
 if __name__ == '__main__':
-    main(sys.argv[1], autonomous='--autonomous' in sys.argv[2:])
+    main(
+        sys.argv[1],
+        autonomous='--autonomous' in sys.argv[2:],
+        allow_email_send='--allow-email-send' in sys.argv[2:],
+    )

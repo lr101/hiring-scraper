@@ -254,11 +254,27 @@ _CLICK_INFO_JS = r"""
 class ApplySession:
     def __init__(self, *, profile_id: int, job_id: int, url: str, title: str, context: dict,
                  files: dict[str, tuple[str, bytes]], autostart: bool = True,
-                 document_labels: dict[str, str] | None = None):
+                 document_labels: dict[str, str] | None = None,
+                 allow_email_send: bool = False, smtp_configured: bool = False,
+                 email_defaults: dict[str, str] | None = None, email_sender=None,
+                 own_emails: frozenset[str] = frozenset()):
         self.id = secrets.token_urlsafe(18)
         self.profile_id, self.job_id, self.start_url, self.job_title = profile_id, job_id, url, title
         self.context, self.files, self.autostart = context, files, autostart
         self.document_labels: dict[str, str] = dict(document_labels or {})
+        self.smtp_configured = bool(smtp_configured)
+        self.allow_email_send = bool(allow_email_send and self.smtp_configured)
+        self.email_defaults: dict[str, str] = {
+            'subject': str((email_defaults or {}).get('subject') or ''),
+            'body': str((email_defaults or {}).get('body') or ''),
+        }
+        self.email_sender = email_sender
+        self.own_emails: frozenset[str] = frozenset(addr.casefold() for addr in own_emails)
+        self.email_draft: dict | None = None
+        self.email_send: dict | None = None
+        self._email_send_lock = threading.Lock()
+        self._page_emails: list[str] = []
+        self._filled_form_fields = 0
         self.state = 'starting'
         self.message = 'Opening the application page.'
         self.summary = ''
@@ -304,8 +320,184 @@ class ApplySession:
                 'page_url': self.page_url, 'page_title': self.page_title, 'job_title': self.job_title,
                 'file_request': pending[0] if pending else None,
                 'filenames': {key: value[0] for key, value in self.files.items()},
-                'agent_running': self._agent_active, 'documents': sorted(self.files),
+                'document_labels': dict(self.document_labels),
+                'agent_running': self._agent_active, 'documents': self._default_attachment_keys(),
+                'smtp_configured': self.smtp_configured, 'allow_email_send': self.allow_email_send,
+                'email_defaults': dict(self.email_defaults),
+                'email_draft': dict(self.email_draft) if self.email_draft else None,
+                'email_send': dict(self.email_send) if self.email_send else None,
                 'viewport': {'width': self.frame_size[0], 'height': self.frame_size[1]}, 'log': entries}
+
+    def _default_attachment_keys(self) -> list[str]:
+        return [key for key in ('cv', 'cover_letter') if key in self.files] + sorted(
+            key for key in self.files if key not in ('cv', 'cover_letter')
+        )
+
+    def _normalize_email_args(self, args: dict, *, strict: bool) -> tuple[str, str, str, list[str], str]:
+        from hiring_scraper.app import auto_apply
+
+        raw_to = str(args.get('to') or '').strip()
+        clean_to = auto_apply._employer_address(raw_to) if strict else auto_apply.clean_address(raw_to)
+        if not clean_to:
+            raise ToolRefused(
+                'This address cannot be used for automatic email sending; use prepare_email for applicant review instead.'
+                if strict else 'Provide a valid employer email address.'
+            )
+        if clean_to.casefold() in self.own_emails:
+            raise ToolRefused('Recipient address cannot be one of the applicant\'s own email addresses.')
+        subject = ' '.join(str(args.get('subject') or '').split()).strip()[:200]
+        if not subject:
+            subject = (self.email_defaults.get('subject') or f'Application: {self.job_title}').strip()[:200]
+        body = str(args.get('body') or '').strip()
+        if not body:
+            body = (self.email_defaults.get('body') or '').strip()
+        if not body:
+            raise ToolRefused('Provide an email message body (or prepare a cover letter first).')
+        if len(body) > 20_000:
+            raise ToolRefused('Email body is too long (maximum 20,000 characters).')
+        raw_attachments = args.get('attachments')
+        if raw_attachments is None:
+            selected = self._default_attachment_keys()
+        elif isinstance(raw_attachments, list):
+            selected = []
+            for item in raw_attachments:
+                key = str(item or '').strip()
+                if key not in self.files:
+                    raise ToolRefused(f'Unknown attachment key {key!r}. Available: {self._default_attachment_keys() or "none"}.')
+                if key not in selected:
+                    selected.append(key)
+        else:
+            raise ToolRefused('attachments must be a list of document keys.')
+        if strict and 'cv' in self.files and 'cv' not in selected:
+            raise ToolRefused('Include "cv" in attachments when sending an application email.')
+        reason = ' '.join(str(args.get('reason') or '').split()).strip()[:400]
+        return clean_to, subject, body, selected, reason
+
+    def send_prepared_email(self, *, to: str, subject: str, body: str,
+                            attachments: list[str] | None = None,
+                            sent_by: str = 'user', strict: bool = False) -> dict:
+        from hiring_scraper.app import auto_apply
+
+        if not self.smtp_configured or self.email_sender is None:
+            raise SessionError(422, 'SMTP is not configured on the server. Configure RADIUS_APPLY_SMTP_* first.')
+        try:
+            clean_to, clean_subject, clean_body, selected, _ = self._normalize_email_args(
+                {'to': to, 'subject': subject, 'body': body, 'attachments': attachments},
+                strict=strict,
+            )
+        except ToolRefused as error:
+            raise SessionError(422, str(error)) from None
+
+        with self._email_send_lock:
+            current = self.email_send
+            if current is not None and current.get('status') in {'sending', 'sent', 'uncertain'}:
+                if current['status'] == 'sent':
+                    raise SessionError(409, f'Application email was already sent to {current.get("to")}.')
+                if current['status'] == 'uncertain':
+                    raise SessionError(409, 'Email delivery outcome is uncertain. Check your Sent mailbox before retrying.')
+                raise SessionError(409, 'Application email is already being sent.')
+            self.email_draft = {
+                'to': clean_to,
+                'subject': clean_subject,
+                'body': clean_body,
+                'attachments': selected,
+                'reason': (self.email_draft or {}).get('reason') or '',
+                'source': (self.email_draft or {}).get('source') or sent_by,
+            }
+            self.email_send = {
+                'status': 'sending',
+                'to': clean_to,
+                'subject': clean_subject,
+                'sent_at': None,
+                'sent_by': sent_by,
+                'attachments': selected,
+                'message': f'Sending application email to {clean_to}…',
+                'sent_copy_folder': None,
+            }
+
+        try:
+            result = self.email_sender(clean_to, clean_subject, clean_body, selected, strict=strict)
+        except auto_apply.InteractiveEmailError as error:
+            with self._email_send_lock:
+                self.email_send = {
+                    'status': 'failed',
+                    'to': clean_to,
+                    'subject': clean_subject,
+                    'sent_at': None,
+                    'sent_by': sent_by,
+                    'attachments': selected,
+                    'message': error.message,
+                    'sent_copy_folder': None,
+                }
+            self.log('guard', f'Email not sent ({error.message})')
+            raise SessionError(error.status, error.message) from None
+        except Exception as error:
+            message = f'Could not send email ({type(error).__name__}).'
+            with self._email_send_lock:
+                self.email_send = {
+                    'status': 'failed',
+                    'to': clean_to,
+                    'subject': clean_subject,
+                    'sent_at': None,
+                    'sent_by': sent_by,
+                    'attachments': selected,
+                    'message': message,
+                    'sent_copy_folder': None,
+                }
+            self.log('guard', message)
+            raise SessionError(502, message) from None
+
+        status = str(result.get('status') or 'sent')
+        outcome = {
+            'status': status,
+            'to': result.get('to') or clean_to,
+            'subject': result.get('subject') or clean_subject,
+            'sent_at': result.get('sent_at'),
+            'sent_by': sent_by,
+            'attachments': selected,
+            'message': str(result.get('message') or f'Application email sent to {clean_to}.'),
+            'sent_copy_folder': result.get('sent_copy_folder'),
+        }
+        with self._email_send_lock:
+            self.email_send = outcome
+        if status == 'sent':
+            note = f'Sent application email to {outcome["to"]}'
+            if outcome['sent_copy_folder']:
+                note += f' (saved copy to {outcome["sent_copy_folder"]})'
+            self.log('email', note)
+        else:
+            self.log('guard', outcome['message'])
+        return outcome
+
+    def _detect_fallback_email_draft(self, observed: dict) -> None:
+        from hiring_scraper.app import auto_apply
+
+        if self.email_draft is not None or self.email_send is not None:
+            return
+        texts: list[str] = list(self._page_emails)
+        for frame in observed.get('frames') or ():
+            for link in frame.get('links') or ():
+                href = str(link.get('href') or '')
+                if href.lower().startswith('mailto:'):
+                    texts.append(href[7:].split('?', 1)[0].strip())
+        texts.extend(self.needs_user)
+        if self.summary:
+            texts.append(self.summary)
+        candidate = auto_apply._extract_fallback_email_candidates(texts, self.own_emails)
+        if candidate is None and self._filled_form_fields == 0:
+            description = str((self.context.get('job') or {}).get('description') or '')
+            if description and not auto_apply._EMAIL_FORBIDDEN_RE.search(description):
+                candidate = auto_apply._extract_fallback_email_candidates([description], self.own_emails)
+        if candidate is None:
+            return
+        self.email_draft = {
+            'to': candidate,
+            'subject': (self.email_defaults.get('subject') or f'Application: {self.job_title}').strip()[:200],
+            'body': (self.email_defaults.get('body') or '').strip(),
+            'attachments': self._default_attachment_keys(),
+            'reason': 'Detected employer email address on the posting.',
+            'source': 'detected',
+        }
 
     def start(self):
         self._thread.start()
@@ -342,11 +534,15 @@ class ApplySession:
         self.state = 'user'
         self.message = 'You are in control. Review the form and submit it yourself.'
 
-    def start_agent(self, instruction: str = ''):
+    def start_agent(self, instruction: str = '', *, allow_email_send: bool | None = None):
         if self._agent_active:
             raise SessionError(409, 'Codex is already filling this form.')
         if self.state in {'starting', 'closed'}:
             raise SessionError(409, 'The browser is not ready yet.')
+        if allow_email_send is not None:
+            if allow_email_send and not self.smtp_configured:
+                raise SessionError(422, 'Configure SMTP in the server environment before allowing email sending.')
+            self.allow_email_send = bool(allow_email_send)
         self._chooser = None
         self._agent_active = True
         self.state = 'filling'
@@ -558,7 +754,62 @@ class ApplySession:
         if not self._agent_active:
             raise ToolRefused('The applicant has taken over. Stop and call finish.')
         if name == 'observe':
-            return await self._observe(int(args.get('text_offset') or 0))
+            observed = await self._observe(int(args.get('text_offset') or 0))
+            for frame in observed.get('frames') or ():
+                for link in frame.get('links') or ():
+                    href = str(link.get('href') or '')
+                    if href.lower().startswith('mailto:'):
+                        addr = href[7:].split('?', 1)[0].strip()
+                        if addr and addr not in self._page_emails and len(self._page_emails) < 20:
+                            self._page_emails.append(addr)
+            return observed
+        if name == 'prepare_email':
+            clean_to, subject, body, selected, reason = self._normalize_email_args(args, strict=False)
+            self.email_draft = {
+                'to': clean_to,
+                'subject': subject,
+                'body': body,
+                'attachments': selected,
+                'reason': reason or 'Employer accepts applications by email.',
+                'source': 'agent',
+            }
+            self.log('email', f'Prepared email draft to {clean_to} ({_preview(subject, 70)})')
+            return 'Email draft prepared for the applicant to review and send in Radius. Call finish.'
+        if name == 'send_email':
+            if not self.allow_email_send:
+                raise ToolRefused(
+                    'Automatic email sending is not enabled for this session. '
+                    'Call prepare_email instead so the applicant can review and send.'
+                )
+            if not self.smtp_configured or self.email_sender is None:
+                raise ToolRefused('SMTP is not configured on the server. Call prepare_email instead.')
+            if self.email_send is not None and self.email_send.get('status') in {'sending', 'sent', 'uncertain'}:
+                raise ToolRefused('An application email was already attempted in this session. Never send twice.')
+            clean_to, subject, body, selected, reason = self._normalize_email_args(args, strict=True)
+            self.email_draft = {
+                'to': clean_to,
+                'subject': subject,
+                'body': body,
+                'attachments': selected,
+                'reason': reason or 'No web application form available; sent by email.',
+                'source': 'agent',
+            }
+            try:
+                outcome = await asyncio.to_thread(
+                    self.send_prepared_email,
+                    to=clean_to, subject=subject, body=body, attachments=selected,
+                    sent_by='agent', strict=True,
+                )
+            except SessionError as error:
+                raise ToolRefused(
+                    f'Could not send email: {error.message} The email draft is saved for applicant review; call finish.'
+                ) from None
+            if outcome['status'] == 'sent':
+                return f'Application email sent to {outcome["to"]} and Journey updated. Call finish.'
+            return (
+                'Email delivery outcome is uncertain. Do NOT send again; '
+                'call finish and tell the applicant to check their Sent mailbox.'
+            )
         if name == 'finish':
             self.summary = str(args.get('summary') or '')[:2000]
             observed = await self._observe(0)
@@ -582,6 +833,7 @@ class ApplySession:
                 suffix = '…' if len(unique_missing) > 4 else ''
                 notes.append(f'{len(untouched_missing)} required field(s) not filled: {preview}{suffix}')
             self.needs_user = list(dict.fromkeys(notes))[:30]
+            self._detect_fallback_email_draft(observed)
             self._finished = True
             self.log('agent', 'Finished: ' + self.summary)
             return 'Recorded. The applicant will review and submit.'
@@ -655,6 +907,7 @@ class ApplySession:
             value = str(args.get('value') if args.get('value') is not None else '')
             await locator.fill(value, timeout=6000)
             await locator.evaluate('el => { el.dataset.radiusTouched = "1"; el.blur(); }')
+            self._filled_form_fields += 1
             self.log('fill', f'{label}: {_preview(value)}')
         elif name == 'type_text':
             value = str(args.get('value') or '')
@@ -662,6 +915,7 @@ class ApplySession:
             await locator.press_sequentially(value, delay=40, timeout=20000)
             await locator.evaluate('el => { el.dataset.radiusTouched = "1"; }')
             await asyncio.sleep(0.8)
+            self._filled_form_fields += 1
             self.log('fill', f'{label}: {_preview(value)}')
         elif name == 'select_option':
             option = str(args.get('option') or '')
@@ -670,6 +924,7 @@ class ApplySession:
             except PlaywrightError:
                 await locator.select_option(value=option, timeout=4000)
             await locator.evaluate('el => { el.dataset.radiusTouched = "1"; }')
+            self._filled_form_fields += 1
             self.log('fill', f'{label}: {option}')
         elif name == 'set_checked':
             checked = bool(args.get('checked', True))
@@ -876,10 +1131,17 @@ class ApplySession:
                 'frames': frames}
 
     def agent_prompt(self, instruction: str) -> str:
-        return build_prompt(self.context, list(self.files), instruction, document_labels=self.document_labels)
+        return build_prompt(
+            self.context, self._default_attachment_keys(), instruction,
+            document_labels=self.document_labels,
+            allow_email_send=self.allow_email_send and self.smtp_configured,
+        )
 
     def agent_mcp_command(self) -> list[str]:
-        return [sys.executable, '-m', 'hiring_scraper.app.apply_mcp', self.socket_path]
+        cmd = [sys.executable, '-m', 'hiring_scraper.app.apply_mcp', self.socket_path]
+        if self.allow_email_send and self.smtp_configured:
+            cmd.append('--allow-email-send')
+        return cmd
 
     def _run_agent(self, instruction: str):
         from hiring_scraper.app import codex_runtime
@@ -900,8 +1162,17 @@ class ApplySession:
                 self.log('system', f'{agent_name} ended without finishing the form.')
             elif self.state == 'filling':
                 self.state = 'review'
-                self.message = (f'{agent_name} needs your help with a few fields.' if self.needs_user
-                                else 'Filled. Review every field, then submit it yourself.')
+                if self.email_send and self.email_send.get('status') == 'sent':
+                    self.message = f'Application email sent to {self.email_send["to"]}.'
+                elif self.email_send and self.email_send.get('status') == 'uncertain':
+                    self.message = 'Email delivery outcome is uncertain. Check your Sent mailbox before retrying.'
+                elif self.email_draft:
+                    self.message = (
+                        f'No usable web form found. Review the prepared email to {self.email_draft["to"]} below and send it.'
+                    )
+                else:
+                    self.message = (f'{agent_name} needs your help with a few fields.' if self.needs_user
+                                    else 'Filled. Review every field, then submit it yourself.')
         except Exception as error:
             detail = getattr(error, 'detail', None) or f'{type(error).__name__}'
             if self.state == 'filling':
@@ -968,8 +1239,7 @@ Hard rules:
   For wording revisions, preserve the facts and leave other existing entries alone. When resuming without
   such a request, only fill what is still empty or wrong.
 - If the application form is already open (check `observe`), continue there instead of reopening it.
-- If the employer only accepts email applications, say so in `needs_user` with the address and the
-  documents the posting asks for.
+{email_rule}
 - Do not create accounts, enter passwords or solve CAPTCHAs. If a login, registration, email code or
   CAPTCHA blocks you, call `finish` and explain it in `needs_user`.
 - Accept website cookie banners at the start. This is separate from application consent: never
@@ -990,8 +1260,29 @@ Documents you can upload: {documents}
 {instruction}"""
 
 
+_EMAIL_RULE_PREPARE = (
+    '- If no working web application form is available (for example, the employer only accepts email '
+    'applications or the form is broken/blocked) and an employer application email address is shown, '
+    'call `prepare_email(to=..., subject=..., body=..., reason=...)` (leave `subject` and `body` empty '
+    'to use Radius defaults unless the posting asks for a specific subject or reference number), then '
+    'call `finish` and note the email draft in `needs_user`. Do not use `prepare_email` when a usable '
+    'web application form exists.'
+)
+_EMAIL_RULE_SEND = (
+    '- If no working web application form is available (for example, the employer only accepts email '
+    'applications or the form is broken/blocked before submission) and an employer application email '
+    'address is shown, the applicant explicitly allowed sending by email for this session: call '
+    '`send_email(to=..., subject=..., body=..., reason=...)` ONCE (leave `subject` and `body` empty '
+    'to use Radius defaults unless the posting asks for a specific subject or reference number), then '
+    'call `finish`. Never call `send_email` when a usable web application form exists, and never send '
+    'more than once. If sending is refused or fails, ensure the draft is prepared and explain why in '
+    '`needs_user`.'
+)
+
+
 def build_prompt(context: dict, documents: list[str], instruction: str = '',
-                 document_labels: dict[str, str] | None = None) -> str:
+                 document_labels: dict[str, str] | None = None,
+                 allow_email_send: bool = False) -> str:
     names = {'cv': '"cv" (tailored CV PDF)', 'cover_letter': '"cover_letter" (cover letter PDF)'}
     labels = document_labels or {}
     rendered = []
@@ -1003,8 +1294,12 @@ def build_prompt(context: dict, documents: list[str], instruction: str = '',
         else:
             rendered.append(f'"{key}"')
     extra = f'\nThe applicant adds: {instruction.strip()[:1000]}' if instruction.strip() else ''
-    return PROMPT.format(context=json.dumps(context, ensure_ascii=False, indent=1),
-                         documents=', '.join(rendered) or 'none', instruction=extra)
+    return PROMPT.format(
+        context=json.dumps(context, ensure_ascii=False, indent=1),
+        documents=', '.join(rendered) or 'none',
+        instruction=extra,
+        email_rule=_EMAIL_RULE_SEND if allow_email_send else _EMAIL_RULE_PREPARE,
+    )
 
 
 def create(**kwargs) -> ApplySession:
