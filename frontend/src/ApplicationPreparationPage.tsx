@@ -14,6 +14,8 @@ import type { DocumentKind, Documents, Language, Mode, Revision, Structure, Task
 import { useApplicationDraft } from './useApplicationDraft'
 import ApplySessionPanel from './ApplySessionPanel'
 import type { Profile } from './profile'
+import { parseAutoApplyOrigin } from './autoApply/workspaceModel'
+import { goBackOrNavigate } from './router'
 import './application-preparation.css'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -51,17 +53,32 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
   const editHref = profile ? `/profile/${profile.id}/edit?return_to=${encodeURIComponent(returnTo)}#profile-cv` : '/profile/new'
 
   const postingUrl = data?.job ? applicationPostingURL(data.job.url) : ''
+  const autoApplyOrigin = parseAutoApplyOrigin(window.location.search)
+  const backToAutoApplyDirect = autoApplyOrigin.fromAutoApply && !autoApplyOrigin.viaJob
   const backToJobHref = (() => {
     const p = new URLSearchParams(window.location.search)
+    p.delete('via')
     if (profileId) p.set('profile_id', profileId)
     return `/jobs/${jobId}${p.size ? `?${p}` : ''}`
   })()
+  const backHref = backToAutoApplyDirect ? autoApplyOrigin.returnHref : backToJobHref
+  const backLabel = backToAutoApplyDirect ? 'Back to Auto-apply' : 'Back to job'
 
   return <div className="app-shell application-workspace">
-    <SiteHeader active="applications" />
+    <SiteHeader active={autoApplyOrigin.fromAutoApply ? 'auto-apply' : 'applications'} />
     <main id="main-content" className="content application-finish-page">
       <div className="detail-top-bar">
-        <a className="back-link" href={backToJobHref}>← Back to job</a>
+        <a
+          className="back-link"
+          href={backHref}
+          onClick={event => {
+            if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+            event.preventDefault()
+            goBackOrNavigate(backHref)
+          }}
+        >
+          ← {backLabel}
+        </a>
         {postingUrl && <a className="settings-inline-link" href={postingUrl} target="_blank" rel="noopener noreferrer">Original post ↗</a>}
       </div>
       {error ? <p className="error-banner" role="alert">{error}</p> : !data ? <ApplyPrepSkeleton /> : <>
@@ -70,7 +87,10 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
           {data.profiles.length ? <label>Application profile<select value={profileId} onChange={event => {
             const next = event.target.value
             setProfileId(next)
-            history.replaceState(history.state, '', applicationStartLink(jobId, Number(next)))
+            const nextUrl = new URL(window.location.href)
+            if (next) nextUrl.searchParams.set('profile_id', next)
+            else nextUrl.searchParams.delete('profile_id')
+            history.replaceState(history.state, '', `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`)
           }}><option value="">Choose a profile</option>{data.profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
             : <a className="primary-button" href={`/profile/new?return_to=${encodeURIComponent(returnTo)}`}>Create profile</a>}
         </section> : !profile.cv ? <section className="application-finish-card"><h2>Attach a base CV</h2>

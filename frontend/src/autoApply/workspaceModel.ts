@@ -216,6 +216,108 @@ export function buildWorkspaceHash(
   return lane === 'needs_you' ? '#queue' : `#queue/${slug}`
 }
 
+export type AutoApplyOrigin = {
+  fromAutoApply: boolean
+  viaJob: boolean
+  returnHref: string
+  returnHash: string | null
+}
+
+export function buildAutoApplyReturnHref(rawReturn?: string | null): string {
+  const trimmed = (rawReturn || '').trim()
+  if (!trimmed) return '/auto-apply'
+  const parsed = parseWorkspaceHash(trimmed)
+  const canonical = buildWorkspaceHash(parsed.tab, parsed.lane, parsed.selectedId)
+  return `/auto-apply${canonical}`
+}
+
+export function buildAutoApplyJobHref(
+  jobId: number,
+  returnHash: string,
+  profileId?: number | null,
+): string {
+  const params = new URLSearchParams()
+  if (profileId != null && profileId > 0) params.set('profile_id', String(profileId))
+  params.set('from', 'auto-apply')
+  const parsed = parseWorkspaceHash(returnHash)
+  params.set('return', buildWorkspaceHash(parsed.tab, parsed.lane, parsed.selectedId))
+  return `/jobs/${jobId}?${params.toString()}`
+}
+
+export function buildAutoApplyEditDocsHref(
+  jobId: number,
+  returnHash: string,
+  profileId?: number | null,
+): string {
+  const params = new URLSearchParams()
+  if (profileId != null && profileId > 0) params.set('profile_id', String(profileId))
+  params.set('from', 'auto-apply')
+  const parsed = parseWorkspaceHash(returnHash)
+  params.set('return', buildWorkspaceHash(parsed.tab, parsed.lane, parsed.selectedId))
+  return `/jobs/${jobId}/apply?${params.toString()}`
+}
+
+export function parseAutoApplyOrigin(search: string): AutoApplyOrigin {
+  const params = new URLSearchParams(search)
+  if (params.get('from') !== 'auto-apply') {
+    return { fromAutoApply: false, viaJob: false, returnHref: '/auto-apply', returnHash: null }
+  }
+  const rawReturn = (params.get('return') || '').trim()
+  if (!rawReturn) {
+    return {
+      fromAutoApply: true,
+      viaJob: params.get('via') === 'job',
+      returnHref: '/auto-apply',
+      returnHash: null,
+    }
+  }
+  const parsed = parseWorkspaceHash(rawReturn)
+  const returnHash = buildWorkspaceHash(parsed.tab, parsed.lane, parsed.selectedId)
+  return {
+    fromAutoApply: true,
+    viaJob: params.get('via') === 'job',
+    returnHref: `/auto-apply${returnHash}`,
+    returnHash,
+  }
+}
+
+export function buildJobApplyHref(
+  jobId: number,
+  profileId: number | null,
+  currentSearch: string,
+): string {
+  const params = new URLSearchParams()
+  if (profileId != null && profileId > 0) params.set('profile_id', String(profileId))
+  const current = new URLSearchParams(currentSearch)
+  const from = current.get('from')
+  if (from === 'auto-apply') {
+    params.set('from', 'auto-apply')
+    const rawReturn = (current.get('return') || '').trim()
+    if (rawReturn) {
+      const parsed = parseWorkspaceHash(rawReturn)
+      params.set('return', buildWorkspaceHash(parsed.tab, parsed.lane, parsed.selectedId))
+    }
+    params.set('via', 'job')
+  } else if (from === 'applications') {
+    params.set('from', 'applications')
+    for (const key of ['profile_ids', 'status', 'statuses']) {
+      const value = current.get(key)
+      if (value !== null) params.set(key, value)
+    }
+  }
+  const query = params.toString()
+  return `/jobs/${jobId}/apply${query ? `?${query}` : ''}`
+}
+
+export function shouldPushInspectorHistory(
+  currentSelectedId: number | null,
+  nextSelectedId: number | null,
+  explicitReplace = false,
+): boolean {
+  if (explicitReplace) return false
+  return currentSelectedId === null && nextSelectedId !== null
+}
+
 export function groupNeedsYouItems(items: AutoApplicationItem[]): NeedsYouGroup[] {
   const uncertain: AutoApplicationItem[] = []
   const awaiting: AutoApplicationItem[] = []

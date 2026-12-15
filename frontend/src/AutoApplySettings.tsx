@@ -4,11 +4,13 @@ import Workspace from './autoApply/Workspace'
 import {
   buildWorkspaceHash,
   parseWorkspaceHash,
+  shouldPushInspectorHistory,
   type AutoApplyMode,
   type Channel,
   type WorkspaceLane,
   type WorkspaceTab,
 } from './autoApply/workspaceModel'
+import { NAVIGATION_EVENT } from './router'
 import { SkeletonBlock, SkeletonLine } from './Skeleton'
 import { sheetImportMessage } from './sheetImport'
 
@@ -148,39 +150,91 @@ export default function AutoApplySettings() {
   const [importError, setImportError] = useState('')
   const statusAbortRef = useRef<AbortController | null>(null)
 
-  const updateHash = useCallback((tab: WorkspaceTab, lane: WorkspaceLane, id: number | null) => {
-    const nextHash = buildWorkspaceHash(tab, lane, id)
-    if (window.location.hash !== nextHash) {
-      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`)
-    }
+  const isInspectorHistoryEntry = useCallback((): boolean => {
+    const state = window.history.state as { aaInspectorEntry?: unknown } | null
+    return Boolean(state && typeof state === 'object' && state.aaInspectorEntry === true)
   }, [])
 
+  const updateHash = useCallback((
+    tab: WorkspaceTab,
+    lane: WorkspaceLane,
+    id: number | null,
+    options: { push?: boolean; preserveInspectorState?: boolean } = {},
+  ) => {
+    const nextHash = buildWorkspaceHash(tab, lane, id)
+    const nextUrl = `${window.location.pathname}${window.location.search}${nextHash}`
+    const currentUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`
+    if (options.push) {
+      if (currentUrl !== nextUrl) {
+        window.history.pushState({ aaInspectorEntry: true }, '', nextUrl)
+      }
+      return
+    }
+    const existingState =
+      window.history.state && typeof window.history.state === 'object'
+        ? (window.history.state as Record<string, unknown>)
+        : null
+    const nextState = options.preserveInspectorState && isInspectorHistoryEntry()
+      ? existingState
+      : existingState
+        ? { ...existingState, aaInspectorEntry: false }
+        : null
+    if (currentUrl !== nextUrl || (existingState?.aaInspectorEntry === true && !options.preserveInspectorState)) {
+      window.history.replaceState(nextState, '', nextUrl)
+    }
+  }, [isInspectorHistoryEntry])
+
+  const handleCloseInspector = useCallback(() => {
+    if (isInspectorHistoryEntry() && window.history.length > 1) {
+      window.history.back()
+      return
+    }
+    setSelectedId(null)
+    updateHash('queue', activeLane, null, { push: false, preserveInspectorState: false })
+  }, [activeLane, isInspectorHistoryEntry, updateHash])
+
   const selectTab = useCallback((tab: WorkspaceTab) => {
+    if (tab === 'queue' && activeTab === 'queue' && selectedId !== null) {
+      handleCloseInspector()
+      return
+    }
+    const nextSelected = tab === 'queue' ? selectedId : null
     setActiveTab(tab)
-    updateHash(tab, activeLane, selectedId)
-  }, [activeLane, selectedId, updateHash])
+    setSelectedId(nextSelected)
+    updateHash(tab, activeLane, nextSelected, { push: false, preserveInspectorState: false })
+  }, [activeTab, activeLane, selectedId, handleCloseInspector, updateHash])
 
   const handleLaneChange = useCallback((lane: WorkspaceLane, nextSelected: number | null = null) => {
     setActiveTab('queue')
     setActiveLane(lane)
     setSelectedId(nextSelected)
-    updateHash('queue', lane, nextSelected)
+    updateHash('queue', lane, nextSelected, { push: false, preserveInspectorState: false })
   }, [updateHash])
 
-  const handleSelectId = useCallback((nextId: number | null) => {
+  const handleSelectId = useCallback((nextId: number | null, options: { replace?: boolean } = {}) => {
+    const push = shouldPushInspectorHistory(selectedId, nextId, options.replace)
     setSelectedId(nextId)
-    updateHash('queue', activeLane, nextId)
-  }, [activeLane, updateHash])
+    updateHash('queue', activeLane, nextId, {
+      push,
+      preserveInspectorState: nextId !== null,
+    })
+  }, [activeLane, selectedId, updateHash])
 
   useEffect(() => {
-    const onHashChange = () => {
+    const syncFromLocation = () => {
       const parsed = parseWorkspaceHash(window.location.hash)
       setActiveTab(parsed.tab)
       setActiveLane(parsed.lane)
       setSelectedId(parsed.selectedId)
     }
-    window.addEventListener('hashchange', onHashChange)
-    return () => window.removeEventListener('hashchange', onHashChange)
+    window.addEventListener('hashchange', syncFromLocation)
+    window.addEventListener('popstate', syncFromLocation)
+    window.addEventListener(NAVIGATION_EVENT, syncFromLocation)
+    return () => {
+      window.removeEventListener('hashchange', syncFromLocation)
+      window.removeEventListener('popstate', syncFromLocation)
+      window.removeEventListener(NAVIGATION_EVENT, syncFromLocation)
+    }
   }, [])
 
   const syncAllFormFields = useCallback((settings: AutoApplySettingsData) => {
@@ -600,6 +654,7 @@ export default function AutoApplySettings() {
         totalLedger={totalLedger}
         onLaneChange={handleLaneChange}
         onSelectId={handleSelectId}
+        onCloseInspector={handleCloseInspector}
         onOpenSettings={() => selectTab('settings')}
         onDataMutated={handleDataMutated}
         onRerunDryRun={handleRerunDryRun}

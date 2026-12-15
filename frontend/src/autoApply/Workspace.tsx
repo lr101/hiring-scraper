@@ -36,7 +36,8 @@ type Props = {
   dryRunDoneCount: number
   totalLedger: number
   onLaneChange: (lane: WorkspaceLane, selectedId?: number | null) => void
-  onSelectId: (id: number | null) => void
+  onSelectId: (id: number | null, options?: { replace?: boolean }) => void
+  onCloseInspector: () => void
   onOpenSettings: () => void
   onDataMutated: () => Promise<void>
   onRerunDryRun: () => Promise<void>
@@ -70,6 +71,7 @@ export default function Workspace({
   totalLedger,
   onLaneChange,
   onSelectId,
+  onCloseInspector,
   onOpenSettings,
   onDataMutated,
   onRerunDryRun,
@@ -91,7 +93,6 @@ export default function Workspace({
   const [actionNotice, setActionNotice] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
   const [docTab, setDocTab] = useState<InspectorDocTab>('cv')
-  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [approveArmedId, setApproveArmedId] = useState<number | null>(null)
   const [confirmRecheckLive, setConfirmRecheckLive] = useState(false)
@@ -104,7 +105,10 @@ export default function Workspace({
   const [hiddenIds, setHiddenIds] = useState<Set<number>>(() => new Set())
   const pendingUndoRef = useRef<PendingUndo | null>(null)
   const armTimerRef = useRef<number | null>(null)
+  const savedQueueScrollYRef = useRef<number | null>(null)
+  const prevSelectedIdRef = useRef<number | null>(selectedId)
   const pageSize = 40
+  const mobileInspectorOpen = selectedId !== null
 
   useEffect(() => {
     pendingUndoRef.current = pendingUndo
@@ -128,17 +132,30 @@ export default function Workspace({
   )
 
   useEffect(() => {
-    if (resolvedSelectedId !== selectedId && !loading) {
-      onSelectId(resolvedSelectedId)
+    if (selectedId !== null && resolvedSelectedId !== selectedId && !loading) {
+      onSelectId(resolvedSelectedId, { replace: true })
     }
   }, [resolvedSelectedId, selectedId, loading, onSelectId])
+
+  useEffect(() => {
+    const prev = prevSelectedIdRef.current
+    prevSelectedIdRef.current = selectedId
+    if (typeof window === 'undefined' || !window.matchMedia?.('(max-width: 760px)').matches) return
+    if (prev === null && selectedId !== null) {
+      window.scrollTo({ top: 0, behavior: 'auto' })
+    } else if (prev !== null && selectedId === null && savedQueueScrollYRef.current !== null) {
+      const scrollY = savedQueueScrollYRef.current
+      savedQueueScrollYRef.current = null
+      window.requestAnimationFrame(() => window.scrollTo({ top: scrollY, behavior: 'auto' }))
+    }
+  }, [selectedId])
 
   useEffect(() => {
     setPage(0)
     setBlocker('')
     setConfirmRecheckLive(false)
     setConfirmRegenerateLive(false)
-    setMobileInspectorOpen(false)
+    savedQueueScrollYRef.current = null
   }, [lane])
 
   useEffect(() => {
@@ -278,8 +295,7 @@ export default function Workspace({
     setActionNotice('')
     const nextId = pickNextSelection(visibleItems, item.id)
     setHiddenIds(prev => new Set(prev).add(item.id))
-    onSelectId(nextId)
-    if (nextId == null) setMobileInspectorOpen(false)
+    onSelectId(nextId, { replace: true })
     const timerId = window.setTimeout(() => {
       pendingUndoRef.current = null
       setPendingUndo(null)
@@ -325,8 +341,7 @@ export default function Workspace({
       const nextId = pickNextSelection(visibleItems, item.id)
       setClearedCount(prev => prev + 1)
       setActionNotice(`Approved ${item.job_title || 'application'} for sending.`)
-      onSelectId(nextId)
-      if (nextId == null) setMobileInspectorOpen(false)
+      onSelectId(nextId, { replace: true })
       reload()
       await onDataMutated()
     } finally {
@@ -341,8 +356,7 @@ export default function Workspace({
     try {
       const nextId = pickNextSelection(visibleItems, item.id)
       await commitResolve(item.id, 'skipped', true)
-      onSelectId(nextId)
-      if (nextId == null) setMobileInspectorOpen(false)
+      onSelectId(nextId, { replace: true })
     } finally {
       setBusyAction(null)
     }
@@ -362,7 +376,7 @@ export default function Workspace({
       }
       const nextId = pickNextSelection(visibleItems, item.id)
       setActionNotice(`Queued ${item.job_title || 'application'} for fresh eligibility & document checks.`)
-      onSelectId(nextId)
+      onSelectId(nextId, { replace: true })
       reload()
       await onDataMutated()
     } finally {
@@ -384,7 +398,7 @@ export default function Workspace({
       }
       const nextId = pickNextSelection(visibleItems, item.id)
       setActionNotice(`Queued fresh PDF render for ${item.job_title || 'application'}.`)
-      onSelectId(nextId)
+      onSelectId(nextId, { replace: true })
       reload()
       await onDataMutated()
     } finally {
@@ -406,7 +420,7 @@ export default function Workspace({
       }
       const nextId = pickNextSelection(visibleItems, item.id)
       setActionNotice(`Queued ${item.job_title || 'application'} to regenerate documents from your updated profile.`)
-      onSelectId(nextId)
+      onSelectId(nextId, { replace: true })
       reload()
       await onDataMutated()
     } finally {
@@ -500,9 +514,11 @@ export default function Workspace({
   const handleRowSelect = useCallback((id: number, preferredTab?: InspectorDocTab) => {
     setApproveArmedId(null)
     if (preferredTab) setDocTab(preferredTab)
+    if (selectedId === null && typeof window !== 'undefined' && window.matchMedia?.('(max-width: 760px)').matches) {
+      savedQueueScrollYRef.current = window.scrollY
+    }
     onSelectId(id)
-    setMobileInspectorOpen(true)
-  }, [onSelectId])
+  }, [onSelectId, selectedId])
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -522,14 +538,14 @@ export default function Workspace({
         event.preventDefault()
         const nextIdx = Math.min(visibleItems.length - 1, Math.max(0, selectedIndex + 1))
         setApproveArmedId(null)
-        onSelectId(visibleItems[nextIdx].id)
+        onSelectId(visibleItems[nextIdx].id, { replace: true })
         return
       }
       if (event.key === 'k' || event.key === 'ArrowUp') {
         event.preventDefault()
         const prevIdx = Math.max(0, selectedIndex - 1)
         setApproveArmedId(null)
-        onSelectId(visibleItems[prevIdx].id)
+        onSelectId(visibleItems[prevIdx].id, { replace: true })
         return
       }
       if (!selectedItem) return
@@ -630,7 +646,7 @@ export default function Workspace({
   const offset = page * pageSize
 
   return (
-    <section className="aa-workspace-shell" aria-label="Auto-apply triage workspace">
+    <section className={`aa-workspace-shell${mobileInspectorOpen ? ' is-mobile-inspecting' : ''}`} aria-label="Auto-apply triage workspace">
       {!settingsEnabled && totalLedger === 0 && (
         <div className="auto-apply-onboarding">
           <div>
@@ -941,6 +957,8 @@ export default function Workspace({
             {selectedItem && (
               <Inspector
                 item={selectedItem}
+                lane={lane}
+                position={selectedIndex >= 0 ? { current: selectedIndex + 1, total: visibleItems.length } : null}
                 activeDocTab={docTab}
                 onSelectDocTab={setDocTab}
                 approveArmed={approveArmedId === selectedItem.id}
@@ -948,14 +966,14 @@ export default function Workspace({
                 hasPrev={selectedIndex > 0}
                 hasNext={selectedIndex >= 0 && selectedIndex < visibleItems.length - 1}
                 onPrev={() => {
-                  if (selectedIndex > 0) onSelectId(visibleItems[selectedIndex - 1].id)
+                  if (selectedIndex > 0) onSelectId(visibleItems[selectedIndex - 1].id, { replace: true })
                 }}
                 onNext={() => {
                   if (selectedIndex >= 0 && selectedIndex < visibleItems.length - 1) {
-                    onSelectId(visibleItems[selectedIndex + 1].id)
+                    onSelectId(visibleItems[selectedIndex + 1].id, { replace: true })
                   }
                 }}
-                onCloseMobile={() => setMobileInspectorOpen(false)}
+                onCloseMobile={onCloseInspector}
                 onApprove={item => void handleApprove(item)}
                 onSkip={item => scheduleUndoableResolve(item, 'skipped')}
                 onMarkSent={item => scheduleUndoableResolve(item, 'sent')}
