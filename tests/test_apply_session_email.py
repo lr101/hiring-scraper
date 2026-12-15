@@ -9,35 +9,28 @@ import smtplib
 import unittest
 from unittest.mock import MagicMock, patch
 
-from fastapi.testclient import TestClient
 from sqlalchemy import select
-from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper.app import (
-    api,
-    application_documents_v2 as documents,
     apply_session,
     auto_apply,
     auto_apply_browser,
-    database,
 )
-from hiring_scraper.app.match_compute import current_score_version
 from hiring_scraper.app.models import (
-    ApplicationDocument,
-    ApplicationDocumentRender,
     ApplicationMomentumEvent,
-    AutoApplication,
     AutoApplySendReceipt,
-    AutoApplySettings,
-    Company,
     Job,
     JobApplication,
-    ProfileJobMatch,
     UserProfile,
-    utcnow,
 )
-from tests import pg
-from tests.test_auto_apply import APPLY_FROM, FakeSmtp, GATE_OFF_ENV, LIVE_ENV, SMTP_ENV, _cv_doc, _letter_doc
+from tests.test_auto_apply import (
+    APPLY_FROM,
+    AutoApplyPostgresTestCase,
+    FakeSmtp,
+    GATE_OFF_ENV,
+    LIVE_ENV,
+    SMTP_ENV,
+)
 
 
 class FakeImap:
@@ -268,101 +261,18 @@ class InteractiveEmailUnitTests(unittest.TestCase):
             self.assertEqual(err_forb.exception.status, 409)
 
 
-class InteractiveEmailDbTests(unittest.TestCase):
+class InteractiveEmailDbTests(AutoApplyPostgresTestCase):
     def setUp(self):
-        self.engine = pg.engine(self)
-        self.factory = sessionmaker(bind=self.engine, autoflush=False, expire_on_commit=False)
-        now = utcnow()
-        with self.factory.begin() as session:
-            profile = UserProfile(
-                name='Ada Example',
-                preferences={
-                    'application_details': {
-                        'first_name': 'Ada',
-                        'last_name': 'Example',
-                        'email': 'ada@fictional-mailbox.invalid',
-                    }
-                },
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(profile)
-            session.flush()
-            self.profile_id = profile.id
-            session.add(AutoApplySettings(
-                id=1, enabled=True, mode='live', min_score=60, manual_score=85,
-                daily_limit=25, form_automation=True, channels=['email', 'form'], updated_at=now,
-            ))
-
-    def _add_job(self, slug: str, *, company: str = 'Floth Real Estate GmbH',
-                 title: str = 'Projektmanager/in',
-                 description: str = 'Bewerbungen bitte per E-Mail an karriere@floth-real-estate.de.') -> int:
-        now = utcnow()
-        with self.factory.begin() as session:
-            comp = session.scalar(select(Company).where(Company.name == company))
-            if comp is None:
-                comp = Company(name=company, domain=f'{slug}.de', created_at=now, updated_at=now)
-                session.add(comp)
-                session.flush()
-            job = Job(
-                employer_company_id=comp.id,
-                title=title,
-                url=f'https://{slug}.de/jobs/{slug}',
-                description=description,
-                location_text='Berlin',
-                is_active=True,
-                first_seen_at=now,
-                last_seen_at=now,
-                raw_metadata={'company_name': company},
-            )
-            session.add(job)
-            session.flush()
-            session.add(ProfileJobMatch(
-                profile_id=self.profile_id,
-                job_id=job.id,
-                score=78,
-                match_tier='good',
-                eligible=True,
-                score_version=current_score_version(),
-                computed_at=now,
-            ))
-            return job.id
-
-    def _add_docs(self, job_id: int, language: str = 'de') -> None:
-        now = utcnow()
-        with self.factory.begin() as session:
-            for kind, body in (('cv', _cv_doc(language)), ('letter', _letter_doc(language))):
-                doc = ApplicationDocument(
-                    profile_id=self.profile_id, job_id=job_id, kind=kind, version=1,
-                    language=language, origin='ai', body=body, created_at=now,
-                )
-                session.add(doc)
-                session.flush()
-                template_key = documents.render_key(session, self.profile_id, kind, body)
-                session.add(ApplicationDocumentRender(
-                    profile_id=self.profile_id, job_id=job_id, kind=kind, version=1,
-                    template_key=template_key, pdf=b'%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n',
-                    pages=1, checks={'text_layer': True, 'readable': True, 'contact_visible': True, 'overflow': False, 'errors': []},
-                    created_at=now,
-                ))
-
-    def _client(self) -> TestClient:
-        def override_session():
-            with self.factory() as session:
-                yield session
-
-        api.app.dependency_overrides[database.get_session] = override_session
-        self.addCleanup(api.app.dependency_overrides.pop, database.get_session, None)
-        client = TestClient(api.app)
-        self.addCleanup(client.close)
-        return client
-
-    def _receipts(self) -> list[AutoApplySendReceipt]:
-        with self.factory() as session:
-            return list(session.scalars(select(AutoApplySendReceipt)).all())
+        super().setUp()
+        self._settings(enabled=True, mode='live', form_automation=True, channels=['email', 'form'])
 
     def test_send_interactive_email_reserves_before_data_advances_journey_and_blocks_replay(self):
-        job_id = self._add_job('floth-1')
+        job_id = self._add_job(
+            'floth-1',
+            company='Floth Real Estate GmbH',
+            title='Projektmanager/in',
+            description='Bewerbungen bitte per E-Mail an karriere@floth-real-estate.de.',
+        )
         receipts_seen_at_data: list[int] = []
 
         def check_receipt_before_data():
@@ -430,7 +340,10 @@ class InteractiveEmailDbTests(unittest.TestCase):
         self.assertEqual(len(smtp.messages), 1)
 
         # A second role at the same company within 15 days is also blocked.
-        other_job = self._add_job('floth-2', company='Floth Real Estate GmbH', title='Bauleiter/in')
+        other_job = self._add_job(
+            'floth-2', company='Floth Real Estate GmbH', title='Bauleiter/in',
+            description='Bewerbungen bitte per E-Mail an karriere@floth-real-estate.de.',
+        )
         with patch.dict(os.environ, GATE_OFF_ENV):
             with self.assertRaises(auto_apply.InteractiveEmailError) as ctx2:
                 auto_apply.send_interactive_application_email(
@@ -446,7 +359,10 @@ class InteractiveEmailDbTests(unittest.TestCase):
         self.assertEqual(ctx2.exception.status, 409)
 
     def test_pre_data_failure_releases_receipt_and_allows_retry(self):
-        job_id = self._add_job('floth-retry')
+        job_id = self._add_job(
+            'floth-retry', company='Floth Retry GmbH', title='Projektmanager/in',
+            description='Bewerbungen bitte per E-Mail an karriere@floth-real-estate.de.',
+        )
         failing_smtp = FakeSmtp(fail={'rcpt': smtplib.SMTPConnectError(421, b'try later')})
         files = {'cv': ('Lebenslauf.pdf', b'%PDF-1.4\ncv\n%%EOF\n')}
         with patch.dict(os.environ, GATE_OFF_ENV):
@@ -480,7 +396,10 @@ class InteractiveEmailDbTests(unittest.TestCase):
         self.assertEqual(len(self._receipts()), 1)
 
     def test_post_data_failure_keeps_receipt_and_returns_uncertain(self):
-        job_id = self._add_job('floth-uncertain')
+        job_id = self._add_job(
+            'floth-uncertain', company='Floth Uncertain GmbH', title='Projektmanager/in',
+            description='Bewerbungen bitte per E-Mail an karriere@floth-real-estate.de.',
+        )
         dropping_smtp = FakeSmtp(fail={'data': smtplib.SMTPServerDisconnected('dropped during DATA')})
         files = {'cv': ('Lebenslauf.pdf', b'%PDF-1.4\ncv\n%%EOF\n')}
         with patch.dict(os.environ, GATE_OFF_ENV):
@@ -541,8 +460,11 @@ class InteractiveEmailDbTests(unittest.TestCase):
             self.assertEqual(ctx2.exception.status, 422)
 
     def test_apply_sessions_api_exposes_email_suggestion_and_sends_direct_email(self):
-        job_id = self._add_job('floth-api')
-        self._add_docs(job_id, 'de')
+        job_id = self._add_job(
+            'floth-api', company='Floth Api GmbH', title='Projektmanager/in',
+            description='Bewerbungen bitte per E-Mail an karriere@floth-real-estate.de.',
+        )
+        self._add_ready_docs(job_id, 'de')
         client = self._client()
         smtp = FakeSmtp()
 
@@ -588,27 +510,7 @@ class InteractiveEmailDbTests(unittest.TestCase):
             company='Floth Auto GmbH',
             description='Wir suchen einen Projektmanager (m/w/d) für spannende Immobilienprojekte.',
         )
-        self._add_docs(job_id, 'de')
-        now = utcnow()
-        with self.factory.begin() as session:
-            doc_meta = auto_apply.verified_documents(session, session.get(UserProfile, self.profile_id), session.get(Job, job_id))
-            row = AutoApplication(
-                profile_id=self.profile_id,
-                job_id=job_id,
-                vacancy_key=f'job:{job_id}',
-                company_keys=['floth auto'],
-                channel='form',
-                target='https://floth-auto.de/jobs/floth-auto',
-                mode='live',
-                state='ready',
-                documents=doc_meta,
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(row)
-            session.flush()
-            ledger_id = row.id
-
+        self._add_ready_docs(job_id, 'de')
         smtp = FakeSmtp()
         with patch.dict(os.environ, {**LIVE_ENV, **SMTP_ENV}), \
                 patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
@@ -619,7 +521,9 @@ class InteractiveEmailDbTests(unittest.TestCase):
                     'fallback_email': 'bewerbung@floth-auto.de',
                     'page_emails': [],
                 }):
-            outcome = auto_apply.execute_form_application(ledger_id, session_factory=self.factory, smtp_connect=smtp)
+            self._plan_and_prepare()
+            self.assertEqual(self._rows(job_id)[0].channel, 'form')
+            outcome = auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp)
         self.assertEqual(outcome, 'sent')
         self.assertEqual(smtp.recipients, ['bewerbung@floth-auto.de'])
 
