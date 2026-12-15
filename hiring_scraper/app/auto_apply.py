@@ -469,6 +469,11 @@ def ledger_counts(session: Session, profile_id: int | None, settings: AutoApplyS
                 counts[f'manual_{mode}'] = int(count)
     counts['sent_today'] = live_sends_today(session, profile_id) if profile_id is not None else 0
     counts['daily_limit'] = min(int(settings.daily_limit), 25) if settings is not None else 25
+    stale = stale_summary(session, profile_id)
+    counts['stale_live'] = stale['live']['count']
+    counts['stale_dry_run'] = stale['dry_run']['count']
+    counts['stale_live_hand_edited'] = stale['live']['hand_edited']
+    counts['stale_dry_run_hand_edited'] = stale['dry_run']['hand_edited']
     return counts
 
 
@@ -3403,6 +3408,254 @@ def recheck_single_application(session: Session, ledger_id: int) -> AutoApplicat
     return row
 
 
+REGENERABLE_STATES_BY_MODE: dict[str, tuple[str, ...]] = {
+    'live': ('awaiting_approval', 'ready', 'needs_manual'),
+    'dry_run': ('dry_run_done', 'ready', 'needs_manual'),
+}
+REGENERATE_BATCH_LIMIT = 200
+
+
+def _row_is_regenerable_state(row: AutoApplication) -> bool:
+    if (
+        row.job_id is None
+        or row.send_attempted
+        or row.claim_token is not None
+        or row.sending_started_at is not None
+        or row.sent_at is not None
+        or row.message_id is not None
+    ):
+        return False
+    if row.state not in REGENERABLE_STATES_BY_MODE.get(row.mode, ()):
+        return False
+    if row.state == 'needs_manual' and (row.reason or '') == 'bounced':
+        return False
+    return True
+
+
+def batch_stale_doc_info(session: Session, rows: list[AutoApplication]) -> dict[int, dict[str, bool]]:
+    candidates = [row for row in rows if _row_is_regenerable_state(row)]
+    if not candidates:
+        return {}
+    pairs = sorted({(row.profile_id, int(row.job_id)) for row in candidates if row.job_id is not None})
+    latest_by_pair: dict[tuple[int, int], dict[str, dict[str, Any]]] = {}
+    if pairs:
+        for profile_id, job_id, kind, version, origin, stale_inputs in session.execute(
+            select(
+                ApplicationDocument.profile_id,
+                ApplicationDocument.job_id,
+                ApplicationDocument.kind,
+                ApplicationDocument.version,
+                ApplicationDocument.origin,
+                ApplicationDocument.stale_inputs,
+            )
+            .distinct(ApplicationDocument.profile_id, ApplicationDocument.job_id, ApplicationDocument.kind)
+            .where(tuple_(ApplicationDocument.profile_id, ApplicationDocument.job_id).in_(pairs))
+            .order_by(
+                ApplicationDocument.profile_id,
+                ApplicationDocument.job_id,
+                ApplicationDocument.kind,
+                ApplicationDocument.version.desc(),
+            )
+        ).all():
+            latest_by_pair.setdefault((int(profile_id), int(job_id)), {})[kind] = {
+                'version': int(version),
+                'origin': origin,
+                'stale_inputs': bool(stale_inputs),
+            }
+
+    row_ids = [row.id for row in candidates]
+    receipted_ids = set(
+        session.scalars(
+            select(AutoApplySendReceipt.auto_application_id).where(
+                AutoApplySendReceipt.auto_application_id.in_(row_ids),
+            )
+        ).all()
+    )
+
+    info: dict[int, dict[str, bool]] = {}
+    for row in candidates:
+        receipted = row.id in receipted_ids
+        latest_docs = latest_by_pair.get((row.profile_id, int(row.job_id)), {})
+        meta = row.documents if isinstance(row.documents, dict) else {}
+        has_pinned = bool(isinstance(meta.get('cv'), dict) or isinstance(meta.get('letter'), dict))
+        latest_stale = any(doc['stale_inputs'] for doc in latest_docs.values())
+        pinned_stale = False
+        if has_pinned:
+            for kind in ('cv', 'letter'):
+                pinned = _document_meta_entry(meta, kind)
+                if pinned is None:
+                    continue
+                latest_doc = latest_docs.get(kind)
+                if latest_doc is None or latest_doc['version'] != pinned[0] or latest_doc['stale_inputs']:
+                    pinned_stale = True
+                    break
+        has_user_edits = any(doc['origin'] != 'ai' for doc in latest_docs.values())
+        stale_inputs = bool(not receipted and (has_pinned or latest_docs) and (latest_stale or pinned_stale))
+        info[row.id] = {
+            'stale_inputs': stale_inputs,
+            'has_user_edits': has_user_edits,
+            'receipted': receipted,
+        }
+    return info
+
+
+def stale_summary(session: Session, profile_id: int | None) -> dict[str, dict[str, int]]:
+    summary = {
+        'live': {'count': 0, 'hand_edited': 0},
+        'dry_run': {'count': 0, 'hand_edited': 0},
+    }
+    if profile_id is None:
+        return summary
+    rows = session.scalars(
+        select(AutoApplication)
+        .join(Job, Job.id == AutoApplication.job_id)
+        .where(
+            AutoApplication.profile_id == profile_id,
+            AutoApplication.state.in_(('awaiting_approval', 'dry_run_done', 'ready', 'needs_manual')),
+            AutoApplication.send_attempted.is_(False),
+            AutoApplication.claim_token.is_(None),
+            AutoApplication.sending_started_at.is_(None),
+            AutoApplication.sent_at.is_(None),
+            AutoApplication.message_id.is_(None),
+            Job.is_active.is_(True),
+            Job.closed_at.is_(None),
+        )
+    ).all()
+    if not rows:
+        return summary
+    stale_info = batch_stale_doc_info(session, rows)
+    for row in rows:
+        entry = stale_info.get(row.id)
+        if not entry or not entry['stale_inputs']:
+            continue
+        bucket = summary.get(row.mode)
+        if bucket is None:
+            continue
+        if entry['has_user_edits']:
+            bucket['hand_edited'] += 1
+        else:
+            bucket['count'] += 1
+    return summary
+
+
+def _queue_row_for_regeneration(row: AutoApplication, now: datetime) -> None:
+    row.state = 'queued'
+    row.reason = None
+    row.next_attempt_at = None
+    row.layout_repair_digest = None
+    row.documents = {}
+    row.updated_at = now
+    _reset_notification(row)
+    append_log(row, 'user', 'Queued to regenerate documents after profile changes.')
+
+
+def regenerate_stale_applications(
+    session: Session,
+    mode: str | None = None,
+    *,
+    limit: int = REGENERATE_BATCH_LIMIT,
+) -> dict[str, Any]:
+    acquire_authorise_lock(session)
+    settings = get_or_create_settings(session, for_update=True)
+    target_mode = mode or effective_mode(settings.mode)
+    if not settings.enabled or target_mode != settings.mode or target_mode != effective_mode(settings.mode):
+        raise HTTPException(409, 'Enable auto-apply in the selected mode before regenerating applications.')
+    if target_mode == 'live' and settings.paused_at:
+        raise HTTPException(409, 'Live sending is paused.')
+    profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
+    if profile is None:
+        raise HTTPException(404, 'Profile not found.')
+
+    cap = max(1, min(int(limit), REGENERATE_BATCH_LIMIT))
+    rows = session.scalars(
+        select(AutoApplication)
+        .where(
+            AutoApplication.profile_id == profile.id,
+            AutoApplication.mode == target_mode,
+            AutoApplication.state.in_(REGENERABLE_STATES_BY_MODE[target_mode]),
+            AutoApplication.send_attempted.is_(False),
+            AutoApplication.claim_token.is_(None),
+            AutoApplication.sending_started_at.is_(None),
+            AutoApplication.sent_at.is_(None),
+            AutoApplication.message_id.is_(None),
+            AutoApplication.job_id.is_not(None),
+        )
+        .order_by(AutoApplication.id)
+        .with_for_update()
+    ).all()
+    if not rows:
+        return {'queued': 0, 'skipped_hand_edited': 0, 'skipped_inactive': 0, 'remaining': 0, 'total': 0}
+
+    stale_info = batch_stale_doc_info(session, rows)
+    active_job_ids = set(
+        session.scalars(
+            select(Job.id).where(
+                Job.id.in_(sorted({int(row.job_id) for row in rows if row.job_id is not None})),
+                Job.is_active.is_(True),
+                Job.closed_at.is_(None),
+            )
+        ).all()
+    )
+
+    now = utcnow()
+    queued = 0
+    skipped_hand_edited = 0
+    skipped_inactive = 0
+    remaining = 0
+    for row in rows:
+        entry = stale_info.get(row.id)
+        if not entry or not entry['stale_inputs']:
+            continue
+        if row.job_id not in active_job_ids:
+            skipped_inactive += 1
+            continue
+        if entry['has_user_edits']:
+            skipped_hand_edited += 1
+            continue
+        if queued >= cap:
+            remaining += 1
+            continue
+        _queue_row_for_regeneration(row, now)
+        queued += 1
+    return {
+        'queued': queued,
+        'skipped_hand_edited': skipped_hand_edited,
+        'skipped_inactive': skipped_inactive,
+        'remaining': remaining,
+        'total': queued + skipped_hand_edited + skipped_inactive + remaining,
+    }
+
+
+def regenerate_single_application(session: Session, ledger_id: int) -> AutoApplication:
+    acquire_authorise_lock(session)
+    settings = get_or_create_settings(session, for_update=True)
+    row = session.scalar(select(AutoApplication).where(AutoApplication.id == ledger_id).with_for_update())
+    if row is None:
+        raise HTTPException(404, 'Auto-apply record not found.')
+    mode = effective_mode(settings.mode)
+    if not settings.enabled or row.mode != settings.mode or row.mode != mode:
+        raise HTTPException(409, 'Enable auto-apply in this application’s mode before regenerating.')
+    if mode == 'live' and settings.paused_at:
+        raise HTTPException(409, 'Live sending is paused.')
+    if not _row_is_regenerable_state(row):
+        raise HTTPException(409, f'Cannot regenerate application in state {row.state}.')
+    receipted = session.scalar(
+        select(AutoApplySendReceipt.job_id)
+        .where(AutoApplySendReceipt.auto_application_id == row.id)
+        .limit(1)
+    ) is not None
+    if receipted:
+        raise HTTPException(409, 'Cannot regenerate an application that already has a send receipt.')
+    job = session.get(Job, row.job_id)
+    if job is None or not job.is_active or job.closed_at is not None:
+        raise HTTPException(409, 'This job is no longer active.')
+    entry = batch_stale_doc_info(session, [row]).get(row.id) or {}
+    if entry.get('has_user_edits'):
+        raise HTTPException(409, 'Documents were edited by hand; open Edit documents to regenerate them.')
+    _queue_row_for_regeneration(row, utcnow())
+    return row
+
+
 def rerender_auto_application(session: Session, ledger_id: int) -> AutoApplication:
     acquire_authorise_lock(session)
     row = session.scalar(select(AutoApplication).where(AutoApplication.id == ledger_id).with_for_update())
@@ -4170,6 +4423,7 @@ def auto_application_json(
     include_log: bool = True,
     blocker: str | None = None,
     doc_summary: dict[str, dict[str, Any] | None] | None = None,
+    stale_info: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     job = row.job
     docs = row.documents if isinstance(row.documents, dict) else {}
@@ -4181,12 +4435,23 @@ def auto_application_json(
         for entry in (doc_summary or {}).values()
         if isinstance(entry, dict)
     )
+    stale_inputs = bool((stale_info or {}).get('stale_inputs'))
+    has_user_edits = bool((stale_info or {}).get('has_user_edits'))
+    receipted = bool((stale_info or {}).get('receipted'))
     log_entries = list(row.log or [])
     last_event = log_entries[-1] if log_entries else None
     has_approval = isinstance(docs.get('approval'), dict)
+    can_regenerate = bool(
+        _row_is_regenerable_state(row)
+        and not receipted
+        and stale_inputs
+        and not has_user_edits
+        and (job is None or (job.is_active and job.closed_at is None))
+    )
     can_rerender = bool(
         row.job_id is not None
         and has_docs
+        and not stale_inputs
         and not row.send_attempted
         and not has_approval
         and (
@@ -4228,12 +4493,17 @@ def auto_application_json(
             blocker=resolved_blocker,
             send_attempted=bool(row.send_attempted),
             pdf_issue_count=pdf_issue_count,
+            stale_inputs=stale_inputs,
+            has_user_edits=has_user_edits,
         ),
         'attempts': int(row.attempts or 0),
         'next_attempt_at': row.next_attempt_at.isoformat() if row.next_attempt_at else None,
         'message_id': row.message_id,
         'has_documents': has_docs,
         'documents_summary': doc_summary,
+        'stale_inputs': stale_inputs,
+        'has_user_edits': has_user_edits,
+        'can_regenerate': can_regenerate,
         'can_rerender': can_rerender,
         'can_recheck': can_recheck,
         'last_event': last_event,
@@ -4294,7 +4564,8 @@ def _document_meta_entry(meta: dict[str, Any], kind: str) -> tuple[int, str] | N
 def auto_application_detail_json(session: Session, row: AutoApplication, notify_configured: bool = False) -> dict[str, Any]:
     from hiring_scraper.app import auto_apply_inbox
 
-    base = auto_application_json(row, notify_configured)
+    stale_info = batch_stale_doc_info(session, [row]).get(row.id)
+    base = auto_application_json(row, notify_configured, stale_info=stale_info)
     profile = session.get(UserProfile, row.profile_id)
     job = row.job
     name = _applicant_name(profile)

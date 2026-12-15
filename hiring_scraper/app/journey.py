@@ -420,7 +420,14 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
         item['profile_match'] = cards[(application.profile_id, application.job_id)]
         items.append(item)
     analysis_backlog = _analysis_backlog(session, selected_ids)
+    from hiring_scraper.app.application_documents_v2 import stale_journey_summary
+    stale_documents = {'stale_count': 0, 'in_progress_count': 0, 'hand_edited_count': 0}
+    for profile_id in selected_ids:
+        part = stale_journey_summary(session, profile_id)
+        stale_documents['stale_count'] += part['stale_count']
+        stale_documents['in_progress_count'] += part['in_progress_count']
+        stale_documents['hand_edited_count'] += part['hand_edited_count']
     return {'profile_ids': selected_ids, 'items': items, 'counts': counts,
             'total': total,
             'offset': offset, 'limit': limit, 'sort': sort, 'matching_pending': matching_pending,
-            'analysis_backlog': analysis_backlog}
+            'analysis_backlog': analysis_backlog, 'stale_documents': stale_documents}

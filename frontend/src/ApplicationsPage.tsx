@@ -50,8 +50,9 @@ type MatchingJob = {
 }
 type ProfiledJob = MatchingJob & { profileId: number; profileName: string }
 type SavedProfile = Profile & { id: number }
-type JobsPage = { items: Array<MatchingJob & { profile_id: number; profile_name: string }>; total: number; counts: Record<ApplicationStatus, number>; matching_pending?: boolean; analysis_backlog?: number }
-type ApplicationResultsPage = { jobs: ProfiledJob[]; total: number; counts: Record<ApplicationStatus, number>; matchingPending: boolean; analysisBacklog?: number }
+type StaleDocumentsSummary = { stale_count: number; in_progress_count: number; hand_edited_count: number }
+type JobsPage = { items: Array<MatchingJob & { profile_id: number; profile_name: string }>; total: number; counts: Record<ApplicationStatus, number>; matching_pending?: boolean; analysis_backlog?: number; stale_documents?: StaleDocumentsSummary }
+type ApplicationResultsPage = { jobs: ProfiledJob[]; total: number; counts: Record<ApplicationStatus, number>; matchingPending: boolean; analysisBacklog?: number; staleDocuments?: StaleDocumentsSummary }
 
 const MAX_CACHED_RESULT_PAGES = 32
 
@@ -98,6 +99,7 @@ async function requestApplicationPage(
     total: data.total,
     matchingPending: data.matching_pending === true,
     analysisBacklog: typeof data.analysis_backlog === 'number' ? data.analysis_backlog : 0,
+    staleDocuments: data.stale_documents,
   }
 }
 
@@ -157,6 +159,9 @@ export default function ApplicationsPage() {
   const [error, setError] = useState('')
   const [matchingPending, setMatchingPending] = useState(false)
   const [analysisBacklog, setAnalysisBacklog] = useState(0)
+  const [staleDocuments, setStaleDocuments] = useState<StaleDocumentsSummary>({ stale_count: 0, in_progress_count: 0, hand_edited_count: 0 })
+  const [regeneratingStale, setRegeneratingStale] = useState(false)
+  const prevInProgressRef = useRef(0)
   const [notice, setNotice] = useState('')
   const [noticeKind, setNoticeKind] = useState<'standard' | 'applied' | 'milestone'>('standard')
   const [momentum, setMomentum] = useState<ApplicationMomentum | null>(null)
@@ -275,8 +280,11 @@ export default function ApplicationsPage() {
       return requestApplicationPage(profileKey, selectedStatuses, sort, selectedOffset)
     }).then(page => {
       if (generation === cacheGenerationRef.current) {
-        if (page.matchingPending || (page.analysisBacklog ?? 0) > 0) pageCacheRef.current.clear()
-        else cacheApplicationResults(pageCacheRef.current, key, page)
+        if (page.matchingPending || (page.analysisBacklog ?? 0) > 0 || (page.staleDocuments?.in_progress_count ?? 0) > 0) {
+          pageCacheRef.current.clear()
+        } else {
+          cacheApplicationResults(pageCacheRef.current, key, page)
+        }
       }
       return page
     }).finally(() => {
@@ -319,6 +327,7 @@ export default function ApplicationsPage() {
       setJobs([])
       setCounts(Object.fromEntries(applicationStatuses.map(item => [item.value, 0])) as Record<ApplicationStatus, number>)
       setMatchingPending(false)
+      setStaleDocuments({ stale_count: 0, in_progress_count: 0, hand_edited_count: 0 })
       setCountsProfileKey('')
       setTotalVisible(0)
       setResultQueryKey(queryKey)
@@ -350,6 +359,13 @@ export default function ApplicationsPage() {
       setJobs(resultPage.jobs)
       setMatchingPending(resultPage.matchingPending)
       setAnalysisBacklog(resultPage.analysisBacklog ?? 0)
+      if (resultPage.staleDocuments) {
+        if (prevInProgressRef.current > 0 && resultPage.staleDocuments.in_progress_count === 0) {
+          setFocusRefreshKey(current => current + 1)
+        }
+        prevInProgressRef.current = resultPage.staleDocuments.in_progress_count
+        setStaleDocuments(resultPage.staleDocuments)
+      }
       setCounts(resultPage.counts)
       setCountsProfileKey(activeProfileKey)
       setTotalVisible(resultPage.total)
@@ -366,6 +382,16 @@ export default function ApplicationsPage() {
     const timer = window.setTimeout(() => setReloadKey(current => current + 1), 2000)
     return () => window.clearTimeout(timer)
   }, [refreshingMatches, loading, error, hasSavingJob, queryKey, reloadKey])
+
+  useEffect(() => {
+    if (staleDocuments.in_progress_count <= 0 || loading || hasSavingJob || !activeProfileKey) return
+    const timer = window.setTimeout(() => {
+      pageCacheRef.current.clear()
+      invalidateInFlightPageRequests()
+      setReloadKey(current => current + 1)
+    }, 5000)
+    return () => window.clearTimeout(timer)
+  }, [staleDocuments.in_progress_count, loading, hasSavingJob, activeProfileKey, reloadKey])
 
   useEffect(() => {
     if (!profilesReady || !activeProfileKey || hasSavingJob || loading) return
@@ -636,6 +662,76 @@ export default function ApplicationsPage() {
     activateCachedPage(activeProfileKey, statuses, sortBy, previousOffset)
   }
 
+  async function regenerateStaleDocuments() {
+    if (regeneratingStale || !activeProfileIds.length) return
+    setRegeneratingStale(true)
+    setError('')
+    setNotice('')
+    try {
+      let totalQueued = 0
+      let totalRunning = 0
+      let totalHandEdited = 0
+      let totalRemaining = 0
+      let nextStaleCount = 0
+      let nextInProgressCount = 0
+      let nextHandEditedCount = 0
+      for (const profileId of activeProfileIds) {
+        const response = await fetch(`${API}/api/v1/profiles/${profileId}/application-documents/regenerate-stale`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'full' }),
+        })
+        const data = await response.json().catch(() => ({})) as {
+          detail?: string
+          queued?: number
+          already_running?: number
+          skipped_hand_edited?: number
+          remaining?: number
+          stale_count?: number
+          in_progress_count?: number
+          hand_edited_count?: number
+        }
+        if (!response.ok) {
+          throw new Error(typeof data.detail === 'string' ? data.detail : 'Could not regenerate outdated documents.')
+        }
+        totalQueued += Number(data.queued ?? 0)
+        totalRunning += Number(data.already_running ?? 0)
+        totalHandEdited += Number(data.skipped_hand_edited ?? 0)
+        totalRemaining += Number(data.remaining ?? 0)
+        nextStaleCount += Number(data.stale_count ?? 0)
+        nextInProgressCount += Number(data.in_progress_count ?? 0)
+        nextHandEditedCount += Number(data.hand_edited_count ?? 0)
+      }
+      prevInProgressRef.current = nextInProgressCount
+      setStaleDocuments({
+        stale_count: nextStaleCount,
+        in_progress_count: nextInProgressCount,
+        hand_edited_count: nextHandEditedCount,
+      })
+      pageCacheRef.current.clear()
+      invalidateInFlightPageRequests()
+      setReloadKey(current => current + 1)
+      const extras: string[] = []
+      if (totalHandEdited > 0) extras.push(`${totalHandEdited} hand-edited kept`)
+      if (totalRemaining > 0) extras.push(`${totalRemaining} waiting for queue space`)
+      const suffix = extras.length > 0 ? ` (${extras.join(', ')})` : ''
+      if (totalQueued > 0) {
+        setNotice(`Queued ${totalQueued} ${totalQueued === 1 ? 'application' : 'applications'} to regenerate documents from your updated profile${suffix}.`)
+        setNoticeKind('standard')
+      } else if (totalRunning > 0) {
+        setNotice(`Already regenerating ${totalRunning} ${totalRunning === 1 ? 'application' : 'applications'}${suffix}.`)
+        setNoticeKind('standard')
+      } else {
+        setNotice(`No outdated AI documents to regenerate${suffix}.`)
+        setNoticeKind('standard')
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not regenerate outdated documents.')
+    } finally {
+      setRegeneratingStale(false)
+    }
+  }
+
   function cardHref(job: ProfiledJob) {
     const query = new URLSearchParams({ profile_id: String(job.profileId), profile_ids: activeProfileKey, from: 'applications' })
     query.set('statuses', statuses.length ? statuses.join(',') : 'all')
@@ -813,6 +909,34 @@ export default function ApplicationsPage() {
       </section>}
 
       {error && <div className="error-banner" role="alert">{error}</div>}
+      {profilesReady && profiles.length > 0 && (staleDocuments.stale_count > 0 || staleDocuments.in_progress_count > 0 || staleDocuments.hand_edited_count > 0) && (
+        <div className="journey-stale-banner" role="status" aria-label="Outdated application documents">
+          <div className="journey-stale-copy">
+            <strong>Profile changed</strong>
+            <span>
+              {staleDocuments.stale_count > 0
+                ? `${staleDocuments.stale_count} prepared ${staleDocuments.stale_count === 1 ? 'application has' : 'applications have'} outdated documents.`
+                : staleDocuments.in_progress_count > 0
+                  ? `Regenerating ${staleDocuments.in_progress_count} ${staleDocuments.in_progress_count === 1 ? 'application' : 'applications'} with your updated profile…`
+                  : 'Prepared applications have outdated hand-edited documents.'}
+              {staleDocuments.stale_count > 0 && staleDocuments.in_progress_count > 0
+                && ` ${staleDocuments.in_progress_count} already regenerating.`}
+              {staleDocuments.hand_edited_count > 0
+                && ` ${staleDocuments.hand_edited_count} hand-edited ${staleDocuments.hand_edited_count === 1 ? 'draft is' : 'drafts are'} kept until you regenerate it on the job page.`}
+            </span>
+          </div>
+          {staleDocuments.stale_count > 0 && (
+            <button
+              type="button"
+              className="journey-stale-action"
+              disabled={regeneratingStale}
+              onClick={() => void regenerateStaleDocuments()}
+            >
+              {regeneratingStale ? 'Queuing…' : `Regenerate all (${staleDocuments.stale_count})`}
+            </button>
+          )}
+        </div>
+      )}
       {refreshingMatches && <p className="journey-notice" role="status">
         Finding matching roles… Your saved roles are available while matches update.
       </p>}

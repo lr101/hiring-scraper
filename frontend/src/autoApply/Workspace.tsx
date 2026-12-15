@@ -12,6 +12,7 @@ import {
   type AutoApplyMode,
   type LanesSummary,
   type RecheckScan,
+  type StaleSummary,
   type WorkspaceLane,
 } from './workspaceModel'
 
@@ -82,6 +83,7 @@ export default function Workspace({
   const [lanes, setLanes] = useState<LanesSummary | null>(null)
   const [blockers, setBlockers] = useState<Record<string, number>>({})
   const [recheck, setRecheck] = useState<RecheckScan | null>(null)
+  const [staleSummary, setStaleSummary] = useState<StaleSummary | null>(null)
   const [activeMode, setActiveMode] = useState<AutoApplyMode>(settingsMode)
   const [loading, setLoading] = useState(true)
   const [listError, setListError] = useState('')
@@ -94,6 +96,8 @@ export default function Workspace({
   const [approveArmedId, setApproveArmedId] = useState<number | null>(null)
   const [confirmRecheckLive, setConfirmRecheckLive] = useState(false)
   const [startingRecheck, setStartingRecheck] = useState(false)
+  const [confirmRegenerateLive, setConfirmRegenerateLive] = useState(false)
+  const [regeneratingStale, setRegeneratingStale] = useState(false)
   const [clearedCount, setClearedCount] = useState(0)
   const [showShortcuts, setShowShortcuts] = useState(false)
   const [pendingUndo, setPendingUndo] = useState<PendingUndo | null>(null)
@@ -133,6 +137,7 @@ export default function Workspace({
     setPage(0)
     setBlocker('')
     setConfirmRecheckLive(false)
+    setConfirmRegenerateLive(false)
     setMobileInspectorOpen(false)
   }, [lane])
 
@@ -159,6 +164,7 @@ export default function Workspace({
           lanes?: LanesSummary
           blockers?: Record<string, number>
           recheck?: RecheckScan | null
+          stale?: StaleSummary | null
           active_mode?: AutoApplyMode
         }>
       })
@@ -169,6 +175,7 @@ export default function Workspace({
         if (data.active_mode) setActiveMode(data.active_mode)
         setBlockers(data.blockers ?? {})
         setRecheck(data.recheck ?? null)
+        setStaleSummary(data.stale ?? null)
         if (lane === 'needs_you' && blocker && !(data.blockers ?? {})[blocker]) {
           setBlocker('')
         }
@@ -385,6 +392,72 @@ export default function Workspace({
     }
   }, [flushPendingUndo, visibleItems, onSelectId, reload, onDataMutated])
 
+  const handleRegenerateSingle = useCallback(async (item: AutoApplicationItem) => {
+    flushPendingUndo()
+    setBusyAction('regenerate')
+    setActionError('')
+    setActionNotice('')
+    try {
+      const response = await fetch(`${API}/api/v1/auto-apply/applications/${item.id}/regenerate`, { method: 'POST' })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) {
+        setActionError(typeof data?.detail === 'string' ? data.detail : 'Could not queue document regeneration.')
+        return
+      }
+      const nextId = pickNextSelection(visibleItems, item.id)
+      setActionNotice(`Queued ${item.job_title || 'application'} to regenerate documents from your updated profile.`)
+      onSelectId(nextId)
+      reload()
+      await onDataMutated()
+    } finally {
+      setBusyAction(null)
+    }
+  }, [flushPendingUndo, visibleItems, onSelectId, reload, onDataMutated])
+
+  const handleRegenerateStale = useCallback(async () => {
+    const targetMode: AutoApplyMode = lane === 'dry_run' ? 'dry_run' : activeMode
+    if (targetMode === 'live' && !requireApproval && !confirmRegenerateLive) {
+      setConfirmRegenerateLive(true)
+      return
+    }
+    setConfirmRegenerateLive(false)
+    setRegeneratingStale(true)
+    setActionError('')
+    setActionNotice('')
+    try {
+      const response = await fetch(`${API}/api/v1/auto-apply/regenerate-stale`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: targetMode }),
+      })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) {
+        setActionError(typeof data?.detail === 'string' ? data.detail : 'Could not regenerate outdated applications.')
+        return
+      }
+      const queued = Number(data?.queued ?? 0)
+      const skippedHandEdited = Number(data?.skipped_hand_edited ?? 0)
+      const remaining = Number(data?.remaining ?? 0)
+      const extras: string[] = []
+      if (skippedHandEdited > 0) {
+        extras.push(`${skippedHandEdited} hand-edited kept`)
+      }
+      if (remaining > 0) {
+        extras.push(`${remaining} remaining`)
+      }
+      const suffix = extras.length > 0 ? ` (${extras.join(', ')})` : ''
+      setActionNotice(
+        queued > 0
+          ? `Queued ${queued} ${queued === 1 ? 'application' : 'applications'} to regenerate documents from your updated profile${suffix}.`
+          : `No eligible outdated applications to regenerate${suffix}.`,
+      )
+      reload()
+      await onDataMutated()
+    } finally {
+      setRegeneratingStale(false)
+    }
+  }, [lane, activeMode, requireApproval, confirmRegenerateLive, reload, onDataMutated])
+
   const handleBatchRecheck = useCallback(async () => {
     const targetMode: AutoApplyMode = lane === 'dry_run' ? 'dry_run' : activeMode
     if (targetMode === 'live' && !confirmRecheckLive) {
@@ -476,7 +549,7 @@ export default function Workspace({
           event.preventDefault()
           window.open(href, '_blank', 'noopener,noreferrer')
         }
-      } else if (event.key === 'a' && selectedItem.state === 'awaiting_approval' && busyAction === null) {
+      } else if (event.key === 'a' && selectedItem.state === 'awaiting_approval' && !selectedItem.stale_inputs && busyAction === null) {
         event.preventDefault()
         if (approveArmedId === selectedItem.id) {
           if (armTimerRef.current != null) window.clearTimeout(armTimerRef.current)
@@ -529,6 +602,21 @@ export default function Workspace({
           : blocker && !RECHECKABLE_BLOCKERS.has(blocker)
             ? 'This reason requires manual review on the employer portal.'
             : ''
+
+  const regenerateDisabledReason =
+    targetRecheckMode !== settingsMode
+      ? 'Switch auto-apply to this mode before regenerating.'
+      : !settingsEnabled
+        ? 'Enable auto-apply to regenerate outdated applications.'
+        : targetRecheckMode === 'live' && (!liveAllowed || breakerPaused)
+          ? 'Live sending is locked or paused.'
+          : ''
+
+  const staleCount = staleSummary?.count ?? 0
+  const staleHandEdited = staleSummary?.hand_edited ?? 0
+  const showStaleBanner =
+    (lane === 'needs_you' || lane === 'in_progress' || lane === 'dry_run') &&
+    (staleCount > 0 || staleHandEdited > 0)
 
   const showBlockerStrip =
     (lane === 'needs_you' && sortedBlockers.length > 0) ||
@@ -636,6 +724,51 @@ export default function Workspace({
       {actionNotice && <p className="settings-saved aa-inline-status" role="status">{actionNotice}</p>}
       {actionError && <p className="settings-error aa-inline-status" role="alert">{actionError}</p>}
       {listError && <p className="settings-error aa-inline-status" role="alert">{listError}</p>}
+
+      {showStaleBanner && (
+        <div className="aa-stale-banner" role="status" aria-label="Outdated prepared applications">
+          <div className="aa-stale-copy">
+            <strong>Profile changed</strong>
+            <span>
+              {staleCount > 0
+                ? `${staleCount} prepared ${staleCount === 1 ? 'application has' : 'applications have'} outdated documents.`
+                : 'Prepared applications have outdated documents.'}
+              {staleHandEdited > 0 && ` ${staleHandEdited} hand-edited ${staleHandEdited === 1 ? 'draft is' : 'drafts are'} kept for manual review.`}
+            </span>
+          </div>
+          {staleCount > 0 && (
+            <div className="aa-stale-actions">
+              {confirmRegenerateLive && (
+                <button
+                  type="button"
+                  className="aa-ghost-btn"
+                  onClick={() => setConfirmRegenerateLive(false)}
+                >
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                className="aa-btn-primary"
+                disabled={regeneratingStale || Boolean(regenerateDisabledReason)}
+                title={
+                  regenerateDisabledReason ||
+                  (targetRecheckMode === 'live' && requireApproval
+                    ? 'Regenerate outdated CV and cover letters and return them to Awaiting approval.'
+                    : 'Regenerate outdated CV and cover letters using your updated profile.')
+                }
+                onClick={() => void handleRegenerateStale()}
+              >
+                {regeneratingStale
+                  ? 'Queuing…'
+                  : confirmRegenerateLive
+                    ? `Confirm live regeneration (${staleCount})`
+                    : `Regenerate all (${staleCount})`}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {showBlockerStrip && (
         <div className="aa-blocker-strip" aria-label="Manual blocker filters and recovery">
@@ -829,6 +962,8 @@ export default function Workspace({
                 onConfirmNotSent={item => void handleConfirmNotSent(item)}
                 onRecheck={item => void handleRecheckSingle(item)}
                 onRerender={item => void handleRerender(item)}
+                onRegenerate={item => void handleRegenerateSingle(item)}
+                regenerateDisabledReason={regenerateDisabledReason}
               />
             )}
           </div>

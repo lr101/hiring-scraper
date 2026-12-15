@@ -64,6 +64,9 @@ export type AutoApplicationItem = {
     cv?: DocumentSummaryEntry | null
     letter?: DocumentSummaryEntry | null
   } | null
+  stale_inputs?: boolean
+  has_user_edits?: boolean
+  can_regenerate?: boolean
   can_rerender?: boolean
   can_recheck?: boolean
   last_event?: { at: string; kind: string; text: string } | null
@@ -89,6 +92,12 @@ export type RecheckScan = {
   queued: number
   mode: AutoApplyMode
   blockers?: string[] | null
+}
+
+export type StaleSummary = {
+  count: number
+  hand_edited: number
+  mode: AutoApplyMode
 }
 
 export type NeedsYouGroupKey = 'uncertain' | 'awaiting_approval' | 'needs_manual'
@@ -315,6 +324,18 @@ export function getItemIssue(item: AutoApplicationItem): AutoApplicationIssue {
     }
   }
   if (item.state === 'awaiting_approval') {
+    if (item.stale_inputs) {
+      return {
+        title: item.has_user_edits
+          ? 'Profile changed — update hand-edited documents'
+          : 'Profile changed — regenerate before approving',
+        action: item.has_user_edits
+          ? 'Your profile changed after these documents were prepared. Open Edit documents to update or regenerate your hand edits before approving.'
+          : 'Your profile or base CV changed after these documents were prepared. Regenerate to update them before approving.',
+        tone: 'warn',
+        detail: reason || null,
+      }
+    }
     return {
       title: reason.startsWith('Review before approving:') ? 'Review flagged documents before sending' : 'Ready for your approval',
       action: 'Review the prepared documents and approve to send.',
