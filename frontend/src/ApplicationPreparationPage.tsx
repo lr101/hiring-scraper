@@ -563,12 +563,12 @@ function TailoredDocument({
     setPdfError('')
     const version = saved.version
     try {
-      const blob = await pollDocumentPdf(`${url}/pdf${query}&version=${version}&revision=${saved.revision}`, controller.signal, pdfRetryVersion === version)
+      const pdf = await pollDocumentPdf(`${url}/pdf${query}&version=${version}&revision=${saved.revision}`, controller.signal, pdfRetryVersion === version)
       if (controller.signal.aborted) return
-      const href = URL.createObjectURL(blob)
+      const href = URL.createObjectURL(pdf)
       const anchor = document.createElement('a')
       anchor.href = href
-      anchor.download = `application-${kind}-v${version}.pdf`
+      anchor.download = pdf.name
       anchor.click()
       setTimeout(() => URL.revokeObjectURL(href), 1000)
       setPdfRetryVersion(undefined)

@@ -94,9 +94,6 @@ def letter_text(doc: LetterDocument) -> str:
     sender_lines = [doc.sender.name.strip(), *(line.strip() for line in doc.sender.lines if line.strip())]
     if sender_lines:
         blocks.append('\n'.join(sender_lines))
-    recipient = [line.strip() for line in doc.recipient_lines if line.strip()]
-    if recipient:
-        blocks.append('\n'.join(recipient))
     if doc.place_date.strip():
         blocks.append(doc.place_date.strip())
     if not doc.subject.hidden:

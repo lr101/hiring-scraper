@@ -1560,35 +1560,6 @@ _NAME_WORD = r"[^\W\d_]+(?:[-'’][^\W\d_]+)*"
 _NAME_PARTICLES = frozenset({'al', 'bin', 'da', 'das', 'de', 'del', 'della', 'den',
                              'der', 'di', 'do', 'dos', 'du', 'la', 'le', 'ten',
                              'ter', 'van', 'von', 'zu', 'zum', 'zur'})
-_WORK_ARRANGEMENT = re.compile(
-    r'\b(?:hybrid|remote|on[- ]?site|on[- ]?premises|in[- ]?office|home[- ]?office|'
-    r'telework|work from home|vor ort|mobiles arbeiten)\b', re.I,
-)
-_PLACEHOLDER_LOCATIONS = frozenset({
-    'company address',
-    'unternehmensadresse',
-    'firmenadresse',
-    'firmensitz',
-    'headquarters',
-    'multiple locations',
-    'various locations',
-    'mehrere standorte',
-})
-
-
-def _recipient_city(value: str) -> str:
-    city = value.split(',', 1)[0].split('(', 1)[0].strip()
-    arrangement = _WORK_ARRANGEMENT.search(city)
-    if arrangement:
-        city = city[:arrangement.start()].rstrip(' –—-')
-        city = re.sub(r'\b(?:fully|mostly|partly|100%)$', '', city, flags=re.I).strip()
-    if city.casefold() in _PLACEHOLDER_LOCATIONS:
-        return ''
-    if re.fullmatch(rf'{_NAME_WORD}(?: {_NAME_WORD})*', city):
-        return city[:200]
-    return ''
-
-
 def _sender_name(value: str) -> str:
     if value.isupper():
         return ' '.join(word.lower() if word.lower() in _NAME_PARTICLES else word.title()
@@ -2154,7 +2125,6 @@ def _letter_draft(
     paragraphs.append(_ai('u-letter-closing', _SourcedText(text=reply.closing.text, sources=['job']), role='close'))
     company = ' '.join(str(inp.job.get('company_name') or '').split())
     company = re.sub(r'\s*\([^()]*\)\s*$', '', company).strip()[:200]
-    city = _recipient_city(' '.join(str(inp.job.get('location') or '').split()))
     name = _sender_name(base.header.name)
     salutation_text = _salutation(inp, company, reply.contact_name)
     if inp.language == 'de' and paragraphs:
@@ -2261,7 +2231,7 @@ def _letter_draft(
     letter = LetterDocument(
         language=inp.language, page='a4',
         sender={'name': name, 'lines': _letter_sender_lines(base.header.contacts)},
-        recipient_lines=[line for line in (company, city) if line], place_date=_date_line(inp, base),
+        place_date=_date_line(inp, base),
         subject=subject,
         salutation=Unit(id='u-letter-salutation', text=salutation_text),
         paragraphs=paragraphs, closing=Unit(id='u-letter-signoff',

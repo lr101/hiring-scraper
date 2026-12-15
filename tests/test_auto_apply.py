@@ -401,7 +401,7 @@ class ChannelTests(unittest.TestCase):
         self.assertFalse(any('secret host timeout' in entry['text'] for entry in row_fail.log))
 
     def test_email_preview_helpers_match_sent_email_and_sanitize_headers(self):
-        from hiring_scraper.app.auto_apply_api import _content_disposition
+        from hiring_scraper.app.document_filenames import content_disposition, document_filename
 
         en_letter = {
             **_letter_doc('en'),
@@ -465,15 +465,15 @@ class ChannelTests(unittest.TestCase):
         self.assertLessEqual(len(long_subject), 200)
         self.assertTrue(long_subject.endswith('(Ref. 2026-ENG-99) – Ada Müller'))
 
-        cv_name = auto_apply.attachment_filename('cv', 'de', 'Ada Müller')
-        letter_name = auto_apply.attachment_filename('letter', 'en', 'Ada Müller')
-        self.assertEqual(cv_name, 'Lebenslauf - Ada Müller.pdf')
-        self.assertEqual(letter_name, 'Cover letter - Ada Müller.pdf')
+        cv_name = document_filename('cv', 'de', 'Ada', 'Kestrel Möbelwerke GmbH')
+        letter_name = document_filename('letter', 'en', 'Ada', 'Kestrel Möbelwerke GmbH')
+        self.assertEqual(cv_name, 'Lebenslauf_Kestrel_Möbelwerke_Ada.pdf')
+        self.assertEqual(letter_name, 'Cover_Letter_Kestrel_Möbelwerke_Ada.pdf')
 
-        inline_cd = _content_disposition(cv_name, download=False)
-        self.assertTrue(inline_cd.startswith('inline; filename="Lebenslauf - Ada M_ller.pdf"; filename*=UTF-8\'\''))
-        self.assertIn('M%C3%BCller.pdf', inline_cd)
-        attach_cd = _content_disposition('CV - "Bad"\r\nName', download=True)
+        inline_cd = content_disposition(cv_name, download=False)
+        self.assertTrue(inline_cd.startswith('inline; filename="Lebenslauf_Kestrel_M_belwerke_Ada.pdf"; filename*=UTF-8\'\''))
+        self.assertIn('M%C3%B6belwerke_Ada.pdf', inline_cd)
+        attach_cd = content_disposition('CV - "Bad"\r\nName', download=True)
         self.assertNotIn('\r', attach_cd)
         self.assertNotIn('\n', attach_cd)
         self.assertTrue(attach_cd.startswith('attachment; filename="'))
@@ -2908,8 +2908,8 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
             self.assertEqual(kwargs['context'].get('locale'), 'de-DE')
             self.assertIn('Wir suchen dich', kwargs['context']['job'].get('description', ''))
             self.assertIn('Product Manager', kwargs['context'].get('tailored_cv_text', ''))
-            self.assertEqual(kwargs['files']['cv'][0], 'Lebenslauf - Ada Example.pdf')
-            self.assertEqual(kwargs['files']['cover_letter'][0], 'Anschreiben - Ada Example.pdf')
+            self.assertEqual(kwargs['files']['cv'][0], 'Lebenslauf_Livebrowser_Werke_Ada.pdf')
+            self.assertEqual(kwargs['files']['cover_letter'][0], 'Anschreiben_Livebrowser_Werke_Ada.pdf')
             return {
                 'submitted': True, 'attempted': True, 'reason': 'Bewerbung eingegangen',
                 'audit': {
@@ -3149,8 +3149,8 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
 
         docs_by_kind = {doc['kind']: doc for doc in detail['documents']}
         self.assertEqual(set(docs_by_kind), {'cv', 'letter'})
-        self.assertEqual(docs_by_kind['cv']['filename'], 'Lebenslauf - Ada Example.pdf')
-        self.assertEqual(docs_by_kind['letter']['filename'], 'Anschreiben - Ada Example.pdf')
+        self.assertEqual(docs_by_kind['cv']['filename'], 'Lebenslauf_Preview-Sent_Werke_Ada.pdf')
+        self.assertEqual(docs_by_kind['letter']['filename'], 'Anschreiben_Preview-Sent_Werke_Ada.pdf')
         for kind in ('cv', 'letter'):
             self.assertTrue(docs_by_kind[kind]['pdf_available'])
             self.assertTrue(docs_by_kind[kind]['pdf_verified'])
@@ -3168,7 +3168,7 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         download_pdf = client.get(docs_by_kind['letter']['download_url'])
         self.assertEqual(download_pdf.status_code, 200)
         self.assertTrue(download_pdf.headers['content-disposition'].startswith('attachment;'))
-        self.assertIn('Anschreiben - Ada Example.pdf', download_pdf.headers['content-disposition'])
+        self.assertIn('Anschreiben_Preview-Sent_Werke_Ada.pdf', download_pdf.headers['content-disposition'])
         self.assertEqual(download_pdf.content, b'%PDF-1.4 fake')
 
         job_res = client.get(f'/api/v1/jobs/{job_id}', params={'profile_id': self.profile_id, 'include_analysis': False})

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import re
 from typing import Annotated, Any, Literal
-from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import Response
@@ -12,6 +10,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from hiring_scraper.app import auto_apply, auto_apply_inbox
 from hiring_scraper.app.database import SessionLocal, get_session
+from hiring_scraper.app.document_filenames import content_disposition
 from hiring_scraper.app.models import AutoApplication, AutoApplySettings, Job, JobFeed, UserProfile, utcnow
 from hiring_scraper.auto_apply_sheet import sheet_csv_url
 
@@ -311,8 +310,7 @@ def list_auto_applications(
                            .offset(offset).limit(limit)).unique().all()
     notify = auto_apply.notify_status(session)['configured']
     profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
-    applicant_name = auto_apply._applicant_name(profile)
-    doc_summaries = auto_apply.batch_document_summaries(session, rows, applicant_name)
+    doc_summaries = auto_apply.batch_document_summaries(session, rows, profile)
     stale_info = auto_apply.batch_stale_doc_info(session, rows)
     stale_totals = auto_apply.stale_summary(session, profile.id if profile is not None else None)
     stale_mode = 'dry_run' if lane == 'dry_run' or mode == 'dry_run' else active_mode
@@ -341,19 +339,6 @@ def get_auto_application(
     return auto_apply.auto_application_detail_json(session, row, notify)
 
 
-def _content_disposition(filename: str, *, download: bool) -> str:
-    disposition = 'attachment' if download else 'inline'
-    clean = ' '.join((filename or 'document.pdf').replace('"', '').replace('\\', '').split())
-    if not clean.lower().endswith('.pdf'):
-        clean = f'{clean}.pdf'
-    ascii_fallback = re.sub(r'[^A-Za-z0-9 ._()-]+', '_', clean).strip(' ._') or 'document.pdf'
-    if not ascii_fallback.lower().endswith('.pdf'):
-        ascii_fallback = f'{ascii_fallback}.pdf'
-    if ascii_fallback == clean:
-        return f'{disposition}; filename="{ascii_fallback}"'
-    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{quote(clean, safe="")}'
-
-
 @router.get('/applications/{ledger_id}/documents/{kind}/pdf')
 def get_auto_application_pdf(
     ledger_id: int,
@@ -368,7 +353,7 @@ def get_auto_application_pdf(
         headers={
             'Cache-Control': 'no-store',
             'X-Content-Type-Options': 'nosniff',
-            'Content-Disposition': _content_disposition(filename, download=download),
+            'Content-Disposition': content_disposition(filename, download=download),
         },
     )
 

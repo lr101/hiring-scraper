@@ -130,6 +130,16 @@ Pagination, reading order and overflow checks are advisory. The renderer prints
 one document at a time, with a 192 KiB structured input limit and a 12-page
 hard cap. The recommended limits remain two pages for a CV and one for a letter.
 
+Cover letters print the sender block, place and date, but no addressee block
+(company and city); older drafts that still store one render without it.
+Downloads, email attachments and form uploads are named
+`<Label>_<Company>_<FirstName>.pdf`, for example `Anschreiben_Kestrel_Werke_Eli.pdf`.
+The label is `Lebenslauf` or `Anschreiben` for German documents and `CV` or
+`Cover_Letter` for English ones. The company drops legal forms such as GmbH, and
+the first name comes from the profile's application details
+(`hiring_scraper/app/document_filenames.py`). Already sent applications keep the
+filenames recorded when they were sent.
+
 ## Rollback
 
 Back up the database and Codex volume before upgrading. Restore a matching database backup and image together if rollback is necessary. A downgrade to revision 0043 traverses later auto-apply migrations and can drop submission receipts. Keep live sending disabled until you reconcile any attempts since the backup.

@@ -59,16 +59,6 @@ export function LetterView({
           ))}
         </div>
 
-        {doc.recipient_lines.length > 0 ? (
-          <div className="doc-letter-recipient">
-            {doc.recipient_lines.map((line, index) => (
-              <p key={`recipient-${index}`} className="doc-letter-recipient-line">
-                {renderPrintText(line)}
-              </p>
-            ))}
-          </div>
-        ) : null}
-
         {doc.place_date.trim() ? <p className="doc-letter-date">{doc.place_date}</p> : null}
 
         {showSubject ? (

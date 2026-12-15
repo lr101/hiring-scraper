@@ -138,10 +138,11 @@ class ProductionPreparationTests(unittest.TestCase):
             self.assertEqual(response.status, 200, response.text() if not response.ok else '')
 
         artifact = downloaded.value
-        self.assertEqual(artifact.suggested_filename, 'application-letter-v1.pdf')
+        self.assertEqual(artifact.suggested_filename, 'Cover_Letter_Research_Labs_Research.pdf')
         reader = PdfReader(artifact.path())
         self.assertEqual(len(reader.pages), 1)
         self.assertIn('I build reliable services.', reader.pages[0].extract_text())
+        self.assertNotIn('Employer GmbH', reader.pages[0].extract_text())
 
     def test_document_editor_blocks_rich_drops_and_removes_rich_nodes(self):
         from tests.test_application_documents_v2_unit import letter

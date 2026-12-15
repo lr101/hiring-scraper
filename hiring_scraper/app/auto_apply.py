@@ -40,6 +40,7 @@ from hiring_scraper.app.application_deduplication import index_vacancy_identitie
 from hiring_scraper.app.applications import canonical_application_states_for_jobs
 from hiring_scraper.app.board_scope import canonical_vacancy_url, expiry, vacancy_keys
 from hiring_scraper.app.database import SessionLocal, dialect_insert
+from hiring_scraper.app.document_filenames import job_document_filename
 from hiring_scraper.app.job_search import profile_match_index_stale
 from hiring_scraper.app.match_compute import current_score_version
 from hiring_scraper.documents import editorial
@@ -2123,15 +2124,6 @@ def _applicant_name(profile: UserProfile | None) -> str:
     return name or (profile.name or '').strip()
 
 
-def attachment_filename(kind: str, language: str, applicant_name: str) -> str:
-    if kind == 'cv':
-        label = 'Lebenslauf' if language == 'de' else 'CV'
-    else:
-        label = 'Anschreiben' if language == 'de' else 'Cover letter'
-    clean_name = _header(applicant_name, 120)
-    return _header(f'{label} - {clean_name}.pdf' if clean_name else f'{label}.pdf', 180) or f'{kind}.pdf'
-
-
 _SINGLE_PDF_RE = re.compile(
     r'\b(?:'
     r'in\s+einer\s+(?:einzigen\s+|gemeinsamen\s+|zusammengeh(?:ö|oe)rigen\s+)?pdf(?:-?datei)?'
@@ -2334,7 +2326,7 @@ def _application_message(session: Session, row: AutoApplication, profile: UserPr
                 or (not allow_editorial and _document_finding_issues(kind, doc))):
             raise RuntimeError(f'Prepared {kind} is unavailable.')
         letter_body = doc.body if kind == 'letter' else letter_body
-        files[key] = (attachment_filename(kind, language, name), bytes(render.pdf))
+        files[key] = (job_document_filename(kind, language, profile, job), bytes(render.pdf))
     extra_files, _ = _default_profile_attachments(session, row.profile_id)
     files.update(extra_files)
     return build_application_email(
@@ -2637,11 +2629,10 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         try:
             message = _application_message(session, row, profile, job, from_address, sent_at=now)
             raw_message = message.as_bytes(policy=email_policy.SMTP)
-            name = _applicant_name(profile)
             lang = (row.documents or {}).get('language') or 'en'
             snapshot = _email_snapshot(message, {
-                'cv': attachment_filename('cv', lang, name),
-                'letter': attachment_filename('letter', lang, name),
+                'cv': job_document_filename('cv', lang, profile, job),
+                'letter': job_document_filename('letter', lang, profile, job),
             })
         except Exception as error:
             row.state, row.reason, row.updated_at = 'failed', f'Email construction failed ({type(error).__name__})', now
@@ -4078,7 +4069,7 @@ def advance_preparing_once(*, session_factory=None) -> int:
     return advanced
 
 
-def _pinned_form_documents(session: Session, row: AutoApplication, applicant_name: str
+def _pinned_form_documents(session: Session, row: AutoApplication, profile: UserProfile, job: Job
                            ) -> tuple[dict[str, tuple[str, bytes]], str, str, str, dict[str, str]]:
     from hiring_scraper.app import apply_sessions
 
@@ -4109,7 +4100,7 @@ def _pinned_form_documents(session: Session, row: AutoApplication, applicant_nam
             letter_text = apply_sessions._letter_text(doc.body)
         else:
             cv_summary = apply_sessions._cv_text(doc.body)
-        files[key] = (attachment_filename(kind, language, applicant_name), bytes(render.pdf))
+        files[key] = (job_document_filename(kind, language, profile, job), bytes(render.pdf))
     extra_files, extra_labels = _default_profile_attachments(session, row.profile_id)
     files.update(extra_files)
     return files, letter_text, cv_summary, language, extra_labels
@@ -4165,8 +4156,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
         if not codex_runtime.status()['enabled']:
             _defer(row, 'chatgpt_not_connected', now)
             return 'deferred'
-        name = _applicant_name(profile)
-        files, letter, cv_summary, language, document_labels = _pinned_form_documents(session, row, name)
+        files, letter, cv_summary, language, document_labels = _pinned_form_documents(session, row, profile, job)
         if not {'cv', 'cover_letter'}.issubset(files):
             row.state, row.reason = 'preparing', 'documents_changed'
             return 'preparing'
@@ -4511,7 +4501,7 @@ def _http_url_or_none(value: str | None) -> str | None:
 def batch_document_summaries(
     session: Session,
     rows: list[AutoApplication],
-    applicant_name: str = '',
+    profile: UserProfile | None = None,
 ) -> dict[int, dict[str, dict[str, Any] | None]]:
     keys: set[tuple[int, int, str, int, str]] = set()
     row_pins: dict[int, dict[str, tuple[int, str] | None]] = {}
@@ -4571,7 +4561,7 @@ def batch_document_summaries(
             filename = (
                 snapshot_attachments.get(kind)
                 if isinstance(snapshot_attachments.get(kind), str) and snapshot_attachments.get(kind)
-                else attachment_filename(kind, lang, applicant_name)
+                else job_document_filename(kind, lang, profile, row.job)
             )
             pdf_url = f'/api/v1/auto-apply/applications/{row.id}/documents/{kind}/pdf' if pdf_available else None
             per_row[kind] = {
@@ -4789,7 +4779,7 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
         pinned = _document_meta_entry(meta, kind)
         filename = (snapshot_attachments.get(kind)
                     if isinstance(snapshot_attachments.get(kind), str) and snapshot_attachments.get(kind)
-                    else attachment_filename(kind, effective_lang, name))
+                    else job_document_filename(kind, effective_lang, profile, job))
         if pinned is None or row.job_id is None:
             doc_items.append({
                 'kind': kind,
@@ -4974,9 +4964,8 @@ def get_auto_application_pdf(session: Session, ledger_id: int, kind: str) -> tup
         filename = _header(saved_name, 180)
     else:
         profile = session.get(UserProfile, row.profile_id)
-        name = _applicant_name(profile)
         language = meta.get('language') if isinstance(meta.get('language'), str) and meta.get('language') else 'en'
-        filename = attachment_filename(kind, language, name)
+        filename = job_document_filename(kind, language, profile, row.job)
     return bytes(render.pdf), filename
 
 

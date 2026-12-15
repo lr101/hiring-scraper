@@ -428,16 +428,6 @@
   margin: 0;
 }
 
-.doc-letter-recipient {
-  margin: 0 0 12pt 0;
-  break-inside: avoid;
-  page-break-inside: avoid;
-}
-
-.doc-letter-recipient-line {
-  margin: 0;
-}
-
 .doc-letter-date {
   margin: 0 0 14pt 0;
   text-align: right;

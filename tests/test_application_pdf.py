@@ -139,6 +139,13 @@ class RenderTests(unittest.TestCase):
         self.assertIn('Grüßen', result.text)
         self.assertEqual(self._passed(result, 'name_present'), 'passed')
 
+    def test_letter_pdf_leaves_out_stored_addressee_but_keeps_sender_and_date(self):
+        result = application_pdf.render_document('letter', fictional_letter().model_dump(mode='json'))
+        self.assertNotIn('Speicherfabrik Muster AG', result.text)
+        self.assertNotIn('Personalabteilung', result.text)
+        self.assertIn('Jörg Übermaß', result.text)
+        self.assertIn('Göttingen, 23. November 2026', result.text)
+
     def test_multi_entry_cv_extracts_headers_and_bullets_in_order(self):
         doc = fictional_cv(bullets=1)
         doc.sections[1].entries += [

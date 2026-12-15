@@ -134,10 +134,19 @@ function waitForRender(interval: number, signal: AbortSignal) {
   })
 }
 
+export function attachmentFilename(disposition: string | null): string {
+  if (!disposition) return ''
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)
+  if (encoded) {
+    try { return decodeURIComponent(encoded[1].trim()) } catch { /* fall back to the plain filename */ }
+  }
+  return /filename="([^"]*)"/i.exec(disposition)?.[1] ?? ''
+}
+
 export async function pollDocumentPdf(
   url: string, signal: AbortSignal, retry = false,
   { request = fetch, interval = 2000 }: { request?: typeof fetch; interval?: number } = {},
-): Promise<Blob> {
+): Promise<File> {
   for (let attempt = 0; attempt < 150; attempt++) {
     signal.throwIfAborted()
     const response = await request(retry && attempt === 0 ? `${url}&retry=true` : url, { cache: 'no-store', signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) })
@@ -149,7 +158,9 @@ export async function pollDocumentPdf(
     if (!response.headers.get('Content-Type')?.startsWith('application/pdf')) {
       throw new Error('Radius did not return a PDF. Try the download again.')
     }
-    return response.blob()
+    const blob = await response.blob()
+    const name = attachmentFilename(response.headers.get('Content-Disposition')) || 'document.pdf'
+    return new File([blob], name, { type: 'application/pdf' })
   }
   throw new Error('The PDF is taking longer than expected. Try downloading again shortly.')
 }
