@@ -38,7 +38,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.32'
+PIPELINE_VERSION = 'application-documents-v2.33'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 DocumentKind = Literal['cv', 'letter']
@@ -712,7 +712,7 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
                     f'CvRewrite{entry_index}Bullet{bullet_index}', __base__=_RewriteBullet, **rewrite_fields,
                 )
                 bullet_fields[f'b{bullet_index}'] = (
-                    Union[_KeepBullet, rewrite_model, _DropBullet], Field(alias=unit.id),
+                    Union[rewrite_model, _KeepBullet, _DropBullet], Field(alias=unit.id),
                 )
             ids = tuple(unit.id for _, unit in bank)
             bullets_model = create_model(f'CvBullets{entry_index}', __base__=_Response, **bullet_fields)
@@ -1160,6 +1160,60 @@ def _gap_findings(gaps: list[dict], doc: CvDocument) -> list[Finding]:
                        'so future applications can use it.',
         ))
     return findings
+
+
+def _untailored_high_relevance_bullets(
+    output: dict,
+    doc: CvDocument,
+    slot_map: dict[str, dict[str, tuple[str, Unit]]],
+) -> list[str] | None:
+    if not slot_map:
+        return None
+    for section in doc.sections:
+        for entry in section.entries:
+            if entry.id not in slot_map:
+                continue
+            if any(not unit.hidden and unit.origin == 'ai' for unit in entry.units):
+                return None
+    entries_reply = output.get('entries') if isinstance(output, dict) else None
+    if not isinstance(entries_reply, dict):
+        return None
+    high_kept: list[str] = []
+    for entry_id, entry_slots in slot_map.items():
+        entry_reply = entries_reply.get(entry_id)
+        if not isinstance(entry_reply, dict):
+            continue
+        bullets_reply = entry_reply.get('bullets')
+        if not isinstance(bullets_reply, dict):
+            continue
+        for bullet_id in entry_slots:
+            choice = bullets_reply.get(bullet_id)
+            if isinstance(choice, dict) and choice.get('relevance') == 'high' and not choice.get('drop'):
+                high_kept.append(bullet_id)
+    return high_kept or None
+
+
+def _bullet_tailoring_stats(
+    doc: CvDocument,
+    slot_map: dict[str, dict[str, tuple[str, Unit]]],
+) -> dict[str, int]:
+    tailored = kept = added = dropped = 0
+    for section in doc.sections:
+        for entry in section.entries:
+            if entry.id not in slot_map:
+                continue
+            base_ids = slot_map[entry.id]
+            for unit in entry.units:
+                if unit.id in base_ids:
+                    if unit.hidden:
+                        dropped += 1
+                    elif unit.origin == 'ai':
+                        tailored += 1
+                    else:
+                        kept += 1
+                elif not unit.hidden and unit.origin == 'ai':
+                    added += 1
+    return {'tailored': tailored, 'kept': kept, 'added': added, 'dropped': dropped}
 
 
 def keyword_coverage(output: dict, doc: CvDocument) -> dict:
@@ -2561,9 +2615,10 @@ def prepare_documents(
                          entries=entries, skills=skills, summary_evidence=_standalone_evidence(base, evidence),
                          **extra_blocks)
         last_render = None
+        nudged_bullet_tailoring = False
 
         def accept_cv(output: dict):
-            nonlocal last_render
+            nonlocal last_render, nudged_bullet_tailoring
             doc, findings = accept_grounded(
                 lambda reply: _cv_from_slots(
                     reply, cv_response, slot_map, base,
@@ -2573,7 +2628,27 @@ def prepare_documents(
                 ),
                 output,
             )
+            if not nudged_bullet_tailoring and slot_map:
+                high_kept = _untailored_high_relevance_bullets(output, doc, slot_map)
+                if high_kept is not None:
+                    nudged_bullet_tailoring = True
+                    sample_ids = ', '.join(high_kept[:6])
+                    issue = _ProseIssue(
+                        'cv_no_bullet_tailoring',
+                        f'No experience or education bullets were tailored: every bullet was kept verbatim, '
+                        f'including high-relevance bullets ({sample_ids}). Rewrite the most relevant bullets to '
+                        'mirror this posting\'s core duties and terminology (preserving all verified facts, '
+                        'numbers, chronology, and the base CV\'s register) instead of customizing only the profile.',
+                        'review_coverage',
+                        'No experience or education bullets were tailored for this posting.',
+                        unit_id=high_kept[0],
+                    )
+                    raise _InvalidResponse(
+                        issue.retry_message, code=issue.code,
+                        candidate=(doc, findings), issues=(issue,),
+                    )
             stats['keywords'] = keyword_coverage(output, doc)
+            stats['bullets'] = _bullet_tailoring_stats(doc, slot_map)
             telemetry, render_findings = _render('cv', doc, render)
             last_render = (doc, telemetry, render_findings)
             if any(finding.code == 'extra_page' for finding in render_findings):
@@ -2766,6 +2841,8 @@ def prepare_documents(
     }
     if isinstance(stages.get('cv', {}).get('keywords'), dict):
         telemetry['cv_keyword_claims'] = stages['cv']['keywords']
+    if isinstance(stages.get('cv', {}).get('bullets'), dict):
+        telemetry['cv_bullets'] = stages['cv']['bullets']
     return PreparationResult(docs['cv'].model_dump(), docs['letter'].model_dump(), _numbered(findings),
                              telemetry, stages)
 

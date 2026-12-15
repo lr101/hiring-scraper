@@ -1948,6 +1948,63 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(bullet['sources'], ['cv:work-1:b1'])
         self.assertEqual(result.telemetry['applied_patches'], [])
 
+    @patch.object(pipeline, 'SLEEP', lambda _: None)
+    def test_cv_retries_once_when_all_high_relevance_bullets_kept_verbatim(self):
+        base = CvDocument.model_validate(self.inp.base_cv)
+        _, cv_response, _ = pipeline._cv_contract(base)
+        schema = pipeline._all_required(cv_response.model_json_schema())
+        bullet_any_of = schema['$defs']['CvBullets1']['properties']['u-base-bullet']['anyOf']
+        self.assertTrue(bullet_any_of[0]['$ref'].endswith('/CvRewrite1Bullet1'))
+        self.assertTrue(bullet_any_of[1]['$ref'].endswith('/_KeepBullet'))
+
+        cv_prompt = (pipeline.PROMPTS / 'cv.txt').read_text(encoding='utf-8')
+        entries_block = cv_prompt.split('Entries (one slot per base bullet, plus new bullets)', 1)[1]
+        self.assertLess(entries_block.index('- Rewrite ('), entries_block.index('- Keep ('))
+
+        all_kept_high = cv_reply()
+        all_kept_high['entries']['work-1']['bullets']['u-base-bullet'] = {'relevance': 'high'}
+        tailored = cv_reply()
+        prompts = []
+        replies = iter([all_kept_high, tailored, letter_reply()])
+        self.inp = inputs(mode='fast')
+
+        def generate(prompt, _schema):
+            prompts.append(prompt)
+            return next(replies)
+
+        result = self.prepare(generate, self.hooks)
+        self.assertEqual(result.telemetry['attempts']['cv'], 2)
+        self.assertEqual(result.stages['cv']['state'], 'completed')
+        self.assertEqual(result.telemetry['cv_bullets'], {'tailored': 1, 'kept': 0, 'added': 0, 'dropped': 0})
+        self.assertIn('u-base-bullet', prompts[1])
+        self.assertIn('No experience or education bullets were tailored', prompts[1])
+        bullet = result.cv['sections'][1]['entries'][0]['units'][0]
+        self.assertEqual(bullet['origin'], 'ai')
+        self.assertEqual(bullet['text'], 'Designed a public workshop with librarians.')
+
+    @patch.object(pipeline, 'SLEEP', lambda _: None)
+    def test_cv_accepts_verbatim_bullets_after_single_nudge_or_without_high_relevance(self):
+        all_kept_high = cv_reply()
+        all_kept_high['entries']['work-1']['bullets']['u-base-bullet'] = {'relevance': 'high'}
+        self.inp = inputs(mode='fast')
+        replies = iter([all_kept_high, deepcopy(all_kept_high), letter_reply()])
+        result = self.prepare(lambda _prompt, _schema: next(replies), self.hooks)
+        self.assertEqual(result.telemetry['attempts']['cv'], 2)
+        self.assertEqual(result.stages['cv']['state'], 'completed')
+        self.assertEqual(result.telemetry['cv_bullets'], {'tailored': 0, 'kept': 1, 'added': 0, 'dropped': 0})
+        self.assertEqual(result.cv['sections'][1]['entries'][0]['units'][0]['origin'], 'source')
+
+        self.checkpoints.clear()
+        self.published.clear()
+        self.stages.clear()
+        all_kept_medium = cv_reply()
+        all_kept_medium['entries']['work-1']['bullets']['u-base-bullet'] = {'relevance': 'medium'}
+        medium_replies = iter([all_kept_medium, letter_reply()])
+        medium_result = self.prepare(lambda _prompt, _schema: next(medium_replies), self.hooks)
+        self.assertEqual(medium_result.telemetry['attempts']['cv'], 1)
+        self.assertEqual(medium_result.stages['cv']['state'], 'completed')
+        self.assertEqual(medium_result.telemetry['cv_bullets'], {'tailored': 0, 'kept': 1, 'added': 0, 'dropped': 0})
+
     def test_letter_subjects_are_deterministic_for_de_and_en(self):
         base = CvDocument.model_validate(self.inp.base_cv)
         for language, title, expected in [
