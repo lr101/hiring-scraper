@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { buildAutoApplyJobHref } from './autoApply/workspaceModel'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
@@ -184,7 +185,7 @@ export default function AutoApplyInbox({ inboxStatus, onChanged, standalone = fa
                   <div className="auto-apply-item-meta">
                     <span className={`auto-apply-chip auto-apply-inbox-chip-${item.kind}`}>{KIND_LABELS[item.kind]}</span>
                     {item.job_id !== null ? (
-                      <a className="auto-apply-inbox-link" href={`/jobs/${item.job_id}`}>
+                      <a className="auto-apply-inbox-link" href={buildAutoApplyJobHref(item.job_id, '#inbox')}>
                         {[item.job_title || `Job #${item.job_id}`, item.company_name].filter(Boolean).join(' · ')}
                       </a>
                     ) : (

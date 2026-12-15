@@ -1,6 +1,16 @@
 import { useEffect, useState } from 'react'
+import { canGoBackToHref, normalizeLocalUrl } from './navigation.ts'
 
-const NAVIGATION_EVENT = 'radius:navigate'
+export const NAVIGATION_EVENT = 'radius:navigate'
+export { canGoBackToHref, normalizeLocalUrl }
+
+export function goBackOrNavigate(fallbackHref: string) {
+  if (canGoBackToHref(window.history.state, window.history.length, fallbackHref, window.location.origin)) {
+    window.history.back()
+    return
+  }
+  navigateTo(fallbackHref)
+}
 
 export function navigateTo(href: string, { replace = false }: { replace?: boolean } = {}) {
   const target = new URL(href, window.location.origin)
@@ -14,7 +24,7 @@ export function navigateTo(href: string, { replace = false }: { replace?: boolea
   if (replace) {
     window.history.replaceState(window.history.state, '', nextUrl)
   } else {
-    window.history.pushState(window.history.state, '', nextUrl)
+    window.history.pushState({ previousUrl: currentUrl }, '', nextUrl)
   }
   window.dispatchEvent(new Event(NAVIGATION_EVENT))
   if (target.hash) {

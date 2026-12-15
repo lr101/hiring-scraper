@@ -7,7 +7,7 @@ import { JobDescription, type DescriptionBlock } from './JobDescription'
 import { applicationStatuses, nextApplicationStages, saveApplication, trackJobInteraction } from './applications'
 import type { Application, ApplicationStatus } from './applications'
 import type { CityElectionResult } from './profile'
-import { applicationStartLink } from './applicationDocuments'
+import { buildJobApplyHref } from './autoApply/workspaceModel'
 import AutoApplicationPreview, { type AutoApplicationSummary } from './AutoApplicationPreview'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -268,10 +268,10 @@ export default function JobPage({ job, profileId, onApplicationSaved }: {
             >
               {autoApp.channel === 'email' ? 'View sent email' : 'View sent application'}
             </a>
-            <a className="job-page-secondary" href={applicationStartLink(job.id, profileId)}>Review documents</a>
+            <a className="job-page-secondary" href={buildJobApplyHref(job.id, profileId, window.location.search)}>Review documents</a>
           </> : job.is_active && !job.expired
-            ? <a className="job-page-primary" href={applicationStartLink(job.id, profileId)}>Start application</a>
-            : <a className="job-page-secondary" href={applicationStartLink(job.id, profileId)}>Review saved drafts</a>}
+            ? <a className="job-page-primary" href={buildJobApplyHref(job.id, profileId, window.location.search)}>Start application</a>
+            : <a className="job-page-secondary" href={buildJobApplyHref(job.id, profileId, window.location.search)}>Review saved drafts</a>}
           <a className="job-page-secondary" href={job.url} target="_blank" rel="noreferrer" onClick={() => { void markOriginalPostOpened() }}>
             Original post
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M6 3.5H3.5v9h9V10M9 3.5h3.5V7M12.5 3.5 7 9" /></svg>

@@ -3,9 +3,13 @@ import type { AutoApplicationDetail, AutoApplicationDocumentInfo } from '../Auto
 import { SkeletonLine } from '../Skeleton'
 import type { InspectorDocTab } from './QueueRow'
 import {
+  buildAutoApplyEditDocsHref,
+  buildAutoApplyJobHref,
+  buildWorkspaceHash,
   getItemIssue,
   totalPdfIssues,
   type AutoApplicationItem,
+  type WorkspaceLane,
 } from './workspaceModel'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -22,6 +26,8 @@ type ExtendedDetail = Omit<AutoApplicationDetail, 'documents'> & {
 
 type Props = {
   item: AutoApplicationItem
+  lane: WorkspaceLane
+  position: { current: number; total: number } | null
   activeDocTab: InspectorDocTab
   onSelectDocTab: (tab: InspectorDocTab) => void
   approveArmed: boolean
@@ -61,6 +67,8 @@ function isHttpUrl(value: string | null | undefined): boolean {
 
 export default function Inspector({
   item,
+  lane,
+  position,
   activeDocTab,
   onSelectDocTab,
   approveArmed,
@@ -173,9 +181,14 @@ export default function Inspector({
   const activePdfIssueDetails = activeDocDetail?.pdf_issue_details ?? []
 
   const langLabel = item.language === 'de' ? 'German' : item.language === 'en' ? 'English' : null
+  const returnHash = buildWorkspaceHash('queue', lane, item.id)
+  const jobHref =
+    item.job_id != null
+      ? buildAutoApplyJobHref(item.job_id, returnHash, detail?.profile_id)
+      : null
   const editDocsHref =
     item.job_id != null
-      ? `/jobs/${item.job_id}/apply${detail?.profile_id ? `?profile_id=${detail.profile_id}` : ''}`
+      ? buildAutoApplyEditDocsHref(item.job_id, returnHash, detail?.profile_id)
       : null
 
   const approveLabel =
@@ -190,14 +203,19 @@ export default function Inspector({
   return (
     <article className="aa-inspector" aria-label={`Application inspector for ${item.job_title || `record ${item.id}`}`}>
       <div className="aa-inspector-mobile-nav">
-        <button type="button" className="aa-ghost-btn" onClick={onCloseMobile}>
+        <button type="button" className="aa-ghost-btn aa-mobile-back-btn" onClick={onCloseMobile}>
           ← Back to queue
         </button>
         <div className="aa-mobile-pager">
-          <button type="button" className="aa-ghost-btn" disabled={!hasPrev} onClick={onPrev} aria-label="Previous application">
+          {position && position.total > 1 && (
+            <span className="aa-mobile-position" aria-label={`Application ${position.current} of ${position.total}`}>
+              {position.current} / {position.total}
+            </span>
+          )}
+          <button type="button" className="aa-ghost-btn aa-mobile-step-btn" disabled={!hasPrev} onClick={onPrev} aria-label="Previous application">
             ‹
           </button>
-          <button type="button" className="aa-ghost-btn" disabled={!hasNext} onClick={onNext} aria-label="Next application">
+          <button type="button" className="aa-ghost-btn aa-mobile-step-btn" disabled={!hasNext} onClick={onNext} aria-label="Next application">
             ›
           </button>
         </div>
@@ -206,8 +224,8 @@ export default function Inspector({
       <header className="aa-inspector-head">
         <div className="aa-inspector-title-row">
           <h2 className="aa-inspector-title">
-            {item.job_id ? (
-              <a href={`/jobs/${item.job_id}`}>{item.job_title || `Job #${item.job_id}`}</a>
+            {jobHref ? (
+              <a href={jobHref}>{item.job_title || `Job #${item.job_id}`}</a>
             ) : (
               item.job_title || 'Job no longer available'
             )}

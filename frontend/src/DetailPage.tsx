@@ -7,6 +7,8 @@ import type { Application, ApplicationSwipeAction } from './applications'
 import JobOverviewTags from './JobOverviewTags'
 import type { Profile } from './profile'
 import { DetailPageSkeleton, SkeletonPill } from './Skeleton'
+import { parseAutoApplyOrigin } from './autoApply/workspaceModel'
+import { goBackOrNavigate } from './router'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const apiUrl = (path: string) => `${API_BASE_URL}${path}`
@@ -114,16 +116,19 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
     const url = new URL(window.location.href)
     if (profileId) url.searchParams.set('profile_id', profileId)
     else url.searchParams.delete('profile_id')
-    window.history.replaceState({}, '', url)
+    window.history.replaceState(window.history.state, '', url)
   }, [profileId, profileSelectionRequired, profilesReady])
 
-  const fromApplications = kind === 'job' && new URLSearchParams(window.location.search).get('from') === 'applications'
-  const applicationReturnParams = new URLSearchParams(window.location.search)
+  const searchParams = new URLSearchParams(window.location.search)
+  const autoApplyOrigin = kind === 'job'
+    ? parseAutoApplyOrigin(window.location.search)
+    : { fromAutoApply: false, viaJob: false, returnHref: '/auto-apply', returnHash: null }
+  const fromApplications = kind === 'job' && searchParams.get('from') === 'applications'
   const applicationReturnQuery = new URLSearchParams()
-  if (applicationReturnParams.has('profile_ids')) applicationReturnQuery.set('profile_ids', applicationReturnParams.get('profile_ids') ?? '')
+  if (searchParams.has('profile_ids')) applicationReturnQuery.set('profile_ids', searchParams.get('profile_ids') ?? '')
   else if (profileId) applicationReturnQuery.set('profile_id', profileId)
-  const returnStatus = applicationReturnParams.get('status')
-  if (applicationReturnParams.has('statuses')) applicationReturnQuery.set('statuses', applicationReturnParams.get('statuses') ?? '')
+  const returnStatus = searchParams.get('status')
+  if (searchParams.has('statuses')) applicationReturnQuery.set('statuses', searchParams.get('statuses') ?? '')
   else if (returnStatus) applicationReturnQuery.set('status', returnStatus)
   const applicationsBackHref = `/applications${applicationReturnQuery.size ? `?${applicationReturnQuery}` : ''}`
 
@@ -133,11 +138,37 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
     return `/discover${p.size ? `?${p}` : ''}`
   })()
 
+  const backHref = autoApplyOrigin.fromAutoApply
+    ? autoApplyOrigin.returnHref
+    : fromApplications
+      ? applicationsBackHref
+      : discoverBackHref
+  const backLabel = autoApplyOrigin.fromAutoApply
+    ? 'Back to Auto-apply'
+    : fromApplications
+      ? 'Back to Journey'
+      : 'Back to Explore'
+  const activeNav = autoApplyOrigin.fromAutoApply
+    ? 'auto-apply'
+    : fromApplications
+      ? 'applications'
+      : 'directory'
+
   return <div className="app-shell">
-    <SiteHeader active={fromApplications ? 'applications' : 'directory'} />
+    <SiteHeader active={activeNav} />
     <main id="main-content" className="content detail-page">
       <div className="detail-top-bar">
-        <a className="back-link" href={fromApplications ? applicationsBackHref : discoverBackHref}>← {fromApplications ? 'Back to Journey' : 'Back to Explore'}</a>
+        <a
+          className="back-link"
+          href={backHref}
+          onClick={event => {
+            if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+            event.preventDefault()
+            goBackOrNavigate(backHref)
+          }}
+        >
+          ← {backLabel}
+        </a>
         {!profilesReady ? <div className="detail-profile-context" aria-hidden="true">
           <span>Profile</span>
           <SkeletonPill width={116} height={24} />
@@ -157,7 +188,7 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
       {profileError && <div className="error-banner" role="alert">{profileError}</div>}
       {trackingError && <p className="tracking-error-note" role="status">{trackingError}</p>}
       {loading ? <DetailPageSkeleton kind={kind} />
-          : error ? <div className="error-banner" role="alert">{error}<a href="/discover">Return to Explore</a></div>
+          : error ? <div className="error-banner" role="alert">{error}<a href={autoApplyOrigin.fromAutoApply ? autoApplyOrigin.returnHref : '/discover'}>{autoApplyOrigin.fromAutoApply ? 'Return to Auto-apply' : 'Return to Explore'}</a></div>
           : kind === 'company' && record ? <CompanyPage company={record as Company} profileId={profileId ? Number(profileId) : null}
               onApplicationSaved={(jobId, application) => setRecord(current => current && 'jobs' in current
                 ? { ...current, jobs: current.jobs.map(job => job.id === jobId ? { ...job, application } : job) } : current)} />
