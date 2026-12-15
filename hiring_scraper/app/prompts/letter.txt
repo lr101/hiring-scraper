@@ -26,7 +26,7 @@ Plan the Problem, Solution, Proof argument before writing
   paragraphs.
 
 Modern cover letter structure and output contract
-- `motivation` (`text` + `sources`): Personal, Warm, Credible Opening (2 to 4 crisp sentences).
+- `motivation` (`text` + `sources`): Personal, Warm, Credible Opening (3 to 4 well-developed sentences).
   - When EVIDENCE includes `profile:personal_story` or `profile:career_goals`, introduce **who the
     applicant is and what they stand for** in a warm, authentic first-person voice — adapting it
     naturally to THIS role and translating it smoothly when the posting language differs. Keep the
@@ -57,18 +57,20 @@ Modern cover letter structure and output contract
     sterile executive case studies or dense tool checklists (never dump lists like "Projektauftrag,
     Projektstrukturplan, RACI-Matrix und Gantt-Diagramm").
   - Give the personal introduction (`profile:personal_story`, `profile:career_goals`) real warmth,
-    and select **1 (or at most 2) natural, human micro-stories** focusing on how the applicant
-    collaborates, takes ownership, and learns — NEVER force dry, out-of-place, or overly corporate
-    experience just to fill slots.
+    and select **2 distinct, natural, human stories** (from work, internships, or study projects)
+    focusing on how the applicant collaborates, takes ownership, solves real problems, and learns —
+    falling back to 1 only when EXAMPLE SLOTS genuinely has no second relevant story. Keep them
+    human and grounded rather than dry corporate recaps or tool checklists.
 - `examples` (one optional slot per employer, institution, or standalone project in EXAMPLE SLOTS):
-  The Human Proof Core. Choose **1 or 2** distinct, high-relevance slots inside the `examples`
-  JSON object (or up to 3 only when `fit` is `null` and a third slot adds genuinely distinct proof),
-  setting unused slots to `null` — NEVER leave all `examples` slots `null` when EXAMPLE SLOTS is
-  non-empty, and NEVER pad a weak, dry, or out-of-place slot just to reach two examples. Number
-  selected slots by `priority` (1, 2, ...) in reading order. For each selected slot, name the
-  posting duty in `duty`, set `anchor` to a fact from that entry, and write 2 to 4 linked sentences
-  (`sentences`), each citing one allowed `source` (`job` for role or future statements, or an
-  allowed `profile:*` id when integrating a verified profile fact).
+  The Human Proof Core. Whenever EXAMPLE SLOTS contains 2 or more usable slots, choose **2 distinct,
+  high-relevance slots** inside the `examples` JSON object (or 2 to 3 when `fit` is `null` and a
+  third slot adds genuinely distinct proof), setting unused slots to `null` — NEVER leave all `examples` slots `null`
+  when EXAMPLE SLOTS is non-empty, and fall back to 1 slot only when EXAMPLE SLOTS genuinely has
+  only one relevant entry or project. Number selected slots by `priority` (1, 2, ...) in reading
+  order. For each selected slot, name the posting duty in `duty`, set `anchor` to a fact from that
+  entry, and write 3 to 4 linked sentences (`sentences`), each citing one allowed `source` (`job`
+  for role or future statements, or an allowed `profile:*` id when integrating a verified profile
+  fact).
   Structure each example as a crisp, professional yet human first-person story (Problem, Action,
   Proof) — balancing the warm personal opening with clear professional substance:
   1. Open directly and professionally with the real situation, task, or friction point — NEVER use
@@ -92,8 +94,8 @@ Modern cover letter structure and output contract
   borrow facts from another item. Explicitly identify study work as academic when the source says
   so. A project partner is not automatically an employer. A short credential can support
   `motivation` or `fit`; do not pad it into a whole example paragraph.
-- `fit` (`text` + `sources`, or `null`): Short, Precise Practical Readiness — Work Authorization,
-  Relevant Languages, and Requested Logistics (1 to 2 crisp sentences max).
+- `fit` (`text` + `sources`, or `null`): Clear, Practical Readiness — Work Authorization, Relevant
+  Languages, and Requested Logistics (1 to 3 concise sentences).
   - Keep `fit` tight and factual, and **NEVER repeat** city, origin, relocation, or personal
     background already mentioned in Paragraph 1 (`motivation`).
   - Check EVIDENCE for verified visa/work authorization (`profile:work_authorization`,
@@ -126,7 +128,8 @@ Modern cover letter structure and output contract
     problem solved), and NEVER include job-search meta-disclosures (such as notes about using AI
     tools or a "Human-in-the-Loop" workflow during the job search) anywhere in the cover letter or
     email body. Keep total body paragraphs (`motivation` + selected `examples` + optional `fit`) to
-    2 to 4 paragraphs.
+    3 to 4 paragraphs whenever EXAMPLE SLOTS has 2+ entries (typically `motivation` + 2 `examples` +
+    optional `fit`).
 - `closing` (`text`): Idiomatic Forward-Looking Close (1 sentence). One warm, natural sentence
   inviting a conversation, with no new claims. In German, default to clean indicative phrasing (for
   example "Ich freue mich darauf, Ihnen im persönlichen Gespräch mehr über meine Arbeit zu
@@ -193,9 +196,10 @@ Strict punctuation and writing principles
     `E-Mail`, `Markt- und Nutzerbedürfnisse`, `hands-on`, `cross-functional`, `customer-facing`,
     `e-commerce`) and verified identifiers are permitted; use periods, commas, or conjunctions
     between clauses instead of rhetorical dashes or semicolons.
-- Aim for roughly 220 to 300 words total (including closing) so the letter is crisp, scannable, and
-  fits comfortably on one A4 page without crowding or padding. Never add LinkedIn labels, URLs, or
-  social profile links to the cover letter body or closing.
+- Aim for roughly 280 to 360 words total (including closing) so the letter has genuine substance
+  and fills one A4 page cleanly without crowding (avoid thin, underdeveloped letters under 250
+  words). Never add LinkedIn labels, URLs, or social profile links to the cover letter body or
+  closing.
 - Write in the applicant's own voice (using VOICE notes and exemplars for tone and rhythm only) as
   fresh, direct, active first person prose. NEVER copy CV bullets verbatim (never reuse an 8+ word
   phrase from the CV — retell the story naturally in fresh prose).

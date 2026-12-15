@@ -58,7 +58,7 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     teamwork, learning mindset, and clear substance rather than dry corporate turnaround recaps,
     stacked tool checklists (e.g. *"Projektauftrag, Projektstrukturplan, RACI-Matrix und
     Gantt-Diagramm"*), or overly folksy/chatty openers (*"Wie viel gute Zusammenarbeit ausmacht..."*).
-  - Check that `fit` (the final body paragraph) stays short and precise (1 to 2 sentences) without
+  - Check that `fit` (the final body paragraph) stays clear and concise (1 to 3 sentences) without
     repeating city, origin, or background details already stated in Paragraph 1.
   - Contextual anti-AI-tell and rhythm audit (`style`): flag or patch visibly generated filler
     wording when used instead of concrete facts — e.g. German *"eintauchen"*, *"durch … navigieren"*,
@@ -71,8 +71,10 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     technical vocabulary.
   - Patch repetitive passive-modal openers in example paragraphs ("Bei X mussten … gebündelt /
     geklärt / abgestimmt werden") and tautological outcome sentences ("Ich bündelte X. Dadurch
-    lagen X gebündelt vor.") into direct, active first-person prose. One or two strong examples
-    (220–300 words total) are ideal; do not ask to pad a weak second example. Also check that
+    lagen X gebündelt vor.") into direct, active first-person prose. Two distinct, substantive
+    examples (roughly 280–360 words total; avoid thin letters under 250 words) are ideal whenever
+    the CV has two relevant entries or study projects. Do not shorten a substantive cover letter
+    below ~250 words unless RENDER shows overflow past 1 page. Also check that
     Paragraph 1 does not prematurely retell the same project story covered in an example paragraph,
     that every skill or experience mentioned is shown in concrete context rather than dumped as a
     bare label, and that verified work authorization / relevant working languages from EVIDENCE are
@@ -151,6 +153,11 @@ ATS audit and recruiter scan review (CV)
   - If a locked job title is vague, internal or non-standard, check whether the headline (when
     present) or profile clearly frames the verified role family in standard posting terms (without
     inventing an unheld title or adding a headline when the base CV has none).
+  - Profile substance (`style`): flag a CV profile under ~40 words, or any AI profile sentence that
+    names no concrete object, method/tool or result (relying only on evaluative words such as
+    "fundierte", "strong", "umfassende"). Return a `rephrase` patch that replaces the abstraction
+    with a concrete fact from the unit's own cited sources, keeping the sentence count. Never
+    shorten a CV profile unless RENDER shows overflow, and shorten bullets first.
   - Flag unnatural keyword stuffing (excessive repetition or bare keyword lists in prose) as
     `style`.
 - ATS parsing and structural integrity (`format`): inspect CV STRUCTURE, DOCUMENTS and RENDER
@@ -194,8 +201,8 @@ Patches (`origin == "ai"` units ONLY — never patch kept `origin == "source"` b
   letters), clunky German syntax, language-level leaks in CV profiles, or a dry Paragraph 1 opening.
 - `rephrase`: same facts and citations, clearer or more idiomatic wording. Applies to AI-origin
   headlines, profile units, experience/education bullets, and cover-letter paragraphs. Keep each CV
-  profile unit's existing sentence count and paragraph length (it may contain several summary
-  sentences) and preserve every distinguishing detail from the unit's cited base bullet.
+  profile unit's existing sentence count (it may grow to 24 words per sentence when that adds a
+  cited concrete fact) and preserve every distinguishing detail from the unit's cited base bullet.
 - `shorten`: same facts, fewer words (use when RENDER shows overflow or filler tails).
 - `content`: changes or narrows facts (shown to the applicant for review, not auto-applied).
 - Verify every patch preserves its unit's cited facts and introduces no new claims, repetitions,

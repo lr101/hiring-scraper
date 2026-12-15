@@ -120,7 +120,8 @@ Recruiter scan and natural integration
 
 Format
 - FORMAT describes the base CV's headline and profile. Keep that format and change only the
-  wording: the same structure, separator, number of parts, sentence count and similar length.
+  wording: the same structure, separator and number of parts for the headline. The profile follows
+  FORMAT.profile (see Profile).
 
 Headline
 - When FORMAT.headline is null, the base CV has no static profile headline: return
@@ -141,92 +142,83 @@ Headline
   verified work. No unheld job title; no single study project promoted to a specialty.
 - Used: the parts are joined with the base separator and replace the base headline.
 
-Profile
-- Return: `profile.first` … `profile.fourth` in order, exactly FORMAT.profile.sentences sentences
-  (unused ones null), about FORMAT.profile.words words in total, each with its own `sources` from
-  one entry OR one SUMMARY EVIDENCE item, plus general/skill evidence.
-- SUMMARY EVIDENCE identifies visible fixed-section facts, including study projects and
-  certifications. These are valid summary sources even though their original sections stay
-  unchanged. Keep study work explicitly in study/project context; a certificate proves its named
-  credential, not professional experience with every tool in that sector.
-- Starting point: read FORMAT.profile.base_text (and `profile:summary` where present) for tone and
-  length only, then select the strongest supported facts for THIS role. NEVER cite `cv:profile:*`
-  in `profile.*.sources`; cite only source ids allowed by the response schema (entry bullets,
-  SUMMARY EVIDENCE, `skill:*`, `profile:education`, or `profile:certifications`). Existing summary
-  wording is not permission to invent claims.
-- Keep active applicant agency in every profile sentence in BOTH German and English (avoid
-  passive or inanimate-subject constructions such as "entstand ein Prototyp", "flossen
-  Nutzerfeedback ein", or "Product discovery with a client refined scope..." — instead lead with
-  an active verb or crisp noun phrase clearly showing the applicant's action) and verify German
-  subject-verb agreement (e.g. singular "Nutzerfeedback floss ein", never "flossen Nutzerfeedback").
-- Write a confident, professional summary using this progression when four sentences are available:
-  1. Open with the single strongest verified credential for this specific role, expressed as a
-     professional identity: relevant qualification, role or specialism, rather than a generic
-     introduction. Do not invent a title, seniority or years of experience to match the advert.
-     When a supplied certification directly demonstrates a core technical skill, prioritise it
-     over academic honours or broad study specialisms. Cite its SUMMARY EVIDENCE item; do not
-     omit it just because its original section is near the end of the CV. A credential-led noun
-     phrase is sufficient if combining it with a degree would cross the allowed source scopes.
-  2. Highlight the most relevant verified achievement, quantifying its impact when the cited
-     evidence supplies a metric. Keep numbers, units and currency exactly as evidenced; do not
-     estimate, convert currencies or add local benchmarks. Without a metric, use a concrete
-     supported result or contribution.
-  3. Demonstrate sector knowledge through a distinct verified method, tool or area of experience,
-     using the job specification's exact terminology where accurate. Show evidence of that
-     knowledge instead of claiming expertise or listing keywords.
-  4. Close with the specific value the applicant can bring to a core duty or stated company need,
-     grounded in a demonstrated capability. Avoid generic motivation, guaranteed future results
-     or an unsupported promise of financial or operational impact.
-- Adapt these priorities to FORMAT.profile.sentences: with fewer than four, combine compatible
-  points where the evidence and length allow, prioritising the strongest credential and relevant
-  contribution. With three sentences, give the first to the strongest relevant credential, the
-  second to direct evidence of the core work, and the third to a distinct relevant contribution.
-  Give direct evidence of the posting's core function priority over a more recent
-  but less relevant achievement: a specialist role should see the relevant tools, project work or
-  credential near the opening, rather than a summary dominated by adjacent work. A metric is
-  useful only when the achievement helps show fit. Keep every sentence within its permitted source
-  scope; never combine facts from different entries or standalone items in one sentence.
-  Do not force four lines or 130–160 words: preserve the base
-  paragraph layout and word budget, aim for at most 28 words per sentence, and add no line breaks.
-- Synthesize rather than repeat bullet wording. Use subject-less CV style: no "I"/"ich", no
-  "she"/"he"/"Die Ingenieurin"; open noun-led (e.g. "Ingenieurin für … mit Erfahrung in …").
-  Study projects remain study context; a company in a project label is a topic unless evidence
-  states an employer or client relationship. Conversely, NEVER refer to an actual `work` employer
-  as a project ("im Projekt mit Block X Block"); refer to work roles as employers ("bei Block X
-  Block"). Leave ALL language levels and ongoing language courses strictly to the Languages and
-  Education sections — NEVER put a language level or stub such as "Deutschkenntnisse auf B2-Niveau,
-  C1-Kurs laufend." in any CV profile sentence. Leave motivation to the letter.
-- In German, keep the first sentence noun-led and open with the applicant's verified professional
-  identity, degree or core credential (never a bare stub such as "Kenntnisse in …."), followed by
-  at most one or two concise prepositional phrases (avoid stacked chains such as "mit Schwerpunkten
-  in X und Y sowie Erfahrung in der Abstimmung mit Z"). In subsequent sentences, write short,
-  focused statements (no semicolons `;` and no sentence-joining dashes `—`, `–`, or ` - `) with ONE
-  clear achievement or topic per sentence, matching the base CV's register consistently: if the
-  base CV uses crisp active past-tense verb openers ("Verkürzte…", "Entwickelte…", "Analysierte…",
-  "Koordinierte…"), maintain that verb-led style throughout sentences 2 to 4 (never slip into bare
-  noun fragments like "Kennzahlenvergleich von …"); if the base CV uses Nominalstil
-  ("Neugestaltung…", "Durchführung von…", "Steuerung von…"), maintain crisp Nominalstil
-  consistently. NEVER end a long multi-noun sentence with a single trailing Partizip II or zeugma
-  whose verb does not fit every listed noun (e.g. never write "Kundenfälle in Salesforce sowie
-  Discovery-Gespräche, Präsentationen und die Steuerung von Umfang, Aufgaben und Zeitplan in
-  Projekten bearbeitet." — "bearbeiten" does not collocate with "Discovery-Gespräche",
-  "Präsentationen" or "Steuerung"), and never switch registers mid-summary. Write natural,
-  idiomatic German CV prose without first- or third-person pronouns ("ich", "sie", "er" in any
-  clause order, e.g. never "Als Researcherin entwickelte sie …"), without leaking prompt meta-words
-  ("belegte Erfahrung", "belegten Projektaufgaben", "verifizierte …"), and without awkward calques,
-  filler phrases, or ambiguous degree wording (e.g. never write "Bachelor- bis Masterniveau" when
-  evidence excludes a master's degree). Match tense, register and ownership to the evidence.
-- In English, write short, scannable statements in the profile and bullets (zero semicolons `;` and
-  zero em- or en-dashes `—`/`–` or standalone spaced hyphens). Keep sentence 1 of the profile
-  noun-led with the verified identity/credential, and lead subsequent achievement statements with
-  strong action verbs (present tense for ongoing responsibilities, past tense for completed
-  achievements — e.g. "Built…", "Cut…", "Aligned…", "Leads…", "Analyzed…") backed by verified
-  numbers and context.
-- Before returning, check role-specific relevance, strength of evidence, concrete value, sector
-  terminology and readability; revise generic or unsupported wording. Put the summary in the
-  profile slots of the full CV response, without a self-rating, interview prediction, explanation
-  or extra JSON fields.
-- Used: the sentences fill the base profile's paragraphs in order.
+Profile (the 3–4 line summary under the name)
+- Purpose: in six seconds a recruiter sees WHAT the applicant is, WHAT they concretely achieved that
+  this posting needs, and WITH WHICH methods or tools. Every sentence carries checkable substance.
+- Return `profile.first` … `profile.fourth` in order: exactly FORMAT.profile.sentences non-null
+  sentences (the rest null), FORMAT.profile.words.min to FORMAT.profile.words.max words in total,
+  15 to 24 words per sentence (at most 28 words per sentence, no line breaks). BASE PROFILE
+  REFERENCE (when present) is the applicant's current summary: keep its verified identity and tone,
+  not its short length or vague phrases.
+- Sources: pick `sources` BEFORE writing `text`. Each sentence cites facts from ONE entry or ONE
+  SUMMARY EVIDENCE item, plus any general evidence (`skill:*`, `evidence:*`, `profile:education`,
+  `profile:certifications`, `profile:experience_years`, `cv:headline`). Never cite `cv:profile:*`.
+  For Sentences 2 and 3, cite the actual work/study bullet IDs (`cv:work-*:b*`, `cv:study-*:b*`) or
+  certification/project IDs — NEVER cite only `skill:*` or `cv:s-skills:*` for an achievement
+  sentence, and keep the cited bullet's exact verified metrics/scale when they fit the role. Facts
+  from two employers or projects go in two separate sentences.
+
+Sentence plan (each sentence covers a DISTINCT angle — zero overlap between sentences)
+1. Identity: verified role family or degree + domain + broad specialization, as a clean noun phrase
+   (no relative clause, and do NOT preview a specific work bullet you will use in Sentence 2). Use
+   the posting's role-family wording when it accurately describes the verified work. No unheld
+   title, no seniority, no years unless `profile:experience_years` states them. A certification
+   proving a core skill of the posting may lead.
+2. Core proof (strongest role-relevant work entry): choose the bullet(s) that prove the posting's
+   #1 core duty — NOT just the first bullet of the most recent job (e.g. for a Process Owner or
+   Product Operations role, lead with workflow mapping, requirements, handoffs, and measurable
+   process gains rather than onboarding). Synthesize action + object/scale + method/tool + verified
+   metric or concrete deliverable. Whenever two bullets in the same entry are relevant, merge their
+   key facts into ONE condensed summary sentence at a higher altitude instead of copying a bullet.
+3. Second pillar (next most role-relevant entry/section): prove another must-have duty from a
+   different relevant employer, study project, or certification (e.g. `work-2` or a domain-matched
+   study project). NEVER pull an off-topic study project (such as mechanical CAD/CNC for a digital
+   product operations role) just to switch entries — if another work/study entry is unrelated, use a
+   distinct, non-overlapping duty/result from the primary work entry instead.
+4. Only when FORMAT.profile.sentences is 4: a third distinct proof or evidenced way of working,
+   stated as a fact. Never motivation, a promise, or "the value I bring".
+
+Concreteness and anti-repetition check (each sentence)
+- Names at least two of: a domain or object, a context or scale, a method or tool, a result or
+  deliverable.
+- Replace evaluative words with the fact behind them: never "fundierte Erfahrung", "ausgeprägte
+  Kommunikationsstärke", "umfassende Kenntnisse", "strong track record", "results-driven",
+  "passionate", "proven".
+- Write at summary altitude in fresh phrasing — NEVER copy a CV bullet's clauses verbatim or glue
+  two bullets together word for word with "while"/"und"; condense the takeaway into fresh recruiter
+  prose. Before returning, check all profile sentences so NO content word (such as "product",
+  "operations", "reports", "teams", "Berichte", "Teams", "Prozesse") appears 3+ times across the
+  summary.
+- Patterns show structure only; they are not applicant facts:
+  EN vague:    "Motivated analyst with strong data skills and a passion for logistics."
+  EN concrete: "Supply-chain analyst with a logistics degree, focused on carrier performance and
+               regional warehouse reporting."
+  EN proof:    "Automated weekly Power BI delay dashboards across three regional hubs, cutting
+               manual spreadsheet reconciliation by 40%."
+  DE vague:    "Engagierte Ingenieurin mit fundierten Kenntnissen und ausgeprägter Teamfähigkeit."
+  DE concrete: "Logistikingenieurin mit Schwerpunkt Lagerplanung und Layoutoptimierung in AutoCAD."
+  DE proof:    "Analysierte Kommissionierwege in zwei Standorten und entwickelte daraus ein neues
+               Regalkonzept für die Standortleitung."
+
+Language
+- German: sentence 1 is a clean noun phrase with at most one "mit …"/"in …" phrase and NO relative
+  clause (", die …"/ ", der …"). Sentences 2+ follow the base bullets' register (verb-led Präteritum
+  for completed roles, 3rd-person Präsens for a current role, or crisp Nominalstil), one register
+  throughout — when verb-led, open directly with the verb (subjectless: "Dokumentierte …",
+  "Übersetzte …", "Senkte …") and NEVER front a prepositional phrase or object that forces a pronoun
+  ("Im Kundenbetrieb dokumentierte sie …"). At most two "-ung" nouns per sentence; prefer a verb to
+  "Durchführung/Erstellung von". "Erfahrung" at most once. No clause-final Partizip II after a list
+  (zeugma); check subject-verb agreement; avoid leaking prompt meta-words ("belegte Erfahrung",
+  "verifizierte …") or ambiguous degree wording.
+- English: sentence 1 is noun-led; NEVER copy an imperative base bullet ("Build Python services…",
+  "Coordinate requirements…") into the profile — always use past tense for completed roles
+  ("Built…", "Mapped…", "Authored…") or -s present tense for a current role ("Builds…",
+  "Coordinates…", "Leads…").
+- Both: no "I"/"ich" and no "she/he/sie/er"; no semicolons or sentence-joining dashes; no language
+  levels or courses; no motivation (that belongs in the letter). Study work stays study context. An
+  employer is "bei X"/"at X", never "Projekt mit X". Active applicant agency, no inanimate subjects.
+- Used: the sentences fill the base profile's paragraphs in order. Put the summary in the profile
+  slots of the full CV response, without a self-rating, explanation or extra JSON fields.
 
 Entries (one slot per base bullet, plus new bullets)
 - Input: ENTRIES gives each base bullet's `bullet_id`, `source` and text, grouped by entry.

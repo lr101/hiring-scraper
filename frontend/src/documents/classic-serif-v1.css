@@ -519,6 +519,12 @@
     page-break-after: auto;
   }
 
+  .doc-page--break-after-experience
+    .doc-cv-section--experience:has(~ .doc-cv-section):not(:has(~ .doc-cv-section--experience)) {
+    break-after: page;
+    page-break-after: always;
+  }
+
   .doc-page:not(.doc-page--fill-first) .doc-cv-entry:has(.doc-cv-bullet):not(:has(.doc-cv-bullet:nth-child(5))) {
     break-inside: avoid;
     page-break-inside: avoid;

@@ -269,35 +269,73 @@ class _Renderer:
                            'page_ranges': f'1-{MAX_PDF_PAGES + 1}'}
             pdf = await page.pdf(**pdf_options)
             compact = False
+            break_after_experience = False
             if payload['kind'] == 'cv':
                 from pypdf import PdfReader
 
                 doc_model = CvDocument.model_validate(payload['document'])
                 page_root = page.locator('.doc-page')
                 reader = PdfReader(io.BytesIO(pdf))
-                if len(reader.pages) > 1:
-                    first_fill = _page_fill_ratios(reader)[0]
-                    if first_fill < _MIN_FIRST_PAGE_FILL or len(reader.pages) > limit:
-                        await page_root.evaluate("(el) => { el.classList.add('doc-page--fill-first'); window.__RADIUS_SYNC_LAYOUT__?.(); }")
-                        candidate = await page.pdf(**pdf_options)
-                        relaxed = PdfReader(io.BytesIO(candidate))
-                        improved = (len(relaxed.pages) < len(reader.pages)
-                                    or (len(relaxed.pages) == len(reader.pages)
-                                        and _page_fill_ratios(relaxed)[0] > first_fill))
-                        if improved and not _orphan_entry_breaks(
-                            doc_model,
-                            [part.extract_text() for part in relaxed.pages],
-                        ):
-                            pdf, reader = candidate, relaxed
-                        else:
-                            await page_root.evaluate("(el) => { el.classList.remove('doc-page--fill-first'); window.__RADIUS_SYNC_LAYOUT__?.(); }")
-                if height <= printable_px * limit and len(reader.pages) > limit:
-                    await page_root.evaluate("(el) => { el.classList.add('doc-page--compact'); window.__RADIUS_SYNC_LAYOUT__?.(); }")
+                if len(reader.pages) > 1 and _section_after_experience(doc_model)[0] is not None:
+                    await page_root.evaluate(
+                        "(el) => { el.classList.add('doc-page--break-after-experience'); window.__RADIUS_SYNC_LAYOUT__?.(); }"
+                    )
                     candidate = await page.pdf(**pdf_options)
-                    if len(PdfReader(io.BytesIO(candidate)).pages) <= limit:
-                        pdf, compact = candidate, True
+                    broken = PdfReader(io.BytesIO(candidate))
+                    broken_texts = [part.extract_text() or '' for part in broken.pages]
+                    broken_fills = _page_fill_ratios(broken)
+                    if (
+                        len(broken.pages) <= limit
+                        and all(fill > 0 for fill in broken_fills)
+                        and not _orphan_entry_breaks(doc_model, broken_texts)
+                    ):
+                        pdf, reader, break_after_experience = candidate, broken, True
+                    elif len(broken.pages) > limit and _post_experience_starts_on_page_two(doc_model, broken_texts):
+                        await page_root.evaluate(
+                            "(el) => { el.classList.add('doc-page--compact'); window.__RADIUS_SYNC_LAYOUT__?.(); }"
+                        )
+                        compact_candidate = await page.pdf(**pdf_options)
+                        compact_broken = PdfReader(io.BytesIO(compact_candidate))
+                        compact_texts = [part.extract_text() or '' for part in compact_broken.pages]
+                        compact_fills = _page_fill_ratios(compact_broken)
+                        if (
+                            len(compact_broken.pages) <= limit
+                            and all(fill > 0 for fill in compact_fills)
+                            and not _orphan_entry_breaks(doc_model, compact_texts)
+                        ):
+                            pdf, reader, compact, break_after_experience = compact_candidate, compact_broken, True, True
+                        else:
+                            await page_root.evaluate(
+                                "(el) => { el.classList.remove('doc-page--compact', 'doc-page--break-after-experience'); window.__RADIUS_SYNC_LAYOUT__?.(); }"
+                            )
                     else:
-                        await page_root.evaluate("(el) => { el.classList.remove('doc-page--compact'); window.__RADIUS_SYNC_LAYOUT__?.(); }")
+                        await page_root.evaluate(
+                            "(el) => { el.classList.remove('doc-page--break-after-experience'); window.__RADIUS_SYNC_LAYOUT__?.(); }"
+                        )
+                if not break_after_experience:
+                    if len(reader.pages) > 1:
+                        first_fill = _page_fill_ratios(reader)[0]
+                        if first_fill < _MIN_FIRST_PAGE_FILL or len(reader.pages) > limit:
+                            await page_root.evaluate("(el) => { el.classList.add('doc-page--fill-first'); window.__RADIUS_SYNC_LAYOUT__?.(); }")
+                            candidate = await page.pdf(**pdf_options)
+                            relaxed = PdfReader(io.BytesIO(candidate))
+                            improved = (len(relaxed.pages) < len(reader.pages)
+                                        or (len(relaxed.pages) == len(reader.pages)
+                                            and _page_fill_ratios(relaxed)[0] > first_fill))
+                            if improved and not _orphan_entry_breaks(
+                                doc_model,
+                                [part.extract_text() for part in relaxed.pages],
+                            ):
+                                pdf, reader = candidate, relaxed
+                            else:
+                                await page_root.evaluate("(el) => { el.classList.remove('doc-page--fill-first'); window.__RADIUS_SYNC_LAYOUT__?.(); }")
+                    if height <= printable_px * limit and len(reader.pages) > limit:
+                        await page_root.evaluate("(el) => { el.classList.add('doc-page--compact'); window.__RADIUS_SYNC_LAYOUT__?.(); }")
+                        candidate = await page.pdf(**pdf_options)
+                        if len(PdfReader(io.BytesIO(candidate)).pages) <= limit:
+                            pdf, compact = candidate, True
+                        else:
+                            await page_root.evaluate("(el) => { el.classList.remove('doc-page--compact'); window.__RADIUS_SYNC_LAYOUT__?.(); }")
             telemetry = await page.evaluate(
                 """([printable, limit]) => {
                     const root = document.querySelector('.doc-page-content') || document.body;
@@ -327,6 +365,7 @@ class _Renderer:
                 'overflow_px': round(max(0.0, height - limit * printable_px), 1),
                 'overflow_px_by_page': overflow_by_page,
                 'compact_layout': compact,
+                'page_break_after_experience': break_after_experience,
             })
             return pdf, telemetry
         finally:
@@ -361,6 +400,55 @@ atexit.register(_RENDERER.shutdown)
 
 def _squash(text: str) -> str:
     return ''.join(unicodedata.normalize('NFC', text).casefold().split())
+
+
+def _visible_cv_sections(model: CvDocument) -> list:
+    return [
+        section for section in model.sections
+        if section.entries or any(not unit.hidden for unit in section.units)
+    ]
+
+
+def _section_after_experience(model: CvDocument) -> tuple[Any, str]:
+    visible = _visible_cv_sections(model)
+    last_exp_idx = max(
+        (idx for idx, section in enumerate(visible) if section.kind == 'experience'),
+        default=-1,
+    )
+    if last_exp_idx == -1 or last_exp_idx + 1 >= len(visible):
+        return None, ''
+    return visible[last_exp_idx + 1], visible[last_exp_idx].group.strip()
+
+
+def _section_start_marker(section: Any, prev_group: str = '') -> str:
+    group = section.group.strip()
+    if group and group != prev_group:
+        return _squash(group)
+    if section.title.strip():
+        return _squash(section.title)
+    for unit in section.units:
+        if not unit.hidden and (marker := _squash(unit_full_text(unit))):
+            return marker[:40]
+    for entry in section.entries:
+        for candidate in (entry.locked.title, entry.locked.company):
+            if candidate and candidate.strip():
+                return _squash(candidate)
+        for unit in (*entry.intro, *entry.units):
+            if not unit.hidden and (marker := _squash(unit_full_text(unit))):
+                return marker[:40]
+    return ''
+
+
+def _post_experience_starts_on_page_two(model: CvDocument, page_texts: list[str]) -> bool:
+    if len(page_texts) < 2:
+        return False
+    following, prev_group = _section_after_experience(model)
+    if following is None:
+        return False
+    marker = _section_start_marker(following, prev_group)
+    if not marker:
+        return False
+    return marker in _squash(page_texts[1]) and marker not in _squash(page_texts[0])
 
 
 def _check(code: str, status: str, detail: str) -> dict:

@@ -135,10 +135,12 @@ _DE_THIRD_PERSON_SUBJ_RE = re.compile(
     r'unterstützte|definierte|präzisierte|strukturierte|konzipierte|plante)\b', re.I,
 )
 _DE_THIRD_PERSON_INV_RE = re.compile(
-    r'\b(?:entwickelte|koordinierte|leitete|erstellte|gestaltete|analysierte|konzipierte|'
+    r'(?<!\bund\s)\b(?:entwickelte|koordinierte|leitete|erstellte|gestaltete|analysierte|konzipierte|'
     r'strukturierte|baute|steuerte|übernahm|verantwortete|präsentierte|pitchte|'
-    r'standardisierte|automatisierte|optimierte|verkürzte)\s+(?:sie|er)\s+'
-    r'(?:ein(?:e[nrms]?)?|den|die|das|für|in|im|am|an|mit|bei)\b',
+    r'standardisierte|automatisierte|optimierte|verkürzte|dokumentierte|übersetzte|'
+    r'definierte|kartierte|senkte|reduzierte|erhob|verfolgte|prüfte|klärte|betreute|begleitete)\s+'
+    r'(?:sie|er)\s+'
+    r'(?:ein(?:e[nrms]?)?|den|die|das|für|in|im|am|an|mit|bei|gemeinsam|zusammen|(?-i:[A-ZÄÖÜ][a-zäöüß]+))\b',
     re.I,
 )
 _DE_THIRD_PERSON_SUBORD_RE = re.compile(
