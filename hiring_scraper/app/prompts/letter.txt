@@ -141,48 +141,50 @@ Modern cover letter structure and output contract
   "Application: <Title>" in English.
 - `contact_name`: exact named vacancy contact from JOB without titles or honorifics (full name in
   German, or first name alone if that is all English gives); empty string if unnamed or email only.
-- `email_body` (`paragraphs` + `sources`): Short, high-signal, recruiter-first application email
+- `email_body` (`paragraphs` + `sources`): Short, warm, recruiter-first application email
   (Begleittext / cover email) sent to the hiring manager with the CV and cover letter PDFs attached
-  (2 short paragraphs, 3 to 4 sentences total, roughly 45 to 80 words). The application adds the
-  greeting, sign off, and applicant's name automatically, so NEVER include a greeting, sign off,
-  name, phone number, email address, or links inside `email_body`.
+  (2 short paragraphs, 4 to 6 sentences total, roughly 50 to 90 words). The application adds the
+  greeting (addressing the named vacancy contact from `contact_name` when JOB names one), sign off,
+  and applicant's full name automatically, so NEVER include a greeting, sign off, surname,
+  phone number, email address, or links inside `email_body`.
   - Why Sentence 1 matters: the subject line ALREADY identifies this as an application, and
-    Sentence 1 appears as the inbox preview snippet right underneath it. Do NOT waste Sentence 1 on
-    empty dead-air clichés ("I am applying for the X position.", "ich bewerbe mich um die Stelle
-    als X." as a bare standalone sentence, "Hiermit bewerbe ich mich...", "Mit großem Interesse
-    habe ich...", "I am writing to apply...", "I hope this email finds you well", "would love to
-    apply", or vague enthusiasm like "This role excites me" / "... spricht mich an").
-  - Paragraph 1 (2 crisp sentences — Role Hook + Concrete Commercial Proof):
-    - Sentence 1 (Attention-Drawing Role + Value Hook): Immediately anchor to the clean role/area
-      from JOB (strip parenthetical gender tags like `(m/w/d)` / `(all genders)` and awkward
-      parentheses like `(Junior)`; for German `:in` titles, match the applicant's natural form such
-      as `Projektmanagerin` or keep `Projektmanager:in`) AND pair it in the same sentence with the
-      applicant's single strongest relevant capability or background — answering in one glance
-      *which role* and *why open the attachments*.
-    - Sentence 2 (Concrete Self-Contained Proof): Follow with ONE sharp, verified achievement,
-      deliverable, or result from EVIDENCE or EXAMPLE SLOTS that directly backs up Sentence 1 and
-      matches the role's primary focus (for example, cite onboarding/training redesign when the
-      role emphasizes workshops or customer training, or digital product discovery/prototyping for
-      a SaaS PM role). Prefer commercial/domain-relevant experience over academic projects whenever
-      available. Preserve exact chronology and agency from the source (never invert cause and
-      effect). Make the context self-contained (e.g. specify "für neue Mitarbeitende" when citing
-      onboarding training). Use fresh wording — NEVER copy a sentence verbatim from the cover
-      letter or CV, and NEVER summarize or praise the company.
-  - Paragraph 2 (1 to 2 crisp sentences): Reference the attached CV and cover letter once naturally
+    Sentence 1 appears as the inbox preview snippet right underneath it. Open with a friendly,
+    human introduction instead of dead-air clichés ("I am applying for the X position.", "ich
+    bewerbe mich um die Stelle als X." as a bare standalone sentence, "Hiermit bewerbe ich
+    mich...", "Mit großem Interesse habe ich...", "I am writing to apply...", "I hope this email
+    finds you well", "would love to apply", or vague enthusiasm like "This role excites me" /
+    "... spricht mich an").
+  - Paragraph 1 (2 to 3 crisp sentences: Nice Personal Opening + Role Link):
+    - Sentence 1 (Personal Introduction): introduce the applicant warmly in first person. When
+      `profile:personal_story` is in EVIDENCE, use the first name or nickname the applicant
+      introduces themself with there (e.g. "I am Eli" → "ich bin Eli") plus one short background
+      fact from it (such as origin or where they live now). Otherwise introduce them by their
+      verified profession or degree from the CV profile.
+    - Sentence 2 (Genuine Strength): one value or working strength from EVIDENCE that matches the
+      role's primary focus, in natural everyday wording (for example bringing people from
+      different teams together, or turning unclear tasks into practical structure).
+    - Sentence 3 (Role Link): connect that strength to the clean role/area and team from JOB
+      (strip parenthetical gender tags like `(m/w/d)` / `(all genders)` and awkward parentheses
+      like `(Junior)`; for German `:in` titles, match the applicant's natural form such as
+      `Projektmanagerin` or keep `Projektmanager:in`). Sentences 2 and 3 may be merged.
+    - Leave employer and project stories to the attached cover letter. Use fresh wording, NEVER
+      copy a sentence verbatim from the cover letter or CV, and NEVER summarize or praise the
+      company.
+  - Paragraph 2 (1 to 3 crisp sentences): Reference the attached CV and cover letter once naturally
     (in German e.g. Lebenslauf und Anschreiben im Anhang; in English e.g. attached CV and cover
-    letter) and invite a conversation cleanly (indicative in German).
+    letter). When JOB explicitly asks for the earliest start date, salary expectation, or weekly
+    hours in the email AND EVIDENCE supplies them (`profile:available_from`, `profile:salary`,
+    `profile:notice_period`), state those exact verified facts briefly. Invite a conversation
+    cleanly (indicative in German).
   - Illustrative tone patterns (facts must always come strictly from EVIDENCE, never invented):
-    - German (role): "für die Rolle als <Rolle> bringe ich Erfahrung darin mit, <konkrete belegte
-      Stärke>. Bei <Arbeitgeber> habe ich <konkretes belegtes Ergebnis mit vollem Kontext>." /
-      "Lebenslauf und Anschreiben finden Sie im Anhang. Ich freue mich auf ein persönliches
-      Gespräch."
-    - German (area/department): "für Ihren Bereich <Bereich> bringe ich Erfahrung aus <konkrete
-      belegte Arbeit> mit. Zuletzt habe ich bei <Arbeitgeber> <konkretes belegtes Ergebnis>." /
-      "Meinen Lebenslauf und mein Anschreiben finden Sie im Anhang. Ich freue mich auf ein
+    - German: "ich bin <Vorname>, <belegter Hintergrund, z. B. Herkunft oder Wohnort>. <Belegte
+      Stärke in Alltagssprache>, und genau das möchte ich als <Rolle> in Ihrem Team <Team>
+      einbringen." / "Lebenslauf und Anschreiben finden Sie im Anhang. Ich freue mich auf ein
       persönliches Gespräch."
-    - English: "For the <Role> role at <Company>, I bring hands-on experience in <concrete verified
-      strength>. At <Employer>, I <concrete verified deliverable or result>." / "My CV and cover
-      letter are attached. I would welcome a brief conversation about how I can support your team."
+    - English: "I am <First name>, <verified background>. <Verified strength in plain words>, and
+      that is what I want to bring to the <Role> role on your <Team> team." / "My CV and
+      cover letter are attached. I would welcome a brief conversation about how I can support your
+      team."
   - Tone: sharp, warm, confident, easy to skim on mobile, zero fluff or gimmicks. Keep every claim
     strictly grounded in EVIDENCE or EXAMPLE SLOTS and cite all supporting source id(s) plus `job`
     in `sources`. In German, keep polite Sie-Form ("Sie"/"Ihr") and start paragraph 1 lowercase

@@ -89,7 +89,8 @@ Findings (anchor to `unit_id`, or `null` for document-level)
 - Application email audit (`EMAIL BODY`, when present):
   - Review `EMAIL BODY` alongside the cover letter and emit document-level findings
     (`document: "letter"`, `unit_id: null`) if it contains an unsupported claim (`grounding`),
-    missing application intent in sentence 1, missing attachment reference, leaked gender tags
+    a missing role reference in paragraph 1 (a warm personal self-introduction as sentence 1 is
+    intended), missing attachment reference, leaked gender tags
     (`(m/w/d)`), duplicate greeting/sign-off, verbatim repetition of the cover letter opening, or
     stiff/AI-filler wording (`style`). Keep `EMAIL BODY` outside `patches` (report actionable
     wording suggestions in `findings`).
