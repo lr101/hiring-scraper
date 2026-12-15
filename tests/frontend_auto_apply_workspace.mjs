@@ -61,6 +61,14 @@ assert.equal(
   'Posting closed on portal',
 )
 assert.equal(
+  getItemIssue({ ...baseItem, id: 43, state: 'awaiting_approval', stale_inputs: true }).title,
+  'Profile changed — regenerate before approving',
+)
+assert.equal(
+  getItemIssue({ ...baseItem, id: 44, state: 'awaiting_approval', stale_inputs: true, has_user_edits: true }).title,
+  'Profile changed — update hand-edited documents',
+)
+assert.equal(
   totalPdfIssues({
     ...baseItem,
     id: 42,

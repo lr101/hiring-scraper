@@ -7,7 +7,7 @@ import time
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import case, delete, func, or_, select, text
 
 from hiring_scraper.app.database import SessionLocal, is_transient_database_error, retry_transient
 from hiring_scraper.app.models import (
@@ -24,6 +24,9 @@ RETENTION = timedelta(days=7)
 BACKOFF = (timedelta(minutes=2), timedelta(minutes=10))
 MAX_ATTEMPTS = len(BACKOFF) + 1
 MAX_ACTIVE = 8
+MAX_BATCH_ACTIVE = 50
+_IS_BATCH_SQL = text("COALESCE((record::jsonb->>'batch')::boolean, false)")
+_NOT_BATCH_SQL = text("NOT COALESCE((record::jsonb->>'batch')::boolean, false)")
 
 RENDER_LEASE = timedelta(minutes=2)
 RENDER_BACKOFF = (timedelta(seconds=15), timedelta(minutes=1))
@@ -107,13 +110,17 @@ def _reset_row(session, row, profile_id, job_id):
     return row
 
 
-def _check_capacity(session):
-    active = session.scalar(select(func.count()).select_from(Task).where(Task.state.in_(ACTIVE)))
-    if active >= MAX_ACTIVE:
+def _check_capacity(session, *, batch: bool = False):
+    stmt = select(func.count()).select_from(Task).where(Task.state.in_(ACTIVE))
+    if not batch:
+        stmt = stmt.where(_NOT_BATCH_SQL)
+    active = int(session.scalar(stmt) or 0)
+    limit = MAX_BATCH_ACTIVE if batch else MAX_ACTIVE
+    if active >= limit:
         raise HTTPException(429, 'Too many applications are being prepared. Please try again shortly.')
 
 
-def enqueue_task(profile_id, job_id, kind, request, *, extra=None, automatic=False):
+def enqueue_task(profile_id, job_id, kind, request, *, extra=None, automatic=False, batch=False):
     if kind not in V2_KINDS:
         raise ValueError(f'Unknown task kind: {kind!r}')
     with SessionLocal.begin() as session:
@@ -122,10 +129,10 @@ def enqueue_task(profile_id, job_id, kind, request, *, extra=None, automatic=Fal
         previous = row.record if row else {}
         same = previous.get('kind') == kind and previous.get('request') == request
         if row and row.state in ACTIVE:
-            if not same:
-                raise HTTPException(409, 'Another preparation or revision is already running for this job.')
-            return previous
-        _check_capacity(session)
+            if batch or same:
+                return previous
+            raise HTTPException(409, 'Another preparation or revision is already running for this job.')
+        _check_capacity(session, batch=batch)
         row = _reset_row(session, row, profile_id, job_id)
         old_request = previous.get('request') or {}
         same_inputs = same or (kind == previous.get('kind') == 'prepare'
@@ -138,9 +145,64 @@ def enqueue_task(profile_id, job_id, kind, request, *, extra=None, automatic=Fal
                 'checkpoints', 'held', 'published', 'published_revisions', 'base_revisions',
             )}
         _store(row, **{**(extra or {}), **resumed}, id=uuid4().hex, kind=kind, state='running', stage='queued',
-               started_at=time.time(), request=request, automatic=automatic, attempts=0,
+               started_at=time.time(), request=request, automatic=automatic, batch=bool(batch), attempts=0,
                next_attempt_at=None, error_code=None, error=None, stages={})
         return row.record
+
+
+def enqueue_batch_prepare(profile_id: int, items: list[dict], *, limit: int = MAX_BATCH_ACTIVE) -> dict[str, int]:
+    """Queue up to ``limit`` batch document preparation tasks atomically without starving interactive slots."""
+    cap = max(1, min(int(limit), MAX_BATCH_ACTIVE))
+    if not items:
+        return {'queued': 0, 'already_running': 0, 'remaining': 0}
+    with SessionLocal.begin() as session:
+        session.execute(text('SELECT pg_advisory_xact_lock(85793011, 8)'))
+        active = int(session.scalar(select(func.count()).select_from(Task).where(Task.state.in_(ACTIVE))) or 0)
+        slots = max(0, MAX_BATCH_ACTIVE - active)
+        slots = min(slots, cap)
+        job_ids = [int(item['job_id']) for item in items]
+        existing = {
+            row.job_id: row
+            for row in session.scalars(
+                select(Task)
+                .where(Task.profile_id == profile_id, Task.job_id.in_(job_ids))
+                .order_by(Task.job_id)
+                .with_for_update()
+            ).all()
+        }
+        queued = 0
+        already_running = 0
+        remaining = 0
+        started_at = time.time()
+        for item in items:
+            job_id = int(item['job_id'])
+            row = existing.get(job_id)
+            if row is not None and row.state in ACTIVE:
+                already_running += 1
+                continue
+            if queued >= slots:
+                remaining += 1
+                continue
+            row = _reset_row(session, row, profile_id, job_id)
+            _store(
+                row,
+                base_revisions=dict(item.get('base_revisions') or {}),
+                id=uuid4().hex,
+                kind='prepare',
+                state='running',
+                stage='queued',
+                started_at=started_at,
+                request=dict(item['request']),
+                automatic=False,
+                batch=True,
+                attempts=0,
+                next_attempt_at=None,
+                error_code=None,
+                error=None,
+                stages={},
+            )
+            queued += 1
+        return {'queued': queued, 'already_running': already_running, 'remaining': remaining}
 
 
 def enqueue_repair(session, profile_id, job_id, request, revisions, previous_id):
@@ -190,7 +252,7 @@ def _claim():
         candidate = session.scalars(select(Task).where(
             Task.state.in_(ACTIVE), or_(Task.lease_until.is_(None), Task.lease_until <= now),
             or_(Task.next_attempt_at.is_(None), Task.next_attempt_at <= now),
-        ).order_by(Task.updated_at).limit(1).with_for_update(skip_locked=True)).first()
+        ).order_by(case((_IS_BATCH_SQL, 1), else_=0), Task.updated_at).limit(1).with_for_update(skip_locked=True)).first()
         if candidate is None:
             return None
         if candidate.state == 'cancelling':

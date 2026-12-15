@@ -65,6 +65,7 @@ export default function QueueRow({ item, selected, onSelect }: Props) {
           <span className="aa-row-meta-tag">{item.channel === 'email' ? 'Email' : 'Web'}</span>
           {lang && <span className="aa-row-meta-tag">{lang}</span>}
           {item.mode === 'dry_run' && <span className="aa-row-meta-tag aa-row-meta-dry">Dry run</span>}
+          {item.stale_inputs && <span className="aa-row-meta-tag aa-row-meta-stale">Outdated</span>}
           <span className={`aa-row-issue aa-tone-${issue.tone}`}>{issue.title}</span>
           {timeLabel && <span className="aa-row-time">{timeLabel}</span>}
         </div>

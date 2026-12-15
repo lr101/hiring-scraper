@@ -37,6 +37,8 @@ type Props = {
   onConfirmNotSent: (item: AutoApplicationItem) => void
   onRecheck: (item: AutoApplicationItem) => void
   onRerender: (item: AutoApplicationItem) => void
+  onRegenerate: (item: AutoApplicationItem) => void
+  regenerateDisabledReason?: string
 }
 
 function formatDateTime(iso: string | null | undefined): string {
@@ -74,6 +76,8 @@ export default function Inspector({
   onConfirmNotSent,
   onRecheck,
   onRerender,
+  onRegenerate,
+  regenerateDisabledReason,
 }: Props) {
   const [detail, setDetail] = useState<ExtendedDetail | null>(null)
   const [loadingDetail, setLoadingDetail] = useState(true)
@@ -277,10 +281,22 @@ export default function Inspector({
       <div className="aa-action-bar" role="toolbar" aria-label="Application actions">
         {item.state === 'awaiting_approval' && (
           <>
+            {item.can_regenerate && (
+              <button
+                type="button"
+                className="aa-btn-primary"
+                disabled={busyAction !== null || Boolean(regenerateDisabledReason)}
+                title={regenerateDisabledReason || 'Regenerate CV and cover letter with your updated profile.'}
+                onClick={() => onRegenerate(item)}
+              >
+                {busyAction === 'regenerate' ? 'Queuing…' : 'Regenerate documents'}
+              </button>
+            )}
             <button
               type="button"
-              className={`aa-btn-primary${approveArmed ? ' is-armed' : ''}`}
-              disabled={busyAction !== null}
+              className={`${item.can_regenerate ? 'aa-btn-secondary' : 'aa-btn-primary'}${approveArmed ? ' is-armed' : ''}`}
+              disabled={busyAction !== null || Boolean(item.stale_inputs)}
+              title={item.stale_inputs ? 'Regenerate documents after profile changes before approving.' : undefined}
               onClick={() => onApprove(item)}
             >
               {approveLabel}
@@ -359,6 +375,17 @@ export default function Inspector({
               <a href={applyUrl} target="_blank" rel="noopener noreferrer" className="aa-btn-primary aa-btn-link-primary">
                 Open apply link ↗
               </a>
+            )}
+            {item.can_regenerate && (
+              <button
+                type="button"
+                className="aa-btn-secondary"
+                disabled={busyAction !== null || Boolean(regenerateDisabledReason)}
+                title={regenerateDisabledReason || 'Regenerate CV and cover letter with your updated profile.'}
+                onClick={() => onRegenerate(item)}
+              >
+                {busyAction === 'regenerate' ? 'Queuing…' : 'Regenerate documents'}
+              </button>
             )}
             {item.can_recheck && (
               <button
@@ -442,6 +469,17 @@ export default function Inspector({
 
         {item.state !== 'awaiting_approval' && item.state !== 'uncertain' && item.state !== 'needs_manual' && (
           <>
+            {item.can_regenerate && (
+              <button
+                type="button"
+                className="aa-btn-primary"
+                disabled={busyAction !== null || Boolean(regenerateDisabledReason)}
+                title={regenerateDisabledReason || 'Regenerate CV and cover letter with your updated profile.'}
+                onClick={() => onRegenerate(item)}
+              >
+                {busyAction === 'regenerate' ? 'Queuing…' : 'Regenerate documents'}
+              </button>
+            )}
             {applyUrl && (
               <a href={applyUrl} target="_blank" rel="noopener noreferrer" className="aa-btn-link">
                 Open posting ↗

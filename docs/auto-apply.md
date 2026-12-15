@@ -51,6 +51,11 @@ default daily limit is 25. Existing lower configured limits are preserved during
   the row to `ready` for the worker to send through every normal live gate and receipt boundary.
   Hand-edited documents are allowed only through explicit approval; any post-approval change invalidates
   the approval back to `awaiting_approval`. Disabling `require_approval` never silently sends already-waiting rows.
+* **Regenerating after profile changes:** Updating profile application inputs or the base CV marks
+  prepared documents stale. Unattempted `awaiting_approval`, `dry_run_done`, `ready`, and `needs_manual`
+  rows with outdated AI-generated documents can be re-queued in bulk (`POST /api/v1/auto-apply/regenerate-stale`,
+  **Regenerate all**) or individually (`POST /api/v1/auto-apply/applications/{id}/regenerate`). Sent,
+  attempted, receipted, and hand-edited rows are never overwritten automatically.
 * **Circuit breaker:** Three consecutive live bounced emails or three consecutive live `uncertain`
   submissions pause future live sends while keeping inbox polling, sheet imports and digests active.
   Inspect the cause and call `POST /api/v1/auto-apply/resume` (or **Resume sending** in Settings) to continue.

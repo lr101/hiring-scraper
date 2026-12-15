@@ -48,6 +48,13 @@ class ManualRecheckRequest(BaseModel):
     blockers: list[BlockerCategory] | None = None
 
 
+class RegenerateStaleRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    mode: Literal['dry_run', 'live'] | None = None
+    limit: int = Field(default=auto_apply.REGENERATE_BATCH_LIMIT, ge=1, le=auto_apply.REGENERATE_BATCH_LIMIT)
+
+
 class ResolveRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -156,6 +163,19 @@ def recheck_manual(payload: ManualRecheckRequest, response: Response, session: S
     scan = auto_apply.request_manual_recheck(session, payload.mode, blockers=payload.blockers)
     session.commit()
     return scan
+
+
+@router.post('/regenerate-stale')
+def regenerate_stale(
+    response: Response,
+    payload: RegenerateStaleRequest | None = None,
+    session: Session = Depends(get_session),
+) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    opts = payload or RegenerateStaleRequest()
+    result = auto_apply.regenerate_stale_applications(session, mode=opts.mode, limit=opts.limit)
+    session.commit()
+    return {**result, 'status': _status_payload(session)}
 
 
 @router.get('/applications')
@@ -293,9 +313,14 @@ def list_auto_applications(
     profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
     applicant_name = auto_apply._applicant_name(profile)
     doc_summaries = auto_apply.batch_document_summaries(session, rows, applicant_name)
+    stale_info = auto_apply.batch_stale_doc_info(session, rows)
+    stale_totals = auto_apply.stale_summary(session, profile.id if profile is not None else None)
+    stale_mode = 'dry_run' if lane == 'dry_run' or mode == 'dry_run' else active_mode
+    summary['stale'] = {'mode': stale_mode, **stale_totals.get(stale_mode, {'count': 0, 'hand_edited': 0})}
     items = [
         auto_apply.auto_application_json(
             row, notify, include_log=False, doc_summary=doc_summaries.get(row.id),
+            stale_info=stale_info.get(row.id),
         )
         for row in rows
     ]
@@ -399,6 +424,16 @@ def rerender_auto_application(ledger_id: int, response: Response,
                               session: Session = Depends(get_session)) -> dict[str, Any]:
     response.headers['Cache-Control'] = 'no-store'
     row = auto_apply.rerender_auto_application(session, ledger_id)
+    session.commit()
+    loaded = session.scalars(_ledger_query().where(AutoApplication.id == row.id)).unique().one()
+    return auto_apply.auto_application_json(loaded, auto_apply.notify_status(session)['configured'])
+
+
+@router.post('/applications/{ledger_id}/regenerate')
+def regenerate_auto_application(ledger_id: int, response: Response,
+                                session: Session = Depends(get_session)) -> dict[str, Any]:
+    response.headers['Cache-Control'] = 'no-store'
+    row = auto_apply.regenerate_single_application(session, ledger_id)
     session.commit()
     loaded = session.scalars(_ledger_query().where(AutoApplication.id == row.id)).unique().one()
     return auto_apply.auto_application_json(loaded, auto_apply.notify_status(session)['configured'])

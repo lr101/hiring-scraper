@@ -186,6 +186,8 @@ def issue_summary(
     blocker: str | None = None,
     send_attempted: bool = False,
     pdf_issue_count: int = 0,
+    stale_inputs: bool = False,
+    has_user_edits: bool = False,
 ) -> dict[str, Any]:
     raw = (reason or '').strip()
     code = reason_code(raw)
@@ -199,6 +201,21 @@ def issue_summary(
         }
 
     if state == 'awaiting_approval':
+        if stale_inputs:
+            return {
+                'title': (
+                    'Profile changed — update hand-edited documents'
+                    if has_user_edits
+                    else 'Profile changed — regenerate before approving'
+                ),
+                'action': (
+                    'Your profile changed after these documents were prepared. Open Edit documents to update or regenerate your hand edits before approving.'
+                    if has_user_edits
+                    else 'Your profile or base CV changed after these documents were prepared. Regenerate to update them before approving.'
+                ),
+                'tone': 'warn',
+                'detail': raw.removeprefix('Review before approving:').strip() or None,
+            }
         if raw.startswith('Review before approving:') or pdf_issue_count > 0:
             count_note = (
                 f'{pdf_issue_count} PDF check issue{"s" if pdf_issue_count != 1 else ""} flagged.'
@@ -231,6 +248,17 @@ def issue_summary(
         }
 
     if state == 'dry_run_done':
+        if stale_inputs:
+            return {
+                'title': 'Profile changed — dry-run preview outdated',
+                'action': (
+                    'Your profile changed after this dry run. Open Edit documents to update hand edits.'
+                    if has_user_edits
+                    else 'Your profile or base CV changed after this dry run. Regenerate to preview updated documents.'
+                ),
+                'tone': 'warn',
+                'detail': None,
+            }
         return {
             'title': 'Dry run complete',
             'action': 'Prepared for preview only — nothing was sent.',
@@ -279,6 +307,18 @@ def issue_summary(
         }
 
     # needs_manual
+    if stale_inputs and not send_attempted:
+        return {
+            'title': 'Profile changed — documents outdated',
+            'action': (
+                'Your profile changed after these documents were prepared. Open Edit documents to update your hand edits.'
+                if has_user_edits
+                else 'Your profile or base CV changed after these documents were prepared. Regenerate to prepare updated documents.'
+            ),
+            'tone': 'warn',
+            'detail': raw or None,
+        }
+
     if raw in REASON_COPY:
         title, action = REASON_COPY[raw]
         tone = 'error' if raw == 'bounced' else 'warn'

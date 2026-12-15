@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, timezone
 from hashlib import sha256
 import logging
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
@@ -559,6 +559,11 @@ class PrepareRequest(StrictModel):
     mode: Literal['full', 'fast'] = 'full'
 
 
+class RegenerateStaleRequest(StrictModel):
+    mode: Literal['full', 'fast'] = 'full'
+    limit: int = Field(default=queue.MAX_BATCH_ACTIVE, ge=1, le=queue.MAX_BATCH_ACTIVE)
+
+
 class SaveRequest(StrictModel):
     expected_version: int = Field(ge=0)
     expected_revision: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
@@ -613,6 +618,200 @@ def _validated(kind, body):
 
 def _base_revisions(session, profile_id, job_id):
     return {kind: row.revision for kind in KINDS if (row := latest(session, profile_id, job_id, kind))}
+
+
+JOURNEY_REGENERABLE_STATUSES = frozenset({'new', 'open', 'in_gots_hand'})
+_JOURNEY_STATUS_PRIORITY = {'open': 0, 'in_gots_hand': 1, 'new': 2}
+
+
+def _stale_journey_candidates(session: Session, profile_id: int) -> dict[str, Any]:
+    from hiring_scraper.app import auto_preparation
+    from hiring_scraper.app.applications import canonical_application_states_for_jobs
+    from hiring_scraper.app.board_scope import expiry
+    from hiring_scraper.app.models import ApplicationPreparationTask
+
+    latest_rows = session.execute(
+        select(
+            ApplicationDocument.job_id,
+            ApplicationDocument.kind,
+            ApplicationDocument.revision,
+            ApplicationDocument.language,
+            ApplicationDocument.origin,
+            ApplicationDocument.stale_inputs,
+        )
+        .distinct(ApplicationDocument.job_id, ApplicationDocument.kind)
+        .join(Job, Job.id == ApplicationDocument.job_id)
+        .where(
+            ApplicationDocument.profile_id == profile_id,
+            Job.is_active.is_(True),
+            Job.closed_at.is_(None),
+        )
+        .order_by(
+            ApplicationDocument.job_id,
+            ApplicationDocument.kind,
+            ApplicationDocument.version.desc(),
+        )
+    ).all()
+    if not latest_rows:
+        return {'regenerable': [], 'in_progress': [], 'hand_edited': [], 'unavailable': []}
+
+    by_job: dict[int, dict[str, Any]] = {}
+    for job_id, kind, revision, language, origin, stale_inputs in latest_rows:
+        by_job.setdefault(int(job_id), {})[kind] = {
+            'revision': revision,
+            'language': language,
+            'origin': origin,
+            'stale_inputs': bool(stale_inputs),
+        }
+
+    stale_job_ids = [
+        job_id for job_id, docs in by_job.items()
+        if any(doc['stale_inputs'] for doc in docs.values())
+    ]
+    if not stale_job_ids:
+        return {'regenerable': [], 'in_progress': [], 'hand_edited': [], 'unavailable': []}
+
+    active_jobs = [
+        job for job in session.scalars(
+            select(Job).where(
+                Job.id.in_(stale_job_ids),
+                Job.is_active.is_(True),
+                Job.closed_at.is_(None),
+            )
+        ).all()
+        if not expiry(job)['expired']
+    ]
+    if not active_jobs:
+        return {'regenerable': [], 'in_progress': [], 'hand_edited': [], 'unavailable': []}
+
+    canonical_by_job = canonical_application_states_for_jobs(session, profile_id, active_jobs)
+    eligible_jobs = []
+    for job in active_jobs:
+        state = canonical_by_job.get(job.id)
+        if state is not None and state.status not in JOURNEY_REGENERABLE_STATUSES:
+            continue
+        eligible_jobs.append((job, state))
+    if not eligible_jobs:
+        return {'regenerable': [], 'in_progress': [], 'hand_edited': [], 'unavailable': []}
+
+    eligible_ids = [job.id for job, _ in eligible_jobs]
+    active_task_job_ids = set(
+        session.scalars(
+            select(ApplicationPreparationTask.job_id).where(
+                ApplicationPreparationTask.profile_id == profile_id,
+                ApplicationPreparationTask.job_id.in_(eligible_ids),
+                ApplicationPreparationTask.state.in_(queue.ACTIVE),
+            )
+        ).all()
+    )
+
+    cv = session.get(ProfileCV, profile_id)
+    available_languages = {
+        lang for lang in ('en', 'de')
+        if base_cv_document(cv, lang)[0] is not None
+    }
+
+    regenerable: list[dict[str, Any]] = []
+    in_progress: list[int] = []
+    hand_edited: list[int] = []
+    unavailable: list[int] = []
+
+    for job, state in eligible_jobs:
+        docs = by_job[job.id]
+        if any(doc['origin'] != 'ai' for doc in docs.values()):
+            hand_edited.append(job.id)
+            continue
+        if job.id in active_task_job_ids:
+            in_progress.append(job.id)
+            continue
+        preferred_lang = (docs.get('cv') or docs.get('letter') or {}).get('language')
+        language = preferred_lang if preferred_lang in available_languages else None
+        if language is None:
+            detected = auto_preparation.posting_language(job)
+            if detected in available_languages:
+                language = detected
+            elif len(available_languages) == 1:
+                language = next(iter(available_languages))
+        if language is None:
+            unavailable.append(job.id)
+            continue
+        status_rank = _JOURNEY_STATUS_PRIORITY.get(state.status, 3) if state is not None else 3
+        match_rank = state.match_rank if state is not None else -1
+        regenerable.append({
+            'job_id': job.id,
+            'language': language,
+            'base_revisions': {kind: doc['revision'] for kind, doc in docs.items()},
+            '_sort': (status_rank, -match_rank, job.id),
+        })
+
+    regenerable.sort(key=lambda item: item['_sort'])
+    for item in regenerable:
+        item.pop('_sort', None)
+    return {
+        'regenerable': regenerable,
+        'in_progress': in_progress,
+        'hand_edited': hand_edited,
+        'unavailable': unavailable,
+    }
+
+
+def stale_journey_summary(session: Session, profile_id: int) -> dict[str, int]:
+    candidates = _stale_journey_candidates(session, profile_id)
+    return {
+        'stale_count': len(candidates['regenerable']),
+        'in_progress_count': len(candidates['in_progress']),
+        'hand_edited_count': len(candidates['hand_edited']),
+    }
+
+
+@router.get('/{profile_id}/application-documents/stale-summary')
+def get_stale_summary(profile_id: int, session: Session = Depends(get_session)):
+    require_profile(profile_id, session)
+    return _json(stale_journey_summary(session, profile_id))
+
+
+@router.post('/{profile_id}/application-documents/regenerate-stale', status_code=202)
+def regenerate_stale_documents(
+    profile_id: int,
+    request: RegenerateStaleRequest | None = None,
+    session: Session = Depends(get_session),
+):
+    from hiring_scraper.app import codex_runtime
+
+    state = codex_runtime.status()
+    if not state['enabled']:
+        label = state.get('label') or 'your AI provider'
+        raise HTTPException(503, f'Connect {label} in Radius settings before preparing documents.')
+    require_profile(profile_id, session)
+    opts = request or RegenerateStaleRequest()
+    candidates = _stale_journey_candidates(session, profile_id)
+    model = codex_runtime.selected_model() or ''
+    provider = codex_runtime.selected_provider()
+    items = [
+        {
+            'job_id': item['job_id'],
+            'base_revisions': item['base_revisions'],
+            'request': {
+                'job_id': item['job_id'],
+                'language': item['language'],
+                'mode': opts.mode,
+                'model': model,
+                'provider': provider,
+            },
+        }
+        for item in candidates['regenerable']
+    ]
+    session.rollback()
+    enqueued = queue.enqueue_batch_prepare(profile_id, items, limit=opts.limit)
+    summary = stale_journey_summary(session, profile_id)
+    return _json({
+        'queued': enqueued['queued'],
+        'already_running': len(candidates['in_progress']) + enqueued['already_running'],
+        'skipped_hand_edited': len(candidates['hand_edited']),
+        'skipped_unavailable': len(candidates['unavailable']),
+        'remaining': enqueued['remaining'],
+        **summary,
+    }, 202)
 
 
 @router.post('/{profile_id}/application-documents/prepare', status_code=202)

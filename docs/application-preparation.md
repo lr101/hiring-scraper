@@ -50,7 +50,9 @@ Use **Version
 history** to restore an earlier version and **Download PDF** to render the
 currently saved version (review metadata is excluded from the PDF). CVs use the
 shared print layout with an optional saved portrait. When Radius flags changed
-inputs, regenerate to update the tailoring. Radius leaves submission to you.
+inputs after profile or base CV edits, regenerate an individual job on its preparation
+page or use **Regenerate all** on Journey (`POST /api/v1/profiles/{profile_id}/application-documents/regenerate-stale`)
+to re-queue all outdated AI-generated documents for active pre-submission roles (hand-edited drafts are preserved). Radius leaves submission to you.
 
 ## Fill the application form with Codex
 
