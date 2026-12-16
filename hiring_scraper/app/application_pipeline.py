@@ -38,7 +38,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.34'
+PIPELINE_VERSION = 'application-documents-v2.35'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 _MIN_LETTER_BODY_WORDS = 220
@@ -452,7 +452,7 @@ def _prompt(stage: str, inp: PreparationInput, evidence: dict, **blocks) -> str:
         job['company_profile'] = company_profile[:600]
     company_research = str(inp.job.get('company_research') or '').strip()
     if company_research and stage in ('letter', 'review', 'revise'):
-        job['company_research'] = company_research[:2000]
+        job['company_research'] = company_research[:2400]
     return '\n\n'.join([
         _instructions(stage, inp.prompts_dir),
         f'Target language: {language} ({inp.language})',
@@ -2060,7 +2060,7 @@ def _letter_from_slots(
         sample_slots = ', '.join(list(groups.keys())[:16])
         extra_issues.append(_ProseIssue(
             'letter_missing_examples',
-            f'Selected 0 example slots in `examples`; populate 2 distinct non-null slots inside the `examples` object (or 1 when only 1 relevant slot applies; choose from: {sample_slots}) with priority 1 (and 2 when a second example adds distinct proof), and keep `motivation` concise without putting project examples inside `motivation`.',
+            f'Selected 0 example slots in `examples`; populate 1 or 2 non-null slots inside the `examples` object whose experience directly explains why this job or employer appeals to the applicant (choose from: {sample_slots}) with priority 1 (and 2 only when a second directly relevant experience exists), and keep `motivation` concise without putting project examples inside `motivation`.',
             'review_format',
             'The cover letter did not include an experience or project example paragraph.',
         ))
@@ -2240,12 +2240,12 @@ def _letter_draft(
         email_body=email_body_text,
     )
     issues: list[_ProseIssue] = [*email_issues, *(extra_issues or ())]
-    if not (1 if sparse else 3) <= len(reply.paragraphs) <= 4:
+    if not (1 if sparse else 2) <= len(reply.paragraphs) <= 4:
         issues.append(_ProseIssue(
             'letter_paragraph_count',
-            f'Returned {len(reply.paragraphs)} body paragraphs; return 3 to 4 body paragraphs total (`motivation` + 2 distinct non-null slots in `examples` + optional `fit`) plus the closing sentence.',
+            f'Returned {len(reply.paragraphs)} body paragraphs; return 2 to 4 body paragraphs total (`motivation` + 1 or 2 directly relevant non-null slots in `examples` + optional `fit`) plus the closing sentence.',
             'review_format',
-            'The letter body should contain 3 to 4 paragraphs plus a closing sentence.',
+            'The letter body should contain 2 to 4 paragraphs plus a closing sentence.',
         ))
     if reply.paragraphs[0].role != 'motivation' or any(p.role == 'motivation' for p in reply.paragraphs[1:]):
         issues.append(_ProseIssue(
@@ -2257,7 +2257,7 @@ def _letter_draft(
     if not (0 if sparse else _MIN_LETTER_BODY_WORDS) <= body_words <= _MAX_LETTER_BODY_WORDS:
         issues.append(_ProseIssue(
             'letter_word_count',
-            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (ideally 280 to 360 words including the closing) with two well-developed examples.',
+            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (ideally 280 to 360 words including the closing) with well-developed examples.',
             'review_format',
             f'The letter body length is outside the {_MIN_LETTER_BODY_WORDS} to {_MAX_LETTER_BODY_WORDS} word range.',
         ))

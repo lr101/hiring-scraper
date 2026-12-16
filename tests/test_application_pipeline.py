@@ -1,5 +1,6 @@
 import json
 import unittest
+from urllib.parse import urlsplit
 from copy import deepcopy
 from dataclasses import replace
 from datetime import date
@@ -3132,6 +3133,38 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
 
         self.assertEqual(company_research.research_company_brief('https://www.stepstone.de/job/1'), '')
 
+        product_home = (
+            b'<html><head><title>Kestrel</title></head><body>'
+            b'<a href="/karriere/produktmanager">Produktmanager Jobs</a>'
+            b'<a href="/produkte">Unsere Produkte</a><a href="/ueber-uns">\xc3\x9cber uns</a>'
+            b'<p>Kestrel Automation builds modular vision-guided assembly cells used across 14 countries.</p>'
+            b'</body></html>'
+        )
+        products_html = (
+            b'<html><head><title>Produkte</title></head><body>'
+            b'<h1>VisionCell 4 and FlexGrip grippers</h1>'
+            b'<p>VisionCell 4 inspects welded aluminium frames at line speed for e-bike makers.</p>'
+            b'</body></html>'
+        )
+        product_calls = []
+
+        class ProductClient:
+            def get(self, url):
+                product_calls.append(url)
+                page = {'/produkte': products_html, '/ueber-uns': about_html}.get(urlsplit(url).path, product_home)
+                return {'state': 'ok', 'content_type': 'text/html', 'final_url': url}, page
+
+        company_research._CACHE.clear()
+        product_brief = company_research.research_company_brief(
+            'https://kestrel-products.example', client_factory=ProductClient,
+        )
+        self.assertIn('Products page (https://kestrel-products.example/produkte)', product_brief)
+        self.assertIn('VisionCell 4 inspects welded aluminium frames', product_brief)
+        self.assertIn('Independent engineering partner since 1998', product_brief)
+        self.assertNotIn('karriere', ' '.join(product_calls))
+        self.assertEqual(len(product_calls), 3)
+        self.assertLessEqual(len(product_brief), company_research._MAX_BRIEF_CHARS)
+
         from unittest.mock import patch
         long_home = (
             b'<html><head><title>Kestrel</title></head><body><p>'
@@ -3240,6 +3273,8 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertIn('role-family coverage', review_prompt)
         self.assertIn('Präteritum to Nominalstil', cv_prompt)
         self.assertIn('NEVER leave all `examples` slots `null`', letter_prompt)
+        self.assertIn('what excites you about this job and our company?', letter_prompt)
+        self.assertIn('NEVER pad the letter with a second, loosely', letter_prompt)
         self.assertIn('ALWAYS emit a `patches` entry', review_prompt)
 
     def test_letter_missing_examples_reports_available_slots_and_profile_flags_cefr_leak(self):
@@ -3290,7 +3325,7 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         with self.assertRaises(pipeline._InvalidResponse) as ctx:
             pipeline._letter_from_slots(bad_output, letter_response, groups, evidence_two, inp_two, base_two, base_two)
         self.assertIn('letter_missing_examples', ctx.exception.codes)
-        self.assertIn('populate 2 distinct non-null slots inside the `examples` object', str(ctx.exception))
+        self.assertIn('populate 1 or 2 non-null slots inside the `examples` object', str(ctx.exception))
 
         short_one_example = deepcopy(bad_output)
         first_slot = next(slot for slot, info in groups.items() if 'work-1' in info['entries'])
@@ -3346,7 +3381,14 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         short_two_paragraphs['fit'] = None
         with self.assertRaises(pipeline._InvalidResponse) as para_ctx:
             pipeline._letter_from_slots(short_two_paragraphs, letter_response, groups, evidence_two, inp_two, base_two, base_two)
-        self.assertIn('letter_paragraph_count', para_ctx.exception.codes)
+        # Motivation plus one directly relevant example is a valid shape; only its length is wrong.
+        self.assertNotIn('letter_paragraph_count', para_ctx.exception.codes)
+        self.assertIn('letter_word_count', para_ctx.exception.codes)
+        only_motivation = deepcopy(short_two_paragraphs)
+        only_motivation['examples'] = {slot: None for slot in only_motivation['examples']}
+        with self.assertRaises(pipeline._InvalidResponse) as empty_ctx:
+            pipeline._letter_from_slots(only_motivation, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+        self.assertIn('letter_missing_examples', empty_ctx.exception.codes)
 
         base_one = CvDocument.model_validate(inputs().base_cv)
         evidence_one = pipeline.build_evidence(base_one, inputs().profile)
