@@ -259,7 +259,7 @@ requires-dist = [
     { name = "pillow", specifier = ">=12,<14" },
     { name = "playwright", specifier = ">=1.55,<2" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
-    { name = "publicsuffixlist", specifier = "==1.1.2.20261124" },
+    { name = "publicsuffixlist", specifier = "==1.1.2.20261212" },
     { name = "pypdf", specifier = ">=6.21,<8" },
     { name = "pypdfium2", specifier = "==5.15.2" },
     { name = "sqlalchemy", specifier = ">=2.0,<3" },
@@ -1082,11 +1082,11 @@ wheels = [
 
 [[package]]
 name = "publicsuffixlist"
-version = "1.1.2.20261124"
+version = "1.1.2.20261212"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/9e/28/140ad19bb7738134c3b3515dc0e63765e0617958c5d1fd3b1de7999f39d2/publicsuffixlist-1.1.2.20261124.tar.gz", hash = "sha256:3587649d7633bbc69d8219f89dbe5aec540cbec7ee22a893f7aa496bf2ed2233", size = 108187, upload-time = "2026-11-24T13:31:47.94Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2f/64/05782b6ab1a07e2a3285add2e7a220d64823d5666468c7145b6f62e11ac1/publicsuffixlist-1.1.2.20261212.tar.gz", hash = "sha256:e44906035f79225df1024dab70462d80902db01c8bfd7bf08cac296e24754e51", size = 110608, upload-time = "2026-12-12T17:58:38.857Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/15/20/d6c1aa56ef0d032a47d3dd656171f4f240197e1cda71f2d4edf2b7bdda77/publicsuffixlist-1.1.2.20261124-py3-none-any.whl", hash = "sha256:462561dd59abeec26fa7e753f137f93c2958a36950e43cf3787c648ec79ea79a", size = 110885, upload-time = "2026-11-24T13:31:46.656Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/36/761f1a1afa1d8553f656f70887c7caf37f2f983399e42cb0d2ca0754ba6b/publicsuffixlist-1.1.2.20261212-py3-none-any.whl", hash = "sha256:aa6cdd789040ad5b8abd1e3e64409c22f987bf0614310be1c59b8d4ffca5a561", size = 113419, upload-time = "2026-12-12T17:58:37.617Z" },
 ]
 
 [[package]]
