@@ -1,4 +1,4 @@
-ARG POSTGIS_IMAGE=postgis/postgis:17-3.5
+ARG POSTGIS_IMAGE=mirror.gcr.io/postgis/postgis:17-3.5
 FROM ${POSTGIS_IMAGE}
 
 # Keep PostgreSQL and PostGIS on the same major version, and build pgvector
