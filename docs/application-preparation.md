@@ -13,6 +13,19 @@ reviews the pair. **Fast** skips model review. The worker keeps completed
 stages across retries. Open the page again to check progress and review any
 documents already published.
 
+### Cover letter structure
+
+The letter answers the question employers often ask: what draws you to this job and
+this company? Before writing, Radius reads the employer's homepage, its products or
+solutions page and its about page (`hiring_scraper/app/company_research.py`) when the
+company has a website on file. After a personal opening, each experience paragraph
+starts from one concrete aspect of the employer's products, customers or role and uses
+one directly relevant experience or project to explain why it matters to the applicant.
+Radius picks one or two such experiences and leaves loosely related ones to the CV.
+Company facts come only from the posting and this research. Without a website, letters
+start from the role's concrete work instead. Add the company website to get
+product-specific letters.
+
 ### Posting keywords
 
 Radius compares the posting's requirements and duties with skills, tools and phrases

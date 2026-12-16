@@ -22,7 +22,14 @@ _CACHE_TTL_SECONDS = 24 * 3600
 _CACHE: OrderedDict[str, tuple[float, str]] = OrderedDict()
 _CACHE_LOCK = Lock()
 
-_MAX_BRIEF_CHARS = 1800
+_MAX_BRIEF_CHARS = 2400
+_PAGE_BRIEF_CHARS = 800
+_PRODUCT_RE = re.compile(
+    r'produkte?|products?|l(?:ö|oe)sungen|solutions?|leistungen|services?|portfolio|sortiment|'
+    r'kollektion\w*|collections?|marken|brands?|technolog\w*|angebot\w*|what-we-do|was-wir-tun',
+    re.I,
+)
+_CAREER_RE = re.compile(r'karriere|career|jobs?|stellen|bewerb|apply|vacanc', re.I)
 _SKIP_TAGS = frozenset({'script', 'style', 'noscript', 'svg', 'nav', 'footer', 'header', 'form', 'template', 'iframe'})
 _HEADING_TAGS = frozenset({'h1', 'h2'})
 _BLOCK_TAGS = frozenset({'p', 'li', 'div', 'section', 'article', 'h1', 'h2', 'h3', 'dd', 'blockquote'})
@@ -207,12 +214,17 @@ def _decode_html(body: bytes) -> str:
 
 
 def extract_page_brief(html_bytes: bytes, base_url: str, *, max_chars: int = 1000) -> tuple[str, str | None]:
+    brief, links = _page_brief(html_bytes, base_url, max_chars=max_chars)
+    return brief, links['about']
+
+
+def _page_brief(html_bytes: bytes, base_url: str, *, max_chars: int) -> tuple[str, dict[str, str | None]]:
     parser = _BriefHTMLParser()
     try:
         parser.feed(_decode_html(html_bytes[:400_000]))
         parser.close()
     except Exception:
-        return '', None
+        return '', {'about': None, 'products': None}
     parser._flush_text()
 
     parts: list[str] = []
@@ -239,7 +251,8 @@ def extract_page_brief(html_bytes: bytes, base_url: str, *, max_chars: int = 100
     base_host = website_domain(base_url)
     base_clean = pages.clean_url(base_url, base_url) or base_url
     about_url: str | None = None
-    best_score = 0
+    product_url: str | None = None
+    best_score = best_product = 0
     for href, label in parser.links:
         resolved = pages.clean_url(base_url, href)
         if not resolved or resolved == base_clean:
@@ -259,7 +272,22 @@ def extract_page_brief(html_bytes: bytes, base_url: str, *, max_chars: int = 100
         if score > best_score:
             best_score = score
             about_url = resolved
-    return brief, about_url
+        if _CAREER_RE.search(path) or _CAREER_RE.search(label) or pages.ABOUT.search(path):
+            continue
+        product_score = 2 * bool(_PRODUCT_RE.search(path)) + bool(_PRODUCT_RE.search(label))
+        if product_score > best_product:
+            best_product = product_score
+            product_url = resolved
+    return brief, {'about': about_url, 'products': product_url}
+
+
+def _fetch_brief(client: Any, url: str) -> str:
+    record, body = client.get(url)
+    content_type = str(record.get('content_type') or '').casefold()
+    if record.get('state') != 'ok' or not body or not ('html' in content_type or not content_type):
+        return ''
+    brief, _ = _page_brief(body, str(record.get('final_url') or url), max_chars=_PAGE_BRIEF_CHARS)
+    return brief
 
 
 def research_company_brief(
@@ -295,18 +323,18 @@ def research_company_brief(
         content_type = str(record.get('content_type') or '').casefold()
         if record.get('state') == 'ok' and body and ('html' in content_type or not content_type):
             final_url = str(record.get('final_url') or normalized)
-            home_brief, about_url = extract_page_brief(body, final_url, max_chars=900)
+            home_brief, links = _page_brief(body, final_url, max_chars=_PAGE_BRIEF_CHARS)
             if home_brief:
                 snippets.append(f'Homepage ({final_url}): {home_brief}')
-            if about_url:
-                about_rec, about_body = client.get(about_url)
-                about_ct = str(about_rec.get('content_type') or '').casefold()
-                if about_rec.get('state') == 'ok' and about_body and ('html' in about_ct or not about_ct):
-                    about_brief, _ = extract_page_brief(
-                        about_body, str(about_rec.get('final_url') or about_url), max_chars=900
-                    )
-                    if about_brief and about_brief != home_brief:
-                        snippets.append(f'About page ({about_url}): {about_brief}')
+            # Products first: what the company sells is what a cover letter can engage with.
+            seen = {home_brief}
+            for key, label in (('products', 'Products page'), ('about', 'About page')):
+                url = links[key]
+                if url and url != final_url:
+                    page = _fetch_brief(client, url)
+                    if page and page not in seen:
+                        seen.add(page)
+                        snippets.append(f'{label} ({url}): {page}')
     except Exception as exc:
         logger.debug('Company research skipped for %s (%s): %s', company_name or normalized, normalized, exc)
         return ''

@@ -71,9 +71,13 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     technical vocabulary.
   - Patch repetitive passive-modal openers in example paragraphs ("Bei X mussten … gebündelt /
     geklärt / abgestimmt werden") and tautological outcome sentences ("Ich bündelte X. Dadurch
-    lagen X gebündelt vor.") into direct, active first-person prose. Two distinct, substantive
-    examples (roughly 280–360 words total; avoid thin letters under 250 words) are ideal whenever
-    the CV has two relevant entries or study projects. Do not shorten a substantive cover letter
+    lagen X gebündelt vor.") into direct, active first-person prose. Check that each example
+    paragraph explains a concrete, JOB-grounded reason the job or employer appeals to the applicant
+    (a product, customer group, technology, or core duty) through that experience, instead of
+    reading as a standalone CV recap; flag an example whose experience is only loosely related to
+    this posting (style finding, suggest folding its one useful fact into another paragraph). One
+    or two directly relevant examples (roughly 280–360 words total; avoid thin letters under 250
+    words) are ideal. Do not shorten a substantive cover letter
     below ~250 words unless RENDER shows overflow past 1 page. Also check that
     Paragraph 1 does not prematurely retell the same project story covered in an example paragraph,
     that every skill or experience mentioned is shown in concrete context rather than dumped as a

@@ -12,6 +12,12 @@ Plan the Problem, Solution, Proof argument before writing
      that naturally arise at that scale and make the work genuinely engaging.
   2. The concrete team or business problem behind this hire, the two most important duties, and the
      qualifications that actually solve them.
+  3. One or two concrete reasons THIS job and THIS employer genuinely appeal to the applicant: a
+     specific product, customer group, material, technology, market, or team challenge named in
+     JOB (prefer `company_research` and `company_profile` for products and positioning) that the
+     applicant's verified experience makes meaningful. These reasons are the spine of the letter:
+     recruiters often ask "what excites you about this job and our company?", and the letter answers
+     it with grounded reasons explained by real experience, never with adjectives.
   Separate employer context from applicant requirements and benefits; never turn a company tool or
   benefit into an applicant achievement, and keep every company fact strictly grounded in JOB
   (never invent unverified company facts or use empty flattery like "innovativer Marktführer").
@@ -62,32 +68,38 @@ Modern cover letter structure and output contract
     falling back to 1 only when EXAMPLE SLOTS genuinely has no second relevant story. Keep them
     human and grounded rather than dry corporate recaps or tool checklists.
 - `examples` (one optional slot per employer, institution, or standalone project in EXAMPLE SLOTS):
-  The Human Proof Core. Whenever EXAMPLE SLOTS contains 2 or more usable slots, choose **2 distinct,
-  high-relevance slots** inside the `examples` JSON object (or 2 to 3 when `fit` is `null` and a
-  third slot adds genuinely distinct proof), setting unused slots to `null` — NEVER leave all `examples` slots `null`
-  when EXAMPLE SLOTS is non-empty, and fall back to 1 slot only when EXAMPLE SLOTS genuinely has
-  only one relevant entry or project. Number selected slots by `priority` (1, 2, ...) in reading
-  order. For each selected slot, name the posting duty in `duty`, set `anchor` to a fact from that
-  entry, and write 3 to 4 linked sentences (`sentences`), each citing one allowed `source` (`job`
-  for role or future statements, or an allowed `profile:*` id when integrating a verified profile
-  fact).
-  Structure each example as a crisp, professional yet human first-person story (Problem, Action,
-  Proof) — balancing the warm personal opening with clear professional substance:
-  1. Open directly and professionally with the real situation, task, or friction point — NEVER use
-     wooden passive-modal boilerplate openers ("Bei X mussten Anforderungen gebündelt werden",
-     "In einem Projekt mussten … geklärt werden") AND NEVER use overly casual or folksy essay
-     openers (such as "Wie viel gute Zusammenarbeit ausmacht, habe ich besonders deutlich erlebt,
-     als...").
-  2. Show the applicant's own action, collaboration with people, and method IN CONTEXT solving
-     that problem (never a flat list of CV duties or stacked tool names).
-  3. State the verified, concrete result, deliverable, or what the applicant learned/changed (exact
-     numbers where supported, or a tangible deliverable/outcome when no metric exists — NEVER write
-     a tautological result that merely restates the action, such as "Ich bündelte Anforderungen.
-     Dadurch lagen Anforderungen gebündelt vor.").
-  4. Only add a brief closing link to the employer's work when it adds real clarity; do NOT force a
-     mandatory employer-facing bridge sentence onto the end of every example. When the applicant is
-     bridging from adjacent previous work or study into the target role, connect verified previous
-     work -> transferable method -> target responsibility cleanly in one sentence (mention
+  The "Why this job, explained by my experience" Core. Each selected example paragraph answers ONE
+  reason from the plan (step 3) or one core duty, and uses ONE experience or project to explain why
+  that reason matters to the applicant. Select only slots whose experience DIRECTLY explains a
+  reason or a core duty of THIS posting: choose **2** such slots when two genuinely relevant ones
+  exist, and **1** when only one is directly relevant. NEVER pad the letter with a second, loosely
+  related employer just to fill space; a weaker experience is better left to the CV.
+  NEVER leave all `examples` slots `null` when EXAMPLE SLOTS is non-empty. Set unused slots to
+  `null` and number selected slots by `priority` (1, 2, ...) in reading order. For each selected slot, put the reason
+  or duty it answers in `duty`, set `anchor` to a fact from that entry, and write 3 to 4 linked
+  sentences (`sentences`), each citing one allowed `source` (`job` for statements about the
+  employer, its products, or the role, or an allowed `profile:*` id when integrating a verified
+  profile fact).
+  Structure each example as a crisp, professional yet human first-person paragraph (Reason,
+  Experience, Proof):
+  1. Open with the concrete aspect of the employer's products, customers, or work in this role that
+     draws the applicant, stated plainly and grounded in JOB (cite `job`), for example "Dass Ihre
+     Koffer aus Aluminium in Handarbeit gefertigt werden, reizt mich besonders, weil ..." or "Your
+     work on payment flows for small retailers is what draws me, because ...". Refer to products or
+     teams descriptively ("Ihre Koffer", "your onboarding team") instead of repeating the company
+     name, which at most one example paragraph may use. When JOB holds no concrete product or
+     company detail, open with the concrete work of the role instead. Never open with flattery,
+     generic praise, or a summary of the company, and never open two paragraphs with the same
+     formula.
+  2. Explain WHY through the experience: the real situation, the applicant's own action,
+     collaboration, and method IN CONTEXT (never a flat list of CV duties or stacked tool names, and
+     never wooden passive-modal boilerplate such as "Bei X mussten Anforderungen gebündelt
+     werden").
+  3. State the verified, concrete result, deliverable, or what the applicant learned (exact numbers
+     where supported, or a tangible outcome when no metric exists, NEVER a tautology that merely
+     restates the action).
+  4. Optionally close with one short sentence on what the applicant wants to do with it in this
+     role, only when it adds clarity and varies from the other paragraph's ending (mention
      relocation only when supported by EVIDENCE).
 - Standalone list items in EXAMPLE SLOTS have a section title and no employer. Each is a separate
   project or credential, not an employment record. Use its own `anchor` and source only; never
@@ -128,8 +140,9 @@ Modern cover letter structure and output contract
     problem solved), and NEVER include job-search meta-disclosures (such as notes about using AI
     tools or a "Human-in-the-Loop" workflow during the job search) anywhere in the cover letter or
     email body. Keep total body paragraphs (`motivation` + selected `examples` + optional `fit`) to
-    3 to 4 paragraphs whenever EXAMPLE SLOTS has 2+ entries (typically `motivation` + 2 `examples` +
-    optional `fit`).
+    2 to 4 paragraphs (typically `motivation` + 1 or 2 directly relevant `examples` + optional
+    `fit`). With only one example, give it and `motivation` more depth rather than adding a weak
+    second experience.
 - `closing` (`text`): Idiomatic Forward-Looking Close (1 sentence). One warm, natural sentence
   inviting a conversation, with no new claims. In German, default to clean indicative phrasing (for
   example "Ich freue mich darauf, Ihnen im persönlichen Gespräch mehr über meine Arbeit zu
