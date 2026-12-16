@@ -2156,6 +2156,46 @@ def _extract_posting_reference(description: str | None) -> str | None:
     return next(iter(found.values())) if len(found) == 1 else None
 
 
+_SALARY_ASK_RE = re.compile(
+    r'\b(?:gehaltsvorstellung\w*|gehaltswunsch\w*|gehaltsangabe\w*|'
+    r'vergütungsvorstellung\w*|einkommensvorstellung\w*|'
+    r'salary\s+(?:expectations?|requirements?)|desired\s+salary|expected\s+salary)\b',
+    re.I,
+)
+_START_ASK_RE = re.compile(
+    r'\b(?:eintrittstermin\w*|frühestmöglich\w*|frühesten\s+eintritt\w*|verfügbarkeit|'
+    r'kündigungsfrist\w*|starttermin\w*|earliest\s+(?:possible\s+)?start\w*|start\s+date|'
+    r'availability|notice\s+period)\b',
+    re.I,
+)
+_SALARY_MENTION_RE = re.compile(
+    r'\b(?:gehalt\w*|jahresgehalt\w*|vergütung\w*|brutto\w*|salary|compensation)\b'
+    r'|\d[\d.,]*\s*(?:€|k€|eur\b|euro\b|usd\b)',
+    re.I,
+)
+_START_MENTION_RE = re.compile(
+    r'\b(?:frühestens|frühestmöglich\w*|eintritt\w*|verfügbar\s+ab|kündigungsfrist\w*|'
+    r'starttermin\w*|available\s+(?:from|starting|as\s+of)|earliest\s+start\w*|start\s+date|'
+    r'notice\s+period|can\s+start)\b',
+    re.I,
+)
+
+
+def drop_unrequested_terms(body: str, posting: str) -> str:
+    """Remove salary or start-date sentences from an email body unless the posting asks for them."""
+    blocked = [pattern for ask, pattern in ((_SALARY_ASK_RE, _SALARY_MENTION_RE), (_START_ASK_RE, _START_MENTION_RE))
+               if not ask.search(posting or '')]
+    if not blocked:
+        return body.strip()
+    paragraphs = []
+    for paragraph in re.split(r'\n\s*\n', body.strip()):
+        kept = [sentence for sentence in editorial.sentences(paragraph)
+                if not any(pattern.search(sentence) for pattern in blocked)]
+        if kept:
+            paragraphs.append(' '.join(kept))
+    return '\n\n'.join(paragraphs)
+
+
 def compose_application_email_content(*, job_title: str, language: str, letter_body: dict | None,
                                       applicant_name: str,
                                       job_description: str = '') -> tuple[str, str]:
@@ -2180,29 +2220,29 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
         200,
     )
     salutation = str((body.get('salutation') or {}).get('text') or '').strip() if isinstance(body.get('salutation'), dict) else ''
-    email_text = str(body.get('email_body') or '').strip()
+    email_text = drop_unrequested_terms(str(body.get('email_body') or ''), job_description)
     prose_title = editorial.clean_job_title_for_prose(title) or title
     if german:
         greeting = salutation or 'Sehr geehrte Damen und Herren,'
         closing = 'Mit freundlichen Grüßen'
-        opener = 'für' if greeting.rstrip().endswith(',') else 'Für'
+        opener = 'gerne' if greeting.rstrip().endswith(',') else 'Gerne'
         role_phrase = (
             f'den Bereich {prose_title}'
             if editorial.is_german_area_title(prose_title)
             else f'die Stelle als {prose_title}'
         )
         fallback_body = (
-            f'{opener} {role_phrase} sende ich Ihnen heute meine Bewerbungsunterlagen.\n\n'
-            'Meinen Lebenslauf und mein Anschreiben finden Sie im Anhang. '
-            'Ich freue mich auf ein persönliches Gespräch.'
+            f'{opener} schicke ich Ihnen meine Bewerbung für {role_phrase}.\n\n'
+            'Lebenslauf und Anschreiben finden Sie im Anhang. '
+            'Ich freue mich darauf, Sie in einem persönlichen Gespräch kennenzulernen.'
         )
     else:
         greeting = salutation or 'Dear Hiring Team,'
         closing = 'Kind regards,'
         fallback_body = (
-            f'I am sharing my application for the {prose_title} role.\n\n'
-            'I have attached my CV and cover letter. '
-            'I look forward to discussing the role with you.'
+            f'I am happy to send you my application for the {prose_title} role.\n\n'
+            'My CV and cover letter are attached. '
+            'I look forward to telling you more in a conversation.'
         )
     main_body = email_text or fallback_body
     signature = '\n'.join(part for part in (closing, clean_name) if part)

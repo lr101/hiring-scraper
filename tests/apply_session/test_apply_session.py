@@ -189,6 +189,58 @@ class AgentEmailFallback(unittest.TestCase):
         self.assertEqual(snap['email_draft']['attachments'], ['cv', 'cover_letter'])
         self.assertIsNone(snap['email_send'])
 
+    def test_agent_email_body_is_replaced_by_radius_default(self):
+        sent = []
+
+        def fake_sender(to, subject, body, attachments, *, strict=False):
+            sent.append(body)
+            return {'status': 'sent', 'to': to, 'subject': subject, 'sent_at': '2026-12-16T21:17:00+00:00',
+                    'message': 'sent', 'sent_copy_folder': None}
+
+        agent_body = ('Sehr geehrte Damen und Herren,\n\nanbei sende ich Ihnen meine Bewerbungsunterlagen.\n\n'
+                      'Meine Gehaltsvorstellung liegt bei 60.000 EUR brutto pro Jahr.')
+        session = self._make_session(allow_email_send=True, email_sender=fake_sender)
+        self._run_tool(session, 'prepare_email', {'to': 'karriere@floth-real-estate.de', 'body': agent_body})
+        self.assertEqual(session.snapshot()['email_draft']['body'], session.email_defaults['body'])
+        self._run_tool(session, 'send_email', {'to': 'karriere@floth-real-estate.de', 'body': agent_body})
+        self.assertEqual(sent, [session.email_defaults['body']])
+
+    def test_applicant_edited_email_body_is_sent_unchanged(self):
+        sent = []
+
+        def fake_sender(to, subject, body, attachments, *, strict=False):
+            sent.append(body)
+            return {'status': 'sent', 'to': to, 'subject': subject, 'sent_at': '2026-12-16T21:17:00+00:00',
+                    'message': 'sent', 'sent_copy_folder': None}
+
+        session = self._make_session(allow_email_send=False, email_sender=fake_sender)
+        own_text = 'Hallo,\n\nmeine Gehaltsvorstellung liegt bei 60.000 EUR.'
+        session.send_prepared_email(to='karriere@floth-real-estate.de', subject='Bewerbung', body=own_text)
+        self.assertEqual(sent, [own_text])
+
+    def test_agent_body_without_default_drops_unrequested_salary_and_start(self):
+        agent_body = ('ich bin Eli und bewerbe mich gern.\n\n'
+                      'Meine Gehaltsvorstellung liegt bei 60.000 EUR brutto pro Jahr. '
+                      'Ich kann frühestens zum 15.01.2027 eine Stelle antreten. '
+                      'Ich freue mich auf Ihre Rückmeldung.')
+        session = self._make_session(email_defaults={'subject': '', 'body': ''})
+        self._run_tool(session, 'prepare_email', {'to': 'karriere@floth-real-estate.de', 'body': agent_body})
+        self.assertEqual(session.snapshot()['email_draft']['body'],
+                         'ich bin Eli und bewerbe mich gern.\n\nIch freue mich auf Ihre Rückmeldung.')
+
+        asked = self._make_session(
+            email_defaults={'subject': '', 'body': ''},
+            context={'job': {'title': 'Projektmanager/in', 'description':
+                             'Bitte senden Sie uns Ihre Unterlagen inkl. Gehaltsvorstellung und frühestmöglichem Eintrittstermin.'}},
+        )
+        self._run_tool(asked, 'prepare_email', {'to': 'karriere@floth-real-estate.de', 'body': agent_body})
+        self.assertEqual(asked.snapshot()['email_draft']['body'], agent_body)
+
+    def test_agent_prompt_keeps_salary_out_of_unasked_answers(self):
+        prompt = self._make_session().agent_prompt('')
+        self.assertIn('Never volunteer them', prompt)
+        self.assertIn('Radius always sends its own email body', prompt)
+
     def test_send_email_refused_without_opt_in(self):
         sender = mock.Mock()
         session = self._make_session(allow_email_send=False, email_sender=sender)
