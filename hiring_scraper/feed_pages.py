@@ -66,7 +66,8 @@ def classify_feed_page(
     links to it as a job. Two or more distinct job URLs always mean a listing. URL routes
     never decide on their own.
     """
-    if len(job_urls) >= 2:
+    if len(job_urls) >= 2 or job_count >= 2:
+        # Several jobs (even sharing the page URL, e.g. microdata without urls) = listing.
         return "listing"
     key = canonical_page_url(url)
     if key is not None and (key in job_urls or key in listed_job_urls):

@@ -749,10 +749,25 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                         continue
             if (feed is not None and feed.status in RETIRED_FEED_STATUSES
                     and feed.provider in HTML_PROVIDER_FAMILY):
-                # A retired posting feed stays retired; its listing feed covers its jobs.
-                LOG.info("Skipping retired %s feed %s for company %s (%s)",
-                         feed.provider, feed.id, company_id, board["feed_url"])
-                continue
+                active = find_active_feed_by_canonical_key(session, c_key) if c_key else None
+                if board.get("html_page_kind") == "posting" or (
+                        active is not None and active.company_id != company_id):
+                    # A retired posting page stays retired.
+                    LOG.info("Skipping retired %s feed %s for company %s (%s)",
+                             feed.provider, feed.id, company_id, board["feed_url"])
+                    continue
+                if active is not None:
+                    feed = active
+                    feed_by_canonical[c_key] = active
+                else:
+                    # The page now lists jobs: scan it again so new vacancies are found.
+                    LOG.info("Re-enabling retired %s feed %s for company %s: the page is now a listing (%s)",
+                             feed.provider, feed.id, company_id, board["feed_url"])
+                    feed.enabled = True
+                    feed.status = "pending"
+                    feed.last_error = None
+                    feed.source_revision = (feed.source_revision or 1) + 1
+                    changed_feeds.append(feed)
             if feed is None:
                 feed = JobFeed(
                     company_id=company_id, provider=board["provider"],

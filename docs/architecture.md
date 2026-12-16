@@ -64,25 +64,27 @@ one of its jobs points back at the page, it carries exactly one JSON-LD `JobPost
 and at most one extracted job, or a listing page in the same crawl links to it as a job.
 Two or more distinct job URLs always make a **listing**; URL routes never decide alone.
 
-- **Discovery** folds a posting page into the nearest same-site listing board it was
-  crawled from (`page["parent"]` chain). Its jobs keep the posting page as
-  `raw_metadata.source_page_url`; if any of them is not one of the listing's own cards,
-  the board is partial and closes nothing. A posting page with no listing ancestor stays
-  its own feed. A discovery crawl never revives a retired HTML feed.
+- **Discovery** folds a posting page into a listing only when it is unambiguous: the page
+  has one job and exactly one card of the nearest same-site listing board it was crawled
+  from (`page["parent"]` chain) links to it. The posting then only adds details to that
+  card, which keeps the listing as its source. Every other posting page stays its own
+  feed, so its jobs keep being refreshed. A crawl leaves a retired HTML feed retired while
+  the page is still a posting, and re-enables it when the page now lists jobs.
 - **Closure ownership.** A complete scan of an HTML-family feed (`html_jobs`,
   `browser_html`, `external_html`, `schema_org`), by the feed worker or discovery,
   counts a missing job only if its `source_page_url` is unset or equals (canonically)
-  the feed URL or the scan's final URL. Feed scans record the page they read each job
-  from, so a folded job that later appears on the listing becomes closable there.
+  the feed URL or the scan's final URL. Feed scans record the stable feed URL (not a
+  redirect target, which can carry per-request session ids) as each job's source.
 - **Cadence.** When a scan's content shows a single posting, the read is an expected
   partial one: the feed stays `incomplete`, closes nothing and is rescanned on the
   normal schedule instead of the hourly partial-read retry, including after a 304 reply.
 
-`hiring_scraper.app.html_feed_consolidation` retires existing posting feeds that an
-enabled listing feed of the same company already covers. It is a dry run by default and
-prints a JSON report (companies, HTML feeds, postings by evidence, feeds to retire,
-skips without an enabled listing or without coverage, and the number of job URLs shared
-by active HTML jobs of different companies, reported only):
+`hiring_scraper.app.html_feed_consolidation` retires existing posting feeds that have no
+active jobs left and that a healthy listing feed of the same company still links to.
+It is a dry run by default and prints a JSON report (companies, HTML feeds, postings by
+evidence, feeds to retire, skips without a healthy listing, with active jobs, or without
+a linking listing, and the number of job URLs shared by active HTML jobs of different
+companies, reported only):
 
 ```bash
 mise exec -- uv run python -m hiring_scraper.app.html_feed_consolidation
@@ -90,11 +92,12 @@ mise exec -- uv run python -m hiring_scraper.app.html_feed_consolidation --apply
 ```
 
 A feed is retired (`source_replaced`, disabled, unscheduled, `last_error` names the
-listing feed) only if stored jobs prove it is a posting, the same company has an enabled,
-unfiltered listing feed on the same host, and every active job on the posting feed has
-exactly one active job with the same URL on that listing, on a non-root path, with one
-title across the company. A posting feed without active jobs needs another feed of the
-company linking to its URL. The company's career page feed is never retired. Each
+listing feed) only if stored jobs prove it is a posting, it has no active jobs, and the
+same company has an enabled, unfiltered listing feed on the same host, in a healthy
+state (`parsed`, `windowed`, `not_modified`, `complete_empty`, `windowed_empty`), with an
+active job linking to the posting's URL. Posting feeds with active jobs are left alone:
+retiring them would stop the only scan that refreshes and closes those rows until
+duplicate rows can be merged. The company's career page feed is never retired. Each
 window of `--batch-size` companies (at most 500) commits in one transaction of at most
 `--max-feeds-per-transaction` retirements (default 200); rerun the command to resume
 after an interruption, since retired feeds drop out and a finished run is a no-op.

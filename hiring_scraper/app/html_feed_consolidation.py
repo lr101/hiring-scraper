@@ -1,4 +1,4 @@
-"""Retire HTML posting feeds whose jobs an enabled listing feed already covers.
+"""Retire dead HTML posting feeds (no active jobs) that an enabled listing links to.
 
 Retire-only: it never touches job rows, never creates feeds and never crosses
 companies. See "HTML posting feeds" in docs/architecture.md.
@@ -33,9 +33,11 @@ MAX_BATCH_SIZE = 500
 DEFAULT_MAX_FEEDS = 200
 MAX_FEEDS_LIMIT = 1000
 FEED_READ_CHUNK = 200
+# A covering listing must be reading its page successfully right now.
+HEALTHY_LISTING_STATUSES = frozenset({"parsed", "windowed", "not_modified", "complete_empty", "windowed_empty"})
 REPORT_FIELDS = (
     "companies_scanned", "html_feeds", "postings_self_reference", "postings_linked_from_other_feed",
-    "feeds_to_retire", "skipped_no_enabled_listing", "skipped_missing_coverage",
+    "feeds_to_retire", "skipped_no_enabled_listing", "skipped_active_jobs", "skipped_missing_coverage",
     "cross_company_shared_job_url_groups",
 )
 
@@ -48,6 +50,7 @@ class FeedFacts:
     board_url: str | None
     enabled: bool
     scoped: bool
+    status: str | None = None
     job_urls: set[str] = field(default_factory=set)
     active_urls: Counter = field(default_factory=Counter)
 
@@ -78,7 +81,8 @@ def _read_companies(session: Session, company_ids: Collection[int], shared_urls:
         if feed.provider in HTML_PROVIDER_FAMILY and feed.status not in RETIRED_FEED_STATUSES:
             scoped = isinstance((feed.source_config or {}).get("location_filter"), dict)
             companies[feed.company_id].feeds[feed.id] = FeedFacts(
-                feed.id, feed.company_id, feed.feed_url, feed.board_url, feed.enabled, scoped)
+                feed.id, feed.company_id, feed.feed_url, feed.board_url, feed.enabled, scoped,
+                feed.status)
     feed_ids = sorted(owners)
     for start in range(0, len(feed_ids), FEED_READ_CHUNK):
         rows = session.execute(select(Job.feed_id, Job.url, Job.title, Job.is_active).where(
@@ -115,21 +119,14 @@ def _posting_evidence(feed: FeedFacts, company: CompanyFacts) -> str | None:
     return "self_reference" if key in feed.job_urls else "linked_from_other_feed"
 
 
-def _covers(listing: FeedFacts, posting: FeedFacts, company: CompanyFacts) -> bool:
-    for url in posting.active_urls:
-        if (listing.active_urls.get(url) != 1 or urlsplit(url).path in {"", "/"}
-                or len(company.url_titles.get(url, ())) != 1):
-            return False
-    return True
-
-
 def _plan_company(company: CompanyFacts, report: Counter | None) -> list[tuple[int, int]]:
     """Return ``(posting feed id, covering listing feed id)`` pairs to retire."""
     career = canonical_page_url(company.career_url)
     evidence = {feed_id: _posting_evidence(feed, company) for feed_id, feed in company.feeds.items()}
     listings = sorted(
         (feed for feed_id, feed in company.feeds.items()
-         if evidence[feed_id] is None and feed.enabled and not feed.scoped),
+         if evidence[feed_id] is None and feed.enabled and not feed.scoped
+         and feed.status in HEALTHY_LISTING_STATUSES),
         key=lambda feed: (canonical_page_url(feed.url) != career, feed.id))
     plans = []
     for feed_id, feed in company.feeds.items():
@@ -146,22 +143,21 @@ def _plan_company(company: CompanyFacts, report: Counter | None) -> list[tuple[i
             if report is not None:
                 report["skipped_no_enabled_listing"] += 1
             continue
-        if not feed.active_urls:
-            # Nothing active to cover: only another feed linking to this page proves it.
-            key = canonical_page_url(feed.url)
-            if not company.url_feeds.get(key, set()) - {feed.id}:
-                if report is not None:
-                    report["skipped_missing_coverage"] += 1
-                continue
-            linking = [listing for listing in candidates if key in listing.job_urls]
-            plans.append((feed_id, (linking or candidates)[0].id))
+        if feed.active_urls:
+            # Active jobs keep their only refresh and closure path until duplicate rows
+            # can be merged; the posting cadence already stops their hourly rescans.
+            if report is not None:
+                report["skipped_active_jobs"] += 1
             continue
-        target = next((listing for listing in candidates if _covers(listing, feed, company)), None)
-        if target is None:
+        # Nothing active is lost. Only an active job on another enabled feed linking to
+        # this page proves it is a posting page rather than a quiet listing.
+        key = canonical_page_url(feed.url)
+        linking = [listing for listing in candidates if key in listing.active_urls]
+        if not linking:
             if report is not None:
                 report["skipped_missing_coverage"] += 1
             continue
-        plans.append((feed_id, target.id))
+        plans.append((feed_id, linking[0].id))
     return plans
 
 

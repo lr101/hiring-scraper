@@ -95,19 +95,26 @@ class DiscoveryFoldingTests(unittest.TestCase):
         self.assertEqual({job["raw_metadata"]["source_page_url"] for job in board["jobs"]}, {career})
         self.assertTrue(all("public services" in job.get("description", "") for job in board["jobs"]))
 
-    def test_postings_adding_jobs_make_the_listing_board_partial(self):
+    def test_postings_not_on_the_listing_keep_their_own_boards(self):
+        # Folding them would leave jobs no scan refreshes and make the listing partial.
         career = HOST + "/karriere/jobs"
         rows = posting_urls()
         links = "".join(f'<a href="{url}">Stellenangebot</a>' for url, _ in rows[3:])
         pages = {HOST + "/": f'<a href="{career}">Karriere</a>', career: listing(*rows[:3])}
         pages.update({url: posting(url, title) for url, title in rows})
         pages[rows[0][0]] = posting(*rows[0], extra=links)
-        board, = html_boards(pages)
-        self.assertFalse(board["complete"])
-        sources = {job["url"]: job["raw_metadata"]["source_page_url"] for job in board["jobs"]}
-        self.assertEqual(set(sources), {url for url, _ in rows})
-        self.assertEqual({sources[url] for url, _ in rows[:3]}, {career})
-        self.assertEqual([sources[url] for url, _ in rows[3:]], [url for url, _ in rows[3:]])
+        boards = {board["feed_url"]: board for board in html_boards(pages)}
+        self.assertEqual(set(boards), {career, *(url for url, _ in rows[3:])})
+        self.assertTrue(boards[career]["complete"])
+        self.assertEqual({job["url"] for job in boards[career]["jobs"]}, {url for url, _ in rows[:3]})
+        self.assertEqual({job["raw_metadata"]["source_page_url"] for job in boards[career]["jobs"]}, {career})
+        for url, _ in rows[3:]:
+            self.assertEqual([job["url"] for job in boards[url]["jobs"]], [url])
+
+    def test_page_with_several_jobs_sharing_its_url_is_a_listing(self):
+        # Microdata listings without per-job URLs give every job the page URL.
+        page = HOST + "/karriere/ausbildung"
+        self.assertEqual(classify_feed_page(page, job_urls={canonical_page_url(page)}, job_count=2), "listing")
 
     def test_posting_without_listing_ancestor_keeps_its_own_board(self):
         detail = HOST + "/stellenanzeige/engineer-j16008.html"
@@ -235,6 +242,23 @@ class ClosureOwnershipTests(DatabaseCase):
             stamped = {job.url: job.raw_metadata.get("source_page_url") for job in session.get(JobFeed, self.feed_id).jobs}
         self.assertEqual(stamped[HOST + "/job/engineer"], self.career)
 
+    def test_per_request_redirect_targets_neither_block_closure_nor_rewrite_jobs(self):
+        # Career sites that redirect to ?sid=… must still close dropped jobs like main.
+        self.persist_scan(self.feed_id, self.career, self.page(("/job/dropped", "Werkstudent Vertrieb")),
+                          metadata={"final_url": self.career + "?sid=1"})
+        with self.factory() as session:
+            dropped = session.scalar(select(Job.id).where(Job.url == HOST + "/job/dropped"))
+            engineer = session.scalar(select(Job).where(Job.url == HOST + "/job/engineer"))
+            stamped = engineer.raw_metadata, engineer.source_content_hash
+        self.assertEqual(stamped[0]["source_page_url"], self.career)
+        for count in (1, 2):
+            self.persist_scan(self.feed_id, self.career, self.page(),
+                              metadata={"final_url": self.career + f"?sid={count + 1}"})
+            self.assertEqual(self.state(dropped), (count == 1, count))
+        with self.factory() as session:
+            engineer = session.scalar(select(Job).where(Job.url == HOST + "/job/engineer"))
+            self.assertEqual((engineer.raw_metadata, engineer.source_content_hash), stamped)
+
     def test_folded_job_seen_on_the_listing_becomes_closable(self):
         self.persist_scan(self.feed_id, self.career, self.page((self.detail, "Werkstudent Marketing")))
         with self.factory() as session:
@@ -290,14 +314,16 @@ class PostingCadenceTests(DatabaseCase):
 class CleanupTests(DatabaseCase):
     career = HOST + "/karriere/jobs"
 
-    def accurat(self, session, *, count=5, career=None):
+    def accurat(self, session, *, count=5, career=None, active_detail=False):
+        """A listing whose active cards link to posting feeds; their own rows are closed by default."""
         company = self.company(session, "Accurat", career if career is not None else self.career)
         target = self.feed(session, company, self.career)
         sources = []
         for index, (url, title) in enumerate(posting_urls(count)):
             self.job(session, target, url, f"card-{index}", title=title, raw_metadata={"source_page_url": self.career})
             source = self.feed(session, company, url, status="incomplete")
-            self.job(session, source, url, f"detail-{index}", title=title, raw_metadata={"source_page_url": url})
+            self.job(session, source, url, f"detail-{index}", title=title, raw_metadata={"source_page_url": url},
+                     is_active=active_detail)
             sources.append(source.id)
         return company, target, sources
 
@@ -319,7 +345,7 @@ class CleanupTests(DatabaseCase):
         with self.factory() as session:
             return [session.get(JobFeed, feed_id).enabled for feed_id in feed_ids]
 
-    def test_covered_postings_are_retired_and_jobs_stay_untouched(self):
+    def test_dead_linked_postings_are_retired_and_jobs_stay_untouched(self):
         with self.factory.begin() as session:
             _, target, sources = self.accurat(session)
             session.add(profile := UserProfile(name="Applicant", preferences={}))
@@ -343,6 +369,14 @@ class CleanupTests(DatabaseCase):
             self.assertEqual(session.scalar(select(JobApplication.status)), "interview")
         self.assertEqual(self.run_cleanup(dry_run=False)["feeds_to_retire"], 0)
 
+    def test_postings_with_active_jobs_are_kept(self):
+        # Retiring them would stop the only scan that refreshes and closes their rows.
+        with self.factory.begin() as session:
+            _, _, live = self.accurat(session, count=2, active_detail=True)
+        report = self.run_cleanup(dry_run=False)
+        self.assertEqual((report["feeds_to_retire"], report["skipped_active_jobs"]), (0, 2))
+        self.assertEqual(self.enabled(*live), [True, True])
+
     def test_uncovered_shared_and_unlisted_postings_are_kept(self):
         with self.factory.begin() as session:
             company, target, _ = self.accurat(session, count=1)
@@ -365,9 +399,17 @@ class CleanupTests(DatabaseCase):
             kept.append(alone.id)
         report = self.run_cleanup(dry_run=False)
         self.assertEqual(report["feeds_to_retire"], 1)
-        self.assertEqual(report["skipped_missing_coverage"], 2)
+        self.assertEqual(report["skipped_active_jobs"], 2)
         self.assertEqual(report["skipped_no_enabled_listing"], 1)
         self.assertEqual(self.enabled(*kept), [True, True, True])
+
+    def test_unhealthy_listing_does_not_cover_postings(self):
+        with self.factory.begin() as session:
+            _, target, sources = self.accurat(session, count=1)
+            target.status = "failed"
+        report = self.run_cleanup(dry_run=False)
+        self.assertEqual((report["feeds_to_retire"], report["skipped_no_enabled_listing"]), (0, 1))
+        self.assertEqual(self.enabled(*sources), [True])
 
     def test_career_url_feed_and_other_companies_are_never_retired(self):
         with self.factory.begin() as session:
@@ -383,17 +425,21 @@ class CleanupTests(DatabaseCase):
         self.assertEqual(report["skipped_no_enabled_listing"], 1)
         self.assertEqual(self.enabled(*ids), [True, True])
 
-    def test_zero_job_posting_needs_another_feed_linking_to_it(self):
+    def test_dead_posting_needs_an_active_listing_card_linking_to_it(self):
         with self.factory.begin() as session:
             company, target, _ = self.accurat(session, count=1)
             linked = self.feed(session, company, HOST + "/stellenangebot/expired/3")
             self.job(session, linked, linked.feed_url, "expired", is_active=False)
-            self.job(session, target, linked.feed_url, "expired-card", title="Expired Role", is_active=False)
+            self.job(session, target, linked.feed_url, "expired-card", title="Expired Role")
+            stale = self.feed(session, company, HOST + "/stellenangebot/stale/6")
+            self.job(session, stale, stale.feed_url, "stale", is_active=False)
+            self.job(session, target, stale.feed_url, "stale-card", title="Stale Role", is_active=False)
             unlinked = self.feed(session, company, HOST + "/stellenangebot/gone/4")
             self.job(session, unlinked, unlinked.feed_url, "gone", is_active=False)
-            linked_id, unlinked_id = linked.id, unlinked.id
+            linked_id, stale_id, unlinked_id = linked.id, stale.id, unlinked.id
         self.run_cleanup(dry_run=False)
-        self.assertEqual(self.enabled(linked_id, unlinked_id), [False, True])
+        # Only a card the listing still shows proves the page is that listing's posting.
+        self.assertEqual(self.enabled(linked_id, stale_id, unlinked_id), [False, True, True])
         with self.factory.begin() as session:
             company = session.scalar(select(Company).where(Company.name == "Accurat"))
             bare = self.feed(session, company, HOST + "/stellenangebot/bare/5")
@@ -409,7 +455,7 @@ class CleanupTests(DatabaseCase):
             url = HOST + "/second/stellenangebot/1"
             self.job(session, target, url, "card")
             source = self.feed(session, company, url)
-            self.job(session, source, url, "detail")
+            self.job(session, source, url, "detail", is_active=False)
             second = source.id
         original = cleanup._retire
         calls = []
@@ -432,7 +478,7 @@ class CleanupTests(DatabaseCase):
         self.assertEqual(self.enabled(*first, second), [False] * 6)
         self.assertEqual(self.run_cleanup(dry_run=False)["feeds_to_retire"], 0)
 
-    def test_discovery_folds_into_the_listing_feed_and_keeps_retired_postings_retired(self):
+    def test_discovery_keeps_retired_postings_retired_and_revives_new_listings(self):
         home, career = HOST + "/", self.career
         rows = posting_urls()
         links = "".join(f'<a href="{url}">Stellenangebot</a>' for url, _ in rows[3:])
@@ -445,19 +491,25 @@ class CleanupTests(DatabaseCase):
             company_id, retired_id = company.id, retired.id
         self.persist_discovery(company_id, pages)
         with self.factory() as session:
-            feeds = session.scalars(select(JobFeed).where(JobFeed.company_id == company_id)
-                                    .order_by(JobFeed.id)).all()
-            self.assertEqual([feed.feed_url for feed in feeds], [rows[4][0], career])
-            listing_feed = feeds[1]
-            self.assertEqual(listing_feed.status, "incomplete")
-            self.assertEqual({job.url: job.raw_metadata["source_page_url"] for job in listing_feed.jobs},
-                             {url: career if index < 3 else url for index, (url, _) in enumerate(rows)})
-        # A later crawl reaching a retired posting page without its listing leaves it retired.
+            feeds = {feed.feed_url: feed for feed in session.scalars(
+                select(JobFeed).where(JobFeed.company_id == company_id))}
+            # Card postings enrich the listing; the unlisted posting keeps its own feed.
+            self.assertEqual(set(feeds), {career, rows[3][0], rows[4][0]})
+            self.assertEqual(feeds[career].status, "parsed")
+            self.assertEqual({job.url: job.raw_metadata["source_page_url"] for job in feeds[career].jobs},
+                             {url: career for url, _ in rows[:3]})
+            self.assertEqual([job.url for job in feeds[rows[3][0]].jobs], [rows[3][0]])
+            retired = feeds[rows[4][0]]
+            self.assertEqual((retired.status, retired.enabled, retired.jobs), ("source_replaced", False, []))
+        # The retired page now lists several jobs: discovery scans it again.
         self.persist_discovery(company_id, {home: f'<a href="{rows[4][0]}">Karriere</a>',
-                                            rows[4][0]: posting(*rows[4])})
+                                            rows[4][0]: listing(("/job/a", "Senior Engineer"),
+                                                                ("/job/b", "Data Analyst"))})
         with self.factory() as session:
             feed = session.get(JobFeed, retired_id)
-            self.assertEqual((feed.status, feed.enabled, feed.jobs), ("source_replaced", False, []))
+            self.assertTrue(feed.enabled)
+            self.assertNotEqual(feed.status, "source_replaced")
+            self.assertEqual(sorted(job.url for job in feed.jobs), [HOST + "/job/a", HOST + "/job/b"])
 
     def test_limits_reject_values_beyond_the_bounds(self):
         for kwargs in ({"batch_size": 0}, {"batch_size": cleanup.MAX_BATCH_SIZE + 1},

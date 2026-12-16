@@ -820,8 +820,9 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             seen.add(external_id)
             existing_job = current.get(external_id)
             if html_family:
+                # Stamp the stable feed URL: redirect targets can vary per request (?sid=…).
                 stamp_source_page(data, existing_job.raw_metadata if existing_job else None,
-                                  page_url, scan_keys, existing=existing_job is not None)
+                                  feed.feed_url, scan_keys, existing=existing_job is not None)
             plan = prepare_feed_job(
                 feed,
                 data,

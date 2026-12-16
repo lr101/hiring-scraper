@@ -261,29 +261,27 @@ def _listing_board_ancestor(url, pages_by_url, html_boards):
 
 
 def _fold_posting_jobs(board, page_url, jobs):
-    """Add a posting page's jobs to the listing board it was reached from.
+    """Fold a posting page into the listing card that links to it; return whether it did.
 
-    A posting job is the listing's own job when exactly one listing card links to the
-    posting page; it then only enriches that card and keeps the listing as its source.
-    Any other job keeps the posting page as ``source_page_url`` so listing scans never
-    count it as missing, and the board is no longer a complete inventory.
+    Only the unambiguous case folds: the page has one job and exactly one listing card
+    links to the page. The posting then only enriches that card, whose identity and
+    provenance stay the listing's, so the listing scan keeps refreshing and closing it.
+    Any other posting page keeps its own board, as before, so its jobs stay refreshed.
     """
     page_key = canonical_page_url(page_url)
     cards = [job for job in board['jobs'] if canonical_page_url(job.get('url')) == page_key
              and canonical_page_url((job.get('raw_metadata') or {}).get('source_page_url'))
              == canonical_page_url(board['feed_url'])]
-    if len(jobs) == 1 and len(cards) == 1:
-        card, job = cards[0], jobs[0]
-        enrichment = {key: value for key, value in job.items() if key not in {'id', 'title', 'url'}}
-        # Identity and provenance stay the card's; the posting page only adds details.
-        detail = {key: value for key, value in job['raw_metadata'].items()
-                  if key not in {'legacy_external_id', 'source_page_url'}}
-        enrichment['raw_metadata'] = {**detail, **(card.get('raw_metadata') or {})}
-        _merge_html_job(card, enrichment)
-        return
-    board['jobs'].extend(jobs)
-    board['job_count'] = len(board['jobs'])
-    board['complete'] = False
+    if len(jobs) != 1 or len(cards) != 1:
+        return False
+    card, job = cards[0], jobs[0]
+    enrichment = {key: value for key, value in job.items() if key not in {'id', 'title', 'url'}}
+    # Identity and provenance stay the card's; the posting page only adds details.
+    detail = {key: value for key, value in job['raw_metadata'].items()
+              if key not in {'legacy_external_id', 'source_page_url'}}
+    enrichment['raw_metadata'] = {**detail, **(card.get('raw_metadata') or {})}
+    _merge_html_job(card, enrichment)
+    return True
 
 
 def discover(seed, client, max_pages=24, max_depth=5):
@@ -628,9 +626,8 @@ def discover(seed, client, max_pages=24, max_depth=5):
         kind = page_kinds[item['url']]
         source_page['html_page_kind'] = kind
         target = _listing_board_ancestor(item['url'], pages_by_url, html_boards) if kind == 'posting' else None
-        if target is not None:
+        if target is not None and _fold_posting_jobs(target, item['url'], jobs):
             source_page['html_folded_into'] = target['feed_url']
-            _fold_posting_jobs(target, item['url'], jobs)
             continue
         provider = item.get('provider') or 'html_jobs'
         board = {
