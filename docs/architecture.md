@@ -56,6 +56,55 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
 
 - Bound browser slots per process and parser work per page. Treat truncated input as partial. On shutdown, stop claiming work and let expired leases recover unfinished tasks.
 
+## HTML posting feeds
+
+Many HTML feeds are a single vacancy's detail page rather than a listing.
+`hiring_scraper/feed_pages.py` classifies a page as a **posting** only from its content:
+one of its jobs points back at the page, it carries exactly one JSON-LD `JobPosting`
+and at most one extracted job, or a listing page in the same crawl links to it as a job.
+Two or more distinct job URLs always make a **listing**; URL routes never decide alone.
+
+- **Discovery** folds a posting page into the nearest same-site listing board it was
+  crawled from (`page["parent"]` chain). Its jobs keep the posting page as
+  `raw_metadata.source_page_url`; if any of them is not one of the listing's own cards,
+  the board is partial and closes nothing. A posting page with no listing ancestor stays
+  its own feed. A discovery crawl never revives a retired HTML feed.
+- **Closure ownership.** A complete scan of an HTML-family feed (`html_jobs`,
+  `browser_html`, `external_html`, `schema_org`), by the feed worker or discovery,
+  counts a missing job only if its `source_page_url` is unset or equals (canonically)
+  the feed URL or the scan's final URL. Feed scans record the page they read each job
+  from, so a folded job that later appears on the listing becomes closable there.
+- **Cadence.** When a scan's content shows a single posting, the read is an expected
+  partial one: the feed stays `incomplete`, closes nothing and is rescanned on the
+  normal schedule instead of the hourly partial-read retry, including after a 304 reply.
+
+`hiring_scraper.app.html_feed_consolidation` retires existing posting feeds that an
+enabled listing feed of the same company already covers. It is a dry run by default and
+prints a JSON report (companies, HTML feeds, postings by evidence, feeds to retire,
+skips without an enabled listing or without coverage, and the number of job URLs shared
+by active HTML jobs of different companies, reported only):
+
+```bash
+mise exec -- uv run python -m hiring_scraper.app.html_feed_consolidation
+mise exec -- uv run python -m hiring_scraper.app.html_feed_consolidation --apply --batch-size 100
+```
+
+A feed is retired (`source_replaced`, disabled, unscheduled, `last_error` names the
+listing feed) only if stored jobs prove it is a posting, the same company has an enabled,
+unfiltered listing feed on the same host, and every active job on the posting feed has
+exactly one active job with the same URL on that listing, on a non-root path, with one
+title across the company. A posting feed without active jobs needs another feed of the
+company linking to its URL. The company's career page feed is never retired. Each
+window of `--batch-size` companies (at most 500) commits in one transaction of at most
+`--max-feeds-per-transaction` retirements (default 200); rerun the command to resume
+after an interruption, since retired feeds drop out and a finished run is a no-op.
+
+It never changes, moves, closes or deletes job rows, never creates feeds and never
+retires a feed in favour of another company's listing. Following pagination and merging duplicate job rows
+(for example a posting feed's job and the same vacancy on the listing) are deliberately
+out of scope: both previously produced false completeness or attached history to the
+wrong vacancy.
+
 ## Scrape-time filter
 
 `app.scrape_filter` applies the profile's deterministic filters while postings are
