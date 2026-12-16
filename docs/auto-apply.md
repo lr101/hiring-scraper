@@ -64,6 +64,21 @@ Reasons that clear by themselves (`daily_limit_reached`, `sheet_stale`, `smtp_no
 stale matches, active company blocks and the 15-day `company_cooldown`) defer a row. Any other
 reason skips it.
 
+### Staying in sync with Journey
+
+* **Start application** on a job (outside the Auto-apply page) moves an untracked job to Journey
+  **In progress** (`POST /api/v1/profiles/{id}/applications/{job_id}/start`). It never moves a job
+  backwards and leaves closed postings alone.
+* Moving a job to any Journey stage other than `new` immediately skips its unsent queue entries.
+  The worker also sweeps the queue every `AUTO_APPLY_SUPERSEDE_SWEEP_SECONDS` (default 300), even
+  while auto-apply is disabled. It skips unsent entries (`queued`, `preparing`, `awaiting_approval`,
+  `ready`, `needs_manual`, `dry_run_done`) whose posting closed, expired or disappeared, or whose role
+  Journey or the sheet already tracks. Rows with a send attempt, plus `sending` and `uncertain` rows,
+  are never touched.
+  Moving the job back to `new` in Journey lets the planner consider it again.
+* **Not interested** in the queue skips the entry for good and sets an untracked Journey job to
+  `not_interested`. It never overwrites an existing Journey stage.
+
 ### Planning and preparation
 
 The planner walks the score band (highest first) with a rotating cursor and keeps at most five

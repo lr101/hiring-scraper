@@ -84,8 +84,8 @@ REASON_COPY: dict[str, tuple[str, str]] = {
         'This job is already tracked in your Journey or external sheet.',
     ),
     'skipped_by_user': (
-        'Skipped by you',
-        'You chose not to apply to this role.',
+        'Not interested',
+        'You marked this role Not interested here or in your Journey.',
     ),
     'job_inactive': (
         'Posting closed',

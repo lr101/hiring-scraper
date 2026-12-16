@@ -14,6 +14,7 @@ import {
   type RecheckScan,
   type StaleSummary,
   type WorkspaceLane,
+  userSkippable,
 } from './workspaceModel'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -575,7 +576,7 @@ export default function Workspace({
           if (armTimerRef.current != null) window.clearTimeout(armTimerRef.current)
           armTimerRef.current = window.setTimeout(() => setApproveArmedId(null), 4000)
         }
-      } else if (event.key === 's' && (selectedItem.state === 'awaiting_approval' || (selectedItem.state === 'needs_manual' && !selectedItem.send_attempted))) {
+      } else if (event.key === 's' && userSkippable(selectedItem)) {
         event.preventDefault()
         scheduleUndoableResolve(selectedItem, 'skipped')
       } else if (event.key === 'm' && (selectedItem.state === 'needs_manual' || selectedItem.state === 'uncertain')) {
@@ -732,7 +733,7 @@ export default function Workspace({
           <span><kbd>a</kbd> <kbd>a</kbd> approve &amp; send</span>
           <span><kbd>o</kbd> open apply link</span>
           <span><kbd>m</kbd> mark sent (5s undo)</span>
-          <span><kbd>s</kbd> skip (5s undo)</span>
+          <span><kbd>s</kbd> not interested (5s undo)</span>
         </div>
       )}
 
@@ -991,7 +992,7 @@ export default function Workspace({
       {pendingUndo && (
         <div className="aa-undo-toast" role="status" aria-live="polite">
           <span>
-            {pendingUndo.resolution === 'sent' ? 'Marked as sent:' : 'Skipped:'}{' '}
+            {pendingUndo.resolution === 'sent' ? 'Marked as sent:' : 'Not interested:'}{' '}
             <strong>{pendingUndo.title}</strong>
           </span>
           <button type="button" className="aa-undo-btn" onClick={cancelPendingUndo}>

@@ -365,6 +365,13 @@ export function resolveSelectedId(items: AutoApplicationItem[], currentId: numbe
   return items[0].id
 }
 
+const USER_SKIPPABLE_STATES = new Set(['queued', 'preparing', 'awaiting_approval', 'ready', 'needs_manual', 'dry_run_done'])
+
+/** Unsent rows the applicant can mark Not interested (mirrored in Journey). */
+export function userSkippable(item: Pick<AutoApplicationItem, 'state' | 'send_attempted'>): boolean {
+  return USER_SKIPPABLE_STATES.has(item.state) && !item.send_attempted
+}
+
 export function pickNextSelection(items: AutoApplicationItem[], removedId: number): number | null {
   const index = items.findIndex(item => item.id === removedId)
   if (index === -1) return items[0]?.id ?? null
@@ -401,7 +408,7 @@ const FALLBACK_REASON_TITLES: Record<string, string> = {
   match_requires_verification: 'Needs a fact check first',
   already_in_ledger: 'Already handled',
   already_tracked: 'Already in Journey',
-  skipped_by_user: 'Skipped by you',
+  skipped_by_user: 'Not interested',
   job_inactive: 'Posting closed',
   posting_unavailable: 'Posting closed on portal',
   posting_language_unsupported: 'Unsupported posting language',
