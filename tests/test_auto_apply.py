@@ -434,7 +434,7 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(de_subject, 'Bewerbung als Junior Projektmanagerin – Ada Müller')
         self.assertIn('für die Stelle als Junior Projektmanagerin', de_body)
         self.assertNotIn('(m/w/d)', de_body)
-        self.assertIn('Lebenslauf und mein Anschreiben', de_body)
+        self.assertIn('Lebenslauf und Anschreiben finden Sie im Anhang', de_body)
         self.assertNotIn('Firma XYZ baut seit zehn Jahren Shops.', de_body)
         self.assertTrue(de_body.endswith('Mit freundlichen Grüßen\nAda Müller\n'))
 
@@ -455,7 +455,7 @@ class ChannelTests(unittest.TestCase):
         )
         self.assertIn('Product Manager, Platform & Creative Products role', en_fallback_body)
         self.assertNotIn('(all genders)', en_fallback_body)
-        self.assertIn('attached my CV and cover letter', en_fallback_body)
+        self.assertIn('My CV and cover letter are attached.', en_fallback_body)
         self.assertTrue(en_fallback_body.endswith('Kind regards,\nAda Müller\n'))
 
         long_subject, _ = auto_apply.compose_application_email_content(
@@ -3223,7 +3223,7 @@ class SentApplicationPreviewTests(AutoApplyPostgresTestCase):
         self.assertEqual(detail['email']['to'], 'hr@retro-werke.de')
         self.assertEqual(detail['email']['subject'], 'Bewerbung als Produktmanager – Ada Example')
         self.assertIn('Stelle als Produktmanager', detail['email']['body'])
-        self.assertIn('Lebenslauf und mein Anschreiben', detail['email']['body'])
+        self.assertIn('Lebenslauf und Anschreiben finden Sie im Anhang', detail['email']['body'])
         self.assertNotIn('+49 000 0000000', detail['email']['body'])
         self.assertTrue(all(doc['pdf_available'] for doc in detail['documents']))
 
