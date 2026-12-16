@@ -7,6 +7,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from .ats import fetch_feed, identify, parse_feed
+from .feed_pages import canonical_page_url, classify_feed_page, job_url_keys, same_site
 from .html_jobs import extract_html_jobs, html_job_key, main_reading
 from .pages import (CAREER, JOB_DETAIL_PATH, JOB_LISTING_PATH, NON_JOB_SECTION_PATH,
                     clean_url, inspect_page)
@@ -216,6 +217,71 @@ def _is_markup(content_type, body):
         return True
     head = head.lstrip()
     return not head.startswith(_DOCUMENT_MAGIC) and b'\x00' not in head
+
+
+def _merge_html_job(existing, job):
+    for field, value in job.items():
+        if value in (None, '', [], {}) or field == 'id':
+            continue
+        if field == 'raw_metadata':
+            existing[field] = {**existing.get(field, {}), **value}
+        elif field == 'description':
+            if len(value) > len(existing.get(field) or ''):
+                existing[field] = value
+        elif not existing.get(field):
+            existing[field] = value
+
+
+def _html_page_kinds(items, pages_by_url):
+    """Classify each trusted HTML page as a single posting or a listing from its own content."""
+    evidence = {}
+    for item in items:
+        page = pages_by_url.get(item['url'], {})
+        evidence[item['url']] = {
+            'job_urls': job_url_keys(item['jobs']), 'job_count': len(item['jobs']),
+            'classification': page.get('classification'),
+            'jobposting_count': page.get('jobposting_count') or 0,
+        }
+    own = {url: classify_feed_page(url, **values) for url, values in evidence.items()}
+    listed = frozenset().union(*(evidence[url]['job_urls'] for url, kind in own.items() if kind == 'listing'))
+    return {url: classify_feed_page(url, listed_job_urls=listed, **values) for url, values in evidence.items()}
+
+
+def _listing_board_ancestor(url, pages_by_url, html_boards):
+    """Return the nearest same-site listing board this page was reached from."""
+    visited = {url}
+    parent = pages_by_url.get(url, {}).get('parent')
+    while parent and parent not in visited:
+        visited.add(parent)
+        board = html_boards.get(parent)
+        if board is not None and board.get('html_page_kind') == 'listing' and same_site(parent, url):
+            return board
+        parent = pages_by_url.get(parent, {}).get('parent')
+    return None
+
+
+def _fold_posting_jobs(board, page_url, jobs):
+    """Fold a posting page into the listing card that links to it; return whether it did.
+
+    Only the unambiguous case folds: the page has one job and exactly one listing card
+    links to the page. The posting then only enriches that card, whose identity and
+    provenance stay the listing's, so the listing scan keeps refreshing and closing it.
+    Any other posting page keeps its own board, as before, so its jobs stay refreshed.
+    """
+    page_key = canonical_page_url(page_url)
+    cards = [job for job in board['jobs'] if canonical_page_url(job.get('url')) == page_key
+             and canonical_page_url((job.get('raw_metadata') or {}).get('source_page_url'))
+             == canonical_page_url(board['feed_url'])]
+    if len(jobs) != 1 or len(cards) != 1:
+        return False
+    card, job = cards[0], jobs[0]
+    enrichment = {key: value for key, value in job.items() if key not in {'id', 'title', 'url'}}
+    # Identity and provenance stay the card's; the posting page only adds details.
+    detail = {key: value for key, value in job['raw_metadata'].items()
+              if key not in {'legacy_external_id', 'source_page_url'}}
+    enrichment['raw_metadata'] = {**detail, **(card.get('raw_metadata') or {})}
+    _merge_html_job(card, enrichment)
+    return True
 
 
 def discover(seed, client, max_pages=24, max_depth=5):
@@ -534,6 +600,7 @@ def discover(seed, client, max_pages=24, max_depth=5):
             {'url': item['url'], 'job_count': item.get('rejected_job_count', len(item['jobs'])),
              'reason': 'unverified_external_source'}
             for item in unverified_html_pages]
+    page_kinds = _html_page_kinds(trusted_html_pages, pages_by_url)
     seen_html_jobs = {}
     for item in trusted_html_pages:
         unique_jobs = []
@@ -544,18 +611,10 @@ def discover(seed, client, max_pages=24, max_depth=5):
                 seen_html_jobs[key] = job
                 unique_jobs.append(job)
                 continue
-            for field, value in job.items():
-                if value in (None, '', [], {}) or field == 'id':
-                    continue
-                if field == 'raw_metadata':
-                    existing[field] = {**existing.get(field, {}), **value}
-                elif field == 'description':
-                    if len(value) > len(existing.get(field) or ''):
-                        existing[field] = value
-                elif not existing.get(field):
-                    existing[field] = value
+            _merge_html_job(existing, job)
         item['jobs'] = unique_jobs
     trusted_html_pages = [item for item in trusted_html_pages if item['jobs']]
+    html_boards = {}
     for item in trusted_html_pages:
         source_page = pages_by_url.get(item['url'], {})
         jobs = []
@@ -564,8 +623,14 @@ def discover(seed, client, max_pages=24, max_depth=5):
             job['raw_metadata'] = dict(job.get('raw_metadata') or {})
             job['raw_metadata'].setdefault('source_page_url', item['url'])
             jobs.append(job)
+        kind = page_kinds[item['url']]
+        source_page['html_page_kind'] = kind
+        target = _listing_board_ancestor(item['url'], pages_by_url, html_boards) if kind == 'posting' else None
+        if target is not None and _fold_posting_jobs(target, item['url'], jobs):
+            source_page['html_folded_into'] = target['feed_url']
+            continue
         provider = item.get('provider') or 'html_jobs'
-        result['boards'].append({
+        board = {
             'provider':provider,'tenant':urlsplit(item['url']).hostname,
             'board_url':item['url'],'feed_url':item['url'],
             'evidence_url':item['url'],
@@ -573,7 +638,10 @@ def discover(seed, client, max_pages=24, max_depth=5):
             'discovered_on':item['url'],'job_count':len(jobs),
             'feed_state':'parsed','complete':bool(item.get('complete')),'jobs':jobs,
             'capture':source_page.get('capture'),'rendered':bool(item.get('rendered')),
-        })
+            'html_page_kind':kind,
+        }
+        html_boards[item['url']] = board
+        result['boards'].append(board)
         if result['status'] != 'jobs_feed_found':
             result['status'] = 'jobs_extracted'
     if result['status'] not in {'jobs_feed_found','jobs_extracted'}:

@@ -46,6 +46,7 @@ from hiring_scraper.app.job_search import (
 )
 from hiring_scraper.app.employers import EmployerUpsertDeferred
 from hiring_scraper.discovery import discover, trusted_html_jobs, trusted_html_source
+from hiring_scraper.feed_pages import HTML_PROVIDER_FAMILY, page_keys, page_owns_job
 from hiring_scraper.http import Client
 from hiring_scraper.crawl_policy import ORIGIN_PACER
 from hiring_scraper.app.worker_lifecycle import Backoff, LeaseHeartbeat, install_stop_handlers
@@ -435,7 +436,8 @@ def _defer_native_feed(session, company_id: int, jobs: list[dict]) -> bool:
         [(row[0], row[1]) for row in html_jobs], jobs)
 
 
-def _prepare_board_jobs(session, feed: JobFeed, rows: list[dict], complete: bool, now):
+def _prepare_board_jobs(session, feed: JobFeed, rows: list[dict], complete: bool, now,
+                        page_urls: tuple[str | None, ...] = ()):
     existing = {job.external_id: job for job in session.scalars(
         select(Job).where(Job.feed_id == feed.id).options(
             selectinload(Job.locations), undefer(Job.source_content_hash),
@@ -446,6 +448,9 @@ def _prepare_board_jobs(session, feed: JobFeed, rows: list[dict], complete: bool
     from hiring_scraper.app.job_ingestion import prepare_feed_job
     from hiring_scraper.app import scrape_filter
     rows = merge_duplicate_postings(rows)
+    scan_keys = page_keys(feed.feed_url, *page_urls)
+    if feed.provider in HTML_PROVIDER_FAMILY:
+        rows = [_with_feed_source(row, feed, scan_keys) for row in rows]
     from hiring_scraper.html_jobs import adopt_legacy_external_ids
     moved = adopt_legacy_external_ids(existing, rows, assign=False)
     adopted_ids = {new_id for _, new_id in moved}
@@ -471,8 +476,23 @@ def _prepare_board_jobs(session, feed: JobFeed, rows: list[dict], complete: bool
         plans.append(plan)
 
     omitted = [job for external_id, job in existing.items()
-               if complete and external_id not in seen and job.is_active]
+               if complete and external_id not in seen and job.is_active
+               and (feed.provider not in HTML_PROVIDER_FAMILY or page_owns_job(job.raw_metadata, scan_keys))]
     return plans, omitted, company_address
+
+
+def _with_feed_source(row, feed: JobFeed, scan_keys) -> dict:
+    """Record jobs read from the board's page under the feed URL, so feed scans own them.
+
+    The board URL can differ from a matched feed's URL (for example ``www.``); jobs read
+    from a folded posting page keep that page as their source.
+    """
+    metadata = row.get("raw_metadata") if isinstance(row, dict) else None
+    if not isinstance(metadata, dict) or not metadata.get("source_page_url"):
+        return row
+    if page_owns_job(metadata, page_keys(feed.feed_url)) or not page_owns_job(metadata, scan_keys):
+        return row
+    return {**row, "raw_metadata": {**metadata, "source_page_url": feed.feed_url}}
 
 
 def _board_job_lock_ids(plans, omitted) -> set[int]:
@@ -481,7 +501,8 @@ def _board_job_lock_ids(plans, omitted) -> set[int]:
 
 
 def _apply_board_jobs(session, feed: JobFeed, plans, omitted, company_address, complete: bool,
-                      now, *, reopened_closed_at: dict[int, datetime | None] | None = None
+                      now, *, reopened_closed_at: dict[int, datetime | None] | None = None,
+                      expected_partial: bool = False,
                       ) -> tuple[set[int], set[int], set[int]]:
     from hiring_scraper.app.job_ingestion import apply_feed_job
 
@@ -517,7 +538,9 @@ def _apply_board_jobs(session, feed: JobFeed, plans, omitted, company_address, c
     feed.job_count = len(plans)
     feed.status = "parsed" if complete and plans else "complete_empty" if complete else "incomplete"
     feed.last_checked_at = now
-    feed.last_error = None if complete else "Discovery returned a partial job list; no jobs were closed."
+    # A single posting page is an expected partial read, like the feed worker records it.
+    feed.last_error = (None if complete or expected_partial else
+                       "Discovery returned a partial job list; no jobs were closed.")
     feed.next_scan_at = now + timedelta(hours=FEED_INTERVAL_HOURS)
     feed.attempt_count = 0
     session.flush()
@@ -724,6 +747,27 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                         LOG.info("Skipping duplicate %s feed for company %s: already tracked by company %s (%s)",
                                  board["provider"], company_id, other.company_id, board["feed_url"])
                         continue
+            if (feed is not None and feed.status in RETIRED_FEED_STATUSES
+                    and feed.provider in HTML_PROVIDER_FAMILY):
+                active = find_active_feed_by_canonical_key(session, c_key) if c_key else None
+                if board.get("html_page_kind") == "posting" or (
+                        active is not None and active.company_id != company_id):
+                    # A retired posting page stays retired.
+                    LOG.info("Skipping retired %s feed %s for company %s (%s)",
+                             feed.provider, feed.id, company_id, board["feed_url"])
+                    continue
+                if active is not None:
+                    feed = active
+                    feed_by_canonical[c_key] = active
+                else:
+                    # The page now lists jobs: scan it again so new vacancies are found.
+                    LOG.info("Re-enabling retired %s feed %s for company %s: the page is now a listing (%s)",
+                             feed.provider, feed.id, company_id, board["feed_url"])
+                    feed.enabled = True
+                    feed.status = "pending"
+                    feed.last_error = None
+                    feed.source_revision = (feed.source_revision or 1) + 1
+                    changed_feeds.append(feed)
             if feed is None:
                 feed = JobFeed(
                     company_id=company_id, provider=board["provider"],
@@ -736,7 +780,8 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
             complete = bool(board.get("complete"))
             prepared = None
             if feed.id is not None:
-                plans, omitted, address = _prepare_board_jobs(session, feed, jobs, complete, now)
+                plans, omitted, address = _prepare_board_jobs(
+                    session, feed, jobs, complete, now, (board["feed_url"],))
                 source_job_ids.update(_board_job_lock_ids(plans, omitted))
                 prepared = plans, omitted, address
             prepared_boards.append((board, feed, jobs, complete, prepared))
@@ -817,11 +862,12 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                 feed.tenant = board.get("tenant") or feed.tenant
                 feed.board_url = board.get("board_url") or feed.board_url
             if prepared is None or feed.id in updated_feed_ids:
-                prepared = _prepare_board_jobs(session, feed, jobs, complete, now)
+                prepared = _prepare_board_jobs(session, feed, jobs, complete, now, (board["feed_url"],))
             plans, omitted, address = prepared
             observed, touched, closed = _apply_board_jobs(
                 session, feed, plans, omitted, address, complete, now,
                 reopened_closed_at=reopened_closed_at,
+                expected_partial=board.get("html_page_kind") == "posting",
             )
             observed_job_ids.update(observed)
             touched_job_ids.update(touched)

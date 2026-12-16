@@ -1399,6 +1399,7 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
     jobs = []
     role_candidates = []
     json_payloads = []
+    jobposting_count = 0
     failures: list[str] = []
     phenom_partial = microdata_partial = False
     microdata_jobs: list[dict] = []
@@ -1421,13 +1422,15 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
             script_id = node.attrs.get("id", "").casefold()
             if script_type == "application/ld+json" or script_type == "application/json" or script_id in {"__next_data__", "__nuxt_data__"}:
                 try:
-                    json_payloads.append(json.loads("".join(child for child in node.children if isinstance(child, str))))
+                    json_payloads.append((script_type, json.loads(
+                        "".join(child for child in node.children if isinstance(child, str)))))
                 except (ValueError, TypeError):
                     continue
 
-        for payload in json_payloads:
+        for script_type, payload in json_payloads:
             for item in _walk_json(payload):
                 if "JobPosting" in _types(item):
+                    jobposting_count += int(script_type == "application/ld+json")
                     posting = _schema_posting(item, page_url)
                     if posting:
                         jobs.append(posting)
@@ -1646,4 +1649,5 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
     softgarden_partial = bool(re.fullmatch(r'[a-z0-9-]+\.softgarden\.(io|de)', urlsplit(page_url).hostname or '', re.I))
     return {"jobs": jobs, "role_candidates": role_candidates, "strategy_errors": failures,
             "complete": not failures and not has_next and not parser.truncated and not vacancy_page and not phenom_partial and not softgarden_partial and not microdata_partial and not bool(_DETAIL_ROUTE.search(urlsplit(page_url).path)),
+            "jobposting_count": jobposting_count,
             "page_title": title, "has_open_vacancy_signal": bool(re.search(r"open position|offene stellen|aktuelle jobs|current opportunities|job posting", lower_text))}

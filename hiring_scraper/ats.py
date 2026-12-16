@@ -9,6 +9,7 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from .description import description_text
+from .feed_pages import single_posting_page
 
 SMARTRECRUITERS_PAGE_LIMIT = 25
 LEVER_PAGE_LIMIT = 25
@@ -944,6 +945,10 @@ def parse_feed(provider, body, board_url):
                     rendered_text, re.I)
                 if not explicit_empty:
                     complete = False
+            if not complete and single_posting_page(board_url, parsed):
+                # A posting page never lists the employer's inventory; rescan it on the normal
+                # cadence instead of the hourly partial-read retry. It still closes nothing.
+                return {'jobs':parsed['jobs'],'complete':False,'expected_partial':True}
             return {'jobs':parsed['jobs'],'complete':complete}
         if provider == 'personio':
             root = ET.fromstring(body)

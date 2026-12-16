@@ -43,6 +43,9 @@ from hiring_scraper.ats import (
 )
 from hiring_scraper.app.html_feed_rules import feed_company_address, with_company_address
 from hiring_scraper.browser import BROWSER_CLIENT_REQUEST_BUDGET
+from hiring_scraper.feed_pages import (
+    HTML_PAGE_PROVIDERS, HTML_PROVIDER_FAMILY, page_keys, page_owns_job, stamp_source_page,
+)
 from hiring_scraper.http import Client
 from hiring_scraper.crawl_policy import ORIGIN_PACER
 from hiring_scraper.app.worker_lifecycle import Backoff, LeaseHeartbeat, install_stop_handlers
@@ -506,6 +509,16 @@ def _location_rows(job_data: dict, existing: list[JobLocation]) -> list[dict]:
     return rows
 
 
+def _recorded_posting_feed(feed: JobFeed) -> bool:
+    """Whether the last read showed a single posting page (an expected partial read).
+
+    A posting page's scan, like other expected partial reads, records ``incomplete``
+    without an error, so an unchanged (304) reply keeps the normal cadence.
+    """
+    return (feed.provider in HTML_PAGE_PROVIDERS and feed.status == "incomplete"
+            and feed.last_error is None)
+
+
 def _set_failure(feed: JobFeed, run: ScanRun, status: str, metadata: dict, error: str) -> None:
     now = utcnow()
     feed.status = status if feed.enabled else "paused"
@@ -681,7 +694,8 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             refresh_company_rank(session, feed.company, now,
                                  {'complete': True, 'status': 'complete_empty'}
                                  if feed.status == 'complete_empty' else None)
-            expected_partial = expected_partial_feed(feed.provider, feed.board_url or feed.feed_url)
+            expected_partial = (expected_partial_feed(feed.provider, feed.board_url or feed.feed_url)
+                                or _recorded_posting_feed(feed))
             due = (_backoff(1, incomplete=True) if feed.status == "incomplete" and not expected_partial else
                    next_feed_due(feed.company, feed, now))
             feed.next_scan_at = _next_scan_after_success(session, feed, due, now, run.search_scope)
@@ -776,6 +790,14 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
         touched_jobs: set[Job] = set()
         closed_jobs: set[Job] = set()
         reopened_closed_at: dict[Job, datetime | None] = {}
+        # HTML feeds count a missing job only if this page read it; see docs/architecture.md.
+        html_family = feed.provider in HTML_PROVIDER_FAMILY
+        page_url = metadata.get("final_url") or feed.feed_url
+        scan_keys = page_keys(feed.feed_url, page_url)
+
+        def counts_missing(job: Job) -> bool:
+            return not html_family or page_owns_job(job.raw_metadata, scan_keys)
+
         company_address = feed_company_address(session, feed, incoming)
         plans = []
         for data in incoming:
@@ -797,6 +819,10 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             external_id = str(data["id"])
             seen.add(external_id)
             existing_job = current.get(external_id)
+            if html_family:
+                # Stamp the stable feed URL: redirect targets can vary per request (?sid=…).
+                stamp_source_page(data, existing_job.raw_metadata if existing_job else None,
+                                  feed.feed_url, scan_keys, existing=existing_job is not None)
             plan = prepare_feed_job(
                 feed,
                 data,
@@ -819,7 +845,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             lock_job_ids.update(
                 job.id
                 for external_id, job in current.items()
-                if external_id not in seen and job.is_active
+                if external_id not in seen and job.is_active and counts_missing(job)
             )
         if lock_job_ids:
             reserve_job_source_rows(session, lock_job_ids)
@@ -855,7 +881,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
 
         if complete:
             for external_id, job in current.items():
-                if external_id in seen or not job.is_active:
+                if external_id in seen or not job.is_active or not counts_missing(job):
                     continue
                 job.missing_complete_scans += 1
                 if job.missing_complete_scans >= MISSING_COMPLETE_SCANS_TO_CLOSE:
