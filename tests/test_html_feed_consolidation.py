@@ -1,14 +1,16 @@
+import io
 import json
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
 from unittest.mock import patch
 
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from hiring_scraper.app import discovery_worker, worker
+from hiring_scraper.app import discovery_worker, html_feed_consolidation as cleanup, worker
 from hiring_scraper.app.models import (
-    Company, DiscoveryRun, Job, JobFeed, ScanRun, utcnow,
+    Company, DiscoveryRun, Job, JobApplication, JobFeed, ScanRun, UserProfile, utcnow,
 )
 from hiring_scraper.ats import fetch_feed, parse_feed
 from hiring_scraper.discovery import discover
@@ -283,6 +285,206 @@ class PostingCadenceTests(DatabaseCase):
         self.assertLess(due, timedelta(hours=1, minutes=16))
         self.persist_scan(listing_id, career, {}, metadata={"state": "not_modified", "status": 304})
         self.assertLess(self.scheduled_in(listing_id)[2], timedelta(hours=1, minutes=16))
+
+
+class CleanupTests(DatabaseCase):
+    career = HOST + "/karriere/jobs"
+
+    def accurat(self, session, *, count=5, career=None):
+        company = self.company(session, "Accurat", career if career is not None else self.career)
+        target = self.feed(session, company, self.career)
+        sources = []
+        for index, (url, title) in enumerate(posting_urls(count)):
+            self.job(session, target, url, f"card-{index}", title=title, raw_metadata={"source_page_url": self.career})
+            source = self.feed(session, company, url, status="incomplete")
+            self.job(session, source, url, f"detail-{index}", title=title, raw_metadata={"source_page_url": url})
+            sources.append(source.id)
+        return company, target, sources
+
+    def run_cleanup(self, **kwargs):
+        with self.factory() as session:
+            return cleanup.consolidate_html_feeds(session, **kwargs)
+
+    def jobs_snapshot(self):
+        with self.factory() as session:
+            return session.execute(select(Job.id, Job.feed_id, Job.external_id, Job.url, Job.raw_metadata,
+                                          Job.is_active, Job.missing_complete_scans).order_by(Job.id)).all()
+
+    def feeds_snapshot(self):
+        with self.factory() as session:
+            return session.execute(select(JobFeed.id, JobFeed.status, JobFeed.enabled, JobFeed.next_scan_at,
+                                          JobFeed.last_error).order_by(JobFeed.id)).all()
+
+    def enabled(self, *feed_ids):
+        with self.factory() as session:
+            return [session.get(JobFeed, feed_id).enabled for feed_id in feed_ids]
+
+    def test_covered_postings_are_retired_and_jobs_stay_untouched(self):
+        with self.factory.begin() as session:
+            _, target, sources = self.accurat(session)
+            session.add(profile := UserProfile(name="Applicant", preferences={}))
+            session.flush()
+            first_job = session.scalar(select(Job.id).where(Job.feed_id == sources[0]))
+            session.add(JobApplication(job_id=first_job, profile_id=profile.id, status="interview"))
+            target_id = target.id
+        jobs, feeds = self.jobs_snapshot(), self.feeds_snapshot()
+        report = self.run_cleanup()
+        self.assertEqual(report["feeds_to_retire"], 5)
+        self.assertEqual(report["postings_self_reference"], 5)
+        self.assertEqual((jobs, feeds), (self.jobs_snapshot(), self.feeds_snapshot()))
+        self.assertEqual(self.run_cleanup(dry_run=False)["feeds_to_retire"], 5)
+        self.assertEqual(jobs, self.jobs_snapshot())
+        with self.factory() as session:
+            for feed_id in sources:
+                feed = session.get(JobFeed, feed_id)
+                self.assertEqual((feed.status, feed.enabled, feed.next_scan_at), ("source_replaced", False, None))
+                self.assertIn(f"listing feed {target_id}", feed.last_error)
+            self.assertTrue(session.get(JobFeed, target_id).enabled)
+            self.assertEqual(session.scalar(select(JobApplication.status)), "interview")
+        self.assertEqual(self.run_cleanup(dry_run=False)["feeds_to_retire"], 0)
+
+    def test_uncovered_shared_and_unlisted_postings_are_kept(self):
+        with self.factory.begin() as session:
+            company, target, _ = self.accurat(session, count=1)
+            uncovered = self.feed(session, company, HOST + "/stellenangebot/uncovered/7")
+            self.job(session, uncovered, uncovered.feed_url, "uncovered")
+            shared_url = HOST + "/job/application.html"
+            shared = self.feed(session, company, shared_url)
+            self.job(session, shared, shared_url, "shared", title="Data Analyst")
+            self.job(session, target, shared_url, "shared-a", title="Data Analyst")
+            other = self.feed(session, company, HOST + "/karriere/ausbildung")
+            self.job(session, other, shared_url, "shared-b", title="Azubi Kaufmann")
+            self.job(session, other, HOST + "/job/azubi-2", "azubi-2", title="Azubi IT")
+            kept = [uncovered.id, shared.id]
+            lonely = self.company(session, "Lonely")
+            alone = self.feed(session, lonely, HOST + "/stellenangebot/alone/1")
+            self.job(session, alone, alone.feed_url, "alone")
+            disabled = self.feed(session, lonely, HOST + "/karriere", enabled=False)
+            self.job(session, disabled, alone.feed_url, "card", title="Senior Engineer")
+            self.job(session, disabled, HOST + "/job/other", "other", title="Other")
+            kept.append(alone.id)
+        report = self.run_cleanup(dry_run=False)
+        self.assertEqual(report["feeds_to_retire"], 1)
+        self.assertEqual(report["skipped_missing_coverage"], 2)
+        self.assertEqual(report["skipped_no_enabled_listing"], 1)
+        self.assertEqual(self.enabled(*kept), [True, True, True])
+
+    def test_career_url_feed_and_other_companies_are_never_retired(self):
+        with self.factory.begin() as session:
+            detail = posting_urls(1)[0][0]
+            company, target, sources = self.accurat(session, count=1, career=detail)
+            other = self.company(session, "Other")
+            foreign = self.feed(session, other, HOST + "/stellenangebot/foreign/9")
+            self.job(session, foreign, foreign.feed_url, "foreign")
+            self.job(session, target, foreign.feed_url, "foreign-card", title="Senior Engineer")
+            ids = [*sources, foreign.id]
+        report = self.run_cleanup(dry_run=False)
+        self.assertEqual(report["feeds_to_retire"], 0)
+        self.assertEqual(report["skipped_no_enabled_listing"], 1)
+        self.assertEqual(self.enabled(*ids), [True, True])
+
+    def test_zero_job_posting_needs_another_feed_linking_to_it(self):
+        with self.factory.begin() as session:
+            company, target, _ = self.accurat(session, count=1)
+            linked = self.feed(session, company, HOST + "/stellenangebot/expired/3")
+            self.job(session, linked, linked.feed_url, "expired", is_active=False)
+            self.job(session, target, linked.feed_url, "expired-card", title="Expired Role", is_active=False)
+            unlinked = self.feed(session, company, HOST + "/stellenangebot/gone/4")
+            self.job(session, unlinked, unlinked.feed_url, "gone", is_active=False)
+            linked_id, unlinked_id = linked.id, unlinked.id
+        self.run_cleanup(dry_run=False)
+        self.assertEqual(self.enabled(linked_id, unlinked_id), [False, True])
+        with self.factory.begin() as session:
+            company = session.scalar(select(Company).where(Company.name == "Accurat"))
+            bare = self.feed(session, company, HOST + "/stellenangebot/bare/5")
+            bare_id = bare.id
+        self.run_cleanup(dry_run=False)
+        self.assertEqual(self.enabled(bare_id), [True])
+
+    def test_interrupted_run_resumes_and_batches_are_bounded(self):
+        with self.factory.begin() as session:
+            _, _, first = self.accurat(session, count=5)
+            company = self.company(session, "Second")
+            target = self.feed(session, company, HOST + "/second/jobs")
+            url = HOST + "/second/stellenangebot/1"
+            self.job(session, target, url, "card")
+            source = self.feed(session, company, url)
+            self.job(session, source, url, "detail")
+            second = source.id
+        original = cleanup._retire
+        calls = []
+
+        def interrupt(session, company_ids, limit):
+            calls.append(limit)
+            result = original(session, company_ids, limit)
+            if len(calls) == 2:
+                raise RuntimeError("interrupted before commit")
+            return result
+
+        with patch.object(cleanup, "_retire", side_effect=interrupt):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                self.run_cleanup(dry_run=False, batch_size=1, max_feeds_per_transaction=3)
+        # The first transaction (three feeds, at the limit) committed; the second rolled back.
+        self.assertEqual(self.enabled(*first, second), [False, False, False, True, True, True])
+        report = self.run_cleanup(dry_run=False, batch_size=1, max_feeds_per_transaction=3)
+        self.assertEqual(report["feeds_to_retire"], 3)
+        self.assertEqual(report["companies_scanned"], 2)
+        self.assertEqual(self.enabled(*first, second), [False] * 6)
+        self.assertEqual(self.run_cleanup(dry_run=False)["feeds_to_retire"], 0)
+
+    def test_discovery_folds_into_the_listing_feed_and_keeps_retired_postings_retired(self):
+        home, career = HOST + "/", self.career
+        rows = posting_urls()
+        links = "".join(f'<a href="{url}">Stellenangebot</a>' for url, _ in rows[3:])
+        pages = {home: f'<a href="{career}">Karriere</a>', career: listing(*rows[:3])}
+        pages.update({url: posting(url, title) for url, title in rows})
+        pages[rows[0][0]] = posting(*rows[0], extra=links)
+        with self.factory.begin() as session:
+            company = self.company(session, "Acme", website=home)
+            retired = self.feed(session, company, rows[4][0], status="source_replaced", enabled=False)
+            company_id, retired_id = company.id, retired.id
+        self.persist_discovery(company_id, pages)
+        with self.factory() as session:
+            feeds = session.scalars(select(JobFeed).where(JobFeed.company_id == company_id)
+                                    .order_by(JobFeed.id)).all()
+            self.assertEqual([feed.feed_url for feed in feeds], [rows[4][0], career])
+            listing_feed = feeds[1]
+            self.assertEqual(listing_feed.status, "incomplete")
+            self.assertEqual({job.url: job.raw_metadata["source_page_url"] for job in listing_feed.jobs},
+                             {url: career if index < 3 else url for index, (url, _) in enumerate(rows)})
+        # A later crawl reaching a retired posting page without its listing leaves it retired.
+        self.persist_discovery(company_id, {home: f'<a href="{rows[4][0]}">Karriere</a>',
+                                            rows[4][0]: posting(*rows[4])})
+        with self.factory() as session:
+            feed = session.get(JobFeed, retired_id)
+            self.assertEqual((feed.status, feed.enabled, feed.jobs), ("source_replaced", False, []))
+
+    def test_limits_reject_values_beyond_the_bounds(self):
+        for kwargs in ({"batch_size": 0}, {"batch_size": cleanup.MAX_BATCH_SIZE + 1},
+                       {"max_feeds_per_transaction": cleanup.MAX_FEEDS_LIMIT + 1}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.run_cleanup(**kwargs)
+        self.assertEqual(self.run_cleanup(batch_size=cleanup.MAX_BATCH_SIZE,
+                                          max_feeds_per_transaction=cleanup.MAX_FEEDS_LIMIT)["feeds_to_retire"], 0)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cleanup.main(["--batch-size", str(cleanup.MAX_BATCH_SIZE + 1)])
+
+    def test_cli_dry_run_reports_and_changes_nothing(self):
+        with self.factory.begin() as session:
+            self.accurat(session, count=2)
+            for index in range(2):
+                company = self.company(session, f"Branch {index}")
+                feed = self.feed(session, company, HOST + f"/stellenanzeige/engineer-j1600{index}.html")
+                self.job(session, feed, "https://apply.example/engineer", f"branch-{index}")
+        feeds = self.feeds_snapshot()
+        output = io.StringIO()
+        with patch.object(cleanup, "SessionLocal", self.factory), redirect_stdout(output):
+            self.assertEqual(cleanup.main([]), 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["mode"], "dry_run")
+        self.assertEqual((report["companies_scanned"], report["html_feeds"], report["feeds_to_retire"]), (3, 5, 2))
+        self.assertEqual(report["cross_company_shared_job_url_groups"], 1)
+        self.assertEqual(feeds, self.feeds_snapshot())
 
 
 if __name__ == "__main__":
