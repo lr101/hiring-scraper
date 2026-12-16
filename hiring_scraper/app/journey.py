@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, case, func, or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from hiring_scraper.app import matching_budget, search_snapshots
@@ -25,6 +27,7 @@ from hiring_scraper.app.models import (
 from hiring_scraper.app.profiles import require_profile
 
 router = APIRouter()
+LOG = logging.getLogger(__name__)
 APPLICATION_WEEKLY_GOAL = max(1, int(os.getenv("APPLICATION_WEEKLY_GOAL", "10")))
 JOURNEY_SEARCH_MAX_LENGTH = 200
 JOURNEY_SEARCH_MAX_TERMS = 8
@@ -210,10 +213,43 @@ def set_job_application(profile_id: int, job_id: int, request: ApplicationReques
                          else bool(session.scalar(select(Job.is_active).where(Job.id == target_job_id))))
         enqueue_priority_if_needed(session, target_job_id, is_active=target_active)
     session.commit()
+    if request.status != 'new':
+        _retire_auto_apply_rows(session, target_job_id)
     application = session.scalar(select(JobApplication).where(
         JobApplication.profile_id == profile_id, JobApplication.job_id == target_job_id)
         .execution_options(populate_existing=True))
     return application_json(application)
+
+
+def _retire_auto_apply_rows(session: Session, job_id: int) -> None:
+    """Drop the job from the auto-apply queue now; the worker sweep retries if this fails."""
+    from hiring_scraper.app import auto_apply
+    try:
+        auto_apply.retire_superseded_for_job(session, job_id)
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        LOG.warning('Could not retire auto-apply rows for job %s; the worker sweep will retry', job_id,
+                    exc_info=True)
+
+
+@router.post('/api/v1/profiles/{profile_id}/applications/{job_id}/start')
+def start_job_application(profile_id: int, job_id: int, session: Session = Depends(get_session)) -> dict[str, Any]:
+    """Start application from Journey: move an untracked job to In progress so auto-apply leaves it alone."""
+    require_profile(profile_id, session)
+    job = session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail='Job not found')
+    canonical = canonical_application_states_for_jobs(session, profile_id, [job]).get(job.id)
+    if canonical is not None and canonical.status != 'new':
+        session.rollback()
+        _retire_auto_apply_rows(session, canonical.job_id)
+        return application_json(canonical)
+    session.rollback()
+    if not job.is_active:
+        return (application_json(canonical) if canonical is not None
+                else {'profile_id': profile_id, 'job_id': job_id, 'status': None})
+    return set_job_application(profile_id, job_id, ApplicationRequest(status='open'), session)
 
 
 @router.get('/api/v1/profiles/{profile_id}/applications')

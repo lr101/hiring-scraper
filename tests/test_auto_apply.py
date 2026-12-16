@@ -1582,6 +1582,12 @@ class EligibilityTests(AutoApplyPostgresTestCase):
         with patch.dict(os.environ, GATE_OFF_ENV):
             self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 0)
         self.assertEqual(len(self._rows()), 1)
+        with self.factory() as session:
+            journey = session.scalars(select(JobApplication).where(
+                JobApplication.profile_id == self.profile_id)).all()
+            self.assertEqual([(app.status, app.auto_created) for app in journey], [('not_interested', False)])
+        with self.factory.begin() as session:
+            session.execute(JobApplication.__table__.delete())
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(first, mode='dry_run').reason, 'already_in_ledger')
             self.assertEqual(self._check(second, mode='dry_run').reason, 'already_in_ledger')
@@ -2441,6 +2447,115 @@ class EmailSendTests(AutoApplyPostgresTestCase):
         response = client.post(f'/api/v1/auto-apply/applications/{other_id}/resolve', json={'resolution': 'sent'})
         self.assertEqual(response.json()['state'], 'sent')
         self.assertEqual(sorted(receipt.job_id for receipt in self._receipts()), sorted([job_id, other_job]))
+
+
+class JourneyQueueSyncTests(AutoApplyPostgresTestCase):
+    """The auto-apply queue only keeps roles that are still open and not handled in Journey."""
+
+    def _queued(self, slug: str, state: str, *, mode: str = 'dry_run', **values) -> tuple[int, int]:
+        job_id = self._add_job(slug, email_to=f'jobs@{slug}-werke.de')
+        with self.factory.begin() as session:
+            row = AutoApplication(profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                                  channel='email', target=f'jobs@{slug}-werke.de', mode=mode, state=state,
+                                  **values)
+            session.add(row)
+            session.flush()
+            return row.id, job_id
+
+    def _journey(self, job_id: int) -> str | None:
+        with self.factory() as session:
+            return session.scalar(select(JobApplication.status).where(
+                JobApplication.profile_id == self.profile_id, JobApplication.job_id == job_id))
+
+    def test_sweep_retires_closed_removed_and_journey_handled_rows_only(self):
+        closed, closed_job = self._queued('closed', 'awaiting_approval')
+        removed, removed_job = self._queued('removed', 'needs_manual', reason=auto_apply.FORM_READY)
+        applied, applied_job = self._queued('applied', 'dry_run_done')
+        dismissed, dismissed_job = self._queued('dismissed', 'queued')
+        fresh, _fresh_job = self._queued('fresh', 'awaiting_approval')
+        new_stage, new_stage_job = self._queued('newstage', 'ready')
+        attempted, attempted_job = self._queued('attempted', 'needs_manual', mode='live', reason='bounced',
+                                                send_attempted=True)
+        uncertain, uncertain_job = self._queued('uncertain', 'uncertain', mode='live', send_attempted=True)
+        with self.factory.begin() as session:
+            for job_id in (closed_job, attempted_job, uncertain_job):
+                session.get(Job, job_id).is_active = False
+            session.delete(session.get(Job, removed_job))
+            now = utcnow()
+            for job_id, status in ((applied_job, 'waiting_for_reply'), (dismissed_job, 'not_interested'),
+                                   (new_stage_job, 'new')):
+                session.add(JobApplication(profile_id=self.profile_id, job_id=job_id, status=status,
+                                           created_at=now, updated_at=now))
+
+        self.assertEqual(auto_apply.retire_superseded_once(session_factory=self.factory), 4)
+
+        states = {ledger_id: (self._row(ledger_id).state, self._row(ledger_id).reason)
+                  for ledger_id in (closed, removed, applied, dismissed, fresh, new_stage, attempted, uncertain)}
+        self.assertEqual(states[closed], ('skipped', 'job_inactive'))
+        self.assertEqual(states[removed], ('skipped', 'job_or_profile_missing'))
+        self.assertEqual(states[applied], ('skipped', 'already_tracked'))
+        self.assertEqual(states[dismissed], ('skipped', 'already_tracked'), 'stays reversible from Journey')
+        self.assertEqual(states[fresh][0], 'awaiting_approval')
+        self.assertEqual(states[new_stage][0], 'ready')
+        self.assertEqual(states[attempted], ('needs_manual', 'bounced'), 'possibly sent rows are never retired')
+        self.assertEqual(states[uncertain][0], 'uncertain')
+        self.assertEqual(auto_apply.retire_superseded_once(session_factory=self.factory), 0, 'sweep is idempotent')
+
+    def test_moving_a_job_in_journey_removes_it_from_the_queue_at_once(self):
+        moved, moved_job = self._queued('moved', 'awaiting_approval', mode='live')
+        other, _other_job = self._queued('other', 'awaiting_approval', mode='live')
+        client = self._client()
+        response = client.put(f'/api/v1/profiles/{self.profile_id}/applications/{moved_job}',
+                              json={'status': 'waiting_for_reply'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((self._row(moved).state, self._row(moved).reason), ('skipped', 'already_tracked'))
+        self.assertEqual(self._row(other).state, 'awaiting_approval')
+
+    def test_start_application_moves_untracked_job_to_in_progress_and_out_of_the_queue(self):
+        started, started_job = self._queued('started', 'preparing', mode='live')
+        client = self._client()
+        response = client.post(f'/api/v1/profiles/{self.profile_id}/applications/{started_job}/start')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self._journey(started_job), 'open')
+        self.assertEqual((self._row(started).state, self._row(started).reason), ('skipped', 'already_tracked'))
+
+        later_job = self._add_job('later', email_to='jobs@later-werke.de')
+        with self.factory.begin() as session:
+            now = utcnow()
+            session.add(JobApplication(profile_id=self.profile_id, job_id=later_job, status='waiting_for_reply',
+                                       created_at=now, updated_at=now))
+        response = client.post(f'/api/v1/profiles/{self.profile_id}/applications/{later_job}/start')
+        self.assertEqual(response.json()['status'], 'waiting_for_reply', 'never moves a job backwards')
+
+        closed_job = self._add_job('closedstart', email_to='jobs@closedstart-werke.de')
+        with self.factory.begin() as session:
+            session.get(Job, closed_job).is_active = False
+        response = client.post(f'/api/v1/profiles/{self.profile_id}/applications/{closed_job}/start')
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(self._journey(closed_job))
+
+    def test_not_interested_in_auto_apply_is_mirrored_in_journey(self):
+        client = self._client()
+        for state in ('queued', 'awaiting_approval', 'dry_run_done'):
+            ledger_id, job_id = self._queued(f'skip{state.replace("_", "")}', state)
+            response = client.post(f'/api/v1/auto-apply/applications/{ledger_id}/resolve',
+                                   json={'resolution': 'skipped'})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()['reason'], auto_apply.USER_SKIPPED)
+            self.assertEqual(self._journey(job_id), 'not_interested')
+
+        tracked, tracked_job = self._queued('tracked', 'awaiting_approval')
+        with self.factory.begin() as session:
+            now = utcnow()
+            session.add(JobApplication(profile_id=self.profile_id, job_id=tracked_job, status='interview',
+                                       created_at=now, updated_at=now))
+        client.post(f'/api/v1/auto-apply/applications/{tracked}/resolve', json={'resolution': 'skipped'})
+        self.assertEqual(self._journey(tracked_job), 'interview', 'a skip never overwrites a Journey stage')
+
+        attempted, _ = self._queued('readyattempted', 'ready', mode='live', send_attempted=True)
+        response = client.post(f'/api/v1/auto-apply/applications/{attempted}/resolve', json={'resolution': 'skipped'})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(self._row(attempted).state, 'ready')
 
 
 class ReminderTests(AutoApplyPostgresTestCase):

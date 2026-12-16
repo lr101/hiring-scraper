@@ -16,6 +16,7 @@ from hiring_scraper.app.models import AutoApplySettings, utcnow
 LOG = logging.getLogger(__name__)
 POLL_SECONDS = max(2, int(os.getenv('AUTO_APPLY_POLL_SECONDS', '10')))
 SEND_PAUSE_SECONDS = max(0, int(os.getenv('AUTO_APPLY_SEND_PAUSE_SECONDS', '30')))
+SUPERSEDE_SWEEP_SECONDS = max(30, int(os.getenv('AUTO_APPLY_SUPERSEDE_SWEEP_SECONDS', '300')))
 STOP = threading.Event()
 
 
@@ -134,6 +135,9 @@ def run_cycle(state: dict, *, session_factory=None, fetch_fn=None, smtp_connect=
     step('sheet import', lambda: import_sheet_if_due(session_factory=factory, fetch_fn=fetch_fn))
     step('inbox poll', lambda: poll_inbox_if_due(session_factory=factory, connect=imap_connect))
     step('reconcile', lambda: auto_apply.reconcile_sending_once(session_factory=factory))
+    if time.monotonic() >= state.get('next_supersede_at', 0.0):
+        state['next_supersede_at'] = time.monotonic() + SUPERSEDE_SWEEP_SECONDS
+        step('queue cleanup', lambda: auto_apply.retire_superseded_once(session_factory=factory))
     try:
         with factory() as session:
             settings = session.get(AutoApplySettings, 1)

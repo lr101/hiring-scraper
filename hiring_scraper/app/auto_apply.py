@@ -2932,6 +2932,11 @@ def send_interactive_application_email(
                 session, profile_id, _canonical_job_id(session, profile_id, job), 'waiting_for_reply', sent_at
             )
             record_momentum_once_returning_id(session, profile_id, job, 'applied', occurred_at=sent_at)
+    try:
+        with factory.begin() as session:
+            retire_superseded_for_job(session, job_id)
+    except Exception:
+        LOG.warning('Could not retire auto-apply rows for job=%s; the worker sweep will retry', job_id, exc_info=True)
 
     saved_folder, copy_error = _save_sent_copy_best_effort(raw_message, sent_at=sent_at, imap_connect=imap_connect)
     if copy_error is not None:
@@ -3464,6 +3469,92 @@ def reconcile_sending_once(*, session_factory=None) -> int:
             _reset_notification(row)
             append_log(row, 'system', 'Stale sending row marked uncertain (never retried automatically).')
         return len(rows)
+
+
+USER_SKIPPABLE_STATES = ('uncertain', 'needs_manual', 'awaiting_approval', 'queued', 'preparing', 'ready',
+                         'dry_run_done')
+SUPERSEDABLE_STATES = ('queued', 'preparing', 'awaiting_approval', 'ready', 'needs_manual', 'dry_run_done')
+SUPERSEDE_BATCH_SIZE = 200
+
+
+def _superseded_reason(session: Session, row: AutoApplication, tracked_apps: list[JobApplication]) -> str | None:
+    job = row.job
+    if job is None:
+        return 'job_or_profile_missing'
+    if not job.is_active:
+        return 'job_inactive'
+    if expiry(job)['expired']:
+        return 'job_expired'
+    _, job_ids, _ = vacancy_scope(session, job)
+    c_keys = tuple(job_company_keys(job))
+    title_key = normalize_title(job.title)
+    job_urls = _job_dedicated_urls(job)
+    for app in tracked_apps:
+        if app.job_id in job_ids or (app.job is not None and _same_role_as_job(app.job, c_keys, title_key, job_urls)):
+            return 'already_tracked'
+    if _sheet_role_blocks(session, job, job_ids, c_keys):
+        return 'already_tracked'
+    return None
+
+
+def retire_superseded_rows(session: Session, *, job_ids: set[int] | None = None) -> int:
+    """Skip unsent queue rows whose job closed, vanished or is already handled in Journey or the sheet.
+
+    Runs in the caller's transaction. Rows that may already have reached an employer
+    (send attempted, sending, sent, uncertain) are never touched.
+    """
+    acquire_authorise_lock(session)
+    now = utcnow()
+    tracked: dict[int, list[JobApplication]] = {}
+    retired = 0
+    last_id = 0
+    while True:
+        stmt = (select(AutoApplication)
+                .where(AutoApplication.state.in_(SUPERSEDABLE_STATES),
+                       AutoApplication.send_attempted.is_(False),
+                       AutoApplication.id > last_id)
+                .order_by(AutoApplication.id)
+                .limit(SUPERSEDE_BATCH_SIZE)
+                .options(joinedload(AutoApplication.job).joinedload(Job.employer_company),
+                         joinedload(AutoApplication.job).joinedload(Job.feed).joinedload(JobFeed.company))
+                .with_for_update(of=AutoApplication, skip_locked=True))
+        if job_ids is not None:
+            scoped = sorted(job_ids)
+            if not scoped:
+                return 0
+            stmt = stmt.where(AutoApplication.job_id.in_(scoped))
+        rows = session.scalars(stmt).unique().all()
+        if not rows:
+            return retired
+        for row in rows:
+            if row.profile_id not in tracked:
+                tracked[row.profile_id] = list(session.scalars(
+                    select(JobApplication)
+                    .where(JobApplication.profile_id == row.profile_id, JobApplication.status != 'new')
+                    .options(
+                        joinedload(JobApplication.job).joinedload(Job.employer_company),
+                        joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
+                    )
+                ).unique().all())
+            reason = _superseded_reason(session, row, tracked[row.profile_id])
+            if reason is not None:
+                _skip(row, reason, now)
+                row.next_attempt_at = None
+                retired += 1
+        last_id = rows[-1].id
+        session.flush()
+
+
+def retire_superseded_once(*, session_factory=None) -> int:
+    factory = session_factory or SessionLocal
+    with factory.begin() as session:
+        return retire_superseded_rows(session)
+
+
+def retire_superseded_for_job(session: Session, job_id: int) -> int:
+    job = session.get(Job, job_id)
+    scope = vacancy_scope(session, job)[1] if job is not None else {job_id}
+    return retire_superseded_rows(session, job_ids=scope)
 
 
 def _planner_candidates(session: Session, profile_id: int, settings: AutoApplySettings, mode: str,
@@ -4466,9 +4557,11 @@ def resolve_auto_application(session: Session, ledger_id: int, *, resolution: st
     row = session.scalar(select(AutoApplication).where(AutoApplication.id == ledger_id).with_for_update())
     if row is None:
         raise HTTPException(404, 'Auto-apply record not found.')
-    allowed_states = ('uncertain', 'needs_manual', 'awaiting_approval') if resolution == 'skipped' else ('uncertain', 'needs_manual')
+    allowed_states = USER_SKIPPABLE_STATES if resolution == 'skipped' else ('uncertain', 'needs_manual')
     if row.state not in allowed_states:
         raise HTTPException(409, f'Cannot mark {row.state} entry as {resolution}.')
+    if resolution == 'skipped' and row.state in ('queued', 'preparing', 'ready', 'dry_run_done') and row.send_attempted:
+        raise HTTPException(409, 'This application may already have reached the employer.')
     now = utcnow()
     if resolution == 'sent':
         row.state, row.sent_at, row.claim_token, row.reason, row.updated_at = 'sent', row.sent_at or now, None, None, now
@@ -4485,8 +4578,31 @@ def resolve_auto_application(session: Session, ledger_id: int, *, resolution: st
         append_log(row, 'user', 'Confirmed it did not go out; the role may be planned again.')
     else:
         row.state, row.claim_token, row.reason, row.updated_at = 'skipped', None, USER_SKIPPED, now
+        row.next_attempt_at = None
         append_log(row, 'user', 'Skipped by the applicant.')
+        if not row.send_attempted:
+            mark_job_not_interested(session, row.profile_id, row.job_id, now)
     return row
+
+
+def mark_job_not_interested(session: Session, profile_id: int, job_id: int | None, now: datetime) -> None:
+    """Mirror an auto-apply skip in Journey, unless the applicant already moved the job there."""
+    job = session.get(Job, job_id) if job_id is not None else None
+    if job is None:
+        return
+    canonical = canonical_application_states_for_jobs(session, profile_id, [job]).get(job.id)
+    if canonical is not None and canonical.status != 'new':
+        return
+    target_job_id = canonical.job_id if canonical is not None else job.id
+    session.execute(dialect_insert(session)(JobApplication).values(
+        profile_id=profile_id, job_id=target_job_id, status='not_interested', previous_status=None,
+        auto_created=False, created_at=now, updated_at=now,
+    ).on_conflict_do_update(
+        index_elements=['profile_id', 'job_id'],
+        set_={'status': 'not_interested', 'previous_status': JobApplication.status,
+              'auto_created': False, 'updated_at': now},
+        where=JobApplication.status == 'new',
+    ))
 
 
 _MANUAL_BLOCKER_PRIORITY = {

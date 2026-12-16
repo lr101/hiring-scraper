@@ -25,6 +25,7 @@
 
 ### Fixed
 
+- Journey and auto-apply stay in sync. Starting an application yourself moves the job to In progress and out of the auto-apply queue. Marking a queued role Not interested also updates Journey. Unsent queue entries are cleared when the posting closes or disappears, or when Journey or your sheet already tracks the role.
 - Bounded document parsing, browser reuse and indexed work selection reduce memory and disk pressure during discovery.
 - Matching discards stale results after profile edits. Document preparation checks generated claims against CV evidence.
 - Application reservations cover duplicate listings. Ambiguous sends remain pending manual resolution. Inbox processing commits each message with its effects and cursor.

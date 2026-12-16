@@ -54,6 +54,12 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
 
   const postingUrl = data?.job ? applicationPostingURL(data.job.url) : ''
   const autoApplyOrigin = parseAutoApplyOrigin(window.location.search)
+  const startProfileId = data && profile && !autoApplyOrigin.fromAutoApply ? profile.id : undefined
+  useEffect(() => {
+    // Starting an application yourself moves the job to In progress, which takes it out of the auto-apply queue.
+    if (startProfileId === undefined) return
+    void fetch(`${API}/api/v1/profiles/${startProfileId}/applications/${jobId}/start`, { method: 'POST' }).catch(() => undefined)
+  }, [jobId, startProfileId])
   const backToAutoApplyDirect = autoApplyOrigin.fromAutoApply && !autoApplyOrigin.viaJob
   const backToJobHref = (() => {
     const p = new URLSearchParams(window.location.search)

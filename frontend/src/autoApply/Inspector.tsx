@@ -10,6 +10,7 @@ import {
   totalPdfIssues,
   type AutoApplicationItem,
   type WorkspaceLane,
+  userSkippable,
 } from './workspaceModel'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -333,9 +334,10 @@ export default function Inspector({
               type="button"
               className="aa-btn-secondary"
               disabled={busyAction !== null}
+              title="Skip this role here and mark it Not interested in your Journey."
               onClick={() => onSkip(item)}
             >
-              Skip
+              Not interested
             </button>
           </>
         )}
@@ -467,9 +469,10 @@ export default function Inspector({
                 type="button"
                 className="aa-btn-secondary"
                 disabled={busyAction !== null}
+                title="Skip this role here and mark it Not interested in your Journey."
                 onClick={() => onSkip(item)}
               >
-                Skip
+                Not interested
               </button>
             )}
             {cvDownloadUrl && (
@@ -496,6 +499,17 @@ export default function Inspector({
                 onClick={() => onRegenerate(item)}
               >
                 {busyAction === 'regenerate' ? 'Queuing…' : 'Regenerate documents'}
+              </button>
+            )}
+            {userSkippable(item) && (
+              <button
+                type="button"
+                className="aa-btn-secondary"
+                disabled={busyAction !== null}
+                title="Skip this role here and mark it Not interested in your Journey."
+                onClick={() => onSkip(item)}
+              >
+                Not interested
               </button>
             )}
             {applyUrl && (
