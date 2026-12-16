@@ -75,7 +75,11 @@ If the employer does not provide a working web application form and accepts
 applications by email, Codex prepares an application email draft (recipient,
 subject, cover message and verified PDFs) right below the live view so you can
 review and send it through Radius's configured SMTP mailbox (`RADIUS_APPLY_SMTP_*`
-and `RADIUS_APPLY_FROM`). You can also open **Apply by email instead** directly,
+and `RADIUS_APPLY_FROM`). The draft always uses Radius's short email from the
+cover letter step, never text Codex writes itself, and your own edits are sent as
+written. Radius drops salary and start-date sentences from that email unless the
+posting asks for them (`drop_unrequested_terms` in `hiring_scraper/app/auto_apply.py`).
+You can also open **Apply by email instead** directly,
 or tick **Allow AI to send application by email if no form is possible** before
 starting or resuming a session to let the assistant send the fallback email once
 automatically. Every email send enforces the 15-day company limit, writes durable

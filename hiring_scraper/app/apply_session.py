@@ -333,7 +333,8 @@ class ApplySession:
             key for key in self.files if key not in ('cv', 'cover_letter')
         )
 
-    def _normalize_email_args(self, args: dict, *, strict: bool) -> tuple[str, str, str, list[str], str]:
+    def _normalize_email_args(self, args: dict, *, strict: bool,
+                              from_agent: bool = False) -> tuple[str, str, str, list[str], str]:
         from hiring_scraper.app import auto_apply
 
         raw_to = str(args.get('to') or '').strip()
@@ -348,9 +349,16 @@ class ApplySession:
         subject = ' '.join(str(args.get('subject') or '').split()).strip()[:200]
         if not subject:
             subject = (self.email_defaults.get('subject') or f'Application: {self.job_title}').strip()[:200]
+        default_body = (self.email_defaults.get('body') or '').strip()
         body = str(args.get('body') or '').strip()
+        if from_agent:
+            # The assistant may not word the application email: Radius's default comes from the
+            # reviewed cover letter. Its own text is a last resort and never volunteers salary or
+            # start date the posting did not ask for.
+            posting = str((self.context.get('job') or {}).get('description') or '')
+            body = default_body or auto_apply.drop_unrequested_terms(body, posting)
         if not body:
-            body = (self.email_defaults.get('body') or '').strip()
+            body = default_body
         if not body:
             raise ToolRefused('Provide an email message body (or prepare a cover letter first).')
         if len(body) > 20_000:
@@ -764,7 +772,7 @@ class ApplySession:
                             self._page_emails.append(addr)
             return observed
         if name == 'prepare_email':
-            clean_to, subject, body, selected, reason = self._normalize_email_args(args, strict=False)
+            clean_to, subject, body, selected, reason = self._normalize_email_args(args, strict=False, from_agent=True)
             self.email_draft = {
                 'to': clean_to,
                 'subject': subject,
@@ -785,7 +793,7 @@ class ApplySession:
                 raise ToolRefused('SMTP is not configured on the server. Call prepare_email instead.')
             if self.email_send is not None and self.email_send.get('status') in {'sending', 'sent', 'uncertain'}:
                 raise ToolRefused('An application email was already attempted in this session. Never send twice.')
-            clean_to, subject, body, selected, reason = self._normalize_email_args(args, strict=True)
+            clean_to, subject, body, selected, reason = self._normalize_email_args(args, strict=True, from_agent=True)
             self.email_draft = {
                 'to': clean_to,
                 'subject': subject,
@@ -1244,6 +1252,8 @@ Hard rules:
   CAPTCHA blocks you, call `finish` and explain it in `needs_user`.
 - Accept website cookie banners at the start. This is separate from application consent: never
   tick privacy, terms, talent-pool or marketing choices in the application form.
+- Mention salary expectations or a start date only in a form field that asks for them or when the
+  posting asks for them. Never volunteer them in a motivation answer.
 - Write free-text answers in the form's language as short, natural, complete sentences with proper
   punctuation, grounded in the facts and the cover letter. Do not use semicolons or concatenate
   labels and fragments. Use separate sentences for separate points; keep names, addresses, dates
@@ -1264,7 +1274,8 @@ _EMAIL_RULE_PREPARE = (
     '- If no working web application form is available (for example, the employer only accepts email '
     'applications or the form is broken/blocked) and an employer application email address is shown, '
     'call `prepare_email(to=..., subject=..., body=..., reason=...)` (leave `subject` and `body` empty '
-    'to use Radius defaults unless the posting asks for a specific subject or reference number), then '
+    'to use Radius defaults unless the posting asks for a specific subject or reference number; Radius always '
+    'sends its own email body), then '
     'call `finish` and note the email draft in `needs_user`. Do not use `prepare_email` when a usable '
     'web application form exists.'
 )
@@ -1273,7 +1284,8 @@ _EMAIL_RULE_SEND = (
     'applications or the form is broken/blocked before submission) and an employer application email '
     'address is shown, the applicant explicitly allowed sending by email for this session: call '
     '`send_email(to=..., subject=..., body=..., reason=...)` ONCE (leave `subject` and `body` empty '
-    'to use Radius defaults unless the posting asks for a specific subject or reference number), then '
+    'to use Radius defaults unless the posting asks for a specific subject or reference number; Radius always '
+    'sends its own email body), then '
     'call `finish`. Never call `send_email` when a usable web application form exists, and never send '
     'more than once. If sending is refused or fails, ensure the draft is prepared and explain why in '
     '`needs_user`.'

@@ -56,6 +56,36 @@ class FakeImap:
 
 
 class InteractiveEmailUnitTests(unittest.TestCase):
+    def test_default_email_drops_salary_and_start_date_unless_posting_asks(self):
+        letter = {'salutation': {'text': 'Sehr geehrte Frau Berg,'}, 'email_body':
+                  'ich bin Eli und lebe in Hamburg.\n\nLebenslauf und Anschreiben finden Sie im Anhang. '
+                  'Meine Gehaltsvorstellung liegt bei 60.000 EUR. Ich bin ab dem 15.01.2027 verfügbar ab Januar. '
+                  'Ich freue mich auf ein Gespräch.'}
+        _, body = auto_apply.compose_application_email_content(
+            job_title='Innovationsmanager Einkauf', language='de', letter_body=letter,
+            applicant_name='Eli Example', job_description='Wir suchen Verstärkung im Einkauf.')
+        self.assertNotIn('60.000', body)
+        self.assertNotIn('2027', body)
+        self.assertIn('ich bin Eli und lebe in Hamburg.', body)
+        self.assertIn('Ich freue mich auf ein Gespräch.', body)
+
+        _, asked = auto_apply.compose_application_email_content(
+            job_title='Innovationsmanager Einkauf', language='de', letter_body=letter,
+            applicant_name='Eli Example',
+            job_description='Bitte nennen Sie Ihre Gehaltsvorstellung und den frühestmöglichen Eintrittstermin.')
+        self.assertIn('60.000 EUR', asked)
+        self.assertIn('15.01.2027', asked)
+
+    def test_fallback_email_is_short_and_friendly(self):
+        _, body = auto_apply.compose_application_email_content(
+            job_title='Innovationsmanager Einkauf (m | w | d)', language='de', letter_body=None,
+            applicant_name='Eli Example')
+        self.assertTrue(body.startswith('Sehr geehrte Damen und Herren,\n\ngerne schicke ich Ihnen meine Bewerbung'))
+        self.assertNotIn('Bewerbungsunterlagen', body)
+        _, english = auto_apply.compose_application_email_content(
+            job_title='Buyer', language='en', letter_body=None, applicant_name='Eli Example')
+        self.assertIn('I am happy to send you my application for the Buyer role.', english)
+
     def test_build_custom_application_email_deduplicates_attachments(self):
         msg = auto_apply.build_custom_application_email(
             from_address=APPLY_FROM,
