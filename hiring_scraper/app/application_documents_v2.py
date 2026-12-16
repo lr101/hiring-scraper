@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from hiring_scraper.app import application_preparation_queue as queue, source_changes
 from hiring_scraper.app.database import SessionLocal, dialect_insert, get_session, retry_transient
+from hiring_scraper.app.document_filenames import content_disposition, job_document_filename
 from hiring_scraper.app.models import (
     ApplicationDocument, ApplicationDocumentRender, Job, ProfileCV,
     ProfileIndexChanged, ProfilePhoto, UserProfile, hold_profiles, utcnow,
@@ -946,7 +947,7 @@ def revise_document(profile_id: int, kind: Kind, job_id: int, request: ReviseReq
 def document_pdf(profile_id: int, kind: Kind, job_id: int, version: int = Query(gt=0), retry: bool = False,
                  revision: str | None = Query(default=None, pattern=r'^[0-9a-f]{32}$'),
                  session: Session = Depends(get_session)):
-    require_profile(profile_id, session)
+    profile = require_profile(profile_id, session)
     if kind == 'cv':
         hold_profiles(session, [profile_id])
     document = session.get(ApplicationDocument, (profile_id, job_id, kind, version),
@@ -960,9 +961,10 @@ def document_pdf(profile_id: int, kind: Kind, job_id: int, version: int = Query(
 
     cached = get_render(session, profile_id, job_id, kind, version, template)
     if cached is not None and export_verified(cached.checks):
+        filename = job_document_filename(kind, document.language, profile, session.get(Job, job_id))
         return Response(cached.pdf, media_type='application/pdf', headers={
             **NO_STORE, 'X-Content-Type-Options': 'nosniff',
-            'Content-Disposition': f'attachment; filename="{kind}-{version}.pdf"'})
+            'Content-Disposition': content_disposition(filename, download=True)})
     if cached is not None:
         session.delete(cached)
         session.flush()

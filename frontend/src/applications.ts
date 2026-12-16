@@ -59,6 +59,12 @@ export type Application = {
   created_at: string; updated_at: string
 }
 
+export const JOURNEY_SEARCH_MAX_LENGTH = 200
+
+export function normalizeJourneySearch(value: string) {
+  return value.split(/\s+/).filter(Boolean).join(' ').slice(0, JOURNEY_SEARCH_MAX_LENGTH).trim()
+}
+
 export async function fetchApplicationResults(base: string, query: URLSearchParams): Promise<Response> {
   const url = `${base}/api/v1/applications?${query}`
   const response = await fetch(url)

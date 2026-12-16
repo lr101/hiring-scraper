@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from hiring_scraper.app import application_pipeline as pipeline
 from hiring_scraper.app.application_pdf import RenderResult
 from hiring_scraper.documents import CvDocument
+from hiring_scraper.documents.text import letter_text
 
 
 def tearDownModule():
@@ -438,14 +439,14 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.cv['headline']['origin'], 'ai')
         self.assertEqual(result.letter['sender']['name'], base['header']['name'])
         self.assertEqual(result.letter['signature'], base['header']['name'])
-        self.assertEqual(result.letter['recipient_lines'], ['Wren Museum', 'Loam Bay'])
+        self.assertEqual(result.letter['recipient_lines'], [])
         self.assertEqual(result.letter['place_date'], 'Port Alder, 12 March 2026')
         self.assertEqual(result.letter['closing']['origin'], 'source')
         self.assertEqual(result.telemetry['attempts']['cv'], 3)
         self.assertEqual([item['reasons'] for item in result.telemetry['attempt_failures']['cv']],
                          [['review_grounding'], ['cv_unknown_id']])
 
-    def test_letter_uses_posting_contact_and_cleans_sender_and_recipient(self):
+    def test_letter_uses_posting_contact_and_cleans_sender(self):
         self.inp.base_cv['header']['name'] = 'DARA VON FINCH'
         self.inp.job.update(company_name='Wren Museum (Wren Museum GmbH)',
                             location='Loam Bay Hybrid (Wren Museum GmbH)',
@@ -453,7 +454,7 @@ class PipelineTests(unittest.TestCase):
         reply = letter_reply()
         reply['contact_name'] = 'Morgan Alder'
         result = self.run_with(letter=reply)
-        self.assertEqual(result.letter['recipient_lines'], ['Wren Museum', 'Loam Bay'])
+        self.assertEqual(result.letter['recipient_lines'], [])
         self.assertEqual(result.letter['sender']['name'], 'Dara von Finch')
         self.assertEqual(result.letter['signature'], 'Dara von Finch')
         self.assertEqual(result.letter['salutation']['text'], 'Dear Morgan Alder,')
@@ -919,20 +920,18 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(entry2['locked']['company'], 'Applied Craft Fellowship')
         self.assertEqual(entry2['locked']['title'], 'Internship')
 
-    def test_letter_keeps_city_with_region_and_omits_remote_only_location(self):
+    def test_letter_omits_company_and_city_addressee_but_keeps_sender_and_date(self):
         base = CvDocument.model_validate(self.inp.base_cv)
-        for location, expected in [
-            ('Loam Bay, CA-US, United States', ['Wren Museum', 'Loam Bay']),
-            ('Loam Bay (Hybrid Remote)', ['Wren Museum', 'Loam Bay']),
-            ('Fully Remote (Canada)', ['Wren Museum']),
-            ('Remote, Loam Bay', ['Wren Museum']),
-            ('Company address', ['Wren Museum']),
-            ('Company address, Bayern', ['Wren Museum']),
-        ]:
+        for location in ('Loam Bay, CA-US, United States', 'Fully Remote (Canada)', ''):
             with self.subTest(location=location):
                 self.inp.job['location'] = location
                 letter = pipeline._letter_draft(letter_reply(), self.inp, base)
-                self.assertEqual(letter.recipient_lines, expected)
+                self.assertEqual(letter.recipient_lines, [])
+                self.assertTrue(letter.sender.name)
+                self.assertEqual(letter.place_date, 'Port Alder, 12 March 2026')
+                lines = letter_text(letter).splitlines()
+                self.assertNotIn('Wren Museum', lines)
+                self.assertNotIn('Loam Bay', lines)
 
     def test_letter_validates_full_name_and_localizes_team_greeting(self):
         self.inp.job['description'] = 'Recruiting: Morgan. Collaborate with designer Avery Frost.'

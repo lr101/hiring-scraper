@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import and_, case, func, or_, select, text
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from hiring_scraper.app import matching_budget, search_snapshots
 from hiring_scraper.app.application_deduplication import index_vacancy_identities
@@ -19,13 +19,42 @@ from hiring_scraper.app.job_search import (
     profile_match_index_stale,
 )
 from hiring_scraper.app.models import (
-    ApplicationMomentumEvent, Job, JobAnalysisQueue, JobApplication, JobFeed, JobVacancyGroup,
+    ApplicationMomentumEvent, Company, Job, JobAnalysisQueue, JobApplication, JobFeed, JobVacancyGroup,
     UserProfile, hold_profiles, utcnow,
 )
 from hiring_scraper.app.profiles import require_profile
 
 router = APIRouter()
 APPLICATION_WEEKLY_GOAL = max(1, int(os.getenv("APPLICATION_WEEKLY_GOAL", "10")))
+JOURNEY_SEARCH_MAX_LENGTH = 200
+JOURNEY_SEARCH_MAX_TERMS = 8
+JOURNEY_SEARCH_BATCH = 1000
+
+
+def journey_search_job_ids(session: Session, job_ids: set[int], search: str) -> set[int]:
+    """Jobs whose title, employer, location or department contain every search word."""
+    terms = list(dict.fromkeys(search.lower().split()))[:JOURNEY_SEARCH_MAX_TERMS]
+    if not terms:
+        return set(job_ids)
+    employer, source = aliased(Company), aliased(Company)
+    metadata = Job.raw_metadata
+    haystack = func.concat_ws(
+        ' ', Job.title, Job.location_text, Job.department, employer.name, source.name,
+        metadata['company_name'].as_string(), metadata['hiring_organization']['name'].as_string(),
+    )
+    haystack = func.lower(haystack)
+    matches = [haystack.contains(term, autoescape=True) for term in terms]
+    ordered = sorted(job_ids)
+    found: set[int] = set()
+    for start in range(0, len(ordered), JOURNEY_SEARCH_BATCH):
+        found.update(session.scalars(
+            select(Job.id)
+            .outerjoin(employer, employer.id == Job.employer_company_id)
+            .outerjoin(JobFeed, JobFeed.id == Job.feed_id)
+            .outerjoin(source, source.id == JobFeed.company_id)
+            .where(Job.id.in_(ordered[start:start + JOURNEY_SEARCH_BATCH]), *matches)
+        ))
+    return found
 
 
 def _application_momentum_json(session: Session) -> dict[str, int]:
@@ -323,6 +352,7 @@ def get_analysis_progress(profile_ids: str = Query(..., max_length=1200),
 @router.get('/api/v1/applications')
 def list_applications(profile_ids: str = Query(..., max_length=1200),
                       statuses: str | None = Query(None, max_length=160),
+                      q: Annotated[str | None, Query(max_length=JOURNEY_SEARCH_MAX_LENGTH)] = None,
                       sort: Literal['match', 'posted', 'discovered'] = 'match',
                       offset: Annotated[int, Query(ge=0)] = 0,
                       limit: Annotated[int, Query(ge=1, le=100)] = 40,
@@ -345,6 +375,10 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
                         or session.scalar(select(MatchDirtyJob.job_id).limit(1)) is not None)
 
     canonical_states = canonical_application_states(session, selected_ids)
+    search = ' '.join((q or '').split())
+    if search:
+        found = journey_search_job_ids(session, {row.job_id for row in canonical_states}, search)
+        canonical_states = [row for row in canonical_states if row.job_id in found]
     counts = dict.fromkeys(APPLICATION_STATUSES, 0)
     for application in canonical_states:
         counts[application.status] += 1
@@ -429,5 +463,5 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
         stale_documents['hand_edited_count'] += part['hand_edited_count']
     return {'profile_ids': selected_ids, 'items': items, 'counts': counts,
             'total': total,
-            'offset': offset, 'limit': limit, 'sort': sort, 'matching_pending': matching_pending,
+            'offset': offset, 'limit': limit, 'sort': sort, 'q': search, 'matching_pending': matching_pending,
             'analysis_backlog': analysis_backlog, 'stale_documents': stale_documents}

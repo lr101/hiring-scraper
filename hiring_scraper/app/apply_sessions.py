@@ -75,13 +75,14 @@ def _cv_text(body: dict) -> str:
     return cv_text(document).strip()
 
 
-def _documents(session: Session, profile_id: int, job_id: int, name: str):
+def _documents(session: Session, profile, job: Job):
     from sqlalchemy import select
     from hiring_scraper.app.application_documents_v2 import get_render, latest, render_key
     from hiring_scraper.app.application_pdf import export_verified
-    from hiring_scraper.app.auto_apply import attachment_filename
+    from hiring_scraper.app.document_filenames import job_document_filename
     from hiring_scraper.app.models import ProfileAttachment
     from hiring_scraper.app.profiles import ATTACHMENT_CATEGORY_NAMES
+    profile_id, job_id = profile.id, job.id
     files, labels, letter, language, letter_body = {}, {}, '', None, None
     keys = {'cv': 'cv', 'letter': 'cover_letter'}
     for kind in ('cv', 'letter'):
@@ -96,7 +97,7 @@ def _documents(session: Session, profile_id: int, job_id: int, name: str):
                             render_key(session, profile_id, kind, row.body))
         if render is not None and export_verified(render.checks):
             doc_lang = row.language or language or 'en'
-            files[keys[kind]] = (attachment_filename(kind, doc_lang, name), bytes(render.pdf))
+            files[keys[kind]] = (job_document_filename(kind, doc_lang, profile, job), bytes(render.pdf))
     attachments = session.scalars(
         select(ProfileAttachment)
         .where(ProfileAttachment.profile_id == profile_id, ProfileAttachment.include_by_default.is_(True))
@@ -186,7 +187,7 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
         raise HTTPException(422, 'This job has no public application link.')
     details = (profile.preferences or {}).get('application_details') or {}
     name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
-    files, letter, language, document_labels, letter_body = _documents(session, profile_id, job.id, name)
+    files, letter, language, document_labels, letter_body = _documents(session, profile, job)
     cv_summary = _tailored_cv_text(session, profile_id, job.id)
     context = _context(profile, job, letter, cv_text=cv_summary, language=language)
     email_defaults = _email_defaults(job, language, letter_body, name)
@@ -246,7 +247,7 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
                 profile = require_profile(profile_id, session)
                 details = (profile.preferences or {}).get('application_details') or {}
                 name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
-                files, _letter, language, document_labels, letter_body = _documents(session, profile_id, job.id, name)
+                files, _letter, language, document_labels, letter_body = _documents(session, profile, job)
                 documents = _ordered_document_keys(files)
                 filenames = {key: value[0] for key, value in files.items()}
                 email_defaults = _email_defaults(job, language, letter_body, name)
@@ -300,9 +301,7 @@ def send_direct_email(profile_id: int, request: DirectEmailRequest, session: Ses
     job = auto_apply._load_job(session, request.job_id)
     if job is None:
         raise HTTPException(404, 'Job not found')
-    details = (profile.preferences or {}).get('application_details') or {}
-    name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
-    files, _letter, _language, _labels, _letter_body = _documents(session, profile_id, job.id, name)
+    files, _letter, _language, _labels, _letter_body = _documents(session, profile, job)
     if request.attachments is None:
         selected_keys = _ordered_document_keys(files)
     else:

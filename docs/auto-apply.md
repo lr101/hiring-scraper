@@ -178,6 +178,11 @@ job. Digests run while auto-apply is enabled and SMTP is configured; live mode i
 The recipient must equal `RADIUS_APPLY_FROM`, an address in `RADIUS_APPLY_ADDRESS_ALIASES`, or your
 profile email; otherwise digests stay off (log code `notify_to_not_owned`).
 
+Each digest is one table (status, role, company, score, note) followed by a short "Last 24
+hours" table. Every role links to its job page in Radius (`RADIUS_PUBLIC_URL/jobs/<id>`), not to
+the employer's site, so its data and Journey status stay one click away. Without a public
+`RADIUS_PUBLIC_URL` the roles are listed without links.
+
 ## Google Sheet of manual applications
 
 Paste an "anyone with the link can view" Google Sheets link. The worker imports it every
@@ -206,6 +211,7 @@ last attempt, or is older than max(2 × interval, 6 h).
 | `RADIUS_APPLY_SAVE_SENT` | Optional (`1`/`0`): copy sent application emails to the IMAP Sent folder (auto-enabled for GMX SMTP and non-auto-saving IMAP servers). |
 | `RADIUS_APPLY_IMAP_SENT_FOLDER` | Optional explicit Sent folder name (e.g. `Gesendet` or `Sent`); auto-detected via IMAP `\Sent` when unset. |
 | `RADIUS_AUTO_APPLY_NOTIFY_TO` | Batched job-update digest recipient (one of your own addresses). |
+| `RADIUS_PUBLIC_URL` | Public base URL of this Radius instance for digest links (Compose default `https://jobs.lr-projects.de`). |
 | `AUTO_APPLY_POLL_SECONDS`, `AUTO_APPLY_SEND_PAUSE_SECONDS` | Worker pacing (10 s, 30 s). |
 
 Radius has no built-in login. Set `APP_BIND=127.0.0.1` unless an authenticating proxy protects the service. Store credentials outside the repository.

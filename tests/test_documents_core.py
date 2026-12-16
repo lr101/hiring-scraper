@@ -282,9 +282,11 @@ class TextProjectionTests(unittest.TestCase):
         self.assertLess(rendered.index('EXPERIENCE'), rendered.index('EDUCATION'))
         self.assertLess(rendered.index('EDUCATION'), rendered.index('TOOLS'))
 
-    def test_letter_text_skips_hidden_paragraphs(self):
+    def test_letter_text_skips_hidden_paragraphs_and_legacy_addressee(self):
         rendered = letter_text(_sample_letter())
-        self.assertIn('HarborTech AG', rendered)
+        self.assertNotIn('HarborTech AG', rendered)
+        self.assertNotIn('Hiring Team\nHamburg', rendered)
+        self.assertIn('Bremen, 2026-05-01', rendered)
         self.assertIn('Application for Operations Analyst', rendered)
         self.assertIn('At Nordwind Logistics I reduced lead times by 35%.', rendered)
         self.assertNotIn('Hidden draft paragraph', rendered)

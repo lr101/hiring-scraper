@@ -11,7 +11,7 @@ class ApiRouteTests(unittest.TestCase):
     def test_journey_list_takes_its_own_query_parameters(self):
         operation = self.paths['/api/v1/applications']['get']
         names = {param['name'] for param in operation.get('parameters', [])}
-        self.assertEqual(names, {'profile_ids', 'statuses', 'sort', 'offset', 'limit'})
+        self.assertEqual(names, {'profile_ids', 'statuses', 'q', 'sort', 'offset', 'limit'})
 
     def test_no_route_takes_a_session_from_the_request(self):
         for path, operations in self.paths.items():

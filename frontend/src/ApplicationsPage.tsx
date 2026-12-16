@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import SiteHeader from './SiteHeader'
 import JobFeedCard from './JobFeedCard'
 import JourneyConnections from './JourneyConnections'
-import { applicationStatuses, fetchApplicationResults, saveApplication, trackJobInteraction } from './applications'
+import { JOURNEY_SEARCH_MAX_LENGTH as SEARCH_MAX_LENGTH, applicationStatuses, fetchApplicationResults, normalizeJourneySearch, saveApplication, trackJobInteraction } from './applications'
 import type { Application, ApplicationStatus, ApplicationSwipeAction } from './applications'
 import { getApplicationMomentum } from './applicationMomentum'
 import type { ApplicationMomentum } from './applicationMomentum'
@@ -56,11 +56,13 @@ type ApplicationResultsPage = { jobs: ProfiledJob[]; total: number; counts: Reco
 
 const MAX_CACHED_RESULT_PAGES = 32
 
-function applicationResultsKey(profileKey: string, statuses: ApplicationStatus[], sort: SortMode, offset: number) {
+const SEARCH_DELAY_MS = 300
+
+function applicationResultsKey(profileKey: string, statuses: ApplicationStatus[], sort: SortMode, offset: number, search: string) {
   const normalizedStatuses = applicationStatuses
     .filter(item => statuses.includes(item.value))
     .map(item => item.value)
-  return JSON.stringify([profileKey, normalizedStatuses, sort, offset])
+  return JSON.stringify([profileKey, normalizedStatuses, sort, offset, search])
 }
 
 function cacheApplicationResults(cache: Map<string, ApplicationResultsPage>, key: string, page: ApplicationResultsPage) {
@@ -78,6 +80,7 @@ async function requestApplicationPage(
   statuses: ApplicationStatus[],
   sort: SortMode,
   offset: number,
+  search: string,
 ): Promise<ApplicationResultsPage> {
   const query = new URLSearchParams({
     profile_ids: profileKey,
@@ -86,6 +89,7 @@ async function requestApplicationPage(
     offset: String(offset),
     limit: String(PAGE_SIZE),
   })
+  if (search) query.set('q', search)
   const response = await fetchApplicationResults(API, query)
   const data = await response.json() as JobsPage & { detail?: unknown }
   if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Could not load matching jobs.')
@@ -132,6 +136,8 @@ export default function ApplicationsPage() {
   const [statuses, setStatuses] = useState<ApplicationStatus[]>(() => readStatusSelection(params))
   const [sortBy, setSortBy] = useState<SortMode>(() =>
     sortModes.find(item => item.value === params.get('sort'))?.value ?? 'match')
+  const [searchInput, setSearchInput] = useState(() => (params.get('q') ?? '').slice(0, SEARCH_MAX_LENGTH))
+  const [search, setSearch] = useState(() => normalizeJourneySearch(params.get('q') ?? ''))
   const [jobs, setJobs] = useState<ProfiledJob[]>([])
   const jobsRef = useRef(jobs)
   const statusesRef = useRef(statuses)
@@ -178,7 +184,7 @@ export default function ApplicationsPage() {
   const focusProfileId = activeProfileIds[0] ?? profiles[0]?.id
   const allProfilesActive = profiles.length > 0 && activeProfileIds.length === profiles.length
   const hasSavingJob = savingKeys.size > 0
-  const queryKey = applicationResultsKey(activeProfileKey, statuses, sortBy, offset)
+  const queryKey = applicationResultsKey(activeProfileKey, statuses, sortBy, offset, search)
   const cachedPage = pageCacheRef.current.get(queryKey)
   const currentPage = cachedPage ?? (resultQueryKey === queryKey
     ? { jobs, counts, total: totalVisible, matchingPending }
@@ -244,8 +250,8 @@ export default function ApplicationsPage() {
     setPageIndex(0)
   }
 
-  function activateCachedPage(profileKey: string, selectedStatuses: ApplicationStatus[], sort: SortMode, selectedOffset: number) {
-    const cached = pageCacheRef.current.get(applicationResultsKey(profileKey, selectedStatuses, sort, selectedOffset))
+  function activateCachedPage(profileKey: string, selectedStatuses: ApplicationStatus[], sort: SortMode, selectedOffset: number, selectedSearch = search) {
+    const cached = pageCacheRef.current.get(applicationResultsKey(profileKey, selectedStatuses, sort, selectedOffset, selectedSearch))
     if (!cached) {
       jobsRef.current = []
       setJobs([])
@@ -259,13 +265,13 @@ export default function ApplicationsPage() {
     setCounts(cached.counts)
     setCountsProfileKey(profileKey)
     setTotalVisible(cached.total)
-    setResultQueryKey(applicationResultsKey(profileKey, selectedStatuses, sort, selectedOffset))
+    setResultQueryKey(applicationResultsKey(profileKey, selectedStatuses, sort, selectedOffset, selectedSearch))
     setLoading(false)
     setError('')
   }
 
-  function loadApplicationPage(profileKey: string, selectedStatuses: ApplicationStatus[], sort: SortMode, selectedOffset: number) {
-    const key = applicationResultsKey(profileKey, selectedStatuses, sort, selectedOffset)
+  function loadApplicationPage(profileKey: string, selectedStatuses: ApplicationStatus[], sort: SortMode, selectedOffset: number, selectedSearch: string) {
+    const key = applicationResultsKey(profileKey, selectedStatuses, sort, selectedOffset, selectedSearch)
     const cached = pageCacheRef.current.get(key)
     if (cached) return Promise.resolve(cached)
     const pending = pageRequestsRef.current.get(key)
@@ -277,7 +283,7 @@ export default function ApplicationsPage() {
       const cachedAfterQueue = pageCacheRef.current.get(key)
       if (cachedAfterQueue) return cachedAfterQueue
 
-      return requestApplicationPage(profileKey, selectedStatuses, sort, selectedOffset)
+      return requestApplicationPage(profileKey, selectedStatuses, sort, selectedOffset, selectedSearch)
     }).then(page => {
       if (generation === cacheGenerationRef.current) {
         if (page.matchingPending || (page.analysisBacklog ?? 0) > 0 || (page.staleDocuments?.in_progress_count ?? 0) > 0) {
@@ -353,7 +359,7 @@ export default function ApplicationsPage() {
     const controller = new AbortController()
     setLoading(true)
     setError('')
-    loadApplicationPage(activeProfileKey, statuses, sortBy, offset).then(resultPage => {
+    loadApplicationPage(activeProfileKey, statuses, sortBy, offset, search).then(resultPage => {
       if (controller.signal.aborted) return
       jobsRef.current = resultPage.jobs
       setJobs(resultPage.jobs)
@@ -375,7 +381,7 @@ export default function ApplicationsPage() {
     }).finally(() => { if (!controller.signal.aborted) setLoading(false) })
 
     return () => controller.abort()
-  }, [profilesReady, activeProfileKey, activeProfileIds.length, reloadKey, profiles, statuses, sortBy, offset, queryKey])
+  }, [profilesReady, activeProfileKey, activeProfileIds.length, reloadKey, profiles, statuses, sortBy, offset, search, queryKey])
 
   useEffect(() => {
     if (!refreshingMatches || loading || error || hasSavingJob) return
@@ -456,8 +462,21 @@ export default function ApplicationsPage() {
     url.searchParams.set('statuses', statuses.length ? statuses.join(',') : 'all')
     if (sortBy === 'match') url.searchParams.delete('sort')
     else url.searchParams.set('sort', sortBy)
+    if (search) url.searchParams.set('q', search)
+    else url.searchParams.delete('q')
     window.history.replaceState({}, '', url)
-  }, [profilesReady, activeProfileKey, statuses, sortBy])
+  }, [profilesReady, activeProfileKey, statuses, sortBy, search])
+
+  useEffect(() => {
+    const next = normalizeJourneySearch(searchInput)
+    if (next === search) return
+    const timer = window.setTimeout(() => {
+      setSearch(next)
+      resetPagination()
+      activateCachedPage(activeProfileKey, statuses, sortBy, 0, next)
+    }, SEARCH_DELAY_MS)
+    return () => window.clearTimeout(timer)
+  }, [searchInput, search, activeProfileKey, statuses, sortBy])
 
   function filter(value: ApplicationStatus | '') {
     const nextStatuses = value ? [value] : []
@@ -496,8 +515,12 @@ export default function ApplicationsPage() {
     const statusChanged = previousStatus !== application.status
 
     for (const [cacheKey, cachedPage] of pageCacheRef.current) {
-      const [profileKey, selectedStatuses] = JSON.parse(cacheKey) as [string, ApplicationStatus[], SortMode, number]
+      const [profileKey, selectedStatuses, , , cachedSearch] = JSON.parse(cacheKey) as [string, ApplicationStatus[], SortMode, number, string]
       if (!profileKey.split(',').includes(String(job.profileId))) continue
+      if (cachedSearch) {
+        pageCacheRef.current.delete(cacheKey)
+        continue
+      }
 
       const previouslySelected = !selectedStatuses.length || selectedStatuses.includes(previousStatus)
       const nowSelected = !selectedStatuses.length || selectedStatuses.includes(application.status)
@@ -948,7 +971,14 @@ export default function ApplicationsPage() {
       {profilesReady && profiles.length > 0 && <section id="journey-roles" className="journey-results" aria-labelledby="journey-results-heading">
         <div className="journey-results-heading">
           <div><h2 id="journey-results-heading">{resultStageHeading}</h2></div>
-          <div className="journey-results-tools"><span className="journey-result-count"><strong>{currentPage ? visibleTotal : countsReady ? visibleTotal : '—'}</strong> {visibleTotal === 1 ? 'role' : 'roles'}</span>
+          <div className="journey-results-tools">
+            <label className="journey-search">
+              <span className="visually-hidden">Search your Journey</span>
+              <input type="search" placeholder="Search role, company or place" value={searchInput}
+                maxLength={SEARCH_MAX_LENGTH} aria-label="Search your Journey"
+                onChange={event => setSearchInput(event.target.value)} />
+            </label>
+            <span className="journey-result-count"><strong>{currentPage ? visibleTotal : countsReady ? visibleTotal : '—'}</strong> {visibleTotal === 1 ? 'role' : 'roles'}</span>
             <label className="explore-sort-select">
               <span className="visually-hidden">Sort roles</span>
               <select aria-label="Sort roles" disabled={hasSavingJob} value={sortBy}
@@ -974,7 +1004,7 @@ export default function ApplicationsPage() {
                     pendingStatus={pendingStatuses[key]} onAction={onCardAction} onOpenOriginal={onOriginalPost} />
                 })}
               </div> : <div className="journey-empty"><span className="journey-empty-icon" aria-hidden="true">✦</span>
-                <h3>{refreshingMatches ? 'Checking for matching roles' : statuses.length ? 'Nothing here yet' : 'Your next role is out there'}</h3>
+                <h3>{search ? `No roles match “${search}”` : refreshingMatches ? 'Checking for matching roles' : statuses.length ? 'Nothing here yet' : 'Your next role is out there'}</h3>
                 <a className="journey-empty-link" href="/discover?view=jobs">Find a role <span aria-hidden="true">→</span></a>
               </div>}
         {currentPage && totalPages > 1 && <div className="journey-results-footer">

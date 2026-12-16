@@ -73,8 +73,8 @@ def main() -> int:
     url = f'http://127.0.0.1:{server.server_port}/posting.html'
     session = apply_session.create(
         profile_id=0, job_id=0, url=url, title='Product Owner (m/w/d)', context={**APPLICANT, 'locale': 'de-DE'},
-        files={'cv': ('Lebenslauf - Mara Feldmann.pdf', _pdf('cv')),
-               'cover_letter': ('Anschreiben - Mara Feldmann.pdf', _pdf('letter'))})
+        files={'cv': ('Lebenslauf_Nordlicht_Logistik_Mara.pdf', _pdf('cv')),
+               'cover_letter': ('Anschreiben_Nordlicht_Logistik_Mara.pdf', _pdf('letter'))})
     session.viewers = 1
     started, after, shot, last_frame = time.monotonic(), 0, 0, 0
     if args.screens:

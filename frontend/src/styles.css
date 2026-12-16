@@ -1094,6 +1094,8 @@ html[data-theme="dark"] .primary-nav a:hover, html[data-theme="dark"] .primary-n
 .journey-results-heading .quest-kicker { margin-bottom: 5px; }
 .journey-results-tools { display: flex; align-items: center; gap: 17px; }
 .journey-result-count { color: #778289; font-size: 11px; white-space: nowrap; }
+.journey-search input { width: 230px; max-width: 100%; height: 34px; padding: 0 14px; border: 1px solid #dfe5dc; border-radius: 999px; background: #fff; color: #36474d; font: inherit; font-size: 12.5px; }
+.journey-search input:focus-visible { border-color: #8fae86; outline: 2px solid rgb(86 134 78 / 22%); outline-offset: 1px; }
 .journey-result-count strong { color: #36474d; font-size: 20px; font-variant-numeric: tabular-nums; letter-spacing: -.5px; }
 .journey-results .application-job-list { gap: 11px; padding: 16px; }
 .journey-results .application-job-card { padding: 18px; border-radius: 16px; box-shadow: 0 3px 10px rgb(31 46 35 / 4%); }
@@ -1151,7 +1153,9 @@ html[data-theme="dark"] .primary-nav a:hover, html[data-theme="dark"] .primary-n
   .journey-results { margin-top: 16px; border-radius: 18px; }
   .journey-results-heading { align-items: flex-start; flex-direction: column; gap: 12px; padding: 17px 16px 14px; }
   .journey-results-heading h2 { font-size: 20px; }
-  .journey-results-tools { width: 100%; justify-content: space-between; }
+  .journey-results-tools { width: 100%; flex-wrap: wrap; justify-content: space-between; gap: 10px; }
+  .journey-search { flex: 1 1 100%; }
+  .journey-search input { width: 100%; height: 44px; font-size: 16px; }
   .journey-results .application-job-list { gap: 9px; padding: 10px; }
   .journey-results .application-job-card { gap: 12px; padding: 14px; border-radius: 14px; }
   .journey-results .application-job-card-header { flex-direction: column-reverse; align-items: stretch; gap: 8px; }
