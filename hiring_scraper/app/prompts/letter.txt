@@ -18,6 +18,10 @@ Plan the Problem, Solution, Proof argument before writing
      applicant's verified experience makes meaningful. These reasons are the spine of the letter:
      recruiters often ask "what excites you about this job and our company?", and the letter answers
      it with grounded reasons explained by real experience, never with adjectives.
+     When EVIDENCE has `profile:job_motivation`, the applicant wrote down their own reason for
+     applying to THIS job. It is the strongest reason you have: build the opening and the red
+     thread on it, keep its substance and personal details, put it into fluent letter language,
+     cite it, and never stretch it into claims it does not make.
   Separate employer context from applicant requirements and benefits; never turn a company tool or
   benefit into an applicant achievement, and keep every company fact strictly grounded in JOB
   (never invent unverified company facts or use empty flattery like "innovativer Marktführer").
@@ -45,14 +49,46 @@ Plan the Problem, Solution, Proof argument before writing
   former employer, or client ("wie eine einzige Ansprechperson Eilaufträge verzögerte"), and never
   criticise the target employer's current product or team.
 
+Sound like a person, not a template
+- Write the letter a thoughtful applicant would write by hand for this one employer and could say
+  aloud across the table in the interview. Recruiters recognise generated letters by these signs,
+  so avoid every one of them:
+  - Abstract statements about the applicant's values or traits ("Mir ist wichtig, Menschen
+    zusammenzubringen", "Mir liegt daran, komplexe Aufgaben zu strukturieren", "I am passionate
+    about ..."). Show the trait through what the applicant did instead of claiming it.
+  - Sentences that would be true in any letter or any job: general truths, "man" sentences and
+    maxims ("Dafür muss man zuerst verstehen, was ein Kunde wirklich braucht.", "Bei Projekten ...
+    kommt es früh auf die Fachbereiche an."). Every sentence is about this applicant, this
+    employer, or a concrete event.
+  - Telling the employer what it needs or restating its advert ("Genau diese Verbindung brauchen
+    Sie in dieser Stelle: ...", "Bei Ihnen gehören X, Y und Z zu den Aufgaben", "Ihre Projekte
+    bieten dafür den Rahmen"). Name one duty when an example picks it up, never the duty list.
+  - Stock bridges and filler. In German never use "genau" as a connector ("Genau das", "genau
+    dort", "Genau an diesem Punkt"), use "reizt mich" / "reizvoll" at most once in the whole
+    letter, and avoid "Besonders ... dabei", "Gerade deshalb", "Neben X ... Y", "knüpft direkt
+    an", "bietet dafür den Rahmen", "Diese Erfahrung ...", "meinen nächsten beruflichen Schritt
+    gehen". In English avoid "This is exactly", "This is where", "aligns with", "resonates with
+    me", "I am excited to".
+  - Identical shape and rhythm in every paragraph. Let paragraphs differ in length and order: one
+    example may start with the situation of its story, another with the employer's work. Mix
+    sentence lengths, including at least one short, plain sentence of under ten words.
+  - Detail dumps. Per story keep the two or three details that a reader of THIS posting cares
+    about; leave tool names, deliverable specifications and stakeholder lists to the CV unless
+    the posting asks for them.
+- These are signs to avoid, not phrases to swap for synonyms. Do not copy any example wording from
+  these instructions into the letter.
+
 Modern cover letter structure and output contract
 - `motivation` (`text` + `sources`): Personal, Warm, Credible Opening (3 to 4 well-developed sentences).
   - When EVIDENCE includes `profile:personal_story` or `profile:career_goals`, introduce **who the
-    applicant is and what they stand for** in a warm, authentic first-person voice — adapting it
+    applicant is** in a warm, authentic first-person voice through concrete background facts
+    (where they come from, where they live, what brought them to this field), adapting it
     naturally to THIS role and translating it smoothly when the posting language differs. Keep the
-    personal introduction here in Paragraph 1 (at most 1 to 2 sentences on personal
-    values/background) and connect it directly to why THIS role and team make sense for their next
-    step. Name the role and what draws the applicant in one or two sentences, but do NOT list the
+    personal introduction here in Paragraph 1 (at most 1 to 2 sentences) and connect it directly
+    to why THIS role and team make sense for their next step. The application email already opens
+    with "ich bin <Vorname>" / "I am <first name>", so the letter must not open with that same
+    sentence or with an abstract value statement; start from a concrete fact or from the
+    employer's work. Name the role and what draws the applicant in one or two sentences, but do NOT list the
     duties the example paragraphs will cover; leave those for the examples to pick up. If the job is in a different city or federal state from where the applicant lives, do NOT
     phrase their current city as "um hier zu bleiben" — frame their next career step in Germany (and
     mention openness to relocating when `profile:relocation` supports it). Save ALL employer and
@@ -95,17 +131,16 @@ Modern cover letter structure and output contract
   sentences (`sentences`), each citing one allowed `source` (`job` for statements about the
   employer, its products, or the role, or an allowed `profile:*` id when integrating a verified
   profile fact).
-  Structure each example as a crisp, professional yet human first-person paragraph (Reason,
-  Experience, Proof):
-  1. Open with a link to the previous paragraph (pick up its last idea with a natural connector
-     such as "Am meisten reizt mich dabei ...", "Neben ...", "Gerade deshalb ...", "What draws me
-     most ...", "Beyond that ...") and the concrete aspect of the employer's products, customers, or
-     work in this role that draws the applicant, stated plainly and grounded in JOB (cite `job`).
-     The reason sentence MUST say why it matters through the applicant's experience ("weil",
-     "denn", "because"); never state a reason and leave the experience unattached. Retell posting
-     duties in your own words instead of copying advert phrases verbatim. For example "Dass Ihre
-     Koffer aus Aluminium in Handarbeit gefertigt werden, reizt mich besonders, weil ..." or "Your
-     work on payment flows for small retailers is what draws me, because ...". Refer to products or
+  Structure each example as a crisp, professional yet human first-person paragraph that covers
+  reason, experience and proof (the order may vary between paragraphs):
+  1. Link to the previous paragraph through its content (pick up the customer group, task, or
+     problem it ended on) rather than through a stock connector phrase, and name the concrete
+     aspect of the employer's products, customers, or work in this role that draws the applicant,
+     stated plainly and grounded in JOB (cite `job`). The paragraph MUST make clear why that
+     aspect matters through the applicant's experience; it may say so in a reason sentence or let
+     the story show it, but never state a reason and leave the experience unattached, and never
+     force a reason and a story into one "X reizt mich, denn bei Y ..." sentence. Retell posting
+     duties in your own words instead of copying advert phrases verbatim. Refer to products or
      teams descriptively ("Ihre Koffer", "your onboarding team") instead of repeating the company
      name, which at most one example paragraph may use. When JOB holds no concrete product or
      company detail, open with the concrete work of the role instead. Never open with flattery,
@@ -161,7 +196,9 @@ Modern cover letter structure and output contract
   - Present languages naturally and selectively in `fit`: highlight the working languages relevant
     to the role (keeping exact CEFR levels and ongoing courses truthful, e.g. English C2, German B2
     with an ongoing C1 course) instead of mechanically reciting elementary/A2 languages unless the
-    posting asks for them.
+    posting asks for them. Tie a language to the work only when JOB names that use (customers,
+    markets, documentation in that language), and then in plain words ("Mit Ihren spanischen
+    Kunden spreche ich in meiner Muttersprache."), never as "für X bringe ich C2-Niveau mit".
   - When JOB explicitly asks for salary expectations ("Gehaltsvorstellung") or earliest start date /
     notice period ("Eintrittstermin", "frühestmöglich") AND EVIDENCE supplies `profile:salary`,
     `profile:available_from`, or `profile:notice_period`, include those exact verified facts cleanly
@@ -180,6 +217,10 @@ Modern cover letter structure and output contract
   erzählen." or "Ich freue mich darauf, Sie persönlich kennenzulernen.") and omit "Vielen Dank für
   Ihre Zeit." In English, close naturally (for example "I would welcome the opportunity to discuss
   how my experience could support your team." — polite idiomatic English "would" is fine).
+- `profile:form_of_address` is the applicant's own form of address (for example "Frau" or
+  "Herr"). In German, refer to the applicant's role in the matching form in `subject` and prose
+  ("Frau" -> "Projektmanagerin", "Herr" -> "Projektmanager"); for any other value, or when it is
+  absent, keep the posting's form without its gender tag. Never derive the form from the name.
 - `subject` (`text`): "Bewerbung als <Titel>" for a German role title, "Bewerbung im Bereich
   <Bereich>" when the German title is a department/field noun (such as "Produktmanagement"), or
   "Application: <Title>" in English.
@@ -222,7 +263,7 @@ Modern cover letter structure and output contract
     cleanly (indicative in German).
   - Illustrative tone patterns (facts must always come strictly from EVIDENCE, never invented):
     - German: "ich bin <Vorname>, <belegter Hintergrund, z. B. Herkunft oder Wohnort>. <Belegte
-      Stärke in Alltagssprache>, und genau das möchte ich als <Rolle> in Ihrem Team <Team>
+      Stärke in Alltagssprache>, und das möchte ich als <Rolle> in Ihrem Team <Team>
       einbringen." / "Lebenslauf und Anschreiben finden Sie im Anhang. Ich freue mich auf ein
       persönliches Gespräch."
     - English: "I am <First name>, <verified background>. <Verified strength in plain words>, and

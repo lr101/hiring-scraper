@@ -226,8 +226,15 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
     if exp_years:
         evidence['profile:experience_years'] = exp_years
 
+    job_motivation = str(prof.get('job_motivation') or '').strip()
+    if job_motivation:
+        evidence['profile:job_motivation'] = job_motivation
+
     app_details = prof.get('application_details')
     if isinstance(app_details, Mapping):
+        form_of_address = str(app_details.get('salutation') or '').strip()
+        if form_of_address:
+            evidence['profile:form_of_address'] = form_of_address
         additional_info = str(app_details.get('additional_information') or '').strip()
         if additional_info:
             evidence['profile:additional_information'] = additional_info

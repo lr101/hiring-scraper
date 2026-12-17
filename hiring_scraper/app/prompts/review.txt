@@ -86,6 +86,14 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     closing bridges) and prefer natural phrasing the applicant could comfortably say aloud in an
     interview. Treat these as contextual editorial signals, not mechanical bans on legitimate
     technical vocabulary.
+  - Template-letter audit (`style`): patch abstract value or trait statements about the applicant
+    ("Mir ist wichtig, Menschen zusammenzubringen"), general truths or "man" sentences that would
+    fit any letter, sentences that tell the employer what it needs or restate the advert's duty
+    list, German "genau" used as a connector ("Genau das", "genau dort"), "reizt mich" used more
+    than once, a letter that opens with the email's "ich bin <Vorname>" sentence, and example
+    paragraphs that all share the same reason, story, result shape. Patch detail dumps (tool
+    names, deliverable specifications, stakeholder lists the posting does not ask for) into the
+    two or three details that matter for this job.
   - Patch repetitive passive-modal openers in example paragraphs ("Bei X mussten … gebündelt /
     geklärt / abgestimmt werden") and tautological outcome sentences ("Ich bündelte X. Dadurch
     lagen X gebündelt vor.") into direct, active first-person prose. Check that each example

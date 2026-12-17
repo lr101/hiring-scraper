@@ -37,6 +37,30 @@ jargon. Company names that the posting or CV sets in capitals ("HONEYWELL",
 "DIGITAL CONNECT") appear in normal capitalization in the letter and email.
 Short capitalized names such as "BASF" are kept because they are usually acronyms.
 
+Letters avoid the signs recruiters read as generated text: value statements about the
+applicant without proof, general truths that fit any letter, restating the advert's
+duties back to the employer, stock bridges such as German "genau" or a repeated "reizt
+mich", every paragraph in the same shape, and tool or deliverable details the posting
+does not ask for. The letter does not repeat the email's "ich bin <Vorname>" opening.
+
+**Why this job?** is an optional note of up to 600 characters on the preparation page,
+saved per profile and job when the field loses focus or before preparing. The letter and
+email treat it as the applicant's own strongest reason for that job and build the opening
+on it; the CV never sees it. Changing the note marks earlier documents for that job as
+stale. Without it, letters can only draw reasons from the posting, company research and
+the profile, which tends to produce generic motivation.
+
+**Suggest reasons from my profile** asks the AI provider for up to three reasons that link
+a specific profile or CV fact to something specific in the posting or company research.
+Each suggestion must cite at least one profile or CV fact; a reason that only praises the
+employer is dropped. Suggestions are never saved or used on their own: choosing one copies
+it into the field for editing, and it is saved like a note you typed.
+
+The profile's **Salutation / Anrede** is the applicant's own form of address. With "Frau"
+or "Herr", German letters refer to the applicant's role in the matching form. The subject
+line keeps the posting title unless the generated subject only adds a person suffix such
+as "-in" ("IT-Projektmanagerin"). Radius never derives this form from the name.
+
 ### Posting keywords
 
 Radius compares the posting's requirements and duties with skills, tools and phrases

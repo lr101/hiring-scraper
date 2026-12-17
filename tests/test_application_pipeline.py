@@ -219,6 +219,30 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(resumed.telemetry['cv_keywords'], result.telemetry['cv_keywords'])
         self.assertEqual(resumed.findings, result.findings)
 
+    def test_job_motivation_and_form_of_address_reach_only_the_letter(self):
+        self.inp = replace(self.inp, profile={
+            'job_motivation': 'I visit the museum with my nieces every month.',
+            'application_details': {'salutation': 'Frau'},
+        })
+        prompts = []
+        replies = iter([cv_reply(), letter_reply(), {'findings': [], 'patches': []}])
+
+        def generate(prompt, schema):
+            prompts.append(prompt)
+            return next(replies)
+
+        self.prepare(generate, self.hooks)
+        cv_evidence = json.loads(prompts[0].split('\n\nEVIDENCE\n')[1].split('\n\nJOB\n')[0])
+        letter_evidence = json.loads(prompts[1].split('\n\nEVIDENCE\n')[1].split('\n\nJOB\n')[0])
+        self.assertNotIn('profile:job_motivation', cv_evidence)
+        self.assertNotIn('profile:form_of_address', cv_evidence)
+        self.assertEqual(letter_evidence['profile:job_motivation'], 'I visit the museum with my nieces every month.')
+        self.assertEqual(letter_evidence['profile:form_of_address'], 'Frau')
+        job = json.loads(prompts[1].split('\n\nJOB\n')[1].split('\n\n')[0])
+        self.assertNotIn('job_motivation', json.dumps(job))
+        unchanged = pipeline.input_digest(inputs())
+        self.assertNotEqual(pipeline.input_digest(self.inp), unchanged)
+
     def test_review_can_add_missing_term_using_a_cited_source_and_clear_the_note(self):
         self.inp.base_cv['sections'][1]['entries'][0]['units'][0]['text'] = 'Designed a public workshop with librarians.'
         self.inp = replace(self.inp, targets={'requirements': [{'text': 'Public workshop', 'need': 'must'}]})
@@ -2698,12 +2722,81 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertIn("Do NOT explain the\n    permit's legal mechanics", letter_prompt)
         self.assertIn('without\n    explaining legal pathways', review_prompt)
         self.assertIn('wording that blames or exposes a colleague', review_prompt)
-        self.assertIn('Open with a link to the previous paragraph', letter_prompt)
+        self.assertIn('Link to the previous paragraph through its content', letter_prompt)
         self.assertIn('at most ONE example paragraph may end this way', letter_prompt)
         self.assertIn('"Bedarfsanalyse" or "Anforderungen klären" instead of "Product', letter_prompt)
         self.assertIn('every former employer or client', letter_prompt)
         self.assertIn('Check the flow between paragraphs', review_prompt)
         self.assertIn('company name written in ALL CAPS', review_prompt)
+
+    def test_motivation_suggestions_need_applicant_evidence_and_skip_the_saved_note(self):
+        inp = replace(inputs(), profile={'job_motivation': 'Saved earlier.',
+                                         'application_personalization': {'personal_story': 'I grew up near a museum.'}},
+                      job={**inputs().job, 'company_research': 'The museum runs a weekly craft lab.'})
+        prompts = []
+
+        def generate(prompt, schema):
+            prompts.append((prompt, schema))
+            return {'ideas': [
+                {'text': '  I grew up near a museum and   now design workshops. ', 'sources': ['profile:personal_story', 'job']},
+                {'text': 'The museum runs a weekly craft lab.', 'sources': ['job']},
+                {'text': 'x' * (pipeline.MAX_MOTIVATION_CHARS + 1), 'sources': ['cv:work-1:b1']},
+                {'text': 'Librarian workshops match your craft lab.', 'sources': ['cv:work-1:b1', 'cv:work-1:b1', 'job']},
+                {'text': 'Fourth reason.', 'sources': ['cv:work-1:b1']},
+                {'text': 'Fifth reason.', 'sources': ['cv:work-1:b1']},
+            ]}
+
+        ideas = pipeline.suggest_motivations(inp, generate)
+        self.assertEqual(ideas, [
+            {'text': 'I grew up near a museum and now design workshops.', 'sources': ['profile:personal_story', 'job']},
+            {'text': 'Librarian workshops match your craft lab.', 'sources': ['cv:work-1:b1', 'job']},
+            {'text': 'Fourth reason.', 'sources': ['cv:work-1:b1']},
+        ])
+        prompt, schema = prompts[0]
+        self.assertIn('suggest up to three short, different reasons', prompt)
+        self.assertIn('weekly craft lab', prompt)
+        self.assertNotIn('Saved earlier.', prompt)
+        self.assertNotIn('profile:job_motivation', json.dumps(schema))
+
+        with self.assertRaises(pipeline.GenerationError) as invalid:
+            pipeline.suggest_motivations(inp, lambda *_: {'ideas': [{'text': 'Made up.', 'sources': ['profile:invented']}]})
+        self.assertEqual(invalid.exception.code, 'invalid_response')
+
+    def test_letter_subject_uses_the_applicants_form_only_for_a_pure_suffix_variant(self):
+        variant = pipeline._is_gendered_title_variant
+        self.assertTrue(variant('Bewerbung als IT-Projektmanager Infrastruktur und Systeme',
+                                'Bewerbung als IT-Projektmanagerin Infrastruktur und Systeme'))
+        self.assertTrue(variant('Bewerbung als Projektmanager', 'Bewerbung als  Projektmanager:in'))
+        self.assertFalse(variant('Bewerbung als Projektmanager', 'Bewerbung als Projektmanager'))
+        self.assertFalse(variant('Bewerbung als Projektmanager', 'Bewerbung als Projektleiterin'))
+        self.assertFalse(variant('Bewerbung als Projektmanager', 'Bewerbung als Projektmanagerin bei Wren'))
+
+        def subject(profile, proposed):
+            inp = replace(inputs(), profile=profile, language='de',
+                          job={**inputs().job, 'title': 'IT-Projektmanager (m/w/d)'})
+            base = CvDocument.model_validate(inp.base_cv)
+            reply = {**letter_reply(), 'subject': {'text': proposed}}
+            try:
+                return pipeline._letter_draft(reply, inp, base).subject.text
+            except pipeline._InvalidResponse as error:
+                return error.candidate.subject.text
+
+        frau = {'application_details': {'salutation': 'Frau'}}
+        self.assertEqual(subject(frau, 'Bewerbung als IT-Projektmanagerin'), 'Bewerbung als IT-Projektmanagerin')
+        self.assertEqual(subject(frau, 'Bewerbung als IT-Leiterin'), 'Bewerbung als IT-Projektmanager')
+        self.assertEqual(subject({}, 'Bewerbung als IT-Projektmanagerin'), 'Bewerbung als IT-Projektmanager')
+
+    def test_letter_prompt_steers_away_from_template_letter_signs(self):
+        letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
+        review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
+        self.assertIn('Sound like a person, not a template', letter_prompt)
+        self.assertIn('Abstract statements about the applicant', letter_prompt)
+        self.assertIn('never use "genau" as a connector', letter_prompt)
+        self.assertIn('the letter must not open with that same', letter_prompt)
+        self.assertIn('Template-letter audit', review_prompt)
+        # Copyable connector formulas from earlier prompt versions ended up in every letter.
+        for formula in ('Am meisten reizt mich dabei', 'reizt mich besonders, weil', 'Gerade deshalb ...",'):
+            self.assertNotIn(formula, letter_prompt)
 
     def test_letter_from_slots_populates_and_validates_email_body(self):
         inp = inputs()

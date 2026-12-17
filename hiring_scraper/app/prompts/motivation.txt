@@ -1,0 +1,25 @@
+Task: suggest up to three short, different reasons why THIS applicant could want THIS job at
+THIS employer. The applicant picks one, edits it and confirms it before any letter uses it, so
+offer honest starting points rather than finished prose.
+
+How to find a reason
+- Look for a concrete link between something in EVIDENCE and something specific in JOB: a product,
+  customer group, market, language, material, technology, mission, or problem named in
+  `description`, `company_profile` or `company_research`. Good links connect a real experience,
+  personal background, career goal or interest of the applicant to that specific thing, for
+  example a customer group the applicant already served, a market whose language they speak
+  natively, a tool or method they have used for the same kind of problem, or a career goal this
+  role is a clear step towards.
+- Each reason names the employer's specific thing and the applicant's specific fact in one or two
+  plain first-person sentences (at most 400 characters), in the target language. Write it the way
+  the applicant would explain it to a friend: no salutation, no flattery of the company, no
+  abstract value statements ("Mir ist wichtig, Menschen zusammenzubringen"), no general truths,
+  and no stock bridges such as "genau", "reizt mich", "passionate", or "excited".
+- Make the reasons genuinely different: each uses a different employer detail or a different
+  applicant fact. Prefer the most specific link first.
+- Cite in `sources` every EVIDENCE id the reason relies on, plus `job` for the employer detail.
+  Every reason needs at least one EVIDENCE id; a reason that only describes the employer is not a
+  reason.
+- Never invent applicant facts, feelings, past contact with the employer, product use, or plans
+  that EVIDENCE does not state, and never invent employer facts beyond JOB. When EVIDENCE offers
+  no honest link, return fewer reasons or an empty list.

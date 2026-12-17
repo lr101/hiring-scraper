@@ -17,7 +17,7 @@ from hiring_scraper.app import application_preparation_queue as queue, source_ch
 from hiring_scraper.app.database import SessionLocal, dialect_insert, get_session, retry_transient
 from hiring_scraper.app.document_filenames import content_disposition, job_document_filename
 from hiring_scraper.app.models import (
-    ApplicationDocument, ApplicationDocumentRender, Job, ProfileCV,
+    ApplicationDocument, ApplicationDocumentRender, ApplicationMotivation, Job, ProfileCV,
     ProfileIndexChanged, ProfilePhoto, UserProfile, hold_profiles, utcnow,
 )
 from hiring_scraper.app.profiles import require_profile
@@ -317,9 +317,13 @@ def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple
         job_payload['company_profile'] = company_profile
     if company_website:
         job_payload['company_website'] = company_website
+    profile_payload = localized_preferences(profile.preferences, language)
+    motivation = session.get(ApplicationMotivation, (profile_id, job_id))
+    if motivation is not None and motivation.text.strip():
+        profile_payload['job_motivation'] = motivation.text.strip()
     return {
         'base_cv': document,
-        'profile': localized_preferences(profile.preferences, language),
+        'profile': profile_payload,
         'job': job_payload,
         'language': language, 'mode': mode, 'today': date.today(),
         'targets': posting_targets(session, job_id),
@@ -558,6 +562,18 @@ class PrepareRequest(StrictModel):
     job_id: int = Field(gt=0)
     language: Language = 'en'
     mode: Literal['full', 'fast'] = 'full'
+
+
+MAX_MOTIVATION = 600
+
+
+class MotivationRequest(StrictModel):
+    text: str = Field(max_length=MAX_MOTIVATION)
+
+
+class SuggestMotivationRequest(StrictModel):
+    job_id: int = Field(gt=0)
+    language: Language = 'en'
 
 
 class RegenerateStaleRequest(StrictModel):
@@ -852,6 +868,75 @@ def cancel_task(profile_id: int, job_id: int, task_id: str = Query(min_length=1,
                 session: Session = Depends(get_session)):
     require_profile(profile_id, session)
     return _json({'task': public_task(queue.cancel(session, profile_id, job_id, task_id))})
+
+
+@router.get('/{profile_id}/application-documents/motivation')
+def get_motivation(profile_id: int, job_id: int, session: Session = Depends(get_session)):
+    require_profile(profile_id, session)
+    row = session.get(ApplicationMotivation, (profile_id, job_id))
+    return _json({'text': row.text if row else ''})
+
+
+@router.put('/{profile_id}/application-documents/motivation')
+def save_motivation(profile_id: int, job_id: int, request: MotivationRequest,
+                    session: Session = Depends(get_session)):
+    """Save the applicant's own reason for this job; letters prepared before the change become stale."""
+    require_profile(profile_id, session)
+    _require_job(session, job_id)
+    text = ' '.join(request.text.split())
+    if not text:
+        session.execute(delete(ApplicationMotivation).where(
+            ApplicationMotivation.profile_id == profile_id, ApplicationMotivation.job_id == job_id))
+    else:
+        insert = dialect_insert(session)
+        statement = insert(ApplicationMotivation).values(
+            profile_id=profile_id, job_id=job_id, text=text, updated_at=utcnow())
+        session.execute(statement.on_conflict_do_update(
+            index_elements=['profile_id', 'job_id'],
+            set_={'text': statement.excluded.text, 'updated_at': statement.excluded.updated_at},
+        ))
+    session.commit()
+    return _json({'text': text})
+
+
+_SUGGESTION_ERRORS = {
+    'not_connected': (503, 'Connect your AI provider in Radius settings first.'),
+    'runtime_unavailable': (503, 'The AI service is not available right now.'),
+    'busy': (409, 'The AI service is busy with another preparation. Try again in a moment.'),
+    'usage_limit': (429, 'Your AI subscription has reached its usage limit.'),
+}
+
+
+@router.post('/{profile_id}/application-documents/motivation/suggestions')
+def suggest_motivation(profile_id: int, request: SuggestMotivationRequest, session: Session = Depends(get_session)):
+    """Draft reasons from the profile, CV and company research. Nothing is saved; the applicant picks one."""
+    from hiring_scraper.app import application_pipeline as pipeline, codex_runtime
+    state = codex_runtime.status()
+    if not state['enabled']:
+        label = state.get('label') or 'your AI provider'
+        raise HTTPException(503, f'Connect {label} in Radius settings before asking for suggestions.')
+    require_profile(profile_id, session)
+    try:
+        fields, _ = snapshot_inputs(session, profile_id, request.job_id, request.language)
+    except queue.TaskError as error:
+        status = 404 if error.code == 'not_found' else 409 if error.code == 'job_closed' else 422
+        raise HTTPException(status, error.message) from None
+    session.rollback()
+    inputs = _preparation_input(fields)
+    company_website = str(inputs.job.get('company_website') or '').strip()
+    if company_website:
+        from hiring_scraper.app.company_research import research_company_brief
+        research = research_company_brief(company_website, company_name=str(inputs.job.get('company_name') or ''))
+        if research:
+            inputs.job['company_research'] = research
+    generate = pipeline.codex_generate(model=codex_runtime.selected_model() or None, cancelled=None,
+                                       provider=codex_runtime.selected_provider())
+    try:
+        ideas = pipeline.suggest_motivations(inputs, generate)
+    except pipeline.GenerationError as error:
+        status, detail = _SUGGESTION_ERRORS.get(error.code, (502, 'The AI service could not suggest reasons. Try again.'))
+        raise HTTPException(status, detail) from None
+    return _json({'suggestions': ideas})
 
 
 @router.get('/{profile_id}/application-documents')

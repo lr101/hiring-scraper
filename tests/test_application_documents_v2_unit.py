@@ -120,10 +120,19 @@ class VersionMathTests(unittest.TestCase):
             'duties': [{'line': 1, 'text': 'plan releases'}],
             'requirements': [{'line': 2, 'text': 'SQL', 'need': 'must', 'kind': 'skill'}],
         })
+        from hiring_scraper.app.models import ApplicationMotivation
+
+        motivation = None
         session = types.SimpleNamespace(get=lambda model, _id: {
-            UserProfile: profile, Job: job, ProfileCV: None, JobAnalysis: analysis}[model])
+            UserProfile: profile, Job: job, ProfileCV: None, JobAnalysis: analysis,
+            ApplicationMotivation: motivation}[model])
         with patch.object(documents, 'base_cv_document', return_value=({'language': 'en'}, 'stored', [])):
             fields, _ = documents.snapshot_inputs(session, 1, 2, 'en')
+            self.assertNotIn('job_motivation', fields['profile'])
+            motivation = ApplicationMotivation(profile_id=1, job_id=2, text='  I use their app every week.  ')
+            fields, _ = documents.snapshot_inputs(session, 1, 2, 'en')
+            self.assertEqual(fields['profile']['job_motivation'], 'I use their app every week.')
+            self.assertNotIn('job_motivation', fields['job'])
             self.assertEqual(fields['job']['company_name'], 'Fictional Hiring Org')
             self.assertEqual(fields['targets']['requirements'][0]['text'], 'SQL')
             job.employer_company = Company(name='Resolved Fictional Employer')
