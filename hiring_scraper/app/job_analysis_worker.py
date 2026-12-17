@@ -60,6 +60,7 @@ from hiring_scraper.matching_v3.evidence import (
     units_hash,
     units_source,
 )
+from hiring_scraper.matching_v3.static_analysis import PROVIDER as STATIC_PROVIDER, static_analysis
 from hiring_scraper.semantic_matching import MODEL_KEY as EMBEDDING_MODEL_KEY
 from hiring_scraper.semantic_matching import EMBED_MAX_CHARS
 
@@ -392,7 +393,35 @@ def reconcile_queues() -> None:
         source_changes.queue_missing_evidence(session, extra_where=(
             exists(select(1).where(Job.id == JobAnalysis.job_id, Job.is_active.is_(True))),
             scrape_filter.visible_clause(JobAnalysis.job_id)))
+        requeue_static_work(session)
         session.commit()
+
+
+def requeue_static_work(session=None) -> None:
+    """Queue statically scored jobs and pairs for the selected model; static results stay until replaced."""
+    from hiring_scraper.app import remote_matching
+    if remote_matching.mode() == STATIC_PROVIDER:
+        return
+    if session is None:
+        with SessionLocal() as own:
+            requeue_static_work(own)
+            own.commit()
+        return
+    static_analysis_row = and_(JobAnalysis.job_id == Job.id, JobAnalysis.payload['provider'].as_string() == STATIC_PROVIDER)
+    intent = user_intent_job_exists(Job.id)
+    session.execute(pg_insert(JobAnalysisQueue).from_select(
+        ['job_id', 'queued_at', 'priority'],
+        select(Job.id, func.clock_timestamp(), intent).where(
+            Job.is_active.is_(True), exists(select(1).where(static_analysis_row)),
+            or_(intent, fresh_job_clause()), scrape_filter.visible_clause(Job.id)),
+    ).on_conflict_do_nothing())
+    session.execute(pg_insert(MatchEvidenceQueue).from_select(
+        ['profile_id', 'job_id', 'queued_at'],
+        select(MatchEvidence.profile_id, MatchEvidence.job_id, func.clock_timestamp()).where(
+            MatchEvidence.payload['provider'].as_string() == STATIC_PROVIDER,
+            exists(select(1).where(Job.id == MatchEvidence.job_id, Job.is_active.is_(True))),
+            scrape_filter.visible_clause(MatchEvidence.job_id)),
+    ).on_conflict_do_nothing())
 
 
 def with_role_history(source, previous):
@@ -606,15 +635,26 @@ def _analyse_fitting(lines: list[str], scopes: list[str], analyse) -> dict:
 
 
 _REMOTE_PROVIDERS = frozenset({'luna', 'claude', 'antigravity'})
+_STORED_PROVIDERS = _REMOTE_PROVIDERS | {STATIC_PROVIDER}
+# Static mode needs no model server, so each cycle handles a larger batch in one thread.
+STATIC_ANALYSIS_BATCH = max(1, int(os.getenv('JOB_ANALYSIS_STATIC_BATCH', '25')))
+STATIC_EVIDENCE_PAIRS = max(1, int(os.getenv('JOB_ANALYSIS_STATIC_EVIDENCE_PAIRS', '25')))
 
 
 def payload_provider(payload) -> str:
-    if isinstance(payload, dict) and payload.get('provider') in _REMOTE_PROVIDERS:
+    if isinstance(payload, dict) and payload.get('provider') in _STORED_PROVIDERS:
         return payload['provider']
     return 'local'
 
 
+def _static_selected(injected: bool = False) -> bool:
+    from hiring_scraper.app import remote_matching
+    return not injected and remote_matching.mode() == STATIC_PROVIDER
+
+
 def active_provider(*, injected: bool = False) -> str:
+    if _static_selected(injected):
+        return STATIC_PROVIDER
     if not _luna_selected(injected):
         return 'local'
     from hiring_scraper.app import remote_matching
@@ -654,6 +694,8 @@ def _luna_selected(injected: bool) -> bool:
 
 
 def _analyse(lines: list[str], scopes: list[str], analyse) -> dict:
+    if _static_selected(analyse is not analyse_lines):
+        return static_analysis(lines, scopes)
     if _luna_selected(analyse is not analyse_lines):
         from hiring_scraper.app import remote_matching
 
@@ -683,6 +725,9 @@ def _homelab_gated(kind: str, call):
 
 
 def _evidence(payload_in, title, source, vectors, embed_fn, rerank_fn, rerank_workers: int = 1) -> dict:
+    if _static_selected(rerank_fn is not rerank):
+        evidence = compute_evidence(payload_in, title, source, vectors, embed=embed_fn, rerank=None)
+        return {**evidence, 'provider': STATIC_PROVIDER}
     if _luna_selected(rerank_fn is not rerank):
         from hiring_scraper.app import remote_matching
         return remote_matching.compute_evidence(payload_in, title, source)
@@ -728,6 +773,8 @@ def luna_parallel() -> int:
 def analysis_parallel(*, analyse=analyse_lines) -> int:
     if analyse is not analyse_lines:
         return 1
+    if _static_selected():
+        return STATIC_ANALYSIS_BATCH
     if _luna_selected(False):
         return luna_parallel()
     return llm_parallel()
@@ -736,7 +783,8 @@ def analysis_parallel(*, analyse=analyse_lines) -> int:
 def analyse_next_jobs(limit: int, *, analyse=analyse_lines, priority_only: bool = False) -> list[int]:
     with SessionLocal() as session:
         job_ids = [job.id for job in next_jobs_to_analyse(session, _profiles(session), limit, priority_only=priority_only)]
-    return _run_parallel(lambda job_id: analyse_job(job_id, analyse=analyse), job_ids, limit)
+    workers = 1 if _static_selected(analyse is not analyse_lines) else limit
+    return _run_parallel(lambda job_id: analyse_job(job_id, analyse=analyse), job_ids, workers)
 
 
 def analyse_job(job_id: int, *, analyse=analyse_lines) -> int:
@@ -914,6 +962,8 @@ def evidence_parallel(*, rerank_fn=rerank) -> int:
 def refresh_evidence_once(*, limit: int = EVIDENCE_PAIRS_PER_CYCLE, job_ids: list[int] | None = None,
                           embed_fn=embed, rerank_fn=rerank, priority_only=False) -> int:
     workers = evidence_parallel(rerank_fn=rerank_fn)
+    if _static_selected(rerank_fn is not rerank):
+        workers, limit = 1, max(limit, STATIC_EVIDENCE_PAIRS)
     with SessionLocal() as session:
         size = 1 if priority_only else max(limit, 2 * workers)
         pairs = _queued_pairs(session, size, job_ids, priority_only=priority_only)
@@ -1001,6 +1051,8 @@ _ROUTE: tuple | None = None
 
 def _model_route() -> tuple:
     from hiring_scraper.app import remote_matching
+    if remote_matching.mode() == STATIC_PROVIDER:
+        return (STATIC_PROVIDER,)
     if remote_matching.use_luna():
         current = remote_matching.mode()
         return (current if current in _REMOTE_PROVIDERS else 'luna',)
@@ -1014,7 +1066,10 @@ def reset_backoff_on_route_change() -> bool:
     except Exception:
         return False
     changed = _ROUTE is not None and route != _ROUTE
+    left_static = changed and _ROUTE == (STATIC_PROVIDER,)
     _ROUTE = route
+    if left_static:
+        requeue_static_work()
     if changed:
         for stage in _STAGES.values():
             stage.reset()
@@ -1037,7 +1092,7 @@ def _exclusive(step) -> bool:
 
 def laptop_serving() -> bool:
     from hiring_scraper.app import remote_matching
-    return not remote_matching.use_luna() and laptop_gpu.serving()
+    return remote_matching.mode() == 'local' and laptop_gpu.serving()
 
 
 def run_evidence_cycle(budget=matching_budget.Budget()) -> bool:

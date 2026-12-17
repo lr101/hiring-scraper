@@ -14,7 +14,7 @@ from hiring_scraper.matching_v3.evidence import _job_context, scored_items
 
 LOG = logging.getLogger(__name__)
 MODEL = 'gpt-6-luna'
-MODES = ('luna', 'claude', 'antigravity', 'local')
+MODES = ('luna', 'claude', 'antigravity', 'local', 'static')
 REMOTE_MODES = ('luna', 'claude', 'antigravity')
 DEFAULT_MODE = 'luna'
 _LEGACY_MODES = {'luna_first': 'luna'}
@@ -97,8 +97,8 @@ def _connected(provider: str | None = None) -> bool:
 
 def status() -> dict:
     current = mode()
-    if current == 'local':
-        return {'mode': 'local', 'ready': True, 'reason': ''}
+    if current in ('local', 'static'):
+        return {'mode': current, 'ready': True, 'reason': ''}
     provider = _MODE_PROVIDER[current]
     connected = _connected(None if current == 'luna' else provider)
     label = _MODE_LABELS[current]

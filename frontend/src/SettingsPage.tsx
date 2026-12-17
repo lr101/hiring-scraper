@@ -76,7 +76,7 @@ function Row({ title, help, children, id }: { title: string; help?: ReactNode; c
   </div>
 }
 
-type MatchingStatus = { mode: 'luna' | 'claude' | 'antigravity' | 'local'; ready: boolean; reason: string }
+type MatchingStatus = { mode: 'luna' | 'claude' | 'antigravity' | 'local' | 'static'; ready: boolean; reason: string }
 
 function MatchingModel({ refreshKey }: { refreshKey: number }) {
   const [state, setState] = useState<MatchingStatus | null>(null)
@@ -106,6 +106,7 @@ function MatchingModel({ refreshKey }: { refreshKey: number }) {
     { value: 'claude', label: 'Claude' },
     { value: 'antigravity', label: 'Antigravity' },
     { value: 'local', label: 'Local models' },
+    { value: 'static', label: 'Static (no AI)' },
   ]
   if (!state && !error) {
     return <div className="settings-model" aria-busy="true">
@@ -120,14 +121,16 @@ function MatchingModel({ refreshKey }: { refreshKey: number }) {
       ? 'Claude scores new postings. Local model containers can stay stopped.'
       : state?.mode === 'antigravity'
         ? 'Google Antigravity scores new postings. Local model containers can stay stopped.'
-        : 'Local containers score new postings, or your laptop GPU while it is online.'
+        : state?.mode === 'static'
+          ? 'Postings are scored instantly by text similarity to your CV. No subscription or model server is used; scores are rougher, so check a job before applying.'
+          : 'Local containers score new postings, or your laptop GPU while it is online.'
   return <div className="settings-model">
     <div className="settings-segmented" role="radiogroup" aria-labelledby="matching-model-heading">
       {options.map(option => <button type="button" role="radio" key={option.value} disabled={!state || saving}
         aria-checked={state?.mode === option.value} onClick={() => void choose(option.value)}>{option.label}</button>)}
     </div>
     {state && <p className="settings-note" role="status">
-      {state.mode === 'local' ? readyLabel : state.ready ? readyLabel : state.reason}
+      {state.mode === 'local' || state.mode === 'static' ? readyLabel : state.ready ? readyLabel : state.reason}
     </p>}
     {error && <p className="settings-error" role="alert">{error}</p>}
     {state?.mode === 'local' && <LaptopGpu />}
@@ -411,7 +414,7 @@ export default function SettingsPage() {
         <span id="applications" className="settings-anchor" />
         <h2 id="ai-heading">AI &amp; Models</h2>
         <Row id="matching-model-heading" title="Matching model"
-          help="GPT-6 Luna, Claude, or Google Antigravity use their connected subscriptions. Local models run on your server or laptop GPU. Switching applies to new work with no automatic fallback.">
+          help="GPT-6 Luna, Claude, or Google Antigravity use their connected subscriptions. Local models run on your server or laptop GPU. Static needs neither and is fastest, but least accurate. Switching applies to new work with no automatic fallback.">
           <MatchingModel refreshKey={connectionRevision} />
         </Row>
         <Row id="application-provider-heading" title="Application AI provider"

@@ -63,5 +63,13 @@ LUNA_CALIBRATION_KNOTS: tuple[tuple[float, float], ...] = (
     (63.8, 86.45), (70.16, 90.97), (78.64, 96.51), (100.0, 100.0),
 )
 
+# Fitted on the public DEV split from E5-only evidence (python -m tests.eval.fit_v3 --provider static
+# --keep-weights). Kept shallow so the bounded language/visa deduction stays within five points.
+STATIC_CALIBRATION_KNOTS: tuple[tuple[float, float], ...] = (
+    (-8.0, 0.0), (-2.0, 4.0), (0.0, 10.0), (1.0, 14.0), (2.0, 17.0), (3.0, 20.0), (5.0, 23.0), (7.5, 27.0),
+    (21.25, 29.17), (26.94, 34.52), (38.3, 50.27), (52.55, 63.99), (57.07, 66.02), (71.65, 80.18),
+    (74.42, 82.81), (80.91, 87.82), (91.09, 96.99), (100.0, 100.0),
+)
+
 TIER_RECOMMENDED_MIN = 65
 TIER_POSSIBLE_MIN = 30
