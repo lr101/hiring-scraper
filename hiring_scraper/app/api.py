@@ -37,7 +37,7 @@ from hiring_scraper.app.match_documents import USABLE_ANALYSIS_STATUSES
 from hiring_scraper.app.models import (
     Company, ConfiguredLocation, DiscoveryJob, DiscoveryJobCompany,
     DiscoveryRun, Job, JobAnalysis, JobAnalysisQueue, JobApplication, JobFeed, JobSearchResult, JobSearchSnapshot,
-    JobVacancyGroup,
+    JobVacancyGroup, ProfileJobMatch,
     LocationCache, ScanRun, SemanticSearchDocument, SemanticSearchIndexState, utcnow,
 )
 from hiring_scraper.app.discovery_jobs import (
@@ -65,7 +65,7 @@ from hiring_scraper.app.job_search import (
 from hiring_scraper.job_analysis import VERSION as ANALYSIS_VERSION
 from hiring_scraper.matching import VERSION as MATCHING_VERSION
 from hiring_scraper.semantic_matching import MODEL_KEY as SEMANTIC_MODEL_KEY
-from hiring_scraper.app import search_snapshots
+from hiring_scraper.app import journey_context, search_snapshots
 from hiring_scraper.app.board_scope import deduplicate_jobs
 
 
@@ -1192,7 +1192,10 @@ def list_jobs(latitude: float | None = Query(None, ge=-90, le=90),
               job_status: ApplicationStatus | None = None,
               posting_status: Literal['open', 'closed', 'all'] = 'open',
               country_code: Annotated[str | None, Query(pattern=r'^[A-Za-z]{2}$')] = None,
-              state: str | None = None, country: str | None = None) -> dict[str, Any]:
+              state: str | None = None, country: str | None = None,
+              journey: Literal['any', 'outside'] = 'any') -> dict[str, Any]:
+    """`journey=outside` hides jobs the profile already tracks in Journey (any stage, any vacancy twin).
+    With a profile, rows carry the stored match score and `sort=match` orders by it (unscored last)."""
     state = search_snapshots.canonical_state(state)
     employer_country = _canonical_country(country)
     selected_ids: list[int] = []
@@ -1304,8 +1307,19 @@ def list_jobs(latitude: float | None = Query(None, ge=-90, le=90),
         JobSearchResult.snapshot_key == key, search_snapshots.posting_status_filter(posting_status))
     result_rows = select(JobSearchResult, Job).join(Job, Job.id == JobSearchResult.job_id).where(
         JobSearchResult.snapshot_key == key, search_snapshots.posting_status_filter(posting_status))
+    if tracking_profile is not None and journey == 'outside' and job_status is None:
+        tracked = _tracked_in_journey(tracking_profile.id)
+        result_count = result_count.where(~tracked)
+        result_rows = result_rows.where(~tracked)
     total = session.scalar(result_count) or 0
+    if tracking_profile is not None and search_sort == 'match':
+        result_rows = result_rows.outerjoin(ProfileJobMatch, and_(
+            ProfileJobMatch.profile_id == tracking_profile.id, ProfileJobMatch.job_id == JobSearchResult.job_id))
     result_order = {
+        'match': (ProfileJobMatch.match_score.desc().nulls_last(), JobSearchResult.discovered_rank.desc(),
+                  JobSearchResult.title_sort, JobSearchResult.job_id) if tracking_profile is not None else
+                 (JobSearchResult.discovered_rank.desc(), JobSearchResult.posted_rank.desc(),
+                  JobSearchResult.title_sort, JobSearchResult.job_id),
         'posted': (JobSearchResult.posted_rank.desc(), JobSearchResult.discovered_rank.desc(),
                    JobSearchResult.title_sort, JobSearchResult.job_id),
         'discovered': (JobSearchResult.discovered_rank.desc(), JobSearchResult.posted_rank.desc(),
@@ -1370,6 +1384,11 @@ def list_jobs(latitude: float | None = Query(None, ge=-90, le=90),
             application = applications_by_job.get(job.id)
             item['application'] = application_json(application) if application else None
         items.append(item)
+    if tracking_profile is not None and items:
+        cards = _stored_match_cards(session, tracking_profile.id, [item['id'] for item in items])
+        for item in items:
+            if item['id'] in cards:  # unscored rows stay without the key, as before
+                item['profile_match'] = cards[item['id']]
     if tracking_profile and job_status is None:
         application_job = aliased(Job)
         application_group = aliased(JobVacancyGroup)
@@ -1397,6 +1416,32 @@ def list_jobs(latitude: float | None = Query(None, ge=-90, le=90),
             'application_counts': application_counts,
             'search_mode': 'keyword' if normalized_query else 'browse',
             'snapshot_id': key, 'snapshot_stale': snapshot_stale}
+
+
+def _tracked_in_journey(profile_id: int):
+    """EXISTS: the search row's job, or a job of its vacancy group, has a Journey entry for the profile."""
+    own_group, twin_group = aliased(JobVacancyGroup), aliased(JobVacancyGroup)
+    twins = select(twin_group.job_id).join(
+        own_group, own_group.vacancy_group_id == twin_group.vacancy_group_id).where(
+        own_group.job_id == JobSearchResult.job_id).correlate(JobSearchResult)
+    return select(JobApplication.id).where(
+        JobApplication.profile_id == profile_id,
+        or_(JobApplication.job_id == JobSearchResult.job_id, JobApplication.job_id.in_(twins)),
+    ).exists()
+
+
+def _stored_match_cards(session: Session, profile_id: int, job_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """Stored match scores for one page; nothing is computed here, unscored jobs are simply absent."""
+    cards = {}
+    for row in session.scalars(select(ProfileJobMatch).where(
+            ProfileJobMatch.profile_id == profile_id, ProfileJobMatch.job_id.in_(job_ids[:100]))):
+        if row.match_score is None:
+            continue
+        explanation = row.explanation if isinstance(row.explanation, dict) else {}
+        skills = explanation.get('matched_skills') if explanation.get('score') == row.match_score else None
+        cards[row.job_id] = {'score': row.match_score, 'fit_tier': explanation.get('fit_tier') or row.match_tier,
+                             'matched_skills': list(skills)[:8] if isinstance(skills, list) else []}
+    return cards
 
 
 @app.get("/api/v1/jobs/{job_id}")
@@ -1474,6 +1519,12 @@ def get_job(job_id: int, session: Session = Depends(get_session),
             auto_apply.auto_application_json(auto_row, auto_apply.notify_status(session)['configured'])
             if auto_row is not None else None
         )
+        data['documents'] = journey_context.document_status(
+            session, [(profile.id, job.id)], jobs={job.id: job})[(profile.id, job.id)]
+        data['employer_history'] = journey_context.employer_history(session, [profile.id], [job])[job.id]
+        data['stage_reason'] = (journey_context.stage_reasons(session, [application], jobs={job.id: job})
+                                [(application.profile_id, application.job_id)] if application else None)
+    data['emails'] = journey_context.job_emails(session, [job.id])[job.id]
     if promoted_priority:
         session.commit()
     return data

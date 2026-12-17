@@ -162,6 +162,27 @@ def _context(profile, job: Job, letter: str, *, cv_text: str = '', language: str
     return context
 
 
+@router.get('/profiles/{profile_id}/apply-details')
+def apply_details(profile_id: int, job_id: int, session: Session = Depends(get_session)) -> dict:
+    """Text to paste into an employer's form or mail: subject, email body, letter text, contact address."""
+    from hiring_scraper.app import auto_apply
+    from hiring_scraper.app.application_documents_v2 import latest
+    profile = require_profile(profile_id, session)
+    job = session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(404, 'Job not found')
+    letter_row = latest(session, profile_id, job_id, 'letter')
+    letter_body = letter_row.body if letter_row is not None and isinstance(letter_row.body, dict) else None
+    language = letter_row.language if letter_row is not None else None
+    details = (profile.preferences or {}).get('application_details') or {}
+    name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
+    defaults = _email_defaults(job, language, letter_body, name)
+    contacts = auto_apply.application_emails(job)
+    return {'subject': defaults['subject'], 'email_body': defaults['body'],
+            'letter_text': _letter_text(letter_body) if letter_body else '',
+            'contact_email': contacts[0] if contacts else None}
+
+
 @router.post('/profiles/{profile_id}/apply-session', status_code=201)
 def start_session(profile_id: int, request: StartRequest, session: Session = Depends(get_session)):
     from hiring_scraper.app import auto_apply, codex_runtime

@@ -560,3 +560,28 @@ class InteractiveEmailDbTests(AutoApplyPostgresTestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ApplyDetailsDbTests(AutoApplyPostgresTestCase):
+    def test_apply_details_return_paste_ready_text_and_the_posting_address(self):
+        from hiring_scraper.app import apply_sessions
+        from hiring_scraper.app.models import ApplicationDocument
+        from tests.test_application_documents_v2_unit import letter
+        job_id = self._add_job('details-1', company='Floth Real Estate GmbH', title='Projektmanager/in',
+                               description='Bewerbungen bitte per E-Mail an karriere@floth-real-estate.de.')
+        bare_id = self._add_job('details-2', company='Floth Real Estate GmbH', title='Assistenz',
+                                description='Bitte bewerben Sie sich über unser Portal.')
+        with self.factory.begin() as session:
+            session.add(ApplicationDocument(profile_id=self.profile_id, job_id=job_id, kind='letter', version=1,
+                                            language='en', body=letter('I plan projects end to end.'), origin='ai'))
+        with self.factory() as session:
+            details = apply_sessions.apply_details(self.profile_id, job_id, session)
+            bare = apply_sessions.apply_details(self.profile_id, bare_id, session)
+
+        self.assertEqual(details['contact_email'], 'karriere@floth-real-estate.de')
+        self.assertEqual(details['letter_text'], 'I plan projects end to end.')
+        self.assertIn('Projektmanager', details['subject'])
+        self.assertTrue(details['email_body'].strip())
+        self.assertIsNone(bare['contact_email'], 'a posting without an address must not get an invented one')
+        self.assertEqual(bare['letter_text'], '')
+        self.assertTrue(bare['subject'])

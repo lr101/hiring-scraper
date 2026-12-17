@@ -1,0 +1,236 @@
+import unittest
+from datetime import timedelta
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from hiring_scraper.app import api, journey_context, models, profiles, source_changes
+from hiring_scraper.app.models import (
+    ApplicationDocument, ApplicationEmail, ApplicationPreparationTask, AutoApplication, utcnow,
+)
+from tests import pg
+
+
+def _body():
+    return {'schema_version': 1, 'language': 'en', 'template': 'classic-serif-v1', 'page_format': 'a4',
+            'header': {'name': 'Jane Applicant', 'contacts': []}, 'sections': []}
+
+
+class JourneyContextTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = pg.engine(self)
+        pg.create_isolated_schema(self.engine)
+        self.session = Session(self.engine)
+        self.profile = profiles.create_profile(profiles.ProfileRequest(name='Developer'), self.session)
+        self.pid = self.profile['id']
+        employer = models.Company(source='test', source_id='employer', name='Lumen Werke')
+        other = models.Company(source='test', source_id='other', name='Other GmbH')
+        feed = models.JobFeed(company=employer, provider='html_jobs', feed_url='https://lumen.test/jobs',
+                              status='parsed')
+        other_feed = models.JobFeed(company=other, provider='html_jobs', feed_url='https://other.test/jobs',
+                                    status='parsed')
+        self.jobs = [models.Job(feed=feed, external_id=str(index), title=f'Role {index}',
+                                url=f'https://lumen.test/jobs/{index}', description='Build services.')
+                     for index in range(3)]
+        self.elsewhere = models.Job(feed=other_feed, external_id='x', title='Elsewhere role',
+                                    url='https://other.test/jobs/x', description='Build services.')
+        self.session.add_all([employer, other, self.elsewhere])
+        self.session.flush()
+        source_changes.jobs_changed(self.session, [job.id for job in [*self.jobs, self.elsewhere]])
+        self.session.commit()
+
+    def tearDown(self):
+        self.session.close()
+        self.engine.dispose()
+
+    def save(self, job, status):
+        return api.set_job_application(self.pid, job.id, api.ApplicationRequest(status=status), self.session)
+
+    def journey(self, **kwargs):
+        kwargs = {'statuses': 'all', 'q': None, 'sort': 'match', 'offset': 0, 'limit': 40, **kwargs}
+        return api.list_applications(profile_ids=str(self.pid), session=self.session, **kwargs)
+
+    def add_doc(self, job, kind, *, stale=False, origin='ai', at=None):
+        self.session.add(ApplicationDocument(profile_id=self.pid, job_id=job.id, kind=kind, version=1,
+                                             language='en', body=_body(), origin=origin, stale_inputs=stale,
+                                             created_at=at or utcnow()))
+
+    def add_task(self, job, state, *, at=None):
+        self.session.add(ApplicationPreparationTask(
+            profile_id=self.pid, job_id=job.id, state=state, updated_at=at or utcnow(),
+            record={'id': f't{job.id}', 'kind': 'prepare', 'state': state, 'stage': 'letter', 'error': 'boom'}))
+
+    def test_stage_reason_names_who_moved_each_job_from_stored_evidence(self):
+        from hiring_scraper.app import applications, auto_apply, auto_apply_inbox, job_search
+        from hiring_scraper.app.models import JobApplication
+        matched, closed, emailed, mine, sent = [*self.jobs, self.elsewhere, models.Job(
+            feed=self.jobs[0].feed, external_id='s', title='Sent role', url='https://lumen.test/jobs/s',
+            description='Build services.')]
+        self.session.add(sent)
+        self.session.flush()
+        now = utcnow()
+        # Radius adds a matching job; the crawler closes a posting you had applied to.
+        job_search.upsert_new_match_states(self.session, [{'profile_id': self.pid, 'job_id': matched.id, 'status': 'new',
+                                                          'previous_status': None, 'created_at': now, 'updated_at': now}])
+        self.session.commit()
+        self.save(closed, 'waiting_for_reply')
+        closed.is_active, closed.closed_at = False, now
+        applications.close_job_applications(self.session, [closed.id], now)
+        # An interview email moves an application on; the person moves another one by hand.
+        self.save(emailed, 'waiting_for_reply')
+        email = ApplicationEmail(account_id='a', folder='INBOX', uidvalidity=1, uid=9, from_address='jobs@other.test',
+                                 subject='Invitation to talk', received_at=now, snippet='…', kind='interview',
+                                 state='suggested', job_id=emailed.id)
+        self.session.add(email)
+        self.session.flush()
+        self.assertTrue(auto_apply_inbox.apply_effect(self.session, email, automatic=True))
+        self.save(mine, 'open')
+        self.save(mine, 'interview')
+        # Auto-apply sent one live.
+        self.session.add(AutoApplication(profile_id=self.pid, job_id=sent.id, vacancy_key='s', channel='email',
+                                         target='jobs@lumen.test', mode='live', state='sent', send_attempted=True,
+                                         sent_at=now))
+        auto_apply.mark_job_applied_on_sent(self.session, self.pid, sent.id, now)
+        self.session.commit()
+
+        items = {item['id']: item for item in self.journey()['items']}
+        reason = {job_id: item['stage_reason'] for job_id, item in items.items()}
+        self.assertEqual(reason[matched.id]['by'], 'match')
+        self.assertEqual((items[closed.id]['application']['status'], reason[closed.id]['by']), ('rejected', 'posting_closed'))
+        self.assertEqual(reason[emailed.id]['by'], 'email')
+        self.assertEqual(reason[emailed.id]['subject'], 'Invitation to talk')
+        self.assertFalse(reason[emailed.id]['confirmed'])
+        self.assertEqual((reason[mine.id]['by'], reason[mine.id]['from']), ('you', 'open'))
+        self.assertEqual(reason[sent.id]['by'], 'auto_apply')
+
+        # Nearby cases that must stay "you": moving an emailed job on by hand afterwards, and
+        # rejecting a job yourself after its posting closed at some other time.
+        self.save(emailed, 'accepted')
+        later = utcnow() + timedelta(minutes=5)
+        row = self.session.scalar(select(JobApplication).where(JobApplication.job_id == closed.id))
+        row.status, row.updated_at = 'not_interested', later
+        self.session.commit()
+        items = {item['id']: item for item in self.journey()['items']}
+        self.assertEqual(items[emailed.id]['stage_reason']['by'], 'you')
+        self.assertEqual(items[closed.id]['stage_reason']['by'], 'you')
+        detail = api.get_job(mine.id, profile_id=self.pid, session=self.session, latitude=None, longitude=None,
+                             radius_km=None, place=None, country_code=None, include_analysis=False)
+        self.assertEqual(detail['stage_reason']['by'], 'you')
+
+    def test_employer_history_shows_the_last_application_to_the_same_employer_only(self):
+        self.save(self.jobs[0], 'waiting_for_reply')
+        self.save(self.jobs[1], 'open')
+        self.save(self.elsewhere, 'open')
+
+        items = {item['id']: item for item in self.journey()['items']}
+
+        history = items[self.jobs[1].id]['employer_history']
+        self.assertEqual(history['job_id'], self.jobs[0].id)
+        self.assertEqual(history['title'], 'Role 0')
+        self.assertEqual(history['applied_count'], 1)
+        self.assertIsNotNone(history['last_applied_at'])
+        self.assertIsNone(items[self.jobs[0].id]['employer_history'],
+                          'a job must not report its own application as an earlier one')
+        self.assertIsNone(items[self.elsewhere.id]['employer_history'],
+                          'an application to another employer must not leak across')
+
+    def test_employer_history_reports_the_most_recent_of_several_applications(self):
+        self.save(self.jobs[0], 'waiting_for_reply')
+        self.save(self.jobs[1], 'waiting_for_reply')
+        event = self.session.query(models.ApplicationMomentumEvent).filter_by(job_id=self.jobs[0].id).one()
+        event.occurred_at = utcnow() - timedelta(days=30)
+        self.session.commit()
+
+        history = journey_context.employer_history(self.session, [self.pid], [self.jobs[2]])[self.jobs[2].id]
+
+        self.assertEqual(history['job_id'], self.jobs[1].id)
+        self.assertEqual(history['applied_count'], 2)
+
+    def test_document_status_distinguishes_every_preparation_state(self):
+        roles = [models.Job(feed=self.jobs[0].feed, external_id=f'd{index}', title=f'Doc {index}',
+                            url=f'https://lumen.test/docs/{index}') for index in range(7)]
+        self.session.add_all(roles)
+        self.session.flush()
+        none, ready, partial, outdated, generating, failed, recovered = roles
+        for job in (ready, outdated, recovered):
+            self.add_doc(job, 'cv', stale=job is outdated)
+            self.add_doc(job, 'letter')
+        self.add_doc(partial, 'cv', origin='user')
+        self.add_doc(failed, 'cv', at=utcnow() - timedelta(hours=1))
+        self.add_task(generating, 'running')
+        self.add_task(failed, 'partial')
+        self.add_task(recovered, 'failed', at=utcnow() - timedelta(hours=2))
+        self.session.commit()
+
+        status = journey_context.document_status(self.session, [(self.pid, job.id) for job in roles])
+
+        states = {job.title: status[(self.pid, job.id)]['state'] for job in roles}
+        self.assertEqual(states, {'Doc 0': 'none', 'Doc 1': 'ready', 'Doc 2': 'partial', 'Doc 3': 'outdated',
+                                  'Doc 4': 'generating', 'Doc 5': 'failed', 'Doc 6': 'ready'})
+        self.assertTrue(status[(self.pid, partial.id)]['hand_edited'])
+        self.assertEqual(status[(self.pid, failed.id)]['error'], 'boom')
+        self.assertEqual(status[(self.pid, generating.id)]['stage'], 'letter')
+        self.assertEqual(status[(self.pid, ready.id)]['versions'], {'cv': 1, 'letter': 1})
+        self.assertEqual(status[(self.pid, ready.id)]['language'], 'en')
+        self.assertEqual(status[(self.pid, none.id)]['versions'], {})
+        self.assertIsNone(status[(self.pid, none.id)]['language'], 'without the job there is no language to guess')
+        guessed = journey_context.document_status(self.session, [(self.pid, none.id)], jobs={none.id: none})
+        self.assertIn(guessed[(self.pid, none.id)]['language'], ('en', 'de'))
+
+    def test_matched_emails_appear_on_the_row_and_the_job_page(self):
+        self.save(self.jobs[0], 'waiting_for_reply')
+        self.save(self.jobs[1], 'open')
+        now = utcnow()
+        for uid, (subject, kind, at) in enumerate((('Thanks for applying', 'acknowledgement', now - timedelta(days=2)),
+                                                   ('Interview invitation', 'interview', now)), start=1):
+            self.session.add(ApplicationEmail(account_id='a', folder='INBOX', uidvalidity=1, uid=uid,
+                                              from_address='jobs@lumen.test', subject=subject, received_at=at,
+                                              snippet='…', kind=kind, state='info', job_id=self.jobs[0].id))
+        self.session.commit()
+
+        items = {item['id']: item for item in self.journey()['items']}
+        detail = api.get_job(self.jobs[0].id, session=self.session, profile_id=self.pid, latitude=None, longitude=None,
+                             radius_km=None, place=None, country_code=None, include_analysis=False)
+
+        self.assertEqual(items[self.jobs[0].id]['emails']['count'], 2)
+        self.assertEqual(items[self.jobs[0].id]['emails']['latest']['subject'], 'Interview invitation')
+        self.assertIsNone(items[self.jobs[1].id]['emails'])
+        self.assertEqual([email['subject'] for email in detail['emails']],
+                         ['Interview invitation', 'Thanks for applying'])
+        self.assertIn('documents', detail)
+        self.assertIn('employer_history', detail)
+
+    def test_auto_apply_summary_prefers_the_live_record_and_flags_work_that_needs_you(self):
+        self.save(self.jobs[0], 'automated_application')
+        self.save(self.jobs[1], 'new')
+        self.session.add_all([
+            AutoApplication(profile_id=self.pid, job_id=self.jobs[0].id, vacancy_key='a', channel='email',
+                            target='jobs@lumen.test', mode='dry_run', state='dry_run_done'),
+            AutoApplication(profile_id=self.pid, job_id=self.jobs[0].id, vacancy_key='b', channel='email',
+                            target='jobs@lumen.test', mode='live', state='sent', send_attempted=True,
+                            sent_at=utcnow()),
+            AutoApplication(profile_id=self.pid, job_id=self.jobs[1].id, vacancy_key='c', channel='form',
+                            target='https://lumen.test/apply', mode='live', state='needs_manual'),
+        ])
+        self.session.commit()
+
+        items = {item['id']: item for item in self.journey()['items']}
+
+        self.assertEqual(items[self.jobs[0].id]['auto_application']['state'], 'sent')
+        self.assertFalse(items[self.jobs[0].id]['auto_application']['needs_you'])
+        self.assertTrue(items[self.jobs[1].id]['auto_application']['needs_you'])
+
+    def test_list_rows_drop_raw_metadata_and_context_calls_are_bounded(self):
+        self.save(self.jobs[0], 'open')
+        item = self.journey()['items'][0]
+        self.assertNotIn('raw_metadata', item)
+        self.assertEqual(item['documents']['state'], 'none')
+
+        at_limit = [(self.pid, job_id) for job_id in range(1, journey_context.MAX_PAGE_ROWS + 1)]
+        self.assertEqual(len(journey_context.document_status(self.session, at_limit)), journey_context.MAX_PAGE_ROWS)
+        with self.assertRaises(ValueError):
+            journey_context.document_status(self.session, [*at_limit, (self.pid, 10_000)])
+
+
+if __name__ == '__main__':
+    unittest.main()

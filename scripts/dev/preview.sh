@@ -7,12 +7,18 @@ Usage:
   preview.sh start --slug SLUG [--domain-suffix dev.dell.lr-projects.de]
                     [--gateway-port 18080] [--max-seconds 86400]
                     [--repo-root PATH]
+  preview.sh restart --slug SLUG [same options as start]
   preview.sh status --slug SLUG
   preview.sh stop --slug SLUG
 
 The preview uses a per-slug PostgreSQL database (radius_preview_<slug>) created on
 the local server named by HIRING_PREVIEW_POSTGRES_URL, migrated like production and
 dropped on stop. Runtime files live under /tmp/serve-dev-worktree/hiring-scraper by default.
+
+restart refreshes an existing preview in place: the running launcher hands over and
+exits without dropping the database, then the current checkout is rebuilt and started
+under the same slug, URLs and database (migrated, not reseeded). If the database is
+gone, restart creates and seeds a new one. Run it in a new persistent session.
 EOF
 }
 
@@ -39,7 +45,7 @@ while (($#)); do
   esac
 done
 
-case "$action" in start|status|stop) ;; *) usage >&2; die "unknown action: $action" ;; esac
+case "$action" in start|restart|status|stop) ;; *) usage >&2; die "unknown action: $action" ;; esac
 [[ "$slug" =~ ^[a-z0-9]([a-z0-9-]{0,46}[a-z0-9])?$ ]] || die 'slug must be lowercase DNS-safe text, up to 48 characters'
 
 runtime_root=${HIRING_PREVIEW_STATE_ROOT:-/tmp/serve-dev-worktree/hiring-scraper}
@@ -66,13 +72,13 @@ case "$domain_suffix" in ''|*[!A-Za-z0-9.-]*|.*|*.|*..*) die 'domain suffix is i
 [[ "$max_seconds" =~ ^[0-9]+$ ]] && ((max_seconds > 0 && max_seconds <= 86400)) || die 'max-seconds must be between 1 and 86400'
 case "$public_scheme" in http|https) ;; *) die 'DEV_PUBLIC_SCHEME must be http or https' ;; esac
 
-if [[ "$action" == start && "${HIRING_PREVIEW_TIMEOUT_CHILD:-no}" != yes ]]; then
+if [[ ( "$action" == start || "$action" == restart ) && "${HIRING_PREVIEW_TIMEOUT_CHILD:-no}" != yes ]]; then
   command -v timeout >/dev/null 2>&1 || die 'required command is missing: timeout'
   cleanup_budget=30
   if ((max_seconds <= cleanup_budget)); then cleanup_budget=$((max_seconds - 1)); fi
   run_seconds=$((max_seconds - cleanup_budget))
   exec env HIRING_PREVIEW_TIMEOUT_CHILD=yes timeout --signal=TERM --kill-after="${cleanup_budget}s" \
-    "${run_seconds}s" "$0" start --slug "$slug" --domain-suffix "$domain_suffix" \
+    "${run_seconds}s" "$0" "$action" --slug "$slug" --domain-suffix "$domain_suffix" \
     --gateway-port "$gateway_port" --max-seconds "$max_seconds" --repo-root "$repo_root"
 fi
 
@@ -357,8 +363,41 @@ done
 
 [[ ! -L "$runtime_root" ]] || die 'preview state root must not be a symlink'
 mkdir -p -- "$runtime_root"
-[[ ! -e "$state_dir" && ! -L "$state_dir" ]] || die "slug state already exists; choose a fresh slug: $slug"
-mkdir -m 700 -- "$state_dir"
+
+set_state_status() {
+  local status_value=$1 temporary="$state_file.tmp.$$"
+  [[ -f "$state_file" ]] || return 0
+  sed "s/^status=.*/status=$status_value/" "$state_file" > "$temporary"
+  mv -- "$temporary" "$state_file"
+}
+
+if [[ "$action" == restart ]]; then
+  [[ -d "$state_dir" && ! -L "$state_dir" ]] || die "no preview state for $slug; use start"
+  load_state || die "no preview state for $slug; use start"
+  if [[ "$state_owner_pid" =~ ^[0-9]+$ ]] && kill -0 "$state_owner_pid" >/dev/null 2>&1; then
+    printf 'Asking the running preview launcher to hand over...\n'
+    set_state_status handover
+    for _ in $(seq 1 240); do
+      kill -0 "$state_owner_pid" >/dev/null 2>&1 || break
+      sleep 0.25
+    done
+    kill -0 "$state_owner_pid" >/dev/null 2>&1 && die 'the running preview launcher did not hand over within 60 seconds'
+    load_state || true
+  fi
+  # Whatever the old launcher left behind (it may have crashed) goes now; the database stays.
+  terminate_group "$state_worker_pid" worker
+  terminate_group "$state_feed_worker_pid" feed_worker
+  terminate_group "$state_search_worker_pid" search_worker
+  terminate_group "$state_profile_worker_pid" profile_worker
+  terminate_group "$state_semantic_worker_pid" semantic_worker
+  terminate_group "$state_api_pid" api
+  terminate_group "$state_web_pid" web
+  remove_route "$state_token"
+  release_port_reservations
+else
+  [[ ! -e "$state_dir" && ! -L "$state_dir" ]] || die "slug state already exists; choose a fresh slug: $slug"
+  mkdir -m 700 -- "$state_dir"
+fi
 [[ ! -e "$route_file" && ! -e "$route_owner" ]] || die "slug gateway route already exists: $slug"
 for conf in "$route_dir"/*.conf; do
   [[ -f "$conf" ]] || continue
@@ -399,7 +438,7 @@ route_claimed=no
 cleanup_done=no
 adapter_started_at=$(date +%s)
 exec {slug_lock_fd}>"$state_dir/runtime.lock"
-flock -n "$slug_lock_fd" || die "slug is already active: $slug"
+flock -w 30 "$slug_lock_fd" || die "slug is already active: $slug"
 
 write_state starting
 
@@ -468,7 +507,7 @@ cleanup() {
   if [[ -n "$web_pid" ]]; then terminate_group "$web_pid" web; fi
   if [[ "$registered_route" == yes || "$route_claimed" == yes ]]; then remove_route "$route_token"; fi
   release_port_reservations
-  if [[ "$database_created" == yes ]]; then
+  if [[ "$database_created" == yes && "$adapter_state" != handed_over ]]; then
     (cd "$repo_root" && mise exec -- uv run python scripts/dev/preview_database.py drop "$database_path")
   fi
   if [[ "$adapter_state" == starting ]]; then adapter_state=failed; fi
@@ -486,10 +525,27 @@ write_state starting
 
 printf 'Setting up the isolated fixture and production UI bundle...\n'
 (cd "$repo_root" && mise exec -- uv sync --locked)
-database_url=$(cd "$repo_root" && mise exec -- uv run python scripts/dev/preview_database.py create "$database_path")
-database_created=yes
-(cd "$repo_root" && DATABASE_URL="$database_url" mise exec -- uv run hiring-seed)
-(cd "$repo_root" && DATABASE_URL="$database_url" mise exec -- uv run python scripts/dev/seed_preview.py)
+reused_database=no
+if [[ "$action" == restart ]]; then
+  reuse_status=0
+  database_url=$(cd "$repo_root" && mise exec -- uv run python scripts/dev/preview_database.py reuse "$database_path") || reuse_status=$?
+  if ((reuse_status == 0)); then
+    reused_database=yes
+  elif ((reuse_status != 3)); then
+    die 'could not reuse the preview database'
+  else
+    printf 'The preview database is gone; creating and seeding a new one.\n'
+  fi
+fi
+if [[ "$reused_database" == yes ]]; then
+  # Owned by this launcher from now on, so a later stop or failure still drops it.
+  database_created=yes
+else
+  database_url=$(cd "$repo_root" && mise exec -- uv run python scripts/dev/preview_database.py create "$database_path")
+  database_created=yes
+  (cd "$repo_root" && DATABASE_URL="$database_url" mise exec -- uv run hiring-seed)
+  (cd "$repo_root" && DATABASE_URL="$database_url" mise exec -- uv run python scripts/dev/seed_preview.py)
+fi
 if [[ -n "${HIRING_PREVIEW_PROFILE:-}" || -n "${HIRING_PREVIEW_REGIONAL_SNAPSHOT:-}" ]]; then
   [[ -n "${HIRING_PREVIEW_PROFILE:-}" && -n "${HIRING_PREVIEW_REGIONAL_SNAPSHOT:-}" ]] || die 'Set both HIRING_PREVIEW_PROFILE and HIRING_PREVIEW_REGIONAL_SNAPSHOT for the optional CV board'
   cv_board_args=(--profile "$HIRING_PREVIEW_PROFILE" --regional-data "$HIRING_PREVIEW_REGIONAL_SNAPSHOT")
@@ -519,7 +575,7 @@ api_pid=$!
 (
   cd "$repo_root/frontend"
   exec setsid env HIRING_PREVIEW_WEB_HOST="$web_host" ./node_modules/.bin/vite preview \
-    --host 127.0.0.1 --port "$web_port" --strictPort --outDir "$state_dir/web"
+    --host 127.0.0.1 --port "$web_port" --strictPort --bypass-lock --outDir "$state_dir/web"
 ) >> "$web_log" 2>&1 < /dev/null &
 web_pid=$!
 write_state starting
@@ -758,6 +814,10 @@ printf 'PREVIEW_STATE_DIR %s\n' "$state_dir"
 while true; do
   if load_state && [[ "$state_status" == stopping || "$state_status" == stopped ]]; then
     adapter_state=stopped
+    break
+  fi
+  if [[ "$state_status" == handover ]]; then
+    adapter_state=handed_over
     break
   fi
   if ! process_group_matches "$api_pid" api || ! process_group_matches "$web_pid" web || \
