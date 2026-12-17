@@ -1,6 +1,7 @@
 """Create or drop a disposable, migrated PostgreSQL database for one preview slug.
 
     preview_database.py create NAME   # prints the database URL on stdout
+    preview_database.py reuse NAME    # migrates an existing database and prints its URL; exit 3 if absent
     preview_database.py drop NAME
 
 HIRING_PREVIEW_POSTGRES_URL names a role on a local test server that may create
@@ -50,6 +51,23 @@ def create(name: str) -> None:
     print(url)
 
 
+def reuse(name: str) -> None:
+    admin = create_engine(_admin_url(), isolation_level='AUTOCOMMIT')
+    try:
+        with admin.connect() as connection:
+            exists = connection.execute(text('SELECT 1 FROM pg_database WHERE datname = :name'),
+                                        {'name': _checked(name)}).scalar() is not None
+    finally:
+        admin.dispose()
+    if not exists:
+        sys.exit(3)
+    url = make_url(_admin_url()).set(database=name).render_as_string(hide_password=False)
+    sys.path.insert(0, str(ROOT / 'scripts' / 'dev'))
+    from migrate import migrate
+    migrate(url)
+    print(url)
+
+
 def drop(name: str) -> None:
     admin = create_engine(_admin_url(), isolation_level='AUTOCOMMIT')
     try:
@@ -60,6 +78,7 @@ def drop(name: str) -> None:
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] not in {'create', 'drop'}:
+    actions = {'create': create, 'reuse': reuse, 'drop': drop}
+    if len(sys.argv) != 3 or sys.argv[1] not in actions:
         sys.exit(__doc__)
-    (create if sys.argv[1] == 'create' else drop)(sys.argv[2])
+    actions[sys.argv[1]](sys.argv[2])

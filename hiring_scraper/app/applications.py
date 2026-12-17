@@ -33,6 +33,7 @@ class CanonicalApplicationState:
     match_rank: int
     discovered_rank: float
     posted_rank: str
+    auto_created: bool = False
 
 
 def canonical_application_states(session, profile_ids, *, vacancy_group_ids=None, job_ids=None):
@@ -76,6 +77,7 @@ def canonical_application_states(session, profile_ids, *, vacancy_group_ids=None
             created_at=application.created_at, updated_at=application.updated_at,
             updated_rank=updated.timestamp(), match_rank=match_score if match_score is not None else -1,
             discovered_rank=discovered.timestamp(), posted_rank=job.date_posted or '',
+            auto_created=bool(application.auto_created),
         )
         winner = (state, quality)
         for old_group in existing:

@@ -9,6 +9,8 @@ import type { Profile } from './profile'
 import { DetailPageSkeleton, SkeletonPill } from './Skeleton'
 import { parseAutoApplyOrigin } from './autoApply/workspaceModel'
 import { goBackOrNavigate } from './router'
+import { loadJourneyView } from './journeyView'
+import { fetchCached, getJson, readCache, writeCache } from './apiCache'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const apiUrl = (path: string) => `${API_BASE_URL}${path}`
@@ -40,9 +42,12 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
 
   useEffect(() => {
     const controller = new AbortController()
-    fetch(apiUrl('/api/v1/profiles'), { signal: controller.signal }).then(async response => {
-      if (!response.ok) throw new Error('Could not load application profiles.')
-      const data = await response.json()
+    const profilesUrl = apiUrl('/api/v1/profiles')
+    const cachedProfiles = readCache<{ items: Profile[] }>(profilesUrl)?.data
+    const profilesRequest = cachedProfiles ? Promise.resolve(cachedProfiles)
+      : fetchCached(profilesUrl, () => getJson<{ items: Profile[] }>(profilesUrl), { persist: true })
+    profilesRequest.then(data => {
+      if (controller.signal.aborted) return
       const requested = new URLSearchParams(window.location.search).get('profile_id')
       setProfiles(data.items)
       if (requested) {
@@ -82,20 +87,23 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
       }
     }
     if (profileId) detailParams.set('profile_id', profileId)
-    fetch(apiUrl(`/api/v1/${kind === 'company' ? 'companies' : 'jobs'}/${id}${detailParams.size ? `?${detailParams}` : ''}`), { signal: controller.signal })
-      .then(async response => {
-        const payload = await response.json()
-        if (!response.ok) throw new Error(payload.detail ?? `Could not load ${kind} details.`)
-        return payload
-      })
+    const url = apiUrl(`/api/v1/${kind === 'company' ? 'companies' : 'jobs'}/${id}${detailParams.size ? `?${detailParams}` : ''}`)
+    const cached = readCache<Company | Job>(url)?.data
+    if (cached) {
+      setRecord(cached)
+      setLoading(false)
+    }
+    fetchCached(url, () => getJson<Company | Job>(url))
       .then(payload => {
         if (cancelled) return
         setRecord(payload)
         setLoading(false)
-        if (kind === 'job' && profileId && !payload.application) {
-          void trackJobInteraction(API_BASE_URL, Number(profileId), id, payload.application, 'view')
+        if (kind === 'job' && profileId && !(payload as Job).application) {
+          void trackJobInteraction(API_BASE_URL, Number(profileId), id, (payload as Job).application, 'view')
             .then(application => {
-              if (!cancelled && application) setRecord(current => current ? { ...current, application } : current)
+              if (!application) return
+              writeCache(url, { ...(payload as Job), application })
+              if (!cancelled) setRecord(current => current ? { ...current, application } : current)
             })
             .catch(() => {
               if (!cancelled) setTrackingError('This role could not be added to your applications yet. You can still set its stage below.')
@@ -103,7 +111,7 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
         }
       })
       .catch(reason => {
-        if (!cancelled && !controller.signal.aborted) {
+        if (!cancelled && !controller.signal.aborted && !cached) {
           setError(reason instanceof Error ? reason.message : 'Could not load this record.')
           setLoading(false)
         }
@@ -130,7 +138,9 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
   const returnStatus = searchParams.get('status')
   if (searchParams.has('statuses')) applicationReturnQuery.set('statuses', searchParams.get('statuses') ?? '')
   else if (returnStatus) applicationReturnQuery.set('status', returnStatus)
-  const applicationsBackHref = `/applications${applicationReturnQuery.size ? `?${applicationReturnQuery}` : ''}`
+  // Return to the exact Journey view you left (tab, search, page, open row) when this tab has one.
+  const applicationsBackHref = loadJourneyView()?.href
+    ?? `/applications${applicationReturnQuery.size ? `?${applicationReturnQuery}` : ''}`
 
   const discoverBackHref = (() => {
     const p = new URLSearchParams(window.location.search)
@@ -193,7 +203,12 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
               onApplicationSaved={(jobId, application) => setRecord(current => current && 'jobs' in current
                 ? { ...current, jobs: current.jobs.map(job => job.id === jobId ? { ...job, application } : job) } : current)} />
             : record ? <JobPage job={record as Job} profileId={profileId ? Number(profileId) : null}
-              onApplicationSaved={application => setRecord(current => current ? { ...current, application } : current)} /> : null}
+              onApplicationSaved={application => setRecord(current => {
+                if (!current) return current
+                const next = { ...current, application } as Job
+                writeCache(apiUrl(`/api/v1/jobs/${id}${profileId ? `?profile_id=${profileId}` : ''}`), next)
+                return next
+              })} /> : null}
     </main>
   </div>
 }
@@ -299,8 +314,6 @@ function CompanyPage({ company, profileId, onApplicationSaved }: {
         {applicationError && <p className="error-banner" role="alert">{applicationError}</p>}
         {applicationNotice && <p className="evidence-note" role="status">{applicationNotice}</p>}
         {openJobs.length ? openJobs.map(job => {
-          const previousStatus = job.application?.previous_status && job.application.previous_status !== job.application.status
-            ? job.application.previous_status : null
           const jobParams = new URLSearchParams(window.location.search)
           if (profileId) jobParams.set('profile_id', String(profileId))
           const href = `/jobs/${job.id}${jobParams.size ? `?${jobParams}` : ''}`
@@ -314,12 +327,6 @@ function CompanyPage({ company, profileId, onApplicationSaved }: {
               <ApplicationStateBadge application={job.application} />
             </div>
             <JobOverviewTags job={job} />
-            {previousStatus && <footer className="application-card-footer company-job-footer">
-              <button type="button" data-swipe-undo className="application-undo-button application-card-undo"
-                disabled={savingJobId !== null} onClick={() => void updateJobApplication(job, { kind: 'undo', status: previousStatus })}>
-                {savingJobId === job.id ? 'Undoing…' : `↶ Undo to ${applicationStatusLabel(previousStatus)}`}
-              </button>
-            </footer>}
           </ApplicationSwipeCard>
         }) : <p className="muted">No open jobs were found on this company’s website yet.</p>}
       </article>

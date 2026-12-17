@@ -67,7 +67,7 @@ malformed.
 ## Effects and Undo
 
 * **Rejection / interview:** the canonical Journey row moves to `rejected` / `interview`. An
-  interview also records one interview momentum event and shows on Today's focus for 30 days.
+  interview also records one interview momentum event. Matched emails appear on the job's Journey row and job page.
 * **Bounce:** the ledger row goes from `sent` or `uncertain` to `needs_manual` (`bounced`). A
   bounced row no longer blocks its company.
 * **Confirm** a suggestion: the same effect, allowed from a few more stages (a rejection also

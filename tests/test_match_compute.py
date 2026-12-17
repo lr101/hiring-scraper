@@ -1095,6 +1095,12 @@ class ReviewFixTests(unittest.TestCase):
 
         expected = [state.job_id for state in sorted(
             states, key=lambda row: (row.match_rank, row.discovered_rank, row.posted_rank, row.id), reverse=True)]
+        from hiring_scraper.app import journey_context
+
+        def empty_context(_session, pairs, **_kwargs):
+            # Per-row context reads the database; this test checks ranking on a mocked session only.
+            return {pair: None for pair in pairs}
+
         with patch.object(journey, 'require_profile', return_value=profile), \
              patch.object(journey, 'canonical_application_states', return_value=states), \
              patch.object(journey, 'profile_match_index_stale', return_value=False), \
@@ -1104,7 +1110,15 @@ class ReviewFixTests(unittest.TestCase):
              patch.object(match_compute, 'load_stored_match_snapshots', return_value=snapshots), \
              patch.object(match_compute, 'snapshot_explanation_is_current', return_value=True), \
              patch.object(match_documents, 'load_match_documents', return_value=None), \
-             patch.object(match_compute, 'compute_match', side_effect=lambda *a, **k: {'score': 99}):
+             patch.object(match_compute, 'compute_match', side_effect=lambda *a, **k: {'score': 99}), \
+             patch.object(journey_context, 'document_status', side_effect=empty_context), \
+             patch.object(journey_context, 'auto_apply_summary', side_effect=empty_context), \
+             patch.object(journey_context, 'email_summary', side_effect=lambda _s, ids: dict.fromkeys(ids)), \
+             patch.object(journey_context, 'employer_history', side_effect=lambda _s, _p, rows: {j.id: None for j in rows}), \
+             patch.object(journey_context, 'stage_reasons', side_effect=lambda _s, rows, **_k: {
+                 (r.profile_id, r.job_id): None for r in rows}), \
+             patch('hiring_scraper.app.application_documents_v2.stale_journey_summary',
+                   return_value={'stale_count': 0, 'in_progress_count': 0, 'hand_edited_count': 0}):
             for size in (1, 2, 4, len(states)):
                 items = []
                 for offset in range(0, len(states), size):

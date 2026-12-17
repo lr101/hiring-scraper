@@ -550,6 +550,47 @@ class JobApplicationTests(unittest.TestCase):
         self.assertEqual(detail['application']['status'], 'rejected')
         self.assertTrue(detail['is_active'])
 
+    def test_explore_hides_journey_jobs_and_ranks_by_stored_match(self):
+        pid = self.profile['id']
+        self.save(self.jobs[0], 'open')
+        self.save(self.jobs[1], 'not_interested')
+        # Two postings of one vacancy: tracking either hides both.
+        self.session.add_all([models.JobVacancyGroup(job_id=self.jobs[6].id, vacancy_group_id=self.jobs[6].id),
+                              models.JobVacancyGroup(job_id=self.jobs[7].id, vacancy_group_id=self.jobs[6].id)])
+        self.session.commit()
+        self.save(self.jobs[7], 'interview')
+        self.session.add_all([
+            models.ProfileJobMatch(profile_id=pid, job_id=self.jobs[3].id, match_score=40, match_tier='possible',
+                                   match_uncertain=False, explanation={'score': 40, 'matched_skills': ['SQL']}),
+            models.ProfileJobMatch(profile_id=pid, job_id=self.jobs[5].id, match_score=85, match_tier='recommended',
+                                   match_uncertain=False, explanation={'score': 85, 'matched_skills': ['Python', 'APIs']}),
+        ])
+        self.session.commit()
+
+        def board(**kwargs):
+            return pg.list_jobs(self.engine, 49, 8, 35, None, None, None, 0, 100,
+                                session=self.session, profile_id=pid, location_scope='remote', **kwargs)
+
+        everything = board()
+        self.assertEqual(everything['total'], board(journey='any')['total'], 'the default still lists every job')
+        self.assertGreaterEqual(everything['total'], 7)
+        outside = board(journey='outside', sort='match')
+        ids = [item['id'] for item in outside['items']]
+        self.assertNotIn(self.jobs[0].id, ids, 'a job in any Journey stage is hidden')
+        self.assertNotIn(self.jobs[1].id, ids, 'dismissed jobs count as tracked too')
+        self.assertFalse({self.jobs[6].id, self.jobs[7].id} & set(ids), 'a vacancy twin of a tracked job is hidden')
+        self.assertEqual(outside['total'], 4)
+        self.assertEqual(ids[:2], [self.jobs[5].id, self.jobs[3].id], 'scored jobs first, best first')
+        cards = {item['id']: item.get('profile_match') for item in outside['items']}
+        self.assertEqual(cards[self.jobs[5].id], {'score': 85, 'fit_tier': 'recommended', 'matched_skills': ['Python', 'APIs']})
+        self.assertNotIn('profile_match', next(item for item in outside['items'] if item['id'] == self.jobs[2].id),
+                         'unscored jobs carry no score instead of an invented one')
+        # Without a profile there is no Journey to hide and nothing to rank by.
+        anonymous = pg.list_jobs(self.engine, 49, 8, 35, None, None, None, 0, 100, session=self.session,
+                                 location_scope='remote', journey='outside', sort='match')
+        self.assertEqual(anonymous['total'], everything['total'])
+        self.assertNotIn('profile_match', anonymous['items'][0])
+
     def test_untracked_jobs_are_not_silently_added_to_overview(self):
         page = self.overview()
         self.assertEqual(page['total'], 0)

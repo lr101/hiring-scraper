@@ -11,7 +11,7 @@
 ### Added
 
 - Search German employers and public vacancies on a map, with optional municipality election context.
-- Manage English and German CVs in one profile, track applications in Journey and follow weekly progress.
+- Manage English and German CVs in one profile and track applications in Journey.
 - Review tailored CVs and letters, export PDFs, attach supporting files and fill website forms for manual submission.
 - Opt into dry-run application planning, email or website delivery, digest reminders, read-only sheet imports and employer reply tracking.
 - Filter paused applications by reason and mode, then re-evaluate the backlog after fixing a blocker. Radius can also shorten AI drafts to fix PDF layout problems.
@@ -19,6 +19,9 @@
 
 ### Changed
 
+- Journey is an inbox-style list. Each row shows match score, document status, auto-apply state, matched emails and the last application to the same employer. Rows expand in place or preview beside the list, and a swipe left dismisses a job. Changed rows are marked like unread mail, and the page returns to where you left it. Each job says who moved it into its stage. Shortlist is now called To apply. Weekly goals, momentum and Today's focus are removed.
+- The documents section regenerates in place with live status, opens PDFs directly and copies paste-ready application text.
+- Explore uses the same list for jobs that are not in your Journey yet, ordered by stored match score. Sorting by match no longer falls back to discovery order.
 - Matching defaults to GPT-6 Luna through ChatGPT. Select local models explicitly in Settings. A CEFR level shortfall lowers the score while keeping the job visible.
 - Missing jobs close after two complete scans. Partial inventories cannot establish that a vacancy disappeared.
 - Background workers skip unchanged records and retry transient database failures without repeating completed crawls.

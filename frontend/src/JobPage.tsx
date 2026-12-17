@@ -2,13 +2,18 @@ import { useEffect, useState, type ReactNode } from 'react'
 import JobEvidence, { JobPostingAnalysis, languageRequirementLabel } from './JobEvidence'
 import type { AnalysisState, Enrichment, PostingAnalysis, ProfileMatch } from './JobEvidence'
 import { FitChecklists, fitCounts } from './ScoreBreakdown'
-import ApplicationSwipeCard from './ApplicationSwipeCard'
 import { JobDescription, type DescriptionBlock } from './JobDescription'
-import { applicationStatuses, nextApplicationStages, saveApplication, trackJobInteraction } from './applications'
-import type { Application, ApplicationStatus } from './applications'
+import { trackJobInteraction } from './applications'
+import type { Application } from './applications'
+import StageSelect, { StageNote } from './StageSelect'
+import DocumentsPanel from './DocumentsPanel'
+import JourneyEmails from './JourneyEmails'
+import { autoApplyLabel, relativeDate } from './journeyModel'
+import type { DocumentStatus, EmployerHistory, JourneyEmail, StageReason } from './journeyModel'
 import type { CityElectionResult } from './profile'
 import { buildJobApplyHref } from './autoApply/workspaceModel'
 import AutoApplicationPreview, { type AutoApplicationSummary } from './AutoApplicationPreview'
+import './journey.css'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
@@ -28,6 +33,10 @@ export type Job = {
   analysis_state?: AnalysisState; analysis?: PostingAnalysis | null; analysis_refreshing?: boolean
   application?: Application | null
   auto_application?: AutoApplicationSummary | null
+  documents?: DocumentStatus
+  employer_history?: EmployerHistory | null
+  stage_reason?: StageReason | null
+  emails?: JourneyEmail[]
   raw_metadata: Record<string, unknown>
 }
 
@@ -260,18 +269,13 @@ export default function JobPage({ job, profileId, onApplicationSaved }: {
           {style && <span>{style}</span>}
         </p>
         <div className="job-page-actions">
-          {autoApp && autoApp.state === 'sent' ? <>
-            <a
-              className="job-page-primary"
-              href="#sent-application"
-              onClick={() => setSentPreviewOpen(true)}
-            >
+          {autoApp && autoApp.state === 'sent'
+            ? <a className="job-page-primary" href="#sent-application" onClick={() => setSentPreviewOpen(true)}>
               {autoApp.channel === 'email' ? 'View sent email' : 'View sent application'}
             </a>
-            <a className="job-page-secondary" href={buildJobApplyHref(job.id, profileId, window.location.search)}>Review documents</a>
-          </> : job.is_active && !job.expired
-            ? <a className="job-page-primary" href={buildJobApplyHref(job.id, profileId, window.location.search)}>Start application</a>
-            : <a className="job-page-secondary" href={buildJobApplyHref(job.id, profileId, window.location.search)}>Review saved drafts</a>}
+            : <a className="job-page-primary" href={buildJobApplyHref(job.id, profileId, window.location.search)}>
+              {documentsActionLabel(job)}
+            </a>}
           <a className="job-page-secondary" href={job.url} target="_blank" rel="noreferrer" onClick={() => { void markOriginalPostOpened() }}>
             Original post
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M6 3.5H3.5v9h9V10M9 3.5h3.5V7M12.5 3.5 7 9" /></svg>
@@ -286,6 +290,10 @@ export default function JobPage({ job, profileId, onApplicationSaved }: {
       <strong>Closed</strong> This posting closed {job.closed_at ? `on ${formatDate(job.closed_at)}` : '(date unknown)'}. Details stay here for reference.
     </p>}
     <KeyFacts job={job} />
+    {job.emails && job.emails.length > 0 && <section className="job-emails" aria-labelledby="job-emails-heading">
+      <h2 id="job-emails-heading">Emails <span className="job-emails-count">{job.emails.length}</span></h2>
+      <JourneyEmails emails={job.emails} />
+    </section>}
     {autoApp && <section id="sent-application" className="job-sent-application" aria-labelledby="job-sent-application-heading">
       <div className="job-sent-application-head">
         <div>
@@ -328,65 +336,46 @@ export default function JobPage({ job, profileId, onApplicationSaved }: {
         </details>}
       </div>
       <div className="job-page-aside">
-        <ApplicationStageActions jobId={job.id} profileId={profileId} application={job.application} onSaved={onApplicationSaved} />
+        <ApplicationStatusPanel job={job} profileId={profileId} onSaved={onApplicationSaved} />
       </div>
     </div>
   </article>
 }
 
-function ApplicationStageActions({ jobId, profileId, application, onSaved }: {
-  jobId: number; profileId: number | null; application?: Application | null
-  onSaved: (application: Application) => void
+function documentsActionLabel(job: Job) {
+  const state = job.documents?.state ?? 'none'
+  if (state === 'none') return job.is_active && !job.expired ? 'Prepare application' : 'Saved drafts'
+  return 'Edit documents'
+}
+
+function ApplicationStatusPanel({ job, profileId, onSaved }: {
+  job: Job; profileId: number | null; onSaved: (application: Application) => void
 }) {
-  const [savingStatus, setSavingStatus] = useState<ApplicationStatus | null>(null)
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
-  const currentStatus = application?.status ?? 'new'
-  const options = nextApplicationStages[currentStatus]
-  const previousStatus = application?.previous_status && application.previous_status !== currentStatus
-    ? application.previous_status : null
-  const previousStatusLabel = previousStatus
-    ? applicationStatuses.find(item => item.value === previousStatus)?.label : null
-
-  async function choose(status: ApplicationStatus, undo = false) {
-    if (profileId === null || savingStatus !== null) return
-    setSavingStatus(status); setError(''); setNotice('')
-    try {
-      const saved = await saveApplication(API_BASE_URL, profileId, jobId, status)
-      onSaved(saved)
-      const label = applicationStatuses.find(item => item.value === status)?.label
-      setNotice(undo ? `Undid the last change · back to ${label}.` : `Moved to ${label}.`)
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not update this application stage.')
-    } finally { setSavingStatus(null) }
-  }
-
-  return <ApplicationSwipeCard as="section" className="application-stage-actions" application={application}
-    disabled={profileId === null || savingStatus !== null}
-    onAction={action => { void choose(action.status, action.kind === 'undo') }}>
-    {profileId === null ? <>
-      <div><h2>Track this role</h2><p className="muted">Create a profile to move this role through your journey.</p></div>
+  if (profileId === null) {
+    return <section className="job-status-panel">
+      <p className="muted">Create a profile to track this role.</p>
       <a className="page-link" href="/profile">Create a profile →</a>
-    </> : <>
-      <div className="application-stage-heading">
-        <h2><span className="application-stage-label">Your stage</span> {applicationStatuses.find(item => item.value === currentStatus)?.label ?? 'New'}</h2>
-      </div>
-      {options.length > 0 && <div className="application-stage-buttons" role="group" aria-label="Next application stage">
-        {options.map(status => <button key={status} type="button" className={`application-stage-button stage-${status}`}
-          disabled={savingStatus !== null} onClick={() => void choose(status)}>
-          {savingStatus === status ? 'Saving…' : applicationStatuses.find(item => item.value === status)?.label}
-        </button>)}
-      </div>}
-      {previousStatus && <footer className="application-stage-footer">
-        <button type="button" data-swipe-undo className="application-undo-button" disabled={savingStatus !== null}
-          onClick={() => void choose(previousStatus, true)}>
-          {savingStatus === previousStatus ? 'Undoing…' : `↶ Undo to ${previousStatusLabel}`}
-        </button>
-        <span className="application-undo-hint">Swipe this control to undo</span>
-      </footer>}
-      {!options.length && !previousStatus && <p className="application-stage-complete">This application is at its final stage.</p>}
-      {notice && <p className="application-save-state" role="status">{notice}</p>}
-      {error && <p className="application-error" role="alert">{error}</p>}
-    </>}
-  </ApplicationSwipeCard>
+    </section>
+  }
+  const docs = job.documents
+  const history = job.employer_history
+  const auto = autoApplyLabel(job.auto_application)
+  return <section className="job-status-panel" aria-label="Application status">
+    <dl>
+      <div><dt>Stage</dt><dd><StageSelect profileId={profileId} jobId={job.id} status={job.application?.status ?? 'new'}
+        onSaved={application => { setError(''); onSaved(application) }} onError={setError} />
+        <StageNote status={job.application?.status ?? 'new'} reason={job.stage_reason} /></dd></div>
+      <div><dt>Documents</dt><dd><DocumentsPanel profileId={profileId} jobId={job.id} documents={docs}
+        jobOpen={job.is_active && !job.expired} status={job.application?.status ?? 'new'} onApplied={onSaved} /></dd></div>
+      {auto && <div><dt>Auto-apply</dt><dd>{auto}{job.auto_application?.mode === 'dry_run' ? ' (dry run)' : ''}</dd></div>}
+      <div><dt>This employer</dt><dd>{history
+        ? <>Applied {relativeDate(history.last_applied_at)} for{' '}
+          <a href={`/jobs/${history.job_id}?profile_id=${profileId}`}>{history.title}</a>
+          {history.applied_count > 1 && ` · ${history.applied_count} applications`}</>
+        : 'No earlier application'}</dd></div>
+      <div><dt>Emails</dt><dd>{job.emails?.length ? <a href="#job-emails-heading">{job.emails.length} matched</a> : 'None yet'}</dd></div>
+    </dl>
+    {error && <p className="application-error" role="alert">{error}</p>}
+  </section>
 }

@@ -67,8 +67,6 @@ function JobFeedCard({
     : job.application
   const status = application?.status ?? (profileId ? 'new' : null)
   const nextMoves = status ? nextApplicationStages[status] : []
-  const previousStatus: ApplicationStatus | null = application?.previous_status && application.previous_status !== application.status
-    ? application.previous_status : null
   const matchingSkills = job.profile_match?.matched_skills ?? []
   const languageRequirements = job.enrichment?.languages.map(language =>
     `${language.value}${languageRequirementLabel(language)}`,
@@ -79,7 +77,7 @@ function JobFeedCard({
   const matchTier = (matchRefreshing ? undefined : job.profile_match?.fit_tier) ?? (job.profile_match && job.profile_match.score < 30
     ? 'unlikely' : job.profile_match && job.profile_match.score >= 65 ? 'recommended' : 'possible')
   const lastUpdated = updatedAt ?? job.application?.updated_at ?? job.last_seen_at ?? job.first_seen_at
-  const hasFooter = showStartApplication || Boolean(previousStatus) || Boolean(job.url && onOpenOriginal)
+  const hasFooter = showStartApplication || Boolean(job.url && onOpenOriginal)
 
   return <ApplicationSwipeCard application={application} disabled={disabled}
     className={`application-job-card status-${status ?? 'untracked'} ${saving ? 'swipe-saving' : ''}`}
@@ -119,7 +117,6 @@ function JobFeedCard({
         {stageActionCopy[nextStatus] ?? `Move to ${applicationStatuses.find(item => item.value === nextStatus)?.label}`}
       </button>)}
     </div>}
-    {status === 'accepted' && <div className="application-outcome-banner"><span aria-hidden="true">★</span> Offer logged · checkpoint complete</div>}
     {hasFooter && <footer className="application-card-footer application-job-card-footer">
       <div className="application-card-footer-links">
         {showStartApplication && (status === 'automated_application'
@@ -130,13 +127,6 @@ function JobFeedCard({
           Original post <span aria-hidden="true">↗</span>
         </a>}
       </div>
-      {previousStatus && <div className="application-card-footer-undo">
-        <button type="button" data-swipe-undo className="application-undo-button application-card-undo"
-          disabled={disabled} onClick={() => onAction(job.id, profileId, { kind: 'undo', status: previousStatus })}>
-          {saving ? 'Undoing…' : `↶ Undo to ${applicationStatuses.find(item => item.value === previousStatus)?.label}`}
-        </button>
-        <span className="application-undo-hint">Swipe to undo</span>
-      </div>}
     </footer>}
   </ApplicationSwipeCard>
 }

@@ -21,7 +21,6 @@ function NavigationIcon({ page }: { page: NavPage }) {
 const NAV_ITEMS: ReadonlyArray<{ page: NavPage; href: string; label: string; mobile: string }> = [
   { page: 'applications', href: '/', label: 'Journey', mobile: 'Journey' },
   { page: 'directory', href: '/discover', label: 'Explore', mobile: 'Explore' },
-  { page: 'auto-apply', href: '/auto-apply', label: 'Auto-apply', mobile: 'Auto' },
   { page: 'profiles', href: '/profile', label: 'Profile', mobile: 'Profile' },
   { page: 'settings', href: '/settings', label: 'Settings', mobile: 'Settings' },
 ]

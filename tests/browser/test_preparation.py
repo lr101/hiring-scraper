@@ -115,7 +115,7 @@ class ProductionPreparationTests(unittest.TestCase):
         expect(role).to_be_visible(timeout=30000)
         search = self.page.get_by_role('searchbox', name='Search your Journey')
         search.fill('nowhere labs')
-        expect(self.page.get_by_role('heading', name='No roles match “nowhere labs”')).to_be_visible()
+        expect(self.page.locator('#journey-roles').get_by_text('Nothing matches “nowhere labs”.')).to_be_visible()
         expect(role).to_be_hidden()
         self.assertIn('q=nowhere+labs', self.page.url)
         search.fill('research LABS')

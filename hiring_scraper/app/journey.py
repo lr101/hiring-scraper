@@ -480,14 +480,28 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
         if isinstance(explanation, dict) and explanation.get('matched_skills'):
             card['matched_skills'] = explanation['matched_skills']
         cards[pair] = card
+    from hiring_scraper.app import journey_context
+    page_jobs = [jobs_by_id[row.job_id] for row in applications]
+    documents = journey_context.document_status(session, displayed_pairs, jobs=jobs_by_id)
+    auto_applications = journey_context.auto_apply_summary(session, displayed_pairs)
+    emails = journey_context.email_summary(session, [job.id for job in page_jobs])
+    history = journey_context.employer_history(session, selected_ids, page_jobs)
+    reasons = journey_context.stage_reasons(session, applications, jobs=jobs_by_id, auto_applications=auto_applications)
     items = []
     for application in applications:
         job = jobs_by_id[application.job_id]
+        pair = (application.profile_id, application.job_id)
         item = search_snapshots.job_json(job)
+        item.pop('raw_metadata', None)
         item['application'] = application_json(application)
         item['profile_id'] = application.profile_id
         item['profile_name'] = profiles_by_id[application.profile_id].name
-        item['profile_match'] = cards[(application.profile_id, application.job_id)]
+        item['profile_match'] = cards[pair]
+        item['documents'] = documents[pair]
+        item['auto_application'] = auto_applications[pair]
+        item['emails'] = emails[job.id]
+        item['employer_history'] = history[job.id]
+        item['stage_reason'] = reasons[pair]
         items.append(item)
     analysis_backlog = _analysis_backlog(session, selected_ids)
     from hiring_scraper.app.application_documents_v2 import stale_journey_summary
