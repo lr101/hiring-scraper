@@ -7,6 +7,7 @@ from typing import Any
 
 from hiring_scraper.matching import job_city_vote_results, plain_text
 from hiring_scraper.gates import evaluate_gates
+from hiring_scraper.gates.excluded_title import excluded_term_matches
 from hiring_scraper.matching_v3 import weights as W
 from hiring_scraper.matching_v3.evidence import GATED_KINDS, is_soft_requirement
 
@@ -100,8 +101,7 @@ def role_source(role: str, profile: dict) -> str:
         targets = _casefolded([*(profile.get(field) or []), *(r for c in localized for r in c.get(field) or [])])
         if key in targets or any(_names_role(key, target) for target in targets):
             return name
-    excluded = [term for term in _casefolded(profile.get('excluded_terms')) if term]
-    if any(re.search(rf'(?<!\w){re.escape(term)}(?!\w)', key) for term in excluded):
+    if excluded_term_matches(key, profile.get('excluded_terms') or []):
         return 'past_excluded'
     return 'past'
 

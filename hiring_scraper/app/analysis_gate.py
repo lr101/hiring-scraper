@@ -17,6 +17,7 @@ from hiring_scraper.app.job_location_scope import germany_bounds
 from hiring_scraper.app.models import (
     Job, JobAnalysis, JobAnalysisQueue, JobApplication, JobFeed, JobLocation, SemanticSearchDocument, UserProfile, utcnow,
 )
+from hiring_scraper.gates.excluded_title import excluded_term_matches
 from hiring_scraper.job_analysis import VERSION as ANALYSIS_VERSION
 from hiring_scraper.matching_v3.profile_text import profile_roles, profile_sources
 from hiring_scraper.matching_v3.score import FEEDBACK_MAX_POINTS
@@ -41,7 +42,7 @@ _FOREIGN_COUNTRY = (
 _AMBIGUOUS_LOCATION = r'[/;|&+\n]|\m(and|or|und|oder|remote|anywhere|worldwide|germany|deutschland|de)\M'
 DISMISSED_APPLICATION_STATUSES = ('not_interested', 'rejected', 'closed')
 RULED_OUT_SIMILARITY = -2.0
-RULE_OUT_VERSION = 'rule-out-3'
+RULE_OUT_VERSION = 'rule-out-4'
 DEFAULT_ANALYSIS_COUNTRY = 'DE'
 MIN_DESCRIPTION_CHARS = 40
 
@@ -124,12 +125,11 @@ def title_roles(preferences: dict) -> list[tuple[str, float]]:
         for role in [*(preferences.get(field) or []), *(r for c in localized for r in c.get(field) or [])]:
             if isinstance(role, str) and role.strip():
                 roles.append((role, TITLE_ROLE_FACTORS[kind]))
-    excluded = [term.casefold() for term in preferences.get('excluded_terms') or [] if isinstance(term, str) and term.strip()]
+    excluded = [term for term in preferences.get('excluded_terms') or [] if isinstance(term, str) and term.strip()]
     for entry in ((preferences.get('cv_career_facts') or {}).get('experiences') or [])[:12]:
         title = entry.get('title') if isinstance(entry, dict) else None
         if isinstance(title, str) and title.strip():
-            kind = 'past_excluded' if any(re.search(rf'(?<!\w){re.escape(term)}(?!\w)', title.casefold())
-                                          for term in excluded) else 'past'
+            kind = 'past_excluded' if excluded_term_matches(title, excluded) else 'past'
             roles.append((title, TITLE_ROLE_FACTORS[kind]))
     return roles
 
