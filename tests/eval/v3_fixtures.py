@@ -7,6 +7,9 @@ labelled case). ``tests.eval.run --matcher v3`` then scores from these files.
 Usage (needs the local model servers, see docs/local-models.md):
     python -m tests.eval.v3_fixtures [--dataset public|private] [--stage analyses|evidence|all]
 
+With RADIUS_EVAL_PROVIDER=static it records the static matching mode instead,
+which needs only the E5 embedding model.
+
 Entries whose source hash and version are unchanged are reused, so reruns are
 incremental and resumable.
 """
@@ -34,15 +37,19 @@ from hiring_scraper.matching_v3.evidence import (
 EVAL_DIR = Path(__file__).resolve().parent
 
 
+PROVIDER_DIRS = {'local': 'v3', 'luna': 'v3_luna', 'static': 'v3_static'}
+
+
 def eval_provider() -> str:
-    return 'luna' if os.getenv('RADIUS_EVAL_PROVIDER', 'local').strip().lower() == 'luna' else 'local'
+    value = os.getenv('RADIUS_EVAL_PROVIDER', 'local').strip().lower()
+    return value if value in PROVIDER_DIRS else 'local'
 
 
 def fixture_dir(dataset: str) -> Path:
     if dataset == 'public':
-        return EVAL_DIR / 'public' / ('v3_luna' if eval_provider() == 'luna' else 'v3')
+        return EVAL_DIR / 'public' / PROVIDER_DIRS[eval_provider()]
     from tests.eval import cv as private_dataset
-    return private_dataset.CV_EVAL_DIR / "v3"
+    return private_dataset.CV_EVAL_DIR / ('v3_static' if eval_provider() == 'static' else 'v3')
 
 
 def load_fixture(path: Path) -> dict:
@@ -67,6 +74,7 @@ def _embedder():
 
 def run_analyses(dataset_module, out: Path) -> None:
     from hiring_scraper.app.local_llm import analyse_lines
+    from hiring_scraper.matching_v3.static_analysis import static_analysis
     path = out / 'analyses.json'
     data = load_fixture(path)
     jobs = dataset_module.load_jobs()
@@ -78,7 +86,8 @@ def run_analyses(dataset_module, out: Path) -> None:
         if row and row.get('version') == ANALYSIS_VERSION and row.get('source_hash') == digest:
             continue
         started = time.monotonic()
-        payload = analysis_payload(lines, analyse_lines(lines), scopes)
+        payload = (static_analysis(lines, scopes) if eval_provider() == 'static'
+                   else analysis_payload(lines, analyse_lines(lines), scopes))
         data[job_id] = {'version': ANALYSIS_VERSION, 'source_hash': digest,
                         'result_hash': result_hash(ANALYSIS_VERSION, payload), 'payload': payload}
         _save(path, data)
@@ -108,8 +117,12 @@ def run_evidence(dataset_module, out: Path) -> None:
         if row and row.get('version') == EVIDENCE_VERSION and row.get('hash') == digest:
             continue
         started = time.monotonic()
+        static = eval_provider() == 'static'
         payload = compute_evidence(analysis['payload'], str(case['job'].get('title') or ''), source, vectors,
-                                   embed=embed, rerank=rerank)
+                                   embed=embed, rerank=None if static else rerank)
+        if static:
+            payload['provider'] = 'static'
+
         data[case['id']] = {'version': EVIDENCE_VERSION, 'hash': digest, 'payload': payload}
         if number % 5 == 0:
             _save(path, data)

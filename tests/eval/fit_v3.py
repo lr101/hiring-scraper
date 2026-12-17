@@ -175,7 +175,7 @@ def choose_knots(rows: list[dict], weights: dict[str, float]) -> tuple[tuple[tup
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataset', default='public')
-    parser.add_argument('--provider', choices=('local', 'luna'), default=None,
+    parser.add_argument('--provider', choices=('local', 'luna', 'static'), default=None,
                         help='Recorded model outputs to fit on (default: RADIUS_EVAL_PROVIDER or local)')
     parser.add_argument('--samples', type=int, default=4000)
     parser.add_argument('--keep-weights', action='store_true',

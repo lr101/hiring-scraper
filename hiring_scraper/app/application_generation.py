@@ -61,7 +61,7 @@ def matching_model():
 
 
 class MatchingModeSetting(StrictModel):
-    mode: Literal['luna', 'claude', 'antigravity', 'local']
+    mode: Literal['luna', 'claude', 'antigravity', 'local', 'static']
 
 
 @router.put('/matching-model')

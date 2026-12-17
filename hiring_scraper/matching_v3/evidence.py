@@ -23,6 +23,10 @@ EVIDENCE_REVISION = 'evidence-v3'
 VERSION = f'{EVIDENCE_REVISION}|{RERANK_MODEL_KEY}|{EMBEDDING_MODEL_KEY}'
 UNITS_VERSION = f'units-v1|{EMBEDDING_MODEL_KEY}'
 
+# Static mode (no reranker): E5 cosine similarity mapped linearly onto support. A narrow span spreads
+# raw scores, so calibration stays shallow and cannot amplify the bounded language/visa deduction.
+SIMILARITY_SUPPORT_FLOOR = 0.84
+SIMILARITY_SUPPORT_CEILING = 0.87
 CANDIDATES_PER_ITEM = 8
 WORK_CANDIDATES = 3
 ROLE_CANDIDATES = 4
@@ -176,6 +180,16 @@ def _closest_roles(query: str, roles: list[str], embed: Embed, limit: int) -> li
     return [int(index) for index in np.argsort(-(matrix @ vector))[:limit]]
 
 
+def similarity_support(similarity: float) -> float:
+    span = SIMILARITY_SUPPORT_CEILING - SIMILARITY_SUPPORT_FLOOR
+    return round(min(1.0, max(0.0, (float(similarity) - SIMILARITY_SUPPORT_FLOOR) / span)), 4)
+
+
+def _unit_rows(vectors: Sequence[Sequence[float]]) -> np.ndarray:
+    matrix = np.asarray(vectors, dtype='<f4')
+    return matrix / np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-9)
+
+
 def rerank_all(rerank: Rerank, requests: list[tuple[str, list[str]]], workers: int = 1) -> list[list[float]]:
     unique: dict[tuple[str, tuple[str, ...]], int] = {}
     for query, documents in requests:
@@ -200,9 +214,10 @@ def compute_evidence(
     unit_vectors: bytes,
     *,
     embed: Embed,
-    rerank: Rerank,
+    rerank: Rerank | None,
     rerank_workers: int = 1,
 ) -> dict[str, Any]:
+    """Score each job item against the CV; without a reranker, E5 similarity gives the support."""
     units = source['units']
     roles = source['roles']
     context = _job_context(analysis, clean_text(title))
@@ -210,6 +225,7 @@ def compute_evidence(
     result: dict[str, Any] = {'items': [], 'role': None, 'domain': None, 'context': context}
     matrix = unpack_unit_vectors(unit_vectors, len(units))
     requests: list[tuple[str, list[str]]] = []
+    similarity_answers: list[list[float]] = []
     item_plans: list[tuple[dict[str, Any], np.ndarray, list[int]]] = []
     if items and len(units):
         queries = [f'{context}: {item["text"]}' for item in items]
@@ -228,27 +244,38 @@ def compute_evidence(
                 extra = [index for index in ranked[CANDIDATES_PER_ITEM:] if work[index]][:missing_work]
                 candidates = candidates[:CANDIDATES_PER_ITEM - len(extra)] + extra
             item_plans.append((item, row, candidates))
+            similarity_answers.append([similarity_support(row[index]) for index in candidates])
             requests.append((rerank_query(item, context), [units[index]['text'] for index in candidates]))
     role_candidates: list[int] = []
     if roles and title:
         role_candidates = _closest_roles(f'{context}', roles, embed, ROLE_CANDIDATES)
+        if rerank is None:
+            query = _unit_rows(embed([context], 'query'))[0]
+            documents = _unit_rows(embed([roles[index] for index in role_candidates], 'passage'))
+            similarity_answers.append([similarity_support(value) for value in documents @ query])
         requests.append((f'Job title: {context}. Is this the same kind of role as the candidate\'s target or past role?',
                          [roles[index] for index in role_candidates]))
     work_units = [index for index, unit in enumerate(units) if unit['source'].startswith(('cv.', 'experience', 'summary'))]
     domain_chosen: list[int] = []
+    domain_similarities: list[float] = []
     field = '; '.join(part for part in (analysis.get('occupation'), analysis.get('industry')) if part)
     if work_units and field:
         rows = matrix[work_units] if len(matrix) else None
         if rows is not None and len(rows):
             query = np.asarray(embed([f'{field}: {title}'], 'query')[0], dtype='<f4')
-            order = np.argsort(-(rows @ (query / max(float(np.linalg.norm(query)), 1e-9))))[:DOMAIN_CANDIDATES]
+            scores = rows @ (query / max(float(np.linalg.norm(query)), 1e-9))
+            order = np.argsort(-scores)[:DOMAIN_CANDIDATES]
             domain_chosen = [work_units[int(index)] for index in order]
+            domain_similarities = [float(scores[int(index)]) for index in order]
         else:
             domain_chosen = work_units[:DOMAIN_CANDIDATES]
         requests.append((f'Occupational field and industry of the job: {field}. '
                          'Does this CV evidence show professional background in this field?',
                          [units[index]['text'] for index in domain_chosen]))
-    answers = iter(rerank_all(rerank, requests, rerank_workers))
+        if rerank is None:
+            similarity_answers.append([similarity_support(value) for value in domain_similarities]
+                                      or [0.0] * len(domain_chosen))
+    answers = iter(similarity_answers if rerank is None else rerank_all(rerank, requests, rerank_workers))
 
     if item_plans:
         for item, row, candidates in item_plans:

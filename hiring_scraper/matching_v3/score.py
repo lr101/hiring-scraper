@@ -392,8 +392,9 @@ def match_job_v3(
     feedback_adjustment: float = 0.0,
 ) -> dict[str, Any]:
     if knots is None:
-        luna = isinstance(evidence, dict) and evidence.get('provider') in ('luna', 'claude', 'antigravity')
-        knots = W.LUNA_CALIBRATION_KNOTS if luna else W.CALIBRATION_KNOTS
+        provider = evidence.get('provider') if isinstance(evidence, dict) else None
+        knots = (W.LUNA_CALIBRATION_KNOTS if provider in ('luna', 'claude', 'antigravity')
+                 else W.STATIC_CALIBRATION_KNOTS if provider == 'static' else W.CALIBRATION_KNOTS)
     enriched = enrichment if isinstance(enrichment, dict) else lightweight_enrichment(job)
     gate_result = evaluate_gates(job, profile, enriched)
     if not isinstance(analysis, dict) or not isinstance(evidence, dict):

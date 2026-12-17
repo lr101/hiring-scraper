@@ -1,0 +1,3860 @@
+{
+ "junior_proto__job_0005": {
+  "hash": "2d8d50f0a0158057067e642eac8502d2c78288f3b3e07036d1940ee20c810156",
+  "payload": {
+   "context": "Prototype Engineer, Smart Devices (m/f/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "d0",
+     "similarity": 0.904,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Student assistant, prototyping lab: Printed and assembled functional models, wired sensors to Arduino boards and logged test data with Python scripts.",
+     "ref": "d1",
+     "similarity": 0.8725,
+     "source": "cv.experiences[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r0",
+     "similarity": 0.9282,
+     "source": "summary",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Prototyping Engineer",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "junior_proto__job_0009": {
+  "hash": "4529fa11fe276b2daa44652ef9d6c4250e61a4c9db6831069a3729fbbd3316de",
+  "payload": {
+   "context": "Warehouse Associate (m/f/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Soldering",
+     "ref": "d0",
+     "similarity": 0.8472,
+     "source": "skills",
+     "support": 0.2408
+    },
+    {
+     "quote": "Python: Test-data logging and plotting scripts",
+     "ref": "d1",
+     "similarity": 0.8461,
+     "source": "skill_evidence.Python",
+     "support": 0.2032
+    },
+    {
+     "quote": "Python: Test-data logging and plotting scripts",
+     "ref": "d2",
+     "similarity": 0.834,
+     "source": "skill_evidence.Python",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Soldering",
+     "ref": "r1",
+     "similarity": 0.8546,
+     "source": "skills",
+     "support": 0.4863
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Hardware Engineer",
+    "support": 0.2295
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "junior_proto__job_0012": {
+  "hash": "9349dd07099dfe7dcc41932018e21d508e9a6d3bd6f8954818504d14f24549ab",
+  "payload": {
+   "context": "IT-Support Mitarbeiter (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "I am looking for an innovation or prototyping role in Germany and need employer support for a work permit.",
+     "ref": "d0",
+     "similarity": 0.8184,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "I am looking for an innovation or prototyping role in Germany and need employer support for a work permit.",
+     "ref": "d1",
+     "similarity": 0.8231,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Raspberry Pi, Python, MATLAB, Design Thinking, Sensors, Test Rigs",
+     "ref": "d2",
+     "similarity": 0.8144,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "I am looking for an innovation or prototyping role in Germany and need employer support for a work permit.",
+     "ref": "r0",
+     "similarity": 0.822,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "I am looking for an innovation or prototyping role in Germany and need employer support for a work permit.",
+     "ref": "r1",
+     "similarity": 0.7992,
+     "source": "summary",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Hardware Engineer",
+    "support": 0.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "junior_proto__job_0014": {
+  "hash": "8f492cbaa810f9e5b97342766593ba9e20cc55810f189a4525002620defa6fff",
+  "payload": {
+   "context": "Technical Product Owner Schnittstellen (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Raspberry Pi, Python, MATLAB, Design Thinking, Sensors, Test Rigs",
+     "ref": "d0",
+     "similarity": 0.818,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "I am looking for an innovation or prototyping role in Germany and need employer support for a work permit.",
+     "ref": "d1",
+     "similarity": 0.8211,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "Rapid Prototyping: Built functional models for sensor products within days.",
+     "ref": "d2",
+     "similarity": 0.8351,
+     "source": "skill_evidence.Rapid Prototyping",
+     "support": 0.0
+    },
+    {
+     "quote": "Rapid Prototyping: Built functional models for sensor products within days.",
+     "ref": "d3",
+     "similarity": 0.8388,
+     "source": "skill_evidence.Rapid Prototyping",
+     "support": 0.0
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r0",
+     "similarity": 0.8525,
+     "source": "summary",
+     "support": 0.4173
+    },
+    {
+     "quote": "Skills: Raspberry Pi, Python, MATLAB, Design Thinking, Sensors, Test Rigs",
+     "ref": "r1",
+     "similarity": 0.8388,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Raspberry Pi, Python, MATLAB, Design Thinking, Sensors, Test Rigs",
+     "ref": "r2",
+     "similarity": 0.8206,
+     "source": "skills",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Hardware Engineer",
+    "support": 0.2036
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "junior_proto__job_0021": {
+  "hash": "d9f89f07a2cd0ce33c00af001b383b0734a30ab1bc1aa04b7f856b8d5a444b84",
+  "payload": {
+   "context": "Junior Hardware Engineer (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "d0",
+     "similarity": 0.8648,
+     "source": "skills",
+     "support": 0.8282
+    },
+    {
+     "quote": "Junior Prototyping Engineer",
+     "ref": "d1",
+     "similarity": 0.8875,
+     "source": "cv.experiences[1].title",
+     "support": 1.0
+    },
+    {
+     "quote": "Junior Prototyping Engineer",
+     "ref": "d2",
+     "similarity": 0.8671,
+     "source": "cv.experiences[1].title",
+     "support": 0.9032
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r0",
+     "similarity": 0.8843,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "r1",
+     "similarity": 0.8703,
+     "source": "skills",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Hardware Engineer",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "junior_proto__job_0035": {
+  "hash": "3e8224b6ffc0a2e3536cc3b3e67492042a56c28afbd1a9db84bb2fc048763e69",
+  "payload": {
+   "context": "Prototyping Engineer (m/f/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "d0",
+     "similarity": 0.8809,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Autodesk Inventor: Designed housings and brackets for prototypes.",
+     "ref": "d1",
+     "similarity": 0.9068,
+     "source": "skill_evidence.Autodesk Inventor",
+     "support": 1.0
+    },
+    {
+     "quote": "Junior Prototyping Engineer: Built three functional prototypes for a smart-home sensor line, designed housings in Autodesk Inventor, ran vibration and temperature tests and wrote test reports.",
+     "ref": "d2",
+     "similarity": 0.8711,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "d3",
+     "similarity": 0.8684,
+     "source": "summary",
+     "support": 0.9472
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r0",
+     "similarity": 0.9041,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r1",
+     "similarity": 0.8993,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "r2",
+     "similarity": 0.8757,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "r3",
+     "similarity": 0.9005,
+     "source": "skills",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Prototyping Engineer",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "junior_proto__job_0051": {
+  "hash": "1d985e16424c2be11671a1afc7572db6f1dd95472fad18185d9a4728694d8016",
+  "payload": {
+   "context": "Entwicklungsingenieur Prototypenbau (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Junior Prototyping Engineer",
+     "ref": "d0",
+     "similarity": 0.8412,
+     "source": "cv.experiences[1].title",
+     "support": 0.0385
+    },
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "d1",
+     "similarity": 0.8594,
+     "source": "skills",
+     "support": 0.647
+    },
+    {
+     "quote": "Junior Prototyping Engineer",
+     "ref": "d2",
+     "similarity": 0.8387,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Junior Prototyping Engineer",
+     "ref": "d3",
+     "similarity": 0.8626,
+     "source": "cv.experiences[1].title",
+     "support": 0.7531
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r0",
+     "similarity": 0.8929,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Junior Prototyping Engineer",
+     "ref": "r1",
+     "similarity": 0.8784,
+     "source": "cv.experiences[1].title",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "r3",
+     "similarity": 0.8719,
+     "source": "skills",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Prototyping Engineer",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "junior_proto__job_0052": {
+  "hash": "83ec8c5e9a17a1c33daf7e8f502228b6ffe9873573319545d683b60a80e73096",
+  "payload": {
+   "context": "Innovation Engineer – Rapid Prototyping (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Rapid Prototyping: Built functional models for sensor products within days.",
+     "ref": "d0",
+     "similarity": 0.8739,
+     "source": "skill_evidence.Rapid Prototyping",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "d1",
+     "similarity": 0.8975,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "d2",
+     "similarity": 0.8581,
+     "source": "skills",
+     "support": 0.6021
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r0",
+     "similarity": 0.8946,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r1",
+     "similarity": 0.8966,
+     "source": "summary",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Innovation Engineer",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "junior_proto__job_0055": {
+  "hash": "ef3016e450cef38cce34418e5777c6f87b34bb6c0f4b266f1edd3c5aab6fc65c",
+  "payload": {
+   "context": "Junior Entwicklungsingenieur Mechatronik (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "d0",
+     "similarity": 0.8596,
+     "source": "summary",
+     "support": 0.6522
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "d1",
+     "similarity": 0.8554,
+     "source": "summary",
+     "support": 0.5142
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "d2",
+     "similarity": 0.8634,
+     "source": "summary",
+     "support": 0.7795
+    },
+    {
+     "quote": "Mechanical Engineering (part-time): Part-time master's programme, in progress.",
+     "ref": "r0",
+     "similarity": 0.8865,
+     "source": "cv.education[1]",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Junior Development Engineer",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "junior_proto__job_0065": {
+  "hash": "fabe2b74fa3704867165c93c4ae215540a6fafbd2910c34732a987bb869a0bd0",
+  "payload": {
+   "context": "Hardware Prototyping Engineer – Wearables (m/f/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "d0",
+     "similarity": 0.8758,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "3D Printing: FDM and resin printing, post-processing and fit tests.",
+     "ref": "d1",
+     "similarity": 0.8632,
+     "source": "skill_evidence.3D Printing",
+     "support": 0.7719
+    },
+    {
+     "quote": "Student assistant, prototyping lab: Printed and assembled functional models, wired sensors to Arduino boards and logged test data with Python scripts.",
+     "ref": "d2",
+     "similarity": 0.8782,
+     "source": "cv.experiences[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r0",
+     "similarity": 0.8826,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r1",
+     "similarity": 0.8715,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "I am looking for an innovation or prototyping role in Germany and need employer support for a work permit.",
+     "ref": "r2",
+     "similarity": 0.8672,
+     "source": "summary",
+     "support": 0.9076
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Hardware Engineer",
+    "support": 0.7971
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "junior_proto__job_0146": {
+  "hash": "4c1177c646984572fbcede27c5eb1135374eff994221c0676abfacc5c7d639fb",
+  "payload": {
+   "context": "Hardware Prototyping Engineer – Wearables (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "d0",
+     "similarity": 0.8506,
+     "source": "summary",
+     "support": 0.3532
+    },
+    {
+     "quote": "Skills: Rapid Prototyping, 3D Printing, CAD, Autodesk Inventor, KiCad, Arduino",
+     "ref": "d1",
+     "similarity": 0.8474,
+     "source": "skills",
+     "support": 0.2477
+    },
+    {
+     "quote": "Student assistant, prototyping lab: Printed and assembled functional models, wired sensors to Arduino boards and logged test data with Python scripts.",
+     "ref": "d2",
+     "similarity": 0.8531,
+     "source": "cv.experiences[0]",
+     "support": 0.4376
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r0",
+     "similarity": 0.8545,
+     "source": "summary",
+     "support": 0.4821
+    },
+    {
+     "quote": "Mechatronics engineer with two years of hands-on prototyping experience, mostly through a student job and a junior role.",
+     "ref": "r1",
+     "similarity": 0.8545,
+     "source": "summary",
+     "support": 0.482
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Hardware Engineer",
+    "support": 0.7108
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0002": {
+  "hash": "7ce06d8344632433bc4f7bf7f59b9f4a529a12de7be0c33398261b973fa6ff07",
+  "payload": {
+   "context": "Instructional Designer (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Instructional Design: Designed blended learning paths from needs analysis to evaluation.",
+     "ref": "d0",
+     "similarity": 0.8882,
+     "source": "skill_evidence.Instructional Design",
+     "support": 1.0
+    },
+    {
+     "quote": "Instructional Design: Designed blended learning paths from needs analysis to evaluation.",
+     "ref": "d1",
+     "similarity": 0.8834,
+     "source": "skill_evidence.Instructional Design",
+     "support": 1.0
+    },
+    {
+     "quote": "Instructional Design: Designed blended learning paths from needs analysis to evaluation.",
+     "ref": "d2",
+     "similarity": 0.8854,
+     "source": "skill_evidence.Instructional Design",
+     "support": 1.0
+    },
+    {
+     "quote": "Instructional Design: Designed blended learning paths from needs analysis to evaluation.",
+     "ref": "r0",
+     "similarity": 0.8657,
+     "source": "skill_evidence.Instructional Design",
+     "support": 0.8564
+    },
+    {
+     "quote": "Skills: Instructional Design, Learning Needs Analysis, Onboarding, Facilitation, LMS Administration, Articulate Storyline",
+     "ref": "r1",
+     "similarity": 0.8846,
+     "source": "skills",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Instructional Designer",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0003": {
+  "hash": "784f5f909c8bc696934c06b0ef1ee708588c5630b8e52a67f1ce7f97520e1296",
+  "payload": {
+   "context": "Training Manager – Leadership Programmes (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Training Coordinator",
+     "ref": "d0",
+     "similarity": 0.8548,
+     "source": "cv.experiences[0].title",
+     "support": 0.4943
+    },
+    {
+     "quote": "Training Coordinator",
+     "ref": "d1",
+     "similarity": 0.8583,
+     "source": "cv.experiences[0].title",
+     "support": 0.6097
+    },
+    {
+     "quote": "Skills: Workshop Design, Training Evaluation, Coaching, Stakeholder Management, E-Learning, Adult Learning",
+     "ref": "d2",
+     "similarity": 0.8612,
+     "source": "skills",
+     "support": 0.7082
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "r0",
+     "similarity": 0.8793,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Training Coordinator",
+     "ref": "r1",
+     "similarity": 0.8462,
+     "source": "cv.experiences[0].title",
+     "support": 0.2083
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Training Manager",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0017": {
+  "hash": "7f3f7006cb05fb404ccd8d5d5ea3acde87f0fe8a4c60362124c619f2ee98a317",
+  "payload": {
+   "context": "Trainer Onboarding (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Training Coordinator",
+     "ref": "d0",
+     "similarity": 0.8378,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Training Coordinator",
+     "ref": "d1",
+     "similarity": 0.8335,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Training Coordinator",
+     "ref": "d2",
+     "similarity": 0.8149,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "r0",
+     "similarity": 0.8271,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "Training Coordinator",
+     "ref": "r2",
+     "similarity": 0.8224,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Training Coordinator",
+     "ref": "r3",
+     "similarity": 0.8157,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Onboarding Manager",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0032": {
+  "hash": "83ac436b9112e70a39eb8760b982c8776b8578323eded3aca2d76e5d91282b94",
+  "payload": {
+   "context": "Recruiter (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "d0",
+     "similarity": 0.8355,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    },
+    {
+     "quote": "I run needs analyses with business leaders, build blended learning in Articulate and the LMS, facilitate workshops and measure impact with simple evaluation models.",
+     "ref": "d1",
+     "similarity": 0.8404,
+     "source": "summary",
+     "support": 0.0132
+    },
+    {
+     "quote": "I run needs analyses with business leaders, build blended learning in Articulate and the LMS, facilitate workshops and measure impact with simple evaluation models.",
+     "ref": "d2",
+     "similarity": 0.8337,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "r0",
+     "similarity": 0.8422,
+     "source": "summary",
+     "support": 0.0726
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Learning and Development Specialist",
+    "support": 0.2992
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0033": {
+  "hash": "8072369c1cf1cbb7edfbbc7c28d74019aea17666e671d8a064b33945236fc09a",
+  "payload": {
+   "context": "Operations Analyst Kundenservice (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "I run needs analyses with business leaders, build blended learning in Articulate and the LMS, facilitate workshops and measure impact with simple evaluation models.",
+     "ref": "d0",
+     "similarity": 0.8062,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "I run needs analyses with business leaders, build blended learning in Articulate and the LMS, facilitate workshops and measure impact with simple evaluation models.",
+     "ref": "d1",
+     "similarity": 0.8217,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "I run needs analyses with business leaders, build blended learning in Articulate and the LMS, facilitate workshops and measure impact with simple evaluation models.",
+     "ref": "d2",
+     "similarity": 0.8038,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "I run needs analyses with business leaders, build blended learning in Articulate and the LMS, facilitate workshops and measure impact with simple evaluation models.",
+     "ref": "d3",
+     "similarity": 0.8154,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "I run needs analyses with business leaders, build blended learning in Articulate and the LMS, facilitate workshops and measure impact with simple evaluation models.",
+     "ref": "r0",
+     "similarity": 0.8186,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "r1",
+     "similarity": 0.8265,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "I run needs analyses with business leaders, build blended learning in Articulate and the LMS, facilitate workshops and measure impact with simple evaluation models.",
+     "ref": "r2",
+     "similarity": 0.8187,
+     "source": "summary",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Onboarding Manager",
+    "support": 0.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0039": {
+  "hash": "2b4b5ececdcdb0b657b2ae3690d834ea58b9973c819659c97cf2f1a356487da0",
+  "payload": {
+   "context": "Sales Enablement Trainer (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Learning and Development Specialist: Designed an onboarding programme for 300 new hires per year, ran training needs analyses with team leads and built e-learning modules in Articulate Storyline.",
+     "ref": "d0",
+     "similarity": 0.8515,
+     "source": "cv.experiences[1]",
+     "support": 0.3822
+    },
+    {
+     "quote": "Skills: Workshop Design, Training Evaluation, Coaching, Stakeholder Management, E-Learning, Adult Learning",
+     "ref": "d1",
+     "similarity": 0.8457,
+     "source": "skills",
+     "support": 0.1909
+    },
+    {
+     "quote": "I run needs analyses with business leaders, build blended learning in Articulate and the LMS, facilitate workshops and measure impact with simple evaluation models.",
+     "ref": "d2",
+     "similarity": 0.8349,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "r0",
+     "similarity": 0.8538,
+     "source": "summary",
+     "support": 0.4616
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "r1",
+     "similarity": 0.8473,
+     "source": "cv.experiences[1].title",
+     "support": 0.2439
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Training Manager",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0043": {
+  "hash": "8a83a64b65ebcee0fc34c6a27734f2779901234db5fdf46fe88bebc1bbd7745b",
+  "payload": {
+   "context": "Talent Development Manager (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Learning and Development Specialist: Designed an onboarding programme for 300 new hires per year, ran training needs analyses with team leads and built e-learning modules in Articulate Storyline.",
+     "ref": "d0",
+     "similarity": 0.869,
+     "source": "cv.experiences[1]",
+     "support": 0.9653
+    },
+    {
+     "quote": "Senior L&D Specialist: Designs the leadership development curriculum, facilitates workshops, trains internal facilitators, evaluates programmes with Kirkpatrick levels 1-3 and reports completion and impact data to HR leadership.",
+     "ref": "d1",
+     "similarity": 0.8583,
+     "source": "cv.experiences[2]",
+     "support": 0.6116
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "d2",
+     "similarity": 0.8444,
+     "source": "summary",
+     "support": 0.1476
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "r0",
+     "similarity": 0.8754,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "r1",
+     "similarity": 0.8545,
+     "source": "cv.experiences[1].title",
+     "support": 0.4842
+    },
+    {
+     "quote": "Training Coordinator",
+     "ref": "r2",
+     "similarity": 0.8241,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "r3",
+     "similarity": 0.8222,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Learning and Development Specialist",
+    "support": 0.7477
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0066": {
+  "hash": "b4f6641872f17b17ab5529c92a2b9acd1518a54f1bdc3ca1df573e519a881cc7",
+  "payload": {
+   "context": "Business Trainer – German-language Workshops (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Facilitation: Facilitates workshops of 8 to 25 participants, in English.",
+     "ref": "d0",
+     "similarity": 0.8571,
+     "source": "skill_evidence.Facilitation",
+     "support": 0.5705
+    },
+    {
+     "quote": "Skills: Workshop Design, Training Evaluation, Coaching, Stakeholder Management, E-Learning, Adult Learning",
+     "ref": "d1",
+     "similarity": 0.844,
+     "source": "skills",
+     "support": 0.1336
+    },
+    {
+     "quote": "Facilitation: Facilitates workshops of 8 to 25 participants, in English.",
+     "ref": "r0",
+     "similarity": 0.8497,
+     "source": "skill_evidence.Facilitation",
+     "support": 0.3236
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Training Manager",
+    "support": 0.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0078": {
+  "hash": "18f2414a0b88da53e95dda614400f0a4b902a355db6d0af4d0359dfdd12008a8",
+  "payload": {
+   "context": "Referent Personalentwicklung (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "d0",
+     "similarity": 0.8392,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "d1",
+     "similarity": 0.8526,
+     "source": "cv.experiences[1].title",
+     "support": 0.4189
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "d2",
+     "similarity": 0.8523,
+     "source": "cv.experiences[1].title",
+     "support": 0.4102
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "d3",
+     "similarity": 0.8495,
+     "source": "cv.experiences[1].title",
+     "support": 0.3166
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "r0",
+     "similarity": 0.8467,
+     "source": "cv.experiences[1].title",
+     "support": 0.225
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "r1",
+     "similarity": 0.8434,
+     "source": "summary",
+     "support": 0.1128
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "r2",
+     "similarity": 0.8428,
+     "source": "cv.experiences[1].title",
+     "support": 0.0927
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "People Development Partner",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0094": {
+  "hash": "89725e4f1ea33bfa114fec263666c9e468ebd4017b7cfa44f59c39129428d9e8",
+  "payload": {
+   "context": "Customer Education Specialist (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "d0",
+     "similarity": 0.8645,
+     "source": "cv.experiences[1].title",
+     "support": 0.8174
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "d1",
+     "similarity": 0.8452,
+     "source": "cv.experiences[1].title",
+     "support": 0.1726
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "d2",
+     "similarity": 0.8627,
+     "source": "cv.experiences[1].title",
+     "support": 0.7552
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "r0",
+     "similarity": 0.8634,
+     "source": "cv.experiences[1].title",
+     "support": 0.7784
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "r1",
+     "similarity": 0.8424,
+     "source": "cv.experiences[1].title",
+     "support": 0.0794
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "r2",
+     "similarity": 0.8404,
+     "source": "cv.experiences[1].title",
+     "support": 0.0139
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Learning and Development Specialist",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0104": {
+  "hash": "dc6643ac2ecba43f5001dc93e867c080c2787646b9cdf2b9d1553a665dd29f30",
+  "payload": {
+   "context": "L&D Programme Coordinator (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Training Coordinator: Scheduled and administered classroom trainings for a logistics company, managed the LMS catalogue and collected participant feedback.",
+     "ref": "d0",
+     "similarity": 0.8805,
+     "source": "cv.experiences[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Training Coordinator: Scheduled and administered classroom trainings for a logistics company, managed the LMS catalogue and collected participant feedback.",
+     "ref": "d1",
+     "similarity": 0.8849,
+     "source": "cv.experiences[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "d2",
+     "similarity": 0.8519,
+     "source": "summary",
+     "support": 0.396
+    },
+    {
+     "quote": "Training Coordinator",
+     "ref": "r0",
+     "similarity": 0.885,
+     "source": "cv.experiences[0].title",
+     "support": 1.0
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "r1",
+     "similarity": 0.871,
+     "source": "summary",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Senior L&D Specialist",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0141": {
+  "hash": "ebc424a5119b9d7ab17d28394f3eae7fb2f0f0b55013c96778f5c504a645a149",
+  "payload": {
+   "context": "Instructional Designer (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Instructional Design: Designed blended learning paths from needs analysis to evaluation.",
+     "ref": "d0",
+     "similarity": 0.8759,
+     "source": "skill_evidence.Instructional Design",
+     "support": 1.0
+    },
+    {
+     "quote": "Instructional Design: Designed blended learning paths from needs analysis to evaluation.",
+     "ref": "d1",
+     "similarity": 0.8686,
+     "source": "skill_evidence.Instructional Design",
+     "support": 0.9546
+    },
+    {
+     "quote": "Instructional Design: Designed blended learning paths from needs analysis to evaluation.",
+     "ref": "d2",
+     "similarity": 0.8747,
+     "source": "skill_evidence.Instructional Design",
+     "support": 1.0
+    },
+    {
+     "quote": "Instructional Design: Designed blended learning paths from needs analysis to evaluation.",
+     "ref": "r0",
+     "similarity": 0.8573,
+     "source": "skill_evidence.Instructional Design",
+     "support": 0.5772
+    },
+    {
+     "quote": "Skills: Instructional Design, Learning Needs Analysis, Onboarding, Facilitation, LMS Administration, Articulate Storyline",
+     "ref": "r1",
+     "similarity": 0.872,
+     "source": "skills",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Instructional Designer",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0144": {
+  "hash": "47c09c1fcd2e25b0fbe3e5b9d16388570a4450241cec1714ceb154d1a3dd6e5e",
+  "payload": {
+   "context": "Sales Enablement Trainer (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Learning and Development Specialist: Designed an onboarding programme for 300 new hires per year, ran training needs analyses with team leads and built e-learning modules in Articulate Storyline.",
+     "ref": "d0",
+     "similarity": 0.8302,
+     "source": "cv.experiences[1]",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Workshop Design, Training Evaluation, Coaching, Stakeholder Management, E-Learning, Adult Learning",
+     "ref": "d1",
+     "similarity": 0.8214,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Workshop Design, Training Evaluation, Coaching, Stakeholder Management, E-Learning, Adult Learning",
+     "ref": "d2",
+     "similarity": 0.8105,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "r0",
+     "similarity": 0.8411,
+     "source": "summary",
+     "support": 0.0362
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "r1",
+     "similarity": 0.8233,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Training Manager",
+    "support": 0.6596
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ld_specialist__job_0145": {
+  "hash": "67b31b143a722585c935021cfc4bcc329f2d29d80a61ac71ddbccb84312d6809",
+  "payload": {
+   "context": "Talent Development Manager (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Learning and Development Specialist: Designed an onboarding programme for 300 new hires per year, ran training needs analyses with team leads and built e-learning modules in Articulate Storyline.",
+     "ref": "d0",
+     "similarity": 0.8469,
+     "source": "cv.experiences[1]",
+     "support": 0.2306
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "d1",
+     "similarity": 0.8361,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Learning and Development Specialist: Designed an onboarding programme for 300 new hires per year, ran training needs analyses with team leads and built e-learning modules in Articulate Storyline.",
+     "ref": "d2",
+     "similarity": 0.8247,
+     "source": "cv.experiences[1]",
+     "support": 0.0
+    },
+    {
+     "quote": "L&D specialist with nine years of experience designing onboarding and leadership programmes for 200 to 2,000 employees.",
+     "ref": "r0",
+     "similarity": 0.8499,
+     "source": "summary",
+     "support": 0.3295
+    },
+    {
+     "quote": "Learning and Development Specialist",
+     "ref": "r1",
+     "similarity": 0.8306,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Workshop Design, Training Evaluation, Coaching, Stakeholder Management, E-Learning, Adult Learning",
+     "ref": "r2",
+     "similarity": 0.8277,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Learning and Development Specialist: Designed an onboarding programme for 300 new hires per year, ran training needs analyses with team leads and built e-learning modules in Articulate Storyline.",
+     "ref": "r3",
+     "similarity": 0.8058,
+     "source": "cv.experiences[1]",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Learning and Development Specialist",
+    "support": 0.4785
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0006": {
+  "hash": "40b24575747eadd01fd9045478cfae3ac105ec0b4a82459c80f26ac12836b57d",
+  "payload": {
+   "context": "Lagerleiter (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Lagermitarbeiter Kommissionierung: Kommissionierung, Wareneingang, Verladung und Bestandskontrolle im Handelslager.",
+     "ref": "d0",
+     "similarity": 0.9076,
+     "source": "cv.experiences[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Schichtleiter Lager: Führung einer Schicht mit 10 Mitarbeitenden, Verteilung der Aufträge, Abstimmung mit Disposition und Spedition, Einweisung neuer Kollegen.",
+     "ref": "d1",
+     "similarity": 0.8792,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Fachkraft für Lagerlogistik und Teamleiter mit 15 Jahren Berufserfahrung im Mehrschichtbetrieb.",
+     "ref": "d2",
+     "similarity": 0.8669,
+     "source": "summary",
+     "support": 0.8954
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d3",
+     "similarity": 0.8745,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Fachkraft für Lagerlogistik und Teamleiter mit 15 Jahren Berufserfahrung im Mehrschichtbetrieb.",
+     "ref": "r0",
+     "similarity": 0.9076,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Teamleiter Logistik: Verantwortung für Wareneingang und Versand mit 22 Mitarbeitenden in drei Schichten, Schichtplanung, Kennzahlen zu Termintreue und Fehlerquote, Arbeitssicherheitsunterweisungen, Inventurorganisation, Pflege der Lagerdate",
+     "ref": "r1",
+     "similarity": 0.8628,
+     "source": "cv.experiences[2]",
+     "support": 0.7607
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik: Abgeschlossene Berufsausbildung (IHK).",
+     "ref": "r2",
+     "similarity": 0.8983,
+     "source": "cv.education[0]",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Lagerleiter",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0008": {
+  "hash": "c706d1bd3225eb3e5d0735453d9caf1c94d64672a3ed8c144fded0200e1ce4a7",
+  "payload": {
+   "context": "Arbeitsvorbereiter / Produktionsplaner (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: SAP EWM, Arbeitssicherheit, Inventur, Flurförderzeuge, Kennzahlen, Personaleinsatzplanung",
+     "ref": "d0",
+     "similarity": 0.8638,
+     "source": "skills",
+     "support": 0.7947
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d1",
+     "similarity": 0.8516,
+     "source": "skills",
+     "support": 0.3869
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d2",
+     "similarity": 0.866,
+     "source": "skills",
+     "support": 0.8674
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d3",
+     "similarity": 0.8468,
+     "source": "skills",
+     "support": 0.2275
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik: Abgeschlossene Berufsausbildung (IHK).",
+     "ref": "r0",
+     "similarity": 0.8633,
+     "source": "cv.education[0]",
+     "support": 0.7765
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "r1",
+     "similarity": 0.8627,
+     "source": "skills",
+     "support": 0.7554
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Fachkraft für Lagerlogistik",
+    "support": 0.0633
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0009": {
+  "hash": "8ac0ca85cabca2e5be979f776f8371544c5898ba7c1a54756f50d9eeb8e62632",
+  "payload": {
+   "context": "Warehouse Associate (m/f/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "d0",
+     "similarity": 0.8551,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 0.5022
+    },
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "d1",
+     "similarity": 0.8447,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 0.158
+    },
+    {
+     "quote": "Arbeitssicherheit: Führt Unterweisungen durch und dokumentiert sie.",
+     "ref": "d2",
+     "similarity": 0.8577,
+     "source": "skill_evidence.Arbeitssicherheit",
+     "support": 0.5916
+    },
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "r1",
+     "similarity": 0.8657,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 0.8565
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Lagermitarbeiter Kommissionierung",
+    "support": 0.9443
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0016": {
+  "hash": "67bbee1c0425d71df8a172b9202b040d0bc933d1ac4f57a936ba65ee5cb999c9",
+  "payload": {
+   "context": "Fachkraft für Lagerlogistik (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d0",
+     "similarity": 0.9169,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik: Abgeschlossene Berufsausbildung (IHK).",
+     "ref": "d1",
+     "similarity": 0.8871,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik",
+     "ref": "d2",
+     "similarity": 0.8899,
+     "source": "cv.education[0].title",
+     "support": 1.0
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik: Abgeschlossene Berufsausbildung (IHK).",
+     "ref": "r0",
+     "similarity": 0.9495,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik",
+     "ref": "r1",
+     "similarity": 0.8972,
+     "source": "cv.education[0].title",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Fachkraft für Lagerlogistik",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0019": {
+  "hash": "7486aea2eeed382947083cc16aa13e60964e1efaa73880e558b5843e38fa909b",
+  "payload": {
+   "context": "Schichtleiter Lager (m/w/d) Dreischicht",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Schichtleiter Lager: Führung einer Schicht mit 10 Mitarbeitenden, Verteilung der Aufträge, Abstimmung mit Disposition und Spedition, Einweisung neuer Kollegen.",
+     "ref": "d0",
+     "similarity": 0.9223,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Schichtleiter Lager: Führung einer Schicht mit 10 Mitarbeitenden, Verteilung der Aufträge, Abstimmung mit Disposition und Spedition, Einweisung neuer Kollegen.",
+     "ref": "d1",
+     "similarity": 0.9105,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "d2",
+     "similarity": 0.8937,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 1.0
+    },
+    {
+     "quote": "Schichtleiter Lager: Führung einer Schicht mit 10 Mitarbeitenden, Verteilung der Aufträge, Abstimmung mit Disposition und Spedition, Einweisung neuer Kollegen.",
+     "ref": "d3",
+     "similarity": 0.9007,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik: Abgeschlossene Berufsausbildung (IHK).",
+     "ref": "r0",
+     "similarity": 0.9114,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "r1",
+     "similarity": 0.9028,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "r2",
+     "similarity": 0.9128,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 1.0
+    },
+    {
+     "quote": "Flurförderzeugschein",
+     "ref": "r3",
+     "similarity": 0.8944,
+     "source": "certifications",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Schichtleiter Lager",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0049": {
+  "hash": "7add5e35e42529d5a8b01e124039f54e8b4081252d77fbef7cc70e2be54d0062",
+  "payload": {
+   "context": "Warehouse Team Leader (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d0",
+     "similarity": 0.8617,
+     "source": "skills",
+     "support": 0.7249
+    },
+    {
+     "quote": "Arbeitssicherheit: Führt Unterweisungen durch und dokumentiert sie.",
+     "ref": "d1",
+     "similarity": 0.8583,
+     "source": "skill_evidence.Arbeitssicherheit",
+     "support": 0.6108
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d2",
+     "similarity": 0.8546,
+     "source": "skills",
+     "support": 0.4854
+    },
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "r0",
+     "similarity": 0.8586,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 0.6214
+    },
+    {
+     "quote": "SAP EWM: Tägliche Nutzung für Wareneingang, Umlagerung und Versand.",
+     "ref": "r1",
+     "similarity": 0.8594,
+     "source": "skill_evidence.SAP EWM",
+     "support": 0.6479
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Teamleiter Logistik",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0064": {
+  "hash": "f79b2b09faf71d970f8c062c161b11fc7772760b76002b6c580e5a8207713058",
+  "payload": {
+   "context": "Praktikum Logistikmanagement (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Teamleiter Logistik",
+     "ref": "d0",
+     "similarity": 0.8663,
+     "source": "cv.experiences[2].title",
+     "support": 0.8782
+    },
+    {
+     "quote": "Fachkraft für Lagerlogistik und Teamleiter mit 15 Jahren Berufserfahrung im Mehrschichtbetrieb.",
+     "ref": "d1",
+     "similarity": 0.8698,
+     "source": "summary",
+     "support": 0.9945
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik: Abgeschlossene Berufsausbildung (IHK).",
+     "ref": "d2",
+     "similarity": 0.8545,
+     "source": "cv.education[0]",
+     "support": 0.4839
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik: Abgeschlossene Berufsausbildung (IHK).",
+     "ref": "r0",
+     "similarity": 0.8764,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "r1",
+     "similarity": 0.8591,
+     "source": "skills",
+     "support": 0.6359
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Fachkraft für Lagerlogistik",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0069": {
+  "hash": "2a9bd0d82e6fd8deb9fc1a1a424b029a5cec7fe32a5a83ad2325cb77fd5f721b",
+  "payload": {
+   "context": "Teamleiter Logistik (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Fachkraft für Lagerlogistik und Teamleiter mit 15 Jahren Berufserfahrung im Mehrschichtbetrieb.",
+     "ref": "d0",
+     "similarity": 0.8868,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Teamleiter Logistik: Verantwortung für Wareneingang und Versand mit 22 Mitarbeitenden in drei Schichten, Schichtplanung, Kennzahlen zu Termintreue und Fehlerquote, Arbeitssicherheitsunterweisungen, Inventurorganisation, Pflege der Lagerdate",
+     "ref": "d1",
+     "similarity": 0.898,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Teamleiter Logistik: Verantwortung für Wareneingang und Versand mit 22 Mitarbeitenden in drei Schichten, Schichtplanung, Kennzahlen zu Termintreue und Fehlerquote, Arbeitssicherheitsunterweisungen, Inventurorganisation, Pflege der Lagerdate",
+     "ref": "d2",
+     "similarity": 0.9074,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Arbeitssicherheit: Führt Unterweisungen durch und dokumentiert sie.",
+     "ref": "d3",
+     "similarity": 0.8922,
+     "source": "skill_evidence.Arbeitssicherheit",
+     "support": 1.0
+    },
+    {
+     "quote": "Teamleiter Logistik: Verantwortung für Wareneingang und Versand mit 22 Mitarbeitenden in drei Schichten, Schichtplanung, Kennzahlen zu Termintreue und Fehlerquote, Arbeitssicherheitsunterweisungen, Inventurorganisation, Pflege der Lagerdate",
+     "ref": "d4",
+     "similarity": 0.9172,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Fachkraft für Lagerlogistik und Teamleiter mit 15 Jahren Berufserfahrung im Mehrschichtbetrieb.",
+     "ref": "r0",
+     "similarity": 0.9169,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Fachkraft für Lagerlogistik und Teamleiter mit 15 Jahren Berufserfahrung im Mehrschichtbetrieb.",
+     "ref": "r1",
+     "similarity": 0.9154,
+     "source": "summary",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Teamleiter Logistik",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0071": {
+  "hash": "c34d08ff0f4dfda08888c7027d5617982a498370bd81bce6db8bcd5410cd1afd",
+  "payload": {
+   "context": "Buchhalter (m/w/d) Kreditoren",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Arbeitssicherheit: Führt Unterweisungen durch und dokumentiert sie.",
+     "ref": "d0",
+     "similarity": 0.8443,
+     "source": "skill_evidence.Arbeitssicherheit",
+     "support": 0.1434
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d1",
+     "similarity": 0.8418,
+     "source": "skills",
+     "support": 0.06
+    },
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "d2",
+     "similarity": 0.8331,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 0.0
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik: Abgeschlossene Berufsausbildung (IHK).",
+     "ref": "r0",
+     "similarity": 0.8497,
+     "source": "cv.education[0]",
+     "support": 0.3221
+    },
+    {
+     "quote": "Skills: SAP EWM, Arbeitssicherheit, Inventur, Flurförderzeuge, Kennzahlen, Personaleinsatzplanung",
+     "ref": "r1",
+     "similarity": 0.8476,
+     "source": "skills",
+     "support": 0.2546
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Teamleiter Versand",
+    "support": 0.3846
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0086": {
+  "hash": "7c47ae11b63913d09d8d17d81b835530987a6ce1b973cce88177f41d376dc638",
+  "payload": {
+   "context": "Pflegefachkraft (m/w/d) Seniorenzentrum",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Fachkraft für Lagerlogistik und Teamleiter mit 15 Jahren Berufserfahrung im Mehrschichtbetrieb.",
+     "ref": "d0",
+     "similarity": 0.8426,
+     "source": "summary",
+     "support": 0.0865
+    },
+    {
+     "quote": "Arbeitssicherheit: Führt Unterweisungen durch und dokumentiert sie.",
+     "ref": "d1",
+     "similarity": 0.843,
+     "source": "skill_evidence.Arbeitssicherheit",
+     "support": 0.1
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d2",
+     "similarity": 0.8483,
+     "source": "skills",
+     "support": 0.2767
+    },
+    {
+     "quote": "Mitarbeiterführung: Seit neun Jahren Führung von Teams mit bis zu 22 Personen.",
+     "ref": "d3",
+     "similarity": 0.8462,
+     "source": "skill_evidence.Mitarbeiterführung",
+     "support": 0.2073
+    },
+    {
+     "quote": "Ausbildung Fachkraft für Lagerlogistik: Abgeschlossene Berufsausbildung (IHK).",
+     "ref": "r0",
+     "similarity": 0.8704,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "r2",
+     "similarity": 0.885,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Fachkraft für Lagerlogistik",
+    "support": 0.4885
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0106": {
+  "hash": "effac6e64adc85b0322b2d52f813c20160afa2e681f212a269888e37b714fc04",
+  "payload": {
+   "context": "Projektleiter Montage (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "d0",
+     "similarity": 0.867,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 0.8987
+    },
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "d1",
+     "similarity": 0.8542,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 0.4748
+    },
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "d2",
+     "similarity": 0.8283,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 0.0
+    },
+    {
+     "quote": "Fachkraft für Lagerlogistik und Teamleiter mit 15 Jahren Berufserfahrung im Mehrschichtbetrieb.",
+     "ref": "r0",
+     "similarity": 0.8532,
+     "source": "summary",
+     "support": 0.4385
+    },
+    {
+     "quote": "Schichtplanung: Erstellt Dienstpläne im Dreischichtbetrieb.",
+     "ref": "r1",
+     "similarity": 0.8594,
+     "source": "skill_evidence.Schichtplanung",
+     "support": 0.6476
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Teamleiter Logistik",
+    "support": 0.6306
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0134": {
+  "hash": "8af81b91bdc2e2938ceed9a30dca3bc22382ea45f007f8f1da8308429364c330",
+  "payload": {
+   "context": "Warehouse Manager (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d0",
+     "similarity": 0.8542,
+     "source": "skills",
+     "support": 0.4745
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d1",
+     "similarity": 0.8651,
+     "source": "skills",
+     "support": 0.837
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d2",
+     "similarity": 0.8552,
+     "source": "skills",
+     "support": 0.5071
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "d3",
+     "similarity": 0.866,
+     "source": "skills",
+     "support": 0.8658
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "r0",
+     "similarity": 0.85,
+     "source": "skills",
+     "support": 0.3324
+    },
+    {
+     "quote": "Skills: SAP EWM, Arbeitssicherheit, Inventur, Flurförderzeuge, Kennzahlen, Personaleinsatzplanung",
+     "ref": "r1",
+     "similarity": 0.8567,
+     "source": "skills",
+     "support": 0.5576
+    },
+    {
+     "quote": "Skills: Mitarbeiterführung, Schichtplanung, Kommissionierung, Wareneingang, Versand, Lagerverwaltung",
+     "ref": "r2",
+     "similarity": 0.8521,
+     "source": "skills",
+     "support": 0.4023
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Fachkraft für Lagerlogistik",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "logistics_lead__job_0148": {
+  "hash": "8f5b14e6e57f112947aa9bf2c7df3104a1c5bd5a24fc61f9edb6e23ebfb4daad",
+  "payload": {
+   "context": "Teamleiter Lagerbetrieb (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Schichtleiter Lager: Führung einer Schicht mit 10 Mitarbeitenden, Verteilung der Aufträge, Abstimmung mit Disposition und Spedition, Einweisung neuer Kollegen.",
+     "ref": "d0",
+     "similarity": 0.9057,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Fachkraft für Lagerlogistik und Teamleiter mit 15 Jahren Berufserfahrung im Mehrschichtbetrieb.",
+     "ref": "d1",
+     "similarity": 0.8827,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Teamleiter Logistik: Verantwortung für Wareneingang und Versand mit 22 Mitarbeitenden in drei Schichten, Schichtplanung, Kennzahlen zu Termintreue und Fehlerquote, Arbeitssicherheitsunterweisungen, Inventurorganisation, Pflege der Lagerdate",
+     "ref": "d2",
+     "similarity": 0.8852,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Fachkraft für Lagerlogistik und Teamleiter mit 15 Jahren Berufserfahrung im Mehrschichtbetrieb.",
+     "ref": "r0",
+     "similarity": 0.9072,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Teamleiter Logistik: Verantwortung für Wareneingang und Versand mit 22 Mitarbeitenden in drei Schichten, Schichtplanung, Kennzahlen zu Termintreue und Fehlerquote, Arbeitssicherheitsunterweisungen, Inventurorganisation, Pflege der Lagerdate",
+     "ref": "r1",
+     "similarity": 0.9008,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Teamleiter Logistik",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0001": {
+  "hash": "5474f6bea4b807727ed54ea311e0176fa77d8e2eb502fd0f7699ada833e4a137",
+  "payload": {
+   "context": "Leiter Prozessmanagement (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Prozessmodellierung, BPMN, Lean, Six Sigma, Power BI, SQL",
+     "ref": "d0",
+     "similarity": 0.8677,
+     "source": "skills",
+     "support": 0.9247
+    },
+    {
+     "quote": "BPMN: Modelliert und dokumentiert Prozesse mit Fachbereichen.",
+     "ref": "d1",
+     "similarity": 0.8647,
+     "source": "skill_evidence.BPMN",
+     "support": 0.825
+    },
+    {
+     "quote": "Wirtschaftsinformatik: Studium abgeschlossen, Schwerpunkt Prozessmanagement.",
+     "ref": "d2",
+     "similarity": 0.8763,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Wirtschaftsinformatiker mit sechs Jahren Erfahrung in Prozessanalyse und operativer Steuerung.",
+     "ref": "r0",
+     "similarity": 0.887,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Six Sigma: Green-Belt-Schulung mit Projektarbeit.",
+     "ref": "r1",
+     "similarity": 0.8918,
+     "source": "skill_evidence.Six Sigma",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Prozessmanager",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0004": {
+  "hash": "33659022bb6ba8bd1e7ad852a17b76ab7281273b75796d58519deaf78d7b2978",
+  "payload": {
+   "context": "Senior Product Manager – Open Banking APIs",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d0",
+     "similarity": 0.8189,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Prozessmodellierung, BPMN, Lean, Six Sigma, Power BI, SQL",
+     "ref": "d1",
+     "similarity": 0.8107,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Prozessmodellierung, BPMN, Lean, Six Sigma, Power BI, SQL",
+     "ref": "d2",
+     "similarity": 0.8151,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Prozessmodellierung, BPMN, Lean, Six Sigma, Power BI, SQL",
+     "ref": "d3",
+     "similarity": 0.8243,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Process Improvement Analyst E-Commerce",
+     "ref": "d4",
+     "similarity": 0.8229,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Wirtschaftsinformatiker mit sechs Jahren Erfahrung in Prozessanalyse und operativer Steuerung.",
+     "ref": "r0",
+     "similarity": 0.8304,
+     "source": "summary",
+     "support": 0.0
+    },
+    {
+     "quote": "Process Improvement Analyst E-Commerce",
+     "ref": "r1",
+     "similarity": 0.8226,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Process Improvement Analyst E-Commerce",
+     "ref": "r2",
+     "similarity": 0.8194,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Prozessmodellierung, BPMN, Lean, Six Sigma, Power BI, SQL",
+     "ref": "r3",
+     "similarity": 0.8289,
+     "source": "skills",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Process Improvement Manager",
+    "support": 0.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0011": {
+  "hash": "45d7e19c7a923da378c33bc7b69e996d51d01cd697370a335bb50558b289850a",
+  "payload": {
+   "context": "Softwareentwickler (m/w/d) Fertigungs-IT",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Prozessmodellierung, BPMN, Lean, Six Sigma, Power BI, SQL",
+     "ref": "d0",
+     "similarity": 0.8522,
+     "source": "skills",
+     "support": 0.4053
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d1",
+     "similarity": 0.8547,
+     "source": "skills",
+     "support": 0.4902
+    },
+    {
+     "quote": "Lean: Moderiert Workshops zu Verschwendung und Engpässen.",
+     "ref": "d2",
+     "similarity": 0.8538,
+     "source": "skill_evidence.Lean",
+     "support": 0.4615
+    },
+    {
+     "quote": "Wirtschaftsinformatiker mit sechs Jahren Erfahrung in Prozessanalyse und operativer Steuerung.",
+     "ref": "d3",
+     "similarity": 0.8439,
+     "source": "summary",
+     "support": 0.1284
+    },
+    {
+     "quote": "Wirtschaftsinformatiker mit sechs Jahren Erfahrung in Prozessanalyse und operativer Steuerung.",
+     "ref": "d4",
+     "similarity": 0.855,
+     "source": "summary",
+     "support": 0.4987
+    },
+    {
+     "quote": "Wirtschaftsinformatik: Studium abgeschlossen, Schwerpunkt Prozessmanagement.",
+     "ref": "r0",
+     "similarity": 0.8956,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Wirtschaftsinformatiker mit sechs Jahren Erfahrung in Prozessanalyse und operativer Steuerung.",
+     "ref": "r1",
+     "similarity": 0.8714,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Prozessmodellierung, BPMN, Lean, Six Sigma, Power BI, SQL",
+     "ref": "r2",
+     "similarity": 0.8721,
+     "source": "skills",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Prozessanalyst",
+    "support": 0.3883
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0012": {
+  "hash": "0a6d38e2580c742ee5dc1bef390694c9f99cd33fa430a0c42ca9060db01c3596",
+  "payload": {
+   "context": "IT-Support Mitarbeiter (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d0",
+     "similarity": 0.8515,
+     "source": "skills",
+     "support": 0.3836
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d1",
+     "similarity": 0.8462,
+     "source": "skills",
+     "support": 0.2081
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d2",
+     "similarity": 0.8813,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "r0",
+     "similarity": 0.8584,
+     "source": "skills",
+     "support": 0.6127
+    },
+    {
+     "quote": "Wirtschaftsinformatiker mit sechs Jahren Erfahrung in Prozessanalyse und operativer Steuerung.",
+     "ref": "r1",
+     "similarity": 0.8424,
+     "source": "summary",
+     "support": 0.0796
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Prozessmanager",
+    "support": 0.3014
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0015": {
+  "hash": "7e5e10923deaa8ea5116f56cd885992ba66d81f969dceba2af188f9f241ccc22",
+  "payload": {
+   "context": "Lean Manager – Warehouse Operations (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Lean: Moderiert Workshops zu Verschwendung und Engpässen.",
+     "ref": "d0",
+     "similarity": 0.8398,
+     "source": "skill_evidence.Lean",
+     "support": 0.0
+    },
+    {
+     "quote": "Lean: Moderiert Workshops zu Verschwendung und Engpässen.",
+     "ref": "d1",
+     "similarity": 0.8654,
+     "source": "skill_evidence.Lean",
+     "support": 0.845
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d2",
+     "similarity": 0.8398,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Process Improvement Analyst E-Commerce",
+     "ref": "r0",
+     "similarity": 0.8499,
+     "source": "cv.experiences[1].title",
+     "support": 0.3302
+    },
+    {
+     "quote": "Lean: Moderiert Workshops zu Verschwendung und Engpässen.",
+     "ref": "r1",
+     "similarity": 0.8517,
+     "source": "skill_evidence.Lean",
+     "support": 0.3908
+    },
+    {
+     "quote": "Skills: Prozessmodellierung, BPMN, Lean, Six Sigma, Power BI, SQL",
+     "ref": "r2",
+     "similarity": 0.8683,
+     "source": "skills",
+     "support": 0.9424
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Operations Analyst",
+    "support": 0.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0026": {
+  "hash": "577eb2315ddb65ac1d90c67b506f549a0ca713759c41d0a058b9a726631d7be0",
+  "payload": {
+   "context": "HR-Sachbearbeiter (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d0",
+     "similarity": 0.8377,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d1",
+     "similarity": 0.8498,
+     "source": "skills",
+     "support": 0.3254
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d2",
+     "similarity": 0.8275,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "r0",
+     "similarity": 0.8545,
+     "source": "skills",
+     "support": 0.483
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "r1",
+     "similarity": 0.8383,
+     "source": "skills",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Prozessmanager",
+    "support": 0.3395
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0033": {
+  "hash": "b8e08e686cda0d0d8e652c8a5e323f5035a0c97e6c527896570c850cc07b0d09",
+  "payload": {
+   "context": "Operations Analyst Kundenservice (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Process Improvement Analyst E-Commerce: Analyse der Retouren- und Versandprozesse, Aufbau eines Kennzahlen-Dashboards in Power BI, Leitung von Lean-Workshops mit Lagerleitung und Kundenservice, Begleitung der Umsetzung von zwölf Verbesserun",
+     "ref": "d0",
+     "similarity": 0.865,
+     "source": "cv.experiences[1]",
+     "support": 0.8319
+    },
+    {
+     "quote": "Power BI: Baut und pflegt Dashboards für Versand- und Retourenkennzahlen.",
+     "ref": "d1",
+     "similarity": 0.8921,
+     "source": "skill_evidence.Power BI",
+     "support": 1.0
+    },
+    {
+     "quote": "Process Improvement Analyst E-Commerce: Analyse der Retouren- und Versandprozesse, Aufbau eines Kennzahlen-Dashboards in Power BI, Leitung von Lean-Workshops mit Lagerleitung und Kundenservice, Begleitung der Umsetzung von zwölf Verbesserun",
+     "ref": "d2",
+     "similarity": 0.8605,
+     "source": "cv.experiences[1]",
+     "support": 0.6827
+    },
+    {
+     "quote": "Process Improvement Analyst E-Commerce: Analyse der Retouren- und Versandprozesse, Aufbau eines Kennzahlen-Dashboards in Power BI, Leitung von Lean-Workshops mit Lagerleitung und Kundenservice, Begleitung der Umsetzung von zwölf Verbesserun",
+     "ref": "d3",
+     "similarity": 0.8573,
+     "source": "cv.experiences[1]",
+     "support": 0.5765
+    },
+    {
+     "quote": "Wirtschaftsinformatiker mit sechs Jahren Erfahrung in Prozessanalyse und operativer Steuerung.",
+     "ref": "r0",
+     "similarity": 0.878,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Wirtschaftsinformatiker mit sechs Jahren Erfahrung in Prozessanalyse und operativer Steuerung.",
+     "ref": "r1",
+     "similarity": 0.8908,
+     "source": "summary",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Prozessmodellierung, BPMN, Lean, Six Sigma, Power BI, SQL",
+     "ref": "r2",
+     "similarity": 0.877,
+     "source": "skills",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Operations Analyst",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0071": {
+  "hash": "3fe196be2518e789f72aba936157b05cfcce21c84527713018df51ff97143858",
+  "payload": {
+   "context": "Buchhalter (m/w/d) Kreditoren",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Power BI: Baut und pflegt Dashboards für Versand- und Retourenkennzahlen.",
+     "ref": "d0",
+     "similarity": 0.8543,
+     "source": "skill_evidence.Power BI",
+     "support": 0.4754
+    },
+    {
+     "quote": "Power BI: Baut und pflegt Dashboards für Versand- und Retourenkennzahlen.",
+     "ref": "d1",
+     "similarity": 0.8565,
+     "source": "skill_evidence.Power BI",
+     "support": 0.5494
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d2",
+     "similarity": 0.8375,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Wirtschaftsinformatiker mit sechs Jahren Erfahrung in Prozessanalyse und operativer Steuerung.",
+     "ref": "r0",
+     "similarity": 0.8514,
+     "source": "summary",
+     "support": 0.3783
+    },
+    {
+     "quote": "Power BI: Baut und pflegt Dashboards für Versand- und Retourenkennzahlen.",
+     "ref": "r1",
+     "similarity": 0.8464,
+     "source": "skill_evidence.Power BI",
+     "support": 0.214
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Junior Prozessanalyst Versicherung",
+    "support": 0.2495
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0086": {
+  "hash": "636bef17eaf3b04dfc2e534284cf14a1663573eababbf3b76cda0eec7fbe01f4",
+  "payload": {
+   "context": "Pflegefachkraft (m/w/d) Seniorenzentrum",
+   "domain": null,
+   "items": [
+    {
+     "quote": "BPMN: Modelliert und dokumentiert Prozesse mit Fachbereichen.",
+     "ref": "d0",
+     "similarity": 0.8423,
+     "source": "skill_evidence.BPMN",
+     "support": 0.0757
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d1",
+     "similarity": 0.8534,
+     "source": "skills",
+     "support": 0.4465
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d2",
+     "similarity": 0.8523,
+     "source": "skills",
+     "support": 0.4097
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d3",
+     "similarity": 0.8348,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Wirtschaftsinformatik: Studium abgeschlossen, Schwerpunkt Prozessmanagement.",
+     "ref": "r0",
+     "similarity": 0.843,
+     "source": "cv.education[0]",
+     "support": 0.099
+    },
+    {
+     "quote": "Six Sigma: Green-Belt-Schulung mit Projektarbeit.",
+     "ref": "r2",
+     "similarity": 0.8464,
+     "source": "skill_evidence.Six Sigma",
+     "support": 0.2127
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Junior Prozessanalyst Versicherung",
+    "support": 0.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0088": {
+  "hash": "0aca180323e587729d0418dc8a9d64705605cec92137f6e4e59acfba5a02ed0c",
+  "payload": {
+   "context": "Process Excellence Analyst (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "BPMN: Modelliert und dokumentiert Prozesse mit Fachbereichen.",
+     "ref": "d0",
+     "similarity": 0.8688,
+     "source": "skill_evidence.BPMN",
+     "support": 0.9614
+    },
+    {
+     "quote": "Skills: Excel, KPI-Reporting, Root-Cause-Analyse, Workshopmoderation, SAP, Prozessdokumentation",
+     "ref": "d1",
+     "similarity": 0.8832,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Lean: Moderiert Workshops zu Verschwendung und Engpässen.",
+     "ref": "d2",
+     "similarity": 0.8629,
+     "source": "skill_evidence.Lean",
+     "support": 0.765
+    },
+    {
+     "quote": "Process Improvement Analyst E-Commerce",
+     "ref": "r0",
+     "similarity": 0.8701,
+     "source": "cv.experiences[1].title",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Prozessmodellierung, BPMN, Lean, Six Sigma, Power BI, SQL",
+     "ref": "r1",
+     "similarity": 0.8657,
+     "source": "skills",
+     "support": 0.8561
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Prozessanalyst",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "ops_analyst__job_0133": {
+  "hash": "be2dc0a1ed4ef5880216b651bf343e3ca6c3704fbc088e184ed4ca18a69cbd67",
+  "payload": {
+   "context": "Head of Process Management (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Lean: Moderiert Workshops zu Verschwendung und Engpässen.",
+     "ref": "d0",
+     "similarity": 0.8506,
+     "source": "skill_evidence.Lean",
+     "support": 0.3543
+    },
+    {
+     "quote": "Lean: Moderiert Workshops zu Verschwendung und Engpässen.",
+     "ref": "d1",
+     "similarity": 0.8591,
+     "source": "skill_evidence.Lean",
+     "support": 0.6367
+    },
+    {
+     "quote": "Lean: Moderiert Workshops zu Verschwendung und Engpässen.",
+     "ref": "d2",
+     "similarity": 0.8518,
+     "source": "skill_evidence.Lean",
+     "support": 0.3936
+    },
+    {
+     "quote": "Wirtschaftsinformatiker mit sechs Jahren Erfahrung in Prozessanalyse und operativer Steuerung.",
+     "ref": "r0",
+     "similarity": 0.8407,
+     "source": "summary",
+     "support": 0.0235
+    },
+    {
+     "quote": "Six Sigma: Green-Belt-Schulung mit Projektarbeit.",
+     "ref": "r1",
+     "similarity": 0.8735,
+     "source": "skill_evidence.Six Sigma",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Process Improvement Manager",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0008": {
+  "hash": "f5189c5113d5e1369141b796f953db4cabbd2ab931cf923044b050cd473ae73b",
+  "payload": {
+   "context": "Arbeitsvorbereiter / Produktionsplaner (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "SAP PP: Stücklisten- und Arbeitsplanpflege, Fertigungsaufträge anlegen und verfolgen.",
+     "ref": "d0",
+     "similarity": 0.9086,
+     "source": "skill_evidence.SAP PP",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d1",
+     "similarity": 0.8795,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Lean Production: Mitarbeit an Linienplanung und Shopfloor-Management.",
+     "ref": "d2",
+     "similarity": 0.8801,
+     "source": "skill_evidence.Lean Production",
+     "support": 1.0
+    },
+    {
+     "quote": "Lean Production: Mitarbeit an Linienplanung und Shopfloor-Management.",
+     "ref": "d3",
+     "similarity": 0.8651,
+     "source": "skill_evidence.Lean Production",
+     "support": 0.8357
+    },
+    {
+     "quote": "Wirtschaftsingenieurwesen: Studium abgeschlossen mit Schwerpunkt Produktionsmanagement.",
+     "ref": "r0",
+     "similarity": 0.8832,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "r1",
+     "similarity": 0.8769,
+     "source": "skills",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Arbeitsvorbereiter",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0010": {
+  "hash": "30b2738273ca64d4a23da9d965bfb21eb43f47aa0c962466b87cd7840dfca559",
+  "payload": {
+   "context": "Projektmanager Maschinenbau (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d0",
+     "similarity": 0.8774,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d1",
+     "similarity": 0.8851,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "r0",
+     "similarity": 0.8958,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Wirtschaftsingenieurwesen: Studium abgeschlossen mit Schwerpunkt Produktionsmanagement.",
+     "ref": "r1",
+     "similarity": 0.8657,
+     "source": "cv.education[0]",
+     "support": 0.8578
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Technischer Projektmanager",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0011": {
+  "hash": "bc509efe48a9fb0336947d194f91c00459c0e45858d237ee1594d3c9646d31da",
+  "payload": {
+   "context": "Softwareentwickler (m/w/d) Fertigungs-IT",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d0",
+     "similarity": 0.8557,
+     "source": "skills",
+     "support": 0.5226
+    },
+    {
+     "quote": "SAP PP: Stücklisten- und Arbeitsplanpflege, Fertigungsaufträge anlegen und verfolgen.",
+     "ref": "d1",
+     "similarity": 0.9025,
+     "source": "skill_evidence.SAP PP",
+     "support": 1.0
+    },
+    {
+     "quote": "Lean Production: Mitarbeit an Linienplanung und Shopfloor-Management.",
+     "ref": "d2",
+     "similarity": 0.8604,
+     "source": "skill_evidence.Lean Production",
+     "support": 0.6786
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d3",
+     "similarity": 0.8801,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d4",
+     "similarity": 0.8453,
+     "source": "skills",
+     "support": 0.1759
+    },
+    {
+     "quote": "Wirtschaftsingenieurwesen: Studium abgeschlossen mit Schwerpunkt Produktionsmanagement.",
+     "ref": "r0",
+     "similarity": 0.8727,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "r1",
+     "similarity": 0.8541,
+     "source": "skills",
+     "support": 0.4714
+    },
+    {
+     "quote": "Skills: Änderungsmanagement, Stücklisten, Kostenverfolgung, Lean Production, Qualitätsmanagement, Excel",
+     "ref": "r2",
+     "similarity": 0.862,
+     "source": "skills",
+     "support": 0.7325
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Projektkoordinatorin Sondermaschinenbau",
+    "support": 0.6159
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0020": {
+  "hash": "bd3e2731066ef2c411b943753eefc193676bc39bf45be684f4c117a0c7d3c5c5",
+  "payload": {
+   "context": "Supplier Quality Engineer (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Lieferantenmanagement: Terminverfolgung und Eskalation bei Zulieferern.",
+     "ref": "d0",
+     "similarity": 0.8442,
+     "source": "skill_evidence.Lieferantenmanagement",
+     "support": 0.1384
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d1",
+     "similarity": 0.8385,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "B.Eng.",
+     "ref": "r0",
+     "similarity": 0.8639,
+     "source": "cv.education[0].title",
+     "support": 0.7958
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "r1",
+     "similarity": 0.8382,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Änderungsmanagement, Stücklisten, Kostenverfolgung, Lean Production, Qualitätsmanagement, Excel",
+     "ref": "r2",
+     "similarity": 0.8368,
+     "source": "skills",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Arbeitsvorbereiter",
+    "support": 0.2686
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0024": {
+  "hash": "7b225f032d3aba36697b0aa8b0f373c25fbf5904180fbfa462c2102f5edf3e31",
+  "payload": {
+   "context": "Technical Project Manager – Packaging Machinery (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d0",
+     "similarity": 0.8501,
+     "source": "skills",
+     "support": 0.3377
+    },
+    {
+     "quote": "Projektkoordinatorin Sondermaschinenbau",
+     "ref": "d1",
+     "similarity": 0.8508,
+     "source": "cv.experiences[0].title",
+     "support": 0.3616
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d2",
+     "similarity": 0.839,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "r0",
+     "similarity": 0.854,
+     "source": "skills",
+     "support": 0.4653
+    },
+    {
+     "quote": "B.Eng.",
+     "ref": "r1",
+     "similarity": 0.8404,
+     "source": "cv.education[0].title",
+     "support": 0.0123
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Technischer Projektmanager",
+    "support": 0.6688
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0031": {
+  "hash": "2fc980ce893827304eb93a1721d0c4fc549e80a8d43770efad5c81827370e98f",
+  "payload": {
+   "context": "Projektkoordinator Fertigung (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d0",
+     "similarity": 0.8872,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "MS Project: Tägliche Pflege von Terminplänen und Meilensteinen.",
+     "ref": "d1",
+     "similarity": 0.8934,
+     "source": "skill_evidence.MS Project",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d2",
+     "similarity": 0.8774,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Projektkoordination: Zwölf Jahre Koordination von Maschinenbauprojekten mit 5 bis 25 Beteiligten.",
+     "ref": "r0",
+     "similarity": 0.8893,
+     "source": "skill_evidence.Projektkoordination",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Projektkoordinator",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0036": {
+  "hash": "5821bc08e20586aa43a99832bed2b518e11e245f122103e28d7f483c3ec12e10",
+  "payload": {
+   "context": "Head of Project Management Office – Heavy Machinery (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Projektkoordinatorin Sondermaschinenbau",
+     "ref": "d0",
+     "similarity": 0.8365,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d1",
+     "similarity": 0.8279,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Euro, Lieferantensteuerung, Änderungsmanagement mit Stücklistenpflege in SAP, wöchentliche Statusberichte an die Werksleitung.",
+     "ref": "d2",
+     "similarity": 0.8189,
+     "source": "cv.experiences[1]",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "r0",
+     "similarity": 0.8432,
+     "source": "skills",
+     "support": 0.1073
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "r1",
+     "similarity": 0.8502,
+     "source": "skills",
+     "support": 0.3383
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Technischer Projektmanager",
+    "support": 0.0741
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0045": {
+  "hash": "89be69173a31171878c7c038e01dfe2b620caf1934822b1cad89dd32078fc6d3",
+  "payload": {
+   "context": "Prozessoptimierer Fertigung (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d0",
+     "similarity": 0.873,
+     "source": "skills",
+     "support": 1.0
+    },
+    {
+     "quote": "Lean Production: Mitarbeit an Linienplanung und Shopfloor-Management.",
+     "ref": "d1",
+     "similarity": 0.8969,
+     "source": "skill_evidence.Lean Production",
+     "support": 1.0
+    },
+    {
+     "quote": "MS Project: Tägliche Pflege von Terminplänen und Meilensteinen.",
+     "ref": "d2",
+     "similarity": 0.8634,
+     "source": "skill_evidence.MS Project",
+     "support": 0.7812
+    },
+    {
+     "quote": "Wirtschaftsingenieurwesen: Studium abgeschlossen mit Schwerpunkt Produktionsmanagement.",
+     "ref": "r0",
+     "similarity": 0.8856,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Lean Production: Mitarbeit an Linienplanung und Shopfloor-Management.",
+     "ref": "r1",
+     "similarity": 0.8811,
+     "source": "skill_evidence.Lean Production",
+     "support": 1.0
+    },
+    {
+     "quote": "Skills: Änderungsmanagement, Stücklisten, Kostenverfolgung, Lean Production, Qualitätsmanagement, Excel",
+     "ref": "r2",
+     "similarity": 0.8747,
+     "source": "skills",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Arbeitsvorbereiter",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0050": {
+  "hash": "a785b3e0abbdf00ca56690c4ab1ae163a076888a89dc265c3c188980ad36cc29",
+  "payload": {
+   "context": "Projektleiter Produktionsanlauf (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Projektleiterin Produktionsanlauf: Leitung von Anlaufprojekten für neue Fertigungslinien: Budgetverantwortung bis 1,5 Mio.",
+     "ref": "d0",
+     "similarity": 0.9325,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Lieferantenmanagement: Terminverfolgung und Eskalation bei Zulieferern.",
+     "ref": "d1",
+     "similarity": 0.886,
+     "source": "skill_evidence.Lieferantenmanagement",
+     "support": 1.0
+    },
+    {
+     "quote": "Projektleiterin Produktionsanlauf: Leitung von Anlaufprojekten für neue Fertigungslinien: Budgetverantwortung bis 1,5 Mio.",
+     "ref": "d2",
+     "similarity": 0.8817,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Lean Production: Mitarbeit an Linienplanung und Shopfloor-Management.",
+     "ref": "d3",
+     "similarity": 0.891,
+     "source": "skill_evidence.Lean Production",
+     "support": 1.0
+    },
+    {
+     "quote": "Wirtschaftsingenieurwesen: Studium abgeschlossen mit Schwerpunkt Produktionsmanagement.",
+     "ref": "r0",
+     "similarity": 0.9055,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Projektleiterin Produktionsanlauf: Leitung von Anlaufprojekten für neue Fertigungslinien: Budgetverantwortung bis 1,5 Mio.",
+     "ref": "r1",
+     "similarity": 0.8941,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Lean Production: Mitarbeit an Linienplanung und Shopfloor-Management.",
+     "ref": "r2",
+     "similarity": 0.8985,
+     "source": "skill_evidence.Lean Production",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Projektleiterin Produktionsanlauf",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0100": {
+  "hash": "9de6bbe92c0623a5adb8cad03d307e9bfd49dc9831e235e557d887166f236b5b",
+  "payload": {
+   "context": "Product Owner (m/w/d) Kartenzahlungen",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Euro, Lieferantensteuerung, Änderungsmanagement mit Stücklistenpflege in SAP, wöchentliche Statusberichte an die Werksleitung.",
+     "ref": "d0",
+     "similarity": 0.8316,
+     "source": "cv.experiences[1]",
+     "support": 0.0
+    },
+    {
+     "quote": "Euro, Lieferantensteuerung, Änderungsmanagement mit Stücklistenpflege in SAP, wöchentliche Statusberichte an die Werksleitung.",
+     "ref": "r0",
+     "similarity": 0.8408,
+     "source": "cv.experiences[1]",
+     "support": 0.0282
+    },
+    {
+     "quote": "Lean Production: Mitarbeit an Linienplanung und Shopfloor-Management.",
+     "ref": "r1",
+     "similarity": 0.8415,
+     "source": "skill_evidence.Lean Production",
+     "support": 0.0503
+    },
+    {
+     "quote": "Lean Production: Mitarbeit an Linienplanung und Shopfloor-Management.",
+     "ref": "r2",
+     "similarity": 0.8395,
+     "source": "skill_evidence.Lean Production",
+     "support": 0.0
+    },
+    {
+     "quote": "Wirtschaftsingenieurwesen: Studium abgeschlossen mit Schwerpunkt Produktionsmanagement.",
+     "ref": "r3",
+     "similarity": 0.8755,
+     "source": "cv.education[0]",
+     "support": 1.0
+    },
+    {
+     "quote": "Wirtschaftsingenieurwesen: Studium abgeschlossen mit Schwerpunkt Produktionsmanagement.",
+     "ref": "r4",
+     "similarity": 0.8443,
+     "source": "cv.education[0]",
+     "support": 0.1429
+    },
+    {
+     "quote": "Wirtschaftsingenieurin mit zwölf Jahren Erfahrung in der Projektkoordination im Sondermaschinenbau.",
+     "ref": "r5",
+     "similarity": 0.8454,
+     "source": "summary",
+     "support": 0.18
+    },
+    {
+     "quote": "Lean Production: Mitarbeit an Linienplanung und Shopfloor-Management.",
+     "ref": "r6",
+     "similarity": 0.8383,
+     "source": "skill_evidence.Lean Production",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Projektkoordinatorin Sondermaschinenbau",
+    "support": 0.753
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "pc_manufacturing__job_0135": {
+  "hash": "926fece768b22cae0fb324df6a6b6a09a2ccc99c1d4313231a87b649d0385650",
+  "payload": {
+   "context": "Project Manager Mechanical Engineering (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d0",
+     "similarity": 0.8587,
+     "source": "skills",
+     "support": 0.6229
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "d1",
+     "similarity": 0.8616,
+     "source": "skills",
+     "support": 0.7184
+    },
+    {
+     "quote": "Skills: Projektkoordination, Terminplanung, MS Project, SAP PP, Lieferantenmanagement, Fertigungsplanung",
+     "ref": "r0",
+     "similarity": 0.8681,
+     "source": "skills",
+     "support": 0.9352
+    },
+    {
+     "quote": "B.Eng.",
+     "ref": "r1",
+     "similarity": 0.8544,
+     "source": "cv.education[0].title",
+     "support": 0.4816
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Technischer Projektmanager",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0004": {
+  "hash": "bf6db18c5d411bc03b6b46afe8d1d58ad27d786cca930a2a83f566ef75057f9c",
+  "payload": {
+   "context": "Senior Product Manager – Open Banking APIs",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d0",
+     "similarity": 0.9128,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d1",
+     "similarity": 0.9144,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d2",
+     "similarity": 0.9021,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d3",
+     "similarity": 0.904,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d4",
+     "similarity": 0.8956,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "r0",
+     "similarity": 0.9099,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "r1",
+     "similarity": 0.881,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "r2",
+     "similarity": 0.8954,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "r3",
+     "similarity": 0.8987,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Senior Product Owner, open banking",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0013": {
+  "hash": "ac0bb5d663aa20160d21deff7c321b3f4504baf5b02637bdfc23659380227b84",
+  "payload": {
+   "context": "Product Owner Treasury Platform (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d0",
+     "similarity": 0.8787,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "I translate regulatory and customer needs into prioritised backlogs, work daily with engineering teams of 6-9 people and own the quarterly roadmap for a card and account-information product.",
+     "ref": "d1",
+     "similarity": 0.8461,
+     "source": "summary",
+     "support": 0.2019
+    },
+    {
+     "quote": "Product Owner, card issuing: Owned the backlog for a card issuing platform, prioritised features with risk and compliance, wrote user stories and acceptance criteria, ran sprint reviews and coordinated releases across three squads.",
+     "ref": "r0",
+     "similarity": 0.8875,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Product Owner",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0028": {
+  "hash": "579e3c37abc8cc71604d9afa012492c0b46394ce8fdb5dd9f8fad1871268cefb",
+  "payload": {
+   "context": "Product Owner Banking-App (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d0",
+     "similarity": 0.8725,
+     "source": "cv.experiences[2]",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d1",
+     "similarity": 0.8561,
+     "source": "cv.experiences[2]",
+     "support": 0.536
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d2",
+     "similarity": 0.8598,
+     "source": "cv.experiences[2]",
+     "support": 0.6616
+    },
+    {
+     "quote": "Product Owner with nine years in payments and open banking.",
+     "ref": "r0",
+     "similarity": 0.87,
+     "source": "summary",
+     "support": 0.9988
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Senior Product Owner, open banking",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0032": {
+  "hash": "08c4333111849b499e61552f9c1209383d80a42a8afef2ec0af066f1878a86f6",
+  "payload": {
+   "context": "Recruiter (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "d0",
+     "similarity": 0.8386,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "d1",
+     "similarity": 0.8435,
+     "source": "skills",
+     "support": 0.1153
+    },
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "d2",
+     "similarity": 0.8408,
+     "source": "skills",
+     "support": 0.0253
+    },
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "r0",
+     "similarity": 0.8487,
+     "source": "skills",
+     "support": 0.2904
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Requirements Engineer",
+    "support": 0.2902
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0033": {
+  "hash": "ea4ebf4f79f6da6dc6c65416cbf3f39ebd4431632a3dc16c00ba3ca840ca4c0a",
+  "payload": {
+   "context": "Operations Analyst Kundenservice (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Business Analyst, payments",
+     "ref": "d0",
+     "similarity": 0.8312,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Business Analyst, payments: Wrote functional specifications for card-transaction processing, mapped settlement flows with operations and ran acceptance tests with the engineering team.",
+     "ref": "d1",
+     "similarity": 0.846,
+     "source": "cv.experiences[0]",
+     "support": 0.1997
+    },
+    {
+     "quote": "A/B Testing: Designed and evaluated onboarding experiments with the analytics team.",
+     "ref": "d2",
+     "similarity": 0.8243,
+     "source": "skill_evidence.A/B Testing",
+     "support": 0.0
+    },
+    {
+     "quote": "Business Analyst, payments",
+     "ref": "d3",
+     "similarity": 0.833,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Business Analyst, payments",
+     "ref": "r0",
+     "similarity": 0.8361,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Business Analyst, payments: Wrote functional specifications for card-transaction processing, mapped settlement flows with operations and ran acceptance tests with the engineering team.",
+     "ref": "r1",
+     "similarity": 0.8443,
+     "source": "cv.experiences[0]",
+     "support": 0.1439
+    },
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "r2",
+     "similarity": 0.8488,
+     "source": "skills",
+     "support": 0.2919
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Business Analyst, payments",
+    "support": 0.2821
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0039": {
+  "hash": "02a7ac85cabbff5579f65bb9d746be5f9bdf68279d0def919715748b720d1ec1",
+  "payload": {
+   "context": "Sales Enablement Trainer (f/m/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Product Ownership, Backlog Management, Roadmapping, User Stories, Scrum, Jira",
+     "ref": "d0",
+     "similarity": 0.8409,
+     "source": "skills",
+     "support": 0.0299
+    },
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "d1",
+     "similarity": 0.8339,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "A/B Testing: Designed and evaluated onboarding experiments with the analytics team.",
+     "ref": "d2",
+     "similarity": 0.8366,
+     "source": "skill_evidence.A/B Testing",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "r0",
+     "similarity": 0.849,
+     "source": "skills",
+     "support": 0.2997
+    },
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "r1",
+     "similarity": 0.8492,
+     "source": "skills",
+     "support": 0.3066
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Senior Product Owner, open banking",
+    "support": 0.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0046": {
+  "hash": "577a812a727d3cd8bd810e091c1c10c12ef8b05006d822aa50ab4528718b8750",
+  "payload": {
+   "context": "Product Manager Sales Enablement Plattform (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Skills: Product Ownership, Backlog Management, Roadmapping, User Stories, Scrum, Jira",
+     "ref": "d0",
+     "similarity": 0.8517,
+     "source": "skills",
+     "support": 0.3894
+    },
+    {
+     "quote": "SQL: Queries transaction data for product analyses",
+     "ref": "d1",
+     "similarity": 0.8309,
+     "source": "skill_evidence.SQL",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Product Ownership, Backlog Management, Roadmapping, User Stories, Scrum, Jira",
+     "ref": "d2",
+     "similarity": 0.8282,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Product Ownership, Backlog Management, Roadmapping, User Stories, Scrum, Jira",
+     "ref": "r0",
+     "similarity": 0.8225,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Product Ownership, Backlog Management, Roadmapping, User Stories, Scrum, Jira",
+     "ref": "r1",
+     "similarity": 0.8667,
+     "source": "skills",
+     "support": 0.8916
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Product Manager",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0076": {
+  "hash": "2b71674422a497adf5dcf5870a789e7b5a41d81aad04062562da09ec315c338d",
+  "payload": {
+   "context": "Fachverkäufer Baumarkt (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Business Analyst, payments",
+     "ref": "d0",
+     "similarity": 0.8033,
+     "source": "cv.experiences[0].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Product Owner, card issuing",
+     "ref": "d1",
+     "similarity": 0.8136,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Product Owner, card issuing",
+     "ref": "d2",
+     "similarity": 0.8112,
+     "source": "cv.experiences[1].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking",
+     "ref": "r0",
+     "similarity": 0.8114,
+     "source": "cv.experiences[2].title",
+     "support": 0.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking",
+     "ref": "r1",
+     "similarity": 0.8092,
+     "source": "cv.experiences[2].title",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Product Manager",
+    "support": 0.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0097": {
+  "hash": "5dff1df01c375e8fed1340acaf2313847825755c6e75395d831d9a775781d48c",
+  "payload": {
+   "context": "Produktmanager Open Banking (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d0",
+     "similarity": 0.8652,
+     "source": "cv.experiences[2]",
+     "support": 0.8404
+    },
+    {
+     "quote": "Senior Product Owner, open banking",
+     "ref": "d1",
+     "similarity": 0.8727,
+     "source": "cv.experiences[2].title",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "d2",
+     "similarity": 0.8584,
+     "source": "cv.experiences[2]",
+     "support": 0.6124
+    },
+    {
+     "quote": "Senior Product Owner, open banking",
+     "ref": "r0",
+     "similarity": 0.8769,
+     "source": "cv.experiences[2].title",
+     "support": 1.0
+    },
+    {
+     "quote": "Senior Product Owner, open banking: Owns roadmap and backlog for an account-information API product, runs discovery interviews with partner banks, defines KPIs, decides release scope with the engineering lead and reports adoption metrics to",
+     "ref": "r1",
+     "similarity": 0.8452,
+     "source": "cv.experiences[2]",
+     "support": 0.1736
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Senior Product Owner, open banking",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0100": {
+  "hash": "129bf4e0bea3ab1000c7dec0f7bd13a60afcec4038f52ebcaa47fefde666acf9",
+  "payload": {
+   "context": "Product Owner (m/w/d) Kartenzahlungen",
+   "domain": null,
+   "items": [
+    {
+     "quote": "Product Owner, card issuing: Owned the backlog for a card issuing platform, prioritised features with risk and compliance, wrote user stories and acceptance criteria, ran sprint reviews and coordinated releases across three squads.",
+     "ref": "d0",
+     "similarity": 0.8812,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Product Owner, card issuing: Owned the backlog for a card issuing platform, prioritised features with risk and compliance, wrote user stories and acceptance criteria, ran sprint reviews and coordinated releases across three squads.",
+     "ref": "r0",
+     "similarity": 0.8711,
+     "source": "cv.experiences[1]",
+     "support": 1.0
+    },
+    {
+     "quote": "Product Owner, card issuing: Owned the backlog for a card issuing platform, prioritised features with risk and compliance, wrote user stories and acceptance criteria, ran sprint reviews and coordinated releases across three squads.",
+     "ref": "r1",
+     "similarity": 0.8499,
+     "source": "cv.experiences[1]",
+     "support": 0.3316
+    },
+    {
+     "quote": "Product Owner, card issuing",
+     "ref": "r2",
+     "similarity": 0.8591,
+     "source": "cv.experiences[1].title",
+     "support": 0.6354
+    },
+    {
+     "quote": "Product Owner, card issuing",
+     "ref": "r3",
+     "similarity": 0.8953,
+     "source": "cv.experiences[1].title",
+     "support": 1.0
+    },
+    {
+     "quote": "Product Owner, card issuing",
+     "ref": "r4",
+     "similarity": 0.8733,
+     "source": "cv.experiences[1].title",
+     "support": 1.0
+    },
+    {
+     "quote": "Business Analyst, payments: Wrote functional specifications for card-transaction processing, mapped settlement flows with operations and ran acceptance tests with the engineering team.",
+     "ref": "r5",
+     "similarity": 0.8686,
+     "source": "cv.experiences[0]",
+     "support": 0.9549
+    },
+    {
+     "quote": "Skills: Product Ownership, Backlog Management, Roadmapping, User Stories, Scrum, Jira",
+     "ref": "r6",
+     "similarity": 0.8601,
+     "source": "skills",
+     "support": 0.6706
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Product Owner, card issuing",
+    "support": 1.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ },
+ "po_fintech__job_0144": {
+  "hash": "f81275a60f8888ef9cde11c81971232d3917f89f0aa7b1776958f9e3b6ad7c9a",
+  "payload": {
+   "context": "Sales Enablement Trainer (m/w/d)",
+   "domain": null,
+   "items": [
+    {
+     "quote": "A/B Testing: Designed and evaluated onboarding experiments with the analytics team.",
+     "ref": "d0",
+     "similarity": 0.8285,
+     "source": "skill_evidence.A/B Testing",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "d1",
+     "similarity": 0.8139,
+     "source": "skills",
+     "support": 0.0
+    },
+    {
+     "quote": "A/B Testing: Designed and evaluated onboarding experiments with the analytics team.",
+     "ref": "d2",
+     "similarity": 0.8148,
+     "source": "skill_evidence.A/B Testing",
+     "support": 0.0
+    },
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "r0",
+     "similarity": 0.8414,
+     "source": "skills",
+     "support": 0.048
+    },
+    {
+     "quote": "Skills: Confluence, SQL, A/B Testing, Stakeholder Management, Payments, KYC",
+     "ref": "r1",
+     "similarity": 0.8226,
+     "source": "skills",
+     "support": 0.0
+    }
+   ],
+   "provider": "static",
+   "role": {
+    "role": "Business Analyst",
+    "support": 0.0
+   }
+  },
+  "version": "evidence-v3|ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF@a02f48bb4f05:qwen3-reranker-0.6b-q8_0.gguf|intfloat/multilingual-e5-small@ccc66d3bcd826f577e26b9a4072cc5fe3a7ad6a3"
+ }
+}

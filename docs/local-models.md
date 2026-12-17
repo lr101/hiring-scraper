@@ -60,8 +60,21 @@ the worker replaces them, so edits do not empty Journey.
 
 ## Choosing the matching model
 
-Settings → AI & Models → **Matching model** chooses **GPT-6 Luna** (default), **Claude**, **Antigravity**, or **Local
-models**. Only the selected model needs to run. Radius never switches models automatically.
+Settings → AI & Models → **Matching model** chooses **GPT-6 Luna** (default), **Claude**, **Antigravity**, **Local
+models**, or **Static (no AI)**. Only the selected model needs to run. Radius never switches models automatically.
+
+- **Static (no AI):** uses no subscription and no `llm`/`llm-reranker` container, only the E5
+  embedding service that search already runs. The [static analysis](../hiring_scraper/matching_v3/static_analysis.py)
+  takes duties and requirements from the posting's own sections ("Ihre Aufgaben", "Ihr Profil"; every
+  substantive line when it has none) and E5 similarity to your CV lines replaces the model's support
+  ratings. Each worker cycle scores 25 postings and 25 profile/posting pairs
+  (`JOB_ANALYSIS_STATIC_BATCH`, `JOB_ANALYSIS_STATIC_EVIDENCE_PAIRS`); a pair took about 0.1 s on one
+  CPU in the evaluation, against minutes for a model. Scores are rougher: on the public evaluation set pairwise AUC is 0.87 (held-out
+  0.76) against 0.93 for the local models, about half of irrelevant postings stay above 30, and German
+  and English versions of one posting can differ by up to about 20 points. Hiding rules, the language
+  and visa limit of five points and the job title fit work as in the other modes, and the score has its
+  own calibration (`STATIC_CALIBRATION_KNOTS`). When you switch back to a model, the worker queues every
+  statically scored posting and pair again; the static score stays visible until the model replaces it.
 
 - **GPT-6 Luna / Claude / Google Antigravity:** `job-analysis-worker` sends the posting analysis and CV-evidence prompts through the matching connected subscription (`gpt-6-luna`, `haiku`, or `gemini-4-hydrogen` by default, overridable via `RADIUS_MATCHING_LUNA_MODEL`, `RADIUS_MATCHING_CLAUDE_MODEL`, and `RADIUS_MATCHING_ANTIGRAVITY_MODEL`). The `llm` and `llm-reranker` containers can stay stopped.
 
@@ -233,6 +246,11 @@ mise exec -- uv run python -m tests.eval.run --matcher v3 --write-baseline
 
 The private real-CV set works the same way with `--dataset private`; its recorded
 outputs stay next to the private data and are never committed.
+
+For the static mode set `RADIUS_EVAL_PROVIDER=static` on all three commands (fixtures land in
+`tests/eval/public/v3_static`, only the E5 model is needed) and fit with
+`python -m tests.eval.fit_v3 --provider static --keep-weights`. The fixture cache does not key on
+`SIMILARITY_SUPPORT_FLOOR`/`_CEILING`; delete `v3_static/evidence.json` after changing them.
 
 ## Changing a model
 

@@ -21,6 +21,7 @@ from hiring_scraper.gates.excluded_title import excluded_term_matches
 from hiring_scraper.job_analysis import VERSION as ANALYSIS_VERSION
 from hiring_scraper.matching_v3.profile_text import profile_roles, profile_sources
 from hiring_scraper.matching_v3.score import FEEDBACK_MAX_POINTS
+from hiring_scraper.matching_v3.static_analysis import PROVIDER as STATIC_PROVIDER
 from hiring_scraper.semantic_matching import MODEL_KEY as EMBEDDING_MODEL_KEY
 
 DEFAULT_MAX_AGE_DAYS = 14
@@ -455,11 +456,12 @@ def enqueue_priority_analysis(session, job_id: int) -> None:
 def enqueue_priority_if_needed(session, job_id: int, *, is_active: bool) -> bool:
     if not is_active:
         return False
-    has_current = session.scalar(select(JobAnalysis.job_id).where(
-        JobAnalysis.job_id == job_id,
-        JobAnalysis.version == ANALYSIS_VERSION,
-        JobAnalysis.status == 'ok',
-    )) is not None
+    from hiring_scraper.app import remote_matching
+    current = [JobAnalysis.job_id == job_id, JobAnalysis.version == ANALYSIS_VERSION, JobAnalysis.status == 'ok']
+    if remote_matching.mode() != STATIC_PROVIDER:
+        # A static analysis is only a stand-in once a model is selected again.
+        current.append(func.coalesce(JobAnalysis.payload['provider'].as_string(), '') != STATIC_PROVIDER)
+    has_current = session.scalar(select(JobAnalysis.job_id).where(*current)) is not None
     if has_current:
         from hiring_scraper.app.source_changes import queue_missing_evidence
         queue_missing_evidence(session, [job_id])
