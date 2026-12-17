@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-VERSION = 'v3-evidence-6'
+VERSION = 'v3-evidence-7'
 
 COMPONENT_WEIGHTS: dict[str, float] = {
     'duties': 0.32,

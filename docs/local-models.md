@@ -164,6 +164,16 @@ from the CPU in the last digits; the evaluation fixtures stay recorded on the CP
 
 The worker prioritizes postings using location, freshness, title and semantic similarity. Some postings age out before analysis. Check progress in Settings. A model outage leaves work queued. Posting and CV edits invalidate work computed from older inputs.
 
+Postings whose title contains a profile's **hidden title term** never reach the model. A
+term also matches German feminine forms (Praktikant*in*) and, for single words of eight or
+more letters, the end of a compound (Innen*vertrieb*). Listing one member of a built-in
+family hides its related forms too: Praktikant also hides Praktikum, Intern and Internship;
+Werkstudent hides Student Assistant and Studierende; Masterarbeit hides Thesis and
+Abschlussarbeit; Ausbildung hides Azubi and Ausbildungsplatz. The families live in
+[`gates/excluded_title.py`](../hiring_scraper/gates/excluded_title.py). Matching keyword
+counts from the profile's skills are deliberately not used for ranking: on prod data they
+did not separate applied jobs from dismissed ones, while the job title did.
+
 ### Getting enough text for analysis
 
 The Feeds page lists managed and default sources first. Clients of
