@@ -38,7 +38,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.35'
+PIPELINE_VERSION = 'application-documents-v2.36'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 _MIN_LETTER_BODY_WORDS = 220
@@ -1567,6 +1567,35 @@ def _sender_name(value: str) -> str:
     return value
 
 
+_CAPS_WORD = re.compile(r'[A-ZÄÖÜ][A-ZÄÖÜß]{3,}')
+_CAPS_KEEP = {'GMBH': 'GmbH', 'MBH': 'mbH'}
+
+
+def _styled_caps_words(names) -> dict[str, str]:
+    """Map company words set in uppercase styling ("HONEYWELL") to prose capitalization.
+
+    Short single words such as "BASF" or "DATEV" are usually real acronyms, so a lone uppercase
+    word counts as styling only from six letters on; a name with two or more uppercase words of
+    at least four letters ("DIGITAL CONNECT") is styling as a whole.
+    """
+    styled: dict[str, str] = {}
+    for name in names:
+        words = [w for w in re.findall(r'[^\W\d_]+', str(name or '')) if _CAPS_WORD.fullmatch(w)]
+        for word in words:
+            if word in _CAPS_KEEP:
+                continue
+            if len(words) >= 2 or len(word) >= 6:
+                styled[word] = word.capitalize()
+    return styled
+
+
+def _soften_caps(text: str, styled: dict[str, str]) -> str:
+    if not styled:
+        return text
+    pattern = re.compile(r'(?<![^\W\d_])(' + '|'.join(map(re.escape, sorted(styled, key=len, reverse=True))) + r')(?![^\W\d_])')
+    return pattern.sub(lambda m: styled[m.group(1)], text)
+
+
 def _salutation(inp: PreparationInput, company: str, proposed_name: str) -> str:
     name = ' '.join(proposed_name.split())
     description = str(inp.job.get('description') or '')
@@ -2055,6 +2084,13 @@ def _letter_from_slots(
             'text': fit['text'],
             'sources': list(dict.fromkeys([*fit['sources'], 'job'])),
         })
+    styled = _styled_caps_words([
+        inp.job.get('company_name'),
+        *(entry.locked.company for section in base.sections for entry in section.entries if entry.locked),
+    ])
+    for paragraph in paragraphs:
+        paragraph['text'] = _soften_caps(paragraph['text'], styled)
+    email_body['paragraphs'] = [_soften_caps(text, styled) for text in email_body['paragraphs']]
     extra_issues: list[_ProseIssue] = []
     if len(groups) >= 1 and len(examples) == 0:
         sample_slots = ', '.join(list(groups.keys())[:16])

@@ -60,6 +60,23 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     Gantt-Diagramm"*), or overly folksy/chatty openers (*"Wie viel gute Zusammenarbeit ausmacht..."*).
   - Check that `fit` (the final body paragraph) stays clear and concise (1 to 3 sentences) without
     repeating city, origin, or background details already stated in Paragraph 1.
+  - Check the flow between paragraphs (`style`): each example should pick up the previous
+    paragraph's idea instead of restarting cold, its reason should say why through the experience
+    ("weil", "denn", "because"), and it should tell one story rather than two joined by "Außerdem".
+    Patch repeated forward-looking endings ("möchte ich … einbringen / fortsetzen / ansetzen") in
+    more than one paragraph, a work location named more than once, an opening paragraph that lists
+    every duty the examples later repeat, and an abrupt `fit` opener.
+  - In German letters, patch English business jargon into plain German ("Product Discovery" ->
+    "Bedarfsanalyse"), unless it is an established job title, an exact tool or product name, or a
+    certificate the posting itself uses, and patch any company name written in ALL CAPS into normal
+    capitalization.
+  - Check the employer's perspective (`style`): flag a letter or example paragraph that only
+    explains what the applicant enjoys or wants, without connecting it to what the employer, its
+    customers, or the problem behind this hire gain according to JOB, and patch it with a grounded
+    link to their side.
+  - Flag and patch wording that blames or exposes a colleague, manager, former employer, or client
+    ("wie eine einzige Ansprechperson Eilaufträge verzögerte") into a neutral description of the
+    process issue.
   - Contextual anti-AI-tell and rhythm audit (`style`): flag or patch visibly generated filler
     wording when used instead of concrete facts — e.g. German *"eintauchen"*, *"durch … navigieren"*,
     *"treibende Kraft"*, *"ganzheitlicher Ansatz"*, *"versiert in"*, *"dynamisches Umfeld"*,
@@ -85,7 +102,9 @@ Findings (anchor to `unit_id`, or `null` for document-level)
     not omitted.
   - NEVER remove or omit verified visa/work authorization status or relevant working language skills
     supplied in EVIDENCE when reviewing or shortening a cover letter. Ensure work authorization is
-    stated accurately without choppy fragments ("Deutschland arbeitsberechtigt.") AND without
+    stated accurately and briefly by name ("Ich habe eine deutsche Chancenkarte."), without
+    explaining legal pathways such as a later Blue Card / Blaue Karte EU, without choppy
+    fragments ("Deutschland arbeitsberechtigt.") AND without
     over-promising zero bureaucratic hurdles or inferring legal rights/sponsorship costs beyond
     EVIDENCE. Omit irrelevant elementary/A2 languages from the cover letter unless requested, and
     remove any job-search meta-disclosures (such as "Human-in-the-Loop" / AI-tool job-search notes)
