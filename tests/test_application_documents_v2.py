@@ -177,6 +177,46 @@ class ApplicationDocumentsV2Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             documents.MotivationRequest(text='x' * (documents.MAX_MOTIVATION + 1))
 
+    def test_motivation_suggestions_use_the_snapshot_and_save_nothing(self):
+        from hiring_scraper.app import application_pipeline as pipeline
+        from hiring_scraper.documents.import_tex import import_marked_tex
+
+        source = FIXTURE.read_text()
+        body = import_marked_tex(source, language='en').model_dump(mode='json')
+        with self.sessions.begin() as session:
+            session.add(ProfileCV(profile_id=1, filename='cv.tex', content_type='application/x-tex', size_bytes=1,
+                                  data=b'x', extracted_text=source, variants={'en': {'document': body}}))
+        seen = []
+
+        def suggest(inputs, generate):
+            seen.append(inputs)
+            return [{'text': 'A fictional reason.', 'sources': ['cv:headline', 'job']}]
+
+        request = documents.SuggestMotivationRequest(job_id=2, language='en')
+        status = {'enabled': True, 'label': 'Fictional AI'}
+        with patch.object(codex_runtime, 'status', return_value=status), \
+                patch.object(pipeline, 'codex_generate', return_value=Mock()), \
+                patch.object(pipeline, 'suggest_motivations', side_effect=suggest):
+            with self.sessions() as session:
+                result = json.loads(documents.suggest_motivation(1, request, session).body)
+            self.assertEqual(result, {'suggestions': [{'text': 'A fictional reason.', 'sources': ['cv:headline', 'job']}]})
+            self.assertEqual(seen[0].job['title'], 'Role')
+            with self.sessions() as session:
+                self.assertEqual(json.loads(documents.get_motivation(1, 2, session).body)['text'], '')
+
+            with patch.object(pipeline, 'suggest_motivations',
+                              side_effect=pipeline.GenerationError('busy', retryable=True)), \
+                    self.sessions() as session, self.assertRaises(HTTPException) as busy:
+                documents.suggest_motivation(1, request, session)
+            self.assertEqual(busy.exception.status_code, 409)
+            with self.sessions() as session, self.assertRaises(HTTPException) as missing:
+                documents.suggest_motivation(1, documents.SuggestMotivationRequest(job_id=99), session)
+            self.assertEqual(missing.exception.status_code, 404)
+        with patch.object(codex_runtime, 'status', return_value={'enabled': False}), \
+                self.sessions() as session, self.assertRaises(HTTPException) as offline:
+            documents.suggest_motivation(1, request, session)
+        self.assertEqual(offline.exception.status_code, 503)
+
     def test_cv_structure_imports_then_stores_projected_text_and_declares_the_change(self):
         source = FIXTURE.read_text()
         with self.sessions.begin() as session:

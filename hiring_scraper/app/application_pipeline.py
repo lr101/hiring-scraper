@@ -451,7 +451,7 @@ def _prompt(stage: str, inp: PreparationInput, evidence: dict, **blocks) -> str:
     if company_profile:
         job['company_profile'] = company_profile[:600]
     company_research = str(inp.job.get('company_research') or '').strip()
-    if company_research and stage in ('letter', 'review', 'revise'):
+    if company_research and stage in ('letter', 'review', 'revise', 'motivation'):
         job['company_research'] = company_research[:2400]
     return '\n\n'.join([
         _instructions(stage, inp.prompts_dir),
@@ -3051,6 +3051,35 @@ def revise_unit(
     if kind == 'cv':
         findings.extend(_keyword_findings(plan, candidate, before=doc, unit_id=unit_id))
     return {'unit_id': unit_id, 'text': revised.text, 'sources': revised.sources, 'findings': _numbered(findings)}
+
+
+MAX_MOTIVATION_IDEAS = 3
+MAX_MOTIVATION_CHARS = 600
+
+
+def suggest_motivations(inp: PreparationInput, generate: Generate) -> list[dict]:
+    """Draft up to three evidence-backed reasons for this job; the applicant picks and edits one."""
+    base = CvDocument.model_validate(inp.base_cv)
+    evidence = {key: value for key, value in build_evidence(base, inp.profile).items()
+                if key != 'profile:job_motivation'}
+    if not evidence:
+        return []
+    allowed = tuple(evidence) + ('job',)
+    idea = create_model('MotivationIdea', __base__=_Response, text=(str, ...),
+                        sources=(list[Literal[allowed]], ...))
+    response = create_model('MotivationIdeas', __base__=_Response, ideas=(list[idea], ...))
+    output = generate(_prompt('motivation', inp, evidence), _all_required(response.model_json_schema()))
+    try:
+        reply = response.model_validate(output)
+    except ValidationError:
+        raise GenerationError('invalid_response', 'The suggestions did not match the schema.', retryable=True) from None
+    ideas: list[dict] = []
+    for item in reply.ideas:
+        text = ' '.join(item.text.split())
+        sources = list(dict.fromkeys(item.sources))
+        if text and len(text) <= MAX_MOTIVATION_CHARS and any(source != 'job' for source in sources):
+            ideas.append({'text': text, 'sources': sources})
+    return ideas[:MAX_MOTIVATION_IDEAS]
 
 
 def codex_generate(*, model: str | None, cancelled: Callable[[], bool] | None, provider: str | None = None) -> Generate:

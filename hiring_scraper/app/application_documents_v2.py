@@ -571,6 +571,11 @@ class MotivationRequest(StrictModel):
     text: str = Field(max_length=MAX_MOTIVATION)
 
 
+class SuggestMotivationRequest(StrictModel):
+    job_id: int = Field(gt=0)
+    language: Language = 'en'
+
+
 class RegenerateStaleRequest(StrictModel):
     mode: Literal['full', 'fast'] = 'full'
     limit: int = Field(default=queue.MAX_BATCH_ACTIVE, ge=1, le=queue.MAX_BATCH_ACTIVE)
@@ -892,6 +897,46 @@ def save_motivation(profile_id: int, job_id: int, request: MotivationRequest,
         ))
     session.commit()
     return _json({'text': text})
+
+
+_SUGGESTION_ERRORS = {
+    'not_connected': (503, 'Connect your AI provider in Radius settings first.'),
+    'runtime_unavailable': (503, 'The AI service is not available right now.'),
+    'busy': (409, 'The AI service is busy with another preparation. Try again in a moment.'),
+    'usage_limit': (429, 'Your AI subscription has reached its usage limit.'),
+}
+
+
+@router.post('/{profile_id}/application-documents/motivation/suggestions')
+def suggest_motivation(profile_id: int, request: SuggestMotivationRequest, session: Session = Depends(get_session)):
+    """Draft reasons from the profile, CV and company research. Nothing is saved; the applicant picks one."""
+    from hiring_scraper.app import application_pipeline as pipeline, codex_runtime
+    state = codex_runtime.status()
+    if not state['enabled']:
+        label = state.get('label') or 'your AI provider'
+        raise HTTPException(503, f'Connect {label} in Radius settings before asking for suggestions.')
+    require_profile(profile_id, session)
+    try:
+        fields, _ = snapshot_inputs(session, profile_id, request.job_id, request.language)
+    except queue.TaskError as error:
+        status = 404 if error.code == 'not_found' else 409 if error.code == 'job_closed' else 422
+        raise HTTPException(status, error.message) from None
+    session.rollback()
+    inputs = _preparation_input(fields)
+    company_website = str(inputs.job.get('company_website') or '').strip()
+    if company_website:
+        from hiring_scraper.app.company_research import research_company_brief
+        research = research_company_brief(company_website, company_name=str(inputs.job.get('company_name') or ''))
+        if research:
+            inputs.job['company_research'] = research
+    generate = pipeline.codex_generate(model=codex_runtime.selected_model() or None, cancelled=None,
+                                       provider=codex_runtime.selected_provider())
+    try:
+        ideas = pipeline.suggest_motivations(inputs, generate)
+    except pipeline.GenerationError as error:
+        status, detail = _SUGGESTION_ERRORS.get(error.code, (502, 'The AI service could not suggest reasons. Try again.'))
+        raise HTTPException(status, detail) from None
+    return _json({'suggestions': ideas})
 
 
 @router.get('/{profile_id}/application-documents')

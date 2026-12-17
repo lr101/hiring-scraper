@@ -145,6 +145,26 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
     return () => controller.abort()
   }, [motivationUrl])
 
+  const [suggestions, setSuggestions] = useState<{ text: string }[]>()
+  const [suggesting, setSuggesting] = useState(false)
+  const motivationField = useRef<HTMLTextAreaElement>(null)
+  async function suggestMotivation() {
+    if (suggesting) return
+    setSuggesting(true)
+    setMotivationError('')
+    try {
+      const result = await applicationRequest<{ suggestions: { text: string }[] }>(`${documentsUrl}/motivation/suggestions`,
+        jsonRequest('POST', { job_id: job.id, language }, AbortSignal.timeout(240000)))
+      setSuggestions(result.suggestions)
+    } catch (reason) { setMotivationError(message(reason)) }
+    finally { setSuggesting(false) }
+  }
+  function applySuggestion(text: string) {
+    setMotivation(text)
+    setSuggestions(undefined)
+    motivationField.current?.focus()
+  }
+
   async function saveMotivation(): Promise<boolean> {
     if (savedMotivation === undefined || motivation === savedMotivation) return true
     setMotivationError('')
@@ -306,11 +326,20 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       </select></label>
     </div>
     <label className="preparation-motivation">Why this job?
-      <textarea rows={3} maxLength={600} value={motivation} disabled={savedMotivation === undefined}
+      <textarea ref={motivationField} rows={3} maxLength={600} value={motivation} disabled={savedMotivation === undefined}
         placeholder="e.g. a personal link to their product or customers, something you learned about them, or why this step makes sense for you now."
         onChange={event => setMotivation(event.target.value)} onBlur={() => void saveMotivation()} />
       <small>Optional. One or two sentences in your own words about what draws you to this employer or role. The cover letter builds on it.</small>
     </label>
+    <div className="preparation-motivation-suggest">
+      <button type="button" disabled={suggesting || !connected || closed || savedMotivation === undefined} onClick={() => void suggestMotivation()}>
+        {suggesting ? 'Looking for links between your profile and this job…' : 'Suggest reasons from my profile'}
+      </button>
+      {suggestions && (suggestions.length ? <ul aria-label="Suggested reasons">
+        {suggestions.map(item => <li key={item.text}><p>{item.text}</p>
+          <button type="button" className="text-button" onClick={() => applySuggestion(item.text)}>Use and edit</button></li>)}
+      </ul> : <p>No honest link found in your profile. Add your own reason, or fill in your personal story and career goals.</p>)}
+    </div>
     {motivationError && <p className="preparation-error" role="alert">{motivationError}</p>}
     {baseError && <p className="preparation-error" role="alert">{baseError}</p>}
     {!base ? <div className="skeleton-stack" aria-busy="true">

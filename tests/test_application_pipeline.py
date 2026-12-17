@@ -2729,6 +2729,39 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertIn('Check the flow between paragraphs', review_prompt)
         self.assertIn('company name written in ALL CAPS', review_prompt)
 
+    def test_motivation_suggestions_need_applicant_evidence_and_skip_the_saved_note(self):
+        inp = replace(inputs(), profile={'job_motivation': 'Saved earlier.',
+                                         'application_personalization': {'personal_story': 'I grew up near a museum.'}},
+                      job={**inputs().job, 'company_research': 'The museum runs a weekly craft lab.'})
+        prompts = []
+
+        def generate(prompt, schema):
+            prompts.append((prompt, schema))
+            return {'ideas': [
+                {'text': '  I grew up near a museum and   now design workshops. ', 'sources': ['profile:personal_story', 'job']},
+                {'text': 'The museum runs a weekly craft lab.', 'sources': ['job']},
+                {'text': 'x' * (pipeline.MAX_MOTIVATION_CHARS + 1), 'sources': ['cv:work-1:b1']},
+                {'text': 'Librarian workshops match your craft lab.', 'sources': ['cv:work-1:b1', 'cv:work-1:b1', 'job']},
+                {'text': 'Fourth reason.', 'sources': ['cv:work-1:b1']},
+                {'text': 'Fifth reason.', 'sources': ['cv:work-1:b1']},
+            ]}
+
+        ideas = pipeline.suggest_motivations(inp, generate)
+        self.assertEqual(ideas, [
+            {'text': 'I grew up near a museum and now design workshops.', 'sources': ['profile:personal_story', 'job']},
+            {'text': 'Librarian workshops match your craft lab.', 'sources': ['cv:work-1:b1', 'job']},
+            {'text': 'Fourth reason.', 'sources': ['cv:work-1:b1']},
+        ])
+        prompt, schema = prompts[0]
+        self.assertIn('suggest up to three short, different reasons', prompt)
+        self.assertIn('weekly craft lab', prompt)
+        self.assertNotIn('Saved earlier.', prompt)
+        self.assertNotIn('profile:job_motivation', json.dumps(schema))
+
+        with self.assertRaises(pipeline.GenerationError) as invalid:
+            pipeline.suggest_motivations(inp, lambda *_: {'ideas': [{'text': 'Made up.', 'sources': ['profile:invented']}]})
+        self.assertEqual(invalid.exception.code, 'invalid_response')
+
     def test_letter_subject_uses_the_applicants_form_only_for_a_pure_suffix_variant(self):
         variant = pipeline._is_gendered_title_variant
         self.assertTrue(variant('Bewerbung als IT-Projektmanager Infrastruktur und Systeme',
