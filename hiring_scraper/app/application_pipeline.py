@@ -38,7 +38,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.36'
+PIPELINE_VERSION = 'application-documents-v2.37'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 _MIN_LETTER_BODY_WORDS = 220
@@ -1865,6 +1865,8 @@ def _letter_prose_issues(
 
 
 _LETTER_STATUS_KEYS = (
+    'profile:job_motivation',
+    'profile:form_of_address',
     'profile:personal_story',
     'profile:career_goals',
     'profile:language_levels',
@@ -1875,6 +1877,7 @@ _LETTER_STATUS_KEYS = (
     'profile:notice_period',
     'profile:available_from',
 )
+_LETTER_ONLY_SOURCES = frozenset({'profile:personal_story', 'profile:job_motivation', 'profile:form_of_address'})
 _JOB_SEARCH_AI_META_RE = re.compile(
     r'\b(?:'
     r'human[- ]in[- ]the[- ]loop|'
@@ -2144,6 +2147,23 @@ def _clean_letter_subject_title(inp: PreparationInput, cv: CvDocument | None, ba
     return _target_job_headline(str(inp.job.get('title') or ''))
 
 
+def _applicant_form_of_address(inp: PreparationInput) -> str:
+    details = inp.profile.get('application_details') if isinstance(inp.profile, dict) else None
+    return str((details or {}).get('salutation') or '').strip() if isinstance(details, dict) else ''
+
+
+def _is_gendered_title_variant(subject: str, proposed: str) -> bool:
+    """True when `proposed` only adds a German person suffix (-in, :in) to words of `subject`."""
+    expected, words = subject.split(), ' '.join(proposed.split()).split()
+    if len(expected) != len(words) or words == expected:
+        return False
+    return all(
+        word == base or (word.rstrip(',') in (base.rstrip(',') + 'in', base.rstrip(',') + ':in')
+                         and word.endswith(',') == base.endswith(','))
+        for base, word in zip(expected, words)
+    )
+
+
 def _letter_draft(
     output: dict, inp: PreparationInput, base: CvDocument, cv: CvDocument | None = None,
     *, sparse: bool = False, extra_issues: list[_ProseIssue] | None = None,
@@ -2261,6 +2281,8 @@ def _letter_draft(
     title = _clean_letter_subject_title(inp, cv, base)
     if title:
         subject_text = editorial.format_application_subject(title, inp.language, max_length=MAX_UNIT_TEXT)
+        if _applicant_form_of_address(inp) and _is_gendered_title_variant(subject_text, reply.subject.text):
+            subject_text = ' '.join(reply.subject.text.split())
         subject = Unit(id='u-letter-subject', text=subject_text[:MAX_UNIT_TEXT], sources=['job'])
     else:
         subject = _ai('u-letter-subject', _SourcedText(text=reply.subject.text, sources=['job']))
@@ -2694,7 +2716,7 @@ def prepare_documents(
             extra_blocks['base_profile_reference'] = base_profile_text[:600]
         cv_evidence = {
             k: v for k, v in evidence.items()
-            if k != 'profile:personal_story' and not k.startswith('cv:profile:')
+            if k not in _LETTER_ONLY_SOURCES and not k.startswith('cv:profile:')
         }
         prompt = _prompt('cv', inp, cv_evidence, targets=targets, keyword_plan=plan, format=cv_format(base),
                          entries=entries, skills=skills, summary_evidence=_standalone_evidence(base, evidence),

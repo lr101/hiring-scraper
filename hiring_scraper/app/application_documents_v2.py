@@ -17,7 +17,7 @@ from hiring_scraper.app import application_preparation_queue as queue, source_ch
 from hiring_scraper.app.database import SessionLocal, dialect_insert, get_session, retry_transient
 from hiring_scraper.app.document_filenames import content_disposition, job_document_filename
 from hiring_scraper.app.models import (
-    ApplicationDocument, ApplicationDocumentRender, Job, ProfileCV,
+    ApplicationDocument, ApplicationDocumentRender, ApplicationMotivation, Job, ProfileCV,
     ProfileIndexChanged, ProfilePhoto, UserProfile, hold_profiles, utcnow,
 )
 from hiring_scraper.app.profiles import require_profile
@@ -317,9 +317,13 @@ def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple
         job_payload['company_profile'] = company_profile
     if company_website:
         job_payload['company_website'] = company_website
+    profile_payload = localized_preferences(profile.preferences, language)
+    motivation = session.get(ApplicationMotivation, (profile_id, job_id))
+    if motivation is not None and motivation.text.strip():
+        profile_payload['job_motivation'] = motivation.text.strip()
     return {
         'base_cv': document,
-        'profile': localized_preferences(profile.preferences, language),
+        'profile': profile_payload,
         'job': job_payload,
         'language': language, 'mode': mode, 'today': date.today(),
         'targets': posting_targets(session, job_id),
@@ -558,6 +562,13 @@ class PrepareRequest(StrictModel):
     job_id: int = Field(gt=0)
     language: Language = 'en'
     mode: Literal['full', 'fast'] = 'full'
+
+
+MAX_MOTIVATION = 600
+
+
+class MotivationRequest(StrictModel):
+    text: str = Field(max_length=MAX_MOTIVATION)
 
 
 class RegenerateStaleRequest(StrictModel):
@@ -852,6 +863,35 @@ def cancel_task(profile_id: int, job_id: int, task_id: str = Query(min_length=1,
                 session: Session = Depends(get_session)):
     require_profile(profile_id, session)
     return _json({'task': public_task(queue.cancel(session, profile_id, job_id, task_id))})
+
+
+@router.get('/{profile_id}/application-documents/motivation')
+def get_motivation(profile_id: int, job_id: int, session: Session = Depends(get_session)):
+    require_profile(profile_id, session)
+    row = session.get(ApplicationMotivation, (profile_id, job_id))
+    return _json({'text': row.text if row else ''})
+
+
+@router.put('/{profile_id}/application-documents/motivation')
+def save_motivation(profile_id: int, job_id: int, request: MotivationRequest,
+                    session: Session = Depends(get_session)):
+    """Save the applicant's own reason for this job; letters prepared before the change become stale."""
+    require_profile(profile_id, session)
+    _require_job(session, job_id)
+    text = ' '.join(request.text.split())
+    if not text:
+        session.execute(delete(ApplicationMotivation).where(
+            ApplicationMotivation.profile_id == profile_id, ApplicationMotivation.job_id == job_id))
+    else:
+        insert = dialect_insert(session)
+        statement = insert(ApplicationMotivation).values(
+            profile_id=profile_id, job_id=job_id, text=text, updated_at=utcnow())
+        session.execute(statement.on_conflict_do_update(
+            index_elements=['profile_id', 'job_id'],
+            set_={'text': statement.excluded.text, 'updated_at': statement.excluded.updated_at},
+        ))
+    session.commit()
+    return _json({'text': text})
 
 
 @router.get('/{profile_id}/application-documents')

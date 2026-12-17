@@ -905,6 +905,16 @@ class ApplicationDocument(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class ApplicationMotivation(Base):
+    """The applicant's own reason for one job, used by the cover letter and email."""
+    __tablename__ = 'application_motivations'
+
+    profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True, index=True)
+    text: Mapped[str] = mapped_column(String(600), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class ApplicationDocumentRender(Base):
     __tablename__ = 'application_document_renders'
     __table_args__ = (

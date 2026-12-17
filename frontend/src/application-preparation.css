@@ -90,3 +90,5 @@ html[data-theme=dark] .apply-email-status.is-uncertain { background: #3f2b1a; co
 .apply-file-picker fieldset { display: grid; gap: 12px; min-width: 0; padding: 0; border: 0; }
 .apply-file-picker button { white-space: normal; overflow-wrap: anywhere; }
 .apply-file-picker input { display: block; width: 100%; margin-top: 6px; }
+.preparation-motivation { display: grid; gap: 4px; margin-block: 12px; }
+.preparation-motivation textarea { width: 100%; resize: vertical; }
