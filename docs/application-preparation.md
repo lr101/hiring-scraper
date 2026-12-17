@@ -26,6 +26,17 @@ Company facts come only from the posting and this research. Without a website, l
 start from the role's concrete work instead. Add the company website to get
 product-specific letters.
 
+Each reason also says what it means for the employer: their customers, the problem
+behind the hire or a goal the posting names, not only what the applicant enjoys.
+The paragraphs follow one line of thought. Each example picks up the previous
+paragraph's idea, says why the reason matters through one story, and at most one
+example ends with a forward-looking sentence. The closing paragraph on languages,
+work permit and relocation starts from what matters for the role and names the
+work location once. German letters use German terms instead of English business
+jargon. Company names that the posting or CV sets in capitals ("HONEYWELL",
+"DIGITAL CONNECT") appear in normal capitalization in the letter and email.
+Short capitalized names such as "BASF" are kept because they are usually acronyms.
+
 ### Posting keywords
 
 Radius compares the posting's requirements and duties with skills, tools and phrases

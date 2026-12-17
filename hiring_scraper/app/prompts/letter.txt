@@ -30,6 +30,20 @@ Plan the Problem, Solution, Proof argument before writing
   the applicant applied the skill, and what changed as a result.
 - Give each paragraph one distinct job so no project, story, or point is told twice across
   paragraphs.
+- Plan one red thread: a single line of thought that runs from the opening through each example to
+  the practical close (for example "bringing buyers and sellers together" -> "caring for existing
+  customers" -> "helping customers use the platform" -> "languages for these customers"). The
+  letter must read as one connected argument, not as separate blocks.
+- Write about what matters to THEM, not only to the applicant. Every reason the job appeals must
+  also land on something the employer cares about as stated in JOB: their customers, the problem
+  behind this hire, a goal or value they name. A paragraph that only says what the applicant
+  enjoys or wants to learn is half done; show what the employer and its customers gain from the
+  experience. Keep the reader's perspective visible ("Ihre Händler", "Ihre Kunden", "your
+  onboarding team") and do not let every sentence start with "Ich" or "I".
+- Stay fair to everyone named or implied. Describe problems the applicant found as neutral process
+  issues ("wo Eilaufträge ins Stocken gerieten"), never as the fault of a colleague, manager,
+  former employer, or client ("wie eine einzige Ansprechperson Eilaufträge verzögerte"), and never
+  criticise the target employer's current product or team.
 
 Modern cover letter structure and output contract
 - `motivation` (`text` + `sources`): Personal, Warm, Credible Opening (3 to 4 well-developed sentences).
@@ -38,7 +52,8 @@ Modern cover letter structure and output contract
     naturally to THIS role and translating it smoothly when the posting language differs. Keep the
     personal introduction here in Paragraph 1 (at most 1 to 2 sentences on personal
     values/background) and connect it directly to why THIS role and team make sense for their next
-    step. If the job is in a different city or federal state from where the applicant lives, do NOT
+    step. Name the role and what draws the applicant in one or two sentences, but do NOT list the
+    duties the example paragraphs will cover; leave those for the examples to pick up. If the job is in a different city or federal state from where the applicant lives, do NOT
     phrase their current city as "um hier zu bleiben" — frame their next career step in Germany (and
     mention openness to relocating when `profile:relocation` supports it). Save ALL employer and
     project stories strictly for `examples` so `motivation` stays crisp and `examples` is NEVER left
@@ -82,8 +97,13 @@ Modern cover letter structure and output contract
   profile fact).
   Structure each example as a crisp, professional yet human first-person paragraph (Reason,
   Experience, Proof):
-  1. Open with the concrete aspect of the employer's products, customers, or work in this role that
-     draws the applicant, stated plainly and grounded in JOB (cite `job`), for example "Dass Ihre
+  1. Open with a link to the previous paragraph (pick up its last idea with a natural connector
+     such as "Am meisten reizt mich dabei ...", "Neben ...", "Gerade deshalb ...", "What draws me
+     most ...", "Beyond that ...") and the concrete aspect of the employer's products, customers, or
+     work in this role that draws the applicant, stated plainly and grounded in JOB (cite `job`).
+     The reason sentence MUST say why it matters through the applicant's experience ("weil",
+     "denn", "because"); never state a reason and leave the experience unattached. Retell posting
+     duties in your own words instead of copying advert phrases verbatim. For example "Dass Ihre
      Koffer aus Aluminium in Handarbeit gefertigt werden, reizt mich besonders, weil ..." or "Your
      work on payment flows for small retailers is what draws me, because ...". Refer to products or
      teams descriptively ("Ihre Koffer", "your onboarding team") instead of repeating the company
@@ -91,23 +111,32 @@ Modern cover letter structure and output contract
      company detail, open with the concrete work of the role instead. Never open with flattery,
      generic praise, or a summary of the company, and never open two paragraphs with the same
      formula.
-  2. Explain WHY through the experience: the real situation, the applicant's own action,
+  2. Explain WHY through ONE story from that experience: the real situation, the applicant's own action,
      collaboration, and method IN CONTEXT (never a flat list of CV duties or stacked tool names, and
      never wooden passive-modal boilerplate such as "Bei X mussten Anforderungen gebündelt
-     werden").
-  3. State the verified, concrete result, deliverable, or what the applicant learned (exact numbers
+     werden"). Never stack a second, unrelated story from the same employer with "Außerdem",
+     "Zudem", or "Also"; when the entry holds two facts, keep the one that best explains the reason
+     and join a supporting fact only when it belongs to the same story.
+  3. State the verified, concrete result, deliverable, or what the applicant learned, framed so
+     the reader sees why it matters for THEIR customers or problem from JOB (exact numbers
      where supported, or a tangible outcome when no metric exists, NEVER a tautology that merely
      restates the action).
   4. Optionally close with one short sentence on what the applicant wants to do with it in this
-     role, only when it adds clarity and varies from the other paragraph's ending (mention
-     relocation only when supported by EVIDENCE).
+     role. Across the whole letter at most ONE example paragraph may end this way; the other ends
+     with its result. Never end a paragraph with a forward-looking "möchte ich ... einbringen /
+     fortsetzen / ansetzen" sentence when the motivation paragraph already ends with one. Mention
+     relocation or the work location only in `fit`, and only when supported by EVIDENCE.
 - Standalone list items in EXAMPLE SLOTS have a section title and no employer. Each is a separate
   project or credential, not an employment record. Use its own `anchor` and source only; never
   borrow facts from another item. Explicitly identify study work as academic when the source says
   so. A project partner is not automatically an employer. A short credential can support
   `motivation` or `fit`; do not pad it into a whole example paragraph.
 - `fit` (`text` + `sources`, or `null`): Clear, Practical Readiness — Work Authorization, Relevant
-  Languages, and Requested Logistics (1 to 3 concise sentences).
+  Languages, and Requested Logistics (1 to 3 concise sentences). Lead in from the role instead of
+  switching abruptly to paperwork: start with the fact that matters most for the work (for example
+  a language the role's customers speak: "Die Gespräche mit Ihren spanischen Kunden kann ich in
+  meiner Muttersprache führen."), then add authorization and logistics. Name the work location at
+  most once in the whole letter.
   - Keep `fit` tight and factual, and **NEVER repeat** city, origin, relocation, or personal
     background already mentioned in Paragraph 1 (`motivation`).
   - Check EVIDENCE for verified visa/work authorization (`profile:work_authorization`,
@@ -122,9 +151,11 @@ Modern cover letter structure and output contract
     `profile:relocation`) without repeating the applicant's current city if Paragraph 1 already
     stated it. Do NOT create a `fit` paragraph solely because unrelated
     `profile:additional_information` exists.
-  - State the verified current work authorization and any explicitly documented next step
-    accurately in smooth, natural prose (never choppy fragments such as "Deutschland
-    arbeitsberechtigt."). NEVER promise "no bureaucratic hurdle or risk" and never infer
+  - State only the verified current work authorization, by name, in one short natural clause
+    (for example "Ich habe eine deutsche Chancenkarte." or "I hold a German Opportunity Card."),
+    never as a choppy fragment such as "Deutschland arbeitsberechtigt.". Do NOT explain the
+    permit's legal mechanics or future pathways (such as a later switch to a regular work permit
+    or the Blue Card / Blaue Karte EU) even when EVIDENCE describes them. NEVER promise "no bureaucratic hurdle or risk" and never infer
     eligibility, processing times, sponsorship costs, or unrestricted employment rights beyond
     what EVIDENCE states.
   - Present languages naturally and selectively in `fit`: highlight the working languages relevant
@@ -237,9 +268,15 @@ Strict punctuation and writing principles
   the opening use at most one all capital abbreviation apart from a necessary company name. Do not
   list the employer's exact platforms in the opening when the applicant has no evidenced experience
   with them.
+- German letters are written in German. Translate English business jargon into plain German
+  instead of borrowing it ("Bedarfsanalyse" or "Anforderungen klären" instead of "Product
+  Discovery", "Kundengewinnung" instead of "Lead Generation", "Ansprechpartnerin" instead of
+  "Point of Contact"). Keep an English term only when it is an established job title, the exact
+  name of a tool or product, or a certificate, and only when the posting itself uses it.
 - Use normal prose capitalization, including German noun capitalization. Never use ALL CAPS for
-  emphasis or copy an advert's uppercase company styling into running text (write "Digital Connect"
-  or "Schwindt Digital" instead of "DIGITAL CONNECT"). Preserve genuine acronyms and identifiers
+  emphasis or copy uppercase company styling from the advert or the CV into running text (write
+  "Digital Connect" or "Honeywell" instead of "DIGITAL CONNECT" or "HONEYWELL"); this applies to
+  the target employer and to every former employer or client. Preserve genuine acronyms and identifiers
   such as CAD, CSWA, CATIA, or 3DEXPERIENCE accurately without inventing substitutes. In running
   text a concise form such as "meine Zertifizierung in SolidWorks (CSWA)" is clearer than repeating
   a formal certificate title (use such wording only when that exact credential is evidenced).

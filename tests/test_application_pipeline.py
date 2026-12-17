@@ -2664,6 +2664,47 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertIn('phone number', prompt)
         self.assertNotIn('NO bureaucratic hurdle or risk', prompt)
 
+    def test_letter_softens_uppercase_company_styling_but_keeps_short_acronyms(self):
+        inp = inputs()
+        raw = deepcopy(inp.base_cv)
+        text = json.dumps(raw).replace('Sedge Workshop', 'SEDGE WORKSHOP')
+        inp = replace(inp, base_cv=json.loads(text))
+        base = CvDocument.model_validate(inp.base_cv)
+        evidence = pipeline.build_evidence(base, inp.profile)
+        groups, response = pipeline._letter_contract(base, evidence)
+        output = json.loads(json.dumps(slot_letter_reply(response.model_json_schema(), letter_reply()))
+                            .replace('Sedge Workshop', 'SEDGE WORKSHOP'))
+        letter = pipeline._letter_from_slots(output, response, groups, evidence, inp, base, base)
+        prose = ' '.join([*(p.text for p in letter.paragraphs), letter.email_body])
+        self.assertIn('At Sedge Workshop I worked', prose)
+        self.assertIn('experience from Sedge Workshop', letter.email_body)
+        self.assertNotIn('SEDGE', prose)
+
+        styled = pipeline._styled_caps_words(['BASF SE', 'DATEV eG', 'HONEYWELL', 'Block X Block', 'DIGITAL CONNECT GMBH'])
+        self.assertEqual(styled, {'HONEYWELL': 'Honeywell', 'DIGITAL': 'Digital', 'CONNECT': 'Connect'})
+        self.assertEqual(
+            pipeline._soften_caps('Bei HONEYWELL und BASF, nicht HONEYWELLS.', styled),
+            'Bei Honeywell und BASF, nicht HONEYWELLS.',
+        )
+        self.assertEqual(pipeline._soften_caps('Unchanged text.', {}), 'Unchanged text.')
+
+    def test_letter_prompt_asks_for_a_connected_german_letter(self):
+        letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
+        review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
+        self.assertIn('Plan one red thread', letter_prompt)
+        self.assertIn('Write about what matters to THEM, not only to the applicant', letter_prompt)
+        self.assertIn("Check the employer's perspective", review_prompt)
+        self.assertIn('Stay fair to everyone named or implied', letter_prompt)
+        self.assertIn("Do NOT explain the\n    permit's legal mechanics", letter_prompt)
+        self.assertIn('without\n    explaining legal pathways', review_prompt)
+        self.assertIn('wording that blames or exposes a colleague', review_prompt)
+        self.assertIn('Open with a link to the previous paragraph', letter_prompt)
+        self.assertIn('at most ONE example paragraph may end this way', letter_prompt)
+        self.assertIn('"Bedarfsanalyse" or "Anforderungen klären" instead of "Product', letter_prompt)
+        self.assertIn('every former employer or client', letter_prompt)
+        self.assertIn('Check the flow between paragraphs', review_prompt)
+        self.assertIn('company name written in ALL CAPS', review_prompt)
+
     def test_letter_from_slots_populates_and_validates_email_body(self):
         inp = inputs()
         base = CvDocument.model_validate(inp.base_cv)
