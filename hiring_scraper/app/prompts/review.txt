@@ -36,12 +36,13 @@ Review priorities
 
 3. Natural target-language writing (`style`):
    - Cover letter:
-     - Patch robotic or bureaucratic openings, formal-letter first-name self-introductions,
-       abstract value/trait slogans, general truths or `"man"` maxims, advert duty recaps,
-       Wikipedia-style company summaries, sentences that could be pasted unchanged into a letter
-       for a different employer, awkward calques, blaming colleagues/employers, English business
-       jargon in German letters, ALL-CAPS company names, or forbidden punctuation
-       (`–`, `—`, `;`, ` - `).
+     - Patch cold, robotic, or bureaucratic openings (a warm, brief first-person introduction from
+       `profile:personal_story` connected to the company is intended — do NOT strip a friendly
+       personal opener), overly long Paragraph 1 walls of text (> ~80 words) or Paragraph 1
+       retelling a past project story already covered in Paragraph 2, general truths or `"man"`
+       maxims, advert duty recaps, Wikipedia-style company summaries, awkward calques,
+       blaming colleagues/employers, English business jargon in German letters,
+       ALL-CAPS company names, or forbidden punctuation (`–`, `—`, `;`, ` - `).
      - Patch choppy CV-bullet staccato sequences, repetitive passive-modal openers, tautological
        outcomes, stacked tool/deliverable dumps, abstract bridge clichés, and stock AI filler.
      - Keep `fit` concise and direct (neutral permit name only, no legal-pathway explanations like
