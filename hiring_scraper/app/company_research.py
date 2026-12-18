@@ -26,7 +26,8 @@ _MAX_BRIEF_CHARS = 2400
 _PAGE_BRIEF_CHARS = 800
 _PRODUCT_RE = re.compile(
     r'produkte?|products?|l(?:ö|oe)sungen|solutions?|leistungen|services?|portfolio|sortiment|'
-    r'kollektion\w*|collections?|marken|brands?|technolog\w*|angebot\w*|what-we-do|was-wir-tun',
+    r'kollektion\w*|collections?|marken|brands?|technolog\w*|angebot\w*|what-we-do|was-wir-tun|'
+    r'programm\w*|projekt\w*|projects?|mission|pr(?:ä|ae)vention|engagement|beratung|themen|aufgaben',
     re.I,
 )
 _CAREER_RE = re.compile(r'karriere|career|jobs?|stellen|bewerb|apply|vacanc', re.I)
@@ -331,7 +332,11 @@ def research_company_brief(
             for key, label in (('products', 'Products page'), ('about', 'About page')):
                 url = links[key]
                 if url and url != final_url:
-                    page = _fetch_brief(client, url)
+                    try:
+                        page = _fetch_brief(client, url)
+                    except Exception as exc:
+                        logger.debug('Secondary company research skipped for %s (%s): %s', company_name or normalized, url, exc)
+                        continue
                     if page and page not in seen:
                         seen.add(page)
                         snippets.append(f'{label} ({url}): {page}')

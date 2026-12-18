@@ -316,6 +316,103 @@ class GroundingChecksTests(unittest.TestCase):
         findings = [f for f in check_document(contradicting_letter, ev2, language='de', profile=conflicting_profile) if f.code == 'sensitive_fact']
         self.assertTrue(any(f.severity == 'high' and f.unit_id == 'u-p1' for f in findings))
 
+    def test_named_permits_and_natural_language_start_dates_are_grounded(self):
+        bare_profile = {'language_levels': {'German': 'B2'}, 'application_details': {'preferences': {}}}
+        bare_ev = build_evidence(self.base_cv, bare_profile)
+        unsupported_permit = _make_letter(
+            'de',
+            [
+                Unit(
+                    id='u-permit',
+                    text='Ich habe eine deutsche Chancenkarte und ab dem 15. Januar 2027 kann ich starten.',
+                    role='bring',
+                    origin='ai',
+                    sources=['job'],
+                ),
+            ],
+        )
+        findings = [
+            f for f in check_document(unsupported_permit, bare_ev, language='de', profile=bare_profile)
+            if f.code == 'sensitive_fact' and f.severity == 'high'
+        ]
+        self.assertGreaterEqual(len(findings), 2)
+
+        grounded_profile = {
+            'language_levels': {'German': 'B2', 'English': 'C2'},
+            'application_details': {
+                'additional_information': 'Ich habe eine deutsche Chancenkarte.',
+                'preferences': {'available_from': '2027-01-15'},
+            },
+        }
+        grounded_ev = build_evidence(self.base_cv, grounded_profile)
+        ok_de = _make_letter(
+            'de',
+            [
+                Unit(
+                    id='u-ok-de',
+                    text='Ich habe eine deutsche Chancenkarte. Ab dem 15. Januar 2027 kann ich starten.',
+                    role='bring',
+                    origin='ai',
+                    sources=['profile:additional_information', 'profile:available_from'],
+                ),
+            ],
+        )
+        self.assertEqual(
+            [f for f in check_document(ok_de, grounded_ev, language='de', profile=grounded_profile) if f.code == 'sensitive_fact'],
+            [],
+        )
+
+        wrong_month_de = _make_letter(
+            'de',
+            [
+                Unit(
+                    id='u-bad-month-de',
+                    text='Ich habe eine deutsche Chancenkarte. Ab dem 15. Februar 2027 kann ich starten.',
+                    role='bring',
+                    origin='ai',
+                    sources=['profile:additional_information', 'profile:available_from'],
+                ),
+            ],
+        )
+        month_findings = [
+            f for f in check_document(wrong_month_de, grounded_ev, language='de', profile=grounded_profile)
+            if f.code == 'sensitive_fact' and f.severity == 'high'
+        ]
+        self.assertEqual([f.unit_id for f in month_findings], ['u-bad-month-de'])
+
+        ok_en = _make_letter(
+            'en',
+            [
+                Unit(
+                    id='u-ok-en',
+                    text='I can start on January 15, 2027.',
+                    role='bring',
+                    origin='ai',
+                    sources=['profile:available_from'],
+                ),
+            ],
+        )
+        self.assertEqual(
+            [f for f in check_document(ok_en, grounded_ev, language='en', profile=grounded_profile) if f.code == 'sensitive_fact'],
+            [],
+        )
+        wrong_month_en = _make_letter(
+            'en',
+            [
+                Unit(
+                    id='u-bad-month-en',
+                    text='I can start on February 15, 2027.',
+                    role='bring',
+                    origin='ai',
+                    sources=['profile:available_from'],
+                ),
+            ],
+        )
+        self.assertTrue(any(
+            f.unit_id == 'u-bad-month-en' and f.code == 'sensitive_fact' and f.severity == 'high'
+            for f in check_document(wrong_month_en, grounded_ev, language='en', profile=grounded_profile)
+        ))
+
     def test_placeholders_language_mix_and_repetition(self):
         letter = _make_letter(
             'de',

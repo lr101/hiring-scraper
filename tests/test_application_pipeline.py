@@ -638,26 +638,24 @@ class PipelineTests(unittest.TestCase):
 
     def test_cv_slot_contract_forbids_dropping_a_project_and_supports_keep_action(self):
         self.inp.mode = 'fast'
-        self.inp.base_cv['sections'].append({
-            'id': 's-education', 'kind': 'education', 'title': 'Education', 'entries': [{
-                'id': 'study-1', 'kind': 'study',
-                'locked': {'company': 'Alder Institute', 'title': 'Design', 'start': '2018', 'end': '2020'},
-                'intro': [{'id': 'u-study-intro', 'text': 'Selected projects: Wayfinding & Lighting'}],
-                'units': [
-                    {'id': 'u-study-p1', 'lead_in': 'Wayfinding:', 'text': 'Mapped gallery signage with visitors.'},
-                    {'id': 'u-study-p2', 'lead_in': 'Lighting:', 'text': 'Tested display lamps with curators.'},
-                ],
-            }],
+        self.inp.base_cv['sections'][1]['entries'].append({
+            'id': 'work-2', 'kind': 'work',
+            'locked': {'company': 'Alder Studio', 'title': 'Exhibit Designer', 'start': '2018', 'end': '2020'},
+            'intro': [{'id': 'u-work2-intro', 'text': 'Selected projects: Wayfinding & Lighting'}],
+            'units': [
+                {'id': 'u-work2-p1', 'lead_in': 'Wayfinding:', 'text': 'Mapped gallery signage with visitors.'},
+                {'id': 'u-work2-p2', 'lead_in': 'Lighting:', 'text': 'Tested display lamps with curators.'},
+            ],
         })
         base = CvDocument.model_validate(self.inp.base_cv)
         _, response, slot_map = pipeline._cv_contract(base)
         incomplete = cv_reply()
-        incomplete['entries']['study-1'] = {
-            'order': ['u-study-p1'],
+        incomplete['entries']['work-2'] = {
+            'order': ['u-work2-p1'],
             'bullets': {
-                'u-study-p1': {
+                'u-work2-p1': {
                     'relevance': 'high',
-                    'text': 'Mapped gallery signage with museum visitors.', 'source': 'cv:study-1:b1',
+                    'text': 'Mapped gallery signage with museum visitors.', 'source': 'cv:work-2:b1',
                 },
             },
         }
@@ -665,16 +663,16 @@ class PipelineTests(unittest.TestCase):
             response.model_validate(incomplete)
 
         complete = deepcopy(incomplete)
-        complete['entries']['study-1']['order'] = ['u-study-p2', 'u-study-p1']
-        complete['entries']['study-1']['bullets']['u-study-p2'] = {'relevance': 'low'}
+        complete['entries']['work-2']['order'] = ['u-work2-p2', 'u-work2-p1']
+        complete['entries']['work-2']['bullets']['u-work2-p2'] = {'relevance': 'low'}
         result = self.run_with(cv=complete)
         self.assertEqual(result.telemetry['attempts']['cv'], 1)
         self.assertEqual(result.telemetry['attempt_failures'], {})
-        entry = result.cv['sections'][-1]['entries'][0]
-        self.assertEqual([u['id'] for u in entry['units']], ['u-study-p2', 'u-study-p1'])
+        entry = result.cv['sections'][1]['entries'][1]
+        self.assertEqual([u['id'] for u in entry['units']], ['u-work2-p2', 'u-work2-p1'])
         kept, rewritten = entry['units']
         self.assertEqual(kept['origin'], 'source')
-        self.assertEqual(kept['sources'], ['cv:study-1:b2'])
+        self.assertEqual(kept['sources'], ['cv:work-2:b2'])
         self.assertEqual(kept['lead_in'], 'Lighting:')
         self.assertEqual(kept['text'], 'Tested display lamps with curators.')
         self.assertEqual(rewritten['origin'], 'ai')
@@ -923,17 +921,7 @@ class PipelineTests(unittest.TestCase):
                 },
             ],
         })
-        cv = cv_reply()
-        cv['entries']['study-1'] = {
-            'order': ['u-study-p1'],
-            'bullets': {
-                'u-study-p1': {
-                    'relevance': 'high',
-                    'text': 'Mapped gallery signage with visitors.', 'source': 'cv:study-1:b2',
-                },
-            },
-        }
-        result = self.run_with(cv=cv)
+        result = self.run_with(cv=cv_reply())
         entry1, entry2 = result.cv['sections'][-1]['entries']
         self.assertEqual(entry1['label'], '')
         self.assertEqual(entry1['locked']['company'], 'Alder Institute')
@@ -941,6 +929,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(entry1['intro'][0]['text'], 'Focus on museum accessibility.')
         self.assertEqual(entry1['intro'][1]['text'], 'Selected projects:')
         self.assertEqual(len(entry1['units']), 1)
+        self.assertEqual(entry1['units'][0]['origin'], 'source')
+        self.assertEqual(entry1['units'][0]['text'], 'Mapped gallery signage with visitors.')
         self.assertEqual(entry2['label'], '')
         self.assertEqual(entry2['locked']['company'], 'Applied Craft Fellowship')
         self.assertEqual(entry2['locked']['title'], 'Internship')
@@ -1081,6 +1071,7 @@ class PipelineTests(unittest.TestCase):
                                  ['Clay & Glazes', 'Facilitation'])
                 self.assertEqual(normalized.sections[2].units[0].lead_in, qualifier + ':')
                 reply = cv_reply()
+                reply['entries'] = {}
                 reply['skills'][0]['unit_ids'].insert(0, 'u-basics')
                 drafted, _ = draft_cv(reply, base)
                 self.assertEqual(drafted.sections[2].units[0].id, 'u-basics')
@@ -1351,10 +1342,12 @@ class PipelineTests(unittest.TestCase):
         base = CvDocument.model_validate(base_data)
         _, response, _ = pipeline._cv_contract(base)
         draft = cv_reply()
-        draft['entries']['study-1'] = {
-            'order': ['u-study-test'], 'bullets': {'u-study-test': {'relevance': 'medium'}},
-        }
         response.model_validate(draft)
+        study_profile = deepcopy(draft)
+        study_profile['profile']['third'] = {
+            'text': 'Prototyped a gallery sign during university studies.', 'sources': ['cv:study-1:b1'],
+        }
+        response.model_validate(study_profile)
         draft['profile']['second']['sources'].append('cv:study-1:b1')
         with self.assertRaises(ValidationError):
             response.model_validate(draft)
@@ -2033,7 +2026,7 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(bullet_any_of[1]['$ref'].endswith('/_KeepBullet'))
 
         cv_prompt = (pipeline.PROMPTS / 'cv.txt').read_text(encoding='utf-8')
-        entries_block = cv_prompt.split('Entries (one slot per base bullet, plus new bullets)', 1)[1]
+        entries_block = cv_prompt.split('Entries (work experience only: one slot per base bullet, plus new bullets)', 1)[1]
         self.assertLess(entries_block.index('- Rewrite ('), entries_block.index('- Keep ('))
 
         all_kept_high = cv_reply()
@@ -2052,7 +2045,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.stages['cv']['state'], 'completed')
         self.assertEqual(result.telemetry['cv_bullets'], {'tailored': 1, 'kept': 0, 'added': 0, 'dropped': 0})
         self.assertIn('u-base-bullet', prompts[1])
-        self.assertIn('No experience or education bullets were tailored', prompts[1])
+        self.assertIn('No experience bullets were tailored', prompts[1])
         bullet = result.cv['sections'][1]['entries'][0]['units'][0]
         self.assertEqual(bullet['origin'], 'ai')
         self.assertEqual(bullet['text'], 'Designed a public workshop with librarians.')
@@ -2244,12 +2237,12 @@ class PipelineTests(unittest.TestCase):
     def test_letter_prompts_cover_problem_context_visa_preservation_and_punctuation_rules(self):
         letter_prompt = pipeline._instructions('letter')
         review_prompt = pipeline._instructions('review')
-        self.assertIn('Problem, Solution, Proof', letter_prompt)
-        self.assertIn('IN CONTEXT', letter_prompt)
-        self.assertIn('NEVER use en-dashes, em-dashes, semicolons, or standalone', letter_prompt)
+        self.assertIn('concrete shared method', letter_prompt)
+        self.assertIn('Never self-disqualify from missing evidence', letter_prompt)
+        self.assertIn('never use en-dashes, em-dashes, semicolons, or standalone spaced hyphens', letter_prompt)
         self.assertIn('hands-on', letter_prompt)
-        self.assertIn('visa or work authorization status', letter_prompt)
-        self.assertIn('NEVER remove or omit verified visa/work authorization status or relevant working language skills', review_prompt)
+        self.assertIn('verified work authorization', letter_prompt)
+        self.assertIn('NEVER remove or alter verified work authorization', review_prompt)
 
     def test_review_patch_rejects_cv_profile_style_regressions(self):
         result = self.run_with(review={
@@ -2310,6 +2303,162 @@ class PipelineTests(unittest.TestCase):
                 )
             self.assertEqual(pipeline.input_digest(inputs()), default_digest)
             self.assertNotIn('CUSTOM COMMON PROMPT', pipeline._instructions('cv'))
+
+    def test_cv_generation_leaves_education_section_unchanged_while_tailoring_work_entries(self):
+        self.inp.base_cv['sections'].append({
+            'id': 's-education', 'kind': 'education', 'title': 'Education', 'entries': [{
+                'id': 'study-1', 'kind': 'study',
+                'locked': {'company': 'Alder Institute', 'title': 'B.Sc. Design', 'start': '2018', 'end': '2020'},
+                'intro': [{'id': 'u-study-intro', 'text': 'Focus on museum accessibility.'}],
+                'units': [
+                    {'id': 'u-study-p1', 'lead_in': 'Wayfinding:', 'text': 'Mapped gallery signage with visitors.'},
+                    {'id': 'u-study-p2', 'lead_in': 'Lighting:', 'text': 'Tested display lamps with curators.'},
+                ],
+            }],
+        })
+        base = CvDocument.model_validate(self.inp.base_cv)
+        entries_prompt, response, slot_map = pipeline._cv_contract(base)
+        self.assertEqual([item['entry_id'] for item in entries_prompt], ['work-1'])
+        self.assertEqual(list(slot_map), ['work-1'])
+        with_study = cv_reply()
+        with_study['entries']['study-1'] = {
+            'order': ['u-study-p2', 'u-study-p1'],
+            'bullets': {
+                'u-study-p1': {'relevance': 'high', 'text': 'Changed.', 'source': 'cv:study-1:b1'},
+                'u-study-p2': {'relevance': 'low'},
+            },
+        }
+        with self.assertRaises(ValidationError):
+            response.model_validate(with_study)
+
+        prompts = []
+        replies = iter([
+            cv_reply(),
+            letter_reply(),
+            {
+                'findings': [],
+                'patches': [
+                    {'document': 'cv', 'unit_id': 'u-study-p1', 'kind': 'rephrase', 'text': 'Rewritten uni bullet.'},
+                    {'document': 'cv', 'unit_id': 'u-study-intro', 'kind': 'shorten', 'text': 'Museum focus.'},
+                    {'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase',
+                     'text': 'Planned a public workshop with librarians.'},
+                ],
+            },
+        ])
+
+        def generate(prompt, schema):
+            prompts.append(prompt)
+            reply = next(replies)
+            return slot_letter_reply(schema, reply) if len(prompts) == 2 else reply
+
+        result = self.prepare(generate, self.hooks)
+        self.assertIn('EDUCATION\n', prompts[0])
+        self.assertIn('"entry_id":"study-1"', prompts[0].split('EDUCATION\n', 1)[1])
+        self.assertNotIn('"entry_id":"study-1"', prompts[0].split('ENTRIES\n', 1)[1].split('\n\nSKILLS\n', 1)[0])
+
+        work_bullet = result.cv['sections'][1]['entries'][0]['units'][0]
+        self.assertEqual(work_bullet['origin'], 'ai')
+        self.assertEqual(work_bullet['text'], 'Planned a public workshop with librarians.')
+
+        edu_entry = result.cv['sections'][-1]['entries'][0]
+        self.assertEqual(edu_entry['intro'], [
+            {'id': 'u-study-intro', 'text': 'Focus on museum accessibility.', 'lead_in': '',
+             'origin': 'source', 'sources': [], 'role': '', 'hidden': False,
+             'original_text': None, 'ai_edited': False, 'reviewed_text': None},
+        ])
+        self.assertEqual([u['id'] for u in edu_entry['units']], ['u-study-p1', 'u-study-p2'])
+        self.assertEqual([u['text'] for u in edu_entry['units']], [
+            'Mapped gallery signage with visitors.',
+            'Tested display lamps with curators.',
+        ])
+        self.assertEqual([u['lead_in'] for u in edu_entry['units']], ['Wayfinding:', 'Lighting:'])
+        self.assertTrue(all(u['origin'] == 'source' and not u['hidden'] for u in edu_entry['units']))
+        self.assertEqual(result.telemetry['applied_patches'], [
+            {'document': 'cv', 'unit_id': 'u-base-bullet', 'kind': 'rephrase'},
+        ])
+        self.assertFalse(any(f['unit_id'] in {'u-study-p1', 'u-study-intro'} for f in result.findings))
+
+        repair_bodies = {'cv': deepcopy(result.cv), 'letter': deepcopy(result.letter)}
+        repair_bodies['cv']['sections'][-1]['entries'][0]['units'][0]['origin'] = 'ai'
+        repaired = pipeline.repair_layout(
+            self.inp, repair_bodies, {'cv': {'pages': 3}}, 1,
+            lambda _prompt, _schema: {
+                'findings': [],
+                'patches': [{'document': 'cv', 'unit_id': 'u-study-p1', 'kind': 'shorten', 'text': 'Mapped signage.'}],
+            },
+            lambda _kind, _doc: RenderResult(pages=2, telemetry={}, checks=[]),
+        )
+        self.assertEqual(repaired, {})
+
+    def test_cv_generation_keeps_study_entry_unchanged_inside_combined_experience_section(self):
+        self.inp.mode = 'fast'
+        self.inp.base_cv['sections'][1]['title'] = 'Experience and education'
+        self.inp.base_cv['sections'][1]['entries'].append({
+            'id': 'study-1', 'kind': 'study',
+            'locked': {'company': 'University of Karlsruhe', 'title': 'BSc Computer Science',
+                       'start': '2014-10', 'end': '2018-07'},
+            'units': [{'id': 'u-study-coursework', 'text': 'Coursework included databases and statistics.'}],
+        })
+        base = CvDocument.model_validate(self.inp.base_cv)
+        entries_prompt, _, slot_map = pipeline._cv_contract(base)
+        self.assertEqual([item['entry_id'] for item in entries_prompt], ['work-1'])
+        self.assertEqual(list(slot_map), ['work-1'])
+        result = self.run_with(cv=cv_reply())
+        work_entry, study_entry = result.cv['sections'][1]['entries']
+        self.assertEqual(work_entry['units'][0]['origin'], 'ai')
+        self.assertEqual(study_entry['units'][0]['origin'], 'source')
+        self.assertEqual(study_entry['units'][0]['text'], 'Coursework included databases and statistics.')
+
+    def test_cv_generation_with_only_education_entries_succeeds(self):
+        self.inp.mode = 'fast'
+        self.inp.base_cv['sections'] = [
+            self.inp.base_cv['sections'][0],
+            {
+                'id': 's-education', 'kind': 'education', 'title': 'Education', 'entries': [{
+                    'id': 'study-1', 'kind': 'study',
+                    'locked': {'company': 'Alder Institute', 'title': 'B.Sc. Design', 'start': '2018', 'end': '2020'},
+                    'units': [{'id': 'u-study-p1', 'text': 'Mapped gallery signage with visitors.'}],
+                }],
+            },
+            self.inp.base_cv['sections'][2],
+        ]
+        base = CvDocument.model_validate(self.inp.base_cv)
+        entries_prompt, _, slot_map = pipeline._cv_contract(base)
+        self.assertEqual(entries_prompt, [])
+        self.assertEqual(slot_map, {})
+        reply = cv_reply()
+        reply['entries'] = {}
+        reply['profile'] = {
+            'first': {'text': 'Exhibition designer focused on participatory visitor guides.', 'sources': ['cv:headline']},
+            'second': {'text': 'Mapped gallery signage with visitors during university design studies.',
+                       'sources': ['cv:study-1:b1']},
+            'third': {'text': 'Brings structured facilitation skills for community museum programmes.',
+                      'sources': ['cv:s-skills:u1']},
+            'fourth': None,
+        }
+        study_letter = letter_reply()
+        study_letter['paragraphs'][1] = {
+            'role': 'education', 'sources': ['cv:study-1:b1'],
+            'text': (
+                'During my design studies at Alder Institute I mapped gallery signage with visitors. '
+                'That study project is the reason I am interested in how exhibit teams set visitors up '
+                'to participate with clear visual prompts and approachable table layouts. '
+                'A small decision about signage can make it easier for people to explore '
+                'at their own pace without waiting for repeated explanations from nearby facilitators.'
+            ),
+        }
+        study_letter['email_body'] = {
+            'paragraphs': [
+                'For the Designer role, I bring hands-on gallery signage experience from Alder Institute.',
+                'I have attached my CV and cover letter for your review and would be glad to hear from you.',
+            ],
+            'sources': ['cv:study-1:b1', 'job'],
+        }
+        result = self.run_with(cv=reply, letter=study_letter)
+        self.assertEqual(result.stages['cv']['state'], 'completed')
+        study_unit = result.cv['sections'][1]['entries'][0]['units'][0]
+        self.assertEqual(study_unit['origin'], 'source')
+        self.assertEqual(study_unit['text'], 'Mapped gallery signage with visitors.')
 
 
 class CvFormatTests(unittest.TestCase):
@@ -2705,14 +2854,10 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
     def test_letter_prompt_guides_short_friendly_job_focused_email_without_phone(self):
         prompt = pipeline._instructions('letter')
         self.assertIn('`email_body`', prompt)
-        self.assertIn('Nice Personal Opening + Role Link', prompt)
-        self.assertIn('inbox preview snippet', prompt)
-        self.assertIn('"I am Eli" → "ich bin Eli"', prompt)
-        self.assertIn('ich bin <Vorname>', prompt)
+        self.assertIn('friendly, human first-person introduction', prompt)
         self.assertIn('`contact_name`', prompt)
-        self.assertIn('NEVER summarize or praise the', prompt)
-        self.assertIn('Reference the attached CV and cover letter', prompt)
-        self.assertIn('phone number', prompt)
+        self.assertIn('attached CV and cover letter', prompt)
+        self.assertIn('phone', prompt)
         self.assertNotIn('NO bureaucratic hurdle or risk', prompt)
 
     def test_letter_softens_uppercase_company_styling_but_keeps_short_acronyms(self):
@@ -2742,19 +2887,15 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
     def test_letter_prompt_asks_for_a_connected_german_letter(self):
         letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
         review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
-        self.assertIn('Plan one red thread', letter_prompt)
-        self.assertIn('Write about what matters to THEM, not only to the applicant', letter_prompt)
-        self.assertIn("Check the employer's perspective", review_prompt)
-        self.assertIn('Stay fair to everyone named or implied', letter_prompt)
-        self.assertIn("Do NOT explain the\n    permit's legal mechanics", letter_prompt)
-        self.assertIn('without\n    explaining legal pathways', review_prompt)
-        self.assertIn('wording that blames or exposes a colleague', review_prompt)
-        self.assertIn('Link to the previous paragraph through its content', letter_prompt)
-        self.assertIn('at most ONE example paragraph may end this way', letter_prompt)
-        self.assertIn('"Bedarfsanalyse" or "Anforderungen klären" instead of "Product', letter_prompt)
-        self.assertIn('every former employer or client', letter_prompt)
-        self.assertIn('Check the flow between paragraphs', review_prompt)
-        self.assertIn('company name written in ALL CAPS', review_prompt)
+        self.assertIn('one coherent line of thought', letter_prompt)
+        self.assertIn('Stay fair to former colleagues', letter_prompt)
+        self.assertIn('explain legal pathways', letter_prompt)
+        self.assertIn('legal-pathway explanations', review_prompt)
+        self.assertIn('blaming colleagues', review_prompt)
+        self.assertIn('most ONE example paragraph may end with a forward-looking sentence', letter_prompt)
+        self.assertIn('"Bedarfsanalyse" / "Anforderungen klären" instead of "Product Discovery"', letter_prompt)
+        self.assertIn('ALL CAPS', letter_prompt)
+        self.assertIn('ALL-CAPS company names', review_prompt)
 
     def test_motivation_suggestions_need_applicant_evidence_and_skip_the_saved_note(self):
         inp = replace(inputs(), profile={'job_motivation': 'Saved earlier.',
@@ -2816,11 +2957,11 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
     def test_letter_prompt_steers_away_from_template_letter_signs(self):
         letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
         review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
-        self.assertIn('Sound like a person, not a template', letter_prompt)
-        self.assertIn('Abstract statements about the applicant', letter_prompt)
-        self.assertIn('never use "genau" as a connector', letter_prompt)
-        self.assertIn('the letter must not open with that same', letter_prompt)
-        self.assertIn('Template-letter audit', review_prompt)
+        self.assertIn('Write like a person, not a template', letter_prompt)
+        self.assertIn('Abstract value or trait claims', letter_prompt)
+        self.assertIn('German "genau" as a connector', letter_prompt)
+        self.assertIn('Personal biography (`profile:personal_story`, `profile:career_goals`) is optional', letter_prompt)
+        self.assertIn('robotic or bureaucratic openings', review_prompt)
         # Copyable connector formulas from earlier prompt versions ended up in every letter.
         for formula in ('Am meisten reizt mich dabei', 'reizt mich besonders, weil', 'Gerade deshalb ...",'):
             self.assertNotIn(formula, letter_prompt)
@@ -2919,7 +3060,7 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         def fake_generate(prompt, schema):
             if 'Tailor the CV' in prompt:
                 return cv_reply()
-            if 'Write a focused, one page cover letter' in prompt:
+            if 'LetterExamples' in schema.get('$defs', {}):
                 return slot_letter_reply(schema, letter_reply())
             review_prompts.append(prompt)
             return {'findings': [], 'patches': []}
@@ -2962,7 +3103,7 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
             if 'Tailor the CV' in prompt:
                 seen_prompts['cv'] = prompt
                 return cv_reply()
-            if 'Write a focused, one page cover letter' in prompt:
+            if 'LetterExamples' in schema.get('$defs', {}):
                 seen_prompts['letter'] = prompt
                 return slot_letter_reply(schema, letter_reply())
             seen_prompts['review'] = prompt
@@ -2974,10 +3115,10 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertNotIn('love animals', seen_prompts['cv'])
         self.assertIn('profile:personal_story', seen_prompts['letter'])
         self.assertIn('profile:career_goals', seen_prompts['letter'])
-        self.assertIn('Trainee, Junior, and Entry-Level Adaptation', seen_prompts['letter'])
-        self.assertIn('1 to 3 concise sentences', seen_prompts['letter'])
-        self.assertIn('280 to 360 words', seen_prompts['letter'])
-        self.assertIn('NEVER repeat', seen_prompts['letter'])
+        self.assertIn('Trainee, Junior, Graduate', seen_prompts['letter'])
+        self.assertIn('1 to 3 concise factual sentences', seen_prompts['letter'])
+        self.assertIn('220 to 340 words', seen_prompts['letter'])
+        self.assertIn('never repeat city/origin facts', seen_prompts['letter'])
         evidence_section = seen_prompts['letter'].split('\nEVIDENCE\n', 1)[1]
         self.assertNotIn('Human-in-the-Loop', evidence_section)
         self.assertNotIn('KI-Werkzeuge', evidence_section)
@@ -3434,9 +3575,8 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertIn('role-family coverage', review_prompt)
         self.assertIn('Präteritum to Nominalstil', cv_prompt)
         self.assertIn('NEVER leave all `examples` slots `null`', letter_prompt)
-        self.assertIn('what excites you about this job and our company?', letter_prompt)
-        self.assertIn('NEVER pad the letter with a second, loosely', letter_prompt)
-        self.assertIn('ALWAYS emit a `patches` entry', review_prompt)
+        self.assertIn('never pad the letter with a weak second employer', letter_prompt)
+        self.assertIn('Returning empty `findings` and `patches`', review_prompt)
 
     def test_letter_missing_examples_reports_available_slots_and_profile_flags_cefr_leak(self):
         base_data = deepcopy(inputs().base_cv)
@@ -3591,3 +3731,162 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
                 inp.job['description'], inp.job['company_name'],
             )
         )
+
+    def test_email_body_allows_personal_first_sentence_when_paragraph_one_links_to_role(self):
+        inp = replace(inputs(), language='de', job={**inputs().job, 'title': 'Projektmanagerin (m/w/d)'})
+        base = CvDocument.model_validate(inp.base_cv)
+
+        personal_first = letter_reply()
+        personal_first['email_body'] = {
+            'paragraphs': [
+                'ich bin Eli, komme ursprünglich aus Mexiko und lebe in Heidelberg. '
+                'Ich bringe Projekterfahrung mit und möchte die Stelle als Projektmanagerin in Ihrem Team unterstützen.',
+                'Lebenslauf und Anschreiben finden Sie im Anhang.',
+            ],
+            'sources': ['job'],
+        }
+        letter = pipeline._letter_draft(personal_first, inp, base)
+        self.assertTrue(letter.email_body.startswith('ich bin Eli,'))
+
+        no_role_anchor = deepcopy(personal_first)
+        no_role_anchor['email_body']['paragraphs'][0] = (
+            'ich bin Eli, komme ursprünglich aus Mexiko und lebe in Heidelberg. '
+            'Ich arbeite gern mit Menschen und mag kreative Teams.'
+        )
+        with self.assertRaises(pipeline._InvalidResponse) as ctx:
+            pipeline._letter_draft(no_role_anchor, inp, base)
+        self.assertIn('letter_email_opening', ctx.exception.codes)
+
+        cliche_first = deepcopy(personal_first)
+        cliche_first['email_body']['paragraphs'][0] = (
+            'Hiermit bewerbe ich mich um die Stelle als Projektmanagerin.'
+        )
+        with self.assertRaises(pipeline._InvalidResponse) as cliche_ctx:
+            pipeline._letter_draft(cliche_first, inp, base)
+        self.assertIn('letter_email_opening', cliche_ctx.exception.codes)
+
+    def test_review_rejects_automatic_patches_that_drop_or_alter_sensitive_letter_facts(self):
+        profile = {
+            **inputs().profile,
+            'language_levels': {'German': 'B2', 'English': 'C2', 'Spanish': 'native'},
+            'application_details': {
+                'additional_information': 'Ich habe eine deutsche Chancenkarte. Derzeit besuche ich einen C1-Kurs.',
+                'preferences': {'available_from': '2027-01-15', 'willing_to_relocate': True},
+            },
+        }
+        inp = replace(inputs(), language='de', profile=profile)
+        base = CvDocument.model_validate(inp.base_cv)
+        evidence = pipeline.build_evidence(base, profile)
+        reply = letter_reply()
+        reply['paragraphs'][2] = {
+            'role': 'bring',
+            'sources': ['profile:additional_information', 'profile:language_levels', 'profile:available_from', 'job'],
+            'text': (
+                'Ich habe eine deutsche Chancenkarte und bin bereit, für die Stelle nach Stuttgart zu ziehen. '
+                'Mein Deutsch liegt auf B2-Niveau, ein C1-Kurs läuft derzeit, und Englisch spreche ich auf C2-Niveau. '
+                'Ab dem 15. Januar 2027 kann ich starten.'
+            ),
+        }
+        letter = pipeline._letter_draft(reply, inp, base)
+        docs = {'cv': base, 'letter': letter}
+        fit_unit = letter.paragraphs[2]
+
+        for bad_text in (
+            'Ich bin bereit, für die Stelle nach Stuttgart zu ziehen. Mein Deutsch liegt auf B2-Niveau, ein C1-Kurs läuft derzeit, und Englisch spreche ich auf C2-Niveau. Ab dem 15. Januar 2027 kann ich starten.',
+            'Ich habe eine deutsche Chancenkarte und bin bereit, für die Stelle nach Stuttgart zu ziehen. Ich spreche fließend Englisch und Spanisch. Ab dem 15. Januar 2027 kann ich starten.',
+            'Ich habe eine deutsche Chancenkarte und bin bereit, für die Stelle nach Stuttgart zu ziehen. Mein Deutsch liegt auf B2-Niveau, ein C1-Kurs läuft derzeit, und Englisch spreche ich auf C2-Niveau. Ab dem 15. Februar 2027 kann ich starten.',
+            'Ich habe eine deutsche Chancenkarte und bin bereit, für die Stelle nach Stuttgart zu ziehen. Mein Deutsch liegt auf B2-Niveau, ein C1-Kurs läuft derzeit, und Englisch spreche ich auf C2-Niveau.',
+        ):
+            with self.subTest(bad_text=bad_text):
+                reviewed, _, applied, _ = pipeline._review(
+                    {'findings': [], 'patches': [{'document': 'letter', 'unit_id': fit_unit.id, 'kind': 'rephrase', 'text': bad_text}]},
+                    docs,
+                    lambda d: pipeline._ground(d, evidence, inp, base),
+                    base, evidence, inp.job['description'], inp.job['company_name'],
+                )
+                self.assertEqual(applied, [])
+                self.assertEqual(reviewed['letter'].paragraphs[2].text, fit_unit.text)
+
+        safe_text = (
+            'Mein Deutsch liegt auf B2-Niveau mit laufendem C1-Kurs, und Englisch spreche ich auf C2-Niveau. '
+            'Ich habe eine deutsche Chancenkarte, bin umzugsbereit für Stuttgart und kann ab dem 15. Januar 2027 starten.'
+        )
+        reviewed_ok, _, applied_ok, _ = pipeline._review(
+            {'findings': [], 'patches': [{'document': 'letter', 'unit_id': fit_unit.id, 'kind': 'rephrase', 'text': safe_text}]},
+            docs,
+            lambda d: pipeline._ground(d, evidence, inp, base),
+            base, evidence, inp.job['description'], inp.job['company_name'],
+        )
+        self.assertEqual(applied_ok, [{'document': 'letter', 'unit_id': fit_unit.id, 'kind': 'rephrase'}])
+        self.assertEqual(reviewed_ok['letter'].paragraphs[2].text, safe_text)
+
+    def test_review_can_trim_filler_sentence_from_concise_letter_above_word_floor(self):
+        inp = inputs()
+        base = CvDocument.model_validate(inp.base_cv)
+        evidence = pipeline.build_evidence(base, inp.profile)
+        reply = letter_reply()
+        filler = ' For public workshops, good preparation and partner contact always matter for everyone involved in each session.'
+        reply['paragraphs'][1]['text'] = (
+            'At Sedge Workshop I worked with librarians to design a public workshop with clear visual prompts and '
+            'approachable table layouts so families could explore materials independently without waiting for repeated '
+            'explanations from nearby facilitators.' + filler
+        )
+        letter = pipeline._letter_draft(reply, inp, base)
+        body_words = sum(len(p.text.split()) for p in letter.paragraphs if p.role != 'close')
+        self.assertGreaterEqual(body_words, 200)
+        docs = {'cv': base, 'letter': letter}
+
+        trimmed_ok = pipeline.apply_patch(
+            letter,
+            letter.paragraphs[1].id,
+            reply['paragraphs'][1]['text'].removesuffix(filler),
+            'ai',
+        )
+        trimmed_words = sum(len(p.text.split()) for p in trimmed_ok.paragraphs if p.role != 'close')
+        self.assertGreaterEqual(trimmed_words, 180)
+        self.assertLess(trimmed_words, 220)
+        self.assertTrue(pipeline._valid_review_edit(
+            trimmed_ok, docs, letter.paragraphs[1], base, evidence,
+            inp.job['description'], inp.job['company_name'],
+        ))
+
+        too_short = pipeline.apply_patch(
+            trimmed_ok,
+            letter.paragraphs[0].id,
+            'I am drawn to your museum exhibits.',
+            'ai',
+        )
+        self.assertLess(sum(len(p.text.split()) for p in too_short.paragraphs if p.role != 'close'), 180)
+        self.assertFalse(pipeline._valid_review_edit(
+            too_short, {'cv': base, 'letter': trimmed_ok}, trimmed_ok.paragraphs[0], base, evidence,
+            inp.job['description'], inp.job['company_name'],
+        ))
+
+    def test_company_research_keeps_homepage_when_secondary_fetch_fails_and_finds_nonprofit_programs(self):
+        from hiring_scraper.app import company_research
+
+        home_html = (
+            b'<html><head><title>Krebsverband Baden-Wuerttemberg</title></head>'
+            b'<body><h1>Praevention und Beratung in Baden-Wuerttemberg</h1>'
+            b'<p>Der Verband foerdert Aufklaerung, Selbsthilfe und Gesundheitsprojekte fuer junge Menschen.</p>'
+            b'<a href="/projekte">Projekte</a><a href="/ueber-uns">Ueber uns</a></body></html>'
+        )
+        brief, links = company_research._page_brief(home_html, 'https://krebsverband.example/', max_chars=800)
+        self.assertIn('Praevention und Beratung', brief)
+        self.assertEqual(links['products'], 'https://krebsverband.example/projekte')
+        self.assertEqual(links['about'], 'https://krebsverband.example/ueber-uns')
+
+        class _FlakyClient:
+            def get(self, url: str):
+                if url == 'https://krebsverband.example/':
+                    return {'state': 'ok', 'content_type': 'text/html', 'final_url': url}, home_html
+                raise RuntimeError('transient timeout on secondary page')
+
+        company_research._CACHE.clear()
+        result = company_research.research_company_brief(
+            'https://krebsverband.example/',
+            company_name='Krebsverband',
+            client_factory=_FlakyClient,
+        )
+        self.assertIn('Homepage (https://krebsverband.example/)', result)
+        self.assertIn('Gesundheitsprojekte fuer junge Menschen', result)
