@@ -31,6 +31,7 @@ node tests/frontend_application_interactions.mjs
 node tests/frontend_sheet_import.mjs
 node tests/frontend_application_documents.mjs
 node tests/frontend_documents_editing.mjs
+node tests/frontend_documents_copy_text.mjs
 node tests/frontend_documents_selection.mjs
 node tests/frontend_documents_types.mjs
 node tests/frontend_auto_apply_workspace.mjs

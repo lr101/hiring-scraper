@@ -693,15 +693,12 @@ function TailoredDocument({
   const [error, setError] = useState('')
   const [findingEdit, setFindingEdit] = useState<{ finding: Finding; original: string; text: string }>()
   const [pdfBusy, setPdfBusy] = useState(false)
-  const [openPdfBusy, setOpenPdfBusy] = useState(false)
   const [pdfError, setPdfError] = useState('')
   const [pdfRetryVersion, setPdfRetryVersion] = useState<number>()
   const [acceptedSuggestionUnits, setAcceptedSuggestionUnits] = useState<string[]>([])
   const downloadController = useRef<AbortController | null>(null)
-  const openController = useRef<AbortController | null>(null)
   useEffect(() => () => {
     downloadController.current?.abort()
-    openController.current?.abort()
   }, [])
 
   const url = `${documentsUrl}/${kind}`
@@ -819,38 +816,6 @@ function TailoredDocument({
     finally { setReverting(false); refresh() }
   }
 
-  async function openPdf() {
-    if (unsettled || openController.current) return
-    const controller = new AbortController()
-    openController.current = controller
-    const tab = window.open('', '_blank')
-    tab?.document.write('<title>Rendering PDF…</title><p style="font-family:sans-serif">Rendering PDF…</p>')
-    setOpenPdfBusy(true)
-    setPdfError('')
-    const version = saved.version
-    try {
-      const pdf = await pollDocumentPdf(`${url}/pdf${query}&version=${version}&revision=${saved.revision}`, controller.signal, pdfRetryVersion === version)
-      if (controller.signal.aborted) {
-        tab?.close()
-        return
-      }
-      const href = URL.createObjectURL(pdf)
-      if (tab && !tab.closed) tab.location.href = href
-      else window.location.assign(href)
-      setTimeout(() => URL.revokeObjectURL(href), 60_000)
-      setPdfRetryVersion(undefined)
-    } catch (reason) {
-      tab?.close()
-      if (!controller.signal.aborted) {
-        setPdfError(message(reason))
-        setPdfRetryVersion(version)
-      }
-    } finally {
-      openController.current = null
-      if (!controller.signal.aborted) setOpenPdfBusy(false)
-    }
-  }
-
   async function download() {
     if (unsettled || downloadController.current) return
     const controller = new AbortController()
@@ -907,7 +872,7 @@ function TailoredDocument({
       </div>
     </div>}
     {error && <p className="preparation-error" role="alert">{error}</p>}
-    {(pdfBusy || openPdfBusy) && <p className="apply-pdf-status" role="status">Rendering PDF…</p>}
+    {pdfBusy && <p className="apply-pdf-status" role="status">Rendering PDF…</p>}
     {pdfError && pdfRetryVersion === saved.version && <p className="preparation-error" role="alert">
       {pdfError} <button type="button" disabled={unsettled} onClick={() => void download()}>Retry PDF</button>
     </p>}
@@ -951,8 +916,7 @@ function TailoredDocument({
       saving={draft.saving ? 'saving' : draft.error ? 'error' : unsettled ? 'idle' : 'saved'}
       saveError={draft.error}
       readOnly={readOnly}
-      onOpenPdf={() => void openPdf()}
-      openPdfBusy={openPdfBusy}
+      showCopyText
       onDownloadPdf={() => void download()}
       downloadDisabled={unsettled || pdfBusy}
       aiConnected={aiConnected}

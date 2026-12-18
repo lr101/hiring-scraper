@@ -1141,6 +1141,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 
 .settings-page .settings-nav {
   display: inline-flex;
+  max-width: 100%;
   gap: 6px;
   padding: 4px;
   background: var(--at-subtle);

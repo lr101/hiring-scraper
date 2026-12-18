@@ -42,6 +42,7 @@ import {
   toggleUnitIds,
 } from './selection.ts'
 import { CV_FORMAT } from './types.ts'
+import { extractCopyableText } from './copyText.ts'
 import type {
   ApplicationDocument,
   Finding,
@@ -72,8 +73,7 @@ export interface DocumentEditorProps<T extends ApplicationDocument = Application
   onChange: (doc: T) => void
   findings?: Finding[]
   photoUrl?: string | null
-  onOpenPdf?: () => void
-  openPdfBusy?: boolean
+  showCopyText?: boolean
   onDownloadPdf?: () => void
   downloadDisabled?: boolean
   onImproveUnit?: (unitId: string, instruction: string) => void
@@ -448,8 +448,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   onChange,
   findings = [],
   photoUrl,
-  onOpenPdf,
-  openPdfBusy = false,
+  showCopyText,
   onDownloadPdf,
   downloadDisabled,
   onImproveUnit,
@@ -473,7 +472,8 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   const markAi = true
   const narrow = useNarrowScreen()
   const [selectedUnitIds, setSelectedUnitIds] = useState<string[]>([])
-  const [selectMode, setSelectMode] = useState(false)
+  const [editMode, setEditMode] = useState(false)
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle')
   const [chatText, setChatText] = useState('')
   const [reviewId, setReviewId] = useState<string | null>(null)
   const reviewButton = useRef<HTMLButtonElement>(null)
@@ -629,6 +629,47 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     [readOnly, showHidden],
   )
 
+  const switchEditMode = useCallback((next: boolean) => {
+    setEditMode(next)
+    if (!next && typeof document !== 'undefined') {
+      const active = document.activeElement as HTMLElement | null
+      if (active && rootRef.current?.contains(active) && active.matches('[data-editable-unit]')) {
+        active.blur()
+      }
+    }
+  }, [])
+
+  const handleCopyText = useCallback(async () => {
+    const text = extractCopyableText(valueRef.current)
+    if (!text) return
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text)
+      } else {
+        const helper = document.createElement('textarea')
+        helper.value = text
+        helper.setAttribute('readonly', '')
+        helper.style.position = 'fixed'
+        helper.style.opacity = '0'
+        helper.style.pointerEvents = 'none'
+        document.body.appendChild(helper)
+        helper.select()
+        const ok = document.execCommand('copy')
+        document.body.removeChild(helper)
+        if (!ok) throw new Error('Clipboard copy failed')
+      }
+      setCopyState('copied')
+    } catch {
+      setCopyState('error')
+    }
+  }, [])
+
+  useEffect(() => {
+    if (copyState === 'idle') return
+    const timer = window.setTimeout(() => setCopyState('idle'), 1800)
+    return () => window.clearTimeout(timer)
+  }, [copyState])
+
   const submitChatInstruction = useCallback(() => {
     const trimmed = chatText.trim()
     if (!trimmed || improveDisabled || revising || selectedUnitIds.length === 0) return
@@ -640,7 +681,6 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
       return
     }
     setChatText('')
-    setSelectMode(false)
     if (chatInputRef.current) chatInputRef.current.style.height = ''
   }, [chatText, improveDisabled, onImproveUnit, onImproveUnits, revising, selectedUnitIds])
 
@@ -652,22 +692,22 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   }, [value, showHidden])
 
   useEffect(() => {
-    if (readOnly && selectMode) setSelectMode(false)
-  }, [readOnly, selectMode])
+    if (readOnly && editMode) setEditMode(false)
+  }, [readOnly, editMode])
 
   useEffect(() => {
     const pending = pendingFocusRef.current
     if (!pending) return
-    pendingFocusRef.current = null
     const root = rootRef.current
     if (!root) return
     const target = root.querySelector<HTMLElement>(
       `[data-editable-unit="${CSS.escape(pending.unitId)}"]`,
     )
     if (!target) return
+    pendingFocusRef.current = null
     target.focus()
     setCaretPosition(target, pending.position)
-  }, [value])
+  }, [value, editMode])
 
   useEffect(() => {
     if (!activeUnitId) return
@@ -737,6 +777,11 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   }
 
   function editInDocument(unitId: string) {
+    if (!editMode) {
+      pendingFocusRef.current = { unitId, position: 'end' }
+      setEditMode(true)
+      return
+    }
     const target = rootRef.current?.querySelector<HTMLElement>(`[data-editable-unit="${CSS.escape(unitId)}"]`)
     if (!target) return
     target.focus()
@@ -745,15 +790,20 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
 
   function handleEditorKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if ((event.target as HTMLElement).closest('.doc-floating-chat')) return
-    if (event.key === 'Escape' && (selectMode || selectedUnitIds.length > 0)) {
-      if (selectMode) setSelectMode(false)
-      else setSelectedUnitIds([])
-      return
-    }
     if (reviewUnit && event.key === 'Escape' && (event.target as HTMLElement).matches('[data-editable-unit]')) {
       event.preventDefault()
       rootRef.current?.querySelector<HTMLElement>('.doc-review h3')?.focus()
       return
+    }
+    if (event.key === 'Escape') {
+      if (editMode && (event.target as HTMLElement).matches('[data-editable-unit]')) {
+        switchEditMode(false)
+        return
+      }
+      if (selectedUnitIds.length > 0) {
+        setSelectedUnitIds([])
+        return
+      }
     }
     if (reviewUnit && event.altKey && !event.ctrlKey && !event.metaKey) {
       if (event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
@@ -924,7 +974,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
         reviewId === unit.id ? 'doc-editor-unit--in-review' : '',
         activeUnitId === unit.id ? 'doc-editor-unit--active' : '',
         isSelected ? 'doc-editor-unit--selected' : '',
-        selectMode && !readOnly ? 'doc-editor-unit--selectable' : '',
+        !editMode && !readOnly ? 'doc-editor-unit--selectable' : '',
       ]
         .filter(Boolean)
         .join(' ')
@@ -937,7 +987,9 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
           onClick={(event) => {
             if (readOnly) return
             if ((event.target as HTMLElement).closest('.doc-editor-finding-anchor')) return
-            if (selectMode || event.metaKey || event.ctrlKey) {
+            if (!editMode || event.metaKey || event.ctrlKey) {
+              const browserSelection = window.getSelection()?.toString().trim()
+              if (browserSelection && !event.metaKey && !event.ctrlKey) return
               event.preventDefault()
               event.stopPropagation()
               setSelectedUnitIds((prev) => toggleUnitIds(prev, [unit.id], MAX_SELECTED_UNITS))
@@ -946,7 +998,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
           onFocus={(event) => {
             if ((event.target as HTMLElement).closest('.doc-editor-unit') === event.currentTarget) {
               setActiveUnitId(unit.id)
-              if (!readOnly && !selectMode) {
+              if (!readOnly && editMode) {
                 setSelectedUnitIds((prev) => (prev.length <= 1 ? [unit.id] : prev))
               }
             }
@@ -963,7 +1015,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             kind={kind}
             splittable={splittable}
             changeLabel={changeLabel}
-            readOnly={readOnly || selectMode}
+            readOnly={readOnly || !editMode}
             onTextChange={handleTextChange}
             onSplit={handleSplit}
             onRemoveEmpty={handleRemoveEmpty}
@@ -1039,7 +1091,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
       openFindingUnitId,
       readOnly,
       selectedUnitSet,
-      selectMode,
+      editMode,
     ],
   )
 
@@ -1153,18 +1205,28 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             </div>
           ) : (
             <div className="doc-floating-context">
-              <button
-                type="button"
-                className={`doc-floating-select-toggle${selectMode ? ' is-active' : ''}`}
-                aria-pressed={selectMode}
-                onClick={() => setSelectMode((prev) => !prev)}
-              >
-                {selectMode ? 'Done' : 'Select'}
-              </button>
+              <div className="doc-floating-mode-switch" role="group" aria-label="Selection or text edit mode">
+                <button
+                  type="button"
+                  className={`doc-floating-mode-btn${!editMode ? ' is-active' : ''}`}
+                  aria-pressed={!editMode}
+                  onClick={() => switchEditMode(false)}
+                >
+                  Select
+                </button>
+                <button
+                  type="button"
+                  className={`doc-floating-mode-btn${editMode ? ' is-active' : ''}`}
+                  aria-pressed={editMode}
+                  onClick={() => switchEditMode(true)}
+                >
+                  Edit
+                </button>
+              </div>
               <div className="doc-floating-chips" role="list" aria-label="Selected sections">
                 {selectionChips.length === 0 ? (
                   <span className="doc-floating-hint">
-                    {selectMode ? 'Tap sections to select multiple' : 'Tap a section to target'}
+                    {editMode ? 'Tap text to edit directly' : 'Tap sections to select'}
                   </span>
                 ) : (
                   selectionChips.map((chip) => (
@@ -1205,11 +1267,11 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
                       )}
                     </svg>
                   </button>
-                  {selectedUnitIds.length > 1 || selectMode ? (
+                  {selectedUnitIds.length > 1 ? (
                     <button
                       type="button"
                       className="doc-floating-chip-btn"
-                      onClick={() => { setSelectedUnitIds([]); setSelectMode(false) }}
+                      onClick={() => setSelectedUnitIds([])}
                     >
                       Clear
                     </button>
@@ -1269,10 +1331,12 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     )
     : null
 
+  const canCopyText = showCopyText ?? Boolean(onDownloadPdf)
+
   return (
     <div
       ref={rootRef}
-      className={`doc-editor${showFloatingChat ? ' doc-editor--with-chat' : ''}${selectMode ? ' doc-editor--select-mode' : ''}${className ? ` ${className}` : ''}`}
+      className={`doc-editor${showFloatingChat ? ' doc-editor--with-chat' : ''}${!editMode && !readOnly ? ' doc-editor--select-mode' : ''}${editMode && !readOnly ? ' doc-editor--edit-mode' : ''}${className ? ` ${className}` : ''}`}
       role="region"
       aria-label={docKind === 'cv' ? 'CV document editor' : 'Cover letter document editor'}
       onKeyDown={handleEditorKeyDown}
@@ -1281,6 +1345,24 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
         <div className="doc-editor-toolbar-group">
           {!readOnly ? (
             <>
+              <div className="doc-editor-mode-toggle" role="group" aria-label="Document interaction mode">
+                <button
+                  type="button"
+                  className={`doc-editor-mode-btn${!editMode ? ' is-active' : ''}`}
+                  aria-pressed={!editMode}
+                  onClick={() => switchEditMode(false)}
+                >
+                  Select
+                </button>
+                <button
+                  type="button"
+                  className={`doc-editor-mode-btn${editMode ? ' is-active' : ''}`}
+                  aria-pressed={editMode}
+                  onClick={() => switchEditMode(true)}
+                >
+                  Edit
+                </button>
+              </div>
               <button
                 type="button"
                 className="doc-editor-btn doc-editor-btn--icon"
@@ -1363,14 +1445,14 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             </span>
           ) : null}
 
-          {onOpenPdf ? (
+          {canCopyText ? (
             <button
               type="button"
-              className="doc-editor-btn"
-              onClick={onOpenPdf}
-              disabled={downloadDisabled || openPdfBusy}
+              className={`doc-editor-btn${copyState === 'copied' ? ' doc-editor-btn--active' : ''}`}
+              onClick={() => void handleCopyText()}
+              title={docKind === 'letter' ? 'Copy cover letter text starting from salutation' : 'Copy plain CV text'}
             >
-              {openPdfBusy ? 'Opening…' : 'Open PDF ↗'}
+              {copyState === 'copied' ? 'Copied ✓' : copyState === 'error' ? 'Copy failed' : 'Copy text'}
             </button>
           ) : null}
 
