@@ -23,7 +23,8 @@ PostgreSQL exits a backend with status 2 when it receives `SIGQUIT`, through the
 The profile match worker removes stale data in short PostgreSQL transactions.
 It checks every `CLEANUP_INTERVAL_SECONDS` (900 seconds by default) and checks
 again in `CLEANUP_BUSY_SECONDS` (30 seconds) after deleting a full batch. The
-defaults are 200 closed jobs, 20 snapshots and 500 rows per other category.
+defaults are 200 closed jobs, 20 snapshots, 20,000 snapshot results (in
+5,000-row transactions), and 500 rows per other category.
 On a busy disk, lower the batch sizes or increase the busy interval. The
 worker logs per-category deletion counts and skips rows in use by another transaction. See [retention rules](architecture.md#cleanup).
 

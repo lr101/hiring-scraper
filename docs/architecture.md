@@ -153,7 +153,7 @@ a later tick. Shutdown stops the worker from starting another cleanup batch.
 | PDF renders | `CLEANUP_RENDER_DAYS` (7 days) | 500 | Superseded cached PDFs. The newest available PDF per profile, job and document kind survives even when a newer version has no PDF. Requesting a pruned PDF queues regeneration if its document version is still stored. |
 | Document versions | `CLEANUP_DOCUMENT_VERSION_DAYS` (14 days) | 500 | Superseded AI versions outside the newest `CLEANUP_DOCUMENT_KEEP_VERSIONS` (3). Versions with render tasks, preparation references, or the newest available PDF are retained, as are user-edited and accepted versions. |
 | Preparation and render tasks | `CLEANUP_TASK_DAYS` (7 days) | 500 each | Finished preparation tasks without held drafts and failed render tasks. |
-| Search snapshots | 24 hours for the latest compatible prewarmed snapshot, 30 minutes for superseded ones, `CLEANUP_SNAPSHOT_HOURS` (24 hours) for interactive snapshots | 20 snapshots and 500 results | Expire old snapshots for paging and remove their results in batches. Delete the snapshot row once its results are gone. |
+| Search snapshots | 24 hours for the latest compatible prewarmed snapshot, 30 minutes for superseded ones, `CLEANUP_SNAPSHOT_HOURS` (24 hours) for interactive snapshots | 20 snapshots and 20,000 results (in 5,000-row transactions) | Expire old snapshots for paging and remove their results in short batched transactions. Delete the snapshot row once its results are gone. |
 | Closed-job vectors | `CLEANUP_CLOSED_JOB_VECTOR_DAYS` (7 days) | 500 | Vectors for jobs that are still closed and have no current or archived feedback status. Reopening queues the vector again when it is missing. |
 | Queue rows | Immediate | 500 each | Orphaned `job_location_scope_dirty` marks, inactive `match_evidence_queue` entries, inactive `match_dirty_jobs` entries with no stored match or automatic New application, and analysis queue entries that are inactive, already analysed or past their freshness window and have no priority or user intent. |
 | Email snippets | `CLEANUP_EMAIL_SNIPPET_DAYS` (180 days) | 500 | Clears `application_emails.snippet` for messages received over 180 days ago; metadata stays. |
@@ -167,7 +167,8 @@ publishes the replacement. Readers can use the previous snapshot for up to 24
 hours while the refresh runs or retries.
 
 `CLEANUP_BATCH_SIZE` sets the flat batch limit and also supplies the job limit
-when `CLEANUP_JOB_BATCH_SIZE` is unset. `CLEANUP_SNAPSHOT_BATCH_SIZE` is capped
+when `CLEANUP_JOB_BATCH_SIZE` is unset and the snapshot-result limit when
+`CLEANUP_SNAPSHOT_RESULT_BATCH_SIZE` is unset. `CLEANUP_SNAPSHOT_BATCH_SIZE` is capped
 by the flat limit.
 
 Job deletion leaves receipted jobs, all active jobs, momentum events and the jobs they refer

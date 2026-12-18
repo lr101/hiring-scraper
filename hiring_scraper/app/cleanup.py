@@ -6,7 +6,7 @@ import logging
 import os
 import threading
 
-from sqlalchemy import Integer, Text, bindparam, delete, or_, select, text, tuple_, update
+from sqlalchemy import Integer, Text, bindparam, column, delete, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from hiring_scraper.app import (
@@ -36,6 +36,8 @@ DEFAULT_BUSY_SECONDS = 30
 DEFAULT_JOB_BATCH_SIZE = 200
 DEFAULT_FLAT_BATCH_SIZE = 500
 DEFAULT_SNAPSHOT_BATCH_SIZE = 20
+DEFAULT_SNAPSHOT_RESULT_BATCH_SIZE = 20000
+_SNAPSHOT_RESULT_TX_CHUNK_SIZE = 5000
 
 DEFAULT_CLOSED_JOB_DAYS = 30
 DEFAULT_SCAN_RUN_DAYS = 14
@@ -94,6 +96,14 @@ def job_batch_size() -> int:
 def snapshot_batch_size(flat_limit: int | None = None) -> int:
     base = flat_batch_size() if flat_limit is None else max(1, int(flat_limit))
     return min(base, _env_int('CLEANUP_SNAPSHOT_BATCH_SIZE', DEFAULT_SNAPSHOT_BATCH_SIZE, minimum=1))
+
+
+def snapshot_result_batch_size() -> int:
+    if os.getenv('CLEANUP_SNAPSHOT_RESULT_BATCH_SIZE', '').strip():
+        return _env_int('CLEANUP_SNAPSHOT_RESULT_BATCH_SIZE', DEFAULT_SNAPSHOT_RESULT_BATCH_SIZE, minimum=1)
+    if os.getenv('CLEANUP_BATCH_SIZE', '').strip():
+        return _env_int('CLEANUP_BATCH_SIZE', DEFAULT_SNAPSHOT_RESULT_BATCH_SIZE, minimum=1)
+    return DEFAULT_SNAPSHOT_RESULT_BATCH_SIZE
 
 
 def closed_job_days() -> int:
@@ -510,49 +520,80 @@ def _cleanup_discovery_runs(now: datetime, limit: int) -> int | None:
     ), limit, prune)
 
 
-def _cleanup_search_snapshots(now: datetime, snapshot_limit: int, result_limit: int) -> tuple[int, int] | None:
+def _cleanup_search_snapshots(
+    now: datetime,
+    snapshot_limit: int,
+    result_limit: int,
+    *,
+    should_stop: Callable[[], bool] | None = None,
+) -> tuple[int, int] | None:
     snapshot = JobSearchSnapshot.__table__
     result = JobSearchResult.__table__
-    with SessionLocal.begin() as session:
-        if not _try_cleanup_lock(session):
-            return None
-        keys = []
-        for prewarmed, cutoff in (
-            (True, now - timedelta(seconds=2 * SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)),
-            (False, now - timedelta(hours=snapshot_hours())),
-        ):
-            expired = (snapshot.c.is_prewarmed.is_(prewarmed), snapshot.c.created_at < cutoff)
-            if prewarmed:
-                newer = snapshot.alias()
-                expired += (or_(snapshot.c.created_at < now - SEARCH_SNAPSHOT_FALLBACK,
-                                snapshot.c.payload['criteria'].as_string().is_(None),
-                                select(1).where(newer.c.criteria_hash == snapshot.c.criteria_hash,
-                                                newer.c.created_at > snapshot.c.created_at).exists()),)
-            page = select(snapshot.c.key).where(*expired).order_by(
-                snapshot.c.created_at, snapshot.c.key,
-            ).limit(snapshot_limit - len(keys))
-            keys.extend(session.scalars(select(snapshot.c.key).where(
-                snapshot.c.key.in_(page), *expired,
-            ).with_for_update(skip_locked=True)))
-            if len(keys) == snapshot_limit:
+    ctid = column('ctid')
+    row_key = (result.c.snapshot_key, result.c.job_id)
+    deleted_snapshots = 0
+    deleted_results = 0
+    remaining_results = result_limit
+    first_chunk = True
+
+    while True:
+        if not first_chunk and should_stop and should_stop():
+            break
+        remaining_snapshots = snapshot_limit - deleted_snapshots
+        if remaining_snapshots <= 0 or remaining_results <= 0:
+            break
+        chunk_limit = min(remaining_results, _SNAPSHOT_RESULT_TX_CHUNK_SIZE)
+        with SessionLocal.begin() as session:
+            if not _try_cleanup_lock(session):
+                return None if first_chunk else (deleted_snapshots, deleted_results)
+            first_chunk = False
+            keys = []
+            for prewarmed, cutoff in (
+                (True, now - timedelta(seconds=2 * SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS)),
+                (False, now - timedelta(hours=snapshot_hours())),
+            ):
+                expired = (snapshot.c.is_prewarmed.is_(prewarmed), snapshot.c.created_at < cutoff)
+                if prewarmed:
+                    newer = snapshot.alias()
+                    expired += (or_(snapshot.c.created_at < now - SEARCH_SNAPSHOT_FALLBACK,
+                                    snapshot.c.payload['criteria'].as_string().is_(None),
+                                    select(1).where(newer.c.criteria_hash == snapshot.c.criteria_hash,
+                                                    newer.c.created_at > snapshot.c.created_at).exists()),)
+                page = select(snapshot.c.key).where(*expired).order_by(
+                    snapshot.c.created_at, snapshot.c.key,
+                ).limit(remaining_snapshots - len(keys))
+                keys.extend(session.scalars(select(snapshot.c.key).where(
+                    snapshot.c.key.in_(page), *expired,
+                ).with_for_update(skip_locked=True)))
+                if len(keys) == remaining_snapshots:
+                    break
+            if not keys:
                 break
-        if not keys:
-            return 0, 0
-        session.execute(update(snapshot).where(
-            snapshot.c.key.in_(keys),
-            or_(snapshot.c.criteria_hash != '', snapshot.c.payload['criteria'].is_not(None)),
-        ).values(criteria_hash='', payload={}))
-        row_key = (result.c.snapshot_key, result.c.job_id)
-        page = select(*row_key).where(result.c.snapshot_key.in_(keys)).order_by(
-            *row_key,
-        ).limit(result_limit)
-        victims = select(*row_key).where(tuple_(*row_key).in_(page)).with_for_update(skip_locked=True)
-        deleted_results = session.execute(delete(result).where(tuple_(*row_key).in_(victims))).rowcount
-        deleted_snapshots = session.execute(delete(snapshot).where(
-            snapshot.c.key.in_(keys),
-            ~select(1).where(result.c.snapshot_key == snapshot.c.key).exists(),
-        )).rowcount
-        return deleted_snapshots, deleted_results
+            session.execute(update(snapshot).where(
+                snapshot.c.key.in_(keys),
+                or_(snapshot.c.criteria_hash != '', snapshot.c.payload['criteria'].is_not(None)),
+            ).values(criteria_hash='', payload={}))
+            victims = (
+                select(ctid)
+                .select_from(result)
+                .where(result.c.snapshot_key.in_(keys))
+                .order_by(*row_key)
+                .limit(chunk_limit)
+                .with_for_update(skip_locked=True)
+            )
+            chunk_deleted = session.execute(delete(result).where(ctid.in_(victims))).rowcount
+            chunk_snapshots = session.execute(delete(snapshot).where(
+                snapshot.c.key.in_(keys),
+                ~select(1).where(result.c.snapshot_key == snapshot.c.key).exists(),
+            )).rowcount
+            deleted_results += chunk_deleted
+            deleted_snapshots += chunk_snapshots
+            remaining_results -= chunk_deleted
+            if chunk_deleted == 0 and chunk_snapshots == 0:
+                break
+            if chunk_deleted < chunk_limit and chunk_snapshots == len(keys) and len(keys) < remaining_snapshots:
+                break
+    return deleted_snapshots, deleted_results
 
 
 def _cleanup_orphan_scope_dirty(limit: int) -> int | None:
@@ -654,6 +695,7 @@ def is_busy(counts: dict[str, int]) -> bool:
     job_limit = job_batch_size()
     flat_limit = flat_batch_size()
     snap_limit = snapshot_batch_size(flat_limit)
+    snap_result_limit = snapshot_result_batch_size()
     with _CURSOR_LOCK:
         if _CURSORS:
             return True
@@ -662,6 +704,8 @@ def is_busy(counts: dict[str, int]) -> bool:
             limit = job_limit
         elif category == 'job_search_snapshots':
             limit = snap_limit
+        elif category == 'job_search_results':
+            limit = snap_result_limit
         else:
             limit = flat_limit
         if deleted >= limit:
@@ -674,6 +718,7 @@ def cleanup_once(now: datetime | None = None, *, should_stop: Callable[[], bool]
     job_limit = job_batch_size()
     flat_limit = flat_batch_size()
     snap_limit = snapshot_batch_size(flat_limit)
+    snap_result_limit = snapshot_result_batch_size()
     counts = dict.fromkeys(CATEGORIES, 0)
 
     if should_stop and should_stop():
@@ -690,7 +735,7 @@ def cleanup_once(now: datetime | None = None, *, should_stop: Callable[[], bool]
         counts['application_preparation_tasks'], counts['application_render_tasks'] = task_counts
 
     def prune_snapshots():
-        removed = _cleanup_search_snapshots(now, snap_limit, flat_limit)
+        removed = _cleanup_search_snapshots(now, snap_limit, snap_result_limit, should_stop=should_stop)
         if removed is None:
             return None
         snapshots, counts['job_search_results'] = removed

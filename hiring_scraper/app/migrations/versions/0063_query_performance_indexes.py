@@ -43,8 +43,11 @@ _CONCURRENT_INDEXES: tuple[tuple[str, str], ...] = (
 )
 
 
-def _ensure_concurrent_index(bind: sa.Connection, index_name: str, create_sql: str) -> None:
-    row = bind.execute(
+_SEARCH_RESULTS_INDEX = 'ix_job_search_results_snapshot_discovered'
+
+
+def _index_state(bind: sa.Connection, index_name: str):
+    return bind.execute(
         sa.text("""
             SELECT i.indisvalid
               FROM pg_class AS c
@@ -55,6 +58,10 @@ def _ensure_concurrent_index(bind: sa.Connection, index_name: str, create_sql: s
         """),
         {'index_name': index_name},
     ).first()
+
+
+def _ensure_concurrent_index(bind: sa.Connection, index_name: str, create_sql: str) -> None:
+    row = _index_state(bind, index_name)
     if row is not None and not row[0]:
         op.execute(f'DROP INDEX CONCURRENTLY IF EXISTS {index_name}')
     op.execute(create_sql)
@@ -63,6 +70,11 @@ def _ensure_concurrent_index(bind: sa.Connection, index_name: str, create_sql: s
 def upgrade() -> None:
     with op.get_context().autocommit_block():
         bind = op.get_bind()
+        search_index = _index_state(bind, _SEARCH_RESULTS_INDEX)
+        if search_index is None or not search_index[0]:
+            if search_index is not None:
+                op.execute(f'DROP INDEX IF EXISTS {_SEARCH_RESULTS_INDEX}')
+            op.execute('TRUNCATE TABLE job_search_results, job_search_snapshots')
         for index_name, create_sql in _CONCURRENT_INDEXES:
             _ensure_concurrent_index(bind, index_name, create_sql)
 
