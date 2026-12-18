@@ -5,7 +5,7 @@ import os
 import unittest
 from unittest.mock import patch
 
-from sqlalchemy import create_engine, event, func, select, text
+from sqlalchemy import create_engine, delete, event, func, select, text
 from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper.app import (
@@ -882,11 +882,12 @@ class CleanupTests(unittest.TestCase):
             ))
             session.flush()
             for index in range(7):
-                job_id = self._make_job(session, f'chunked-row-{index}', is_active=True).id
+                job_id = self._make_job(session, f'chunked-row-{index}', is_active=True, with_location=False).id
                 session.add(JobSearchResult(
                     snapshot_key=key, job_id=job_id, scope={}, scope_uncertain=False,
                     posted_rank=0, discovered_rank=0, title_sort='', company_sort='', remote_sort=False,
                 ))
+            session.execute(delete(JobLocationScopeDirty))
 
         with patch.object(cleanup, '_SNAPSHOT_RESULT_TX_CHUNK_SIZE', 2), patch.dict(
             os.environ, {'CLEANUP_BATCH_SIZE': '2', 'CLEANUP_SNAPSHOT_RESULT_BATCH_SIZE': '5'},
