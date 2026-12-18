@@ -889,7 +889,7 @@ class CleanupTests(unittest.TestCase):
                 ))
 
         with patch.object(cleanup, '_SNAPSHOT_RESULT_TX_CHUNK_SIZE', 2), patch.dict(
-            os.environ, {'CLEANUP_BATCH_SIZE': '1', 'CLEANUP_SNAPSHOT_RESULT_BATCH_SIZE': '5'},
+            os.environ, {'CLEANUP_BATCH_SIZE': '2', 'CLEANUP_SNAPSHOT_RESULT_BATCH_SIZE': '5'},
         ):
             first = cleanup.cleanup_once(now=self.now)
             self.assertEqual(first['job_search_snapshots'], 0)
