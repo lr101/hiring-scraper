@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from datetime import date, timezone
 from hashlib import sha256
 import logging
@@ -709,14 +710,31 @@ def _base_revisions(session, profile_id, job_id):
 
 JOURNEY_REGENERABLE_STATUSES = frozenset({'new', 'open', 'in_gots_hand'})
 _JOURNEY_STATUS_PRIORITY = {'open': 0, 'in_gots_hand': 1, 'new': 2}
+_UNSET = object()
 
 
-def _stale_journey_candidates(session: Session, profile_id: int) -> dict[str, Any]:
+def _stale_journey_candidates(
+    session: Session,
+    profile_id: int,
+    *,
+    canonical_states: Iterable[Any] | None = None,
+    cv: Any = _UNSET,
+) -> dict[str, Any]:
+    from sqlalchemy.orm import joinedload, lazyload, selectinload
+
     from hiring_scraper.app import auto_preparation
     from hiring_scraper.app.applications import canonical_application_states_for_jobs
     from hiring_scraper.app.board_scope import expiry
-    from hiring_scraper.app.models import ApplicationPreparationTask
+    from hiring_scraper.app.models import ApplicationPreparationTask, JobFeed, JobVacancyGroup
 
+    stale_candidates = (
+        select(ApplicationDocument.job_id)
+        .where(
+            ApplicationDocument.profile_id == profile_id,
+            ApplicationDocument.stale_inputs.is_(True),
+        )
+        .distinct()
+    )
     latest_rows = session.execute(
         select(
             ApplicationDocument.job_id,
@@ -730,6 +748,7 @@ def _stale_journey_candidates(session: Session, profile_id: int) -> dict[str, An
         .join(Job, Job.id == ApplicationDocument.job_id)
         .where(
             ApplicationDocument.profile_id == profile_id,
+            ApplicationDocument.job_id.in_(stale_candidates),
             Job.is_active.is_(True),
             Job.closed_at.is_(None),
         )
@@ -758,20 +777,53 @@ def _stale_journey_candidates(session: Session, profile_id: int) -> dict[str, An
     if not stale_job_ids:
         return {'regenerable': [], 'in_progress': [], 'hand_edited': [], 'unavailable': []}
 
+    job_stmt = select(Job).where(
+        Job.id.in_(stale_job_ids),
+        Job.is_active.is_(True),
+        Job.closed_at.is_(None),
+    )
+    if canonical_states is None:
+        job_stmt = job_stmt.options(
+            joinedload(Job.feed).joinedload(JobFeed.company),
+            selectinload(Job.locations),
+            joinedload(Job.vacancy_group),
+        )
+    else:
+        job_stmt = job_stmt.options(lazyload(Job.vacancy_group))
     active_jobs = [
-        job for job in session.scalars(
-            select(Job).where(
-                Job.id.in_(stale_job_ids),
-                Job.is_active.is_(True),
-                Job.closed_at.is_(None),
-            )
-        ).all()
+        job for job in session.scalars(job_stmt).unique().all()
         if not expiry(job)['expired']
     ]
     if not active_jobs:
         return {'regenerable': [], 'in_progress': [], 'hand_edited': [], 'unavailable': []}
 
-    canonical_by_job = canonical_application_states_for_jobs(session, profile_id, active_jobs)
+    if canonical_states is not None:
+        by_job_state = {s.job_id: s for s in canonical_states if s.profile_id == profile_id}
+        by_group_state = {
+            s.vacancy_group_id: s
+            for s in canonical_states
+            if s.profile_id == profile_id and s.vacancy_group_id is not None
+        }
+        canonical_by_job = {job.id: by_job_state[job.id] for job in active_jobs if job.id in by_job_state}
+        missing_jobs = [job for job in active_jobs if job.id not in canonical_by_job]
+        if missing_jobs:
+            missing_ids = [job.id for job in missing_jobs]
+            groups = dict(session.execute(
+                select(JobVacancyGroup.job_id, JobVacancyGroup.vacancy_group_id)
+                .where(JobVacancyGroup.job_id.in_(missing_ids))
+            ).all())
+            ungrouped = []
+            for job in missing_jobs:
+                gid = groups.get(job.id)
+                if gid is not None:
+                    if gid in by_group_state:
+                        canonical_by_job[job.id] = by_group_state[gid]
+                else:
+                    ungrouped.append(job)
+            if ungrouped:
+                canonical_by_job.update(canonical_application_states_for_jobs(session, profile_id, ungrouped))
+    else:
+        canonical_by_job = canonical_application_states_for_jobs(session, profile_id, active_jobs)
     eligible_jobs = []
     for job in active_jobs:
         state = canonical_by_job.get(job.id)
@@ -792,7 +844,8 @@ def _stale_journey_candidates(session: Session, profile_id: int) -> dict[str, An
         ).all()
     )
 
-    cv = session.get(ProfileCV, profile_id)
+    if cv is _UNSET:
+        cv = session.get(ProfileCV, profile_id)
     available_languages = {
         lang for lang in ('en', 'de')
         if base_cv_document(cv, lang)[0] is not None
@@ -842,8 +895,14 @@ def _stale_journey_candidates(session: Session, profile_id: int) -> dict[str, An
     }
 
 
-def stale_journey_summary(session: Session, profile_id: int) -> dict[str, int]:
-    candidates = _stale_journey_candidates(session, profile_id)
+def stale_journey_summary(
+    session: Session,
+    profile_id: int,
+    *,
+    canonical_states: Iterable[Any] | None = None,
+    cv: Any = _UNSET,
+) -> dict[str, int]:
+    candidates = _stale_journey_candidates(session, profile_id, canonical_states=canonical_states, cv=cv)
     return {
         'stale_count': len(candidates['regenerable']),
         'in_progress_count': len(candidates['in_progress']),

@@ -2,15 +2,15 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Literal, get_args
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import and_, case, or_, select, update
-from sqlalchemy.orm import joinedload
+from sqlalchemy import and_, case, func, select, update
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 
 from hiring_scraper.app.board_scope import expiry, vacancy_keys
 from hiring_scraper.app.models import (
-    Job, JobApplication, JobFeed, JobVacancyGroup, JobVacancyIdentity, ProfileJobMatch,
+    Company, Job, JobApplication, JobFeed, JobLocation, JobVacancyGroup, JobVacancyIdentity, ProfileJobMatch,
 )
 
 ApplicationStatus = Literal['new', 'open', 'in_gots_hand', 'not_interested', 'waiting_for_reply',
@@ -36,48 +36,206 @@ class CanonicalApplicationState:
     auto_created: bool = False
 
 
-def canonical_application_states(session, profile_ids, *, vacancy_group_ids=None, job_ids=None):
-    statement = select(JobApplication, ProfileJobMatch.match_score,
-                       JobVacancyGroup.vacancy_group_id).outerjoin(ProfileJobMatch, and_(
-        ProfileJobMatch.profile_id == JobApplication.profile_id,
-        ProfileJobMatch.job_id == JobApplication.job_id,
-    )).outerjoin(JobVacancyGroup, JobVacancyGroup.job_id == JobApplication.job_id).where(
-        JobApplication.profile_id.in_(profile_ids)).options(
-        joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
-        joinedload(JobApplication.job).selectinload(Job.locations),
-    ).order_by(JobApplication.id).execution_options(yield_per=200)
-    if vacancy_group_ids is not None or job_ids is not None:
-        targets = []
-        if vacancy_group_ids:
-            targets.append(JobApplication.job_id.in_(select(JobVacancyGroup.job_id).where(
-                JobVacancyGroup.vacancy_group_id.in_(vacancy_group_ids))))
-        if job_ids:
-            targets.append(JobApplication.job_id.in_(job_ids))
-        statement = statement.where(or_(*targets) if targets else False)
+class _LocationStub:
+    __slots__ = ('label',)
+
+    def __init__(self, label: str):
+        self.label = label
+
+
+class _CompanyStub:
+    __slots__ = ('id', 'category', 'source')
+
+    def __init__(self, company_id: int, category: str | None, source: str):
+        self.id = company_id
+        self.category = category
+        self.source = source
+
+
+class _FeedStub:
+    __slots__ = ('provider', 'company_id', 'tenant', 'company')
+
+    def __init__(self, provider: str, company_id: int, tenant: str | None, company: _CompanyStub | None):
+        self.provider = provider
+        self.company_id = company_id
+        self.tenant = tenant
+        self.company = company
+
+
+class _VacancyJobStub:
+    __slots__ = (
+        'id', 'feed_id', 'external_id', 'vacancy_group_id', 'url', 'employer_company_id',
+        'title', 'location_text', 'date_posted', 'is_active', 'raw_metadata', 'feed', 'locations',
+    )
+
+    def __init__(self, *, job_id, feed_id, external_id, vacancy_group_id, url, employer_company_id,
+                 title, location_text, date_posted, is_active, raw_metadata, feed, locations):
+        self.id = job_id
+        self.feed_id = feed_id
+        self.external_id = external_id
+        self.vacancy_group_id = vacancy_group_id
+        self.url = url
+        self.employer_company_id = employer_company_id
+        self.title = title
+        self.location_text = location_text
+        self.date_posted = date_posted
+        self.is_active = is_active
+        self.raw_metadata = raw_metadata
+        self.feed = feed
+        self.locations = locations
+
+
+def _build_state_from_fast_row(row) -> CanonicalApplicationState:
+    (
+        app_id, profile_id, job_id, status, previous_status, auto_created, created_at, updated_at,
+        match_score, vacancy_group_id, date_posted, first_seen_at,
+    ) = row
+    updated = updated_at.replace(tzinfo=timezone.utc) if updated_at.tzinfo is None else updated_at
+    discovered = first_seen_at.replace(tzinfo=timezone.utc) if first_seen_at.tzinfo is None else first_seen_at
+    return CanonicalApplicationState(
+        id=app_id, profile_id=profile_id, job_id=job_id,
+        vacancy_group_id=vacancy_group_id,
+        status=status, previous_status=previous_status,
+        created_at=created_at, updated_at=updated_at,
+        updated_rank=updated.timestamp(), match_rank=match_score if match_score is not None else -1,
+        discovered_rank=discovered.timestamp(), posted_rank=date_posted or '',
+        auto_created=bool(auto_created),
+    )
+
+
+def _dedupe_canonical_rows(session, profile_filter, target_job_ids: set[int] | None):
+    req_type = func.json_typeof(Job.raw_metadata['requisition_id'])
+    req_val = case((req_type.in_(('string', 'number')), Job.raw_metadata['requisition_id'].as_string()))
+    valid_through_a = case(
+        (func.json_typeof(Job.raw_metadata['validThrough']) == 'string',
+         Job.raw_metadata['validThrough'].as_string()),
+    )
+    valid_through_b = case(
+        (func.json_typeof(Job.raw_metadata['valid_through']) == 'string',
+         Job.raw_metadata['valid_through'].as_string()),
+    )
+    app_job_ids = select(JobApplication.job_id).where(profile_filter)
+    if target_job_ids is not None:
+        if len(target_job_ids) == 1:
+            app_job_ids = app_job_ids.where(JobApplication.job_id == next(iter(target_job_ids)))
+        else:
+            app_job_ids = app_job_ids.where(JobApplication.job_id.in_(sorted(target_job_ids)))
+    loc_agg = (
+        select(
+            JobLocation.job_id.label('job_id'),
+            func.count().label('loc_count'),
+            func.array_agg(aggregate_order_by(JobLocation.label, JobLocation.id)).label('loc_labels'),
+        )
+        .where(JobLocation.job_id.in_(app_job_ids))
+        .group_by(JobLocation.job_id)
+        .subquery('jl')
+    )
+    statement = (
+        select(
+            JobApplication.id,
+            JobApplication.profile_id,
+            JobApplication.job_id,
+            JobApplication.status,
+            JobApplication.previous_status,
+            JobApplication.auto_created,
+            JobApplication.created_at,
+            JobApplication.updated_at,
+            ProfileJobMatch.match_score,
+            JobVacancyGroup.vacancy_group_id,
+            Job.feed_id,
+            Job.external_id,
+            Job.url,
+            Job.employer_company_id,
+            Job.title,
+            Job.location_text,
+            Job.date_posted,
+            Job.is_active,
+            Job.first_seen_at,
+            func.coalesce(func.length(Job.description), 0).label('desc_len'),
+            req_type.label('req_type'),
+            req_val.label('req_val'),
+            valid_through_a.label('valid_through_a'),
+            valid_through_b.label('valid_through_b'),
+            JobFeed.provider,
+            JobFeed.company_id,
+            JobFeed.tenant,
+            Company.id.label('feed_company_id'),
+            Company.category.label('feed_company_category'),
+            Company.source.label('feed_company_source'),
+            func.coalesce(loc_agg.c.loc_count, 0).label('loc_count'),
+            loc_agg.c.loc_labels.label('loc_labels'),
+        )
+        .select_from(JobApplication)
+        .join(Job, Job.id == JobApplication.job_id)
+        .outerjoin(JobFeed, JobFeed.id == Job.feed_id)
+        .outerjoin(Company, Company.id == JobFeed.company_id)
+        .outerjoin(ProfileJobMatch, and_(
+            ProfileJobMatch.profile_id == JobApplication.profile_id,
+            ProfileJobMatch.job_id == JobApplication.job_id,
+        ))
+        .outerjoin(JobVacancyGroup, JobVacancyGroup.job_id == JobApplication.job_id)
+        .outerjoin(loc_agg, loc_agg.c.job_id == Job.id)
+        .where(profile_filter)
+        .order_by(JobApplication.id)
+    )
+    if target_job_ids is not None:
+        if len(target_job_ids) == 1:
+            statement = statement.where(JobApplication.job_id == next(iter(target_job_ids)))
+        else:
+            statement = statement.where(JobApplication.job_id.in_(sorted(target_job_ids)))
+
     groups, seen = {}, {}
-    for application, match_score, vacancy_group_id in session.execute(statement):
-        job = application.job
-        keys = {(application.profile_id, *key) for key in vacancy_keys(job)}
+    for row in session.execute(statement):
+        (
+            app_id, profile_id, job_id, status, previous_status, auto_created, created_at, updated_at,
+            match_score, vacancy_group_id,
+            feed_id, external_id, url, employer_company_id, title, location_text, date_posted,
+            is_active, first_seen_at, desc_len, req_type_v, req_val_v, vt_a, vt_b,
+            feed_provider, feed_company_fk, feed_tenant,
+            feed_co_id, feed_co_category, feed_co_source,
+            loc_count, loc_labels,
+        ) = row
+        raw_meta: dict = {}
+        if req_val_v is not None:
+            if req_type_v == 'string':
+                raw_meta['requisition_id'] = req_val_v
+            elif req_type_v == 'number' and req_val_v.lstrip('-').isdigit():
+                raw_meta['requisition_id'] = int(req_val_v)
+        if vt_a is not None:
+            raw_meta['validThrough'] = vt_a
+        elif vt_b is not None:
+            raw_meta['valid_through'] = vt_b
+        company_stub = _CompanyStub(feed_co_id, feed_co_category, feed_co_source) if feed_co_id is not None else None
+        feed_stub = (
+            _FeedStub(feed_provider, feed_company_fk, feed_tenant, company_stub)
+            if feed_provider is not None else None
+        )
+        locations_stub = [_LocationStub(label) for label in loc_labels] if loc_labels else []
+        job_stub = _VacancyJobStub(
+            job_id=job_id, feed_id=feed_id, external_id=external_id, vacancy_group_id=vacancy_group_id,
+            url=url, employer_company_id=employer_company_id, title=title, location_text=location_text,
+            date_posted=date_posted, is_active=is_active, raw_metadata=raw_meta, feed=feed_stub,
+            locations=locations_stub,
+        )
+        keys = {(profile_id, *key) for key in vacancy_keys(job_stub)}
         existing = {seen[key] for key in keys if key in seen}
-        group_id = min(existing) if existing else application.id
-        updated = application.updated_at
-        updated = updated.replace(tzinfo=timezone.utc) if updated.tzinfo is None else updated
-        decided = not application.auto_created and (
-            application.status != 'new' or application.previous_status is not None)
-        quality = (not application.auto_created, decided,
-                   updated.timestamp() if not application.auto_created else 0,
-                   job.is_active and not expiry(job)['expired'],
-                   len(job.description or ''), len(job.locations), -job.id)
-        discovered = job.first_seen_at
-        discovered = discovered.replace(tzinfo=timezone.utc) if discovered.tzinfo is None else discovered
+        group_id = min(existing) if existing else app_id
+        updated = updated_at.replace(tzinfo=timezone.utc) if updated_at.tzinfo is None else updated_at
+        decided = not auto_created and (status != 'new' or previous_status is not None)
+        not_expired = True if not raw_meta or ('validThrough' not in raw_meta and 'valid_through' not in raw_meta) else not expiry(job_stub)['expired']
+        quality = (not auto_created, decided,
+                   updated.timestamp() if not auto_created else 0,
+                   is_active and not_expired,
+                   desc_len, loc_count, -job_id)
+        discovered = first_seen_at.replace(tzinfo=timezone.utc) if first_seen_at.tzinfo is None else first_seen_at
         state = CanonicalApplicationState(
-            id=application.id, profile_id=application.profile_id, job_id=application.job_id,
+            id=app_id, profile_id=profile_id, job_id=job_id,
             vacancy_group_id=vacancy_group_id,
-            status=application.status, previous_status=application.previous_status,
-            created_at=application.created_at, updated_at=application.updated_at,
+            status=status, previous_status=previous_status,
+            created_at=created_at, updated_at=updated_at,
             updated_rank=updated.timestamp(), match_rank=match_score if match_score is not None else -1,
-            discovered_rank=discovered.timestamp(), posted_rank=job.date_posted or '',
-            auto_created=bool(application.auto_created),
+            discovered_rank=discovered.timestamp(), posted_rank=date_posted or '',
+            auto_created=bool(auto_created),
         )
         winner = (state, quality)
         for old_group in existing:
@@ -89,6 +247,83 @@ def canonical_application_states(session, profile_ids, *, vacancy_group_ids=None
         for key in keys:
             seen[key] = group_id
     return [group['winner'][0] for group in groups.values()]
+
+
+def canonical_application_states(session, profile_ids, *, vacancy_group_ids=None, job_ids=None):
+    profile_id_list = sorted(set(profile_ids))
+    if not profile_id_list:
+        return []
+    target_job_ids: set[int] | None = None
+    if vacancy_group_ids is not None or job_ids is not None:
+        target_job_ids = set(job_ids or ())
+        if vacancy_group_ids:
+            vgroups = sorted(set(vacancy_group_ids))
+            for start in range(0, len(vgroups), 500):
+                target_job_ids.update(session.scalars(
+                    select(JobVacancyGroup.job_id).where(
+                        JobVacancyGroup.vacancy_group_id.in_(vgroups[start:start + 500]))))
+        if not target_job_ids:
+            return []
+
+    profile_filter = (
+        JobApplication.profile_id == profile_id_list[0]
+        if len(profile_id_list) == 1
+        else JobApplication.profile_id.in_(profile_id_list)
+    )
+    fast_stmt = (
+        select(
+            JobApplication.id,
+            JobApplication.profile_id,
+            JobApplication.job_id,
+            JobApplication.status,
+            JobApplication.previous_status,
+            JobApplication.auto_created,
+            JobApplication.created_at,
+            JobApplication.updated_at,
+            ProfileJobMatch.match_score,
+            JobVacancyGroup.vacancy_group_id,
+            Job.date_posted,
+            Job.first_seen_at,
+        )
+        .select_from(JobApplication)
+        .join(Job, Job.id == JobApplication.job_id)
+        .outerjoin(ProfileJobMatch, and_(
+            ProfileJobMatch.profile_id == JobApplication.profile_id,
+            ProfileJobMatch.job_id == JobApplication.job_id,
+        ))
+        .outerjoin(JobVacancyGroup, JobVacancyGroup.job_id == JobApplication.job_id)
+        .where(profile_filter)
+        .order_by(JobApplication.id)
+    )
+    if target_job_ids is not None:
+        if len(target_job_ids) == 1:
+            fast_stmt = fast_stmt.where(JobApplication.job_id == next(iter(target_job_ids)))
+        else:
+            fast_stmt = fast_stmt.where(JobApplication.job_id.in_(sorted(target_job_ids)))
+
+    fast_rows = session.execute(fast_stmt).all()
+    if not fast_rows:
+        return []
+    # When every application's job is indexed in job_vacancy_groups, group membership is already exact.
+    if all(row[9] is not None for row in fast_rows):
+        by_group: dict[tuple[int, int], list[Any]] = {}
+        for row in fast_rows:
+            by_group.setdefault((row[1], row[9]), []).append(row)
+        colliding_job_ids = {row[2] for group in by_group.values() if len(group) > 1 for row in group}
+        if not colliding_job_ids:
+            return [_build_state_from_fast_row(row) for row in fast_rows]
+        resolved_collisions = {
+            (state.profile_id, state.vacancy_group_id): state
+            for state in _dedupe_canonical_rows(session, profile_filter, colliding_job_ids)
+        }
+        states: list[CanonicalApplicationState] = []
+        for key, group in by_group.items():
+            if len(group) == 1:
+                states.append(_build_state_from_fast_row(group[0]))
+            elif key in resolved_collisions:
+                states.append(resolved_collisions[key])
+        return states
+    return _dedupe_canonical_rows(session, profile_filter, target_job_ids)
 
 
 def canonical_application_states_for_jobs(session, profile_id, jobs):

@@ -61,15 +61,22 @@ def index_vacancy_identities(session, job_ids, *, changed_memberships: set[int] 
             and job.vacancy_group_id <= job.id
             and all(retained.get(key_hash) == job.vacancy_group_id
                     for key_hash in hashes_by_job[job.id])}
+        affected_groups: set[int] = set()
+        single_job = len(jobs) == 1
         for job in jobs:
             if job.id in unchanged:
+                affected_groups.add(job.vacancy_group_id)
                 continue
             hashes = hashes_by_job[job.id]
-            existing = session.execute(select(JobVacancyIdentity.key_hash, JobVacancyIdentity.vacancy_group_id)
-                                       .where(JobVacancyIdentity.key_hash.in_(hashes))).all()
+            if single_job:
+                existing = [(key_hash, retained[key_hash]) for key_hash in hashes if key_hash in retained]
+                job_group_id = job.vacancy_group_id
+            else:
+                existing = session.execute(select(JobVacancyIdentity.key_hash, JobVacancyIdentity.vacancy_group_id)
+                                           .where(JobVacancyIdentity.key_hash.in_(hashes))).all()
+                job_group_id = session.scalar(select(JobVacancyGroup.vacancy_group_id).where(
+                    JobVacancyGroup.job_id == job.id))
             groups = {group_id for _, group_id in existing}
-            job_group_id = session.scalar(select(JobVacancyGroup.vacancy_group_id).where(
-                JobVacancyGroup.job_id == job.id))
             if job_group_id is not None:
                 groups.add(job_group_id)
             group_id = min({job.id, *groups})
@@ -87,7 +94,10 @@ def index_vacancy_identities(session, job_ids, *, changed_memberships: set[int] 
                 session.execute(insert(JobVacancyGroup).values(job_id=job.id, vacancy_group_id=group_id))
             if changed_memberships is not None and (merged or job_group_id is None):
                 changed_memberships.add(job.id)
+            affected_groups.add(group_id)
             session.expire(job, ['vacancy_group'])
+        if single_job and len(ids) == 1:
+            return affected_groups - {None}
     affected = set()
     for start in range(0, len(ids), 200):
         affected.update(session.scalars(select(JobVacancyGroup.vacancy_group_id).where(

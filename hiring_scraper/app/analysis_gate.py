@@ -7,10 +7,10 @@ import os
 import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from functools import lru_cache
 
-from sqlalchemy import Integer, and_, case, cast, exists, func, literal_column, not_, or_, select, union
+from sqlalchemy import Integer, and_, case, cast, exists, func, literal, literal_column, not_, or_, select, union_all
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from hiring_scraper.app.job_location_scope import germany_bounds
@@ -378,24 +378,28 @@ def potentially_german_workplace_clause():
         ))
     evidence.append(and_(code != 'DE', label.op('~*')(_FOREIGN_COUNTRY)))
     locations = select(1).where(JobLocation.job_id == Job.id).correlate(Job).offset(0)
-    foreign_locations = and_(
-        locations.exists(),
-        ~locations.where(or_(label.op('~*')(_AMBIGUOUS_LOCATION),
-                             func.coalesce(JobLocation.precision == 'company_address', False),
-                             ~func.coalesce(or_(*evidence), False))).exists(),
-    )
+    has_non_foreign_loc = locations.where(or_(
+        code == 'DE',
+        func.coalesce(JobLocation.precision == 'company_address', False),
+        label.op('~*')(_AMBIGUOUS_LOCATION),
+        ~func.coalesce(or_(*evidence), False),
+    )).exists()
     raw_foreign = and_(location_text.op('!~*')(_AMBIGUOUS_LOCATION),
                        location_text.op('~*')(_FOREIGN_COUNTRY))
-    foreign_only = or_(
-        and_(raw_foreign, ~locations.exists()),
-        and_(foreign_locations, or_(
-            location_text == '',
-            raw_foreign,
-            locations.where(func.lower(label) == func.lower(location_text)).exists(),
-        )),
+    return case(
+        (or_(Job.is_remote.is_(True), Job.work_arrangement.is_not_distinct_from('remote')), True),
+        (has_non_foreign_loc, True),
+        else_=and_(
+            ~raw_foreign,
+            or_(
+                ~locations.exists(),
+                and_(
+                    location_text != '',
+                    ~locations.where(func.lower(label) == func.lower(location_text)).exists(),
+                ),
+            ),
+        ),
     )
-    return or_(Job.is_remote.is_(True), Job.work_arrangement.is_not_distinct_from('remote'),
-               ~foreign_only)
 
 
 def queue_row_eligible_clause(
@@ -421,23 +425,48 @@ def queue_row_eligible_clause(
     return case((override, True), (and_(*scored), potentially_german_workplace_clause()), else_=False)
 
 
-def eligible_analysis_queue_statement(*, max_days: int | None = None, min_sim: float | None = None):
+def eligible_analysis_queue_statement(*, max_days: int | None = None, min_sim: float | None = None,
+                                      due_before: datetime | None = None):
     threshold = min_similarity() if min_sim is None else float(min_sim)
     intent_ids = select(JobApplication.job_id).where(
         JobApplication.status.not_in(DISMISSED_APPLICATION_STATUSES),
         not_(and_(JobApplication.auto_created.is_(True), JobApplication.status == 'new')),
     )
-    candidates = union(
-        select(JobAnalysisQueue.job_id).where(JobAnalysisQueue.priority.is_(True)),
-        select(JobAnalysisQueue.job_id).where(JobAnalysisQueue.job_id.in_(intent_ids)),
-        select(JobAnalysisQueue.job_id).where(JobAnalysisQueue.similarity >= threshold),
-    ).cte('analysis_candidates').prefix_with('MATERIALIZED')
-    return (
+    raw_candidates = union_all(
+        select(JobAnalysisQueue.job_id.label('job_id'), literal(True).label('is_override'))
+        .where(JobAnalysisQueue.priority.is_(True)),
+        select(JobAnalysisQueue.job_id.label('job_id'), literal(True).label('is_override'))
+        .where(JobAnalysisQueue.job_id.in_(intent_ids)),
+        select(JobAnalysisQueue.job_id.label('job_id'), literal(False).label('is_override'))
+        .where(JobAnalysisQueue.similarity >= threshold),
+    ).subquery('raw_candidates')
+    candidates = (
+        select(
+            raw_candidates.c.job_id.label('job_id'),
+            func.bool_or(raw_candidates.c.is_override).label('is_override'),
+        )
+        .group_by(raw_candidates.c.job_id)
+        .cte('analysis_candidates')
+        .prefix_with('MATERIALIZED')
+    )
+    eligible_expr = case(
+        (candidates.c.is_override.is_(True), True),
+        (and_(
+            fresh_job_clause(max_days=max_days),
+            JobAnalysisQueue.similarity.is_not(None),
+            JobAnalysisQueue.similarity >= threshold,
+        ), potentially_german_workplace_clause()),
+        else_=False,
+    )
+    stmt = (
         select(JobAnalysisQueue.job_id, JobAnalysisQueue.retry_at)
         .join(candidates, candidates.c.job_id == JobAnalysisQueue.job_id)
         .join(Job, Job.id == JobAnalysisQueue.job_id)
-        .where(Job.is_active.is_(True), queue_row_eligible_clause(max_days=max_days, min_sim=threshold))
+        .where(Job.is_active.is_(True))
     )
+    if due_before is not None:
+        stmt = stmt.where(or_(JobAnalysisQueue.retry_at.is_(None), JobAnalysisQueue.retry_at <= due_before))
+    return stmt.where(eligible_expr)
 
 
 def enqueue_priority_analysis(session, job_id: int) -> None:
