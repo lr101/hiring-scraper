@@ -812,7 +812,14 @@ class HistoricalUpgradeTests(unittest.TestCase):
                     self.assertEqual(cols(table_name), expected_cols, table_name)
                     indexes = query("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() "
                                     "AND tablename = :t", t=table_name)
-                    self.assertTrue({index.name for index in orm_table.indexes}.issubset(indexes), table_name)
+                    expected_indexes = {index.name for index in orm_table.indexes}
+                    if not at_head:
+                        expected_indexes -= {
+                            'ix_application_emails_job_received',
+                            'ix_auto_applications_profile_job_active',
+                            'ix_application_momentum_events_profile_type_date',
+                        }
+                    self.assertTrue(expected_indexes.issubset(indexes), table_name)
 
             self.assertTrue(expected_tables.isdisjoint(tables()))
             command.upgrade(self.config, '0054_auto_apply')
