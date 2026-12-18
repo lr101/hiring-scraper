@@ -406,10 +406,15 @@ class ParsedEmail:
     dsn_permanent: bool = False
     dsn_original_id: str | None = None
     is_dsn: bool = False
+    reply_to_address: str = ''
 
     @property
     def from_domain(self) -> str:
         return self.from_address.rsplit('@', 1)[1].casefold() if '@' in self.from_address else ''
+
+    @property
+    def reply_to_domain(self) -> str:
+        return self.reply_to_address.rsplit('@', 1)[1].casefold() if '@' in self.reply_to_address else ''
 
 
 def _headers(msg: Message, name: str) -> list[str]:
@@ -515,13 +520,35 @@ def strip_quoted_history(text: str) -> str:
     return '\n'.join(kept).strip()
 
 
-def _body_text(msg: Message) -> str:
+def _part_text(part: Message) -> str:
     try:
-        part = msg.get_body(preferencelist=('plain', 'html')) if isinstance(msg, EmailMessage) else None
-        if part is None:
-            return ''
         content = part.get_content()
-        return html_to_text(content) if part.get_content_type() == 'text/html' else str(content)
+    except Exception:
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, (bytes, bytearray)):
+            return ''
+        charset = part.get_content_charset() or 'utf-8'
+        try:
+            content = payload.decode(charset, errors='replace')
+        except LookupError:
+            content = payload.decode('utf-8', errors='replace')
+    text = html_to_text(str(content)) if part.get_content_type() == 'text/html' else str(content)
+    return text
+
+
+def _body_text(msg: Message) -> str:
+    if not isinstance(msg, EmailMessage):
+        return ''
+    try:
+        plain = msg.get_body(preferencelist=('plain',))
+        if plain is not None:
+            text = _part_text(plain)
+            if text.strip():
+                return text
+        html_part = msg.get_body(preferencelist=('html',))
+        if html_part is not None:
+            return _part_text(html_part)
+        return ''
     except Exception:
         return ''
 
@@ -541,6 +568,10 @@ def parse_email(raw: bytes, *, headers_only: bool = False, now: datetime | None 
         addresses = [address for _, address in getaddresses(_headers(msg, 'From')) if '@' in address]
     except Exception:
         addresses = []
+    try:
+        reply_to_addresses = [address for _, address in getaddresses(_headers(msg, 'Reply-To')) if '@' in address]
+    except Exception:
+        reply_to_addresses = []
     try:
         received_at = parsedate_to_datetime(str(msg.get('Date')))
         received_at = received_at if received_at.tzinfo else received_at.replace(tzinfo=timezone.utc)
@@ -562,6 +593,7 @@ def parse_email(raw: bytes, *, headers_only: bool = False, now: datetime | None 
         dsn_permanent=bool(dsn and dsn[0]),
         dsn_original_id=dsn[1] if dsn else None,
         is_dsn=dsn is not None,
+        reply_to_address=_clean(reply_to_addresses[0], 320) if len(reply_to_addresses) == 1 else '',
     )
 
 
@@ -586,14 +618,20 @@ _ACK_PATTERNS = tuple(re.compile(p, re.I) for p in (
 ))
 _REJECTION_PATTERNS = tuple(re.compile(p, re.I) for p in (
     r'\babsage\b',
-    r'\bleider\b.{0,140}\b(?:nicht\s+(?:weiter\s+|langer\s+|mehr\s+)?(?:berucksichtigen|berucksichtigt|weiterverfolgen|weiterfuhren|in\s+die\s+engere\s+(?:wahl|auswahl)|zusammenpassen|fur\s+(?:sie|dich)\s+entschieden)|absagen|keine\s+positive\s+ruckmeldung|anderweitig\s+besetzt|andere\w*\s+(?:kandidat|bewerber))\b',
+    r'\bleider\b.{0,140}\b(?:nicht\s+(?:weiter\s+|langer\s+|mehr\s+)?(?:berucksichtigen|berucksichtigt|weiterverfolgen|weiterfuhren|in\s+die\s+engere\s+(?:wahl|auswahl)|in\s+die\s+nachste\s+runde|zusammenpassen|fur\s+(?:sie|dich)\s+entschieden)|absagen|keine\s+(?:zusage|positive\s+(?:ruckmeldung|nachricht|antwort)|erfreuliche\s+(?:nachricht|ruckmeldung)|passende\s+(?:stelle|position)|stelle\s+anbieten)|kein\s+angebot\s+(?:machen|unterbreiten)|anderweitig\s+(?:besetzt|entschieden)|gegen\s+(?:ihre|deine)\s+bewerbung|andere\w*\s+(?:kandidat|bewerber|mitbewerber))\b',
     r'\b(?:mussen|konnen)\s+(?:wir\s+)?(?:ihnen|dir)\s+leider\s+(?:mitteilen|absagen)\b',
-    r'\buns\s+fur\s+(?:andere|einen\s+anderen|eine\s+andere)\s+(?:kandidat|bewerber)',
+    r'\bleider\s+(?:mussen|konnen)\s+wir\s+(?:ihnen|dir)\s+(?:mitteilen|absagen)\b',
+    r'\buns\s+fur\s+(?:andere|einen\s+anderen|eine\s+andere)\s+(?:kandidat|bewerber|mitbewerber)',
     r'\b(?:stelle|position)\s+(?:ist\s+|wurde\s+)?(?:bereits\s+|anderweitig\s+)?besetzt\b',
-    r'\b(?:ihre|deine)\s+bewerbung\s+(?:leider\s+)?nicht\s+(?:weiter\s+|langer\s+|mehr\s+)?(?:berucksichtigen|berucksichtigt|weiterverfolgen|weiter\s+verfolgen)\b',
-    r'\bunfortunately\b.{0,140}\b(?:not\s+(?:moving|going|proceeding)\s+forward|will\s+not\s+be\s+(?:moving|proceeding)|unable\s+to\s+(?:move\s+forward|proceed|offer)|not\s+selected|cannot\s+offer|won\'?t\s+be\s+moving|regret\s+to\s+inform|other\s+candidates|filled|not\s+a\s+match)\b',
-    r'\bdecided\s+(?:to\s+pursue|to\s+move\s+forward\s+with|to\s+proceed\s+with)\s+other\s+candidates\b',
-    r'\bnot\s+(?:moving|going)\s+forward\s+with\s+your\s+(?:application|candidacy)\b',
+    r'\b(?:ihre|deine)\s+bewerbung\b[^.!?\n]{0,80}\bnicht\s+(?:weiter\s+|langer\s+|mehr\s+)?(?:berucksichtigen|berucksichtigt|weiterverfolgen|weiter\s+verfolgen)\b',
+    r'\b(?:ihr|dein)\s+profil\b[^.!?\n]{0,60}\bleider\s+nicht\b',
+    r'\bunfortunately\b.{0,140}\b(?:not\s+(?:moving|going|proceeding|progressing)\s+forward|will\s+not\s+be\s+(?:moving|proceeding|progressing)|unable\s+to\s+(?:move\s+forward|proceed|offer)|not\s+selected|cannot\s+offer|won\'?t\s+be\s+(?:moving|proceeding)|regret\s+to\s+inform|other\s+candidates|another\s+candidate|filled|not\s+a\s+match)\b',
+    r'\bdecided\s+(?:to\s+pursue|to\s+move\s+forward\s+with|to\s+proceed\s+with)\s+(?:other\s+candidates|another\s+candidate)\b',
+    r'\b(?:will\s+not|won\'?t|cannot|can\'?t|unable\s+to)\s+(?:be\s+)?(?:move|moving|go|going|proceed|proceeding|progress|progressing)\s+forward\s+with\s+your\s+(?:application|candidacy)\b',
+    r'\bnot\s+(?:be\s+)?(?:moving|going|proceeding|progressing)\s+forward\s+with\s+your\s+(?:application|candidacy)\b',
+    r'\bnot\s+progressing\s+(?:with\s+)?your\s+(?:application|candidacy)\b',
+    r'\b(?:have|were)\s+not\s+(?:been\s+)?selected\s+(?:for|to\s+(?:move|proceed|advance))\b',
+    r'\bunable\s+to\s+offer\s+you\s+(?:the|a|this)\s+(?:position|role|job)\b',
     r'\bposition\s+has\s+(?:already\s+)?been\s+filled\b',
     r'\bregret\s+to\s+inform\s+you\s+that\b',
     r'\bdecided\s+not\s+to\s+(?:proceed|continue|advance|progress|move\s+forward\s+with)\s+(?:with\s+)?your\b',
@@ -606,9 +644,10 @@ _INTERVIEW_PATTERNS = tuple(re.compile(p, re.I) for p in (
     r'\b(?:mochten|wurden)\s+(?:wir\s+)?(?:sie|dich)\b[^.!?\n]{0,90}\b(?:einladen|kennenlernen)\b',
     r'\bladen\s+(?:wir\s+)?(?:sie|dich)\b[^.!?\n]{0,90}\bein\b',
     r'\beinladung\s+(?:zum|zu\s+einem)\s+(?:personlichen\s+)?(?:vorstellungsgesprach|kennenlerngesprach|erstgesprach|bewerbungsgesprach|gesprach|interview|videointerview|telefoninterview|kennenlernen|videogesprach|telefonat)\b',
+    r'\btermin(?:vorschlag|vorschlage)?\s+fur\s+(?:ein|das|unser)\s+(?:erstes\s+)?(?:vorstellungsgesprach|kennenlerngesprach|erstgesprach|gesprach|interview|telefonat|videogesprach)\b',
     r'\b(?:would\s+like|we\'?d\s+like|i\'?d\s+like|pleased|happy|delighted)\s+to\s+invite\s+you\b',
     r'\b(?:invite|inviting)\s+you\s+(?:to|for)\s+(?:an?\s+)?(?:interview|call|conversation|chat|screening|meeting|video\s+call|phone\s+screen)\b',
-    r'\b(?:would\s+like|we\'?d\s+like|i\'?d\s+like|pleased|happy)\s+to\s+(?:interview\s+you|schedule\s+(?:an?\s+)?(?:interview|intro(?:ductory)?\s+call|screening\s+call|phone\s+screen|video\s+call|call)|speak\s+with\s+you|meet\s+with\s+you)\b',
+    r'\b(?:would\s+like|we\'?d\s+like|i\'?d\s+like|pleased|happy|love)\s+to\s+(?:interview\s+you|(?:schedule|set\s+up)\s+(?:an?\s+)?(?:interview|intro(?:ductory)?\s+call|screening\s+call|phone\s+screen|video\s+call|call)|speak\s+with\s+you|meet\s+with\s+you)\b',
     r'\bschedule\s+(?:an?\s+)?(?:interview|intro(?:ductory)?\s+call|screening\s+call|phone\s+screen|technical\s+interview|video\s+call)\b',
     r'\bnos\s+gustaria\s+(?:invitar(?:te|le)|conocer(?:te|le)|agendar\s+(?:una\s+)?entrevista|tener\s+una\s+(?:entrevista|llamada))\b',
     r'\b(?:te|le)\s+invitamos\s+a\s+(?:una\s+)?(?:entrevista|llamada|reunion|videollamada|charla)\b',
@@ -627,7 +666,10 @@ _NEGATION_RE = re.compile(
     r'|\bno\s+(?:nos|te|le|les|podemos|podremos|es\s+posible|vamos|queremos)\b',
     re.I,
 )
-_CLAUSE_SPLIT_RE = re.compile(r'[;:]|\b(?:but|however|although|aber|jedoch|allerdings|pero|sin\s+embargo|aunque)\b', re.I)
+_CLAUSE_SPLIT_RE = re.compile(
+    r'[;:]|\b(?:but|however|though|even\s+though|although|aber|jedoch|allerdings|wobei|obwohl|pero|sin\s+embargo|aunque)\b',
+    re.I,
+)
 _QUOTE_CHARS = str.maketrans({'‘': "'", '’': "'", '“': '"', '”': '"', '„': '"',
                               ' ': ' ', ' ': ' '})
 
@@ -644,11 +686,10 @@ def _unguarded(patterns: tuple[re.Pattern[str], ...], text: str, *, negation: bo
             start = max((m.end() for m in re.finditer(r'[.!?\n]+', text[:match.start()])), default=0)
             end_match = re.search(r'[.!?\n]', text[match.end():])
             end = match.end() + end_match.start() if end_match else len(text)
-            sentence = text[start:end]
             clause_start = max((m.end() for m in _CLAUSE_SPLIT_RE.finditer(text, start, match.start())), default=start)
             after = _CLAUSE_SPLIT_RE.search(text, match.end(), end)
             clause = text[clause_start:after.start() if after else end]
-            if _CONDITIONAL_RE.search(sentence) or (negation and _NEGATION_RE.search(clause)):
+            if _CONDITIONAL_RE.search(clause) or (negation and _NEGATION_RE.search(clause)):
                 guarded = True
             else:
                 return True, guarded

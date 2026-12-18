@@ -188,13 +188,13 @@ def document_status(session: Session, pairs: Iterable[tuple[int, int]], *,
 def email_json(row: ApplicationEmail) -> dict[str, Any]:
     return {'id': row.id, 'from_address': row.from_address, 'subject': row.subject,
             'received_at': _iso(row.received_at), 'snippet': row.snippet, 'kind': row.kind,
-            'state': row.state, 'job_id': row.job_id}
+            'state': row.state, 'applied_by': row.applied_by, 'job_id': row.job_id}
 
 
 def _email_row_json(row) -> dict[str, Any]:
     return {'id': row.id, 'from_address': row.from_address, 'subject': row.subject,
             'received_at': _iso(row.received_at), 'snippet': row.snippet, 'kind': row.kind,
-            'state': row.state, 'job_id': row.job_id}
+            'state': row.state, 'applied_by': row.applied_by, 'job_id': row.job_id}
 
 
 def _load_job_email_rows(session: Session, job_ids: list[int], *, per_job: int = MAX_JOB_EMAILS,
@@ -249,7 +249,17 @@ def job_emails(session: Session, job_ids: Iterable[int], *, per_job: int = MAX_J
 def email_summary(session: Session, job_ids: Iterable[int], *,
                   group_members: dict[int, set[int]] | None = None) -> dict[int, dict[str, Any] | None]:
     emails = job_emails(session, job_ids, per_job=MAX_JOB_EMAILS, group_members=group_members)
-    return {job_id: ({'count': len(rows), 'latest': rows[0]} if rows else None) for job_id, rows in emails.items()}
+    return {
+        job_id: (
+            {
+                'count': len(rows),
+                'latest': rows[0],
+                'has_suggestion': any(row['state'] == 'suggested' for row in rows),
+            }
+            if rows else None
+        )
+        for job_id, rows in emails.items()
+    }
 
 
 def employer_history(session: Session, profile_ids: Iterable[int], jobs: Iterable[Job], *,
@@ -410,25 +420,31 @@ def stage_reasons(session: Session, applications: Iterable[Any], *, jobs: dict[i
     effect_emails: dict[int, Any] = {}
     stage_job_ids = sorted({app.job_id for app in applications if app.status in EMAIL_EFFECT_STAGE.values()})
     if stage_job_ids:
+        members = group_members if group_members is not None else _group_members(session, stage_job_ids)
+        owners: dict[int, set[int]] = {}
+        for job_id in stage_job_ids:
+            for member in members.get(job_id, (job_id,)):
+                owners.setdefault(member, set()).add(job_id)
         if prefetched_emails is None:
             ctx = _ctx_for(session)
             cached_emails = ctx['email_rows'] if ctx is not None else None
             if cached_emails is not None and not cached_emails[2] and set(stage_job_ids).issubset(cached_emails[0]):
                 prefetched_emails = (cached_emails[1], cached_emails[2])
         if prefetched_emails is not None and not prefetched_emails[1]:
-            stage_set = set(stage_job_ids)
             for row in sorted(
                 (r for r in prefetched_emails[0]
-                 if r.job_id in stage_set and r.state == 'applied' and r.kind in EMAIL_EFFECT_STAGE),
+                 if r.job_id in owners and r.state == 'applied' and r.kind in EMAIL_EFFECT_STAGE),
                 key=lambda r: _aware(r.updated_at),
                 reverse=True,
             ):
-                effect_emails.setdefault(row.job_id, row)
+                for owner_job_id in owners[row.job_id]:
+                    effect_emails.setdefault(owner_job_id, row)
         else:
+            owner_ids = sorted(owners)
             pred = (
-                ApplicationEmail.job_id == stage_job_ids[0]
-                if len(stage_job_ids) == 1
-                else ApplicationEmail.job_id.in_(stage_job_ids)
+                ApplicationEmail.job_id == owner_ids[0]
+                if len(owner_ids) == 1
+                else ApplicationEmail.job_id.in_(owner_ids)
             )
             for row in session.execute(
                 select(ApplicationEmail.job_id, ApplicationEmail.kind, ApplicationEmail.subject,
@@ -437,7 +453,8 @@ def stage_reasons(session: Session, applications: Iterable[Any], *, jobs: dict[i
                        ApplicationEmail.kind.in_(tuple(EMAIL_EFFECT_STAGE)))
                 .order_by(ApplicationEmail.updated_at.desc())
             ):
-                effect_emails.setdefault(row.job_id, row)
+                for owner_job_id in owners.get(row.job_id, ()):
+                    effect_emails.setdefault(owner_job_id, row)
     result: dict[tuple[int, int], dict[str, Any]] = {}
     for app in applications:
         job = jobs.get(app.job_id)

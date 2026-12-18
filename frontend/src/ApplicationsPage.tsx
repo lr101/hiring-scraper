@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import SiteHeader from './SiteHeader'
 import JobPage, { type Job } from './JobPage'
-import JourneyEmails from './JourneyEmails'
 import StageSelect, { saveStage } from './StageSelect'
 import DocumentsPanel from './DocumentsPanel'
 import { JobDescription } from './JobDescription'
@@ -10,9 +9,9 @@ import { JOURNEY_SEARCH_MAX_LENGTH as SEARCH_MAX_LENGTH, normalizeJourneySearch 
 import type { Application } from './applications'
 import {
   autoApplyLabel, bucketCount, bucketHelp, documentCopy, documentLabel, jobDetailUrl, journeyBuckets, journeyListUrl,
-  readBucket, relativeDate, rowIsBusy, rowUpdatedAt, stageLabel, stageReasonText,
+  mailBadgeMeta, readBucket, relativeDate, rowIsBusy, rowUpdatedAt, stageLabel, stageReasonText,
 } from './journeyModel'
-import type { BucketKey, JourneyEmail, JourneyPage, JourneyRow } from './journeyModel'
+import type { BucketKey, JourneyPage, JourneyRow } from './journeyModel'
 import type { Profile } from './profile'
 import { SkeletonLine } from './Skeleton'
 import MatchScore from './MatchScore'
@@ -393,7 +392,7 @@ export default function ApplicationsPage() {
             </footer>}
           </section>
           {split && <aside className="journey2-preview" aria-label="Selected job">
-            {selectedRow ? <JobPreview key={rowKey(selectedRow)} row={selectedRow} />
+            {selectedRow ? <JobPreview key={rowKey(selectedRow)} row={selectedRow} onRefreshList={() => void list.refresh()} />
               : <p className="journey2-preview-empty">{rows.length ? 'Select a role.' : ''}</p>}
           </aside>}
         </div>
@@ -489,12 +488,34 @@ function Signals({ row }: { row: JourneyRow }) {
     {docs && docs.state !== 'none' && <span className={`journey2-signal tone-${documentCopy[docs.state].tone}`}
       title={docs.error ?? undefined}>{documentLabel(docs)}</span>}
     {auto && <span className={`journey2-signal ${row.auto_application?.needs_you ? 'tone-warn' : 'tone-muted'}`}>{auto}</span>}
-    {row.emails && <span className={`journey2-signal tone-mail${row.emails.latest.kind === 'interview' ? ' is-interview' : ''}`}
-      title={row.emails.latest.subject}>✉ {row.emails.count}</span>}
     {history && <span className="journey2-signal tone-muted" title={`Last application at ${history.employer}: ${history.title}`}>
       Applied here {relativeDate(history.last_applied_at)}
     </span>}
   </span>
+}
+
+function MailBadge({ row }: { row: JourneyRow }) {
+  const meta = mailBadgeMeta(row.emails)
+  if (!meta) return null
+  const classes = [
+    'journey2-mail-badge',
+    meta.kind === 'interview' ? 'is-interview' : '',
+    meta.kind === 'rejection' ? 'is-rejection' : '',
+    meta.hasSuggestion ? 'is-suggested' : '',
+  ].filter(Boolean).join(' ')
+  return <a
+    className={classes}
+    href={`${jobHref(row)}#job-emails-heading`}
+    title={meta.title}
+    aria-label={meta.ariaLabel}
+    onClick={event => event.stopPropagation()}
+  >
+    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="1.75" y="3.25" width="12.5" height="9.5" rx="1.75" />
+      <path d="M2.5 4.25 8 8.5l5.5-4.25" />
+    </svg>
+    <span>{meta.count}</span>
+  </a>
 }
 
 function JourneyListRow({ row, change, selected, expanded, showProfile, onToggle, onStageSaved, onError }: {
@@ -542,8 +563,11 @@ function JourneyListRow({ row, change, selected, expanded, showProfile, onToggle
         {change && <span className="journey2-change">{change}</span>}
         <Signals row={row} />
       </button>
-      <StageSelect profileId={row.profile_id} jobId={row.id} status={row.application.status} compact
-        onSaved={application => onStageSaved(row, application)} onError={onError} />
+      <span className="journey2-row-status">
+        <StageSelect profileId={row.profile_id} jobId={row.id} status={row.application.status} compact
+          onSaved={application => onStageSaved(row, application)} onError={onError} />
+        <MailBadge row={row} />
+      </span>
       <time className="journey2-row-date" dateTime={rowUpdatedAt(row)}>{relativeDate(rowUpdatedAt(row))}</time>
     </div>
     {expanded && <RowDetail row={row} onApplied={application => onStageSaved(row, application)} />}
@@ -557,11 +581,10 @@ function RowDetail({ row, onApplied }: {
   onApplied: (application: Application) => void
 }) {
   const url = jobDetailUrl(API, row.id, row.profile_id)
-  const detail = useCached(url, () => getJson<Job & { emails?: JourneyEmail[] }>(url), { maxAgeMs: 30_000 })
+  const detail = useCached(url, () => getJson<Job>(url), { maxAgeMs: 30_000 })
   const [fullDescription, setFullDescription] = useState(false)
   const job = detail.data
   const docs = job?.documents ?? row.documents
-  const emails = job?.emails ?? (row.emails ? [row.emails.latest] : [])
   const reason = job?.stage_reason ?? row.stage_reason
   const autoReason = reason && AUTO_STAGE_REASONS.has(reason.by)
     ? stageReasonText(reason, row.application.status)
@@ -593,13 +616,6 @@ function RowDetail({ row, onApplied }: {
       </div>
     )}
 
-    {emails.length > 0 && (
-      <div className="journey2-detail-emails">
-        <h3 className="journey2-detail-heading">Emails ({emails.length})</h3>
-        <JourneyEmails emails={emails} loading={detail.loading} />
-      </div>
-    )}
-
     <div className="journey2-detail-footer">
       <DocumentsPanel
         compact
@@ -619,7 +635,7 @@ function RowDetail({ row, onApplied }: {
   </div>
 }
 
-function JobPreview({ row }: { row: JourneyRow }) {
+function JobPreview({ row, onRefreshList }: { row: JourneyRow; onRefreshList: () => void }) {
   const url = jobDetailUrl(API, row.id, row.profile_id)
   const detail = useCached(url, () => getJson<Job>(url), { maxAgeMs: 30_000 })
   if (detail.loading) return <div className="journey2-preview-loading"><SkeletonLine width="60%" height={22} /><SkeletonLine width="40%" height={14} /></div>
@@ -628,7 +644,11 @@ function JobPreview({ row }: { row: JourneyRow }) {
   return <div className="journey2-preview-scroll">
     <p className="journey2-preview-bar"><a href={jobHref(row)}>Open full page</a></p>
     <JobPage job={detail.data} profileId={row.profile_id}
-      onApplicationSaved={application => writeCache(url, { ...detail.data!, application })} />
+      onApplicationSaved={application => writeCache(url, { ...detail.data!, application })}
+      onEmailUpdated={async () => {
+        await detail.refresh()
+        onRefreshList()
+      }} />
   </div>
 }
 

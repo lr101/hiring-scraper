@@ -63,9 +63,16 @@
 .journey2-signal.tone-busy { background: var(--at-primary-soft); color: var(--at-primary); }
 .journey2-signal.tone-warn { background: var(--at-warm-soft); color: var(--at-warm); }
 .journey2-signal.tone-error { background: var(--at-danger-soft); color: var(--at-danger); }
-.journey2-signal.tone-mail { color: var(--j-ink); }
-.journey2-signal.tone-mail.is-interview { background: var(--at-ok-soft); color: var(--at-ok); font-weight: 650; }
 .journey2.is-split .journey2-signals { max-width: 40%; }
+
+.journey2-row-status { display: inline-flex; flex: none; align-items: center; gap: 6px; }
+.journey2-mail-badge { display: inline-flex; flex: none; align-items: center; gap: 4px; height: 24px; padding: 0 7px; border: 1px solid var(--j-line); border-radius: 99px; background: var(--j-subtle); color: var(--j-ink); font-size: 11.5px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; text-decoration: none; white-space: nowrap; transition: border-color 120ms, background-color 120ms, color 120ms; }
+.journey2-mail-badge:hover { border-color: var(--at-primary-border); background: var(--at-primary-soft); color: var(--at-primary); text-decoration: none; }
+.journey2-mail-badge:focus-visible { outline: 2px solid var(--at-primary); outline-offset: 2px; }
+.journey2-mail-badge svg { flex: none; }
+.journey2-mail-badge.is-interview { border-color: color-mix(in srgb, var(--at-ok) 35%, transparent); background: var(--at-ok-soft); color: var(--at-ok); }
+.journey2-mail-badge.is-rejection { border-color: color-mix(in srgb, var(--at-danger) 30%, transparent); background: var(--at-danger-soft); color: var(--at-danger); }
+.journey2-mail-badge.is-suggested { border-color: var(--at-warm-border); background: var(--at-warm-soft); color: var(--at-warm); }
 
 .journey2-row-date { flex: none; min-width: 62px; white-space: nowrap; color: var(--j-muted); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
 
@@ -86,8 +93,6 @@
 .journey2-detail-line { margin: 0; color: var(--j-muted); font-size: 12.5px; line-height: 1.45; }
 .journey2-detail-line strong { color: var(--j-ink); font-weight: 600; }
 .journey2-detail-footer { padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--j-line) 65%, transparent); }
-.journey2-detail-emails { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--j-line) 65%, transparent); }
-.journey2-detail-heading { margin: 0; color: var(--j-muted); font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; }
 .journey2-action-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .journey2-status-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 34px; padding: 0 12px; border: 1px solid var(--at-primary-border); border-radius: 8px; background: var(--at-primary-soft); color: var(--at-primary); font-size: 12.5px; font-weight: 600; }
 .journey2-detail-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding-top: 10px; border-top: 1px solid color-mix(in srgb, var(--j-line) 65%, transparent); }
@@ -128,12 +133,14 @@
   .journey2-row-line { flex-wrap: wrap; gap: 6px 10px; padding: 0 12px 9px 0; }
   .journey-row-main { flex-wrap: wrap; flex-basis: 100%; padding-bottom: 2px; }
   .journey2-signals { max-width: none; flex-basis: 100%; justify-content: flex-start; padding-left: 44px; }
-  .journey2-row-line .stage-select { margin-left: 56px; }
+  .journey2-row-line .journey2-row-status { margin-left: 56px; }
   .journey2-row-date { width: auto; margin-left: auto; }
   .journey2-detail { padding-left: 16px; }
 }
 
-/* Emails, shared by Journey rows and the job page. */
+/* Emails, shared by the job page and preview. */
+.journey-emails-wrap { display: grid; gap: 6px; }
+.journey-emails-error { margin: 0; color: var(--at-danger); font-size: 12.5px; }
 .journey-emails { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; border: 1px solid var(--at-line); border-radius: var(--at-radius-sm); background: var(--at-surface); }
 .journey-email { border-top: 1px solid var(--at-line); }
 .journey-email:first-child { border-top: 0; }
@@ -146,6 +153,15 @@
 .journey-email-from { overflow: hidden; max-width: 180px; color: var(--at-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .journey-email time { color: var(--at-muted); font-size: 12px; white-space: nowrap; }
 .journey-email-snippet { margin: 0; padding: 0 10px 10px; color: var(--at-ink-soft); font-size: 13px; line-height: 1.5; white-space: pre-line; }
+.journey-email-status { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px 8px; border-top: 1px dashed color-mix(in srgb, var(--at-line) 75%, transparent); font-size: 12px; color: var(--at-muted); }
+.journey-email-status.is-suggested { background: color-mix(in srgb, var(--at-warm-soft) 55%, var(--at-surface)); color: var(--at-ink); }
+.journey-email-status.is-applied { color: var(--at-ink-soft); }
+.journey-email-actions { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.journey-email-btn { height: 26px; padding: 0 10px; border: 1px solid var(--at-line); border-radius: 6px; background: var(--at-surface); color: var(--at-ink); font: 600 12px/1 var(--at-sans); cursor: pointer; }
+.journey-email-btn:hover:not(:disabled) { border-color: var(--at-primary-border); background: var(--at-primary-soft); color: var(--at-primary); }
+.journey-email-btn.is-primary { border-color: var(--at-primary); background: var(--at-primary); color: #fff; }
+.journey-email-btn.is-primary:hover:not(:disabled) { border-color: var(--at-primary); background: var(--at-primary); color: #fff; filter: brightness(1.08); }
+.journey-email-btn:disabled { opacity: .6; cursor: default; }
 .journey-emails-empty { margin: 0; color: var(--at-muted); font-size: 13px; }
 
 /* Job page: status panel and emails section. */

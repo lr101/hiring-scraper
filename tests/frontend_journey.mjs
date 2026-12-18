@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {
-  applyStageToPage, bucketCount, bucketHelp, journeyBuckets, readBucket, relativeDate, stageHelp, stageReasonText,
-  statusesOfListUrl,
+  applyStageToPage, bucketCount, bucketHelp, journeyBuckets, mailBadgeMeta, readBucket, relativeDate, stageHelp,
+  stageReasonText, statusesOfListUrl,
 } from '../frontend/src/journeyModel.ts'
 import {
   fetchCached, invalidateCache, readCache, updateCache, writeCache,
@@ -167,5 +167,27 @@ const reasonPage = { items: [{ id: 3, profile_id: 1, application: { status: 'wai
 const ownMove = applyStageToPage(reasonPage, [], { profile_id: 1, job_id: 3, status: 'interview', previous_status: 'waiting_for_reply',
   created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-02T00:00:00Z' })
 assert.deepEqual(ownMove.items[0].stage_reason, { by: 'you', at: '2026-12-02T00:00:00Z', from: 'waiting_for_reply' })
+
+// Mail badge metadata for the Journey icon + count next to the stage picker.
+assert.equal(mailBadgeMeta(null), null)
+assert.equal(mailBadgeMeta({ count: 0, latest: { kind: 'other', state: 'info', subject: '' } }), null)
+const rejectionBadge = mailBadgeMeta({
+  count: 2,
+  has_suggestion: true,
+  latest: { kind: 'rejection', state: 'suggested', subject: 'Ihre Bewerbung' },
+})
+assert.equal(rejectionBadge.count, 2)
+assert.equal(rejectionBadge.kind, 'rejection')
+assert.equal(rejectionBadge.hasSuggestion, true)
+assert.match(rejectionBadge.title, /2 emails.*Rejection: Ihre Bewerbung.*needs confirmation/)
+const interviewBadge = mailBadgeMeta({
+  count: 1,
+  has_suggestion: false,
+  latest: { kind: 'interview', state: 'applied', subject: 'Interview invite' },
+})
+assert.equal(interviewBadge.count, 1)
+assert.equal(interviewBadge.kind, 'interview')
+assert.equal(interviewBadge.hasSuggestion, false)
+assert.match(interviewBadge.ariaLabel, /1 email detected.*Interview: Interview invite/)
 
 console.log('frontend journey checks passed')

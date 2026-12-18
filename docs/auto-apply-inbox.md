@@ -40,34 +40,39 @@ from your own addresses is stored but never matched to an application.
    sent.
 2. **DSN:** a standard delivery report (`multipart/report; report-type=delivery-status`) whose
    returned original Message-ID exactly equals one Radius sent.
-3. **Domain:** the sender's registrable domain matches the job URL or application address of
-   exactly one application at stage `waiting_for_reply`, `automated_application` or `interview`.
-   Free-mail, job-board and ATS domains never match. Domain matches are **suggestions only**.
+3. **Domain:** the sender's registrable domain (or `Reply-To` domain when sent through a shared ATS
+   domain) matches the job URL, company domain/website, or application address of exactly one
+   canonical application at stage `waiting_for_reply`, `automated_application` or `interview`.
+   Free-mail, job-board and ATS domains never match on their own.
 
 ## The automatic-effect rule
 
 A stage change (or a bounce) happens automatically only if **all** of these hold:
 
-* the message is a thread reply (rejection or interview) or a DSN (bounce), as above;
+* the message is a thread reply or unambiguous unique domain match (rejection or interview), or a
+  DSN (bounce), as above;
 * it has exactly one well-formed Message-ID;
 * it carries no auto-reply or bulk marker in any occurrence: `Auto-Submitted` other than `no`
   (DSNs are exempt from this one), `Precedence: bulk/list/junk/auto_reply`, any `List-*`
   header, `X-Autoreply`/`X-Autorespond`, or an out-of-office subject;
 * the rules give exactly one clear decision, and for a rejection or interview the model confirms
-  the same kind as a current decision with confidence ≥ 0.8;
+  the same kind as a current decision for that application (`matches_application`) with confidence
+  ≥ 0.8;
 * the permanent effects log (`auto_apply_inbox_effects`) has no entry for
   `(account_id, Message-ID)`. The entry is written in the same transaction as the effect, and
   Undo keeps it, so a message changes a status automatically at most once.
 
-Automatic Journey changes start only from `waiting_for_reply` or `automated_application`.
-Everything else with a target is stored as a suggestion. That includes domain matches, form
-applications, messages without a Message-ID, a model that is unavailable or unsure, and anything
-malformed.
+Automatic interview transitions start from `waiting_for_reply` or `automated_application`. Automatic
+rejection transitions start from `waiting_for_reply`, `automated_application` or `interview`.
+Everything else with a target is stored as a suggestion. That includes automated/bulk messages,
+messages without a Message-ID, a model that is unavailable or unsure, and anything malformed.
 
 ## Effects and Undo
 
 * **Rejection / interview:** the canonical Journey row moves to `rejected` / `interview`. An
-  interview also records one interview momentum event. Matched emails appear on the job's Journey row and job page.
+  interview also records one interview momentum event. Matched emails appear on the job page (with
+  Confirm, Dismiss and Undo controls) and as a mail icon with count next to the stage picker in
+  Journey.
 * **Bounce:** the ledger row goes from `sent` or `uncertain` to `needs_manual` (`bounced`). A
   bounced row no longer blocks its company.
 * **Confirm** a suggestion: the same effect, allowed from a few more stages (a rejection also
