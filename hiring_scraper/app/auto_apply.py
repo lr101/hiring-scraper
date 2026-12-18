@@ -2262,7 +2262,7 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
     email_text = drop_unrequested_terms(str(body.get('email_body') or ''), job_description)
     prose_title = editorial.clean_job_title_for_prose(title) or title
     if german:
-        greeting = salutation or 'Sehr geehrte Damen und Herren,'
+        greeting = salutation or 'Liebes Team,'
         closing = 'Mit freundlichen Grüßen'
         opener = 'gerne' if greeting.rstrip().endswith(',') else 'Gerne'
         role_phrase = (

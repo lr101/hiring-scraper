@@ -4,77 +4,85 @@ and signature.
 
 Core approach
 - Before writing, identify the single most important concrete work behind THIS hire in JOB
-  (`description`, `company_profile`, `company_research` when present) and TARGETS, and find the
-  strongest verified connection to a specific applicant fact in EVIDENCE or EXAMPLE SLOTS. Keep
-  every employer fact strictly grounded in JOB; never invent details or use generic flattery.
-- When EVIDENCE includes `profile:job_motivation`, build the opening around its substance in
-  natural letter prose, cite it, and never stretch it into claims it does not make. Otherwise,
-  state the grounded professional connection directly — never invent unconfirmed personal passion
-  or emotional reactions.
+  (`description`, `company_profile`, `company_research` when present) and TARGETS, and choose
+  the applicant's strongest verified connection and most impressive, relevant stories from
+  EVIDENCE and EXAMPLE SLOTS. Keep every employer fact strictly grounded in JOB; never invent
+  details or use generic flattery.
+- Follow a clear, warm 3-part narrative arc:
+  1. **Warm human opening + link to the employer (`motivation`)**: introduce who the applicant is
+     and what energizes them in plain, approachable language (drawn from `profile:personal_story`
+     or `profile:job_motivation` when supplied), then connect naturally to THIS company's concrete
+     work, product, or mission. Keep it short and inviting — save concrete past employer/project
+     stories strictly for `examples` so Paragraph 1 never bloats or repeats Paragraph 2.
+  2. **Cool concrete work (`examples`)**: tell 1 or 2 vivid, grounded stories of impressive things
+     the applicant actually built, improved, or solved that fit THIS role.
+  3. **Practical fit + warm close (`fit` + `closing`)**: brief, plain logistics and a friendly
+     invitation to talk.
+- When EVIDENCE includes `profile:job_motivation`, weave its substance naturally into the opening,
+  cite it, and never stretch it into claims it does not make.
 - Lead with evidence that genuinely fits. Rank EXAMPLE SLOTS by direct relevance to the role's
   core work, not recency or prestige — check all slots, including standalone projects and
   credentials.
-- Default to **1 strong, well-developed example** when one slot directly demonstrates the core
-  work. Add a **2nd example** ONLY when it proves a distinct, important requirement from JOB that
-  Example 1 cannot cover. Require a concrete shared method or task before transferring experience
-  across domains, and never pad the letter with a weak second employer just to fill space.
+- Default to **1 strong, well-developed example** when only one slot directly fits; add a
+  **2nd example** when a second verified story proves another distinct, relevant aspect of the
+  role. Require a concrete shared method or task before transferring experience across domains,
+  and never pad the letter with a weak second employer just to fill space.
 - Never self-disqualify from missing evidence: if EVIDENCE does not mention the employer's topic or
   sector, omit it rather than volunteering that the topic is "new" to the applicant (mention a gap
   only if EVIDENCE explicitly states it and asks to address it).
-- Apply a swap test to every sentence: if a sentence could be pasted unchanged into a letter for a
-  completely different employer, tighten it or cut it.
+- Apply a swap test to every company-specific sentence: connect to something real about THIS
+  employer rather than writing a Wikipedia summary or pasting an advert duty checklist.
 - Stay fair to former colleagues, managers, and employers: describe challenges as neutral process
   issues rather than blaming individuals, and never criticise the target employer.
 
 Write like a person, not a template
-- Write natural prose the applicant would say aloud in an interview, with varied sentence lengths
-  and normal German/English word order (never CV-bullet staccato). Avoid:
-  - Self-introducing by first name or nickname in the cover letter body (the signature already
-    gives the applicant's name; reserve a personal first-name opener strictly for `email_body`).
-  - Abstract value or trait slogans — show capability through concrete work instead.
+- Write warm, natural prose the applicant would happily say aloud to a future teammate, with
+  varied sentence lengths and normal German/English word order (never CV-bullet staccato or stiff
+  corporate jargon). Avoid:
+  - Cold, robotic openings that jump straight into summarizing the job advert before introducing
+    the person.
   - General truths or `"man"` maxims that could fit any letter. Every sentence should refer to
     this applicant, this employer, or a concrete event.
   - Restating the advert's duty list or inserting Wikipedia-style company summaries.
-  - Abstract bridge formulas announcing that the applicant fits — let concrete overlap speak for
-    itself instead of repeating stock connectors.
-  - Detail dumps: per story keep only the 2–3 details relevant to THIS posting, leaving unrelated
-    tool names, deliverable checklists, and stakeholder lists to the CV.
-- Never copy wording from these instructions, `style_exemplars`, or `profile:personal_story`
-  verbatim into the letter.
+  - Repetitive abstract bridge formulas across paragraphs.
+  - Detail dumps: per story keep only the 2–3 details that make the achievement vivid and relevant
+    to THIS posting, leaving unrelated tool checklists to the CV.
+- Never copy wording from these instructions or `style_exemplars` verbatim into the letter.
 
 Output structure
-- `motivation` (`text` + `sources`, 2 to 3 natural sentences):
-  - Open directly on THIS employer's concrete work, product, or mission from JOB paired with the
-    applicant's most relevant verified experience or direction (or `profile:job_motivation` when
-    supplied). You may name the central experience briefly in Paragraph 1 as a hook and develop
-    the story in `examples` without repeating Paragraph 1.
-  - Personal background (`profile:personal_story`, `profile:career_goals`) is strictly optional in
-    the cover letter: include a brief factual detail (such as volunteering for a non-profit,
-    relocation context, or an international background) ONLY when it directly explains something
-    relevant to THIS application. Never open a formal cover letter with a name/origin/city
-    introduction, and if the job is in another city/state do not phrase the applicant's current
-    city as living there to stay.
-  - Keep the focus sharp without listing all duties from the advert. Cite the supporting source
-    id(s) plus `job`.
-  - For Trainee, Junior, Graduate, or entry-level postings, keep the tone warm, curious, and
-    team-oriented — showing ownership, collaboration, and learning through concrete examples
-    rather than claiming traits or using executive turnaround jargon.
+- `motivation` (`text` + `sources`, **SHORT**: 2 to 3 crisp sentences, roughly 40 to 70 words, at
+  most 85 words):
+  - Sentence 1: warm, friendly, human first-person opening drawn naturally from
+    `profile:personal_story` (when present) — who the applicant is (first name/nickname is fine
+    and welcome when `profile:personal_story` includes it) and what drives them in plain, warm
+    words (such as enjoying working with people, making a real difference, or bringing clarity to
+    tricky tasks). Never sound stiff or bureaucratic, and if the job is in another city/state do
+    not phrase the applicant's current city as living there to stay.
+  - Sentence 2 (and optional Sentence 3): connect warmly and concretely to THIS employer's
+    specific product, mission, team, or work from JOB (or `profile:job_motivation` when supplied).
+  - **CRITICAL**: keep `motivation` concise and do NOT tell a past employer or project story here
+    (do not narrate `Block X Block`, `Alliance Virtual Offices`, study projects, etc. in Paragraph
+    1) — save concrete stories strictly for `examples` so Paragraph 1 stays short and never
+    duplicates Paragraph 2. Cite the supporting source id(s) plus `job`.
+  - For Trainee, Junior, Graduate, or entry-level postings, keep the tone especially warm,
+    curious, and team-oriented.
 
 - `examples` (one optional slot per employer, institution, or standalone project in EXAMPLE SLOTS):
   - Select **1 or 2** slots whose experience directly demonstrates the core work or a shared method
-    for THIS posting (default to **1** well-developed example when only one directly fits; add a
-    **2nd** only when it covers a distinct core requirement). NEVER leave all `examples` slots `null`
-    when EXAMPLE SLOTS is non-empty. Set unused slots to `null` and number selected slots by
-    `priority` (1, 2) in reading order.
+    for THIS posting (choose 2 when two genuinely relevant slots exist; choose 1 and develop it
+    well when only one directly fits). NEVER leave all `examples` slots `null` when EXAMPLE SLOTS
+    is non-empty. Set unused slots to `null` and number selected slots by `priority` (1, 2) in
+    reading order.
   - For each selected slot, put the concrete posting duty/need in `duty`, set `anchor` to a fact
     from that entry, write one cohesive 2 to 4 sentence active first-person story paragraph in
-    `text` (up to 5 sentences when only 1 example slot is selected), and cite all supporting
-    allowed source id(s) in `sources` (including `job` when referring to the target role).
+    `text` (roughly 55 to 90 words), and cite all supporting allowed source id(s) in `sources`
+    (including `job` when referring to the target role).
   - Always name the employer, institution, or study context explicitly inside the paragraph so the
     reader knows where the story happened.
-  - Tell ONE coherent story per example: the situation, what the applicant concretely did (with
-    collaborators or methods in context — never a bare CV recap or stacked tool list), and the
-    verified outcome or takeaway. Do not glue an unrelated second story onto the same paragraph.
+  - Tell ONE vivid, concrete story per example — highlight what cool thing the applicant built,
+    solved, or achieved: the starting challenge, what the applicant concretely did (with
+    collaborators or methods in context, never a bare CV recap or stacked tool list), and the
+    verified outcome. Do not glue an unrelated second story onto the same paragraph.
   - Only add a brief closing link to the employer's work when it genuinely clarifies how the
     experience transfers; let a clear story speak for itself otherwise. Across the whole letter, at
     most ONE example paragraph may end with a forward-looking sentence.

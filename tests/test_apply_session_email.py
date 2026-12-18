@@ -150,7 +150,7 @@ class InteractiveEmailUnitTests(unittest.TestCase):
         _, body = auto_apply.compose_application_email_content(
             job_title='Innovationsmanager Einkauf (m | w | d)', language='de', letter_body=None,
             applicant_name='Eli Example')
-        self.assertTrue(body.startswith('Sehr geehrte Damen und Herren,\n\ngerne schicke ich Ihnen meine Bewerbung'))
+        self.assertTrue(body.startswith('Liebes Team,\n\ngerne schicke ich Ihnen meine Bewerbung'))
         self.assertNotIn('Bewerbungsunterlagen', body)
         _, english = auto_apply.compose_application_email_content(
             job_title='Buyer', language='en', letter_body=None, applicant_name='Eli Example')

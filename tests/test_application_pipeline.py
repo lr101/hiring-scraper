@@ -953,19 +953,19 @@ class PipelineTests(unittest.TestCase):
         base = CvDocument.model_validate(self.inp.base_cv)
         for description, name, language, expected in [
             ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan', 'en', 'Dear Morgan,'),
-            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan Frost', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', '', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Kontakt: Morgan Alder', 'Morgan Alder', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Ansprechpartnerin: Robin Hale, Tel. 0221 123', 'Robin Hale', 'de', 'Sehr geehrte Frau Hale,'),
-            ('Ihr Ansprechpartner Robin Hale', 'Robin Hale', 'de', 'Sehr geehrter Herr Hale,'),
-            ('Ansprechpartnerin: Anna von Berg', 'Anna von Berg', 'de', 'Sehr geehrte Frau von Berg,'),
-            ('Ansprechpartner:in: Robin Hale', 'Robin Hale', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Ansprechpartnerin: Avery Frost. Fragen an Robin Hale', 'Robin Hale', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Ansprechpartnerin: Robin Hale', 'Kim Hale', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Ansprechpartnerin: Robin', 'Robin', 'de', 'Sehr geehrte Damen und Herren,'),
-            ('Kontakt: Frau Michele Wagner', 'Michele Wagner', 'de', 'Sehr geehrte Frau Wagner,'),
-            ('Ansprechpartner: Herrn Dr. Max Mustermann', 'Max Mustermann', 'de', 'Sehr geehrter Herr Dr. Mustermann,'),
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan', 'de', 'Liebes Team von Wren Museum,'),
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan Frost', 'de', 'Liebes Team von Wren Museum,'),
+            ('Recruiting: Morgan. Collaborate with designer Avery Frost.', '', 'de', 'Liebes Team von Wren Museum,'),
+            ('Kontakt: Morgan Alder', 'Morgan Alder', 'de', 'Liebes Team von Wren Museum,'),
+            ('Ansprechpartnerin: Robin Hale, Tel. 0221 123', 'Robin Hale', 'de', 'Liebe Frau Hale,'),
+            ('Ihr Ansprechpartner Robin Hale', 'Robin Hale', 'de', 'Lieber Herr Hale,'),
+            ('Ansprechpartnerin: Anna von Berg', 'Anna von Berg', 'de', 'Liebe Frau von Berg,'),
+            ('Ansprechpartner:in: Robin Hale', 'Robin Hale', 'de', 'Liebes Team von Wren Museum,'),
+            ('Ansprechpartnerin: Avery Frost. Fragen an Robin Hale', 'Robin Hale', 'de', 'Liebes Team von Wren Museum,'),
+            ('Ansprechpartnerin: Robin Hale', 'Kim Hale', 'de', 'Liebes Team von Wren Museum,'),
+            ('Ansprechpartnerin: Robin', 'Robin', 'de', 'Liebes Team von Wren Museum,'),
+            ('Kontakt: Frau Michele Wagner', 'Michele Wagner', 'de', 'Liebe Frau Wagner,'),
+            ('Ansprechpartner: Herrn Dr. Max Mustermann', 'Max Mustermann', 'de', 'Lieber Herr Dr. Mustermann,'),
             ('Kontakt: Morgan Alder', 'Morgan Alder', 'en', 'Dear Morgan Alder,'),
         ]:
             with self.subTest(name=name, language=language, description=description):
@@ -974,6 +974,13 @@ class PipelineTests(unittest.TestCase):
                 reply = {**letter_reply(), 'contact_name': name}
                 letter = pipeline._letter_draft(reply, self.inp, base)
                 self.assertEqual(letter.salutation.text, expected)
+        # Single-word and noisy company names format cleanly as warm German team salutations.
+        self.inp.language = 'de'
+        self.assertEqual(pipeline._salutation(self.inp, 'XPOSE360', ''), 'Liebes XPOSE360-Team,')
+        self.assertEqual(pipeline._salutation(self.inp, 'OnlineDialog GmbH', ''), 'Liebes OnlineDialog-Team,')
+        self.assertEqual(pipeline._salutation(self.inp, 'Infodas GmbH', ''), 'Liebes Infodas-Team,')
+        self.assertEqual(pipeline._salutation(self.inp, 'Karriere - Stellenangebote I Plasmatreat GmbH', ''), 'Liebes Team,')
+        self.assertEqual(pipeline._salutation(self.inp, '', ''), 'Liebes Team,')
 
     def test_email_alone_does_not_supply_a_first_name(self):
         self.inp.job['description'] = 'Recruiting: Morgan@example.test'
@@ -2893,7 +2900,7 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
     def test_letter_prompt_asks_for_a_connected_german_letter(self):
         letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
         review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
-        self.assertIn('Apply a swap test to every sentence', letter_prompt)
+        self.assertIn('Apply a swap test', letter_prompt)
         self.assertIn('Stay fair to former colleagues', letter_prompt)
         self.assertIn('explain legal pathways', letter_prompt)
         self.assertIn('legal-pathway explanations', review_prompt)
@@ -2964,10 +2971,10 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
         review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
         self.assertIn('Write like a person, not a template', letter_prompt)
-        self.assertIn('Abstract value or trait slogans', letter_prompt)
-        self.assertIn('Abstract bridge formulas', letter_prompt)
-        self.assertIn('Personal background (`profile:personal_story`, `profile:career_goals`) is strictly optional', letter_prompt)
-        self.assertIn('robotic or bureaucratic openings', review_prompt)
+        self.assertIn('Warm human opening + link to the employer', letter_prompt)
+        self.assertIn('Repetitive abstract bridge formulas', letter_prompt)
+        self.assertIn('save concrete stories strictly for `examples`', letter_prompt)
+        self.assertIn('robotic, or bureaucratic openings', review_prompt)
         # Copyable connector formulas from earlier prompt versions ended up in every letter.
         for formula in ('Am meisten reizt mich dabei', 'reizt mich besonders, weil', 'Gerade deshalb ...",'):
             self.assertNotIn(formula, letter_prompt)
@@ -3900,7 +3907,7 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertLess(field_order.index('fit'), field_order.index('closing'))
         self.assertLess(field_order.index('closing'), field_order.index('email_body'))
 
-    def test_letter_rejects_german_formal_self_intro_while_email_allows_option_c_opener(self):
+    def test_letter_allows_warm_personal_opening_and_blocks_bloated_or_duplicate_p1(self):
         inp = replace(inputs(), language='de', profile={
             **inputs().profile,
             'application_personalization': {
@@ -3908,53 +3915,45 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             },
         }, job={
             **inputs().job,
-            'title': 'Projektleiter IT (m/w/d)',
-            'company_name': 'Infodas',
+            'title': 'Projektmanager Digital (m/w/d)',
+            'company_name': 'XPOSE360',
         })
         base = CvDocument.model_validate(inp.base_cv)
 
-        good = letter_reply()
-        good['paragraphs'][0]['text'] = (
-            'für Ihre IT-Projekte im Sicherheitsumfeld bringe ich Erfahrung aus der Anforderungsklärung '
-            'und Projektsteuerung mit mehreren Beteiligten mit. '
-            'Bei Sedge Workshop habe ich öffentliche Workshops gemeinsam mit Bibliotheksfachkräften '
-            'von der Planung bis zur Durchführung begleitet.'
+        warm = letter_reply()
+        warm['paragraphs'][0]['text'] = (
+            'ich bin Eli, arbeite gern mit Menschen zusammen und möchte Projekte voranbringen, die im Alltag etwas bewirken. '
+            'Bei XPOSE360 reizt mich die enge Abstimmung zwischen Kundenanfragen und Ihren Fachteams.'
         )
-        good['email_body'] = {
+        warm['email_body'] = {
             'paragraphs': [
-                'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT. '
+                'ich bin Eli und bewerbe mich bei XPOSE360 als Projektmanagerin Digital. '
                 'Bei Sedge Workshop habe ich einen öffentlichen Workshop gemeinsam mit Fachkräften aufgebaut.',
                 'Lebenslauf und Anschreiben finden Sie im Anhang. Über ein Gespräch freue ich mich.',
             ],
             'sources': ['cv:work-1:b1', 'job'],
         }
-        letter = pipeline._letter_draft(good, inp, base)
-        self.assertTrue(letter.email_body.startswith('ich bin Eli und bewerbe mich bei Infodas'))
-        self.assertNotIn('letter_formal_self_intro', {
-            i.code for i in pipeline._letter_prose_issues(letter, base, base, 'Infodas', profile=inp.profile)
-        })
+        letter = pipeline._letter_draft(warm, inp, base)
+        self.assertEqual(letter.salutation.text, 'Liebes XPOSE360-Team,')
+        self.assertTrue(letter.paragraphs[0].text.startswith('ich bin Eli,'))
+        self.assertTrue(letter.email_body.startswith('ich bin Eli und bewerbe mich bei XPOSE360'))
 
-        # Profession nouns ("ich bin Softwareentwicklerin ...") must NOT trigger false positives.
-        profession_intro = deepcopy(good)
-        profession_intro['paragraphs'][0]['text'] = (
-            'ich bin Projektleiterin und bringe Erfahrung aus der Anforderungsklärung mit mehreren Beteiligten mit. '
-            'Bei Sedge Workshop habe ich öffentliche Workshops gemeinsam mit Bibliotheksfachkräften begleitet.'
+        # Bloated Paragraph 1 (> 95 words) is blocked so the opening stays crisp.
+        bloated = deepcopy(warm)
+        bloated['paragraphs'][0]['text'] = ' '.join(['Wort'] * 105) + '.'
+        with self.assertRaises(pipeline._InvalidResponse) as bloat_ctx:
+            pipeline._letter_draft(bloated, inp, base)
+        self.assertIn('letter_motivation_too_long', bloat_ctx.exception.codes)
+
+        # Paragraph 1 narrating the same former employer already covered in Paragraph 2 is blocked.
+        dup_story = deepcopy(warm)
+        dup_story['paragraphs'][0]['text'] = (
+            'ich bin Eli und habe bei Sedge Workshop bereits genau an dieser Schnittstelle gearbeitet. '
+            'Bei XPOSE360 möchte ich digitale Kundenprojekte begleiten.'
         )
-        prof_letter = pipeline._letter_draft(profession_intro, inp, base)
-        self.assertNotIn('letter_formal_self_intro', {
-            i.code for i in pipeline._letter_prose_issues(prof_letter, base, base, 'Infodas', profile=inp.profile)
-        })
-
-        # First-name / "mein Name ist" self-intro in letter body IS flagged as an advisory finding (non-blocking).
-        for opener in (
-            'ich bin Eli, komme ursprünglich aus Mexiko und lebe in Heidelberg. ',
-            'mein Name ist Eli und ich bewerbe mich bei Ihnen. ',
-        ):
-            bad_letter_intro = deepcopy(good)
-            bad_letter_intro['paragraphs'][0]['text'] = opener + good['paragraphs'][0]['text']
-            flagged_letter = pipeline._letter_draft(bad_letter_intro, inp, base)
-            issues = pipeline._letter_prose_issues(flagged_letter, base, base, 'Infodas', profile=inp.profile)
-            self.assertIn('letter_formal_self_intro', {i.code for i in issues})
+        with self.assertRaises(pipeline._InvalidResponse) as dup_ctx:
+            pipeline._letter_draft(dup_story, inp, base)
+        self.assertIn('letter_motivation_repeats_example', dup_ctx.exception.codes)
 
     def test_email_body_flags_merged_logistics_and_letter_p1_duplication_while_allowing_closing_invitation(self):
         inp = replace(inputs(), language='de', job={
@@ -3966,8 +3965,8 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
 
         base_reply = letter_reply()
         base_reply['paragraphs'][0]['text'] = (
-            'digitale Kampagnen klar zu strukturieren und Kundenanforderungen sauber an Fachteams '
-            'weiterzugeben entspricht genau meiner bisherigen Projektarbeit bei Sedge Workshop.'
+            'ich bin Eli und arbeite gern mit Menschen an digitalen Projekten, die im Alltag wirklich helfen. '
+            'Bei OnlineDialog gefällt mir die enge Abstimmung zwischen Kundenanfragen und Ihren Fachteams.'
         )
         # Company name anchor alone passes without generic words like "Stelle"/"Rolle",
         # and the standard German closing "stehe ich Ihnen für ein Gespräch zur Verfügung" is NOT flagged as logistics.
@@ -3998,8 +3997,8 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         # Duplicating Letter P1 surfaces as an advisory document-level finding.
         duplicated = deepcopy(base_reply)
         duplicated['email_body']['paragraphs'][0] = (
-            'digitale Kampagnen klar zu strukturieren und Kundenanforderungen sauber an Fachteams weiterzugeben '
-            'möchte ich bei OnlineDialog einbringen.'
+            'ich bin Eli und arbeite gern mit Menschen an digitalen Projekten, die im Alltag wirklich helfen. '
+            'Bei OnlineDialog möchte ich diese Arbeit einbringen.'
         )
         dup_letter = pipeline._letter_draft(duplicated, inp, base)
         dup_issues = pipeline._letter_email_issues(dup_letter, base, inp.job['title'], 'OnlineDialog GmbH')
@@ -4059,11 +4058,10 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         for n in range(35):
             evidence[f'evidence:{n + 10}'] = f'Unrelated note {n} mentioning 5 seminars.'
         reply = letter_reply()
-        reply['paragraphs'][0]['sources'] = ['cv:work-1:b1', 'job']
+        reply['paragraphs'][0]['sources'] = ['job']
         reply['paragraphs'][0]['text'] = (
-            'für Ihre IT-Projekte bringe ich strukturierte Projektkoordination aus der Arbeit mit '
-            'Bibliotheksfachkräften bei Sedge Workshop mit. '
-            'Mir liegt daran, Anforderungen früh zu klären und Abläufe verlässlich abzustimmen.'
+            'ich bin Eli und arbeite gern mit Menschen zusammen, um komplexe Aufgaben klar zu strukturieren. '
+            'Bei Infodas spricht mich die Arbeit an verlässlichen IT-Projekten besonders an.'
         )
         reply['email_body'] = {
             'paragraphs': [

@@ -44,11 +44,12 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.39'
+PIPELINE_VERSION = 'application-documents-v2.40'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 _MIN_LETTER_BODY_WORDS = 130
 _MAX_LETTER_BODY_WORDS = 450
+_MAX_LETTER_MOTIVATION_WORDS = 95
 DocumentKind = Literal['cv', 'letter']
 Document = CvDocument | LetterDocument
 Generate = Callable[[str, dict], dict]
@@ -76,6 +77,8 @@ _BLOCKING_PROSE_CODES = frozenset({
     'letter_contraction',
     'letter_forbidden_punctuation',
     'letter_repeated_location',
+    'letter_motivation_too_long',
+    'letter_motivation_repeats_example',
     *_EMAIL_BLOCKING_CODES,
 })
 
@@ -134,10 +137,6 @@ _EMAIL_LOGISTICS_RE = re.compile(
     r'|\b(?:kann|könnte)\b[^\n!?]{0,45}\b(?:ab|am|zum|sofort|\d{1,2}\.\s*(?:jan|feb|mär|apr|mai|jun|jul|aug|sep|okt|nov|dez|\d{1,2}\.))[^\n!?]{0,30}\b(?:beginnen|starten)\b'
     r'|\b(?:ab|am|zum|sofort)\b[^\n!?]{0,35}\bstehe\b[^\n!?]{0,35}\bzur\s+verfügung\b'
     r'|\bstehe\b[^\n!?]{0,35}\b(?:ab|am|zum|sofort)\b[^\n!?]{0,35}\bzur\s+verfügung\b',
-    re.I,
-)
-_LETTER_EXPLICIT_NAME_INTRO_RE = re.compile(
-    r'^\s*(?:mein\s+name\s+ist|my\s+name\s+is)\s+[A-ZÄÖÜ][a-zäöüß]+',
     re.I,
 )
 _LETTER_DE_JARGON_RE = re.compile(
@@ -1715,6 +1714,25 @@ def _soften_caps(text: str, styled: dict[str, str]) -> str:
     return pattern.sub(lambda m: styled[m.group(1)], text)
 
 
+def _de_team_salutation(company: str) -> str:
+    raw = ' '.join(str(company or '').split())
+    if not raw:
+        return 'Liebes Team,'
+    styled = _styled_caps_words([raw])
+    cleaned = _soften_caps(raw, styled)
+    short = editorial.LEGAL_SUFFIX.sub('', cleaned).rstrip(' ,.-–—:')
+    # Guard against noisy scraped titles or long multi-clause legal names.
+    if (not short or len(short) > 45 or len(short.split()) > 4
+            or any(sep in short for sep in ('—', '|', ':', ';'))
+            or re.search(r'\b(?:karriere|stellenangebote|vacancies|jobs)\b', short, re.I)):
+        return 'Liebes Team,'
+    if re.search(r'\bteam$', short, re.I):
+        return f'Liebes {short},'
+    if ' ' not in short:
+        return f'Liebes {short.rstrip("-")}-Team,'
+    return f'Liebes Team von {short},'
+
+
 def _salutation(inp: PreparationInput, company: str, proposed_name: str) -> str:
     name = ' '.join(proposed_name.split())
     description = str(inp.job.get('description') or '')
@@ -1742,9 +1760,9 @@ def _salutation(inp: PreparationInput, company: str, proposed_name: str) -> str:
                 cut = len(words) - 1
                 while cut > 1 and words[cut - 1].islower():  # keep particles: "von Berg"
                     cut -= 1
-                honorific = 'Sehr geehrte Frau' if female else 'Sehr geehrter Herr'
+                honorific = 'Liebe Frau' if female else 'Lieber Herr'
                 return f'{honorific} {" ".join(filter(None, (titles, *words[cut:])))},'
-        return 'Sehr geehrte Damen und Herren,'
+        return _de_team_salutation(company)
     if (name and len(name) <= 200 and re.fullmatch(rf'{_NAME_WORD}(?: {_NAME_WORD})*', name)
             and name.split()[0].casefold() not in {'mr', 'ms', 'mrs', 'miss', 'mx', 'dr', 'prof', 'frau', 'herr'}
             and re.search(rf'(?<!\w){re.escape(name)}(?!\w)', description)):
@@ -1757,37 +1775,6 @@ def _quoted(text: str, tokens: tuple[str, ...]) -> str:
     pattern = r'[\W_]+'.join(re.escape(token) for token in tokens)
     match = re.search(pattern, text, flags=re.IGNORECASE)
     return match[0] if match else ' '.join(tokens)
-
-
-def _applicant_first_names(base: CvDocument, profile: dict | None = None) -> tuple[str, ...]:
-    names: list[str] = []
-    header_parts = [part for part in re.findall(r'[A-Za-zÄÖÜäöüß]{2,}', _sender_name(base.header.name))]
-    if header_parts:
-        names.append(header_parts[0])
-    if isinstance(profile, dict):
-        details = profile.get('application_details')
-        if isinstance(details, dict):
-            first = str(details.get('first_name') or '').strip()
-            if first:
-                names.extend(re.findall(r'[A-Za-zÄÖÜäöüß]{2,}', first))
-        personal = profile.get('application_personalization')
-        story = str(personal.get('personal_story') or '') if isinstance(personal, dict) else ''
-        for match in re.finditer(
-            r'\b(?:ich\s+bin|i\s+am|i\'m|vorname(?:/rufname)?\s*:|rufname\s*:|first\s+name(?:/nickname)?\s*:|nickname\s*:)\s*([A-ZÄÖÜ][a-zäöüß]{1,24})\b',
-            story,
-            re.I,
-        ):
-            names.append(match.group(1))
-    return tuple(dict.fromkeys(names))
-
-
-def _has_letter_self_intro(text: str, first_names: tuple[str, ...]) -> bool:
-    if _LETTER_EXPLICIT_NAME_INTRO_RE.match(text):
-        return True
-    if not first_names:
-        return False
-    escaped = '|'.join(re.escape(name) for name in first_names)
-    return bool(re.match(rf'^\s*(?:ich\s+bin|i\s+am)\s+(?:{escaped})(?![A-Za-zÄÖÜäöüß])', text, re.I))
 
 
 def _letter_prose_issues(
@@ -2019,16 +2006,45 @@ def _letter_prose_issues(
                             f'The readiness paragraph repeats “{sender_city}” from Paragraph 1.',
                             unit_id=unit.id,
                         ))
-    if first_body is not None:
-        first_names = _applicant_first_names(base, profile)
-        if _has_letter_self_intro(first_body.text, first_names):
+    if first_body is not None and first_body.role == 'motivation':
+        p1_words = len(first_body.text.split())
+        p1_sentences = editorial.sentences(first_body.text)
+        if p1_words > _MAX_LETTER_MOTIVATION_WORDS or len(p1_sentences) > 4:
             issues.append(_ProseIssue(
-                'letter_formal_self_intro',
-                'Do not open the cover letter body with a first-name self-introduction ("ich bin <Name>" / "mein Name ist ..." / "I am <Name>"); the signature already states the name. Open directly on the concrete role or matching experience instead.',
+                'letter_motivation_too_long',
+                f'Paragraph 1 (motivation) has {p1_words} words ({len(p1_sentences)} sentences); keep the opening short and warm (2 to 3 sentences, around 40 to 70 words, at most {_MAX_LETTER_MOTIVATION_WORDS} words) and save concrete past employer/project stories strictly for `examples`.',
                 'review_style',
-                'Cover letter opens with a casual first-name self-introduction.',
+                'Paragraph 1 is too long; keep the opening concise and put project stories in the example paragraphs.',
                 unit_id=first_body.id,
             ))
+        # Catch Paragraph 1 narrating the same former employer already developed in an example paragraph.
+        former_companies = {
+            editorial.employer_key(entry.locked.company, ''): entry.locked.company
+            for src_cv in (base, cv) for section in src_cv.sections for entry in section.entries
+            if entry.kind == 'work' and entry.locked and entry.locked.company
+        }
+        p1_lower = first_body.text.casefold()
+        for emp_key, emp_label in former_companies.items():
+            if not emp_key or len(emp_key) < 4:
+                continue
+            emp_pat = re.compile(r'(?<!\w)' + r'[\W_]+'.join(map(re.escape, emp_key.split())) + r'(?!\w)', re.I)
+            if not emp_pat.search(p1_lower):
+                continue
+            for ex_unit in letter.paragraphs:
+                if ex_unit.id == first_body.id or ex_unit.hidden or ex_unit.role == 'close':
+                    continue
+                if emp_pat.search(ex_unit.text):
+                    issues.append(_ProseIssue(
+                        'letter_motivation_repeats_example',
+                        f'Paragraph 1 already tells the {emp_label} story that is developed in a later example paragraph; keep Paragraph 1 to a short warm personal intro plus the link to the target company, and save {emp_label} strictly for `examples`.',
+                        'review_style',
+                        f'Paragraph 1 repeats the {emp_label} experience already covered in an example paragraph.',
+                        unit_id=first_body.id,
+                    ))
+                    break
+            else:
+                continue
+            break
     if letter.language == 'de' and first_body is not None:
         if editorial.has_de_salutation_case_error(letter.salutation.text, first_body.text):
             issues.append(_ProseIssue(
