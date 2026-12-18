@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { invalidateCache } from './apiCache'
 import { saveStage } from './StageSelect'
 import type { Application, ApplicationStatus } from './applications'
@@ -37,7 +38,7 @@ async function readTask(response: Response): Promise<Task | null> {
  */
 const NOT_YET_APPLIED: ReadonlySet<ApplicationStatus> = new Set(['new', 'open', 'in_gots_hand'])
 
-export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, status, onApplied }: {
+export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, status, onApplied, compact = false, leadingActions }: {
   profileId: number
   jobId: number
   documents: DocumentStatus | undefined
@@ -45,8 +46,12 @@ export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, s
   /** The application's stage; "Mark as applied" shows while it is not applied yet. */
   status?: ApplicationStatus
   onApplied?: (application: Application) => void
+  /** Compact unified footer bar for Journey expanded rows: "PDFs & copy" sits last so its tray opens directly underneath. */
+  compact?: boolean
+  leadingActions?: ReactNode
 }) {
   const [marking, setMarking] = useState(false)
+  const [drawerOpen, setDrawerOpen] = useState(false)
   const [task, setTask] = useState<Task | null>(null)
   const [polling, setPolling] = useState(documents?.state === 'generating')
   const [starting, setStarting] = useState(false)
@@ -156,6 +161,63 @@ export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, s
   const versions = documents?.versions ?? {}
   const pdfs = (['cv', 'letter'] as const).filter(kind => versions[kind])
   const canMarkApplied = status !== undefined && NOT_YET_APPLIED.has(status) && pdfs.length > 0 && !running
+  const hasCopy = !running && Boolean(versions.letter)
+
+  if (compact) {
+    const compactActionLabel = action === 'Generate' ? 'Generate docs'
+      : action === 'Update' ? 'Update docs'
+        : action === 'Retry' ? 'Retry docs'
+          : action === 'Complete' ? 'Complete docs'
+            : action
+    return <div className="documents-panel is-compact" aria-live="polite">
+      {shownState === 'outdated' && !running && <p className="documents-panel-note">Documents are outdated — profile or posting changed.</p>}
+      {failedTask && <p className="documents-panel-note is-error">{taskErrorMessage(failedTask) || failedTask.error || 'Generation failed.'}</p>}
+      {!failedTask && !running && state === 'failed' && documents?.error && <p className="documents-panel-note is-error">{documents.error}</p>}
+      {error && <p className="documents-panel-note is-error" role="alert">{error}</p>}
+
+      <nav className="journey2-action-bar" aria-label="Job actions">
+        {leadingActions}
+        {running ? (
+          <span className="journey2-status-pill">
+            <span className="documents-spinner" aria-hidden="true" />
+            {task ? taskLabel(task) : 'Generating…'}
+          </span>
+        ) : pdfs.length > 0 ? (
+          <button type="button" className={`journey2-button${drawerOpen ? ' is-open' : ''}`}
+            aria-expanded={drawerOpen} onClick={() => setDrawerOpen(open => !open)}>
+            {hasCopy ? 'PDFs & copy' : 'PDFs'} {drawerOpen ? '▴' : '▾'}
+          </button>
+        ) : compactActionLabel ? (
+          <button type="button" className="journey2-button" disabled={starting} onClick={() => void generate()}>
+            {starting ? 'Starting…' : compactActionLabel}
+          </button>
+        ) : null}
+      </nav>
+
+      {!running && pdfs.length > 0 && drawerOpen && (
+        <div className="documents-tray">
+          <div className="documents-tray-group">
+            <h4 className="documents-tray-heading">PDFs</h4>
+            <div className="documents-tray-row">
+              {pdfs.map(kind => <button type="button" key={kind} className="documents-panel-btn" disabled={pdfBusy === kind}
+                onClick={() => void openPdf(kind, versions[kind]!)}>
+                {pdfBusy === kind ? 'Rendering…' : `${kind === 'cv' ? 'CV' : 'Cover letter'} PDF ↗`}
+              </button>)}
+              {action && <button type="button" className="documents-panel-action" disabled={starting} onClick={() => void generate()}>
+                {starting ? 'Starting…' : action}
+              </button>}
+            </div>
+          </div>
+          {hasCopy && (
+            <div className="documents-tray-group">
+              <h4 className="documents-tray-heading">Copy</h4>
+              <CopyDetails profileId={profileId} jobId={jobId} letterVersion={versions.letter!} showLabel={false} />
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  }
 
   return <div className="documents-panel" aria-live="polite">
     <p className={`documents-panel-status tone-${documentCopy[shownState].tone}`}>
@@ -170,19 +232,19 @@ export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, s
     {failedTask && <p className="documents-panel-note is-error">{taskErrorMessage(failedTask) || failedTask.error || 'Generation failed.'}</p>}
     {!failedTask && !running && state === 'failed' && documents?.error && <p className="documents-panel-note is-error">{documents.error}</p>}
     {error && <p className="documents-panel-note is-error" role="alert">{error}</p>}
-    <p className="documents-panel-links">
-      {pdfs.map(kind => <button type="button" key={kind} className="documents-panel-pdf" disabled={pdfBusy === kind}
+    <div className="documents-panel-links">
+      {pdfs.map(kind => <button type="button" key={kind} className="documents-panel-btn" disabled={pdfBusy === kind}
         onClick={() => void openPdf(kind, versions[kind]!)}>
         {pdfBusy === kind ? `Rendering ${KIND_LABELS[kind]}…` : `${KIND_LABELS[kind]} PDF ↗`}
       </button>)}
-      <a href={applicationStartLink(jobId, profileId)}>Edit</a>
-    </p>
+      <a className="documents-panel-btn" href={applicationStartLink(jobId, profileId)}>Edit documents</a>
+    </div>
     {!running && versions.letter && <CopyDetails profileId={profileId} jobId={jobId} letterVersion={versions.letter} />}
-    {canMarkApplied && <p>
+    {canMarkApplied && <div className="documents-panel-footer">
       <button type="button" className="documents-panel-applied" disabled={marking} onClick={() => void markApplied()}>
         {marking ? 'Saving…' : 'Mark as applied'}
       </button>
-    </p>}
+    </div>}
   </div>
 }
 
@@ -193,7 +255,12 @@ const COPY_LABELS: Record<CopyField, string> = {
 }
 
 /** One-click copies of what an employer's form or mail needs, from the latest documents. */
-function CopyDetails({ profileId, jobId, letterVersion }: { profileId: number; jobId: number; letterVersion: number }) {
+function CopyDetails({ profileId, jobId, letterVersion, showLabel = true }: {
+  profileId: number
+  jobId: number
+  letterVersion: number
+  showLabel?: boolean
+}) {
   const [details, setDetails] = useState<ApplyDetails | null>(null)
   const [copied, setCopied] = useState<CopyField | null>(null)
   const [failed, setFailed] = useState('')
@@ -229,8 +296,8 @@ function CopyDetails({ profileId, jobId, letterVersion }: { profileId: number; j
 
   if (failed && !details) return <p className="documents-panel-note">{failed}</p>
   const fields = (Object.keys(COPY_LABELS) as CopyField[]).filter(field => !details || details[field])
-  return <div className="documents-copy">
-    <span className="documents-copy-label">Copy</span>
+  return <div className={`documents-copy${showLabel ? '' : ' is-bare'}`}>
+    {showLabel && <span className="documents-copy-label">Copy</span>}
     {fields.map(field => <button type="button" key={field} disabled={!details}
       className={copied === field ? 'is-copied' : ''} title={field === 'contact_email' ? details?.contact_email ?? undefined : undefined}
       onClick={() => void copy(field)}>{copied === field ? 'Copied ✓' : COPY_LABELS[field]}</button>)}

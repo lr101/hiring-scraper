@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import SiteHeader from './SiteHeader'
 import JobPage, { type Job } from './JobPage'
 import JourneyEmails from './JourneyEmails'
-import StageSelect, { StageNote, saveStage } from './StageSelect'
+import StageSelect, { saveStage } from './StageSelect'
 import DocumentsPanel from './DocumentsPanel'
 import { JobDescription } from './JobDescription'
 import { getJson, invalidateCache, prefetch, useCached, writeCache } from './apiCache'
@@ -10,7 +10,7 @@ import { JOURNEY_SEARCH_MAX_LENGTH as SEARCH_MAX_LENGTH, normalizeJourneySearch 
 import type { Application } from './applications'
 import {
   autoApplyLabel, bucketCount, bucketHelp, documentCopy, documentLabel, jobDetailUrl, journeyBuckets, journeyListUrl,
-  readBucket, relativeDate, rowIsBusy, rowUpdatedAt, stageLabel,
+  readBucket, relativeDate, rowIsBusy, rowUpdatedAt, stageLabel, stageReasonText,
 } from './journeyModel'
 import type { BucketKey, JourneyEmail, JourneyPage, JourneyRow } from './journeyModel'
 import type { Profile } from './profile'
@@ -550,43 +550,72 @@ function JourneyListRow({ row, change, selected, expanded, showProfile, onToggle
   </li>
 }
 
-function RowDetail({ row, onApplied }: { row: JourneyRow; onApplied: (application: Application) => void }) {
+const AUTO_STAGE_REASONS = new Set(['posting_closed', 'email', 'auto_apply', 'import'])
+
+function RowDetail({ row, onApplied }: {
+  row: JourneyRow
+  onApplied: (application: Application) => void
+}) {
   const url = jobDetailUrl(API, row.id, row.profile_id)
   const detail = useCached(url, () => getJson<Job & { emails?: JourneyEmail[] }>(url), { maxAgeMs: 30_000 })
   const [fullDescription, setFullDescription] = useState(false)
   const job = detail.data
+  const docs = job?.documents ?? row.documents
   const emails = job?.emails ?? (row.emails ? [row.emails.latest] : [])
-  const facts = [row.salary, row.employment_type?.replaceAll('_', ' '), row.work_arrangement?.replaceAll('_', ' '),
-    row.date_posted ? `Posted ${relativeDate(row.date_posted)}` : null].filter(Boolean)
-  const skills = row.profile_match?.matched_skills ?? []
+  const reason = job?.stage_reason ?? row.stage_reason
+  const autoReason = reason && AUTO_STAGE_REASONS.has(reason.by)
+    ? stageReasonText(reason, row.application.status)
+    : null
+
   return <div className="journey2-detail">
-    {facts.length > 0 && <p className="journey2-detail-facts">{facts.join(' · ')}</p>}
-    {skills.length > 0 && <p className="journey2-detail-skills"><strong>Matches</strong> {skills.join(' · ')}</p>}
-    <div className={`journey2-description${fullDescription ? ' is-full' : ''}`}>
-      {job?.description ? <JobDescription blocks={job.description_blocks} text={job.description} />
-        : <p className="journey2-detail-facts">{detail.loading ? 'Loading description…' : 'No description stored for this posting.'}</p>}
+    <div className="journey2-detail-desc">
+      <div className={`journey2-description${fullDescription ? ' is-full' : ''}`}>
+        {job?.description
+          ? <JobDescription blocks={job.description_blocks} text={job.description} />
+          : <p className="journey2-detail-muted">{detail.loading ? 'Loading description…' : 'No description stored for this posting.'}</p>}
+      </div>
+      {job?.description && <button type="button" className="journey2-desc-toggle"
+        onClick={() => setFullDescription(value => !value)}>
+        {fullDescription ? 'Show less' : 'Read full description'}
+      </button>}
     </div>
-    {job?.description && <button type="button" className="journey2-link journey2-description-toggle"
-      onClick={() => setFullDescription(value => !value)}>{fullDescription ? 'Show less' : 'Show full description'}</button>}
-    <dl className="journey2-detail-grid">
-      <div><dt>Stage · {stageLabel(row.application.status)}</dt><dd>
-        <StageNote status={row.application.status} reason={job?.stage_reason ?? row.stage_reason} /></dd></div>
-      <div><dt>Documents</dt><dd><DocumentsPanel profileId={row.profile_id} jobId={row.id}
-        documents={job?.documents ?? row.documents} jobOpen={row.is_active && !row.expired}
-        status={row.application.status} onApplied={onApplied} /></dd></div>
-      <div><dt>This employer</dt><dd>{row.employer_history
-        ? <>Applied {relativeDate(row.employer_history.last_applied_at)} for{' '}
+
+    {(autoReason || row.employer_history) && (
+      <div className="journey2-detail-meta">
+        {autoReason && <p className="journey2-detail-line">
+          {autoReason}{reason?.at ? ` · ${relativeDate(reason.at)}` : ''}
+        </p>}
+        {row.employer_history && <p className="journey2-detail-line">
+          <strong>Applied here</strong> {relativeDate(row.employer_history.last_applied_at)} for{' '}
           <a href={`/jobs/${row.employer_history.job_id}?profile_id=${row.profile_id}&from=applications`}>{row.employer_history.title}</a>
-          {row.employer_history.applied_count > 1 && ` (${row.employer_history.applied_count} applications)`}</>
-        : 'No earlier application'}</dd></div>
-    </dl>
-    <h3 className="journey2-detail-heading">Emails</h3>
-    <JourneyEmails emails={emails} loading={detail.loading} />
-    <nav className="journey2-detail-actions" aria-label="Job actions">
-      <a className="journey2-button is-primary" href={applicationStartLink(row.id, row.profile_id)}>Apply in Radius</a>
-      <a className="journey2-button" href={jobHref(row)}>Open job</a>
-      {row.url && <a className="journey2-button" href={row.url} target="_blank" rel="noreferrer">Original post ↗</a>}
-    </nav>
+          {row.employer_history.applied_count > 1 && ` (${row.employer_history.applied_count}×)`}
+        </p>}
+      </div>
+    )}
+
+    {emails.length > 0 && (
+      <div className="journey2-detail-emails">
+        <h3 className="journey2-detail-heading">Emails ({emails.length})</h3>
+        <JourneyEmails emails={emails} loading={detail.loading} />
+      </div>
+    )}
+
+    <div className="journey2-detail-footer">
+      <DocumentsPanel
+        compact
+        profileId={row.profile_id}
+        jobId={row.id}
+        documents={docs}
+        jobOpen={row.is_active && !row.expired}
+        status={row.application.status}
+        onApplied={onApplied}
+        leadingActions={<>
+          <a className="journey2-button is-primary" href={applicationStartLink(row.id, row.profile_id)}>Apply in Radius</a>
+          {row.url && <a className="journey2-button" href={row.url} target="_blank" rel="noreferrer">Original post ↗</a>}
+          <a className="journey2-button" href={jobHref(row)}>Open job</a>
+        </>}
+      />
+    </div>
   </div>
 }
 

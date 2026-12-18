@@ -6,7 +6,7 @@ import type { ThemePreference } from './theme'
 import ChatGPTConnection from './ChatGPTConnection'
 import type { ProviderId } from './ChatGPTConnection'
 import { SkeletonBlock, SkeletonLine } from './Skeleton'
-import { navigateTo } from './router'
+import { AutoApplySettingsSection } from './autoApply/AutoApplyConfigPanel'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
@@ -18,6 +18,7 @@ const themeOptions: { value: ThemePreference; label: string }[] = [
 
 const sections = [
   { id: 'ai', label: 'AI & Models' },
+  { id: 'auto-apply', label: 'Auto-apply' },
   { id: 'sources', label: 'Discovery sources' },
   { id: 'appearance', label: 'Appearance' },
 ]
@@ -341,12 +342,6 @@ export default function SettingsPage() {
   const [connectionRevision, setConnectionRevision] = useState(0)
 
   useEffect(() => {
-    if (window.location.hash === '#auto-apply') {
-      navigateTo('/auto-apply', { replace: true })
-    }
-  }, [])
-
-  useEffect(() => {
     const controller = new AbortController()
     fetch(`${API}/api/v1/application-preparation`, { cache: 'no-store', signal: controller.signal })
       .then(response => { if (!response.ok) throw new Error(); return response.json() })
@@ -402,7 +397,7 @@ export default function SettingsPage() {
       <header className="settings-head">
         <span className="atelier-eyebrow">Configuration</span>
         <h1>Settings</h1>
-        <p>Only real preferences — Profile, Explore, Auto-apply, and live matching status live in the top bar.</p>
+        <p>Configure AI models, auto-apply rules, discovery sources, and appearance.</p>
       </header>
 
       <nav className="settings-nav" aria-label="Settings sections">
@@ -438,6 +433,8 @@ export default function SettingsPage() {
           <ApplicationModel provider={activeProvider} onSaved={() => setModelRevision(value => value + 1)} />
         </Row>
       </section>
+
+      <AutoApplySettingsSection />
 
       <section className="settings-section" id="sources" aria-labelledby="sources-heading">
         <h2 id="sources-heading">Discovery sources</h2>
