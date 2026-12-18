@@ -923,5 +923,111 @@ class HistoricalUpgradeTests(unittest.TestCase):
             with engine.connect() as connection:
                 self.assertTrue(inspect(connection).has_table('profile_attachments'))
 
+    def test_0063_query_performance_indexes_reclaims_search_cache_and_recovers_invalid_index(self):
+        expected_indexes = {
+            'application_momentum_events': {'ix_application_momentum_events_profile_type_date'},
+            'job_analysis_queue': {'ix_job_analysis_queue_similarity_job'},
+            'job_search_results': {'ix_job_search_results_snapshot_discovered'},
+            'application_documents': {'ix_application_documents_stale'},
+            'auto_applications': {'ix_auto_applications_profile_job_active'},
+            'application_emails': {'ix_application_emails_job_received'},
+        }
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0062_application_motivations')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+
+            def table_indexes(table_name):
+                with engine.connect() as connection:
+                    return dict(connection.execute(text(
+                        "SELECT c.relname, i.indisvalid "
+                        "FROM pg_index i "
+                        "JOIN pg_class c ON c.oid = i.indexrelid "
+                        "JOIN pg_class t ON t.oid = i.indrelid "
+                        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                        "WHERE n.nspname = current_schema() AND t.relname = :table"
+                    ), {'table': table_name}).all())
+
+            with engine.begin() as connection:
+                company = connection.scalar(text(
+                    "INSERT INTO companies (source, source_id, name, career_status, discovery_attempt_count) "
+                    "VALUES ('test', 'm63', 'Mig63 Co', 'not_checked', 0) RETURNING id"
+                ))
+                feed = connection.scalar(text(
+                    "INSERT INTO job_feeds (company_id, provider, feed_url, status, enabled, attempt_count) "
+                    "VALUES (:company, 'rss', 'https://mig63.test/feed', 'parsed', true, 0) RETURNING id"
+                ), {'company': company})
+                job_ids = list(connection.scalars(text(
+                    "INSERT INTO jobs (feed_id, external_id, title, url, is_remote, raw_metadata, enrichment, "
+                    "first_seen_at, last_seen_at, is_active, missing_complete_scans) "
+                    "SELECT :feed, 'j-' || n, 'Engineer ' || n, 'https://mig63.test/' || n, "
+                    "false, '{}', '{}', now(), now(), true, 0 FROM generate_series(1, 2) AS n RETURNING id"
+                ), {'feed': feed}))
+                connection.execute(text(
+                    "INSERT INTO job_search_snapshots (key, generation, criteria_hash, payload, created_at) "
+                    "VALUES ('stale-snap', 1, 'h1', '{}', now())"
+                ))
+                for job_id in job_ids:
+                    connection.execute(text(
+                        "INSERT INTO job_search_results "
+                        "(snapshot_key, job_id, scope, scope_uncertain, posted_rank, discovered_rank, "
+                        "title_sort, company_sort, remote_sort) "
+                        "VALUES ('stale-snap', :job_id, '{}', false, 1.0, 1.0, 'engineer', 'mig63', false)"
+                    ), {'job_id': job_id})
+
+            # Simulate an interrupted prior 0063 run leaving an invalid index on job_search_results.
+            with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as connection:
+                with self.assertRaises(IntegrityError):
+                    connection.execute(text(
+                        'CREATE UNIQUE INDEX CONCURRENTLY ix_job_search_results_snapshot_discovered '
+                        'ON job_search_results (snapshot_key)'
+                    ))
+            self.assertIs(
+                table_indexes('job_search_results').get('ix_job_search_results_snapshot_discovered'),
+                False,
+            )
+
+            command.upgrade(self.config, '0063_query_performance_indexes')
+            for table_name, names in expected_indexes.items():
+                indexes = table_indexes(table_name)
+                for name in names:
+                    self.assertTrue(indexes.get(name), f'{table_name}.{name} missing or invalid')
+            with engine.connect() as connection:
+                self.assertEqual(connection.scalar(text('SELECT count(*) FROM job_search_results')), 0)
+                self.assertEqual(connection.scalar(text('SELECT count(*) FROM job_search_snapshots')), 0)
+                self.assertEqual(connection.scalar(text('SELECT count(*) FROM jobs')), 2)
+
+            # Nearby case: re-running 0063 when ix_job_search_results_snapshot_discovered is already valid
+            # preserves live search snapshots while repairing missing later indexes.
+            with engine.begin() as connection:
+                connection.execute(text(
+                    "INSERT INTO job_search_snapshots (key, generation, criteria_hash, payload, created_at) "
+                    "VALUES ('live-snap', 2, 'h2', '{}', now())"
+                ))
+                connection.execute(text(
+                    "INSERT INTO job_search_results "
+                    "(snapshot_key, job_id, scope, scope_uncertain, posted_rank, discovered_rank, "
+                    "title_sort, company_sort, remote_sort) "
+                    "VALUES ('live-snap', :job_id, '{}', false, 1.0, 1.0, 'engineer', 'mig63', false)"
+                ), {'job_id': job_ids[0]})
+                connection.execute(text('DROP INDEX ix_application_emails_job_received'))
+                connection.execute(text("UPDATE alembic_version SET version_num = '0062_application_motivations'"))
+
+            command.upgrade(self.config, '0063_query_performance_indexes')
+            self.assertTrue(table_indexes('application_emails').get('ix_application_emails_job_received'))
+            with engine.connect() as connection:
+                self.assertEqual(connection.scalar(text('SELECT count(*) FROM job_search_results')), 1)
+                self.assertEqual(connection.scalar(text('SELECT count(*) FROM job_search_snapshots')), 1)
+
+            command.downgrade(self.config, '0062_application_motivations')
+            for table_name, names in expected_indexes.items():
+                self.assertTrue(names.isdisjoint(table_indexes(table_name)), table_name)
+
+            command.upgrade(self.config, '0063_query_performance_indexes')
+            for table_name, names in expected_indexes.items():
+                indexes = table_indexes(table_name)
+                for name in names:
+                    self.assertTrue(indexes.get(name), f'{table_name}.{name} missing or invalid')
+
 if __name__ == '__main__':
     unittest.main()

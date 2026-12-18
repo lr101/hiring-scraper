@@ -873,6 +873,47 @@ class CleanupTests(unittest.TestCase):
         with self.factory() as session:
             self.assertIsNone(session.get(JobSearchSnapshot, key))
 
+    def test_snapshot_results_drain_across_bounded_transaction_chunks(self):
+        key = 'chunked-expired-snapshot'
+        with self.factory.begin() as session:
+            session.add(JobSearchSnapshot(
+                key=key, generation=1, payload={'criteria': {'kind': 'country'}}, criteria_hash='old',
+                created_at=self.now - timedelta(days=2),
+            ))
+            session.flush()
+            for index in range(7):
+                job_id = self._make_job(session, f'chunked-row-{index}', is_active=True).id
+                session.add(JobSearchResult(
+                    snapshot_key=key, job_id=job_id, scope={}, scope_uncertain=False,
+                    posted_rank=0, discovered_rank=0, title_sort='', company_sort='', remote_sort=False,
+                ))
+
+        with patch.object(cleanup, '_SNAPSHOT_RESULT_TX_CHUNK_SIZE', 2), patch.dict(
+            os.environ, {'CLEANUP_BATCH_SIZE': '1', 'CLEANUP_SNAPSHOT_RESULT_BATCH_SIZE': '5'},
+        ):
+            first = cleanup.cleanup_once(now=self.now)
+            self.assertEqual(first['job_search_snapshots'], 0)
+            self.assertEqual(first['job_search_results'], 5)
+            self.assertTrue(cleanup.is_busy(first))
+
+            # Nearby case: stopping mid-drain leaves remaining rows for the next tick without losing progress.
+            def stop_after_first_chunk():
+                with self.factory() as check_session:
+                    return check_session.scalar(select(func.count()).select_from(JobSearchResult)) <= 1
+
+            with patch.object(cleanup, '_SNAPSHOT_RESULT_TX_CHUNK_SIZE', 1):
+                stopped = cleanup.cleanup_once(now=self.now, should_stop=stop_after_first_chunk)
+                self.assertEqual(stopped['job_search_results'], 1)
+                self.assertEqual(stopped['job_search_snapshots'], 0)
+
+            last = cleanup.cleanup_once(now=self.now)
+            self.assertEqual((last['job_search_snapshots'], last['job_search_results']), (1, 1))
+            self.assertFalse(cleanup.is_busy(last))
+
+        with self.factory() as session:
+            self.assertIsNone(session.get(JobSearchSnapshot, key))
+            self.assertEqual(session.scalar(select(func.count()).select_from(JobSearchResult)), 0)
+
     def test_protected_prefix_does_not_starve_later_closed_jobs(self):
         with self.factory.begin() as session:
             protected = self._make_job(session, 'protected-oldest', closed_days_ago=50).id
