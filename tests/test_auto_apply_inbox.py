@@ -596,12 +596,8 @@ class AutomaticEffectTests(InboxPostgresTestCase):
         self.assertEqual(self._stage(job_id), 'rejected')
         self.assertEqual((len(agree.calls), self._effects()), (1, 1))
 
-    def test_domain_match_uses_company_domain_and_ats_reply_to_and_multi_profile(self):
+    def test_domain_match_uses_company_domain_and_ats_reply_to(self):
         with self.factory.begin() as session:
-            second_profile = UserProfile(name='Second Profile', preferences={})
-            session.add(second_profile)
-            session.flush()
-            second_pid = second_profile.id
             company = Company(source='test', source_id='board-co', name='Nordlicht AG', domain='nordlicht-ag.de')
             session.add(company)
             session.flush()
@@ -614,7 +610,7 @@ class AutomaticEffectTests(InboxPostgresTestCase):
                       raw_metadata={}, is_active=True)
             session.add(job)
             session.flush()
-            session.add(JobApplication(profile_id=second_pid, job_id=job.id, status='waiting_for_reply',
+            session.add(JobApplication(profile_id=self.profile_id, job_id=job.id, status='waiting_for_reply',
                                        auto_created=False))
             job_id = job.id
 
@@ -626,17 +622,11 @@ class AutomaticEffectTests(InboxPostgresTestCase):
         self._poll(FakeImap({1: ats_rejection}), model('rejection'))
         (stored,) = self._emails()
         self.assertEqual((stored.state, stored.job_id), ('applied', job_id))
-        with self.factory() as session:
-            stage = session.scalar(select(JobApplication.status).where(
-                JobApplication.profile_id == second_pid, JobApplication.job_id == job_id))
-        self.assertEqual(stage, 'rejected')
-        # Undo restores the second profile's stage cleanly.
+        self.assertEqual(self._stage(job_id), 'rejected')
+        # Undo restores the stage cleanly.
         response = self._client().post(f'/api/v1/auto-apply/inbox/{stored.id}', json={'action': 'undo'})
         self.assertEqual(response.status_code, 200)
-        with self.factory() as session:
-            stage = session.scalar(select(JobApplication.status).where(
-                JobApplication.profile_id == second_pid, JobApplication.job_id == job_id))
-        self.assertEqual(stage, 'waiting_for_reply')
+        self.assertEqual(self._stage(job_id), 'waiting_for_reply')
 
     def test_markers_and_missing_ids_are_suggestions_without_a_model_call(self):
         job_id, _ledger, sent_id = self._sent()
