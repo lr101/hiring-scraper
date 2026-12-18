@@ -2170,15 +2170,48 @@ _START_ASK_RE = re.compile(
 )
 _SALARY_MENTION_RE = re.compile(
     r'\b(?:gehalt\w*|jahresgehalt\w*|vergütung\w*|brutto\w*|salary|compensation)\b'
-    r'|\d[\d.,]*\s*(?:€|k€|eur\b|euro\b|usd\b)',
+    r'|\d[\d.,]*\s*(?:€|k€|eur\b|euro\b|usd\b)|\$\s*\d[\d.,]*',
     re.I,
 )
 _START_MENTION_RE = re.compile(
     r'\b(?:frühestens|frühestmöglich\w*|eintritt\w*|verfügbar\s+ab|kündigungsfrist\w*|'
     r'starttermin\w*|available\s+(?:from|starting|as\s+of)|earliest\s+start\w*|start\s+date|'
-    r'notice\s+period|can\s+start)\b',
+    r'notice\s+period|can\s+start)\b'
+    r'|\b(?:kann|könnte)\b[^\n!?]{0,45}\b(?:ab|am|zum|sofort|\d{1,2}\.\s*(?:jan|feb|mär|apr|mai|jun|jul|aug|sep|okt|nov|dez|\d{1,2}\.))[^\n!?]{0,30}\b(?:beginnen|starten)\b'
+    r'|\b(?:ab|am|zum|sofort)\b[^\n!?]{0,35}\bstehe\b[^\n!?]{0,35}\bzur\s+verfügung\b'
+    r'|\bstehe\b[^\n!?]{0,35}\b(?:ab|am|zum|sofort)\b[^\n!?]{0,35}\bzur\s+verfügung\b',
     re.I,
 )
+
+
+_EMAIL_ATTACHMENT_MENTION_RE = re.compile(
+    r'\b(?:lebenslauf|anschreiben|unterlagen|anhang|angehängt\w*|beigefügt\w*|anbei|'
+    r'cv|resum[eé]|cover\s+letter|attach\w*|enclos\w*)\b',
+    re.I,
+)
+_EMAIL_ATTACHMENT_DE_RE = re.compile(
+    r'\b(?:lebenslauf|anschreiben|unterlagen|anhang|angehängt\w*|beigefügt\w*|anbei)\b',
+    re.I,
+)
+
+
+def _strip_blocked_clauses(sentence: str, blocked: list[re.Pattern[str]], *, preserve_case: bool = True) -> str | None:
+    """When a sentence combines attachments with unrequested logistics, preserve the attachment clause."""
+    if not _EMAIL_ATTACHMENT_MENTION_RE.search(sentence):
+        return None
+    # Split only on clause-separating commas (comma + whitespace + letter), never numeric/date commas ($65,000 / June 1, 2027).
+    clauses = [clause.strip(' ,;:') for clause in re.split(r',\s+(?=[A-Za-zÄÖÜäöüß])', sentence) if clause.strip(' ,;:')]
+    safe = [clause for clause in clauses if not any(pattern.search(clause) for pattern in blocked)]
+    if safe and any(_EMAIL_ATTACHMENT_MENTION_RE.search(clause) for clause in safe):
+        preserved = ', '.join(safe).rstrip('.!?')
+        if preserve_case and sentence[:1].isupper() and preserved[:1].islower():
+            preserved = preserved[0].upper() + preserved[1:]
+        return f'{preserved}.'
+    if _EMAIL_ATTACHMENT_DE_RE.search(sentence):
+        return 'Meinen Lebenslauf und mein Anschreiben finden Sie im Anhang.'
+    if re.search(r'\bcover\s+letter\b', sentence, re.I):
+        return 'My CV and cover letter are attached.'
+    return 'My application documents are attached.'
 
 
 def drop_unrequested_terms(body: str, posting: str) -> str:
@@ -2188,9 +2221,15 @@ def drop_unrequested_terms(body: str, posting: str) -> str:
     if not blocked:
         return body.strip()
     paragraphs = []
-    for paragraph in re.split(r'\n\s*\n', body.strip()):
-        kept = [sentence for sentence in editorial.sentences(paragraph)
-                if not any(pattern.search(sentence) for pattern in blocked)]
+    for p_idx, paragraph in enumerate(re.split(r'\n\s*\n', body.strip())):
+        kept: list[str] = []
+        for s_idx, sentence in enumerate(editorial.sentences(paragraph)):
+            if any(pattern.search(sentence) for pattern in blocked):
+                preserved = _strip_blocked_clauses(sentence, blocked, preserve_case=not (p_idx == 0 and s_idx == 0))
+                if preserved:
+                    kept.append(preserved)
+            else:
+                kept.append(sentence)
         if kept:
             paragraphs.append(' '.join(kept))
     return '\n\n'.join(paragraphs)

@@ -20,14 +20,11 @@ Truthfulness and evidence
 
 Voice and style
 - Use VOICE (notes, custom_instructions, wording_to_avoid, style exemplars) for tone, formatting
-  rules, bullet-ordering preferences, wording to avoid, and phrasing only, never as a source of
-  facts. Follow punctuation and style constraints in VOICE (for example avoiding semicolons).
+  rules, bullet-ordering preferences, and wording to avoid — never as a source of facts, and never
+  copy sentences verbatim from style exemplars. Apply CV-specific rules (such as Nominalstil or
+  short bullet lengths) only to CVs, and letter rules only to letters.
 - Write natural, idiomatic prose native to the target language that the applicant could comfortably
-  say aloud in an interview. Avoid stock AI filler and clichés ("passionate", "dynamic team",
-  "results-driven", "delve", "leverage", "spearhead", "seamlessly", "proven track record",
-  "uniquely positioned", "eintauchen", "durch … navigieren", "treibende Kraft", "ganzheitlicher
-  Ansatz", "versiert in", "dynamisches Umfeld", "Leidenschaft für", "aktiv mitgestalten") and
-  boilerplate openers ("I am writing to apply", "Hiermit bewerbe ich mich", "mit großem Interesse").
+  say aloud in an interview. Avoid stock AI filler, abstract value slogans, and boilerplate openers.
 - In German CVs, match the base CV's actual register consistently across kept and rewritten bullets
   and the profile (concise Nominalstil when the base CV uses Nominalstil; concise verb-led clauses
   when the base CV uses verb-led bullets; never mix registers within an entry), and use suspension
@@ -38,5 +35,5 @@ Voice and style
   ("C1-Kurs", "3D-Druck", "Markt- und Nutzerbedürfnisse", "hands-on", "cross-functional",
   "e-commerce") and verified identifiers are permitted.
 - Plain Unicode text only: no Markdown, no LaTeX, no soft hyphens or invisible formatting
-  characters, no line breaks inside a unit. Return JSON matching the provided schema and nothing
-  else.
+  characters, no line breaks inside a unit (except `\n\n` between paragraphs in `u-letter-email`
+  review patches). Return JSON matching the provided schema and nothing else.

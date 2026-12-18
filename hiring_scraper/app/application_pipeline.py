@@ -44,10 +44,10 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.38'
+PIPELINE_VERSION = 'application-documents-v2.39'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
-_MIN_LETTER_BODY_WORDS = 180
+_MIN_LETTER_BODY_WORDS = 130
 _MAX_LETTER_BODY_WORDS = 450
 DocumentKind = Literal['cv', 'letter']
 Document = CvDocument | LetterDocument
@@ -61,6 +61,12 @@ _EMAIL_BLOCKING_CODES = frozenset({
     'letter_email_opening',
     'letter_email_missing_attachment',
 })
+_EMAIL_ADVISORY_CODES = frozenset({
+    'letter_email_punctuation',
+    'letter_email_merged_logistics',
+    'letter_email_duplicates_letter',
+})
+_EMAIL_ALL_CODES = _EMAIL_BLOCKING_CODES | _EMAIL_ADVISORY_CODES
 
 _BLOCKING_PROSE_CODES = frozenset({
     'cv_headline_too_long',
@@ -118,6 +124,44 @@ _EMAIL_ATTACHMENT_RE = re.compile(
     r'cv|resum[eé]|cover\s+letter|attach\w*|enclos\w*)\b',
     re.I,
 )
+_EMAIL_LOGISTICS_RE = re.compile(
+    r'\b(?:gehalt\w*|jahresgehalt\w*|vergütung\w*|brutto\w*|salary|compensation|'
+    r'frühestens|frühestmöglich\w*|eintritt\w*|verfügbar\s+ab|kündigungsfrist\w*|'
+    r'starttermin\w*|available\s+(?:from|starting|as\s+of)|earliest\s+start\w*|start\s+date|'
+    r'notice\s+period|can\s+start)\b'
+    r'|\d[\d.,]*\s*(?:€|k€|eur\b|euro\b|usd\b)|\$\s*\d[\d.,]*'
+    r'|\b\d{1,2}\s*(?:stunden|std\.?|hours?|hrs?)\s*(?:/|pro|per)\s*(?:woche|week)\b'
+    r'|\b(?:kann|könnte)\b[^\n!?]{0,45}\b(?:ab|am|zum|sofort|\d{1,2}\.\s*(?:jan|feb|mär|apr|mai|jun|jul|aug|sep|okt|nov|dez|\d{1,2}\.))[^\n!?]{0,30}\b(?:beginnen|starten)\b'
+    r'|\b(?:ab|am|zum|sofort)\b[^\n!?]{0,35}\bstehe\b[^\n!?]{0,35}\bzur\s+verfügung\b'
+    r'|\bstehe\b[^\n!?]{0,35}\b(?:ab|am|zum|sofort)\b[^\n!?]{0,35}\bzur\s+verfügung\b',
+    re.I,
+)
+_LETTER_EXPLICIT_NAME_INTRO_RE = re.compile(
+    r'^\s*(?:mein\s+name\s+ist|my\s+name\s+is)\s+[A-ZÄÖÜ][a-zäöüß]+',
+    re.I,
+)
+_LETTER_DE_JARGON_RE = re.compile(
+    r'\b(?:product\s+discovery|point\s+of\s+contact)\b',
+    re.I,
+)
+_LETTER_OVERBROAD_VISA_RE = re.compile(
+    r'\bchancenkarte\b[^.!?]{0,80}\barbeitsberechtigt\b',
+    re.I,
+)
+_SALARY_FACT_RE = re.compile(
+    r'\d[\d.,]*\s*(?:€|k€|eur\b|euro\b|usd\b)|\$\s*\d[\d.,]*',
+    re.I,
+)
+_WEEKLY_HOURS_FACT_RE = re.compile(
+    r'\b\d{1,2}\s*(?:stunden|std\.?|hours?|hrs?)\s*(?:/|pro|per)\s*(?:woche|week)\b',
+    re.I,
+)
+_ONGOING_COURSE_FACT_RE = re.compile(
+    r'\b(?:[abc][12][- ]?kurs|laufend\w*\s+(?:deutsch)?kurs|derzeit\s+(?:im\s+)?[abc][12][- ]?kurs|'
+    r'currently\s+attending\s+a\s+[abc][12]\s+course|ongoing\s+[abc][12]\s+course)\b',
+    re.I,
+)
+_EMAIL_UNIT_ID = 'u-letter-email'
 _PROFILE_CEFR_LEAK_RE = re.compile(
     r'\b(?:[ABC][12]\s*[-–]?\s*(?:Niveau|Kurs|level|course)|(?:Deutsch|Englisch|Spanisch|Französisch|German|English|Spanish|French)(?:kenntnisse)?\s+(?:auf\s+)?[ABC][12]\b)',
     re.I,
@@ -262,7 +306,6 @@ class _LetterExample(_Response):
 class _LetterSlots(_Response):
     subject: _Text
     contact_name: str
-    closing: _Text
 
 
 class _ReviewFinding(_Response):
@@ -343,6 +386,7 @@ class _LetterCheckpoint(_Checkpoint):
     document: LetterDocument
     cv_digest: str
     non_prose_findings: list[Finding] = Field(default_factory=list)
+    email_sources: list[str] = Field(default_factory=list)
     fallback: bool = False
 
 
@@ -415,7 +459,22 @@ def _instructions(stage: str, prompts_dir: Path | None = None) -> str:
     ).read_text(encoding='utf-8').rstrip()
 
 
-def _voice(inp: PreparationInput) -> dict:
+def _exemplar_matches_stage(kind: Any, stage: str | None) -> bool:
+    if not stage or stage in ('review', 'revise', 'revise_multi'):
+        return True
+    norm = str(kind or '').strip().lower()
+    if not norm:
+        return True
+    is_cv = norm in {'cv', 'cv_summary', 'bullet', 'cv_bullet', 'profile'}
+    is_letter = norm in {'letter', 'cover_letter', 'email'}
+    if stage == 'cv':
+        return not is_letter
+    if stage in ('letter', 'motivation'):
+        return not is_cv
+    return True
+
+
+def _voice(inp: PreparationInput, stage: str | None = None) -> dict:
     settings = inp.profile.get('application_personalization')
     voice = {}
     if isinstance(settings, dict):
@@ -427,12 +486,15 @@ def _voice(inp: PreparationInput) -> dict:
             voice['wording_to_avoid'] = avoid
         examples = settings.get('style_exemplars')
         if isinstance(examples, list):
-            voice['exemplars'] = [
+            matched = [
                 {'kind': item.get('kind'), 'text': item['text']}
                 for item in examples
                 if isinstance(item, dict) and item.get('language') == inp.language
+                and _exemplar_matches_stage(item.get('kind'), stage)
                 and isinstance(item.get('text'), str) and item['text'].strip()
             ][:3]
+            if matched:
+                voice['exemplars'] = matched
     instructions = inp.profile.get('custom_instructions')
     if isinstance(instructions, str) and instructions.strip():
         voice['custom_instructions'] = instructions.strip()[:2000]
@@ -473,7 +535,7 @@ def _prompt(stage: str, inp: PreparationInput, evidence: dict, **blocks) -> str:
     return '\n\n'.join([
         _instructions(stage, inp.prompts_dir),
         f'Target language: {language} ({inp.language})',
-        'VOICE (tone only, never facts)\n```json\n' + _json(_voice(inp)) + '\n```',
+        'VOICE (tone only, never facts)\n```json\n' + _json(_voice(inp, stage)) + '\n```',
         'EVIDENCE\n' + _json(evidence),
         'JOB\n' + _json(job),
         *(f'{name.replace("_", " ").upper()}\n{_json(value)}' for name, value in blocks.items()),
@@ -1697,8 +1759,40 @@ def _quoted(text: str, tokens: tuple[str, ...]) -> str:
     return match[0] if match else ' '.join(tokens)
 
 
+def _applicant_first_names(base: CvDocument, profile: dict | None = None) -> tuple[str, ...]:
+    names: list[str] = []
+    header_parts = [part for part in re.findall(r'[A-Za-zÄÖÜäöüß]{2,}', _sender_name(base.header.name))]
+    if header_parts:
+        names.append(header_parts[0])
+    if isinstance(profile, dict):
+        details = profile.get('application_details')
+        if isinstance(details, dict):
+            first = str(details.get('first_name') or '').strip()
+            if first:
+                names.extend(re.findall(r'[A-Za-zÄÖÜäöüß]{2,}', first))
+        personal = profile.get('application_personalization')
+        story = str(personal.get('personal_story') or '') if isinstance(personal, dict) else ''
+        for match in re.finditer(
+            r'\b(?:ich\s+bin|i\s+am|i\'m|vorname(?:/rufname)?\s*:|rufname\s*:|first\s+name(?:/nickname)?\s*:|nickname\s*:)\s*([A-ZÄÖÜ][a-zäöüß]{1,24})\b',
+            story,
+            re.I,
+        ):
+            names.append(match.group(1))
+    return tuple(dict.fromkeys(names))
+
+
+def _has_letter_self_intro(text: str, first_names: tuple[str, ...]) -> bool:
+    if _LETTER_EXPLICIT_NAME_INTRO_RE.match(text):
+        return True
+    if not first_names:
+        return False
+    escaped = '|'.join(re.escape(name) for name in first_names)
+    return bool(re.match(rf'^\s*(?:ich\s+bin|i\s+am)\s+(?:{escaped})(?![A-Za-zÄÖÜäöüß])', text, re.I))
+
+
 def _letter_prose_issues(
     letter: LetterDocument, cv: CvDocument, base: CvDocument, company: str,
+    *, profile: dict | None = None,
 ) -> list[_ProseIssue]:
     ignore_phrases = editorial.cv_ignore_phrases(cv, extra=(*letter.recipient_lines, letter.subject.text))
     copied = editorial.cv_ngrams(cv, ignore_phrases=ignore_phrases)
@@ -1885,6 +1979,22 @@ def _letter_prose_issues(
                 f'{label} uses a redundant German verb-noun construction.',
                 unit_id=unit.id,
             ))
+        if letter.language == 'de' and _LETTER_DE_JARGON_RE.search(unit.text):
+            issues.append(_ProseIssue(
+                'letter_de_jargon',
+                f'{label} uses English business jargon in a German letter; replace it with plain German.',
+                'review_style',
+                f'{label} uses English business jargon that reads better in plain German.',
+                unit_id=unit.id,
+            ))
+        if letter.language == 'de' and _LETTER_OVERBROAD_VISA_RE.search(unit.text):
+            issues.append(_ProseIssue(
+                'letter_overbroad_visa',
+                f'{label} states the Chancenkarte as unrestricted work authorization; state holding the Chancenkarte neutrally by name only.',
+                'review_grounding',
+                f'{label} overstates the Chancenkarte scope as unrestricted work authorization.',
+                unit_id=unit.id,
+            ))
     for prev_idx, curr_idx in editorial.repeated_paragraph_endings(letter.paragraphs):
         unit = letter.paragraphs[curr_idx - 1]
         issues.append(_ProseIssue(
@@ -1909,6 +2019,16 @@ def _letter_prose_issues(
                             f'The readiness paragraph repeats “{sender_city}” from Paragraph 1.',
                             unit_id=unit.id,
                         ))
+    if first_body is not None:
+        first_names = _applicant_first_names(base, profile)
+        if _has_letter_self_intro(first_body.text, first_names):
+            issues.append(_ProseIssue(
+                'letter_formal_self_intro',
+                'Do not open the cover letter body with a first-name self-introduction ("ich bin <Name>" / "mein Name ist ..." / "I am <Name>"); the signature already states the name. Open directly on the concrete role or matching experience instead.',
+                'review_style',
+                'Cover letter opens with a casual first-name self-introduction.',
+                unit_id=first_body.id,
+            ))
     if letter.language == 'de' and first_body is not None:
         if editorial.has_de_salutation_case_error(letter.salutation.text, first_body.text):
             issues.append(_ProseIssue(
@@ -2052,11 +2172,11 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
             direct = tuple(entry['facts'])
             all_sources.extend(direct)
             allowed = direct + tuple(group['supplemental']) + profile_status_sources + ('job',)
-            sentence = create_model(f'LetterSentence{index}', __base__=_Text, source=(Literal[allowed], ...))
             options.append(create_model(
                 f'LetterExample{index}', __base__=_LetterExample,
                 anchor=(Literal[direct], ...),
-                sentences=(list[sentence], ...),
+                text=(str, ...),
+                sources=(list[Literal[allowed]], Field(min_length=1)),
             ))
         all_sources.extend(group['supplemental'])
         fields[f's{slot_idx}'] = (Union[tuple(options)] | None, Field(alias=slot))
@@ -2074,8 +2194,9 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
     response = create_model(
         'LetterDraft', __base__=_LetterSlots,
         motivation=(motivation, ...),
-        fit=(fit | None, ...),
         examples=(examples, ...),
+        fit=(fit | None, ...),
+        closing=(_Text, ...),
         email_body=(email_body, ...),
     )
     return groups, response
@@ -2090,23 +2211,10 @@ def _email_body_grounding_findings(
 ) -> list[Finding]:
     if not letter.email_body.strip():
         return []
-    probe = letter.model_copy(update={
-        'subject': letter.subject.model_copy(update={'origin': 'source'}),
-        'salutation': letter.salutation.model_copy(update={'origin': 'source'}),
-        'closing': letter.closing.model_copy(update={'origin': 'source'}),
-        'paragraphs': [
-            Unit(
-                id='u-letter-email',
-                text=' '.join(letter.email_body.split())[:MAX_UNIT_TEXT],
-                origin='ai',
-                sources=email_sources,
-                role='motivation',
-            ),
-        ],
-    })
+    probe = _email_probe(letter, letter.email_body, list(dict.fromkeys(email_sources))[:32])
     return [
         f for f in check_document(probe, evidence, language=inp.language, profile=inp.profile, base_cv=base, job=inp.job)
-        if f.unit_id == 'u-letter-email' and f.severity == 'high'
+        if f.unit_id == _EMAIL_UNIT_ID and f.severity == 'high'
     ]
 
 
@@ -2135,8 +2243,8 @@ def _letter_from_slots(
         entry = groups[slot]['entries'][anchor.split(':')[1]]
         paragraphs.append({
             'role': entry['role'],
-            'text': ' '.join(sentence['text'] for sentence in example['sentences']),
-            'sources': list(dict.fromkeys([anchor, *(sentence['source'] for sentence in example['sentences']), 'job'])),
+            'text': example['text'],
+            'sources': list(dict.fromkeys([anchor, *example['sources'], 'job'])),
         })
     if fit := reply.pop('fit'):
         paragraphs.append({
@@ -2159,6 +2267,13 @@ def _letter_from_slots(
             f'Selected 0 example slots in `examples`; populate 1 or 2 non-null slots inside the `examples` object whose experience directly explains why this job or employer appeals to the applicant (choose from: {sample_slots}) with priority 1 (and 2 only when a second directly relevant experience exists), and keep `motivation` concise without putting project examples inside `motivation`.',
             'review_format',
             'The cover letter did not include an experience or project example paragraph.',
+        ))
+    elif len(examples) > 2:
+        extra_issues.append(_ProseIssue(
+            'letter_too_many_examples',
+            f'Selected {len(examples)} example slots in `examples`; select 1 or at most 2 directly relevant example slots and set the rest to null.',
+            'review_format',
+            'The cover letter selected more than two example slots.',
         ))
     try:
         letter = _letter_draft(
@@ -2221,6 +2336,194 @@ def _is_gendered_title_variant(subject: str, proposed: str) -> bool:
     )
 
 
+def _email_has_role_or_company_anchor(first_paragraph: str, title: str, company: str) -> bool:
+    if _EMAIL_OPENING_ANCHOR_RE.search(first_paragraph):
+        return True
+    lowered = first_paragraph.casefold()
+    company_key = editorial.employer_key(company, '')
+    if company_key and len(company_key) >= 3 and re.search(
+        r'(?<!\w)' + r'[\W_]+'.join(map(re.escape, company_key.split())) + r'(?!\w)',
+        lowered,
+        re.I,
+    ):
+        return True
+    clean_title = editorial.clean_job_title_for_prose(title)
+    title_tokens = [tok for tok in editorial.words(clean_title) if len(tok) >= 4]
+    if title_tokens:
+        matched = sum(1 for tok in title_tokens if re.search(rf'(?<!\w){re.escape(tok)}(?:in|innen|s|n|e)?(?!\w)', lowered, re.I))
+        if matched >= min(2, len(title_tokens)):
+            return True
+    return False
+
+
+def _email_body_issues(
+    email_paragraphs: list[str],
+    *,
+    name: str,
+    language: DocumentLanguage,
+    title: str,
+    company: str,
+    letter_opening: str,
+    hyphen_names: tuple[str, ...] = (),
+) -> list[_ProseIssue]:
+    issues: list[_ProseIssue] = []
+    email_body_text = '\n\n'.join(email_paragraphs)[:2000]
+    if not email_paragraphs:
+        issues.append(_ProseIssue(
+            'letter_email_empty',
+            'Return 1 to 2 short paragraphs in email_body.',
+            'review_format',
+            'The application email body was empty.',
+        ))
+        return issues
+    if len(email_paragraphs) > 2:
+        issues.append(_ProseIssue(
+            'letter_email_paragraph_count',
+            f'email_body has {len(email_paragraphs)} paragraphs; keep it to 1 or 2 short paragraphs.',
+            'review_format',
+            'The application email body should have at most two short paragraphs.',
+        ))
+    email_words = len(email_body_text.split())
+    if email_words > 130:
+        issues.append(_ProseIssue(
+            'letter_email_too_long',
+            f'email_body has {email_words} words; keep the application email brief (around 50 to 85 words, at most 130).',
+            'review_format',
+            'The application email body is too long.',
+        ))
+    if _EMAIL_GREETING_RE.search(email_paragraphs[0]):
+        issues.append(_ProseIssue(
+            'letter_email_boilerplate',
+            'Do not include a greeting in email_body; the application adds the salutation automatically.',
+            'review_format',
+            'The application email body included a duplicate greeting.',
+        ))
+    if _EMAIL_SIGNOFF_RE.search(email_paragraphs[-1]):
+        issues.append(_ProseIssue(
+            'letter_email_boilerplate',
+            'Do not include a sign-off in email_body; the application adds the closing and applicant name automatically.',
+            'review_format',
+            'The application email body included a duplicate sign-off.',
+        ))
+    if name and re.search(rf'(?:^|[\s,.!?:]){re.escape(name)}[.!]?\s*$', email_paragraphs[-1], re.I):
+        issues.append(_ProseIssue(
+            'letter_email_boilerplate',
+            'Do not include the applicant name or signature in email_body; the application adds it automatically.',
+            'review_format',
+            'The application email body included a duplicate signature.',
+        ))
+    if _EMAIL_PHONE_RE.search(email_body_text):
+        issues.append(_ProseIssue(
+            'letter_email_boilerplate',
+            'Do not include a phone number in email_body.',
+            'review_format',
+            'The application email body included a phone number.',
+        ))
+    if _EMAIL_URL_OR_ADDR_RE.search(email_body_text):
+        issues.append(_ProseIssue(
+            'letter_email_boilerplate',
+            'Do not include email addresses or URLs in email_body.',
+            'review_format',
+            'The application email body included an email address or URL.',
+        ))
+    if editorial._JOB_TITLE_GENDER_TAG_RE.search(email_body_text):
+        issues.append(_ProseIssue(
+            'letter_email_boilerplate',
+            'Strip gender tags such as (m/w/d) from the role title in email_body prose.',
+            'review_format',
+            'The application email body contained a gender tag such as (m/w/d).',
+        ))
+    if bad_punct := editorial.forbidden_letter_punctuation(
+        email_body_text, ignore_phrases=hyphen_names, language=language,
+    ):
+        shown = ', '.join(repr(ch) for ch in bad_punct)
+        issues.append(_ProseIssue(
+            'letter_email_punctuation',
+            f'email_body uses forbidden punctuation ({shown}); avoid en-dashes, em-dashes, semicolons, and standalone spaced hyphens.',
+            'review_style',
+            f'The application email body contains forbidden punctuation ({shown}).',
+        ))
+    first_email_paragraph = email_paragraphs[0]
+    first_email_sentence = editorial.sentences(first_email_paragraph)[0] if first_email_paragraph else ''
+    if first_email_sentence and _EMAIL_CLICHE_OPENER_RE.search(first_email_sentence):
+        issues.append(_ProseIssue(
+            'letter_email_opening',
+            'Sentence 1 of email_body used a cliché opener; open naturally without boilerplate openers or vague enthusiasm.',
+            'review_format',
+            'The application email opening sentence used a cliché opener.',
+        ))
+    elif not _email_has_role_or_company_anchor(first_email_paragraph, title, company):
+        issues.append(_ProseIssue(
+            'letter_email_opening',
+            'Paragraph 1 of email_body must name the advertised role or employer naturally, followed by one concrete verified proof point.',
+            'review_format',
+            'The application email opening paragraph did not reference the advertised role or employer.',
+        ))
+    if not _EMAIL_ATTACHMENT_RE.search(email_body_text):
+        issues.append(_ProseIssue(
+            'letter_email_missing_attachment',
+            'Mention the attached CV and cover letter once naturally in email_body.',
+            'review_format',
+            'The application email body did not mention the attached documents.',
+        ))
+    if any(
+        _EMAIL_ATTACHMENT_RE.search(sentence) and _EMAIL_LOGISTICS_RE.search(sentence)
+        for paragraph in email_paragraphs
+        for sentence in editorial.sentences(paragraph)
+    ):
+        issues.append(_ProseIssue(
+            'letter_email_merged_logistics',
+            'Put the attachment mention and each requested logistics detail (start date, salary, hours) in separate sentences in email_body.',
+            'review_format',
+            'The application email combined the attachment mention with start-date, salary, or hours details in one sentence.',
+        ))
+    if letter_opening:
+        ignore = tuple(filter(None, (title, company)))
+        email_ngrams = editorial.prose_ngrams(first_email_paragraph, size=6, ignore_phrases=ignore)
+        letter_ngrams = editorial.prose_ngrams(letter_opening, size=6, ignore_phrases=ignore)
+        first_letter_sentence = editorial.sentences(letter_opening)[0] if editorial.sentences(letter_opening) else ''
+        if (email_ngrams & letter_ngrams) or (
+            first_email_sentence and first_letter_sentence
+            and editorial.near_duplicate(first_email_sentence, first_letter_sentence)
+        ):
+            issues.append(_ProseIssue(
+                'letter_email_duplicates_letter',
+                'Paragraph 1 of email_body duplicates Paragraph 1 of the cover letter; use fresh wording distinct from the cover letter opening.',
+                'review_style',
+                'The application email opening duplicates the cover letter opening.',
+            ))
+    return issues
+
+
+def _letter_email_issues(letter: LetterDocument, base: CvDocument, title: str, company: str) -> list[_ProseIssue]:
+    if not letter.email_body.strip():
+        return []
+    email_paragraphs = [p for p in re.split(r'\n\s*\n', letter.email_body.strip()) if p.strip()]
+    hyphen_names = tuple(dict.fromkeys(
+        item for item in (
+            company,
+            *(entry.locked.company for section in base.sections for entry in section.entries if entry.locked),
+        )
+        if item and '-' in item
+    ))
+    return _email_body_issues(
+        email_paragraphs,
+        name=letter.signature,
+        language=letter.language,
+        title=title or letter.subject.text,
+        company=company,
+        letter_opening=letter.paragraphs[0].text if letter.paragraphs else '',
+        hyphen_names=hyphen_names,
+    )
+
+
+def _normalize_email_patch_text(raw: str, salutation_text: str, language: DocumentLanguage) -> str:
+    parts = [_plain(part, 1500) for part in re.split(r'\n\s*\n', str(raw or '').strip()) if part.strip()]
+    if language == 'de' and parts:
+        parts[0] = editorial.normalize_de_salutation_opening(salutation_text, parts[0])
+    return '\n\n'.join(parts)[:2000]
+
+
 def _letter_draft(
     output: dict, inp: PreparationInput, base: CvDocument, cv: CvDocument | None = None,
     *, sparse: bool = False, extra_issues: list[_ProseIssue] | None = None,
@@ -2228,7 +2531,7 @@ def _letter_draft(
     reply = _LetterResponse.model_validate(output)
     if not reply.paragraphs:
         raise _InvalidResponse(
-            'Return 4–5 paragraphs total: 3–4 body paragraphs and the final closing sentence.',
+            'Return 3–5 paragraphs total: 2–4 body paragraphs and the final closing sentence.',
             code='letter_paragraph_count',
         )
     paragraphs = [
@@ -2238,10 +2541,18 @@ def _letter_draft(
     paragraphs.append(_ai('u-letter-closing', _SourcedText(text=reply.closing.text, sources=['job']), role='close'))
     company = ' '.join(str(inp.job.get('company_name') or '').split())
     company = re.sub(r'\s*\([^()]*\)\s*$', '', company).strip()[:200]
+    title = _clean_letter_subject_title(inp, cv, base)
     name = _sender_name(base.header.name)
     salutation_text = _salutation(inp, company, reply.contact_name)
     if inp.language == 'de' and paragraphs:
         paragraphs[0].text = editorial.normalize_de_salutation_opening(salutation_text, paragraphs[0].text)
+    hyphen_names = tuple(dict.fromkeys(
+        item for item in (
+            company,
+            *(entry.locked.company for section in base.sections for entry in section.entries if entry.locked),
+        )
+        if item and '-' in item
+    ))
     email_issues: list[_ProseIssue] = []
     email_body_text = ''
     if reply.email_body is not None:
@@ -2253,94 +2564,15 @@ def _letter_draft(
         if inp.language == 'de' and email_paragraphs:
             email_paragraphs[0] = editorial.normalize_de_salutation_opening(salutation_text, email_paragraphs[0])
         email_body_text = '\n\n'.join(email_paragraphs)[:2000]
-        if not email_paragraphs:
-            email_issues.append(_ProseIssue(
-                'letter_email_empty',
-                'Return 1 to 2 short paragraphs in email_body.',
-                'review_format',
-                'The application email body was empty.',
-            ))
-        elif len(email_paragraphs) > 2:
-            email_issues.append(_ProseIssue(
-                'letter_email_paragraph_count',
-                f'email_body has {len(email_paragraphs)} paragraphs; keep it to 1 or 2 short paragraphs.',
-                'review_format',
-                'The application email body should have at most two short paragraphs.',
-            ))
-        email_words = len(email_body_text.split())
-        if email_words > 130:
-            email_issues.append(_ProseIssue(
-                'letter_email_too_long',
-                f'email_body has {email_words} words; keep the application email brief (around 40 to 75 words, at most 130).',
-                'review_format',
-                'The application email body is too long.',
-            ))
-        if email_paragraphs and _EMAIL_GREETING_RE.search(email_paragraphs[0]):
-            email_issues.append(_ProseIssue(
-                'letter_email_boilerplate',
-                'Do not include a greeting in email_body; the application adds the salutation automatically.',
-                'review_format',
-                'The application email body included a duplicate greeting.',
-            ))
-        if email_paragraphs and _EMAIL_SIGNOFF_RE.search(email_paragraphs[-1]):
-            email_issues.append(_ProseIssue(
-                'letter_email_boilerplate',
-                'Do not include a sign-off in email_body; the application adds the closing and applicant name automatically.',
-                'review_format',
-                'The application email body included a duplicate sign-off.',
-            ))
-        if email_paragraphs and name and re.search(rf'(?:^|[\s,.!?:]){re.escape(name)}[.!]?\s*$', email_paragraphs[-1], re.I):
-            email_issues.append(_ProseIssue(
-                'letter_email_boilerplate',
-                'Do not include the applicant name or signature in email_body; the application adds it automatically.',
-                'review_format',
-                'The application email body included a duplicate signature.',
-            ))
-        if email_body_text and _EMAIL_PHONE_RE.search(email_body_text):
-            email_issues.append(_ProseIssue(
-                'letter_email_boilerplate',
-                'Do not include a phone number in email_body.',
-                'review_format',
-                'The application email body included a phone number.',
-            ))
-        if email_body_text and _EMAIL_URL_OR_ADDR_RE.search(email_body_text):
-            email_issues.append(_ProseIssue(
-                'letter_email_boilerplate',
-                'Do not include email addresses or URLs in email_body.',
-                'review_format',
-                'The application email body included an email address or URL.',
-            ))
-        if email_body_text and editorial._JOB_TITLE_GENDER_TAG_RE.search(email_body_text):
-            email_issues.append(_ProseIssue(
-                'letter_email_boilerplate',
-                'Strip gender tags such as (m/w/d) from the role title in email_body prose.',
-                'review_format',
-                'The application email body contained a gender tag such as (m/w/d).',
-            ))
-        first_email_paragraph = email_paragraphs[0] if email_paragraphs else ''
-        first_email_sentence = editorial.sentences(first_email_paragraph)[0] if first_email_paragraph else ''
-        if first_email_sentence and _EMAIL_CLICHE_OPENER_RE.search(first_email_sentence):
-            email_issues.append(_ProseIssue(
-                'letter_email_opening',
-                'Sentence 1 of email_body used a cliché opener; open naturally without clichés like "Hiermit bewerbe ich mich", "Mit großem Interesse", "I hope this email finds you well", "I am writing to apply", or vague enthusiasm.',
-                'review_format',
-                'The application email opening sentence used a cliché opener.',
-            ))
-        elif first_email_paragraph and not _EMAIL_OPENING_ANCHOR_RE.search(first_email_paragraph):
-            email_issues.append(_ProseIssue(
-                'letter_email_opening',
-                'Paragraph 1 of email_body must connect to the advertised role or area (a warm personal introduction in Sentence 1 followed by the role link in Paragraph 1 is intended).',
-                'review_format',
-                'The application email opening paragraph did not reference the advertised role or area.',
-            ))
-        if email_body_text and not _EMAIL_ATTACHMENT_RE.search(email_body_text):
-            email_issues.append(_ProseIssue(
-                'letter_email_missing_attachment',
-                'Mention the attached CV and cover letter once naturally in email_body.',
-                'review_format',
-                'The application email body did not mention the attached documents.',
-            ))
-    title = _clean_letter_subject_title(inp, cv, base)
+        email_issues = _email_body_issues(
+            email_paragraphs,
+            name=name,
+            language=inp.language,
+            title=title or str(inp.job.get('title') or ''),
+            company=company,
+            letter_opening=paragraphs[0].text if paragraphs else '',
+            hyphen_names=hyphen_names,
+        )
     if title:
         subject_text = editorial.format_application_subject(title, inp.language, max_length=MAX_UNIT_TEXT)
         if _applicant_form_of_address(inp) and _is_gendered_title_variant(subject_text, reply.subject.text):
@@ -2359,7 +2591,10 @@ def _letter_draft(
         signature=name,
         email_body=email_body_text,
     )
-    issues: list[_ProseIssue] = [*email_issues, *(extra_issues or ())]
+    issues: list[_ProseIssue] = [
+        *(issue for issue in email_issues if issue.code in _EMAIL_BLOCKING_CODES),
+        *(extra_issues or ()),
+    ]
     if not (1 if sparse else 2) <= len(reply.paragraphs) <= 4:
         issues.append(_ProseIssue(
             'letter_paragraph_count',
@@ -2370,18 +2605,18 @@ def _letter_draft(
     if reply.paragraphs[0].role != 'motivation' or any(p.role == 'motivation' for p in reply.paragraphs[1:]):
         issues.append(_ProseIssue(
             'letter_motivation_position',
-            'Open with one focused opening paragraph (Paragraph 1, role="motivation"), then give 2 relevant examples (or 1 when sparse).',
+            'Open with one focused opening paragraph (Paragraph 1, role="motivation"), then give 1 or 2 relevant examples.',
             'review_format',
             'The letter should open with a single motivation paragraph.',
         ))
     if not (0 if sparse else _MIN_LETTER_BODY_WORDS) <= body_words <= _MAX_LETTER_BODY_WORDS:
         issues.append(_ProseIssue(
             'letter_word_count',
-            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (roughly 220 to 340 words including the closing) with well-developed examples.',
+            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (roughly 150 to 280 words including the closing) with focused, concrete examples.',
             'review_format',
             f'The letter body length is outside the {_MIN_LETTER_BODY_WORDS} to {_MAX_LETTER_BODY_WORDS} word range.',
         ))
-    issues.extend(issue for issue in _letter_prose_issues(letter, cv if cv is not None else base, base, company)
+    issues.extend(issue for issue in _letter_prose_issues(letter, cv if cv is not None else base, base, company, profile=inp.profile)
                   if issue.code in _BLOCKING_PROSE_CODES)
     if issues:
         codes = tuple(dict.fromkeys(issue.code for issue in issues))
@@ -2457,28 +2692,78 @@ def _high(findings: list[Finding]) -> set[tuple]:
     return {(f.unit_id, f.code, f.message) for f in findings if f.severity == 'high'}
 
 
+def _email_probe(letter: LetterDocument, text: str, sources: list[str]) -> LetterDocument:
+    bounded_sources = list(dict.fromkeys(sources))[:32]
+    return letter.model_copy(update={
+        'subject': letter.subject.model_copy(update={'origin': 'source'}),
+        'salutation': letter.salutation.model_copy(update={'origin': 'source'}),
+        'closing': letter.closing.model_copy(update={'origin': 'source'}),
+        'paragraphs': [
+            Unit(
+                id=_EMAIL_UNIT_ID,
+                text=' '.join(text.split())[:MAX_UNIT_TEXT],
+                origin='ai',
+                sources=bounded_sources,
+                role='motivation',
+            ),
+        ],
+    })
+
+
 def _review(
     output: dict, docs: dict[DocumentKind, Document], ground: Callable[[Document], list[Finding]],
     base: CvDocument, evidence: dict[str, str], posting: str, company: str = '',
-    *, forbid_semicolons: bool = False,
+    *, forbid_semicolons: bool = False, title: str = '', email_sources: list[str] | None = None,
 ) -> tuple[dict, list[Finding], list[dict], int]:
     reply = _ReviewEnvelope.model_validate(output)
     docs = docs.copy()
     review_findings = []
+    review_finding_targets: list[tuple[DocumentKind, str | None]] = []
     patch_findings = []
     applied = []
     touched = set()
     malformed = 0
     locked_cv_education = _education_unit_ids(docs['cv']) if isinstance(docs.get('cv'), CvDocument) else set()
+    hyphen_names = tuple(dict.fromkeys(
+        item for item in (
+            company,
+            *(entry.locked.company for section in base.sections for entry in section.entries if entry.locked),
+        )
+        if item and '-' in item
+    ))
+    letter_doc = docs.get('letter') if isinstance(docs.get('letter'), LetterDocument) else None
+    effective_email_sources = list(dict.fromkeys(
+        email_sources
+        if email_sources
+        else ([*(s for p in letter_doc.paragraphs for s in p.sources), 'job'] if letter_doc else ['job'])
+    ))[:32]
     for item in reply.findings:
         try:
             if not isinstance(item, dict):
                 malformed += 1
                 continue
             review = _ReviewFinding.model_validate({'claim': '', 'replacement': '', **item})
+            is_email_unit = (
+                review.document == 'letter'
+                and review.unit_id == _EMAIL_UNIT_ID
+                and isinstance(docs.get('letter'), LetterDocument)
+                and bool(docs['letter'].email_body.strip())
+            )
+            if is_email_unit:
+                email_text = docs['letter'].email_body
+                claim = review.claim.strip()
+                # Emit with unit_id=None so DocumentEditor renders email findings as document-level notes.
+                review_findings.append(_finding(
+                    'letter', f'review_{review.category}', _plain(review.message, 500),
+                    unit_id=None, severity=review.severity, suggestion=review.suggestion,
+                    claim=claim if claim and claim in email_text else '', replacement='',
+                ))
+                review_finding_targets.append(('letter', _EMAIL_UNIT_ID))
+                continue
             unit = unit_by_id(docs[review.document], review.unit_id) if review.unit_id is not None else None
             if review.unit_id is not None and unit is None:
                 review_findings.append(_finding(review.document, 'review_format', 'The review referred to an unknown unit.'))
+                review_finding_targets.append((review.document, None))
                 continue
             claim = review.claim.strip()
             replacement = ' '.join(review.replacement.split())
@@ -2490,17 +2775,63 @@ def _review(
                 unit_id=review.unit_id, severity=review.severity, suggestion=review.suggestion,
                 claim=claim if unit and claim in unit.text else '', replacement=replacement,
             ))
+            review_finding_targets.append((review.document, review.unit_id))
         except (ValidationError, _InvalidResponse):
             malformed += 1
     for item in reply.patches:
         try:
             proposed = _ReviewPatch.model_validate(item)
-            text = _plain(proposed.text)
+            kind = proposed.document
+            doc = docs[kind]
+            is_email_patch = (
+                kind == 'letter'
+                and proposed.unit_id == _EMAIL_UNIT_ID
+                and isinstance(doc, LetterDocument)
+                and bool(doc.email_body.strip())
+            )
+            text = (
+                _normalize_email_patch_text(proposed.text, doc.salutation.text, doc.language)
+                if is_email_patch else _plain(proposed.text)
+            )
         except (ValidationError, _InvalidResponse):
             malformed += 1
             continue
-        kind = proposed.document
-        doc = docs[kind]
+        if is_email_patch:
+            key = ('letter', _EMAIL_UNIT_ID)
+            if text == doc.email_body:
+                continue
+            if proposed.kind in ('rephrase', 'shorten') and key not in touched:
+                old_paragraphs = [p for p in re.split(r'\n\s*\n', doc.email_body.strip()) if p.strip()]
+                new_paragraphs = [p for p in re.split(r'\n\s*\n', text.strip()) if p.strip()]
+                letter_opening = doc.paragraphs[0].text if doc.paragraphs else ''
+                effective_title = title or doc.subject.text
+                old_email_issues = {
+                    issue.code for issue in _email_body_issues(
+                        old_paragraphs, name=doc.signature, language=doc.language,
+                        title=effective_title, company=company, letter_opening=letter_opening,
+                        hyphen_names=hyphen_names,
+                    ) if issue.code in _EMAIL_ALL_CODES
+                }
+                new_email_issues = {
+                    issue.code for issue in _email_body_issues(
+                        new_paragraphs, name=doc.signature, language=doc.language,
+                        title=effective_title, company=company, letter_opening=letter_opening,
+                        hyphen_names=hyphen_names,
+                    ) if issue.code in _EMAIL_ALL_CODES
+                }
+                old_ground = _high(ground(_email_probe(doc, doc.email_body, effective_email_sources)))
+                new_ground = _high(ground(_email_probe(doc, text, effective_email_sources)))
+                if (not (new_email_issues - old_email_issues)
+                        and not (new_ground - old_ground)
+                        and not _drops_sensitive_letter_fact(doc.email_body, text)):
+                    docs['letter'] = doc.model_copy(update={'email_body': text})
+                    touched.add(key)
+                    applied.append({'document': 'letter', 'unit_id': _EMAIL_UNIT_ID, 'kind': proposed.kind})
+                    continue
+            code = 'review_coverage' if proposed.kind == 'content' else 'review_style'
+            patch_findings.append(_finding('letter', code, 'Review suggested a manual wording change for the application email.',
+                                           unit_id=None, suggestion=text, replacement=''))
+            continue
         unit = unit_by_id(doc, proposed.unit_id)
         if unit is None:
             patch_findings.append(_finding(kind, 'review_format', 'The review proposed a patch for an unknown unit.'))
@@ -2526,13 +2857,17 @@ def _review(
         patch_findings.append(_finding(kind, code, 'Review suggested a manual wording change.',
                                        unit_id=unit.id, suggestion=text, replacement=text if unit.origin == 'ai' else ''))
     kept_findings = []
-    for finding in review_findings:
-        if (finding.document, finding.unit_id) in touched:
+    for finding, target in zip(review_findings, review_finding_targets, strict=True):
+        if target in touched:
             if finding.severity != 'high' and finding.code in {'review_style', 'review_coverage'}:
                 continue
             if finding.claim:
-                edited = unit_by_id(docs[finding.document], finding.unit_id)
-                if edited and finding.claim not in edited.text:
+                if target == ('letter', _EMAIL_UNIT_ID):
+                    edited_text = docs['letter'].email_body
+                else:
+                    edited = unit_by_id(docs[finding.document], finding.unit_id)
+                    edited_text = edited.text if edited else ''
+                if edited_text and finding.claim not in edited_text:
                     finding.replacement = ''
                     finding.claim = ''
         kept_findings.append(finding)
@@ -2540,18 +2875,24 @@ def _review(
 
 
 def _drops_sensitive_letter_fact(old_text: str, new_text: str) -> bool:
-    """Return True if an automatic review edit drops a verified permit, CEFR level, or availability date."""
+    """Return True if an automatic review edit drops a verified permit, CEFR level, course, salary, hours, or date."""
     if _VISA_CLAIM_RE.search(old_text) and not _VISA_CLAIM_RE.search(new_text):
         return True
     old_cefr = {match.group(1).upper() for match in re.finditer(r'\b(A1|A2|B1|B2|C1|C2)\b', old_text)}
     new_cefr = {match.group(1).upper() for match in re.finditer(r'\b(A1|A2|B1|B2|C1|C2)\b', new_text)}
     if old_cefr - new_cefr:
         return True
+    if _ONGOING_COURSE_FACT_RE.search(old_text) and not _ONGOING_COURSE_FACT_RE.search(new_text):
+        return True
     if _NOTICE_CLAIM_RE.search(old_text) and not _NOTICE_CLAIM_RE.search(new_text):
         return True
     old_dates = {iso for _, iso in _extract_calendar_dates(old_text)}
     new_dates = {iso for _, iso in _extract_calendar_dates(new_text)}
     if old_dates - new_dates:
+        return True
+    if _SALARY_FACT_RE.search(old_text) and not _SALARY_FACT_RE.search(new_text):
+        return True
+    if _WEEKLY_HOURS_FACT_RE.search(old_text) and not _WEEKLY_HOURS_FACT_RE.search(new_text):
         return True
     return False
 
@@ -2895,9 +3236,12 @@ def prepare_documents(
     cv_digest = _digest(cv.model_dump())
     checkpoint = _load(hooks, key, _LetterCheckpoint)
     letter_non_prose_findings: list[Finding] = []
+    letter_email_sources: list[str] = []
+    job_title = str(inp.job.get('title') or '')
     if checkpoint is not None and checkpoint.cv_digest == cv_digest:
         letter, letter_findings, renders['letter'] = checkpoint.document, checkpoint.findings, checkpoint.render
         letter_non_prose_findings = checkpoint.non_prose_findings
+        letter_email_sources = list(checkpoint.email_sources)
         resume(stats, checkpoint, fallback=checkpoint.fallback)
     else:
         groups, response = _letter_contract(base, evidence)
@@ -2909,21 +3253,31 @@ def prepare_documents(
                 letter_sources.update(entry['facts'])
         prompt = _prompt('letter', inp, letter_ev, targets=targets,
                          keyword_plan=[item for item in plan if item['source'] in letter_sources], example_slots=groups)
+        captured_email_sources: list[str] = []
+
+        def accept_letter(reply: dict) -> LetterDocument:
+            nonlocal captured_email_sources
+            raw_email = reply.get('email_body')
+            if isinstance(raw_email, dict) and isinstance(raw_email.get('sources'), list):
+                captured_email_sources = list(dict.fromkeys([
+                    *(str(s) for s in raw_email['sources'] if isinstance(s, str)),
+                    'job',
+                ]))[:32]
+            return _letter_from_slots(reply, response, groups, evidence, inp, base, cv)
+
         letter_outcome = _generate(
             generate, prompt, response,
-            lambda output: accept_grounded(
-                lambda reply: _letter_from_slots(reply, response, groups, evidence, inp, base, cv),
-                output,
-            ),
+            lambda output: accept_grounded(accept_letter, output),
             stats, hooks.cancelled, return_best=True,
         )
+        letter_email_sources = list(captured_email_sources)
         if isinstance(letter_outcome, _Fallback):
             letter = letter_outcome.candidate
             letter_non_prose_findings = _issues_to_findings(
                 'letter',
                 [
                     issue for issue in letter_outcome.issues
-                    if issue.code not in _BLOCKING_PROSE_CODES or issue.code in _EMAIL_BLOCKING_CODES
+                    if issue.code not in _BLOCKING_PROSE_CODES
                 ],
             )
             stats['error'] = 'invalid_response'
@@ -2934,7 +3288,8 @@ def prepare_documents(
         renders['letter'], render_findings = _render('letter', letter, render)
         letter_findings = (
             letter_non_prose_findings
-            + _issues_to_findings('letter', _letter_prose_issues(letter, cv, base, company))
+            + _issues_to_findings('letter', _letter_prose_issues(letter, cv, base, company, profile=inp.profile))
+            + _issues_to_findings('letter', _letter_email_issues(letter, base, job_title, company))
             + ground(letter)
             + render_findings
         )
@@ -2942,6 +3297,7 @@ def prepare_documents(
         _snapshot_sources(letter, evidence, inp)
         saved = _LetterCheckpoint(document=letter, cv_digest=cv_digest, findings=letter_findings,
                                   render=renders['letter'], non_prose_findings=letter_non_prose_findings,
+                                  email_sources=letter_email_sources,
                                   fallback=letter_state == 'fallback', **timing)
         commit(key, saved, {'letter': letter}, letter_findings)
 
@@ -2967,12 +3323,20 @@ def prepare_documents(
                 'render': renders,
             }
             if letter.email_body.strip():
-                review_blocks['email_body'] = {'text': letter.email_body}
+                review_blocks['email_body'] = {
+                    'unit_id': _EMAIL_UNIT_ID,
+                    'prepended_salutation': letter.salutation.text,
+                    'text': letter.email_body,
+                    'appended_signoff': '\n'.join(part for part in (letter.closing.text, letter.signature) if part),
+                    'letter_opening': letter.paragraphs[0].text if letter.paragraphs else '',
+                }
             prompt = _prompt('review', inp, evidence, **review_blocks)
             def accept_review(output):
                 reviewed, review_findings, patches, malformed = _review(
                     output, docs, ground, base, evidence, posting, company,
                     forbid_semicolons=forbid_semicolons,
+                    title=job_title,
+                    email_sources=letter_email_sources,
                 )
                 checked = {}
                 for kind, doc in reviewed.items():
@@ -3008,7 +3372,8 @@ def prepare_documents(
                 else:
                     final_findings[kind] = (
                         letter_non_prose_findings
-                        + _issues_to_findings('letter', _letter_prose_issues(doc, reviewed['cv'], base, company))
+                        + _issues_to_findings('letter', _letter_prose_issues(doc, reviewed['cv'], base, company, profile=inp.profile))
+                        + _issues_to_findings('letter', _letter_email_issues(doc, base, job_title, company))
                         + final_findings[kind]
                     )
             docs = reviewed

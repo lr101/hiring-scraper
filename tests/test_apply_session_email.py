@@ -76,6 +76,76 @@ class InteractiveEmailUnitTests(unittest.TestCase):
         self.assertIn('60.000 EUR', asked)
         self.assertIn('15.01.2027', asked)
 
+    def test_drop_unrequested_terms_handles_german_ordinal_dates_and_preserves_attachments(self):
+        from hiring_scraper.documents import editorial
+
+        merged_body = (
+            'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT.\n\n'
+            'Lebenslauf und Anschreiben habe ich angehängt, dazu nenne ich meinen möglichen '
+            'Eintrittstermin am 15. Januar 2027 und meine Gehaltsvorstellung von 60.000 EUR pro Jahr. '
+            'Über ein Gespräch freue ich mich sehr.'
+        )
+        self.assertEqual(
+            editorial.sentences(merged_body.split('\n\n')[1]),
+            [
+                'Lebenslauf und Anschreiben habe ich angehängt, dazu nenne ich meinen möglichen '
+                'Eintrittstermin am 15. Januar 2027 und meine Gehaltsvorstellung von 60.000 EUR pro Jahr.',
+                'Über ein Gespräch freue ich mich sehr.',
+            ],
+        )
+        for desc, expect_salary, expect_start in (
+            ('Wir suchen Projektleitung.', False, False),
+            ('Bitte nennen Sie Ihren frühestmöglichen Eintrittstermin.', False, False),
+            ('Bitte nennen Sie Ihre Gehaltsvorstellung.', False, False),
+            ('Bitte nennen Sie Eintrittstermin und Gehaltsvorstellung.', True, True),
+        ):
+            filtered = auto_apply.drop_unrequested_terms(merged_body, desc)
+            self.assertIn('Lebenslauf und Anschreiben habe ich angehängt.', filtered if not (expect_salary and expect_start) else filtered.replace(',', '.'))
+            self.assertNotIn('am 15.', filtered if not expect_start else '')
+            self.assertEqual('60.000 EUR' in filtered, expect_salary)
+            self.assertEqual('15. Januar 2027' in filtered, expect_start)
+            self.assertIn('Über ein Gespräch freue ich mich sehr.', filtered)
+
+        split_body = (
+            'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT.\n\n'
+            'Lebenslauf und Anschreiben finden Sie im Anhang. '
+            'Ich kann am 15. Januar 2027 beginnen. '
+            'Meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr. '
+            'Über ein Gespräch freue ich mich sehr.'
+        )
+        start_only = auto_apply.drop_unrequested_terms(split_body, 'Bitte nennen Sie Ihren Eintrittstermin.')
+        self.assertIn('Lebenslauf und Anschreiben finden Sie im Anhang.', start_only)
+        self.assertIn('Ich kann am 15. Januar 2027 beginnen.', start_only)
+        self.assertNotIn('60.000 EUR', start_only)
+        salary_only = auto_apply.drop_unrequested_terms(split_body, 'Bitte nennen Sie Ihre Gehaltsvorstellung.')
+        self.assertIn('Lebenslauf und Anschreiben finden Sie im Anhang.', salary_only)
+        self.assertNotIn('15. Januar 2027', salary_only)
+        self.assertIn('60.000 EUR', salary_only)
+
+        # Standard German closing invitation ("stehe ich Ihnen für ein Gespräch zur Verfügung") MUST survive,
+        # abbreviated dates ("1. Jan. 2027") and "z. B." stay in one sentence, and English numeric/date commas
+        # ("$65,000" / "June 1, 2027") are never split into stray fragments.
+        self.assertEqual(
+            editorial.sentences('Mein Eintrittstermin ist der 1. Jan. 2027. Ich habe z. B. Workshops geleitet.'),
+            ['Mein Eintrittstermin ist der 1. Jan. 2027.', 'Ich habe z. B. Workshops geleitet.'],
+        )
+        closing_body = (
+            'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT.\n\n'
+            'Lebenslauf und Anschreiben finden Sie im Anhang. '
+            'Ich kann am 1. Jan. 2027 beginnen. '
+            'Gerne stehe ich Ihnen für ein Gespräch zur Verfügung.'
+        )
+        closing_filtered = auto_apply.drop_unrequested_terms(closing_body, 'Wir suchen Projektleitung.')
+        self.assertNotIn('Jan. 2027', closing_filtered)
+        self.assertIn('Gerne stehe ich Ihnen für ein Gespräch zur Verfügung.', closing_filtered)
+
+        english_commas = (
+            'My CV and cover letter are attached, and my desired salary is $65,000 starting June 1, 2027. '
+            'I would be glad to speak with you.'
+        )
+        en_filtered = auto_apply.drop_unrequested_terms(english_commas, 'We are hiring a Product Manager.')
+        self.assertEqual(en_filtered, 'My CV and cover letter are attached. I would be glad to speak with you.')
+
     def test_fallback_email_is_short_and_friendly(self):
         _, body = auto_apply.compose_application_email_content(
             job_title='Innovationsmanager Einkauf (m | w | d)', language='de', letter_body=None,
