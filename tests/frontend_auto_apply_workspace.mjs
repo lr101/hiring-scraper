@@ -15,7 +15,13 @@ import {
   shouldPushInspectorHistory,
   totalPdfIssues,
 } from '../frontend/src/autoApply/workspaceModel.ts'
-import { canGoBackToHref, normalizeLocalUrl } from '../frontend/src/navigation.ts'
+import {
+  canGoBackToHref,
+  normalizeLocalUrl,
+  readSafePreviousUrl,
+  resolveApplyBackTarget,
+  resolveDetailBackTarget,
+} from '../frontend/src/navigation.ts'
 
 assert.deepEqual(parseWorkspaceHash(''), { tab: 'queue', lane: 'needs_you', selectedId: null })
 assert.deepEqual(parseWorkspaceHash('#queue'), { tab: 'queue', lane: 'needs_you', selectedId: null })
@@ -138,6 +144,7 @@ assert.equal(
   '/jobs/55/apply?profile_id=9&from=applications&profile_ids=9&status=open',
 )
 assert.equal(buildJobApplyHref(55, 9, '?view=jobs'), '/jobs/55/apply?profile_id=9')
+assert.equal(buildJobApplyHref(55, 9, '?view=jobs&from=discover'), '/jobs/55/apply?profile_id=9&from=discover')
 
 // Untrusted return parameters are canonicalized inside /auto-apply and cannot redirect elsewhere.
 assert.equal(buildAutoApplyReturnHref('https://evil.example/phish'), '/auto-apply#queue')
@@ -160,6 +167,132 @@ assert.equal(
 assert.equal(
   canGoBackToHref({ previousUrl: '/auto-apply#queue/needs-you/171' }, 1, '/auto-apply#queue/needs-you/171'),
   false,
+)
+
+// Safe previousUrl validation blocks external or protocol-relative redirects.
+assert.equal(readSafePreviousUrl({ previousUrl: '/?view=to-apply' }), '/?view=to-apply')
+assert.equal(readSafePreviousUrl({ previousUrl: 'https://evil.example/phish' }), null)
+assert.equal(readSafePreviousUrl({ previousUrl: '//evil.example/phish' }), null)
+assert.equal(readSafePreviousUrl(null), null)
+
+// Job detail back navigation returns to where you came from, or falls back to Journey (never Explore by default).
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'job', id: 55, search: '?profile_id=9', profileId: '9',
+    previousUrl: null, savedJourneyHref: '/?view=applied&q=data',
+  }),
+  { href: '/?view=applied&q=data', label: 'Back to Journey', activeNav: 'applications' },
+)
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'job', id: 55, search: '?profile_id=9', profileId: '9',
+    previousUrl: null, savedJourneyHref: null,
+  }),
+  { href: '/applications?profile_id=9', label: 'Back to Journey', activeNav: 'applications' },
+)
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'job', id: 55, search: '?profile_id=9', profileId: '9',
+    previousUrl: '/?view=to-apply', savedJourneyHref: '/?view=applied',
+  }),
+  { href: '/?view=to-apply', label: 'Back to Journey', activeNav: 'applications' },
+)
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'job', id: 55, search: '?profile_id=9', profileId: '9',
+    previousUrl: '/companies/7?profile_id=9', savedJourneyHref: '/?view=applied',
+  }),
+  { href: '/companies/7?profile_id=9', label: 'Back to company', activeNav: 'directory' },
+)
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'job', id: 55, search: '?profile_id=9', profileId: '9',
+    previousUrl: '/jobs/88?profile_id=9&from=applications', savedJourneyHref: null,
+  }),
+  { href: '/jobs/88?profile_id=9&from=applications', label: 'Back to previous job', activeNav: 'applications' },
+)
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'job', id: 55, search: '?view=jobs&place=Berlin&profile_id=9&from=discover', profileId: '9',
+    previousUrl: '/discover?view=jobs&place=Berlin', savedJourneyHref: '/?view=applied',
+  }),
+  { href: '/discover?view=jobs&place=Berlin', label: 'Back to Explore', activeNav: 'directory' },
+)
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'job', id: 55, search: '?view=jobs&place=Berlin&profile_id=9&from=discover', profileId: '9',
+    previousUrl: null, savedJourneyHref: '/?view=applied',
+  }),
+  { href: '/discover?view=jobs&place=Berlin&profile_id=9', label: 'Back to Explore', activeNav: 'directory' },
+)
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'job', id: 55, search: '?profile_id=9&from=auto-apply&return=%23queue%2Fneeds-you%2F171', profileId: '9',
+    previousUrl: '/auto-apply#queue/needs-you/171', savedJourneyHref: '/?view=applied',
+  }),
+  { href: '/auto-apply#queue/needs-you/171', label: 'Back to Auto-apply', activeNav: 'auto-apply' },
+)
+// Anti-loop: coming back from the same job's /apply page must not bounce back to /apply.
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'job', id: 55, search: '?profile_id=9', profileId: '9',
+    previousUrl: '/jobs/55/apply?profile_id=9', savedJourneyHref: '/?view=to-apply',
+  }),
+  { href: '/?view=to-apply', label: 'Back to Journey', activeNav: 'applications' },
+)
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'job', id: 55, search: '?profile_id=9&from=discover&place=Berlin', profileId: '9',
+    previousUrl: '/jobs/55/apply?profile_id=9&from=discover', savedJourneyHref: '/?view=to-apply',
+  }),
+  { href: '/discover?profile_id=9&place=Berlin&view=jobs', label: 'Back to Explore', activeNav: 'directory' },
+)
+// Company detail also returns to the job you came from, while direct links still default to Explore.
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'company', id: 7, search: '?profile_id=9', profileId: '9',
+    previousUrl: '/jobs/55?profile_id=9&from=applications', savedJourneyHref: null,
+  }),
+  { href: '/jobs/55?profile_id=9&from=applications', label: 'Back to job', activeNav: 'applications' },
+)
+assert.deepEqual(
+  resolveDetailBackTarget({
+    kind: 'company', id: 7, search: '?profile_id=9', profileId: '9',
+    previousUrl: null, savedJourneyHref: '/?view=to-apply',
+  }),
+  { href: '/discover?profile_id=9', label: 'Back to Explore', activeNav: 'directory' },
+)
+
+// Application preparation back navigation returns to the exact origin page when navigated directly.
+assert.deepEqual(
+  resolveApplyBackTarget({
+    jobId: 55, search: '?profile_id=9', profileId: '9', previousUrl: '/?view=to-apply',
+  }),
+  { href: '/?view=to-apply', label: 'Journey', activeNav: 'applications' },
+)
+assert.deepEqual(
+  resolveApplyBackTarget({
+    jobId: 55, search: '?profile_id=9', profileId: '9', previousUrl: '/jobs/55?view=jobs&place=Berlin&from=discover',
+  }),
+  { href: '/jobs/55?view=jobs&place=Berlin&from=discover', label: 'Job', activeNav: 'applications' },
+)
+assert.deepEqual(
+  resolveApplyBackTarget({
+    jobId: 55, search: '?profile_id=9&from=auto-apply&return=%23queue%2Fsent%2F42', profileId: '9', previousUrl: null,
+  }),
+  { href: '/auto-apply#queue/sent/42', label: 'Auto-apply', activeNav: 'auto-apply' },
+)
+assert.deepEqual(
+  resolveApplyBackTarget({
+    jobId: 55, search: '?profile_id=9', profileId: '9', previousUrl: '/discover?view=jobs&place=Berlin',
+  }),
+  { href: '/discover?view=jobs&place=Berlin', label: 'Explore', activeNav: 'directory' },
+)
+assert.deepEqual(
+  resolveApplyBackTarget({
+    jobId: 55, search: '?profile_id=9', profileId: '9', previousUrl: null,
+  }),
+  { href: '/jobs/55?profile_id=9', label: 'Job', activeNav: 'applications' },
 )
 
 console.log('Auto-apply workspace model assertions passed')

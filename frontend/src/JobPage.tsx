@@ -235,10 +235,10 @@ export default function JobPage({ job, profileId, onApplicationSaved, onEmailUpd
   const autoAppImportant =
     autoApp !== null && (autoApp.state === 'sent' || autoApp.state === 'uncertain' || autoApp.state === 'dry_run_done')
   const [sentPreviewOpen, setSentPreviewOpen] = useState(
-    () => autoAppImportant || window.location.hash === '#sent-application',
+    () => autoAppImportant || (typeof window !== 'undefined' && window.location?.hash === '#sent-application'),
   )
   useEffect(() => {
-    setSentPreviewOpen(autoAppImportant || window.location.hash === '#sent-application')
+    setSentPreviewOpen(autoAppImportant || (typeof window !== 'undefined' && window.location?.hash === '#sent-application'))
   }, [autoApp?.id, autoAppImportant])
   const linkCompany = !job.company_name_is_employer || job.employer_company_id != null
   const match = job.profile_match
@@ -274,7 +274,7 @@ export default function JobPage({ job, profileId, onApplicationSaved, onEmailUpd
             ? <a className="job-page-primary" href="#sent-application" onClick={() => setSentPreviewOpen(true)}>
               {autoApp.channel === 'email' ? 'View sent email' : 'View sent application'}
             </a>
-            : <a className="job-page-primary" href={buildJobApplyHref(job.id, profileId, window.location.search)}>
+            : <a className="job-page-primary" href={buildJobApplyHref(job.id, profileId, typeof window !== 'undefined' ? window.location?.search ?? '' : '')}>
               {documentsActionLabel(job)}
             </a>}
           <a className="job-page-secondary" href={job.url} target="_blank" rel="noreferrer" onClick={() => { void markOriginalPostOpened() }}>

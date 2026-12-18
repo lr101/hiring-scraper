@@ -219,7 +219,7 @@
 .documents-panel-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 30px; padding: 0 11px; border: 1px solid var(--at-line); border-radius: 7px; background: var(--at-surface); color: var(--at-ink); font: 550 12.5px/1 var(--at-sans); text-decoration: none; cursor: pointer; transition: border-color 120ms, background-color 120ms; }
 .documents-panel-btn:hover:not(:disabled), .documents-panel-btn.is-open { border-color: var(--at-primary-border); background: var(--at-primary-soft); color: var(--at-primary); text-decoration: none; }
 .documents-panel-btn:disabled { color: var(--at-muted); opacity: .65; cursor: progress; }
-.documents-panel-footer { padding-top: 2px; }
+.documents-panel-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 2px; }
 .documents-spinner { width: 11px; height: 11px; border: 2px solid var(--at-primary-border); border-top-color: var(--at-primary); border-radius: 50%; animation: documents-spin 800ms linear infinite; }
 @keyframes documents-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .documents-spinner { animation: none; } .journey2-row-line { transition: none; } }
@@ -227,6 +227,9 @@
 .documents-panel-applied { height: 32px; padding: 0 13px; border: 0; border-radius: 8px; background: var(--at-primary); color: #fff; font: 600 13px var(--at-sans); cursor: pointer; }
 .documents-panel-applied:hover { background: var(--at-primary-hover); }
 .documents-panel-applied:disabled { opacity: .6; cursor: default; }
+.documents-panel-dismiss { height: 32px; padding: 0 13px; border: 1px solid var(--at-line); border-radius: 8px; background: var(--at-surface); color: var(--at-muted); font: 600 13px var(--at-sans); cursor: pointer; transition: border-color 120ms, background-color 120ms, color 120ms; }
+.documents-panel-dismiss:hover:not(:disabled) { border-color: color-mix(in srgb, var(--at-danger) 35%, transparent); background: var(--at-danger-soft); color: var(--at-danger); }
+.documents-panel-dismiss:disabled { opacity: .6; cursor: default; }
 
 /* Changed since last visit */
 .journey2-row.is-unread .journey2-row-title { font-weight: 750; }

@@ -304,6 +304,8 @@ export function buildJobApplyHref(
       const value = current.get(key)
       if (value !== null) params.set(key, value)
     }
+  } else if (from === 'discover') {
+    params.set('from', 'discover')
   }
   const query = params.toString()
   return `/jobs/${jobId}/apply${query ? `?${query}` : ''}`

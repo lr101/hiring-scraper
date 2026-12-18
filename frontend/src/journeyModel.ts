@@ -271,6 +271,19 @@ export function ownStageReason(application: Application): StageReason {
   return { by: 'you', at: application.updated_at, from: application.previous_status ?? null }
 }
 
+const PRE_APPLY_STAGES: ReadonlySet<ApplicationStatus> = new Set(['new', 'open', 'in_gots_hand'])
+const POST_APPLY_STAGES: ReadonlySet<ApplicationStatus> = new Set(['waiting_for_reply', 'automated_application', 'interview'])
+
+/** Quick negative stage action shown on an opened job: Not interested before applying, Rejected after. */
+export function jobNegativeStageAction(
+  status: ApplicationStatus | null | undefined,
+): { status: 'not_interested' | 'rejected'; label: string } | null {
+  if (!status) return null
+  if (PRE_APPLY_STAGES.has(status)) return { status: 'not_interested', label: 'Mark as not interested' }
+  if (POST_APPLY_STAGES.has(status)) return { status: 'rejected', label: 'Mark as rejected' }
+  return null
+}
+
 /** The status filter a cached Journey list URL was requested with (empty means all). */
 export function statusesOfListUrl(url: string): ApplicationStatus[] {
   const value = new URL(url, 'http://localhost').searchParams.get('statuses')
