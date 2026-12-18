@@ -14,9 +14,9 @@ for the concurrency model.
 
 # Local verification
 
-- During development, run focused tests and inexpensive checks relevant to the change. Do not run full quality, browser shard, PostgreSQL regression, or container suites until immediately before a requested GitHub push.
-- Before pushing, follow the host verification commands in `docs/ci.md`: quality checks, frontend build, both browser shards, and the disposable PostgreSQL checks. Run `scripts/ci/run.sh` too when Docker is available. Report any checks that could not run and why; do not claim host checks cover image, container security, or PostgreSQL smoke behavior.
-- PostgreSQL checks create and drop a uniquely named database. Use only a local test server and credentials authorized to create and drop databases, never a production server. The migration check needs PostGIS and pgvector. Follow the guide for connection settings and cleanup.
+- Run only focused tests and checks relevant to the change (e.g., affected unit/integration/frontend tests or targeted checks). Do not run the full quality, browser shard, PostgreSQL regression, or container (`scripts/ci/run.sh`) suites locally before pushing; rely on GitHub Actions to run the full CI suite on the PR.
+- Report which targeted checks ran (and why if a relevant check could not run locally). Do not claim targeted local checks cover full CI, browser shards, container image builds, or PostgreSQL smoke behavior.
+- When running targeted PostgreSQL checks locally, they create and drop a uniquely named database. Use only a local test server and credentials authorized to create and drop databases, never a production server. The migration check needs PostGIS and pgvector. See `docs/ci.md` for connection settings, sandboxing, and full CI commands when needed.
 - Install missing tools or dependencies using the repository's pinned versions and lockfiles where practical. Never print database credentials or read private environment files into logs.
 
 # Regression rules

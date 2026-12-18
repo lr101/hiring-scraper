@@ -32,7 +32,7 @@ ownership repair and another status read must succeed.
 
 ### Local PostgreSQL checks
 
-Before pushing, a local PostgreSQL server can run the real concurrency regressions and migration graph without Docker. Install PostgreSQL client tools, PostGIS and pgvector on the server; the container pins pgvector `v0.8.7` in `docker/Dockerfile.postgres`. Migrations require a cluster role named `hiring_app` for grants; if absent on a dedicated local test server, an administrator can create it with `CREATE ROLE hiring_app NOLOGIN;`. The connecting role must be able to create and drop databases and install those extensions (normally a local superuser). Configure libpq's `PGHOST`, `PGPORT`, and `PGUSER` for a **local test server**, and use a `.pgpass` file if authentication needs a password. Then run:
+When needed, a local PostgreSQL server can run the real concurrency regressions and migration graph without Docker. Install PostgreSQL client tools, PostGIS and pgvector on the server; the container pins pgvector `v0.8.7` in `docker/Dockerfile.postgres`. Migrations require a cluster role named `hiring_app` for grants; if absent on a dedicated local test server, an administrator can create it with `CREATE ROLE hiring_app NOLOGIN;`. The connecting role must be able to create and drop databases and install those extensions (normally a local superuser). Configure libpq's `PGHOST`, `PGPORT`, and `PGUSER` for a **local test server**, and use a `.pgpass` file if authentication needs a password. Then run:
 
 ```bash
 HIRING_LOCAL_POSTGRES=1 mise exec -- bash scripts/ci/postgres-local.sh
