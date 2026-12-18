@@ -176,7 +176,11 @@ class ProductionPreparationTests(unittest.TestCase):
           });
         })();""")
         self.page.goto(self.origin + '/jobs/1574/apply?profile_id=1')
+        toolbar = self.page.get_by_role('toolbar', name='Document editor controls')
+        expect(toolbar.get_by_role('button', name='Select', exact=True)).to_have_attribute('aria-pressed', 'true')
         paragraph = self.page.locator('[data-editable-unit="u-p1"]')
+        expect(paragraph).to_have_count(0)
+        toolbar.get_by_role('button', name='Edit', exact=True).click()
         expect(paragraph).to_have_attribute('contenteditable', 'true')
         result = paragraph.evaluate("""el => {
           const drop = new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: new DataTransfer()});
@@ -197,6 +201,8 @@ class ProductionPreparationTests(unittest.TestCase):
         initial = self.context.request.put(endpoint, data={'body': letter(), 'expected_version': 0})
         self.assertTrue(initial.ok, initial.text())
         self.page.goto(self.origin + '/jobs/1574/apply?profile_id=1')
+        toolbar = self.page.get_by_role('toolbar', name='Document editor controls')
+        toolbar.get_by_role('button', name='Edit', exact=True).click()
         paragraph = self.page.locator('[data-editable-unit="u-p1"]')
         expect(paragraph).to_have_text('I build reliable services.')
         server_edit = self.context.request.put(endpoint, data={
