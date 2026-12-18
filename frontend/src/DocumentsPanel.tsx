@@ -3,9 +3,10 @@ import type { ReactNode } from 'react'
 import { invalidateCache } from './apiCache'
 import { saveStage } from './StageSelect'
 import type { Application, ApplicationStatus } from './applications'
-import { applicationStartLink, pollDocumentPdf, taskErrorMessage } from './applicationDocuments'
+import { pollDocumentPdf, taskErrorMessage } from './applicationDocuments'
 import type { Task } from './applicationDocuments'
-import { documentCopy, documentLabel } from './journeyModel'
+import { buildJobApplyHref } from './autoApply/workspaceModel'
+import { documentCopy, documentLabel, jobNegativeStageAction } from './journeyModel'
 import type { DocumentStatus } from './journeyModel'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -43,14 +44,14 @@ export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, s
   jobId: number
   documents: DocumentStatus | undefined
   jobOpen: boolean
-  /** The application's stage; "Mark as applied" shows while it is not applied yet. */
+  /** The application's stage; controls quick stage buttons ("Mark as applied", "Mark as not interested" / "Mark as rejected"). */
   status?: ApplicationStatus
   onApplied?: (application: Application) => void
   /** Compact unified footer bar for Journey expanded rows: "PDFs & copy" sits last so its tray opens directly underneath. */
   compact?: boolean
   leadingActions?: ReactNode
 }) {
-  const [marking, setMarking] = useState(false)
+  const [savingStage, setSavingStage] = useState<ApplicationStatus | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [task, setTask] = useState<Task | null>(null)
   const [polling, setPolling] = useState(documents?.state === 'generating')
@@ -137,16 +138,21 @@ export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, s
     }
   }
 
-  async function markApplied() {
-    if (marking) return
-    setMarking(true)
+  async function updateStage(next: ApplicationStatus) {
+    if (savingStage !== null) return
+    setSavingStage(next)
     setError('')
     try {
-      onApplied?.(await saveStage(profileId, jobId, 'waiting_for_reply'))
+      onApplied?.(await saveStage(profileId, jobId, next))
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Could not mark this application as sent.')
+      const fallback = next === 'waiting_for_reply'
+        ? 'Could not mark this application as sent.'
+        : next === 'rejected'
+          ? 'Could not mark this application as rejected.'
+          : 'Could not mark this role as not interested.'
+      setError(reason instanceof Error ? reason.message : fallback)
     } finally {
-      setMarking(false)
+      setSavingStage(null)
     }
   }
 
@@ -161,6 +167,8 @@ export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, s
   const versions = documents?.versions ?? {}
   const pdfs = (['cv', 'letter'] as const).filter(kind => versions[kind])
   const canMarkApplied = status !== undefined && NOT_YET_APPLIED.has(status) && pdfs.length > 0 && !running
+  const negativeAction = jobNegativeStageAction(status)
+  const editDocsHref = buildJobApplyHref(jobId, profileId, typeof window !== 'undefined' ? window.location?.search ?? '' : '')
   const hasCopy = !running && Boolean(versions.letter)
 
   if (compact) {
@@ -237,13 +245,18 @@ export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, s
         onClick={() => void openPdf(kind, versions[kind]!)}>
         {pdfBusy === kind ? `Rendering ${KIND_LABELS[kind]}…` : `${KIND_LABELS[kind]} PDF ↗`}
       </button>)}
-      <a className="documents-panel-btn" href={applicationStartLink(jobId, profileId)}>Edit documents</a>
+      <a className="documents-panel-btn" href={editDocsHref}>Edit documents</a>
     </div>
     {!running && versions.letter && <CopyDetails profileId={profileId} jobId={jobId} letterVersion={versions.letter} />}
-    {canMarkApplied && <div className="documents-panel-footer">
-      <button type="button" className="documents-panel-applied" disabled={marking} onClick={() => void markApplied()}>
-        {marking ? 'Saving…' : 'Mark as applied'}
-      </button>
+    {(canMarkApplied || negativeAction) && <div className="documents-panel-footer">
+      {canMarkApplied && <button type="button" className="documents-panel-applied" disabled={savingStage !== null}
+        onClick={() => void updateStage('waiting_for_reply')}>
+        {savingStage === 'waiting_for_reply' ? 'Saving…' : 'Mark as applied'}
+      </button>}
+      {negativeAction && <button type="button" className="documents-panel-dismiss" disabled={savingStage !== null}
+        onClick={() => void updateStage(negativeAction.status)}>
+        {savingStage === negativeAction.status ? 'Saving…' : negativeAction.label}
+      </button>}
     </div>}
   </div>
 }

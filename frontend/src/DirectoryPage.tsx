@@ -859,6 +859,7 @@ export default function DirectoryPage() {
               {jobs.map(job => {
                 const jobHref = new URLSearchParams(window.location.search)
                 if (job.profile_id) jobHref.set('profile_id', String(job.profile_id))
+                jobHref.set('from', 'discover')
                 return <ExploreRow key={`${job.profile_id ?? 'all'}:${job.id}`} job={job} href={`/jobs/${job.id}?${jobHref}`}
                   expanded={expandedJob === job.id} onToggle={() => setExpandedJob(open => open === job.id ? null : job.id)}
                   onSaved={(_row, saved) => jobSaved(job, saved)} onError={setTrackingError}

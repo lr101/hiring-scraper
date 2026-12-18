@@ -18,6 +18,7 @@ import ApplySessionPanel from './ApplySessionPanel'
 import type { ApplyPanelStatus } from './ApplySessionPanel'
 import type { Profile } from './profile'
 import { parseAutoApplyOrigin } from './autoApply/workspaceModel'
+import { readSafePreviousUrl, resolveApplyBackTarget } from './navigation'
 import { goBackOrNavigate } from './router'
 import './application-preparation.css'
 
@@ -41,6 +42,9 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
   const [data, setData] = useState<{ job: Job; profiles: Profile[] }>()
   const [profileId, setProfileId] = useState(new URLSearchParams(location.search).get('profile_id') ?? '')
   const [error, setError] = useState('')
+  const [initialPreviousUrl] = useState<string | null>(() =>
+    readSafePreviousUrl(window.history.state, window.location.origin),
+  )
 
   useEffect(() => {
     const controller = new AbortController()
@@ -70,19 +74,16 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
     if (startProfileId === undefined) return
     void fetch(`${API}/api/v1/profiles/${startProfileId}/applications/${jobId}/start`, { method: 'POST' }).catch(() => undefined)
   }, [jobId, startProfileId])
-  const backToAutoApplyDirect = autoApplyOrigin.fromAutoApply && !autoApplyOrigin.viaJob
-  const backToJobHref = (() => {
-    const p = new URLSearchParams(window.location.search)
-    p.delete('via')
-    p.delete('tab')
-    if (profileId) p.set('profile_id', profileId)
-    return `/jobs/${jobId}${p.size ? `?${p}` : ''}`
-  })()
-  const backHref = backToAutoApplyDirect ? autoApplyOrigin.returnHref : backToJobHref
-  const backLabel = backToAutoApplyDirect ? 'Auto-apply' : 'Job'
+  const { href: backHref, label: backLabel, activeNav } = resolveApplyBackTarget({
+    jobId,
+    search: window.location.search,
+    profileId,
+    previousUrl: initialPreviousUrl,
+    origin: window.location.origin,
+  })
 
   return <div className="app-shell application-workspace">
-    <SiteHeader active={autoApplyOrigin.fromAutoApply ? 'auto-apply' : 'applications'} />
+    <SiteHeader active={activeNav} />
     <main id="main-content" className="content application-finish-page apply-shell">
       <div className="apply-topbar">
         <a

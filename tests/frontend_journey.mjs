@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {
-  applyStageToPage, bucketCount, bucketHelp, journeyBuckets, mailBadgeMeta, readBucket, relativeDate, stageHelp,
-  stageReasonText, statusesOfListUrl,
+  applyStageToPage, bucketCount, bucketHelp, jobNegativeStageAction, journeyBuckets, mailBadgeMeta, readBucket,
+  relativeDate, stageHelp, stageReasonText, statusesOfListUrl,
 } from '../frontend/src/journeyModel.ts'
 import {
   fetchCached, invalidateCache, readCache, updateCache, writeCache,
@@ -189,5 +189,16 @@ assert.equal(interviewBadge.count, 1)
 assert.equal(interviewBadge.kind, 'interview')
 assert.equal(interviewBadge.hasSuggestion, false)
 assert.match(interviewBadge.ariaLabel, /1 email detected.*Interview: Interview invite/)
+
+// Opened-job quick negative stage action: Not interested before applying, Rejected after, omitted once ended.
+for (const status of ['new', 'open', 'in_gots_hand']) {
+  assert.deepEqual(jobNegativeStageAction(status), { status: 'not_interested', label: 'Mark as not interested' })
+}
+for (const status of ['waiting_for_reply', 'automated_application', 'interview']) {
+  assert.deepEqual(jobNegativeStageAction(status), { status: 'rejected', label: 'Mark as rejected' })
+}
+for (const status of ['not_interested', 'rejected', 'accepted', 'closed', null, undefined]) {
+  assert.equal(jobNegativeStageAction(status), null)
+}
 
 console.log('frontend journey checks passed')

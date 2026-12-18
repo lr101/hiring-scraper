@@ -385,6 +385,50 @@ try {
   assert.match(inspectorHtml, /Re-render PDFs/)
   assert.match(inspectorHtml, /<iframe[^>]*src="\/api\/v1\/auto-apply\/applications\/171\/documents\/letter\/pdf#view=FitH"/)
   console.log('Auto-apply workspace SSR & hyphen wrapping assertions passed')
+
+  const { default: DocumentsPanel } = await server.ssrLoadModule('/src/DocumentsPanel.tsx')
+  const renderDocsPanel = (props) => renderToStaticMarkup(React.createElement(DocumentsPanel, {
+    profileId: 9,
+    jobId: 55,
+    jobOpen: true,
+    ...props,
+  }))
+  const readyPreApply = renderDocsPanel({
+    status: 'open',
+    documents: { state: 'ready', cv: true, letter: true, hand_edited: false, updated_at: null, versions: { cv: 1, letter: 1 } },
+  })
+  assert.match(readyPreApply, /Mark as applied/)
+  assert.match(readyPreApply, /Mark as not interested/)
+
+  const noDocsPreApply = renderDocsPanel({
+    status: 'new',
+    documents: { state: 'none', cv: false, letter: false, hand_edited: false, updated_at: null },
+  })
+  assert.doesNotMatch(noDocsPreApply, /Mark as applied/)
+  assert.match(noDocsPreApply, /Mark as not interested/)
+
+  const postApply = renderDocsPanel({
+    status: 'waiting_for_reply',
+    documents: { state: 'ready', cv: true, letter: true, hand_edited: false, updated_at: null, versions: { cv: 1, letter: 1 } },
+  })
+  assert.doesNotMatch(postApply, /Mark as applied/)
+  assert.match(postApply, /Mark as rejected/)
+
+  for (const endedStatus of ['not_interested', 'rejected', 'accepted', 'closed']) {
+    const endedHtml = renderDocsPanel({
+      status: endedStatus,
+      documents: { state: 'ready', cv: true, letter: true, hand_edited: false, updated_at: null, versions: { cv: 1, letter: 1 } },
+    })
+    assert.doesNotMatch(endedHtml, /Mark as applied|Mark as not interested|Mark as rejected/)
+  }
+
+  const compactRow = renderDocsPanel({
+    compact: true,
+    status: 'open',
+    documents: { state: 'ready', cv: true, letter: true, hand_edited: false, updated_at: null, versions: { cv: 1, letter: 1 } },
+  })
+  assert.doesNotMatch(compactRow, /documents-panel-footer/)
+  console.log('DocumentsPanel quick stage action assertions passed')
 } finally {
   await server.close()
 }
