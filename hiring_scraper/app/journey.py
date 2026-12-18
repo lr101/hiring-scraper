@@ -6,9 +6,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import and_, case, func, or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text, true
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, aliased, joinedload, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, lazyload, selectinload
 
 from hiring_scraper.app import matching_budget, search_snapshots
 from hiring_scraper.app.application_deduplication import index_vacancy_identities
@@ -65,34 +65,39 @@ def _application_momentum_json(session: Session) -> dict[str, int]:
     week_start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=now.weekday())
     weekly_jobs: dict[datetime, set[Any]] = {}
     lifetime_jobs: set[Any] = set()
-    logical_job_id = func.coalesce(JobVacancyGroup.vacancy_group_id, Job.id)
-    applied_events = session.execute(select(
+    logical_job_id = func.coalesce(JobVacancyGroup.vacancy_group_id, ApplicationMomentumEvent.job_id)
+    events = session.execute(select(
+        ApplicationMomentumEvent.event_type,
         logical_job_id,
         ApplicationMomentumEvent.sheet_row_key,
         ApplicationMomentumEvent.occurred_at,
         ApplicationMomentumEvent.is_legacy,
     ).select_from(ApplicationMomentumEvent)
-        .outerjoin(Job, Job.id == ApplicationMomentumEvent.job_id)
-        .outerjoin(JobVacancyGroup, JobVacancyGroup.job_id == Job.id)
-        .where(ApplicationMomentumEvent.event_type == 'applied')
+        .outerjoin(JobVacancyGroup, JobVacancyGroup.job_id == ApplicationMomentumEvent.job_id)
+        .where(ApplicationMomentumEvent.event_type.in_(('applied', 'interview', 'accepted')))
         .order_by(ApplicationMomentumEvent.occurred_at, ApplicationMomentumEvent.id)).all()
     counted_weekly_keys: set[Any] = set()
-    seen_sheet_keys: set[str] = set()
-    for job_id, sheet_row_key, occurred_at, is_legacy in applied_events:
+    seen_sheet_keys: dict[str, set[str]] = {'applied': set(), 'interview': set(), 'accepted': set()}
+    distinct_keys: dict[str, set[Any]] = {'interview': set(), 'accepted': set()}
+    for event_type, job_id, sheet_row_key, occurred_at, is_legacy in events:
         if sheet_row_key:
-            if sheet_row_key in seen_sheet_keys:
+            seen_for_type = seen_sheet_keys[event_type]
+            if sheet_row_key in seen_for_type:
                 continue
-            seen_sheet_keys.add(sheet_row_key)
+            seen_for_type.add(sheet_row_key)
         entity_key: Any = ('job', int(job_id)) if job_id is not None else ('sheet', sheet_row_key)
         if entity_key == ('sheet', None):
             continue
-        lifetime_jobs.add(entity_key)
-        if is_legacy or entity_key in counted_weekly_keys:
-            continue
-        counted_weekly_keys.add(entity_key)
-        occurred_at = occurred_at.replace(tzinfo=timezone.utc) if occurred_at.tzinfo is None else occurred_at.astimezone(timezone.utc)
-        event_week = occurred_at.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=occurred_at.weekday())
-        weekly_jobs.setdefault(event_week, set()).add(entity_key)
+        if event_type == 'applied':
+            lifetime_jobs.add(entity_key)
+            if is_legacy or entity_key in counted_weekly_keys:
+                continue
+            counted_weekly_keys.add(entity_key)
+            occurred_at = occurred_at.replace(tzinfo=timezone.utc) if occurred_at.tzinfo is None else occurred_at.astimezone(timezone.utc)
+            event_week = occurred_at.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=occurred_at.weekday())
+            weekly_jobs.setdefault(event_week, set()).add(entity_key)
+        else:
+            distinct_keys[event_type].add(entity_key)
 
     weekly_goal = APPLICATION_WEEKLY_GOAL
     applied_this_week = len(weekly_jobs.get(week_start, set()))
@@ -104,36 +109,13 @@ def _application_momentum_json(session: Session) -> dict[str, int]:
         successful_weeks += 1
         streak_week -= timedelta(days=7)
 
-    def _distinct_event_count(event_type: str) -> int:
-        rows = session.execute(select(
-            logical_job_id,
-            ApplicationMomentumEvent.sheet_row_key,
-        ).select_from(ApplicationMomentumEvent)
-            .outerjoin(Job, Job.id == ApplicationMomentumEvent.job_id)
-            .outerjoin(JobVacancyGroup, JobVacancyGroup.job_id == Job.id)
-            .where(ApplicationMomentumEvent.event_type == event_type)).all()
-        keys: set[Any] = set()
-        seen_sheets: set[str] = set()
-        for jid, skey in rows:
-            if skey:
-                if skey in seen_sheets:
-                    continue
-                seen_sheets.add(skey)
-            if jid is not None:
-                keys.add(('job', int(jid)))
-            elif skey is not None:
-                keys.add(('sheet', skey))
-        return len(keys)
-
-    interview_count = _distinct_event_count('interview')
-    jobs_won = _distinct_event_count('accepted')
     return {
         'weekly_goal': weekly_goal,
         'applied_this_week': applied_this_week,
         'lifetime_applied': len(lifetime_jobs),
         'successful_weeks': successful_weeks,
-        'interview_count': interview_count,
-        'jobs_won': jobs_won,
+        'interview_count': len(distinct_keys['interview']),
+        'jobs_won': len(distinct_keys['accepted']),
     }
 
 
@@ -145,17 +127,35 @@ def get_application_momentum(session: Session = Depends(get_session)) -> dict[st
 @router.put('/api/v1/profiles/{profile_id}/applications/{job_id}')
 def set_job_application(profile_id: int, job_id: int, request: ApplicationRequest,
                         session: Session = Depends(get_session)) -> dict[str, Any]:
-    require_profile(profile_id, session)
+    if session.scalar(select(UserProfile.id).where(UserProfile.id == profile_id)) is None:
+        raise HTTPException(status_code=404, detail='Profile not found')
     index_vacancy_identities(session, [job_id])
     session.commit()
     session.execute(text('SELECT pg_advisory_xact_lock(85793011, 12)'))
-    job = session.scalar(select(Job).where(Job.id == job_id).with_for_update(key_share=True)
-                         .execution_options(populate_existing=True))
+    job = session.scalar(
+        select(Job)
+        .where(Job.id == job_id)
+        .options(joinedload(Job.vacancy_group))
+        .with_for_update(of=Job, key_share=True)
+        .execution_options(populate_existing=True)
+    )
     if job is None:
         raise HTTPException(status_code=404, detail='Job not found')
     if not hold_profiles(session, [profile_id]):
         raise HTTPException(status_code=404, detail='Profile not found')
-    canonical_application = canonical_application_states_for_jobs(session, profile_id, [job]).get(job.id)
+    scope_job_ids: set[int] | None = None
+    if job.vacancy_group_id is not None:
+        scope_job_ids = set(session.scalars(
+            select(JobVacancyGroup.job_id).where(JobVacancyGroup.vacancy_group_id == job.vacancy_group_id)
+        ).all())
+        scope_job_ids.add(job.id)
+        states = canonical_application_states(session, [profile_id], job_ids=scope_job_ids)
+        canonical_application = (
+            next((state for state in states if state.job_id == job.id), None)
+            or next((state for state in states if state.vacancy_group_id == job.vacancy_group_id), None)
+        )
+    else:
+        canonical_application = canonical_application_states_for_jobs(session, profile_id, [job]).get(job.id)
     previous_status = canonical_application.status if canonical_application else None
     requested_status = request.status
     if (canonical_application is not None and canonical_application.job_id != job.id
@@ -183,8 +183,11 @@ def set_job_application(profile_id: int, job_id: int, request: ApplicationReques
                 'previous_status': case((JobApplication.status != request.status, JobApplication.status),
                                         else_=JobApplication.previous_status),
                 'updated_at': now,
-            })
-    session.execute(statement)
+            }).returning(
+                JobApplication.profile_id, JobApplication.job_id, JobApplication.status,
+                JobApplication.previous_status, JobApplication.created_at, JobApplication.updated_at,
+            )
+    saved_row = session.execute(statement).one()
     momentum_event_type = {
         'waiting_for_reply': 'applied',
         'automated_application': 'applied',
@@ -214,18 +217,18 @@ def set_job_application(profile_id: int, job_id: int, request: ApplicationReques
         enqueue_priority_if_needed(session, target_job_id, is_active=target_active)
     session.commit()
     if request.status != 'new':
-        _retire_auto_apply_rows(session, target_job_id)
-    application = session.scalar(select(JobApplication).where(
-        JobApplication.profile_id == profile_id, JobApplication.job_id == target_job_id)
-        .execution_options(populate_existing=True))
-    return application_json(application)
+        _retire_auto_apply_rows(session, target_job_id, scope_job_ids=scope_job_ids)
+    return application_json(saved_row)
 
 
-def _retire_auto_apply_rows(session: Session, job_id: int) -> None:
+def _retire_auto_apply_rows(session: Session, job_id: int, *, scope_job_ids: set[int] | None = None) -> None:
     """Drop the job from the auto-apply queue now; the worker sweep retries if this fails."""
     from hiring_scraper.app import auto_apply
     try:
-        auto_apply.retire_superseded_for_job(session, job_id)
+        if scope_job_ids is not None:
+            auto_apply.retire_superseded_rows(session, job_ids=scope_job_ids)
+        else:
+            auto_apply.retire_superseded_for_job(session, job_id)
         session.commit()
     except SQLAlchemyError:
         session.rollback()
@@ -268,7 +271,7 @@ def list_job_applications(profile_id: int,
                           key=lambda row: (row.updated_rank, row.id), reverse=True)[offset:offset + limit]
     jobs = session.scalars(select(Job).where(Job.id.in_({row.job_id for row in applications})).options(
         joinedload(Job.feed).joinedload(JobFeed.company), joinedload(Job.employer_company),
-        selectinload(Job.locations))).unique().all()
+        selectinload(Job.locations), lazyload(Job.vacancy_group))).unique().all() if applications else []
     jobs_by_id = {job.id: job for job in jobs}
     items = []
     for application in applications:
@@ -285,8 +288,8 @@ def _analysis_backlog(session, profile_ids) -> int:
     from hiring_scraper.app.analysis_gate import eligible_analysis_queue_statement
     from hiring_scraper.app.models import MatchEvidenceQueue
     now = utcnow()
-    eligible = eligible_analysis_queue_statement().subquery()
-    analysis = select(eligible.c.job_id).where(or_(eligible.c.retry_at.is_(None), eligible.c.retry_at <= now))
+    eligible = eligible_analysis_queue_statement(due_before=now).subquery()
+    analysis = select(eligible.c.job_id)
     evidence = (select(MatchEvidenceQueue.job_id).join(Job, Job.id == MatchEvidenceQueue.job_id)
                 .where(Job.is_active.is_(True), MatchEvidenceQueue.profile_id.in_(list(profile_ids)),
                        or_(MatchEvidenceQueue.retry_at.is_(None), MatchEvidenceQueue.retry_at <= now)))
@@ -306,18 +309,42 @@ def analysis_progress(session, profile_ids) -> dict[str, Any]:
     active = Job.is_active.is_(True)
     max_days = max_age_days()
     min_sim = min_similarity()
-    eligible = eligible_analysis_queue_statement(max_days=max_days, min_sim=min_sim).cte('eligible_analysis_queue')
+    eligible = (eligible_analysis_queue_statement(max_days=max_days, min_sim=min_sim)
+                .cte('eligible_analysis_queue').prefix_with('MATERIALIZED'))
 
     total_active = int(session.scalar(select(func.count()).select_from(Job).where(active)) or 0)
-    in_gated_queue = exists().where(eligible.c.job_id == JobAnalysis.job_id)
-    analysed = session.execute(
-        select(func.count().filter(JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES), ~in_gated_queue),
-               func.count().filter(JobAnalysis.status == 'failed', ~in_gated_queue),
-               func.count().filter(JobAnalysis.analysed_at >= hour_ago,
-                                   JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES)),
-               func.count().filter(JobAnalysis.analysed_at >= now - timedelta(days=1),
-                                   JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES)))
-        .select_from(JobAnalysis).join(Job, Job.id == JobAnalysis.job_id).where(active)).one()
+    analysed_subq = (
+        select(
+            func.count().filter(JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES), eligible.c.job_id.is_(None)).label('done_count'),
+            func.count().filter(JobAnalysis.status == 'failed', eligible.c.job_id.is_(None)).label('failed_count'),
+            func.count().filter(JobAnalysis.analysed_at >= hour_ago,
+                                JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES)).label('last_hour_count'),
+            func.count().filter(JobAnalysis.analysed_at >= now - timedelta(days=1),
+                                JobAnalysis.status.in_(USABLE_ANALYSIS_STATUSES)).label('last_day_count'),
+        )
+        .select_from(JobAnalysis)
+        .join(Job, Job.id == JobAnalysis.job_id)
+        .outerjoin(eligible, eligible.c.job_id == JobAnalysis.job_id)
+        .where(active)
+        .subquery('analysed_counts')
+    )
+    waiting_subq = (
+        select(
+            func.count().filter(or_(eligible.c.retry_at.is_(None), eligible.c.retry_at <= now)).label('queued_count'),
+            func.count().filter(eligible.c.retry_at > now).label('retrying_count'),
+        )
+        .select_from(eligible)
+        .subquery('waiting_counts')
+    )
+    done_count, failed_count, last_hour_count, last_day_count, queued_count, retrying_count = (
+        int(value or 0) for value in session.execute(
+            select(
+                analysed_subq.c.done_count, analysed_subq.c.failed_count,
+                analysed_subq.c.last_hour_count, analysed_subq.c.last_day_count,
+                waiting_subq.c.queued_count, waiting_subq.c.retrying_count,
+            ).select_from(analysed_subq.join(waiting_subq, true()))
+        ).one()
+    )
     has_analysis = exists().where(JobAnalysis.job_id == JobAnalysisQueue.job_id)
     awaiting_prerank = and_(
         JobAnalysisQueue.priority.is_(False),
@@ -326,18 +353,9 @@ def analysis_progress(session, profile_ids) -> dict[str, Any]:
         fresh_job_clause(max_days=max_days),
         JobAnalysisQueue.similarity.is_(None),
     )
-    waiting = session.execute(
-        select(
-            func.count().filter(or_(eligible.c.retry_at.is_(None), eligible.c.retry_at <= now)),
-            func.count().filter(eligible.c.retry_at > now),
-        )
-        .select_from(eligible)).one()
     awaiting_count = int(session.scalar(
         select(func.count()).select_from(JobAnalysisQueue).join(Job, Job.id == JobAnalysisQueue.job_id)
         .where(active, awaiting_prerank)) or 0)
-    done_count, failed_count, last_hour_count = int(analysed[0]), int(analysed[1]), int(analysed[2])
-    last_day_count = int(analysed[3])
-    queued_count, retrying_count = int(waiting[0]), int(waiting[1])
     skipped_count = max(0, total_active - done_count - failed_count - queued_count - retrying_count - awaiting_count)
     postings = {
         'done': done_count,
@@ -429,7 +447,7 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
     applications = sorted(applications, key=order, reverse=True)[offset:offset + limit]
     jobs = session.scalars(select(Job).where(Job.id.in_({row.job_id for row in applications})).options(
         joinedload(Job.feed).joinedload(JobFeed.company), joinedload(Job.employer_company),
-        selectinload(Job.locations))).unique().all() if applications else []
+        selectinload(Job.locations), lazyload(Job.vacancy_group))).unique().all() if applications else []
     jobs_by_id = {job.id: job for job in jobs}
     profiles_by_id = {profile.id: profile for profile in profiles}
     from hiring_scraper.app.job_search import _profile_index_version
@@ -482,11 +500,12 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
         cards[pair] = card
     from hiring_scraper.app import journey_context
     page_jobs = [jobs_by_id[row.job_id] for row in applications]
-    documents = journey_context.document_status(session, displayed_pairs, jobs=jobs_by_id)
-    auto_applications = journey_context.auto_apply_summary(session, displayed_pairs)
-    emails = journey_context.email_summary(session, [job.id for job in page_jobs])
-    history = journey_context.employer_history(session, selected_ids, page_jobs)
-    reasons = journey_context.stage_reasons(session, applications, jobs=jobs_by_id, auto_applications=auto_applications)
+    with journey_context.page_context(session, [job.id for job in page_jobs]):
+        documents = journey_context.document_status(session, displayed_pairs, jobs=jobs_by_id)
+        auto_applications = journey_context.auto_apply_summary(session, displayed_pairs)
+        emails = journey_context.email_summary(session, [job.id for job in page_jobs])
+        history = journey_context.employer_history(session, selected_ids, page_jobs)
+        reasons = journey_context.stage_reasons(session, applications, jobs=jobs_by_id, auto_applications=auto_applications)
     items = []
     for application in applications:
         job = jobs_by_id[application.job_id]
@@ -504,10 +523,12 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
         item['stage_reason'] = reasons[pair]
         items.append(item)
     analysis_backlog = _analysis_backlog(session, selected_ids)
-    from hiring_scraper.app.application_documents_v2 import stale_journey_summary
+    from hiring_scraper.app.application_documents_v2 import _UNSET as DOC_CV_UNSET, stale_journey_summary
     stale_documents = {'stale_count': 0, 'in_progress_count': 0, 'hand_edited_count': 0}
     for profile_id in selected_ids:
-        part = stale_journey_summary(session, profile_id)
+        profile_obj = profiles_by_id[profile_id]
+        cv_arg = getattr(profile_obj, 'cv', DOC_CV_UNSET) if hasattr(profile_obj, 'cv') else DOC_CV_UNSET
+        part = stale_journey_summary(session, profile_id, canonical_states=canonical_states, cv=cv_arg)
         stale_documents['stale_count'] += part['stale_count']
         stale_documents['in_progress_count'] += part['in_progress_count']
         stale_documents['hand_edited_count'] += part['hand_edited_count']

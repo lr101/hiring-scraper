@@ -3551,8 +3551,17 @@ def retire_superseded_once(*, session_factory=None) -> int:
         return retire_superseded_rows(session)
 
 
-def retire_superseded_for_job(session: Session, job_id: int) -> int:
-    job = session.get(Job, job_id)
+def retire_superseded_for_job(session: Session, job_id: int, *, job: Job | None = None) -> int:
+    if job is None:
+        job = session.scalar(
+            select(Job)
+            .where(Job.id == job_id)
+            .options(
+                joinedload(Job.feed).joinedload(JobFeed.company),
+                selectinload(Job.locations),
+                joinedload(Job.vacancy_group),
+            )
+        )
     scope = vacancy_scope(session, job)[1] if job is not None else {job_id}
     return retire_superseded_rows(session, job_ids=scope)
 
@@ -4846,8 +4855,16 @@ def auto_application_json(
     return payload
 
 
-def latest_auto_application_for_job(session: Session, profile_id: int, job: Job) -> AutoApplication | None:
-    _canonical, job_ids, all_keys = vacancy_scope(session, job)
+def latest_auto_application_for_job(
+    session: Session,
+    profile_id: int,
+    job: Job,
+    *,
+    scope: tuple[str, set[int], set[str]] | None = None,
+) -> AutoApplication | None:
+    from sqlalchemy.orm import lazyload
+
+    _canonical, job_ids, all_keys = scope if scope is not None else vacancy_scope(session, job)
     state_priority = case(
         (AutoApplication.state == 'sent', 0),
         (AutoApplication.state == 'uncertain', 1),
@@ -4867,6 +4884,7 @@ def latest_auto_application_for_job(session: Session, profile_id: int, job: Job)
         .options(
             joinedload(AutoApplication.job).joinedload(Job.employer_company),
             joinedload(AutoApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
+            joinedload(AutoApplication.job).lazyload(Job.vacancy_group),
         )
         .where(
             AutoApplication.profile_id == profile_id,

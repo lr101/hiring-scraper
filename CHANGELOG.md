@@ -22,6 +22,7 @@
 - Journey is an inbox-style list. Each row shows match score, document status, auto-apply state, matched emails and the last application to the same employer. Rows expand in place or preview beside the list, and a swipe left dismisses a job. Changed rows are marked like unread mail, and the page returns to where you left it. Each job says who moved it into its stage. Shortlist is now called To apply. Weekly goals, momentum and Today's focus are removed.
 - The documents section regenerates in place with live status, opens PDFs directly and copies paste-ready application text.
 - Explore uses the same list for jobs that are not in your Journey yet, ordered by stored match score. Sorting by match no longer falls back to discovery order.
+- Database queries for Journey, Explore, job details, momentum, analysis progress, and stage updates use targeted PostgreSQL indexes, scalar projections, deferred-join pagination, and shared vacancy-group lookups to avoid N+1 and full-inventory scans.
 - Matching defaults to GPT-6 Luna through ChatGPT. Select local models explicitly in Settings. A CEFR level shortfall lowers the score while keeping the job visible.
 - Missing jobs close after two complete scans. Partial inventories cannot establish that a vacancy disappeared.
 - Background workers skip unchanged records and retry transient database failures without repeating completed crawls.

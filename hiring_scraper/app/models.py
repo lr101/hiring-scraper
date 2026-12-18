@@ -537,6 +537,7 @@ class ApplicationMomentumEvent(Base):
         CheckConstraint("job_id IS NOT NULL OR sheet_row_key IS NOT NULL",
                         name="ck_application_momentum_target"),
         Index("ix_application_momentum_events_type_date", "event_type", "occurred_at"),
+        Index("ix_application_momentum_events_profile_type_date", "profile_id", "event_type", text("occurred_at DESC")),
         Index("ix_application_momentum_events_job", "job_id"),
         Index("uq_application_momentum_sheet_row", "profile_id", "event_type", "sheet_row_key",
               unique=True, postgresql_where=text("sheet_row_key IS NOT NULL")),
@@ -615,6 +616,8 @@ class JobAnalysisQueue(Base):
         Index('ix_job_analysis_queue_priority', 'similarity', 'job_id',
               postgresql_where=text('priority IS TRUE')),
         Index('ix_job_analysis_queue_scored', 'profile_set_hash', 'similarity', 'job_id',
+              postgresql_where=text('similarity IS NOT NULL')),
+        Index('ix_job_analysis_queue_similarity_job', 'similarity', 'job_id',
               postgresql_where=text('similarity IS NOT NULL')),
         Index('ix_job_analysis_queue_prerank', 'profile_set_hash', 'job_id'),
     )
@@ -754,6 +757,8 @@ class JobSearchResult(Base):
     __table_args__ = (
         Index("ix_job_search_results_snapshot_sort",
               "snapshot_key", "posted_rank", "discovered_rank", "job_id"),
+        Index("ix_job_search_results_snapshot_discovered",
+              "snapshot_key", text("discovered_rank DESC"), text("posted_rank DESC"), "title_sort", "job_id"),
     )
 
     snapshot_key: Mapped[str] = mapped_column(
@@ -888,6 +893,8 @@ class ApplicationDocument(Base):
         Index('ix_application_documents_job', 'job_id'),
         Index('ix_application_documents_ai_created_at', 'created_at', 'profile_id', 'job_id', 'kind', 'version',
               postgresql_where=text("origin = 'ai'")),
+        Index('ix_application_documents_stale', 'profile_id', 'job_id',
+              postgresql_where=text("stale_inputs IS TRUE")),
     )
 
     profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
@@ -1078,6 +1085,8 @@ class AutoApplication(Base):
             postgresql_where=text("state IN ('queued', 'preparing', 'awaiting_approval', 'ready', 'sending')"),
         ),
         Index('ix_auto_applications_profile_created', 'profile_id', text('created_at DESC'), text('id DESC')),
+        Index('ix_auto_applications_profile_job_active', 'profile_id', 'job_id',
+              postgresql_where=text("state <> 'skipped' AND job_id IS NOT NULL")),
         Index('ix_auto_applications_company_keys', 'company_keys', postgresql_using='gin'),
     )
 
@@ -1174,6 +1183,8 @@ class ApplicationEmail(Base):
         UniqueConstraint('account_id', 'folder', 'uidvalidity', 'uid', name='uq_application_emails_delivery'),
         Index('ix_application_emails_account_message', 'account_id', 'message_id'),
         Index('ix_application_emails_received_at', text('received_at DESC'), text('id DESC')),
+        Index('ix_application_emails_job_received', 'job_id', text('received_at DESC'), text('id DESC'),
+              postgresql_where=text("job_id IS NOT NULL")),
         Index('ix_application_emails_snippet_cleanup', 'received_at', 'id', postgresql_where=text("snippet <> ''")),
     )
 
