@@ -224,10 +224,11 @@ function KeyFacts({ job }: { job: Job }) {
   </dl>
 }
 
-export default function JobPage({ job, profileId, onApplicationSaved }: {
+export default function JobPage({ job, profileId, onApplicationSaved, onEmailUpdated }: {
   job: Job
   profileId: number | null
   onApplicationSaved: (application: Application) => void
+  onEmailUpdated?: () => Promise<void> | void
 }) {
   const [trackingError, setTrackingError] = useState('')
   const autoApp = job.auto_application ?? null
@@ -292,7 +293,7 @@ export default function JobPage({ job, profileId, onApplicationSaved }: {
     <KeyFacts job={job} />
     {job.emails && job.emails.length > 0 && <section className="job-emails" aria-labelledby="job-emails-heading">
       <h2 id="job-emails-heading">Emails <span className="job-emails-count">{job.emails.length}</span></h2>
-      <JourneyEmails emails={job.emails} />
+      <JourneyEmails emails={job.emails} onChanged={onEmailUpdated} />
     </section>}
     {autoApp && <section id="sent-application" className="job-sent-application" aria-labelledby="job-sent-application-heading">
       <div className="job-sent-application-head">

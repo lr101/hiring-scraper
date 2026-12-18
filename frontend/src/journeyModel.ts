@@ -122,9 +122,10 @@ export type DocumentStatus = {
 }
 export type JourneyEmail = {
   id: number; from_address: string; subject: string; received_at: string; snippet: string
-  kind: 'acknowledgement' | 'rejection' | 'interview' | 'bounce' | 'other'; state: string; job_id: number | null
+  kind: 'acknowledgement' | 'rejection' | 'interview' | 'bounce' | 'other'; state: string
+  applied_by?: 'auto' | 'user' | null; job_id: number | null
 }
-export type EmailSummary = { count: number; latest: JourneyEmail }
+export type EmailSummary = { count: number; latest: JourneyEmail; has_suggestion?: boolean }
 export type EmployerHistory = {
   last_applied_at: string; job_id: number; title: string; applied_count: number; employer: string
 }
@@ -186,6 +187,25 @@ export function autoApplyLabel(summary: Pick<AutoApplySummary, 'state'> | null |
 
 export const emailKindLabel: Record<JourneyEmail['kind'], string> = {
   acknowledgement: 'Received', rejection: 'Rejection', interview: 'Interview', bounce: 'Bounced', other: 'Email',
+}
+
+export function mailBadgeMeta(summary: EmailSummary | null | undefined) {
+  if (!summary || summary.count <= 0) return null
+  const latest = summary.latest
+  const hasSuggestion = Boolean(summary.has_suggestion || latest?.state === 'suggested')
+  const kind = latest?.kind ?? 'other'
+  const countLabel = `${summary.count} ${summary.count === 1 ? 'email' : 'emails'}`
+  const kindLabel = emailKindLabel[kind] ?? 'Email'
+  const subject = latest?.subject?.trim()
+  const detail = subject ? `${kindLabel}: ${subject}` : kindLabel
+  const suffix = hasSuggestion ? ' (needs confirmation)' : ''
+  return {
+    count: summary.count,
+    kind,
+    hasSuggestion,
+    title: `${countLabel} · ${detail}${suffix}`,
+    ariaLabel: `${countLabel} detected, latest ${detail}${suffix}`,
+  }
 }
 
 const shortDate = new Intl.DateTimeFormat('en', { day: 'numeric', month: 'short' })

@@ -194,11 +194,23 @@ class JourneyContextTests(unittest.TestCase):
 
         self.assertEqual(items[self.jobs[0].id]['emails']['count'], 2)
         self.assertEqual(items[self.jobs[0].id]['emails']['latest']['subject'], 'Interview invitation')
+        self.assertFalse(items[self.jobs[0].id]['emails']['has_suggestion'])
         self.assertIsNone(items[self.jobs[1].id]['emails'])
         self.assertEqual([email['subject'] for email in detail['emails']],
                          ['Interview invitation', 'Thanks for applying'])
+        self.assertIn('applied_by', detail['emails'][0])
         self.assertIn('documents', detail)
         self.assertIn('employer_history', detail)
+
+        # A suggested rejection email flags has_suggestion on the Journey row summary.
+        self.session.add(ApplicationEmail(account_id='a', folder='INBOX', uidvalidity=1, uid=3,
+                                          from_address='jobs@lumen.test', subject='Absage',
+                                          received_at=now + timedelta(minutes=1), snippet='Leider…',
+                                          kind='rejection', state='suggested', job_id=self.jobs[0].id))
+        self.session.commit()
+        updated = {item['id']: item for item in self.journey()['items']}
+        self.assertEqual(updated[self.jobs[0].id]['emails']['count'], 3)
+        self.assertTrue(updated[self.jobs[0].id]['emails']['has_suggestion'])
 
     def test_auto_apply_summary_prefers_the_live_record_and_flags_work_that_needs_you(self):
         self.save(self.jobs[0], 'automated_application')

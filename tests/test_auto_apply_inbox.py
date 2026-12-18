@@ -162,12 +162,17 @@ class FakeImap:
         return 'BYE', [b'bye']
 
 
-def model(kind: str, *, confidence: float = 0.95, current: bool = True):
+def model(kind: str, *, confidence: float = 0.95, current: bool = True, matches_application: bool = True):
     calls: list[str] = []
 
     def fn(prompt, _schema):
         calls.append(prompt)
-        return {'kind': kind, 'decision_is_current': current, 'confidence': confidence}
+        return {
+            'kind': kind,
+            'decision_is_current': current,
+            'matches_application': matches_application,
+            'confidence': confidence,
+        }
 
     fn.calls = calls
     return fn
@@ -198,6 +203,18 @@ class ParsingTests(unittest.TestCase):
         self.assertNotIn('SECRET', parsed.body)
         self.assertNotIn('x()', parsed.body)
         self.assertLessEqual(len(snippet(parse_email(mail(body='Wort ' * 500)))), 600)
+
+        # Empty plain-text alternative falls back to HTML body and Reply-To is extracted.
+        empty_plain = mail(
+            body='   \n  ',
+            html=f'<p>{REJECTION}</p>',
+            from_addr='recruiting@m.personio.de',
+            headers=[('Reply-To', 'HR Team <hr@lumen-werke.de>')],
+        )
+        parsed_fallback = parse_email(empty_plain)
+        self.assertIn('nicht weiter', parsed_fallback.body)
+        self.assertEqual(parsed_fallback.reply_to_address, 'hr@lumen-werke.de')
+        self.assertEqual(parsed_fallback.reply_to_domain, 'lumen-werke.de')
 
     def test_headers_only_and_garbage_never_raise(self):
         parsed = parse_email(mail(), headers_only=True)
@@ -250,13 +267,21 @@ class ClassificationTests(unittest.TestCase):
         cases = {
             'rejection': (
                 REJECTION,
+                'Leider müssen wir Ihnen mitteilen, dass wir uns anderweitig entschieden haben.',
+                'Leider können wir Ihnen derzeit keine Zusage geben.',
+                'Leider können wir Ihre Bewerbung aktuell nicht berücksichtigen, aber falls sich eine passende Stelle ergibt, melden wir uns gerne.',
                 'Unfortunately, we have decided not to move forward with your application.',
+                'We will not be moving forward with your application at this time.',
+                'Unfortunately, we cannot move forward with your application, though we will keep your CV in case another role opens up.',
+                'We have decided to proceed with another candidate.',
                 'We regret to inform you that the position has been filled.',
                 'Lamentablemente, hemos decidido continuar con otros candidatos.',
             ),
             'interview': (
                 INTERVIEW,
+                'Gerne senden wir Ihnen Terminvorschläge für ein erstes Vorstellungsgespräch.',
                 'We would like to invite you to an interview next week.',
+                'We would love to set up an introductory call with you.',
                 'Nos gustaría invitarte a una entrevista.',
             ),
         }
@@ -551,6 +576,7 @@ class AutomaticEffectTests(InboxPostgresTestCase):
             'disagrees': model('acknowledgement'),
             'unsure': model('rejection', confidence=0.5),
             'not_current': model('rejection', current=False),
+            'wrong_role': model('rejection', matches_application=False),
         }
         for index, (name, fn) in enumerate(verdicts.items(), start=1):
             with self.subTest(name=name):
@@ -560,7 +586,59 @@ class AutomaticEffectTests(InboxPostgresTestCase):
                 self.assertEqual(self._stage(job_id), 'automated_application')
         self.assertEqual(self._effects(), 0)
 
-    def test_markers_missing_ids_and_domain_matches_are_suggestions_without_a_model_call(self):
+    def test_unique_domain_rejection_moves_applied_job_when_confirmed(self):
+        job_id = self._job('applied-manual', stage='waiting_for_reply')
+        agree = model('rejection')
+        self._poll(FakeImap({1: mail(message_id='<dom-rej-1@lumen-werke.de>')}), agree)
+        (stored,) = self._emails()
+        self.assertEqual((stored.kind, stored.state, stored.applied_by, stored.job_id),
+                         ('rejection', 'applied', 'auto', job_id))
+        self.assertEqual(self._stage(job_id), 'rejected')
+        self.assertEqual((len(agree.calls), self._effects()), (1, 1))
+
+    def test_domain_match_uses_company_domain_and_ats_reply_to_and_multi_profile(self):
+        with self.factory.begin() as session:
+            second_profile = UserProfile(name='Second Profile', preferences={})
+            session.add(second_profile)
+            session.flush()
+            second_pid = second_profile.id
+            company = Company(source='test', source_id='board-co', name='Nordlicht AG', domain='nordlicht-ag.de')
+            session.add(company)
+            session.flush()
+            feed = JobFeed(company_id=company.id, provider='arbeitsagentur', status='parsed', enabled=True,
+                           feed_url='https://www.arbeitsagentur.de/jobsuche/feed')
+            session.add(feed)
+            session.flush()
+            job = Job(feed_id=feed.id, employer_company_id=company.id, external_id='ba-1', title='Platform Engineer',
+                      url='https://www.arbeitsagentur.de/jobsuche/jobdetail/ba-1', description='Build systems.',
+                      raw_metadata={}, is_active=True)
+            session.add(job)
+            session.flush()
+            session.add(JobApplication(profile_id=second_pid, job_id=job.id, status='waiting_for_reply',
+                                       auto_created=False))
+            job_id = job.id
+
+        ats_rejection = mail(
+            from_addr='recruiting@nordlicht.m.personio.de',
+            headers=[('Reply-To', 'hr@nordlicht-ag.de')],
+            message_id='<ats-rej-1@m.personio.de>',
+        )
+        self._poll(FakeImap({1: ats_rejection}), model('rejection'))
+        (stored,) = self._emails()
+        self.assertEqual((stored.state, stored.job_id), ('applied', job_id))
+        with self.factory() as session:
+            stage = session.scalar(select(JobApplication.status).where(
+                JobApplication.profile_id == second_pid, JobApplication.job_id == job_id))
+        self.assertEqual(stage, 'rejected')
+        # Undo restores the second profile's stage cleanly.
+        response = self._client().post(f'/api/v1/auto-apply/inbox/{stored.id}', json={'action': 'undo'})
+        self.assertEqual(response.status_code, 200)
+        with self.factory() as session:
+            stage = session.scalar(select(JobApplication.status).where(
+                JobApplication.profile_id == second_pid, JobApplication.job_id == job_id))
+        self.assertEqual(stage, 'waiting_for_reply')
+
+    def test_markers_and_missing_ids_are_suggestions_without_a_model_call(self):
         job_id, _ledger, sent_id = self._sent()
         agree = model('rejection')
         messages = {
@@ -568,12 +646,19 @@ class AutomaticEffectTests(InboxPostgresTestCase):
             2: mail(in_reply_to=sent_id, message_id='<a2@lumen-werke.de>', headers=[('Precedence', 'bulk')]),
             3: mail(in_reply_to=sent_id, message_id='<a3@lumen-werke.de>', headers=[('List-Id', '<l.lumen-werke.de>')]),
             4: mail(in_reply_to=sent_id, message_id=None),
-            5: mail(message_id='<a5@lumen-werke.de>'),
         }
         self._poll(FakeImap(messages), agree)
         emails = self._emails()
-        self.assertEqual([(email.state, email.job_id) for email in emails], [('suggested', job_id)] * 5)
+        self.assertEqual([(email.state, email.job_id) for email in emails], [('suggested', job_id)] * 4)
         self.assertEqual((self._stage(job_id), agree.calls, self._effects()), ('automated_application', [], 0))
+
+    def test_ambiguous_domain_with_multiple_active_applications_does_not_match(self):
+        self._job('role-a', stage='waiting_for_reply')
+        self._job('role-b', stage='waiting_for_reply')
+        agree = model('rejection')
+        self._poll(FakeImap({1: mail(message_id='<ambig-1@lumen-werke.de>')}), agree)
+        (stored,) = self._emails()
+        self.assertEqual((stored.state, stored.job_id, agree.calls), ('info', None, []))
 
     def test_unrelated_or_shared_senders_get_no_target(self):
         self._sent()
@@ -584,14 +669,31 @@ class AutomaticEffectTests(InboxPostgresTestCase):
         }))
         self.assertEqual([(email.state, email.job_id) for email in self._emails()], [('info', None)] * 3)
 
-    def test_automatic_change_only_from_waiting_stages(self):
-        job_id, _ledger, sent_id = self._sent(stage='interview')
-        self._poll(FakeImap({1: mail(in_reply_to=sent_id)}), model('rejection'))
-        (stored,) = self._emails()
-        self.assertEqual((stored.state, self._stage(job_id), self._effects()), ('suggested', 'interview', 0))
+    def test_stage_transitions_across_applied_interview_rejected_and_guard_non_eligible_stages(self):
+        # Applied -> Interview -> Rejected works automatically across stages.
+        job_id = self._job('multi-stage', stage='waiting_for_reply')
+        self._poll(FakeImap({1: mail(body=INTERVIEW, message_id='<stage-int@lumen-werke.de>')}), model('interview'))
+        self.assertEqual(self._stage(job_id), 'interview')
+        self._poll(FakeImap({
+            1: mail(body=INTERVIEW, message_id='<stage-int@lumen-werke.de>'),
+            2: mail(body=REJECTION, message_id='<stage-rej@lumen-werke.de>'),
+        }), model('rejection'))
+        self.assertEqual(self._stage(job_id), 'rejected')
+        self.assertEqual(self._effects(), 2)
+
+        # Unapplied ('open') jobs never auto-move and skip the model call; manual confirm still works.
+        open_job_id, _ledger, sent_id = self._sent('still-open', stage='open')
+        agree = model('rejection')
+        self._poll(FakeImap({
+            1: mail(body=INTERVIEW, message_id='<stage-int@lumen-werke.de>'),
+            2: mail(body=REJECTION, message_id='<stage-rej@lumen-werke.de>'),
+            3: mail(in_reply_to=sent_id, message_id='<open-rej@lumen-werke.de>'),
+        }), agree)
+        stored = self._emails()[-1]
+        self.assertEqual((stored.state, self._stage(open_job_id), agree.calls), ('suggested', 'open', []))
         response = self._client().post(f'/api/v1/auto-apply/inbox/{stored.id}', json={'action': 'confirm'})
         self.assertEqual(response.json()['applied_by'], 'user')
-        self.assertEqual(self._stage(job_id), 'rejected')
+        self.assertEqual(self._stage(open_job_id), 'rejected')
 
     def test_digests_radius_sent_are_ignored(self):
         with self.factory.begin() as session:

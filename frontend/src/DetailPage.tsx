@@ -208,7 +208,17 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
                 const next = { ...current, application } as Job
                 writeCache(apiUrl(`/api/v1/jobs/${id}${profileId ? `?profile_id=${profileId}` : ''}`), next)
                 return next
-              })} /> : null}
+              })}
+              onEmailUpdated={async () => {
+                const detailUrl = apiUrl(`/api/v1/jobs/${id}${profileId ? `?profile_id=${profileId}` : ''}`)
+                try {
+                  const fresh = await getJson<Job>(detailUrl)
+                  writeCache(detailUrl, fresh)
+                  setRecord(fresh)
+                } catch {
+                  // Keep current view if refresh fails.
+                }
+              }} /> : null}
     </main>
   </div>
 }
