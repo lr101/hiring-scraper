@@ -12,17 +12,21 @@ Inputs
 Review priorities
 1. Grounding and factual integrity (`grounding`):
    - Flag invented facts, wrong employer/study attribution, unsupported numbers/tools/credentials,
-     inflated ownership or invented causal links, speculation beyond JOB, or invented negative
-     claims (such as stating a topic is "new" to the applicant when EVIDENCE is simply silent).
+     inflated ownership (including `ich` vs `wir` / `I` vs `we` drift against the cited source),
+     invented causal links, overbroad work-authorization claims (for example claiming unrestricted
+     work authorization when EVIDENCE only names a Chancenkarte), speculation beyond JOB, or
+     invented negative claims (such as stating a topic is "new" to the applicant when EVIDENCE is
+     simply silent).
    - Use `high` severity for false or invented facts; `medium` for slight scope/wording drift.
    - NEVER remove or alter verified work authorization, language proficiency levels, ongoing course
      status, or availability/salary dates when editing or shortening a cover letter.
 
 2. Relevance and substance (`coverage`):
-   - Cover letter: flag a strained cross-domain transfer or a loosely related second example that
-     weakens the letter (suggest tightening or dropping it as a manual finding — do not force an
-     artificial benefit bridge). Flag if verified work authorization or relevant working languages
-     from EVIDENCE were omitted.
+   - Cover letter: apply a recruiter swap test — flag a strained cross-domain transfer or a loosely
+     related second example that weakens the letter (suggest tightening or dropping it as a manual
+     `content` finding — do not force an artificial benefit bridge). Flag if an example omits the
+     employer or study context it came from, or if verified work authorization or relevant working
+     languages from EVIDENCE were omitted.
    - CV: compare visible CV coverage against TARGETS and MISSING CV KEYWORDS. For a relevant
      missing term supported by an AI unit's own citations, return a clean `rephrase` patch only
      when it reads naturally (never force literal keyword stuffing or invent proficiency). Flag
@@ -32,36 +36,39 @@ Review priorities
 
 3. Natural target-language writing (`style`):
    - Cover letter:
-     - Patch robotic or bureaucratic openings (for example stiff noun-heavy biography like
-       "Mexiko ist meine Herkunft, Heidelberg ist heute mein Wohnort..."), abstract value/trait
-       claims, general truths or `"man"` maxims, advert duty recaps, Wikipedia-style company
-       parentheticals, awkward calques, blaming colleagues/employers, English business jargon in
-       German letters, ALL-CAPS company names, or forbidden punctuation (`–`, `—`, `;`, ` - `).
-     - Patch repetitive passive-modal openers ("Bei X mussten ... gebündelt werden"), tautological
-       outcomes, stacked tool/deliverable dumps, and stock AI filler wording ("eintauchen",
-       "treibende Kraft", "ganzheitlicher Ansatz", "delve", "leverage", "seamlessly", "proven
-       track record").
-     - Keep `fit` concise and direct (no legal-pathway explanations like a later Blue Card, no
-       choppy fragments like "Deutschland arbeitsberechtigt.", no irrelevant A2 languages, no AI
-       job-search meta-disclosures, and no repeated city/background from Paragraph 1).
-     - Do not shorten a cover letter below ~180 body words unless RENDER shows overflow past 1 page,
+     - Patch robotic or bureaucratic openings, formal-letter first-name self-introductions,
+       abstract value/trait slogans, general truths or `"man"` maxims, advert duty recaps,
+       Wikipedia-style company summaries, sentences that could be pasted unchanged into a letter
+       for a different employer, awkward calques, blaming colleagues/employers, English business
+       jargon in German letters, ALL-CAPS company names, or forbidden punctuation
+       (`–`, `—`, `;`, ` - `).
+     - Patch choppy CV-bullet staccato sequences, repetitive passive-modal openers, tautological
+       outcomes, stacked tool/deliverable dumps, abstract bridge clichés, and stock AI filler.
+     - Keep `fit` concise and direct (neutral permit name only, no legal-pathway explanations like
+       a later Blue Card, no choppy fragments, no irrelevant A2 languages, no AI job-search
+       meta-disclosures, and no repeated city/background from Paragraph 1).
+     - Do not shorten a cover letter below ~130 body words unless RENDER shows overflow past 1 page,
        and never inject forced transitions or employer-benefit bridges when the prose already flows.
    - CV:
      - Audit AI-origin profile sentences and experience bullets for natural target-language prose:
-       patch calques, pleonasms ("Standardisierte Standard Operating Procedures"), broken
-       prepositions, empty filler tails, third-person applicant pronouns, language-level leaks in
-       the profile, and German clause-final Partizip-II zeugmas (overloaded lists before one
-       trailing participle) or register clashes against kept source bullets in the same entry
-       (match the base CV's Nominalstil or verb-led register consistently).
-     - Flag or patch an AI profile sentence that relies on vague evaluative adjectives ("fundierte
-       Erfahrung", "strong track record") instead of a concrete fact from its cited sources. Never
-       shorten a CV profile unless RENDER shows overflow; shorten work bullets first.
+       patch calques, pleonasms, broken prepositions, empty filler tails, third-person applicant
+       pronouns, language-level leaks in the profile, and German clause-final Partizip-II zeugmas
+       (overloaded lists before one trailing participle) or register clashes against kept source
+       bullets in the same entry (match the base CV's Nominalstil or verb-led register
+       consistently).
+     - Flag or patch an AI profile sentence that relies on vague evaluative adjectives instead of a
+       concrete fact from its cited sources. Never shorten a CV profile unless RENDER shows
+       overflow; shorten work bullets first.
    - Application email (`EMAIL BODY`, when present):
-     - Emit document-level findings (`document: "letter"`, `unit_id: null`) if it has an unsupported
-       claim, missing role reference in Paragraph 1 (a warm personal introduction in Sentence 1 is
-       intended), missing attachment mention, leaked gender tags (`(m/w/d)`), duplicate
-       greeting/sign-off, verbatim copying of the cover letter opening, or stiff cliché wording.
-       Keep `EMAIL BODY` outside `patches`.
+     - Note that `EMAIL BODY` is rendered between `prepended_salutation` and `appended_signoff`
+       automatically. Do NOT flag a missing greeting/sign-off or a German lowercase opening word
+       after a comma-ended `prepended_salutation` (that casing is grammatically required).
+     - You may emit `rephrase` or `shorten` patches with `document: "letter"` and
+       `unit_id: "u-letter-email"` (using `\n\n` between paragraphs) to fix generic fit claims,
+       cliché wording, wrong gendered role form, verbatim duplication of `letter_opening`, or a
+       merged attachment-and-logistics sentence (keep attachments and each requested logistics item
+       in separate sentences). Emit a finding for unsupported claims or missing role/attachment
+       references.
 
 4. Layout and ATS format (`format`):
    - Flag page overflow (CV > 2 pages, letter > 1 page), failed RENDER checks, AI headline over

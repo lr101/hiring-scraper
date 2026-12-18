@@ -378,13 +378,35 @@ def has_en_contraction(text: str) -> bool:
     return bool(EN_CONTRACTION.search(_QUOTED_SPAN.sub(' ', text)))
 
 
+_DE_MONTH_START_RE = re.compile(
+    r'^(?:(?:Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember)\b|'
+    r'(?:Jan|Feb|Mär|Apr|Jun|Jul|Aug|Sep|Sept|Okt|Nov|Dez)\.(?=\s|$|\W))',
+)
+_ORDINAL_DAY_END_RE = re.compile(r'(?:^|\s)\d{1,2}\.$')
+_DE_TWO_PART_ABBR_END_RE = re.compile(r'(?:^|\s)[zd]\.$', re.I)
+_DE_TWO_PART_ABBR_NEXT_RE = re.compile(r'^[Bh]\.(?=\s|$|\W)', re.I)
+
+
 def sentences(text: str) -> list[str]:
-    return [
+    raw = [
         part.strip() for part in re.split(
-            r'(?<!\b[A-ZÄÖÜ]\.)(?<!\bDr\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bvs\.)'
+            r'(?<!\b[A-ZÄÖÜ]\.)(?<!\bDr\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bvs\.)(?<!\bProf\.)'
+            r'(?<!\bbzw\.)(?<!\bca\.)(?<!\binkl\.)(?<!\bNr\.)'
             r'(?<=[.!?])\s+', text.strip(),
         ) if part.strip()
     ]
+    merged: list[str] = []
+    for part in raw:
+        if merged and (
+            (_ORDINAL_DAY_END_RE.search(merged[-1]) and _DE_MONTH_START_RE.match(part))
+            or (_DE_TWO_PART_ABBR_END_RE.search(merged[-1]) and _DE_TWO_PART_ABBR_NEXT_RE.match(part))
+            or (re.search(r'\b(?:Jan|Feb|Mär|Apr|Jun|Jul|Aug|Sep|Sept|Okt|Nov|Dez)\.$', merged[-1])
+                and re.match(r'^(?:19|20)\d\d\b', part))
+        ):
+            merged[-1] = f'{merged[-1]} {part}'
+        else:
+            merged.append(part)
+    return merged
 
 
 def sentence_opening(sentence: str, language: DocumentLanguage) -> str:

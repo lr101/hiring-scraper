@@ -142,7 +142,7 @@ def slot_letter_reply(schema, reply):
                    for anchor in [defs[option['$ref'].rsplit('/', 1)[-1]]['properties']['anchor']]):
                 examples[slot] = {
                     'anchor': source, 'priority': 1, 'duty': 'Plan hands-on exhibits',
-                    'sentences': [{'text': paragraph['text'], 'source': source}],
+                    'text': paragraph['text'], 'sources': list(paragraph['sources']),
                 }
                 break
     return {'subject': reply['subject'], 'contact_name': reply['contact_name'],
@@ -1166,7 +1166,7 @@ class PipelineTests(unittest.TestCase):
                 'motivation': {'text': letter_reply()['paragraphs'][0]['text'], 'sources': ['job']},
                 'examples': {'work-1': {
                     'anchor': 'cv:work-1:b1', 'priority': 1, 'duty': 'Plan hands-on exhibits',
-                    'sentences': [{'text': letter_reply()['paragraphs'][1]['text'], 'source': 'cv:work-1:b1'}],
+                    'text': letter_reply()['paragraphs'][1]['text'], 'sources': ['cv:work-1:b1'],
                 }, 'work-3': None},
                 'fit': {'text': letter_reply()['paragraphs'][2]['text'], 'sources': ['job']},
                 'closing': letter_reply()['closing'],
@@ -1217,10 +1217,8 @@ class PipelineTests(unittest.TestCase):
         output['examples']['work-1']['priority'] = 2
         output['examples']['cv:s-projects:u1'] = {
             'anchor': 'cv:s-projects:u1', 'priority': 1, 'duty': 'Teach CAD',
-            'sentences': [
-                {'text': 'During a study project I taught CAD to 15 students.', 'source': 'cv:s-projects:u1'},
-                {'text': 'I would bring this practical teaching experience to your workshops.', 'source': 'job'},
-            ],
+            'text': 'During a study project I taught CAD to 15 students. I would bring this practical teaching experience to your workshops.',
+            'sources': ['cv:s-projects:u1', 'job'],
         }
         doc = pipeline._letter_from_slots(output, response, groups, evidence, self.inp, base, base)
         self.assertIn('study project', doc.paragraphs[1].text)
@@ -1230,7 +1228,7 @@ class PipelineTests(unittest.TestCase):
         for source in ('cv:s-projects:u2', 'cv:work-1:b1', 'cv:s-projects:u3'):
             with self.subTest(source=source):
                 candidate = deepcopy(output)
-                candidate['examples']['cv:s-projects:u1']['sentences'][0]['source'] = source
+                candidate['examples']['cv:s-projects:u1']['sources'][0] = source
                 with self.assertRaises(ValidationError):
                     response.model_validate(candidate)
 
@@ -1252,7 +1250,7 @@ class PipelineTests(unittest.TestCase):
         del without_duty['examples']['work-1']['duty']
         with self.assertRaises(ValidationError):
             response.model_validate(without_duty)
-        output['examples']['work-1']['sentences'][0]['source'] = 'cv:work-2:b1'
+        output['examples']['work-1']['sources'][0] = 'cv:work-2:b1'
         with self.assertRaises(ValidationError):
             response.model_validate(output)
 
@@ -1599,7 +1597,10 @@ class PipelineTests(unittest.TestCase):
             'career_evidence': 'Led a seminar on clay glazes.',
             'voice_notes': 'Use direct verbs.',
             'wording_to_avoid': 'team player',
-            'style_exemplars': [{'language': 'de', 'kind': 'letter', 'text': 'German-only sample'}] + [
+            'style_exemplars': [
+                {'language': 'de', 'kind': 'letter', 'text': 'German-only sample'},
+                {'language': 'en', 'kind': 'cv_summary', 'text': 'CV summary exemplar'},
+            ] + [
                 {'language': 'en', 'kind': 'letter', 'text': f'Example {n}'} for n in range(4)
             ],
         }
@@ -1610,13 +1611,16 @@ class PipelineTests(unittest.TestCase):
         def generate(prompt, schema):
             self.assertIn('tone only', prompt)
             self.assertIn('team player', prompt)
-            self.assertIn('Example 2', prompt)
-            self.assertNotIn('Example 3', prompt)
             self.assertNotIn('German-only sample', prompt)
             if self.stages[-1] == 'cv':
+                self.assertIn('CV summary exemplar', prompt)
+                self.assertNotIn('Example 0', prompt)
                 self.assertEqual(json.loads(prompt.split('\nEVIDENCE\n')[1].split('\n\n')[0])['evidence:1'],
                                  'Led a seminar on clay glazes.')
             else:
+                self.assertIn('Example 2', prompt)
+                self.assertNotIn('Example 3', prompt)
+                self.assertNotIn('CV summary exemplar', prompt)
                 self.assertNotIn('Led a seminar on clay glazes.', prompt)
             return cv_reply() if self.stages[-1] == 'cv' else letter_reply()
 
@@ -2121,7 +2125,8 @@ class PipelineTests(unittest.TestCase):
                 'anchor': 'cv:work-1:b1',
                 'priority': 1,
                 'duty': 'Plan hands-on exhibits',
-                'sentences': [{'text': letter_reply()['paragraphs'][1]['text'], 'source': 'cv:work-1:b1'}],
+                'text': letter_reply()['paragraphs'][1]['text'],
+                'sources': ['cv:work-1:b1'],
             }},
             'fit': {
                 'text': letter_reply()['paragraphs'][2]['text'],
@@ -2854,9 +2859,10 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
     def test_letter_prompt_guides_short_friendly_job_focused_email_without_phone(self):
         prompt = pipeline._instructions('letter')
         self.assertIn('`email_body`', prompt)
-        self.assertIn('friendly, human first-person introduction', prompt)
+        self.assertIn('Friendly, direct first-person opener', prompt)
         self.assertIn('`contact_name`', prompt)
         self.assertIn('attached CV and cover letter', prompt)
+        self.assertIn('separate sentence', prompt)
         self.assertIn('phone', prompt)
         self.assertNotIn('NO bureaucratic hurdle or risk', prompt)
 
@@ -2887,13 +2893,13 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
     def test_letter_prompt_asks_for_a_connected_german_letter(self):
         letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
         review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
-        self.assertIn('one coherent line of thought', letter_prompt)
+        self.assertIn('Apply a swap test to every sentence', letter_prompt)
         self.assertIn('Stay fair to former colleagues', letter_prompt)
         self.assertIn('explain legal pathways', letter_prompt)
         self.assertIn('legal-pathway explanations', review_prompt)
         self.assertIn('blaming colleagues', review_prompt)
         self.assertIn('most ONE example paragraph may end with a forward-looking sentence', letter_prompt)
-        self.assertIn('"Bedarfsanalyse" / "Anforderungen klären" instead of "Product Discovery"', letter_prompt)
+        self.assertIn('replace English business jargon with natural German', letter_prompt)
         self.assertIn('ALL CAPS', letter_prompt)
         self.assertIn('ALL-CAPS company names', review_prompt)
 
@@ -2958,9 +2964,9 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
         review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
         self.assertIn('Write like a person, not a template', letter_prompt)
-        self.assertIn('Abstract value or trait claims', letter_prompt)
-        self.assertIn('German "genau" as a connector', letter_prompt)
-        self.assertIn('Personal biography (`profile:personal_story`, `profile:career_goals`) is optional', letter_prompt)
+        self.assertIn('Abstract value or trait slogans', letter_prompt)
+        self.assertIn('Abstract bridge formulas', letter_prompt)
+        self.assertIn('Personal background (`profile:personal_story`, `profile:career_goals`) is strictly optional', letter_prompt)
         self.assertIn('robotic or bureaucratic openings', review_prompt)
         # Copyable connector formulas from earlier prompt versions ended up in every letter.
         for formula in ('Am meisten reizt mich dabei', 'reizt mich besonders, weil', 'Gerade deshalb ...",'):
@@ -3117,7 +3123,7 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertIn('profile:career_goals', seen_prompts['letter'])
         self.assertIn('Trainee, Junior, Graduate', seen_prompts['letter'])
         self.assertIn('1 to 3 concise factual sentences', seen_prompts['letter'])
-        self.assertIn('220 to 340 words', seen_prompts['letter'])
+        self.assertIn('150 to 280 words', seen_prompts['letter'])
         self.assertIn('never repeat city/origin facts', seen_prompts['letter'])
         evidence_section = seen_prompts['letter'].split('\nEVIDENCE\n', 1)[1]
         self.assertNotIn('Human-in-the-Loop', evidence_section)
@@ -3646,12 +3652,13 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             'priority': 1,
             'duty': 'Exhibit planning',
             'anchor': first_anchor,
-            'sentences': [
-                {'text': 'During our seasonal redesign at Sedge Workshop, visitor instructions caused frequent bottlenecks at the craft tables whenever new families arrived.', 'source': first_anchor},
-                {'text': 'I redesigned the activity sequence together with library staff, simplified the opening prompts, and ran public workshop sessions so guests could explore materials independently without waiting for repeated explanations.', 'source': first_anchor},
-                {'text': 'After the revision, floor staff reported smoother transitions between stations, fewer stalled tables, and steadier participation across weekend community workshops.', 'source': first_anchor},
-                {'text': 'This hands-on facilitation experience directly supports your upcoming participatory exhibit calendar.', 'source': 'job'},
-            ],
+            'text': (
+                'During our seasonal redesign at Sedge Workshop, visitor instructions caused frequent bottlenecks at the craft tables whenever new families arrived. '
+                'I redesigned the activity sequence together with library staff, simplified the opening prompts, and ran public workshop sessions so guests could explore materials independently without waiting for repeated explanations. '
+                'After the revision, floor staff reported smoother transitions between stations, fewer stalled tables, and steadier participation across weekend community workshops. '
+                'This hands-on facilitation experience directly supports your upcoming participatory exhibit calendar.'
+            ),
+            'sources': [first_anchor, 'job'],
         }
         short_one_example['fit'] = {
             'text': (
@@ -3660,29 +3667,32 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             ),
             'sources': ['cv:work-1:b1', 'job'],
         }
-        with self.assertRaises(pipeline._InvalidResponse) as short_ctx:
-            pipeline._letter_from_slots(short_one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
-        self.assertIn('letter_word_count', short_ctx.exception.codes)
+        # A focused one-example letter above the 130-word floor now passes without padding a weak 2nd employer.
+        letter_one = pipeline._letter_from_slots(short_one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+        self.assertEqual(len(letter_one.paragraphs), 4)
 
         two_examples = deepcopy(short_one_example)
         two_examples['examples'][second_slot] = {
             'priority': 2,
             'duty': 'Activity iteration',
             'anchor': second_anchor,
-            'sentences': [
-                {'text': 'At Second Co, product teams lacked a clear view of which onboarding steps slowed users down across weekly feature releases and partner demos.', 'source': second_anchor},
-                {'text': 'I built analytics dashboards that highlighted recurring drop-off points, grouped visitor friction patterns by workflow stage, and reviewed the findings directly with stakeholders before each planning cycle.', 'source': second_anchor},
-                {'text': 'Those structured feedback loops gave teams a reliable basis for refining workflows, and I apply the same disciplined observation when iterating on participatory visitor exhibits.', 'source': second_anchor},
-            ],
+            'text': (
+                'At Second Co, product teams lacked a clear view of which onboarding steps slowed users down across weekly feature releases and partner demos. '
+                'I built analytics dashboards that highlighted recurring drop-off points, grouped visitor friction patterns by workflow stage, and reviewed the findings directly with stakeholders before each planning cycle. '
+                'Those structured feedback loops gave teams a reliable basis for refining workflows, and I apply the same disciplined observation when iterating on participatory visitor exhibits.'
+            ),
+            'sources': [second_anchor, 'job'],
         }
         letter_two = pipeline._letter_from_slots(two_examples, letter_response, groups, evidence_two, inp_two, base_two, base_two)
         self.assertEqual(len(letter_two.paragraphs), 5)
 
         short_two_paragraphs = deepcopy(short_one_example)
         short_two_paragraphs['fit'] = None
+        short_two_paragraphs['motivation']['text'] = 'Building clear public craft exhibits matches my workshop experience.'
+        short_two_paragraphs['examples'][first_slot]['text'] = 'At Sedge Workshop I redesigned public craft workshops with librarians.'
         with self.assertRaises(pipeline._InvalidResponse) as para_ctx:
             pipeline._letter_from_slots(short_two_paragraphs, letter_response, groups, evidence_two, inp_two, base_two, base_two)
-        # Motivation plus one directly relevant example is a valid shape; only its length is wrong.
+        # Motivation plus one directly relevant example is a valid shape; only its length (< 130 words) is wrong.
         self.assertNotIn('letter_paragraph_count', para_ctx.exception.codes)
         self.assertIn('letter_word_count', para_ctx.exception.codes)
         only_motivation = deepcopy(short_two_paragraphs)
@@ -3705,10 +3715,21 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         inp = inputs()
         base = CvDocument.model_validate(inp.base_cv)
         evidence = pipeline.build_evidence(base, inp.profile)
-        letter = pipeline._letter_draft(letter_reply(), inp, base)
+        reply = letter_reply()
+        reply['paragraphs'][0]['text'] = (
+            'I am drawn to Wren Museum because your tactile exhibits invite visitors to build things themselves. '
+            'I focus on designing hands-on gallery activities where families, local schools, and curious newcomers '
+            'explore unfamiliar materials independently, ask open questions, and leave with lasting practical confidence.'
+        )
+        reply['paragraphs'][2]['text'] = (
+            'I communicate fluently in English and bring practical exhibition testing habits, calm visitor guidance, '
+            'and reliable day-to-day collaboration with floor staff across busy weekend gallery schedules.'
+        )
+        letter = pipeline._letter_draft(reply, inp, base)
         docs = {'cv': base, 'letter': letter}
         target_unit = letter.paragraphs[1]
         shortened = pipeline.apply_patch(letter, target_unit.id, 'At Sedge Workshop I designed a workshop.', 'ai')
+        self.assertLess(sum(len(p.text.split()) for p in shortened.paragraphs if p.role != 'close'), pipeline._MIN_LETTER_BODY_WORDS)
         self.assertFalse(
             pipeline._valid_review_edit(
                 shortened, docs, target_unit, base, evidence,
@@ -3853,14 +3874,311 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         too_short = pipeline.apply_patch(
             trimmed_ok,
             letter.paragraphs[0].id,
-            'I am drawn to your museum exhibits.',
+            'I am drawn to your exhibits.',
             'ai',
         )
-        self.assertLess(sum(len(p.text.split()) for p in too_short.paragraphs if p.role != 'close'), 180)
+        too_short = pipeline.apply_patch(
+            too_short,
+            letter.paragraphs[2].id,
+            'I enjoy working with floor staff.',
+            'ai',
+        )
+        self.assertLess(sum(len(p.text.split()) for p in too_short.paragraphs if p.role != 'close'), pipeline._MIN_LETTER_BODY_WORDS)
         self.assertFalse(pipeline._valid_review_edit(
             too_short, {'cv': base, 'letter': trimmed_ok}, trimmed_ok.paragraphs[0], base, evidence,
             inp.job['description'], inp.job['company_name'],
         ))
+
+    def test_letter_draft_schema_orders_closing_after_body_and_allows_multi_source_examples(self):
+        inp = inputs()
+        base = CvDocument.model_validate(inp.base_cv)
+        evidence = pipeline.build_evidence(base, inp.profile)
+        _, response = pipeline._letter_contract(base, evidence)
+        field_order = list(response.model_fields)
+        self.assertLess(field_order.index('motivation'), field_order.index('examples'))
+        self.assertLess(field_order.index('examples'), field_order.index('fit'))
+        self.assertLess(field_order.index('fit'), field_order.index('closing'))
+        self.assertLess(field_order.index('closing'), field_order.index('email_body'))
+
+    def test_letter_rejects_german_formal_self_intro_while_email_allows_option_c_opener(self):
+        inp = replace(inputs(), language='de', profile={
+            **inputs().profile,
+            'application_personalization': {
+                'personal_story': 'Vorname/Rufname: Eli. Ursprünglich aus Mexiko.',
+            },
+        }, job={
+            **inputs().job,
+            'title': 'Projektleiter IT (m/w/d)',
+            'company_name': 'Infodas',
+        })
+        base = CvDocument.model_validate(inp.base_cv)
+
+        good = letter_reply()
+        good['paragraphs'][0]['text'] = (
+            'für Ihre IT-Projekte im Sicherheitsumfeld bringe ich Erfahrung aus der Anforderungsklärung '
+            'und Projektsteuerung mit mehreren Beteiligten mit. '
+            'Bei Sedge Workshop habe ich öffentliche Workshops gemeinsam mit Bibliotheksfachkräften '
+            'von der Planung bis zur Durchführung begleitet.'
+        )
+        good['email_body'] = {
+            'paragraphs': [
+                'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT. '
+                'Bei Sedge Workshop habe ich einen öffentlichen Workshop gemeinsam mit Fachkräften aufgebaut.',
+                'Lebenslauf und Anschreiben finden Sie im Anhang. Über ein Gespräch freue ich mich.',
+            ],
+            'sources': ['cv:work-1:b1', 'job'],
+        }
+        letter = pipeline._letter_draft(good, inp, base)
+        self.assertTrue(letter.email_body.startswith('ich bin Eli und bewerbe mich bei Infodas'))
+        self.assertNotIn('letter_formal_self_intro', {
+            i.code for i in pipeline._letter_prose_issues(letter, base, base, 'Infodas', profile=inp.profile)
+        })
+
+        # Profession nouns ("ich bin Softwareentwicklerin ...") must NOT trigger false positives.
+        profession_intro = deepcopy(good)
+        profession_intro['paragraphs'][0]['text'] = (
+            'ich bin Projektleiterin und bringe Erfahrung aus der Anforderungsklärung mit mehreren Beteiligten mit. '
+            'Bei Sedge Workshop habe ich öffentliche Workshops gemeinsam mit Bibliotheksfachkräften begleitet.'
+        )
+        prof_letter = pipeline._letter_draft(profession_intro, inp, base)
+        self.assertNotIn('letter_formal_self_intro', {
+            i.code for i in pipeline._letter_prose_issues(prof_letter, base, base, 'Infodas', profile=inp.profile)
+        })
+
+        # First-name / "mein Name ist" self-intro in letter body IS flagged as an advisory finding (non-blocking).
+        for opener in (
+            'ich bin Eli, komme ursprünglich aus Mexiko und lebe in Heidelberg. ',
+            'mein Name ist Eli und ich bewerbe mich bei Ihnen. ',
+        ):
+            bad_letter_intro = deepcopy(good)
+            bad_letter_intro['paragraphs'][0]['text'] = opener + good['paragraphs'][0]['text']
+            flagged_letter = pipeline._letter_draft(bad_letter_intro, inp, base)
+            issues = pipeline._letter_prose_issues(flagged_letter, base, base, 'Infodas', profile=inp.profile)
+            self.assertIn('letter_formal_self_intro', {i.code for i in issues})
+
+    def test_email_body_flags_merged_logistics_and_letter_p1_duplication_while_allowing_closing_invitation(self):
+        inp = replace(inputs(), language='de', job={
+            **inputs().job,
+            'title': 'Projektmanager Digital (m/w/d)',
+            'company_name': 'OnlineDialog GmbH',
+        })
+        base = CvDocument.model_validate(inp.base_cv)
+
+        base_reply = letter_reply()
+        base_reply['paragraphs'][0]['text'] = (
+            'digitale Kampagnen klar zu strukturieren und Kundenanforderungen sauber an Fachteams '
+            'weiterzugeben entspricht genau meiner bisherigen Projektarbeit bei Sedge Workshop.'
+        )
+        # Company name anchor alone passes without generic words like "Stelle"/"Rolle",
+        # and the standard German closing "stehe ich Ihnen für ein Gespräch zur Verfügung" is NOT flagged as logistics.
+        base_reply['email_body'] = {
+            'paragraphs': [
+                'ich bin Eli und möchte OnlineDialog bei digitalen Kundenprojekten unterstützen. '
+                'Bei Sedge Workshop habe ich Workshops gemeinsam mit Fachkräften geplant.',
+                'Lebenslauf und Anschreiben finden Sie im Anhang, und ich stehe Ihnen gerne für ein Gespräch zur Verfügung.',
+            ],
+            'sources': ['cv:work-1:b1', 'job'],
+        }
+        accepted = pipeline._letter_draft(base_reply, inp, base)
+        self.assertIn('OnlineDialog', accepted.email_body)
+        accepted_codes = {i.code for i in pipeline._letter_email_issues(accepted, base, inp.job['title'], 'OnlineDialog GmbH')}
+        self.assertNotIn('letter_email_merged_logistics', accepted_codes)
+
+        # Merged attachment + salary/start date surfaces as an advisory document-level (unit_id=None) finding.
+        merged_logistics = deepcopy(base_reply)
+        merged_logistics['email_body']['paragraphs'][1] = (
+            'Lebenslauf und Anschreiben habe ich angehängt, dazu nenne ich meinen Eintrittstermin '
+            'am 15. Januar 2027 und meine Gehaltsvorstellung von 60.000 EUR pro Jahr.'
+        )
+        merged_letter = pipeline._letter_draft(merged_logistics, inp, base)
+        merged_issues = pipeline._letter_email_issues(merged_letter, base, inp.job['title'], 'OnlineDialog GmbH')
+        self.assertIn('letter_email_merged_logistics', {i.code for i in merged_issues})
+        self.assertTrue(all(i.unit_id is None for i in merged_issues))
+
+        # Duplicating Letter P1 surfaces as an advisory document-level finding.
+        duplicated = deepcopy(base_reply)
+        duplicated['email_body']['paragraphs'][0] = (
+            'digitale Kampagnen klar zu strukturieren und Kundenanforderungen sauber an Fachteams weiterzugeben '
+            'möchte ich bei OnlineDialog einbringen.'
+        )
+        dup_letter = pipeline._letter_draft(duplicated, inp, base)
+        dup_issues = pipeline._letter_email_issues(dup_letter, base, inp.job['title'], 'OnlineDialog GmbH')
+        self.assertIn('letter_email_duplicates_letter', {i.code for i in dup_issues})
+        self.assertTrue(all(i.unit_id is None for i in dup_issues))
+
+    def test_letter_from_slots_rejects_more_than_two_selected_examples(self):
+        inp_three = inputs()
+        for idx, co in ((2, 'Second Co'), (3, 'Third Co')):
+            inp_three.base_cv['sections'][1]['entries'].append({
+                'id': f'work-{idx}',
+                'kind': 'work',
+                'locked': {
+                    'company': co, 'title': 'Lead', 'location': 'Port Alder',
+                    'start': f'201{idx}', 'end': f'201{idx + 1}', 'current': False,
+                },
+                'units': [{'id': f'u-w{idx}', 'text': f'Built prototype {idx} at {co}.'}],
+            })
+        base_three = CvDocument.model_validate(inp_three.base_cv)
+        ev_three = pipeline.build_evidence(base_three, inp_three.profile)
+        groups, response = pipeline._letter_contract(base_three, ev_three)
+        payload = slot_letter_reply(response.model_json_schema(), letter_reply())
+        payload['fit'] = None
+        payload['examples']['work-2'] = {
+            'anchor': 'cv:work-2:b1', 'priority': 2, 'duty': 'Prototyping',
+            'text': 'At Second Co I built prototype 2 for early testing with local stakeholders.',
+            'sources': ['cv:work-2:b1', 'job'],
+        }
+        payload['examples']['work-3'] = {
+            'anchor': 'cv:work-3:b1', 'priority': 3, 'duty': 'Iteration',
+            'text': 'At Third Co I built prototype 3 and gathered structured user feedback.',
+            'sources': ['cv:work-3:b1', 'job'],
+        }
+        with self.assertRaises(pipeline._InvalidResponse) as ctx:
+            pipeline._letter_from_slots(payload, response, groups, ev_three, inp_three, base_three, base_three)
+        self.assertIn('letter_too_many_examples', ctx.exception.codes)
+
+    def test_review_receives_email_salutation_context_and_patches_email_body_safely(self):
+        inp = replace(inputs(), language='de', profile={
+            **inputs().profile,
+            'application_details': {
+                'preferences': {
+                    'salary_amount': '60000',
+                    'salary_currency': 'EUR',
+                    'salary_period': 'year',
+                },
+            },
+        }, job={
+            **inputs().job,
+            'title': 'Projektleiter IT (m/w/d)',
+            'company_name': 'Infodas',
+            'description': 'IT-Projekte steuern. Bitte nennen Sie Eintrittstermin und Gehaltsvorstellung.',
+        })
+        base = CvDocument.model_validate(inp.base_cv)
+        evidence = pipeline.build_evidence(base, inp.profile)
+        # Add >32 extra evidence entries (including one with "5") to verify email_sources stay bounded and strict.
+        for n in range(35):
+            evidence[f'evidence:{n + 10}'] = f'Unrelated note {n} mentioning 5 seminars.'
+        reply = letter_reply()
+        reply['paragraphs'][0]['sources'] = ['cv:work-1:b1', 'job']
+        reply['paragraphs'][0]['text'] = (
+            'für Ihre IT-Projekte bringe ich strukturierte Projektkoordination aus der Arbeit mit '
+            'Bibliotheksfachkräften bei Sedge Workshop mit. '
+            'Mir liegt daran, Anforderungen früh zu klären und Abläufe verlässlich abzustimmen.'
+        )
+        reply['email_body'] = {
+            'paragraphs': [
+                'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT. '
+                'Die Aufgabe passt zu meiner Erfahrung aus der Projektarbeit.',
+                'Lebenslauf und Anschreiben finden Sie im Anhang. '
+                'Meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr. Über ein Gespräch freue ich mich.',
+            ],
+            'sources': ['cv:work-1:b1', 'profile:salary', 'job'],
+        }
+        letter = pipeline._letter_draft(reply, inp, base)
+        docs = {'cv': base, 'letter': letter}
+        ground = lambda doc: pipeline._ground(doc, evidence, inp, base)
+        email_sources = ['cv:work-1:b1', 'profile:salary', 'job']
+
+        # High-severity finding targeting u-letter-email on a two-paragraph email is NOT dropped as malformed,
+        # and is emitted with unit_id=None so the UI displays it as a document-level note.
+        _, high_findings, _, malformed_high = pipeline._review(
+            {
+                'findings': [{
+                    'document': 'letter', 'unit_id': 'u-letter-email', 'category': 'grounding',
+                    'severity': 'high', 'message': 'Unsupported claim in email.',
+                    'suggestion': 'Tighten wording.', 'claim': 'Projektarbeit', 'replacement': '',
+                }],
+                'patches': [],
+            },
+            docs, ground, base, evidence, inp.job['description'], inp.job['company_name'],
+            title=inp.job['title'], email_sources=email_sources,
+        )
+        self.assertEqual(malformed_high, 0)
+        self.assertEqual(len(high_findings), 1)
+        self.assertIsNone(high_findings[0].unit_id)
+        self.assertEqual(high_findings[0].severity, 'high')
+        self.assertEqual(high_findings[0].claim, 'Projektarbeit')
+
+        # Valid rephrase patch preserves salary, normalizes lowercase opening, applies cleanly;
+        # a second patch on the same email becomes a manual document-level finding.
+        reviewed, extra_findings, applied, malformed_ok = pipeline._review(
+            {
+                'findings': [],
+                'patches': [
+                    {
+                        'document': 'letter', 'unit_id': 'u-letter-email', 'kind': 'rephrase',
+                        'text': (
+                            'Ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT. '
+                            'Bei Sedge Workshop habe ich einen öffentlichen Workshop gemeinsam mit Fachkräften aufgebaut.\n\n'
+                            'Lebenslauf und Anschreiben finden Sie im Anhang. '
+                            'Meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr. Über ein Gespräch freue ich mich.'
+                        ),
+                    },
+                    {
+                        'document': 'letter', 'unit_id': 'u-letter-email', 'kind': 'rephrase',
+                        'text': (
+                            'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT.\n\n'
+                            'Lebenslauf und Anschreiben finden Sie im Anhang. '
+                            'Meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr.'
+                        ),
+                    },
+                ],
+            },
+            docs, ground, base, evidence, inp.job['description'], inp.job['company_name'],
+            title=inp.job['title'], email_sources=email_sources,
+        )
+        self.assertEqual(malformed_ok, 0)
+        self.assertEqual(applied, [{'document': 'letter', 'unit_id': 'u-letter-email', 'kind': 'rephrase'}])
+        self.assertTrue(reviewed['letter'].email_body.startswith('ich bin Eli und bewerbe mich bei Infodas'))
+        self.assertIn('Sedge Workshop', reviewed['letter'].email_body)
+        self.assertEqual(len(extra_findings), 1)
+        self.assertIsNone(extra_findings[0].unit_id)
+
+        # Reject patches that (a) drop salary, (b) cite an uncited number "5" from unrelated evidence,
+        # (c) introduce forbidden punctuation, or (d) merge attachments + logistics.
+        for bad_email in (
+            'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT.\n\n'
+            'Lebenslauf und Anschreiben finden Sie im Anhang. Über ein Gespräch freue ich mich.',
+            'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT nach 5 Seminaren.\n\n'
+            'Lebenslauf und Anschreiben finden Sie im Anhang. Meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr.',
+            'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT; alles passt.\n\n'
+            'Lebenslauf und Anschreiben finden Sie im Anhang. Meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr.',
+            'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT.\n\n'
+            'Lebenslauf und Anschreiben habe ich angehängt, meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr.',
+        ):
+            with self.subTest(bad_email=bad_email[:60]):
+                reviewed_bad, bad_findings, applied_bad, _ = pipeline._review(
+                    {
+                        'findings': [],
+                        'patches': [{
+                            'document': 'letter', 'unit_id': 'u-letter-email',
+                            'kind': 'rephrase', 'text': bad_email,
+                        }],
+                    },
+                    docs, ground, base, evidence, inp.job['description'], inp.job['company_name'],
+                    title=inp.job['title'], email_sources=email_sources,
+                )
+                self.assertEqual(applied_bad, [])
+                self.assertEqual(reviewed_bad['letter'].email_body, letter.email_body)
+                self.assertTrue(any(f.unit_id is None for f in bad_findings))
+
+        # Full pipeline review prompt includes salutation + signoff context for EMAIL BODY.
+        seen_review: list[str] = []
+
+        def fake_generate(prompt, schema):
+            if 'Tailor the CV' in prompt:
+                return cv_reply()
+            if 'LetterExamples' in schema.get('$defs', {}):
+                return slot_letter_reply(schema, reply)
+            seen_review.append(prompt)
+            return {'findings': [], 'patches': []}
+
+        hooks = pipeline.StageHooks(lambda _: None, lambda *_: None, lambda *_: None, lambda: False)
+        pipeline.prepare_documents(inp, fake_generate, hooks)
+        self.assertEqual(len(seen_review), 1)
+        self.assertIn('prepended_salutation', seen_review[0])
+        self.assertIn('appended_signoff', seen_review[0])
+        self.assertIn('u-letter-email', seen_review[0])
 
     def test_company_research_keeps_homepage_when_secondary_fetch_fails_and_finds_nonprofit_programs(self):
         from hiring_scraper.app import company_research
