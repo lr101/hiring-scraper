@@ -92,7 +92,9 @@ newer version, the editor keeps your text and offers to reload or overwrite.
 **Improve with AI** opens a prompt next to the unit you clicked and shows the
 suggested replacement there to accept or dismiss. Tailoring and revisions keep the
 base headline and profile format (separator, number of parts, sentence count,
-paragraphs and similar length) and change only the wording. Once a tailored CV
+paragraphs and similar length) and change only the wording. Automatic CV tailoring
+and review leave the education / university section unchanged from the base CV
+while keeping its facts available as evidence for the profile, skills and cover letter. Once a tailored CV
 exists, the page shows only that CV; the base CV editor appears while none exists.
 Use **Version
 history** to restore an earlier version and **Download PDF** to render the

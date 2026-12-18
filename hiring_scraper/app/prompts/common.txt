@@ -11,40 +11,32 @@ Truthfulness and evidence
   outcomes to what the source states. Do not add unsupported scope qualifiers (such as
   "technical"/"technisch", "strategic"/"strategisch", "commercial"/"kommerziell", "software",
   "enterprise", "global", or "end-to-end") unless backed by the cited evidence.
+- Distinguish missing evidence from confirmed absence: if EVIDENCE does not mention a topic or
+  domain, treat it as unknown — never invent a negative claim or volunteer that a topic is "new"
+  to the applicant unless EVIDENCE explicitly states it.
 - Keep independently stated facts separate unless the source connects them. Never invent visa
-  status, salary, notice period, or availability; include them only when supplied in EVIDENCE. When
-  verified visa or work authorization status and language skills are supplied in EVIDENCE for a
-  cover letter, preserve them accurately.
+  status, salary, notice period, or availability; include them only when supplied in EVIDENCE, and
+  preserve verified work authorization and relevant language skills accurately in cover letters.
 
 Voice and style
 - Use VOICE (notes, custom_instructions, wording_to_avoid, style exemplars) for tone, formatting
   rules, bullet-ordering preferences, wording to avoid, and phrasing only, never as a source of
-  facts. Follow punctuation and style constraints in VOICE (for example avoiding semicolons or
-  placing a specified bullet first).
-- Tailor by selecting and framing verified evidence for the posting's core duties in the
-  posting's own terms. Lead with concrete actions and outcomes and weave key terms into those
-  sentences, never as bare keyword lists.
-- Write natural, idiomatic prose native to the target language: prefer language the applicant could
-  comfortably say aloud in an interview, vary sentence length and structure naturally, and replace
-  abstract enthusiasm with a specific action, decision, or result. Avoid stock AI filler and
-  clichés ("passionate", "dynamic team", "results-driven", "delve", "leverage", "spearhead",
-  "seamlessly", "proven track record", "uniquely positioned", "eintauchen", "durch … navigieren",
-  "treibende Kraft", "ganzheitlicher Ansatz", "versiert in", "dynamisches Umfeld",
-  "Leidenschaft für", "aktiv mitgestalten"), and in CVs or cover letters avoid boilerplate openings
-  like "I am writing to apply", "hiermit bewerbe ich mich", or "mit großem Interesse" (the separate
-  short `email_body` follows standard cover-email conventions described in its own section).
-- In German CVs, write natural, idiomatic German Lebenslauf prose matching the base CV's register:
-  prefer concise Nominalstil and Partizip-II constructions when the base CV uses them rather than
-  forcing English-style subject-less Präteritum ("Verkürzte…", "Bündelte…", "Coachte…"), keep one
-  consistent style across kept and rewritten bullets in each entry, and use suspension hyphens in
-  coordinated compounds (e.g. "Markt- und Nutzerbedürfnisse"). Avoid English-to-German calques,
-  pleonasms (e.g. "Standardisierte Standard Operating Procedures"), broken prepositions
-  ("Anforderungen aus CEO", "auf Auswahl der Teamleitung"), and empty filler tails.
+  facts. Follow punctuation and style constraints in VOICE (for example avoiding semicolons).
+- Write natural, idiomatic prose native to the target language that the applicant could comfortably
+  say aloud in an interview. Avoid stock AI filler and clichés ("passionate", "dynamic team",
+  "results-driven", "delve", "leverage", "spearhead", "seamlessly", "proven track record",
+  "uniquely positioned", "eintauchen", "durch … navigieren", "treibende Kraft", "ganzheitlicher
+  Ansatz", "versiert in", "dynamisches Umfeld", "Leidenschaft für", "aktiv mitgestalten") and
+  boilerplate openers ("I am writing to apply", "Hiermit bewerbe ich mich", "mit großem Interesse").
+- In German CVs, match the base CV's actual register consistently across kept and rewritten bullets
+  and the profile (concise Nominalstil when the base CV uses Nominalstil; concise verb-led clauses
+  when the base CV uses verb-led bullets; never mix registers within an entry), and use suspension
+  hyphens in coordinated compounds (e.g. "Markt- und Nutzerbedürfnisse"). Avoid English-to-German
+  calques, pleonasms, broken prepositions, and empty filler tails.
 - In German and English cover letters, never use en-dashes, em-dashes, semicolons, or standalone
-  spaced hyphens (–, —, ;, " - "). Standard grammatical compound and suspension hyphens ("C1-Kurs",
-  "3D-Druck", "Markt- und Nutzerbedürfnisse", "hands-on", "cross-functional", "customer-facing",
-  "e-commerce") and verified identifiers are fine. In English, use plain, direct terms (e.g.
-  "KPIs").
+  spaced hyphens (`–`, `—`, `;`, ` - `). Standard grammatical compound and suspension hyphens
+  ("C1-Kurs", "3D-Druck", "Markt- und Nutzerbedürfnisse", "hands-on", "cross-functional",
+  "e-commerce") and verified identifiers are permitted.
 - Plain Unicode text only: no Markdown, no LaTeX, no soft hyphens or invisible formatting
   characters, no line breaks inside a unit. Return JSON matching the provided schema and nothing
   else.

@@ -20,7 +20,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model
 from hiring_scraper.app.application_pdf import PAGE_LIMITS, RenderResult, auto_apply_verified
 from hiring_scraper.documents import editorial, keywords
 from hiring_scraper.documents.evidence import build_evidence, entry_bullets
-from hiring_scraper.documents.grounding import check_document
+from hiring_scraper.documents.grounding import (
+    _NOTICE_CLAIM_RE,
+    _VISA_CLAIM_RE,
+    _extract_calendar_dates,
+    check_document,
+)
 from hiring_scraper.documents.schema import (
     MAX_UNIT_TEXT,
     CvDocument,
@@ -30,6 +35,7 @@ from hiring_scraper.documents.schema import (
     FindingCode,
     FindingSeverity,
     LetterDocument,
+    Section,
     Unit,
     UnitRole,
     apply_patch,
@@ -38,10 +44,10 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.37'
+PIPELINE_VERSION = 'application-documents-v2.38'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
-_MIN_LETTER_BODY_WORDS = 220
+_MIN_LETTER_BODY_WORDS = 180
 _MAX_LETTER_BODY_WORDS = 450
 DocumentKind = Literal['cv', 'letter']
 Document = CvDocument | LetterDocument
@@ -668,6 +674,42 @@ def _standalone_evidence(base: CvDocument, evidence: dict[str, str]) -> list[dic
     return items
 
 
+def _is_education_entry(section: Section, entry: Entry) -> bool:
+    return section.kind == 'education' or entry.kind == 'study'
+
+
+def _education_unit_ids(doc: CvDocument) -> set[str]:
+    ids: set[str] = set()
+    for section in doc.sections:
+        if section.kind == 'education':
+            ids.update(unit.id for unit in section.units)
+        for entry in section.entries:
+            if _is_education_entry(section, entry):
+                ids.update(unit.id for unit in (*entry.intro, *entry.units))
+    return ids
+
+
+def _fixed_education_entries(base: CvDocument, evidence: dict[str, str]) -> list[dict]:
+    items: list[dict] = []
+    for section in base.sections:
+        for entry in section.entries:
+            if not _is_education_entry(section, entry):
+                continue
+            prefix = f'cv:{entry.id}:'
+            intros = sorted(
+                source for source in evidence
+                if re.fullmatch(rf'{re.escape(prefix)}i\d+', source)
+            )
+            bullets = [source for source, _ in entry_bullets(entry) if source in evidence]
+            items.append({
+                'entry_id': entry.id,
+                **entry.locked.model_dump(),
+                'intro_sources': intros,
+                'bullet_sources': bullets,
+            })
+    return items
+
+
 def _is_reorderable_project_section(section) -> bool:
     if section.kind != 'list':
         return False
@@ -711,6 +753,8 @@ def _cv_contract(base: CvDocument, evidence: dict[str, str] | None = None) -> tu
             entry_sources = set(intros) | {source for source, _ in bank}
             if entry_sources:
                 entry_profile_scopes.append(general_sources | entry_sources)
+            if _is_education_entry(section, entry):
+                continue
             entries_prompt.append({
                 'entry_id': entry.id,
                 'kind': entry.kind,
@@ -829,6 +873,8 @@ def _check_cv_coverage(doc: CvDocument, base: CvDocument, *, restore: bool = Fal
     issues = []
     for section in doc.sections:
         for entry in section.entries:
+            if _is_education_entry(section, entry):
+                continue
             missing, kept = _bullet_coverage(originals[entry.id], entry)
             if restore and (missing or len(kept) != len(entry.units)):
                 entry.units = kept + [
@@ -2271,16 +2317,21 @@ def _letter_draft(
                 'review_format',
                 'The application email body contained a gender tag such as (m/w/d).',
             ))
-        first_email_sentence = editorial.sentences(email_paragraphs[0])[0] if email_paragraphs else ''
-        if first_email_sentence and (
-            _EMAIL_CLICHE_OPENER_RE.search(first_email_sentence)
-            or not _EMAIL_OPENING_ANCHOR_RE.search(first_email_sentence)
-        ):
+        first_email_paragraph = email_paragraphs[0] if email_paragraphs else ''
+        first_email_sentence = editorial.sentences(first_email_paragraph)[0] if first_email_paragraph else ''
+        if first_email_sentence and _EMAIL_CLICHE_OPENER_RE.search(first_email_sentence):
             email_issues.append(_ProseIssue(
                 'letter_email_opening',
-                'Sentence 1 of email_body must anchor directly to the advertised role/area with a concrete verified hook (no clichés like "Hiermit bewerbe ich mich", "Mit großem Interesse", "I hope this email finds you well", "I am writing to apply", or vague enthusiasm without substance).',
+                'Sentence 1 of email_body used a cliché opener; open naturally without clichés like "Hiermit bewerbe ich mich", "Mit großem Interesse", "I hope this email finds you well", "I am writing to apply", or vague enthusiasm.',
                 'review_format',
-                'The application email opening sentence used a cliché or lacked a clear role-anchored hook.',
+                'The application email opening sentence used a cliché opener.',
+            ))
+        elif first_email_paragraph and not _EMAIL_OPENING_ANCHOR_RE.search(first_email_paragraph):
+            email_issues.append(_ProseIssue(
+                'letter_email_opening',
+                'Paragraph 1 of email_body must connect to the advertised role or area (a warm personal introduction in Sentence 1 followed by the role link in Paragraph 1 is intended).',
+                'review_format',
+                'The application email opening paragraph did not reference the advertised role or area.',
             ))
         if email_body_text and not _EMAIL_ATTACHMENT_RE.search(email_body_text):
             email_issues.append(_ProseIssue(
@@ -2326,7 +2377,7 @@ def _letter_draft(
     if not (0 if sparse else _MIN_LETTER_BODY_WORDS) <= body_words <= _MAX_LETTER_BODY_WORDS:
         issues.append(_ProseIssue(
             'letter_word_count',
-            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (ideally 280 to 360 words including the closing) with well-developed examples.',
+            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (roughly 220 to 340 words including the closing) with well-developed examples.',
             'review_format',
             f'The letter body length is outside the {_MIN_LETTER_BODY_WORDS} to {_MAX_LETTER_BODY_WORDS} word range.',
         ))
@@ -2418,6 +2469,7 @@ def _review(
     applied = []
     touched = set()
     malformed = 0
+    locked_cv_education = _education_unit_ids(docs['cv']) if isinstance(docs.get('cv'), CvDocument) else set()
     for item in reply.findings:
         try:
             if not isinstance(item, dict):
@@ -2453,6 +2505,8 @@ def _review(
         if unit is None:
             patch_findings.append(_finding(kind, 'review_format', 'The review proposed a patch for an unknown unit.'))
             continue
+        if kind == 'cv' and unit.id in locked_cv_education:
+            continue
         if (isinstance(doc, LetterDocument) and doc.language == 'de'
                 and doc.paragraphs and unit.id == doc.paragraphs[0].id):
             text = editorial.normalize_de_salutation_opening(doc.salutation.text, text)
@@ -2483,6 +2537,23 @@ def _review(
                     finding.claim = ''
         kept_findings.append(finding)
     return docs, kept_findings + patch_findings, applied, malformed
+
+
+def _drops_sensitive_letter_fact(old_text: str, new_text: str) -> bool:
+    """Return True if an automatic review edit drops a verified permit, CEFR level, or availability date."""
+    if _VISA_CLAIM_RE.search(old_text) and not _VISA_CLAIM_RE.search(new_text):
+        return True
+    old_cefr = {match.group(1).upper() for match in re.finditer(r'\b(A1|A2|B1|B2|C1|C2)\b', old_text)}
+    new_cefr = {match.group(1).upper() for match in re.finditer(r'\b(A1|A2|B1|B2|C1|C2)\b', new_text)}
+    if old_cefr - new_cefr:
+        return True
+    if _NOTICE_CLAIM_RE.search(old_text) and not _NOTICE_CLAIM_RE.search(new_text):
+        return True
+    old_dates = {iso for _, iso in _extract_calendar_dates(old_text)}
+    new_dates = {iso for _, iso in _extract_calendar_dates(new_text)}
+    if old_dates - new_dates:
+        return True
+    return False
 
 
 def _valid_review_edit(
@@ -2560,6 +2631,9 @@ def _valid_review_edit(
     if new_style - old_style:
         return False
     if isinstance(candidate, LetterDocument):
+        patched_unit = unit_by_id(candidate, unit.id)
+        if patched_unit is not None and _drops_sensitive_letter_fact(unit.text, patched_unit.text):
+            return False
         old_words = sum(
             len(u.text.split()) for u in docs['letter'].paragraphs if not u.hidden and u.role != 'close'
         )
@@ -2712,6 +2786,9 @@ def prepare_documents(
         entries, cv_response, slot_map = _cv_contract(base, evidence)
         skills = _skills_prompt_payload(base, evidence)
         extra_blocks: dict = {}
+        education_entries = _fixed_education_entries(base, evidence)
+        if education_entries:
+            extra_blocks['education'] = education_entries
         project_sections = [
             {'section_id': s.id, 'title': s.title, 'units': [u.model_dump() for u in s.units if not u.hidden]}
             for s in base.sections if _is_reorderable_project_section(s)
@@ -2753,12 +2830,12 @@ def prepare_documents(
                     sample_ids = ', '.join(high_kept[:6])
                     issue = _ProseIssue(
                         'cv_no_bullet_tailoring',
-                        f'No experience or education bullets were tailored: every bullet was kept verbatim, '
+                        f'No experience bullets were tailored: every bullet was kept verbatim, '
                         f'including high-relevance bullets ({sample_ids}). Rewrite the most relevant bullets to '
                         'mirror this posting\'s core duties and terminology (preserving all verified facts, '
                         'numbers, chronology, and the base CV\'s register) instead of customizing only the profile.',
                         'review_coverage',
-                        'No experience or education bullets were tailored for this posting.',
+                        'No experience bullets were tailored for this posting.',
                         unit_id=high_kept[0],
                     )
                     raise _InvalidResponse(
@@ -3003,9 +3080,10 @@ def repair_layout(inp: PreparationInput, bodies: dict, targets: dict, attempt: i
         return {}
     if len(reply.patches) > 24 or any(f.severity == 'high' for f in reply.findings):
         return {}
+    locked_education = _education_unit_ids(docs['cv'])
     allowed = {'letter': {p.id for p in docs['letter'].paragraphs},
                'cv': {u['id'] for u in _units(docs['cv']) if u['context'].get('section') != 'skills'
-                      and u['context'].get('section')}}
+                      and u['context'].get('section') and u['id'] not in locked_education}}
     patches = []
     for patch in reply.patches:
         kind = patch.document

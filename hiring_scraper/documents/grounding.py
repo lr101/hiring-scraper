@@ -101,8 +101,10 @@ _VISA_CLAIM_RE = re.compile(
     r'\b(?:'
     r'work\s+permit|work\s+authorization|authorized\s+to\s+work|eligible\s+to\s+work|'
     r'visa\s+(?:sponsorship|free|not\s+required)|no\s+(?:visa\s+)?sponsorship\s+(?:needed|required)|'
-    r'unrestricted\s+work|permanent\s+residen\w*|'
+    r'unrestricted\s+work|permanent\s+residen\w*|residence\s+permit|'
+    r'(?:eu\s+)?blue\s+card|opportunity\s+card|'
     r'arbeitserlaubnis|arbeitsgenehmigung|aufenthaltstitel|aufenthaltserlaubnis|'
+    r'niederlassungserlaubnis|chancenkarte|blaue\s+karte|'
     r'visum(?:frei)?|kein\s+visum|unbefristete[rn]?\s+aufenthalt\w*'
     r')\b',
     re.I,
@@ -111,7 +113,7 @@ _VISA_CLAIM_RE = re.compile(
 _VISA_EVIDENCE_RE = re.compile(
     r'\b(?:'
     r'work\s+permit|work\s+authori[sz]\w*|authori[sz]ed\s+to\s+work|eligible\s+to\s+work|'
-    r'visa\w*|sponsorship|residence\s+permit|permanent\s+residen\w*|blue\s+card|eu\s+blue\s+card|'
+    r'visa\w*|sponsorship|residence\s+permit|permanent\s+residen\w*|blue\s+card|eu\s+blue\s+card|opportunity\s+card|'
     r'arbeitserlaubnis|arbeitsgenehmigung|aufenthalt\w*|niederlassungserlaubnis|'
     r'visum\w*|blaue\s+karte|chancenkarte|erwerbstätigkeit'
     r')\b',
@@ -129,11 +131,68 @@ _SALARY_CLAIM_RE = re.compile(
 
 _NOTICE_CLAIM_RE = re.compile(
     r'\b(?:'
-    r'notice\s+period|available\s+(?:from|immediately|as\s+of)|can\s+start\s+(?:on|immediately)|'
-    r'kündigungsfrist|verfügbar\s+ab|ab\s+sofort\s+(?:verfügbar|einsatzbereit)|eintrittstermin'
+    r'notice\s+period|available\s+(?:from|immediately|as\s+of)|can\s+start\s+(?:on|from|immediately)|'
+    r'start(?:ing)?\s+(?:on|from)\s+\d|'
+    r'kündigungsfrist|verfügbar\s+ab|ab\s+sofort\s+(?:verfügbar|einsatzbereit)|eintrittstermin|'
+    r'ab\s+dem\s+\d{1,2}\.\s*(?:[A-Za-zÄÖÜäöüß]+|\d{1,2}\.)\s*\d{4}\b[^.,;\n]{0,35}\b(?:starten|beginnen|anfangen|verfügbar|einsatzbereit)|'
+    r'kann\s+ich\s+(?:ab\s+dem|ab|am)\b[^.,;\n]{0,40}\b(?:starten|beginnen|anfangen)'
     r')\b',
     re.I,
 )
+
+_MONTH_NUMBERS: dict[str, int] = {
+    'january': 1, 'jan': 1, 'januar': 1,
+    'february': 2, 'feb': 2, 'februar': 2,
+    'march': 3, 'mar': 3, 'märz': 3, 'maerz': 3,
+    'april': 4, 'apr': 4,
+    'may': 5, 'mai': 5,
+    'june': 6, 'jun': 6, 'juni': 6,
+    'july': 7, 'jul': 7, 'juli': 7,
+    'august': 8, 'aug': 8,
+    'september': 9, 'sep': 9, 'sept': 9,
+    'october': 10, 'oct': 10, 'oktober': 10, 'okt': 10,
+    'november': 11, 'nov': 11,
+    'december': 12, 'dec': 12, 'dezember': 12, 'dez': 12,
+}
+_MONTH_PATTERN = '|'.join(sorted(_MONTH_NUMBERS, key=len, reverse=True))
+_DMY_MONTH_RE = re.compile(rf'\b(\d{{1,2}})\.?\s+({_MONTH_PATTERN})\.?\s+(\d{{4}})\b', re.I)
+_MDY_MONTH_RE = re.compile(rf'\b({_MONTH_PATTERN})\.?\s+(\d{{1,2}}),?\s+(\d{{4}})\b', re.I)
+_DMY_NUM_RE = re.compile(r'\b(\d{1,2})\.(\d{1,2})\.(\d{4})\b')
+
+
+def _extract_calendar_dates(text: str) -> list[tuple[str, str]]:
+    """Extract ISO and natural-language calendar dates as (raw, YYYY-MM-DD) pairs."""
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for match in re.finditer(r'\b(\d{4})-(\d{2})-(\d{2})\b', text):
+        iso = match.group(0)
+        if iso not in seen:
+            seen.add(iso)
+            found.append((iso, iso))
+    for match in _DMY_MONTH_RE.finditer(text):
+        day, month_name, year = int(match.group(1)), match.group(2).casefold(), int(match.group(3))
+        month = _MONTH_NUMBERS.get(month_name)
+        if month and 1 <= day <= 31:
+            iso = f'{year:04d}-{month:02d}-{day:02d}'
+            if iso not in seen:
+                seen.add(iso)
+                found.append((match.group(0), iso))
+    for match in _MDY_MONTH_RE.finditer(text):
+        month_name, day, year = match.group(1).casefold(), int(match.group(2)), int(match.group(3))
+        month = _MONTH_NUMBERS.get(month_name)
+        if month and 1 <= day <= 31:
+            iso = f'{year:04d}-{month:02d}-{day:02d}'
+            if iso not in seen:
+                seen.add(iso)
+                found.append((match.group(0), iso))
+    for match in _DMY_NUM_RE.finditer(text):
+        day, month, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            iso = f'{year:04d}-{month:02d}-{day:02d}'
+            if iso not in seen:
+                seen.add(iso)
+                found.append((match.group(0), iso))
+    return found
 
 _PLACEHOLDER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -801,15 +860,19 @@ def _check_sensitive_facts(
         else:
             saved_combined = f'{saved_notice} {saved_available}'.casefold()
             window = full_text[max(0, notice_match.start() - 25):min(len(full_text), notice_match.end() + 45)]
-            iso_dates = re.findall(r'\b\d{4}-\d{2}-\d{2}\b', window)
-            if iso_dates and saved_available and any(d != saved_available for d in iso_dates):
-                add_finding(
-                    unit_id,
-                    'sensitive_fact',
-                    'high',
-                    f"Availability date '{iso_dates[0]}' does not match profile ({saved_available}).",
-                    'Use the exact availability date saved in the profile.',
-                )
+            parsed_dates = _extract_calendar_dates(window)
+            saved_dates = {iso for _, iso in _extract_calendar_dates(f'{saved_available} {saved_notice}')}
+            if parsed_dates and saved_dates:
+                for raw_date, iso_date in parsed_dates:
+                    if iso_date not in saved_dates:
+                        add_finding(
+                            unit_id,
+                            'sensitive_fact',
+                            'high',
+                            f"Availability date '{raw_date}' does not match profile ({saved_available or saved_notice}).",
+                            'Use the exact availability date saved in the profile.',
+                        )
+                        break
             dur_match = re.search(
                 r'\b(\d+)\s*(?:weeks?|months?|days?|wochen?|monate?n?|tage?n?)\b',
                 window,
