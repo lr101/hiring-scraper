@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import SiteHeader from './SiteHeader'
 import ChatGPTConnection from './ChatGPTConnection'
 import { ApplyPrepSkeleton, SkeletonBlock, SkeletonLine } from './Skeleton'
 import { selectCVLanguage } from './cv-language.js'
 import { DocumentEditor } from './documents/DocumentEditor'
+import type { MultiUnitSuggestion } from './documents/DocumentEditor'
 import type { CvDocument, Finding } from './documents/types'
 import { findUnitById, updateUnitText } from './documents/editing'
+import { applyUnitUpdates } from './documents/selection'
 import {
   ApplicationHttpError, applicationPostingURL, applicationRequest, applicationStartLink, isActive, jsonRequest, pollDocumentPdf,
   preparationStages, taskErrorMessage,
@@ -13,18 +15,26 @@ import {
 import type { DocumentKind, Documents, Language, Mode, Revision, Structure, Task, Version } from './applicationDocuments'
 import { useApplicationDraft } from './useApplicationDraft'
 import ApplySessionPanel from './ApplySessionPanel'
+import type { ApplyPanelStatus } from './ApplySessionPanel'
 import type { Profile } from './profile'
 import { parseAutoApplyOrigin } from './autoApply/workspaceModel'
 import { goBackOrNavigate } from './router'
 import './application-preparation.css'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
-const KINDS = ['cv', 'letter'] as const
 const LABELS = { cv: 'CV', letter: 'Cover letter', review: 'Review' }
+type WorkspaceTab = 'cv' | 'letter' | 'apply' | 'email' | 'setup'
+const TAB_ORDER: readonly WorkspaceTab[] = ['cv', 'letter', 'apply', 'email', 'setup']
 type Job = { id: number; title: string; company_name: string; url?: string; description?: string | null; expired?: boolean; is_active?: boolean }
 
 function message(reason: unknown) {
   return reason instanceof Error ? reason.message : 'Radius could not complete this request. Try again.'
+}
+
+function initialTabFromUrl(): WorkspaceTab | undefined {
+  const raw = new URLSearchParams(window.location.search).get('tab')
+  if (raw && (TAB_ORDER as readonly string[]).includes(raw)) return raw as WorkspaceTab
+  return undefined
 }
 
 export default function ApplicationPreparationPage({ jobId }: { jobId: number }) {
@@ -64,18 +74,19 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
   const backToJobHref = (() => {
     const p = new URLSearchParams(window.location.search)
     p.delete('via')
+    p.delete('tab')
     if (profileId) p.set('profile_id', profileId)
     return `/jobs/${jobId}${p.size ? `?${p}` : ''}`
   })()
   const backHref = backToAutoApplyDirect ? autoApplyOrigin.returnHref : backToJobHref
-  const backLabel = backToAutoApplyDirect ? 'Back to Auto-apply' : 'Back to job'
+  const backLabel = backToAutoApplyDirect ? 'Auto-apply' : 'Job'
 
   return <div className="app-shell application-workspace">
     <SiteHeader active={autoApplyOrigin.fromAutoApply ? 'auto-apply' : 'applications'} />
-    <main id="main-content" className="content application-finish-page">
-      <div className="detail-top-bar">
+    <main id="main-content" className="content application-finish-page apply-shell">
+      <div className="apply-topbar">
         <a
-          className="back-link"
+          className="apply-back-link"
           href={backHref}
           onClick={event => {
             if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
@@ -85,10 +96,13 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
         >
           ← {backLabel}
         </a>
-        {postingUrl && <a className="settings-inline-link" href={postingUrl} target="_blank" rel="noopener noreferrer">Original post ↗</a>}
+        {postingUrl && <a className="apply-ext-link" href={postingUrl} target="_blank" rel="noopener noreferrer">Post ↗</a>}
       </div>
       {error ? <p className="error-banner" role="alert">{error}</p> : !data ? <ApplyPrepSkeleton /> : <>
-        <header className="application-finish-heading"><h1>{data.job.title}</h1><p>{data.job.company_name}</p></header>
+        <header className="apply-job-head">
+          <h1>{data.job.title}</h1>
+          <p>{data.job.company_name}</p>
+        </header>
         {!profile ? <section className="application-finish-card"><h2>{data.profiles.length ? 'Choose your profile' : 'Add a profile to get started'}</h2>
           {data.profiles.length ? <label>Application profile<select value={profileId} onChange={event => {
             const next = event.target.value
@@ -115,6 +129,7 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
   const cv = useApplicationDraft(`${documentsUrl}/cv${query}`)
   const letter = useApplicationDraft(`${documentsUrl}/letter${query}`)
   const [language, setLanguage] = useState<Language>(() => selectCVLanguage('auto', `${job.title}\n${job.description ?? ''}`) === 'de' ? 'de' : 'en')
+  const languageInitialized = useRef(false)
   const [mode, setMode] = useState<Mode>('full')
   const [base, setBase] = useState<Structure>()
   const [baseBody, setBaseBody] = useState<CvDocument | null>(null)
@@ -178,16 +193,31 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       return false
     }
   }
-  const [selectedKind, setSelectedKind] = useState<DocumentKind>()
+
+  const [selectedTab, setSelectedTab] = useState<WorkspaceTab | undefined>(initialTabFromUrl)
   const [versionsOpen, setVersionsOpen] = useState(false)
   const [dismissedOutput, setDismissedOutput] = useState<string[]>([])
   const [connected, setConnected] = useState(false)
+  const [panelStatus, setPanelStatus] = useState<ApplyPanelStatus>({
+    sessionActive: false, emailDraftReady: false, emailSent: false, recipient: '',
+  })
+  const handleStatusChange = useCallback((next: ApplyPanelStatus) => {
+    setPanelStatus(prev => (
+      prev.sessionActive === next.sessionActive
+      && prev.sessionState === next.sessionState
+      && prev.emailDraftReady === next.emailDraftReady
+      && prev.emailSent === next.emailSent
+      && prev.recipient === next.recipient
+    ) ? prev : next)
+  }, [])
+
   const closed = job.expired || job.is_active === false
   const postingUrl = applicationPostingURL(job.url)
   const baseDirty = baseBody !== (base?.document ?? null)
   const active = isActive(task)
-  const selected = selectedKind ?? (cv.body ? 'cv' : 'letter')
-  const currentDraft = selected === 'cv' ? cv : letter
+  const hasDocuments = Boolean(cv.body || letter.body)
+  const defaultTab: WorkspaceTab = hasDocuments ? (cv.body ? 'cv' : 'letter') : 'setup'
+  const activeTab: WorkspaceTab = selectedTab ?? defaultTab
   const structureUrl = `${root}/cv/structure?language=${language}`
   const photoUrl = profile.photo ? `${root}/photo?v=${encodeURIComponent(profile.photo.updated_at)}` : undefined
 
@@ -222,6 +252,11 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       if (latest.status === 'fulfilled') {
         receiveCV(latest.value.cv)
         receiveLetter(latest.value.letter)
+        if (!languageInitialized.current) {
+          const savedLang = latest.value.cv?.language ?? latest.value.letter?.language
+          if (savedLang) setLanguage(savedLang)
+          languageInitialized.current = true
+        }
         setDocumentsLoaded(true)
       }
       if (status.status === 'fulfilled' && epoch === pollEpoch.current && !taskMutation.current) {
@@ -229,6 +264,7 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
         if (!taskSettingsLoaded.current && next?.preparation) {
           setLanguage(next.preparation.language)
           setMode(next.preparation.mode)
+          languageInitialized.current = true
         }
         taskSettingsLoaded.current = true
         setTask(next)
@@ -293,24 +329,44 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
   }
 
   const canRevise = connected && taskLoaded && !closed && !active && !busy
-  function revise(kind: DocumentKind, unitId: string, instruction: string, version: Version) {
+  function revise(kind: DocumentKind, unitIds: string[], instruction: string, version: Version) {
+    if (unitIds.length === 0) return
     void taskAction(`${documentsUrl}/${kind}/revise${query}`, {
-      unit_id: unitId, instruction, expected_version: version.version, expected_revision: version.revision,
+      unit_id: unitIds[0],
+      unit_ids: unitIds,
+      instruction,
+      expected_version: version.version,
+      expected_revision: version.revision,
     })
   }
 
+  function cancelTask() {
+    if (!task || busy) return
+    void taskAction(`${documentsUrl}/task/cancel${query}&task_id=${encodeURIComponent(task.id)}`, {})
+  }
+
   const retryRevision = task?.kind === 'revise' ? task.revision : undefined
+  const retryRevisionIds = retryRevision ? (retryRevision.unit_ids?.length ? retryRevision.unit_ids : [retryRevision.unit_id]) : []
   const revisionDraft = retryRevision?.document === 'cv' ? cv : letter
   const retryVersion = revisionDraft.draft?.saved
-  const retryUnit = retryRevision && revisionDraft.body && findUnitById(revisionDraft.body, retryRevision.unit_id)
-  const canRetryRevision = canRevise && retryVersion !== undefined && retryUnit
+  const retryUnitsValid = Boolean(
+    retryRevision && revisionDraft.body && retryRevisionIds.length > 0
+    && retryRevisionIds.every(uid => findUnitById(revisionDraft.body!, uid)),
+  )
+  const canRetryRevision = canRevise && retryVersion !== undefined && retryUnitsValid
     && !revisionDraft.dirty && !revisionDraft.saving && !revisionDraft.conflict
   const retryPrepare = task?.kind === 'prepare' && (task.state === 'failed' || task.state === 'partial' || task.state === 'cancelled')
   const retryMatchesControls = !task?.preparation || (task.preparation.language === language && task.preparation.mode === mode)
 
-  const hasDocuments = Boolean(cv.body || letter.body)
   const baseNeedsAttention = Boolean(baseError) || (base !== undefined && (!baseBody || base.source !== 'stored'))
-  const showPreparationOpen = !hasDocuments || active || Boolean(actionError) || baseNeedsAttention || task?.state === 'failed' || task?.state === 'partial'
+  const staleDocs = Boolean(cv.draft?.saved.stale_inputs || letter.draft?.saved.stale_inputs)
+  const activePrepareTask = Boolean(task && task.kind === 'prepare' && (active || task.state === 'failed' || task.state === 'partial'))
+  const showCompactPrepBanner = hasDocuments && activeTab !== 'setup' && (base?.source === 'imported' || activePrepareTask)
+
+  function selectTab(next: WorkspaceTab) {
+    setSelectedTab(next)
+    setVersionsOpen(false)
+  }
 
   const preparationBody = <>
     <div className="preparation-settings">
@@ -327,13 +383,13 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
     </div>
     <label className="preparation-motivation">Why this job?
       <textarea ref={motivationField} rows={3} maxLength={600} value={motivation} disabled={savedMotivation === undefined}
-        placeholder="e.g. a personal link to their product or customers, something you learned about them, or why this step makes sense for you now."
+        placeholder="e.g. a personal link to their product or customers, or why this step makes sense for you."
         onChange={event => setMotivation(event.target.value)} onBlur={() => void saveMotivation()} />
-      <small>Optional. One or two sentences in your own words about what draws you to this employer or role. The cover letter builds on it.</small>
+      <small>Optional. The cover letter builds on this.</small>
     </label>
     <div className="preparation-motivation-suggest">
       <button type="button" disabled={suggesting || !connected || closed || savedMotivation === undefined} onClick={() => void suggestMotivation()}>
-        {suggesting ? 'Looking for links between your profile and this job…' : 'Suggest reasons from my profile'}
+        {suggesting ? 'Looking for links…' : 'Suggest reasons from my profile'}
       </button>
       {suggestions && (suggestions.length ? <ul aria-label="Suggested reasons">
         {suggestions.map(item => <li key={item.text}><p>{item.text}</p>
@@ -351,7 +407,7 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       : !baseBody ? <div><ul>{base.errors.map(error => <li key={error}>{error}</li>)}</ul><a href={editHref}>Manage base CVs in your profile</a></div>
       : <details className="base-cv-review" open={baseOpen} onToggle={event => setBaseOpen(event.currentTarget.open)}>
         <summary>{base.source === 'imported' ? 'Review imported base CV' : 'Review or edit base CV'}</summary>
-        <p>Radius uses this CV as the source for future applications in this language. You can also edit and confirm your base CV anytime in <a href="/profile#profile-cv">Profile → Base CV Studio</a>.</p>
+        <p>Used as the source for future applications in this language. Also editable in <a href="/profile#profile-cv">Profile → Base CV Studio</a>.</p>
         <DocumentEditor value={baseBody} onChange={setBaseBody} photoUrl={photoUrl} readOnly={baseSaving} saving={baseSaving} />
         <button type="button" disabled={baseSaving || baseConflict || (!baseDirty && base.source === 'stored')} onClick={() => void saveBase()}>
           {baseSaving ? 'Saving base CV…' : base.source === 'imported' ? 'Confirm and save base CV' : 'Save base CV changes'}
@@ -366,126 +422,190 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       </button>
       {retryPrepare && !retryMatchesControls && <button type="button" disabled={!task?.preparation || baseDirty || baseSaving}
         onClick={() => { if (task?.preparation) { setLanguage(task.preparation.language); setMode(task.preparation.mode) } }}>
-        Restore previous preparation settings
+        Restore previous settings
       </button>}
     </div>
-    {task && (active || task.state === 'failed' || task.state === 'partial' || task.state === 'cancelled') && <PreparationStatus task={task}>
-      {task.state === 'running' && <button type="button" disabled={busy} onClick={() => void taskAction(
-        `${documentsUrl}/task/cancel${query}&task_id=${encodeURIComponent(task.id)}`, {},
-      )}>Cancel {task.kind === 'revise' ? 'revision' : 'preparation'}</button>}
-      {retryRevision && (task.state === 'failed' || task.state === 'cancelled') && <button type="button" disabled={!canRetryRevision}
-        onClick={() => { if (retryVersion !== undefined) revise(retryRevision.document, retryRevision.unit_id, retryRevision.instruction, retryVersion) }}>
-        Retry revision
-      </button>}
+    {task && task.kind !== 'revise' && (active || task.state === 'failed' || task.state === 'partial' || task.state === 'cancelled') && <PreparationStatus task={task}>
+      {task.state === 'running' && <button type="button" disabled={busy} onClick={cancelTask}>Cancel preparation</button>}
     </PreparationStatus>}
     {actionError && <p className="preparation-error" role="alert">{actionError}</p>}
+    {(profile.attachments ?? []).length > 0 && <div className="apply-attachments-list">
+      <div className="apply-attachments-head">
+        <strong>Additional profile PDFs ({(profile.attachments ?? []).filter(a => a.include_by_default).length} included)</strong>
+        <a className="settings-inline-link" href={editHref.replace('#profile-cv', '#profile-attachments')}>Manage ↗</a>
+      </div>
+      <ul>
+        {(profile.attachments ?? []).map(att => (
+          <li key={att.id}>
+            <span><strong>{att.label}</strong> · {att.filename}{!att.include_by_default ? ' (optional)' : ''}</span>
+            <a className="settings-inline-link" href={`${root}/attachments/${att.id}`} target="_blank" rel="noopener noreferrer">Open ↗</a>
+          </li>
+        ))}
+      </ul>
+    </div>}
   </>
 
-  return <div className="application-preparation-v2">
+  const activeDocKind: DocumentKind = activeTab === 'letter' ? 'letter' : 'cv'
+  const activeDraft = activeDocKind === 'cv' ? cv : letter
+  const activeDocRevising = Boolean(
+    active && task?.kind === 'revise' && task.revision?.document === activeDocKind,
+  )
+  const failedReviseForActiveDoc = Boolean(
+    retryRevision && retryRevision.document === activeDocKind
+    && (task?.state === 'failed' || task?.state === 'cancelled'),
+  )
+
+  return <div className="apply-workspace">
     {closed && <p className="preparation-warning">This posting is closed or expired. Check the original posting before applying.</p>}
     {pollError && <p className="preparation-warning" role="status">{pollError}</p>}
-    {!documentsLoaded && !hasDocuments && !active && !actionError ? <section className="application-finish-card preparation-summary-card skeleton-card" aria-busy="true">
-      <span className="visually-hidden">Checking prepared documents…</span>
-      <div className="skeleton-row skeleton-row-between">
-        <div className="skeleton-row">
-          <SkeletonBlock width={160} height={18} radius={6} />
-          <SkeletonBlock width={110} height={22} radius={999} />
-        </div>
-        <SkeletonBlock width={130} height={16} radius={6} />
-      </div>
-    </section> : hasDocuments && !showPreparationOpen ? <section className="application-finish-card preparation-summary-card" aria-labelledby="prepare-documents-heading">
-      <details className="preparation-options-disclosure">
-        <summary>
-          <div className="preparation-summary-meta">
-            <h2 id="prepare-documents-heading">Documents prepared</h2>
-            <span className="preparation-summary-pill">{language === 'de' ? 'Deutsch' : 'English'} · {mode === 'fast' ? 'Fast' : 'Full review'}</span>
-            <ChatGPTConnection onChange={setConnected} preparing={active || busy} compact />
-          </div>
-          <span className="preparation-summary-toggle">Options & regenerate</span>
-        </summary>
-        <div className="preparation-options-body">{preparationBody}</div>
-      </details>
-    </section> : <section className="application-finish-card" aria-labelledby="prepare-documents-heading">
-      <div className="preparation-card-head">
-        <h2 id="prepare-documents-heading">Prepare your application</h2>
-        <ChatGPTConnection onChange={setConnected} preparing={active || busy} compact />
-      </div>
-      {preparationBody}
-    </section>}
 
-    {!documentsLoaded && <section className="application-finish-card skeleton-card" aria-busy="true">
-      <span className="visually-hidden">Loading saved documents…</span>
-      <div className="skeleton-row skeleton-row-between">
-        <div className="skeleton-row">
-          <SkeletonBlock width={64} height={36} radius={8} />
-          <SkeletonBlock width={108} height={36} radius={8} />
-        </div>
-        <SkeletonBlock width={120} height={36} radius={8} />
-      </div>
-      <SkeletonLine width="60%" height={14} />
-      <SkeletonBlock height={320} radius={10} />
-    </section>}
-    {hasDocuments && <section className="application-finish-card" aria-label="Application documents">
-      <div className="preparation-doc-header">
-        <div className="preparation-doc-tabs" role="tablist" aria-label="Document tabs">
-          {KINDS.map(kind => <button type="button" key={kind} role="tab" id={`application-tab-${kind}`}
-            aria-selected={selected === kind} aria-controls="application-document-panel"
-            tabIndex={selected === kind ? 0 : -1}
-            onClick={() => { setSelectedKind(kind); setVersionsOpen(false) }} onKeyDown={event => {
-              const next = event.key === 'Home' ? KINDS[0] : event.key === 'End' ? KINDS[1]
-                : ['ArrowLeft', 'ArrowRight'].includes(event.key) ? KINDS.find(item => item !== kind) : undefined
-              if (!next) return
+    {/* Always keep ChatGPTConnection mounted so `connected` is known immediately across tabs */}
+    <div hidden={activeTab !== 'setup'} className="apply-connection-slot">
+      <ChatGPTConnection onChange={setConnected} preparing={active || busy} compact />
+    </div>
+
+    <nav className="apply-nav" aria-label="Application workflow">
+      <div className="apply-tabs" role="tablist" aria-label="Application sections">
+        {([
+          { id: 'cv', label: 'CV', dot: cv.body ? (cv.draft?.saved.stale_inputs ? 'warn' : undefined) : 'muted' },
+          { id: 'letter', label: 'Letter', dot: letter.body ? (letter.draft?.saved.stale_inputs ? 'warn' : undefined) : 'muted' },
+          { id: 'apply', label: 'Apply', dot: panelStatus.sessionActive ? 'live' : undefined },
+          { id: 'email', label: 'Email', dot: panelStatus.emailSent ? 'ok' : panelStatus.emailDraftReady ? 'live' : undefined },
+          { id: 'setup', label: 'Setup', dot: baseNeedsAttention || staleDocs ? 'warn' : activePrepareTask ? 'live' : undefined },
+        ] as const).map((tab, index) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            id={`apply-tab-${tab.id}`}
+            className={activeTab === tab.id ? 'is-active' : undefined}
+            aria-selected={activeTab === tab.id}
+            tabIndex={activeTab === tab.id ? 0 : -1}
+            onClick={() => selectTab(tab.id)}
+            onKeyDown={event => {
+              const nextIndex = event.key === 'Home' ? 0
+                : event.key === 'End' ? TAB_ORDER.length - 1
+                  : event.key === 'ArrowRight' ? (index + 1) % TAB_ORDER.length
+                    : event.key === 'ArrowLeft' ? (index - 1 + TAB_ORDER.length) % TAB_ORDER.length
+                      : -1
+              if (nextIndex < 0) return
               event.preventDefault()
-              setSelectedKind(next)
-              setVersionsOpen(false)
-              document.getElementById(`application-tab-${next}`)?.focus()
-            }}>{LABELS[kind]}</button>)}
-        </div>
-        <div className="preparation-doc-header-actions">
-          {currentDraft.body && <button type="button" className="text-button" aria-expanded={versionsOpen}
-            onClick={() => setVersionsOpen(current => !current)}>
-            {versionsOpen ? 'Hide versions' : 'Version history'}
-          </button>}
-          {postingUrl && <a className="settings-inline-link" href="#apply-session-card">Jump to form ↓</a>}
-        </div>
-      </div>
-      {(cv.draft?.saved.stale_inputs || letter.draft?.saved.stale_inputs) && <div className="preparation-warning" role="status">
-        <p>The saved inputs changed after these documents were prepared.</p>
-        <button type="button" disabled={!canPrepare} onClick={prepare}>Regenerate</button>
-      </div>}
-      <div id="application-document-panel" role="tabpanel" aria-labelledby={`application-tab-${selected}`}>
-        {currentDraft.body ? <TailoredDocument key={selected} kind={selected} draft={currentDraft} documentsUrl={documentsUrl} query={query}
-        photoUrl={photoUrl} canRevise={canRevise} onRevise={revise} task={task} dismissedOutput={dismissedOutput}
-        dismissOutput={key => setDismissedOutput(current => [...current, key])}
-        versionsOpen={versionsOpen} onCloseVersions={() => setVersionsOpen(false)}
-        refresh={() => setRefresh(current => current + 1)} />
-          : <p role="status">{LABELS[selected]} will appear here when it is ready.</p>}
-      </div>
-    </section>}
-
-    {(profile.attachments ?? []).length > 0 && <section className="application-finish-card" aria-label="Additional profile documents">
-      <div className="preparation-doc-header">
-        <strong>Additional documents ({(profile.attachments ?? []).filter(a => a.include_by_default).length} included)</strong>
-        <a className="settings-inline-link" href={editHref.replace('#profile-cv', '#profile-attachments')}>Manage in profile ↗</a>
-      </div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 8 }}>
-        {(profile.attachments ?? []).map(att => (
-          <div key={att.id} className="profile-pending-cv" style={{ marginTop: 0 }}>
-            <p>
-              <strong>{att.label}</strong> · {att.category === 'work_reference' ? 'Arbeitszeugnis' : att.category === 'certificate' ? 'Certificate / Zeugnis' : att.category === 'portfolio' ? 'Portfolio' : 'Weitere Unterlagen'}
-              {' · '}{att.filename}{!att.include_by_default ? ' (not included by default)' : ''}
-            </p>
-            <a className="settings-inline-link" href={`${root}/attachments/${att.id}`} target="_blank" rel="noopener noreferrer">Open PDF ↗</a>
-          </div>
+              const next = TAB_ORDER[nextIndex]
+              selectTab(next)
+              document.getElementById(`apply-tab-${next}`)?.focus()
+            }}
+          >
+            {tab.label}
+            {tab.dot ? <span className={`apply-tab-dot tone-${tab.dot}`} aria-hidden="true" /> : null}
+          </button>
         ))}
       </div>
-    </section>}
+    </nav>
 
-    <ApplySessionPanel profileId={profile.id!} jobId={job.id} connected={connected} closed={closed}
-      hasPostingUrl={Boolean(postingUrl)}
-      pdfUrls={[cv, letter].flatMap((draft, index) => draft.draft ? [
-        `${documentsUrl}/${KINDS[index]}/pdf${query}&version=${draft.draft.saved.version}&revision=${draft.draft.saved.revision}`,
-      ] : [])} />
+    {showCompactPrepBanner && (
+      <section className="apply-compact-prep" aria-labelledby="prepare-documents-heading">
+        <div className="apply-compact-prep-row">
+          <h2 id="prepare-documents-heading">Prepare your application</h2>
+          <button type="button" className="apply-ghost-btn" onClick={() => selectTab('setup')}>
+            {base?.source === 'imported' ? 'Review base CV' : 'View progress'}
+          </button>
+        </div>
+        {activePrepareTask && task && <PreparationStatus task={task}>
+          {task.state === 'running' && <button type="button" disabled={busy} onClick={cancelTask}>Cancel preparation</button>}
+        </PreparationStatus>}
+      </section>
+    )}
+
+    {activeTab === 'setup' && (
+      <section className="apply-panel" aria-labelledby="prepare-documents-heading">
+        <div className="preparation-card-head">
+          <h2 id="prepare-documents-heading">{hasDocuments ? 'Preparation & options' : 'Prepare your application'}</h2>
+          <span className="preparation-summary-pill">{language === 'de' ? 'Deutsch' : 'English'} · {mode === 'fast' ? 'Fast' : 'Full'}</span>
+        </div>
+        {preparationBody}
+      </section>
+    )}
+
+    {(activeTab === 'cv' || activeTab === 'letter') && (
+      <section className="apply-doc-pane" role="tabpanel" aria-labelledby={`apply-tab-${activeTab}`}>
+        {!documentsLoaded ? (
+          <div className="apply-panel skeleton-card" aria-busy="true">
+            <span className="visually-hidden">Loading saved documents…</span>
+            <div className="skeleton-row skeleton-row-between">
+              <SkeletonBlock width={140} height={32} radius={8} />
+              <SkeletonBlock width={110} height={32} radius={8} />
+            </div>
+            <SkeletonLine width="60%" height={14} />
+            <SkeletonBlock height={320} radius={10} />
+          </div>
+        ) : activeDraft.body ? (
+          <>
+            {staleDocs && <div className="apply-inline-banner" role="status">
+              <span>Inputs changed after these documents were written.</span>
+              <button type="button" disabled={!canPrepare} onClick={prepare}>Regenerate</button>
+            </div>}
+            {failedReviseForActiveDoc && task && <div className="apply-inline-banner is-error" role="alert">
+              <span>{taskErrorMessage(task) || 'Revision failed.'}</span>
+              <button type="button" disabled={!canRetryRevision}
+                onClick={() => { if (retryVersion !== undefined && retryRevision) revise(retryRevision.document, retryRevisionIds, retryRevision.instruction, retryVersion) }}>
+                Retry revision
+              </button>
+            </div>}
+            {actionError && <p className="preparation-error" role="alert">{actionError}</p>}
+            <TailoredDocument
+              key={activeDocKind}
+              kind={activeDocKind}
+              draft={activeDraft}
+              documentsUrl={documentsUrl}
+              query={query}
+              photoUrl={photoUrl}
+              canRevise={canRevise}
+              aiConnected={connected}
+              revising={activeDocRevising}
+              revisingCount={task?.revision?.unit_ids?.length ?? 1}
+              onCancelRevise={cancelTask}
+              onRevise={revise}
+              task={task}
+              dismissedOutput={dismissedOutput}
+              dismissOutput={key => setDismissedOutput(current => [...current, key])}
+              versionsOpen={versionsOpen}
+              onToggleVersions={() => setVersionsOpen(current => !current)}
+              onCloseVersions={() => setVersionsOpen(false)}
+              refresh={() => setRefresh(current => current + 1)}
+            />
+          </>
+        ) : (
+          <div className="apply-panel apply-empty-doc" role="status">
+            <p>{LABELS[activeDocKind]} is not generated yet.</p>
+            <div className="apply-primary-actions">
+              <button type="button" className="primary-button" disabled={!canPrepare} onClick={prepare}>
+                {busy && !active ? 'Starting…' : 'Prepare documents'}
+              </button>
+              <button type="button" className="apply-ghost-btn" onClick={() => selectTab('setup')}>
+                Preparation options
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+    )}
+
+    <div hidden={activeTab !== 'apply' && activeTab !== 'email'}>
+      <ApplySessionPanel
+        profileId={profile.id!}
+        jobId={job.id}
+        connected={connected}
+        closed={closed}
+        hasPostingUrl={Boolean(postingUrl)}
+        postingUrl={postingUrl}
+        view={activeTab === 'email' ? 'email' : 'form'}
+        onSwitchView={next => selectTab(next === 'email' ? 'email' : 'apply')}
+        onStatusChange={handleStatusChange}
+        pdfUrls={[cv, letter].flatMap((draft, index) => draft.draft ? [
+          `${documentsUrl}/${index === 0 ? 'cv' : 'letter'}/pdf${query}&version=${draft.draft.saved.version}&revision=${draft.draft.saved.revision}`,
+        ] : [])}
+      />
+    </div>
   </div>
 }
 
@@ -502,7 +622,7 @@ function PreparationStatus({ task, children }: { task: Task; children: React.Rea
       : task.state === 'failed' ? (task.kind === 'revise' ? 'Revision failed' : 'Preparation failed')
         : task.stage === 'retry_wait' ? 'Waiting to retry'
           : task.stage === 'queued' ? 'Queued'
-            : task.kind === 'revise' ? 'Revising a document'
+            : task.kind === 'revise' ? 'Revising selected sections'
               : task.stage === 'finalize' ? 'Saving documents'
                 : stage === 'review' ? 'Reviewing documents'
                   : stage ? `Preparing ${LABELS[stage]}` : 'Starting preparation'
@@ -531,17 +651,39 @@ type TailoredDocumentProps = {
   query: string
   photoUrl?: string
   canRevise: boolean
-  onRevise: (kind: DocumentKind, unitId: string, instruction: string, version: Version) => void
+  aiConnected: boolean
+  revising: boolean
+  revisingCount: number
+  onCancelRevise: () => void
+  onRevise: (kind: DocumentKind, unitIds: string[], instruction: string, version: Version) => void
   task: Task | null
   dismissedOutput: string[]
   dismissOutput: (key: string) => void
   versionsOpen: boolean
+  onToggleVersions: () => void
   onCloseVersions: () => void
   refresh: () => void
 }
 
 function TailoredDocument({
-  kind, draft, documentsUrl, query, photoUrl, canRevise, onRevise, task, dismissedOutput, dismissOutput, versionsOpen, onCloseVersions, refresh,
+  kind,
+  draft,
+  documentsUrl,
+  query,
+  photoUrl,
+  canRevise,
+  aiConnected,
+  revising,
+  revisingCount,
+  onCancelRevise,
+  onRevise,
+  task,
+  dismissedOutput,
+  dismissOutput,
+  versionsOpen,
+  onToggleVersions,
+  onCloseVersions,
+  refresh,
 }: TailoredDocumentProps) {
   const [versions, setVersions] = useState<Version[]>()
   const [selectedVersion, setSelectedVersion] = useState('')
@@ -551,12 +693,23 @@ function TailoredDocument({
   const [error, setError] = useState('')
   const [findingEdit, setFindingEdit] = useState<{ finding: Finding; original: string; text: string }>()
   const [pdfBusy, setPdfBusy] = useState(false)
+  const [openPdfBusy, setOpenPdfBusy] = useState(false)
   const [pdfError, setPdfError] = useState('')
   const [pdfRetryVersion, setPdfRetryVersion] = useState<number>()
+  const [acceptedSuggestionUnits, setAcceptedSuggestionUnits] = useState<string[]>([])
   const downloadController = useRef<AbortController | null>(null)
-  useEffect(() => () => downloadController.current?.abort(), [])
+  const openController = useRef<AbortController | null>(null)
+  useEffect(() => () => {
+    downloadController.current?.abort()
+    openController.current?.abort()
+  }, [])
 
   const url = `${documentsUrl}/${kind}`
+  const taskId = task?.id
+  useEffect(() => {
+    setAcceptedSuggestionUnits([])
+  }, [taskId, kind])
+
   useEffect(() => {
     if (!versionsOpen) {
       setVersions(undefined)
@@ -586,10 +739,53 @@ function TailoredDocument({
   const outputKey = `${task?.id}:${kind}`
   const showOutput = !dismissedOutput.includes(outputKey) && !isActive(task)
   const revision = showOutput && task?.state === 'completed' && task.kind === 'revise' ? task.result as Revision | undefined : undefined
-  const originalUnit = revision?.document === kind && findUnitById(body, revision.unit_id)
-  const suggestion = revision?.document === kind && !revision.applied && originalUnit
-    && originalUnit.text !== revision.text ? revision : undefined
-  const canAccept = Boolean(originalUnit && originalUnit.text === suggestion?.original_text && saved.revision === suggestion?.base_revision)
+
+  const multiSuggestion: MultiUnitSuggestion | null = (() => {
+    if (!revision || revision.document !== kind || revision.applied) return null
+    const rawItems = revision.revisions && revision.revisions.length > 0
+      ? revision.revisions
+      : [{
+          unit_id: revision.unit_id,
+          original_text: revision.original_text,
+          text: revision.text,
+          findings: revision.findings,
+        }]
+    const pendingItems = rawItems
+      .filter(item => !acceptedSuggestionUnits.includes(item.unit_id))
+      .map(item => {
+        const currentUnit = findUnitById(body, item.unit_id)
+        if (!currentUnit || currentUnit.text === item.text) return null
+        const canAccept = !readOnly && currentUnit.text === item.original_text && saved.revision === revision.base_revision
+        return {
+          unitId: item.unit_id,
+          originalText: item.original_text,
+          text: item.text,
+          notes: (item.findings ?? []).map(finding => finding.message),
+          canAccept,
+          onAccept: () => {
+            if (!canAccept) return
+            draft.edit(updateUnitText(body, item.unit_id, item.text))
+            const nextAccepted = [...acceptedSuggestionUnits, item.unit_id]
+            setAcceptedSuggestionUnits(nextAccepted)
+            if (nextAccepted.length >= rawItems.length) dismissOutput(outputKey)
+          },
+        }
+      })
+      .filter((item): item is NonNullable<typeof item> => item !== null)
+    if (pendingItems.length === 0) return null
+    const acceptable = pendingItems.filter(item => item.canAccept)
+    return {
+      items: pendingItems,
+      canAcceptAll: acceptable.length > 0 && acceptable.length === pendingItems.length,
+      onAcceptAll: () => {
+        if (acceptable.length === 0) return
+        draft.edit(applyUnitUpdates(body, acceptable.map(item => ({ unitId: item.unitId, text: item.text }))))
+        dismissOutput(outputKey)
+      },
+      onDismiss: () => dismissOutput(outputKey),
+    }
+  })()
+
   const held = showOutput && task?.held?.[kind]
 
   async function getLatest() {
@@ -623,6 +819,38 @@ function TailoredDocument({
     finally { setReverting(false); refresh() }
   }
 
+  async function openPdf() {
+    if (unsettled || openController.current) return
+    const controller = new AbortController()
+    openController.current = controller
+    const tab = window.open('', '_blank')
+    tab?.document.write('<title>Rendering PDF…</title><p style="font-family:sans-serif">Rendering PDF…</p>')
+    setOpenPdfBusy(true)
+    setPdfError('')
+    const version = saved.version
+    try {
+      const pdf = await pollDocumentPdf(`${url}/pdf${query}&version=${version}&revision=${saved.revision}`, controller.signal, pdfRetryVersion === version)
+      if (controller.signal.aborted) {
+        tab?.close()
+        return
+      }
+      const href = URL.createObjectURL(pdf)
+      if (tab && !tab.closed) tab.location.href = href
+      else window.location.assign(href)
+      setTimeout(() => URL.revokeObjectURL(href), 60_000)
+      setPdfRetryVersion(undefined)
+    } catch (reason) {
+      tab?.close()
+      if (!controller.signal.aborted) {
+        setPdfError(message(reason))
+        setPdfRetryVersion(version)
+      }
+    } finally {
+      openController.current = null
+      if (!controller.signal.aborted) setOpenPdfBusy(false)
+    }
+  }
+
   async function download() {
     if (unsettled || downloadController.current) return
     const controller = new AbortController()
@@ -652,19 +880,20 @@ function TailoredDocument({
   }
 
   return <>
-    {draft.error && <div className="preparation-actions">
+    {draft.error && <div className="apply-inline-banner is-error">
+      <span>{draft.error}</span>
       <button type="button" disabled={draft.saving} onClick={() => void draft.save()}>Retry save</button>
     </div>}
     {versionsOpen && <div className="preparation-actions preparation-versions-bar">
       {versionBusy ? <span className="finish-help" role="status">Loading versions…</span> : <>
-        <label>Restore a previous version<select value={selectedVersion} onChange={event => setSelectedVersion(event.target.value)}>
+        <label>Restore version<select value={selectedVersion} onChange={event => setSelectedVersion(event.target.value)}>
           <option value="">Choose a version</option>
           {(versions ?? []).filter(item => item.version < saved.version).map(item => <option key={item.version} value={item.version}>
-            Version {item.version} · {new Date(item.created_at).toLocaleString()}
+            v{item.version} · {new Date(item.created_at).toLocaleString()}
           </option>)}
         </select></label>
         <button type="button" disabled={unsettled || !selectedVersion} onClick={() => void revertVersion()}>
-          {reverting ? 'Restoring…' : 'Restore version'}
+          {reverting ? 'Restoring…' : 'Restore'}
         </button>
       </>}
     </div>}
@@ -678,7 +907,7 @@ function TailoredDocument({
       </div>
     </div>}
     {error && <p className="preparation-error" role="alert">{error}</p>}
-    {pdfBusy && <p role="status">Waiting for PDF rendering…</p>}
+    {(pdfBusy || openPdfBusy) && <p className="apply-pdf-status" role="status">Rendering PDF…</p>}
     {pdfError && pdfRetryVersion === saved.version && <p className="preparation-error" role="alert">
       {pdfError} <button type="button" disabled={unsettled} onClick={() => void download()}>Retry PDF</button>
     </p>}
@@ -714,32 +943,46 @@ function TailoredDocument({
         <button type="button" onClick={() => setFindingEdit(undefined)}>Cancel</button>
       </div>
     </form>}
-    <DocumentEditor value={body} onChange={draft.edit} photoUrl={photoUrl} findings={draft.findings}
+    <DocumentEditor
+      value={body}
+      onChange={draft.edit}
+      photoUrl={photoUrl}
+      findings={draft.findings}
       saving={draft.saving ? 'saving' : draft.error ? 'error' : unsettled ? 'idle' : 'saved'}
-      saveError={draft.error} readOnly={readOnly}
-      onDownloadPdf={() => void download()} downloadDisabled={unsettled || pdfBusy}
-      onImproveUnit={(unitId, text) => {
+      saveError={draft.error}
+      readOnly={readOnly}
+      onOpenPdf={() => void openPdf()}
+      openPdfBusy={openPdfBusy}
+      onDownloadPdf={() => void download()}
+      downloadDisabled={unsettled || pdfBusy}
+      aiConnected={aiConnected}
+      revising={revising}
+      revisingCount={revisingCount}
+      onCancelRevise={onCancelRevise}
+      onImproveUnits={(unitIds, text) => {
         setFindingEdit(undefined)
-        if (canRevise && !unsettled && findUnitById(body, unitId)) onRevise(kind, unitId, text, saved)
+        const validIds = unitIds.filter(uid => findUnitById(body, uid))
+        if (canRevise && !unsettled && validIds.length > 0) onRevise(kind, validIds, text, saved)
       }}
       improveDisabled={!canRevise || unsettled}
-      suggestion={suggestion ? {
-        unitId: suggestion.unit_id,
-        text: suggestion.text,
-        notes: suggestion.findings.map(finding => finding.message),
-        canAccept: canAccept && !readOnly,
-        onAccept: () => {
-          draft.edit(updateUnitText(body, suggestion.unit_id, suggestion.text))
-          dismissOutput(outputKey)
-        },
-        onDismiss: () => dismissOutput(outputKey),
-      } : null}
+      suggestion={multiSuggestion}
+      toolbarExtra={
+        <button
+          type="button"
+          className={`doc-editor-btn${versionsOpen ? ' doc-editor-btn--active' : ''}`}
+          aria-expanded={versionsOpen}
+          onClick={onToggleVersions}
+        >
+          History
+        </button>
+      }
       onDismissFinding={draft.dismiss}
       onApplyFinding={finding => {
         const unit = finding.unit_id && findUnitById(body, finding.unit_id)
         if (unit) {
           setFindingEdit({ finding, original: unit.text, text: unit.text })
         }
-      }} />
+      }}
+    />
   </>
 }

@@ -1,6 +1,8 @@
 import { Fragment, useCallback, useLayoutEffect, useRef } from 'react'
-import type { ReactNode, Ref } from 'react'
+import type { KeyboardEvent, ReactNode, Ref } from 'react'
 import type { CvDocument, Entry, Section, Unit } from './types.ts'
+import { groupSelectionState } from './selection.ts'
+import type { GroupSelectionState } from './selection.ts'
 import { syncInlineSeparators } from './inlineSeparators.ts'
 import {
   formatEntryDates,
@@ -18,10 +20,20 @@ export interface CvViewProps {
   photoUrl?: string | null
   renderUnit?: RenderUnit
   showHidden?: boolean
+  selectedUnitIds?: ReadonlySet<string>
+  onToggleSection?: (sectionId: string) => void
+  onToggleEntry?: (entryId: string) => void
   className?: string
   pageRef?: Ref<HTMLDivElement>
   contentRef?: Ref<HTMLDivElement>
   overlay?: ReactNode
+}
+
+function handleToggleKey(event: KeyboardEvent<HTMLElement>, action: () => void) {
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault()
+    action()
+  }
 }
 
 function visibleUnits(units: Unit[], showHidden: boolean): Unit[] {
@@ -227,9 +239,16 @@ function renderEntry(
   language: CvDocument['language'],
   showHidden: boolean,
   renderUnit?: RenderUnit,
+  selectedUnitIds?: ReadonlySet<string>,
+  onToggleEntry?: (entryId: string) => void,
 ): ReactNode {
   const introUnits = visibleUnits(entry.intro, showHidden)
   const bulletUnits = visibleUnits(entry.units, showHidden)
+  const entryUnitIds = [...introUnits, ...bulletUnits].map((unit) => unit.id)
+  const entrySelected: GroupSelectionState = selectedUnitIds
+    ? groupSelectionState(selectedUnitIds, entryUnitIds)
+    : 'none'
+  const canToggleEntry = Boolean(onToggleEntry && entryUnitIds.length > 0)
   const dates = formatEntryDates(entry.locked, language)
   const { company, title, location } = entry.locked
   const trimmedCompany = company.trim()
@@ -257,9 +276,23 @@ function renderEntry(
   const entryClass = hasProjectList ? 'doc-cv-entry doc-cv-entry--projects' : 'doc-cv-entry'
 
   return (
-    <article key={entry.id} className={entryClass} data-entry-id={entry.id}>
+    <article
+      key={entry.id}
+      className={entryClass}
+      data-entry-id={entry.id}
+      data-entry-selected={entrySelected !== 'none' ? entrySelected : undefined}
+    >
       {label && !genericEntryLabel.test(label) ? <p className="doc-cv-entry-label">{label}</p> : null}
-      <div className="doc-cv-entry-header">
+      <div
+        className={canToggleEntry ? 'doc-cv-entry-header doc-cv-selectable-head' : 'doc-cv-entry-header'}
+        role={canToggleEntry ? 'button' : undefined}
+        tabIndex={canToggleEntry ? 0 : undefined}
+        aria-pressed={canToggleEntry ? entrySelected === 'all' : undefined}
+        aria-label={canToggleEntry ? `Select ${primaryLine || secondaryLine || 'entry'}` : undefined}
+        title={canToggleEntry ? 'Tap to select this entry for AI' : undefined}
+        onClick={canToggleEntry ? () => onToggleEntry!(entry.id) : undefined}
+        onKeyDown={canToggleEntry ? (event) => handleToggleKey(event, () => onToggleEntry!(entry.id)) : undefined}
+      >
         <div className="doc-cv-entry-row">
           <span className="doc-cv-entry-primary">{renderPrintText(primaryLine)}</span>
           {location ? (
@@ -329,10 +362,24 @@ function renderSection(
   showHidden: boolean,
   renderUnit?: RenderUnit,
   previousGroup = '',
+  selectedUnitIds?: ReadonlySet<string>,
+  onToggleSection?: (sectionId: string) => void,
+  onToggleEntry?: (entryId: string) => void,
 ): ReactNode {
   const group = section.group?.trim() ?? ''
   const Title = group ? 'h3' : 'h2'
   const titleClass = group ? 'doc-cv-subsection-title' : 'doc-cv-section-title'
+  const sectionUnitIds = [
+    ...visibleUnits(section.units, showHidden),
+    ...section.entries.flatMap((entry) => [
+      ...visibleUnits(entry.intro, showHidden),
+      ...visibleUnits(entry.units, showHidden),
+    ]),
+  ].map((unit) => unit.id)
+  const sectionSelected: GroupSelectionState = selectedUnitIds
+    ? groupSelectionState(selectedUnitIds, sectionUnitIds)
+    : 'none'
+  const canToggleSection = Boolean(onToggleSection && sectionUnitIds.length > 0)
 
   return (
     <section
@@ -340,12 +387,26 @@ function renderSection(
       className={`doc-cv-section doc-cv-section--${section.kind}`}
       data-section-id={section.id}
       data-section-kind={section.kind}
+      data-section-selected={sectionSelected !== 'none' ? sectionSelected : undefined}
     >
       {group && group !== previousGroup ? <h2 className="doc-cv-section-title">{group}</h2> : null}
-      {section.title.trim() ? <Title className={titleClass}>{section.title}</Title> : null}
+      {section.title.trim() ? (
+        <Title
+          className={canToggleSection ? `${titleClass} doc-cv-selectable-head` : titleClass}
+          role={canToggleSection ? 'button' : undefined}
+          tabIndex={canToggleSection ? 0 : undefined}
+          aria-pressed={canToggleSection ? sectionSelected === 'all' : undefined}
+          aria-label={canToggleSection ? `Select ${section.title} section` : undefined}
+          title={canToggleSection ? 'Tap to select this section for AI' : undefined}
+          onClick={canToggleSection ? () => onToggleSection!(section.id) : undefined}
+          onKeyDown={canToggleSection ? (event) => handleToggleKey(event, () => onToggleSection!(section.id)) : undefined}
+        >
+          {section.title}
+        </Title>
+      ) : null}
       {renderSectionUnits(section, showHidden, renderUnit)}
       {section.entries.map((entry) =>
-        renderEntry(entry, section.id, language, showHidden, renderUnit),
+        renderEntry(entry, section.id, language, showHidden, renderUnit, selectedUnitIds, onToggleEntry),
       )}
     </section>
   )
@@ -356,6 +417,9 @@ export function CvView({
   photoUrl,
   renderUnit,
   showHidden = false,
+  selectedUnitIds,
+  onToggleSection,
+  onToggleEntry,
   className,
   pageRef,
   contentRef,
@@ -481,7 +545,7 @@ export function CvView({
               ) : null}
             </header>
             {leadingProfile
-              ? renderSection(leadingProfile, doc.language, showHidden, renderUnit)
+              ? renderSection(leadingProfile, doc.language, showHidden, renderUnit, '', selectedUnitIds, onToggleSection, onToggleEntry)
               : null}
           </div>
           {showPhoto ? (
@@ -494,8 +558,16 @@ export function CvView({
         </div>
 
         {remainingSections.map((section, index) =>
-          renderSection(section, doc.language, showHidden, renderUnit,
-            (index ? remainingSections[index - 1] : leadingProfile)?.group?.trim()),
+          renderSection(
+            section,
+            doc.language,
+            showHidden,
+            renderUnit,
+            (index ? remainingSections[index - 1] : leadingProfile)?.group?.trim(),
+            selectedUnitIds,
+            onToggleSection,
+            onToggleEntry,
+          ),
         )}
       </div>
     </div>

@@ -15,6 +15,7 @@ import type { UnitDisplayKind, UnitRenderContext } from './viewShared.tsx'
 import {
   countHiddenUnits,
   createHistory,
+  findUnitById,
   isAiChange,
   isReviewed,
   restoreOriginal,
@@ -30,6 +31,16 @@ import {
   updateUnitText,
 } from './editing.ts'
 import type { HistoryState } from './editing.ts'
+import {
+  MAX_SELECTED_UNITS,
+  describeSelectionChips,
+  describeUnitLabel,
+  getEntryUnitIds,
+  getSectionUnitIds,
+  pruneSelection,
+  removeUnitIds,
+  toggleUnitIds,
+} from './selection.ts'
 import { CV_FORMAT } from './types.ts'
 import type {
   ApplicationDocument,
@@ -40,18 +51,42 @@ import './document-editor.css'
 
 export type DocumentEditorSavingState = 'idle' | 'saving' | 'saved' | 'error' | boolean
 
+export interface UnitRevisionPreview {
+  unitId: string
+  originalText: string
+  text: string
+  notes: string[]
+  canAccept: boolean
+  onAccept: () => void
+}
+
+export interface MultiUnitSuggestion {
+  items: UnitRevisionPreview[]
+  canAcceptAll: boolean
+  onAcceptAll: () => void
+  onDismiss: () => void
+}
+
 export interface DocumentEditorProps<T extends ApplicationDocument = ApplicationDocument> {
   value: T
   onChange: (doc: T) => void
   findings?: Finding[]
   photoUrl?: string | null
+  onOpenPdf?: () => void
+  openPdfBusy?: boolean
   onDownloadPdf?: () => void
   downloadDisabled?: boolean
   onImproveUnit?: (unitId: string, instruction: string) => void
+  onImproveUnits?: (unitIds: string[], instruction: string) => void
   improveDisabled?: boolean
-  suggestion?: UnitSuggestion | null
+  aiConnected?: boolean
+  revising?: boolean
+  revisingCount?: number
+  onCancelRevise?: () => void
+  suggestion?: MultiUnitSuggestion | UnitSuggestion | null
   onApplyFinding?: (finding: Finding) => void
   onDismissFinding?: (finding: Finding) => void
+  toolbarExtra?: ReactNode
   saving?: DocumentEditorSavingState
   saveError?: string | null
   readOnly?: boolean
@@ -65,6 +100,30 @@ export interface UnitSuggestion {
   canAccept: boolean
   onAccept: () => void
   onDismiss: () => void
+}
+
+function normalizeSuggestion(
+  suggestion: MultiUnitSuggestion | UnitSuggestion | null | undefined,
+  doc: ApplicationDocument,
+): MultiUnitSuggestion | null {
+  if (!suggestion) return null
+  if ('items' in suggestion) {
+    return suggestion.items.length > 0 ? suggestion : null
+  }
+  const current = findUnitById(doc, suggestion.unitId)
+  return {
+    items: [{
+      unitId: suggestion.unitId,
+      originalText: current?.text ?? '',
+      text: suggestion.text,
+      notes: suggestion.notes,
+      canAccept: suggestion.canAccept,
+      onAccept: suggestion.onAccept,
+    }],
+    canAcceptAll: suggestion.canAccept,
+    onAcceptAll: suggestion.onAccept,
+    onDismiss: suggestion.onDismiss,
+  }
 }
 
 interface PendingFocus {
@@ -389,13 +448,21 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   onChange,
   findings = [],
   photoUrl,
+  onOpenPdf,
+  openPdfBusy = false,
   onDownloadPdf,
   downloadDisabled,
   onImproveUnit,
+  onImproveUnits,
   improveDisabled,
+  aiConnected = true,
+  revising = false,
+  revisingCount = 0,
+  onCancelRevise,
   suggestion,
   onApplyFinding,
   onDismissFinding,
+  toolbarExtra,
   saving,
   saveError,
   readOnly = false,
@@ -405,11 +472,21 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   const [showHidden, setShowHidden] = useState(false)
   const markAi = true
   const narrow = useNarrowScreen()
-  const [prompt, setPrompt] = useState<{ unitId: string; text: string } | null>(null)
+  const [selectedUnitIds, setSelectedUnitIds] = useState<string[]>([])
+  const [selectMode, setSelectMode] = useState(false)
+  const [chatText, setChatText] = useState('')
   const [reviewId, setReviewId] = useState<string | null>(null)
   const reviewButton = useRef<HTMLButtonElement>(null)
+  const chatInputRef = useRef<HTMLTextAreaElement>(null)
   const [openFindingUnitId, setOpenFindingUnitId] = useState<string | null>(null)
   const [activeUnitId, setActiveUnitId] = useState<string | null>(null)
+  const hasAiImprove = Boolean(onImproveUnits || onImproveUnit)
+  const selectedUnitSet = useMemo(() => new Set(selectedUnitIds), [selectedUnitIds])
+  const normalizedSuggestion = useMemo(() => normalizeSuggestion(suggestion, value), [suggestion, value])
+  const selectionChips = useMemo(
+    () => describeSelectionChips(value, selectedUnitIds, showHidden),
+    [value, selectedUnitIds, showHidden],
+  )
   const [metrics, setMetrics] = useState<PageMetrics>(() => ({
     pageCount: 1,
     guideOffsetsPx: [],
@@ -518,13 +595,65 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     [commitDocument],
   )
 
-  const handleToggleHidden = useCallback(
-    (unitId: string, nextHidden: boolean) => {
-      const nextDoc = toggleHidden(valueRef.current, unitId, nextHidden)
+  const handleToggleHiddenSelected = useCallback(
+    (unitIds: readonly string[], nextHidden: boolean) => {
+      let nextDoc = valueRef.current
+      for (const id of unitIds) {
+        nextDoc = toggleHidden(nextDoc, id, nextHidden)
+      }
       commitDocument(nextDoc)
+      if (nextHidden && !showHidden) {
+        setSelectedUnitIds((prev) => removeUnitIds(prev, unitIds))
+      }
     },
-    [commitDocument],
+    [commitDocument, showHidden],
   )
+
+  const handleToggleSection = useCallback(
+    (sectionId: string) => {
+      if (readOnly || valueRef.current.format !== CV_FORMAT) return
+      const ids = getSectionUnitIds(valueRef.current, sectionId, showHidden)
+      if (ids.length === 0) return
+      setSelectedUnitIds((prev) => toggleUnitIds(prev, ids, MAX_SELECTED_UNITS))
+    },
+    [readOnly, showHidden],
+  )
+
+  const handleToggleEntry = useCallback(
+    (entryId: string) => {
+      if (readOnly || valueRef.current.format !== CV_FORMAT) return
+      const ids = getEntryUnitIds(valueRef.current, entryId, showHidden)
+      if (ids.length === 0) return
+      setSelectedUnitIds((prev) => toggleUnitIds(prev, ids, MAX_SELECTED_UNITS))
+    },
+    [readOnly, showHidden],
+  )
+
+  const submitChatInstruction = useCallback(() => {
+    const trimmed = chatText.trim()
+    if (!trimmed || improveDisabled || revising || selectedUnitIds.length === 0) return
+    if (onImproveUnits) {
+      onImproveUnits(selectedUnitIds, trimmed)
+    } else if (onImproveUnit) {
+      onImproveUnit(selectedUnitIds[0], trimmed)
+    } else {
+      return
+    }
+    setChatText('')
+    setSelectMode(false)
+    if (chatInputRef.current) chatInputRef.current.style.height = ''
+  }, [chatText, improveDisabled, onImproveUnit, onImproveUnits, revising, selectedUnitIds])
+
+  useEffect(() => {
+    setSelectedUnitIds((prev) => {
+      const pruned = pruneSelection(value, prev, showHidden)
+      return pruned.length === prev.length && pruned.every((id, idx) => id === prev[idx]) ? prev : pruned
+    })
+  }, [value, showHidden])
+
+  useEffect(() => {
+    if (readOnly && selectMode) setSelectMode(false)
+  }, [readOnly, selectMode])
 
   useEffect(() => {
     const pending = pendingFocusRef.current
@@ -544,7 +673,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     if (!activeUnitId) return
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as HTMLElement | null
-      if (!target?.closest('.doc-editor-unit, .doc-editor-popover-sheet')) setActiveUnitId(null)
+      if (!target?.closest('.doc-editor-unit, .doc-editor-popover-sheet, .doc-floating-chat')) setActiveUnitId(null)
     }
     document.addEventListener('pointerdown', handlePointerDown)
     return () => document.removeEventListener('pointerdown', handlePointerDown)
@@ -615,7 +744,12 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   }
 
   function handleEditorKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if ((event.target as HTMLElement).closest('.doc-editor-ai-popover')) return
+    if ((event.target as HTMLElement).closest('.doc-floating-chat')) return
+    if (event.key === 'Escape' && (selectMode || selectedUnitIds.length > 0)) {
+      if (selectMode) setSelectMode(false)
+      else setSelectedUnitIds([])
+      return
+    }
     if (reviewUnit && event.key === 'Escape' && (event.target as HTMLElement).matches('[data-editable-unit]')) {
       event.preventDefault()
       rootRef.current?.querySelector<HTMLElement>('.doc-review h3')?.focus()
@@ -779,6 +913,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
       const isBlock = kind !== 'inline' && kind !== 'bullet' && kind !== 'column'
       const showChange = markAi && isAiChange(unit) && !unit.hidden
       const changeLabel = showChange ? isReviewed(unit) ? 'AI change reviewed' : 'AI change to review' : undefined
+      const isSelected = selectedUnitSet.has(unit.id)
 
       const wrapperClasses = [
         'doc-editor-unit',
@@ -788,6 +923,8 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
         showChange ? isReviewed(unit) ? 'doc-editor-unit--ai-reviewed' : 'doc-editor-unit--ai' : '',
         reviewId === unit.id ? 'doc-editor-unit--in-review' : '',
         activeUnitId === unit.id ? 'doc-editor-unit--active' : '',
+        isSelected ? 'doc-editor-unit--selected' : '',
+        selectMode && !readOnly ? 'doc-editor-unit--selectable' : '',
       ]
         .filter(Boolean)
         .join(' ')
@@ -796,8 +933,23 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
         <span
           className={wrapperClasses}
           title={changeLabel}
+          data-selected={isSelected ? 'true' : undefined}
+          onClick={(event) => {
+            if (readOnly) return
+            if ((event.target as HTMLElement).closest('.doc-editor-finding-anchor')) return
+            if (selectMode || event.metaKey || event.ctrlKey) {
+              event.preventDefault()
+              event.stopPropagation()
+              setSelectedUnitIds((prev) => toggleUnitIds(prev, [unit.id], MAX_SELECTED_UNITS))
+            }
+          }}
           onFocus={(event) => {
-            if ((event.target as HTMLElement).closest('.doc-editor-unit') === event.currentTarget) setActiveUnitId(unit.id)
+            if ((event.target as HTMLElement).closest('.doc-editor-unit') === event.currentTarget) {
+              setActiveUnitId(unit.id)
+              if (!readOnly && !selectMode) {
+                setSelectedUnitIds((prev) => (prev.length <= 1 ? [unit.id] : prev))
+              }
+            }
           }}
         >
           {unit.lead_in ? (
@@ -811,138 +963,62 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             kind={kind}
             splittable={splittable}
             changeLabel={changeLabel}
-            readOnly={readOnly}
+            readOnly={readOnly || selectMode}
             onTextChange={handleTextChange}
             onSplit={handleSplit}
             onRemoveEmpty={handleRemoveEmpty}
           />
-          {(!readOnly || unitFindings.length > 0) ? (
+          {unitFindings.length > 0 && severity ? (
             <span className="doc-editor-unit-tools" contentEditable={false}>
-              {unitFindings.length > 0 && severity ? (
-                <span className="doc-editor-finding-anchor">
-                  <button
-                    type="button"
-                    className={`doc-editor-finding-badge doc-editor-finding-badge--${severity}`}
-                    aria-label={`${unitFindings.length} ${severity} review finding${unitFindings.length === 1 ? '' : 's'} on this ${unitKindLabel(kind)}`}
-                    aria-expanded={isPopoverOpen}
-                    title={unitFindings.map((item) => item.message).join(' | ')}
-                    onClick={() =>
-                      setOpenFindingUnitId((prev) => (prev === unit.id ? null : unit.id))
-                    }
-                  >
-                    {unitFindings.length}
-                  </button>
-                  {isPopoverOpen ? (
-                    <UnitPopover
-                      narrow={narrow}
-                      label="Unit review findings"
-                      title={`Review notes on this ${unitKindLabel(kind)}`}
-                      onClose={() => setOpenFindingUnitId(null)}
-                    >
-                      {unitFindings.map((finding) => (
-                        <div key={finding.id} className="doc-editor-finding-item">
-                          <FindingHead finding={finding} />
-                          {finding.claim ? <p className="doc-editor-finding-claim"><q>{finding.claim}</q></p> : null}
-                          <p className="doc-editor-finding-msg">{finding.message}</p>
-                          {finding.suggestion ? (
-                            <p className="doc-editor-finding-suggestion">
-                              Suggestion: {finding.suggestion}
-                            </p>
-                          ) : null}
-                          <div className="doc-editor-finding-actions">
-                            {!readOnly && findingReplacement(finding) && (
-                              <button type="button" className="doc-editor-primary-action" onClick={() => {
-                                setOpenFindingUnitId(null)
-                                commitDocument(updateUnitText(valueRef.current, unit.id, findingReplacement(finding)))
-                              }}>Apply suggestion</button>
-                            )}
-                            {!readOnly && finding.suggestion && !findingReplacement(finding) && onApplyFinding && (
-                              <button type="button" className="doc-editor-primary-action" onClick={() => { setOpenFindingUnitId(null); onApplyFinding(finding) }}>Edit with guidance</button>
-                            )}
-                            {!readOnly && onDismissFinding && (
-                              <button type="button" onClick={() => onDismissFinding(finding)}>Dismiss</button>
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </UnitPopover>
-                  ) : null}
-                </span>
-              ) : null}
-              {!readOnly && !unit.hidden && onImproveUnit && <span className="doc-editor-finding-anchor">
-                <button
-                  type="button" className="doc-editor-unit-action" disabled={improveDisabled}
-                  aria-label={`Improve ${unitKindLabel(kind)} with AI`}
-                  aria-expanded={prompt?.unitId === unit.id}
-                  onClick={() => {
-                    setOpenFindingUnitId(null)
-                    setPrompt(current => current?.unitId === unit.id ? null : { unitId: unit.id, text: '' })
-                  }}
-                >Improve with AI</button>
-                {prompt?.unitId === unit.id ? (
-                  <UnitPopover
-                    narrow={narrow}
-                    label="Improve with AI"
-                    title={`Improve this ${unitKindLabel(kind)}`}
-                    className="doc-editor-ai-popover"
-                    onClose={() => setPrompt(null)}
-                  >
-                  <form
-                    onSubmit={(event) => {
-                      event.preventDefault()
-                      const instruction = prompt.text.trim()
-                      if (!instruction || improveDisabled) return
-                      onImproveUnit(unit.id, instruction)
-                      setPrompt(null)
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Escape') { event.preventDefault(); setPrompt(null) }
-                    }}
-                  >
-                    <label>
-                      How should AI improve this {unitKindLabel(kind)}?
-                      <textarea
-                        value={prompt.text} maxLength={500} rows={3} autoFocus
-                        onChange={(event) => setPrompt({ unitId: unit.id, text: event.target.value })}
-                      />
-                    </label>
-                    <div className="doc-editor-finding-actions">
-                      <button type="submit" className="doc-editor-primary-action" disabled={improveDisabled || !prompt.text.trim()}>Request suggestion</button>
-                      <button type="button" onClick={() => setPrompt(null)}>Cancel</button>
-                    </div>
-                  </form>
-                  </UnitPopover>
-                ) : null}
-                {suggestion?.unitId === unit.id ? (
-                  <UnitPopover
-                    narrow={narrow}
-                    label="AI revision suggestion"
-                    title="AI suggestion"
-                    className="doc-editor-ai-popover"
-                    onClose={suggestion.onDismiss}
-                  >
-                    <p className="doc-editor-finding-msg"><strong>Suggested</strong> {suggestion.text}</p>
-                    {suggestion.notes.map((note) => <p key={note} className="doc-editor-finding-suggestion">{note}</p>)}
-                    {!suggestion.canAccept ? (
-                      <p className="doc-editor-finding-suggestion">This text changed after the request. Ask again to revise the current text.</p>
-                    ) : null}
-                    <div className="doc-editor-finding-actions">
-                      <button type="button" className="doc-editor-primary-action" disabled={!suggestion.canAccept} onClick={suggestion.onAccept}>Accept suggestion</button>
-                      <button type="button" onClick={suggestion.onDismiss}>Dismiss</button>
-                    </div>
-                  </UnitPopover>
-                ) : null}
-              </span>}
-              {!readOnly ? (
+              <span className="doc-editor-finding-anchor">
                 <button
                   type="button"
-                  className="doc-editor-unit-action"
-                  aria-label={unit.hidden ? `Restore ${unitKindLabel(kind)}` : `Hide ${unitKindLabel(kind)}`}
-                  onClick={() => handleToggleHidden(unit.id, !unit.hidden)}
+                  className={`doc-editor-finding-badge doc-editor-finding-badge--${severity}`}
+                  aria-label={`${unitFindings.length} ${severity} review finding${unitFindings.length === 1 ? '' : 's'} on this ${unitKindLabel(kind)}`}
+                  aria-expanded={isPopoverOpen}
+                  title={unitFindings.map((item) => item.message).join(' | ')}
+                  onClick={() =>
+                    setOpenFindingUnitId((prev) => (prev === unit.id ? null : unit.id))
+                  }
                 >
-                  {unit.hidden ? 'Restore' : 'Hide'}
+                  {unitFindings.length}
                 </button>
-              ) : null}
+                {isPopoverOpen ? (
+                  <UnitPopover
+                    narrow={narrow}
+                    label="Unit review findings"
+                    title={`Review notes on this ${unitKindLabel(kind)}`}
+                    onClose={() => setOpenFindingUnitId(null)}
+                  >
+                    {unitFindings.map((finding) => (
+                      <div key={finding.id} className="doc-editor-finding-item">
+                        <FindingHead finding={finding} />
+                        {finding.claim ? <p className="doc-editor-finding-claim"><q>{finding.claim}</q></p> : null}
+                        <p className="doc-editor-finding-msg">{finding.message}</p>
+                        {finding.suggestion ? (
+                          <p className="doc-editor-finding-suggestion">
+                            Suggestion: {finding.suggestion}
+                          </p>
+                        ) : null}
+                        <div className="doc-editor-finding-actions">
+                          {!readOnly && findingReplacement(finding) && (
+                            <button type="button" className="doc-editor-primary-action" onClick={() => {
+                              setOpenFindingUnitId(null)
+                              commitDocument(updateUnitText(valueRef.current, unit.id, findingReplacement(finding)))
+                            }}>Apply suggestion</button>
+                          )}
+                          {!readOnly && finding.suggestion && !findingReplacement(finding) && onApplyFinding && (
+                            <button type="button" className="doc-editor-primary-action" onClick={() => { setOpenFindingUnitId(null); onApplyFinding(finding) }}>Edit with guidance</button>
+                          )}
+                          {!readOnly && onDismissFinding && (
+                            <button type="button" onClick={() => onDismissFinding(finding)}>Dismiss</button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </UnitPopover>
+                ) : null}
+              </span>
             </span>
           ) : null}
         </span>
@@ -953,20 +1029,17 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
       commitDocument,
       markAi,
       reviewId,
-      improveDisabled,
       onApplyFinding,
       onDismissFinding,
-      onImproveUnit,
-      prompt,
-      suggestion,
       handleRemoveEmpty,
       handleSplit,
       handleTextChange,
-      handleToggleHidden,
       activeUnitId,
       narrow,
       openFindingUnitId,
       readOnly,
+      selectedUnitSet,
+      selectMode,
     ],
   )
 
@@ -996,13 +1069,210 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   const pageCountLabel = `${metrics.pageCount} ${metrics.pageCount === 1 ? 'page' : 'pages'}`
   const overflowLabel =
     metrics.overflows
-      ? `${pageCountLabel} — exceeds ${metrics.targetPages}-page ${docKind === 'cv' ? 'CV' : 'letter'} target`
+      ? `${pageCountLabel} · over ${metrics.targetPages}p`
       : pageCountLabel
+  const allSelectedHidden = selectedUnitIds.length > 0
+    && selectedUnitIds.every((id) => findUnitById(value, id)?.hidden === true)
+  const showFloatingChat = !readOnly && hasAiImprove
+  const chatPlaceholder = !aiConnected
+    ? 'Connect AI to revise…'
+    : selectedUnitIds.length === 0
+      ? 'Select a section, then tell AI…'
+      : selectedUnitIds.length === 1
+        ? `Improve ${selectionChips[0]?.label ?? 'section'}…`
+        : `Improve ${selectedUnitIds.length} sections…`
+
+  const floatingChat = showFloatingChat && typeof document !== 'undefined'
+    ? createPortal(
+      <div className="doc-floating-chat-wrap" role="region" aria-label="AI section editor">
+        <div className="doc-floating-chat">
+          {normalizedSuggestion ? (
+            <div className="doc-floating-suggestion" role="dialog" aria-label="AI revision suggestion">
+              <div className="doc-floating-suggestion-head">
+                <strong>
+                  {normalizedSuggestion.items.length === 1
+                    ? `AI suggestion · ${describeUnitLabel(value, normalizedSuggestion.items[0].unitId)}`
+                    : `AI suggestions (${normalizedSuggestion.items.length} sections)`}
+                </strong>
+                <div className="doc-floating-suggestion-actions">
+                  <button
+                    type="button"
+                    className="doc-editor-btn doc-editor-btn--primary"
+                    disabled={!normalizedSuggestion.canAcceptAll}
+                    onClick={normalizedSuggestion.onAcceptAll}
+                  >
+                    {normalizedSuggestion.items.length === 1 ? 'Accept' : 'Accept all'}
+                  </button>
+                  <button
+                    type="button"
+                    className="doc-editor-btn"
+                    onClick={normalizedSuggestion.onDismiss}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+              <div className="doc-floating-suggestion-list">
+                {normalizedSuggestion.items.map((item) => (
+                  <div key={item.unitId} className="doc-floating-suggestion-item">
+                    {normalizedSuggestion.items.length > 1 ? (
+                      <div className="doc-floating-suggestion-item-head">
+                        <span>{describeUnitLabel(value, item.unitId)}</span>
+                        <button
+                          type="button"
+                          className="doc-floating-chip-btn"
+                          disabled={!item.canAccept}
+                          onClick={item.onAccept}
+                        >
+                          Accept
+                        </button>
+                      </div>
+                    ) : null}
+                    <p className="doc-floating-suggestion-text">{item.text}</p>
+                    {item.notes.map((note) => (
+                      <p key={note} className="doc-floating-suggestion-note">{note}</p>
+                    ))}
+                    {!item.canAccept ? (
+                      <p className="doc-floating-suggestion-note">Text changed after this request. Ask again to revise.</p>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {revising ? (
+            <div className="doc-floating-status" role="status" aria-live="polite">
+              <span className="doc-floating-spinner" aria-hidden="true" />
+              <span>
+                Revising {revisingCount > 1 ? `${revisingCount} sections` : 'section'}…
+              </span>
+              {onCancelRevise ? (
+                <button type="button" className="doc-floating-chip-btn" onClick={onCancelRevise}>Cancel</button>
+              ) : null}
+            </div>
+          ) : (
+            <div className="doc-floating-context">
+              <button
+                type="button"
+                className={`doc-floating-select-toggle${selectMode ? ' is-active' : ''}`}
+                aria-pressed={selectMode}
+                onClick={() => setSelectMode((prev) => !prev)}
+              >
+                {selectMode ? 'Done' : 'Select'}
+              </button>
+              <div className="doc-floating-chips" role="list" aria-label="Selected sections">
+                {selectionChips.length === 0 ? (
+                  <span className="doc-floating-hint">
+                    {selectMode ? 'Tap sections to select multiple' : 'Tap a section to target'}
+                  </span>
+                ) : (
+                  selectionChips.map((chip) => (
+                    <span key={chip.key} className="doc-floating-chip" role="listitem">
+                      <span>{chip.label}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${chip.label} from selection`}
+                        onClick={() => setSelectedUnitIds((prev) => removeUnitIds(prev, chip.unitIds))}
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))
+                )}
+              </div>
+              {selectedUnitIds.length > 0 ? (
+                <div className="doc-floating-context-actions">
+                  <button
+                    type="button"
+                    className="doc-floating-icon-btn"
+                    aria-label={allSelectedHidden ? 'Restore selected sections' : 'Hide selected sections'}
+                    title={allSelectedHidden ? 'Restore selected' : 'Hide selected'}
+                    onClick={() => handleToggleHiddenSelected(selectedUnitIds, !allSelectedHidden)}
+                  >
+                    <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      {allSelectedHidden ? (
+                        <>
+                          <path d="M2.5 10s2.8-5 7.5-5 7.5 5 7.5 5-2.8 5-7.5 5-7.5-5-7.5-5Z" />
+                          <circle cx="10" cy="10" r="2.2" />
+                        </>
+                      ) : (
+                        <>
+                          <path d="M3 3l14 14" />
+                          <path d="M10.6 5.1A8 8 0 0 1 17.5 10a12.5 12.5 0 0 1-2.6 3.1" />
+                          <path d="M6.4 6.5A12.4 12.4 0 0 0 2.5 10s2.8 5 7.5 5c1.1 0 2.2-.3 3.1-.7" />
+                        </>
+                      )}
+                    </svg>
+                  </button>
+                  {selectedUnitIds.length > 1 || selectMode ? (
+                    <button
+                      type="button"
+                      className="doc-floating-chip-btn"
+                      onClick={() => { setSelectedUnitIds([]); setSelectMode(false) }}
+                    >
+                      Clear
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          )}
+
+          <form
+            className="doc-floating-input-row"
+            onSubmit={(event) => {
+              event.preventDefault()
+              submitChatInstruction()
+            }}
+          >
+            <textarea
+              ref={chatInputRef}
+              className="doc-floating-input"
+              rows={1}
+              maxLength={500}
+              value={chatText}
+              disabled={revising || !aiConnected}
+              aria-label="Instruction for AI on selected sections"
+              placeholder={chatPlaceholder}
+              onChange={(event) => {
+                setChatText(event.target.value)
+                const el = event.currentTarget
+                el.style.height = 'auto'
+                el.style.height = `${Math.min(el.scrollHeight, 96)}px`
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault()
+                  submitChatInstruction()
+                }
+              }}
+            />
+            {!aiConnected ? (
+              <a className="doc-floating-connect-link" href="/settings#applications">Connect AI →</a>
+            ) : (
+              <button
+                type="submit"
+                className="doc-floating-send"
+                aria-label="Apply AI instruction to selected sections"
+                disabled={Boolean(improveDisabled) || revising || selectedUnitIds.length === 0 || !chatText.trim()}
+              >
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M10 15V5M5 10l5-5 5 5" />
+                </svg>
+              </button>
+            )}
+          </form>
+        </div>
+      </div>,
+      document.body,
+    )
+    : null
 
   return (
     <div
       ref={rootRef}
-      className={`doc-editor${className ? ` ${className}` : ''}`}
+      className={`doc-editor${showFloatingChat ? ' doc-editor--with-chat' : ''}${selectMode ? ' doc-editor--select-mode' : ''}${className ? ` ${className}` : ''}`}
       role="region"
       aria-label={docKind === 'cv' ? 'CV document editor' : 'Cover letter document editor'}
       onKeyDown={handleEditorKeyDown}
@@ -1013,35 +1283,45 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             <>
               <button
                 type="button"
-                className="doc-editor-btn"
+                className="doc-editor-btn doc-editor-btn--icon"
                 onClick={handleUndo}
                 disabled={history.past.length === 0}
                 aria-label="Undo last edit"
                 aria-keyshortcuts="Control+Z Meta+Z"
                 title="Undo (Ctrl+Z)"
               >
-                Undo
+                ↶
               </button>
               <button
                 type="button"
-                className="doc-editor-btn"
+                className="doc-editor-btn doc-editor-btn--icon"
                 onClick={handleRedo}
                 disabled={history.future.length === 0}
                 aria-label="Redo edit"
                 aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z"
                 title="Redo (Ctrl+Shift+Z)"
               >
-                Redo
+                ↷
               </button>
             </>
           ) : null}
 
-          {changes.length > 0 && <>
+          {!hasAiImprove && !readOnly && selectedUnitIds.length > 0 ? (
+            <button
+              type="button"
+              className="doc-editor-btn"
+              onClick={() => handleToggleHiddenSelected(selectedUnitIds, !allSelectedHidden)}
+            >
+              {allSelectedHidden ? 'Restore' : 'Hide'}
+            </button>
+          ) : null}
+
+          {changes.length > 0 && (
             <button type="button" className="doc-editor-btn" ref={reviewButton} aria-expanded={Boolean(reviewUnit)}
               onClick={reviewUnit ? closeReview : startReview}>
-              Review AI changes{remaining > 0 ? ` (${remaining})` : ''}
+              Review{remaining > 0 ? ` (${remaining})` : ''}
             </button>
-          </>}
+          )}
 
           {hiddenCount > 0 ? (
             <button
@@ -1055,9 +1335,11 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
               }
               onClick={() => setShowHidden((prev) => !prev)}
             >
-              {showHidden ? `Showing hidden (${hiddenCount})` : `Hidden (${hiddenCount})`}
+              {showHidden ? `Hidden (${hiddenCount}) ✓` : `Hidden (${hiddenCount})`}
             </button>
           ) : null}
+
+          {toolbarExtra}
         </div>
 
         <div className="doc-editor-toolbar-group">
@@ -1079,6 +1361,17 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             >
               {savingBadge.text}
             </span>
+          ) : null}
+
+          {onOpenPdf ? (
+            <button
+              type="button"
+              className="doc-editor-btn"
+              onClick={onOpenPdf}
+              disabled={downloadDisabled || openPdfBusy}
+            >
+              {openPdfBusy ? 'Opening…' : 'Open PDF ↗'}
+            </button>
           ) : null}
 
           {onDownloadPdf ? (
@@ -1153,6 +1446,9 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             photoUrl={photoUrl}
             renderUnit={renderEditableUnit}
             showHidden={showHidden}
+            selectedUnitIds={selectedUnitSet}
+            onToggleSection={readOnly ? undefined : handleToggleSection}
+            onToggleEntry={readOnly ? undefined : handleToggleEntry}
             className="doc-editor-sheet"
             pageRef={pageRef}
             contentRef={contentRef}
@@ -1171,6 +1467,8 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
         )}
         </div>
       </div>
+
+      {floatingChat}
     </div>
   )
 }

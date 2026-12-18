@@ -1639,6 +1639,33 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             pipeline.revise_unit(before, 'cv', 'u-missing', '', self.inp, lambda *_: self.fail('unknown unit'))
 
+    def test_revise_units_revises_multiple_sections_together_and_checks_bounds(self):
+        before = deepcopy(self.inp.base_cv)
+        outcome = pipeline.revise_units(
+            before,
+            'cv',
+            ['u-headline', 'u-base-bullet'],
+            'Tighten wording across both.',
+            self.inp,
+            lambda *_: {
+                'revisions': [
+                    {'unit_id': 'u-headline', 'text': 'Workshop Facilitator', 'sources': ['cv:headline']},
+                    {'unit_id': 'u-base-bullet', 'text': 'Built reliable community systems.', 'sources': ['cv:u-base-bullet']},
+                ],
+            },
+        )
+        self.assertEqual([item['unit_id'] for item in outcome['revisions']], ['u-headline', 'u-base-bullet'])
+        self.assertEqual(outcome['revisions'][0]['text'], 'Workshop Facilitator')
+        self.assertEqual(before, self.inp.base_cv)
+        with self.assertRaises(KeyError):
+            pipeline.revise_units(before, 'cv', ['u-headline', 'u-missing'], 'Edit', self.inp,
+                                  lambda *_: self.fail('unknown unit'))
+        with self.assertRaises(ValueError):
+            pipeline.revise_units(before, 'cv', [], 'Edit', self.inp, lambda *_: self.fail('empty'))
+        with self.assertRaises(ValueError):
+            pipeline.revise_units(before, 'cv', [f'u-{i}' for i in range(pipeline.MAX_REVISE_UNITS + 1)],
+                                  'Edit', self.inp, lambda *_: self.fail('too many'))
+
     @patch('hiring_scraper.app.codex_runtime.generate')
     def test_codex_adapter_uses_runtime_defaults_and_maps_errors(self, runtime):
         cancelled = Mock(return_value=False)

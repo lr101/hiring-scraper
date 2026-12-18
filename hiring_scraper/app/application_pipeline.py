@@ -167,6 +167,17 @@ class _SourcedText(_Text):
     sources: list[str]
 
 
+MAX_REVISE_UNITS = 25
+
+
+class _UnitRevision(_SourcedText):
+    unit_id: str
+
+
+class _MultiRevision(_Response):
+    revisions: list[_UnitRevision]
+
+
 class _KeepBullet(_Response):
     relevance: Literal['high', 'medium', 'low']
 
@@ -451,7 +462,7 @@ def _prompt(stage: str, inp: PreparationInput, evidence: dict, **blocks) -> str:
     if company_profile:
         job['company_profile'] = company_profile[:600]
     company_research = str(inp.job.get('company_research') or '').strip()
-    if company_research and stage in ('letter', 'review', 'revise', 'motivation'):
+    if company_research and stage in ('letter', 'review', 'revise', 'revise_multi', 'motivation'):
         job['company_research'] = company_research[:2400]
     return '\n\n'.join([
         _instructions(stage, inp.prompts_dir),
@@ -3051,6 +3062,74 @@ def revise_unit(
     if kind == 'cv':
         findings.extend(_keyword_findings(plan, candidate, before=doc, unit_id=unit_id))
     return {'unit_id': unit_id, 'text': revised.text, 'sources': revised.sources, 'findings': _numbered(findings)}
+
+
+def revise_units(
+    document: dict, kind: str, unit_ids: list[str], instruction: str, inp: PreparationInput, generate: Generate,
+) -> dict:
+    unique_ids: list[str] = []
+    for uid in unit_ids:
+        if uid not in unique_ids:
+            unique_ids.append(uid)
+    if not unique_ids or len(unique_ids) > MAX_REVISE_UNITS:
+        raise ValueError(f'unit_ids must contain between 1 and {MAX_REVISE_UNITS} items.')
+    if len(unique_ids) == 1:
+        single = revise_unit(document, kind, unique_ids[0], instruction, inp, generate)
+        return {'revisions': [single], 'findings': single['findings']}
+
+    doc = {'cv': CvDocument, 'letter': LetterDocument}[kind].model_validate(document)
+    wanted = set(unique_ids)
+    for uid in unique_ids:
+        if unit_by_id(doc, uid) is None:
+            raise KeyError(uid)
+    base = CvDocument.model_validate(inp.base_cv)
+    evidence = build_evidence(base, inp.profile)
+    units_by_id = {item['id']: item for item in _units(doc, include_empty_headline=True) if item['id'] in wanted}
+    contexts = [units_by_id[uid] for uid in unique_ids]
+    targets = posting_targets(inp)
+    plan = keywords.keyword_plan(base, evidence, targets, str(inp.job.get('description') or ''))
+    prompt = _prompt('revise_multi', inp, evidence, targets=targets, keyword_plan=plan,
+                     units=contexts, instruction=instruction)
+
+    def accept(output: dict) -> dict[str, Unit]:
+        reply = _MultiRevision.model_validate(output)
+        seen: dict[str, Unit] = {}
+        for item in reply.revisions:
+            if item.unit_id not in wanted or item.unit_id in seen:
+                raise ValueError(f'Unexpected or duplicate unit_id in revision: {item.unit_id!r}')
+            seen[item.unit_id] = _ai(item.unit_id, item)
+        if len(seen) != len(unique_ids):
+            missing = [uid for uid in unique_ids if uid not in seen]
+            raise ValueError(f'Missing revised units: {missing!r}')
+        return seen
+
+    revised_map = _generate(generate, prompt, _MultiRevision, accept, {}, lambda: False)
+    candidate = doc
+    for uid in unique_ids:
+        revised = revised_map[uid]
+        candidate = apply_patch(candidate, uid, revised.text, 'ai', sources=revised.sources)
+    findings = [f for f in _ground(candidate, evidence, inp, base) if f.unit_id in wanted]
+    if kind == 'cv':
+        for uid in unique_ids:
+            findings.extend(_keyword_findings(plan, candidate, before=doc, unit_id=uid))
+    numbered = _numbered(findings)
+    per_unit_findings: dict[str, list[dict]] = {uid: [] for uid in unique_ids}
+    for finding in numbered:
+        uid = finding.get('unit_id')
+        if uid in per_unit_findings:
+            per_unit_findings[uid].append(finding)
+    return {
+        'revisions': [
+            {
+                'unit_id': uid,
+                'text': revised_map[uid].text,
+                'sources': revised_map[uid].sources,
+                'findings': per_unit_findings[uid],
+            }
+            for uid in unique_ids
+        ],
+        'findings': numbered,
+    }
 
 
 MAX_MOTIVATION_IDEAS = 3
