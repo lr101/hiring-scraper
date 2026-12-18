@@ -93,8 +93,36 @@ function mailtoHref(to: string, subject: string, body: string) {
   return `mailto:${encodeURIComponent(to)}${query ? `?${query}` : ''}`
 }
 
-export default function ApplySessionPanel({ profileId, jobId, connected, closed, pdfUrls, hasPostingUrl = true }: {
-  profileId: number; jobId: number; connected: boolean; closed: boolean; pdfUrls: string[]; hasPostingUrl?: boolean
+export type ApplyPanelStatus = {
+  sessionActive: boolean
+  sessionState?: Session['state']
+  emailDraftReady: boolean
+  emailSent: boolean
+  recipient: string
+}
+
+export default function ApplySessionPanel({
+  profileId,
+  jobId,
+  connected,
+  closed,
+  pdfUrls,
+  hasPostingUrl = true,
+  postingUrl,
+  view = 'all',
+  onSwitchView,
+  onStatusChange,
+}: {
+  profileId: number
+  jobId: number
+  connected: boolean
+  closed: boolean
+  pdfUrls: string[]
+  hasPostingUrl?: boolean
+  postingUrl?: string | null
+  view?: 'all' | 'form' | 'email'
+  onSwitchView?: (next: 'form' | 'email') => void
+  onStatusChange?: (status: ApplyPanelStatus) => void
 }) {
   const [session, setSession] = useState<Session | null>(null)
   const [companyLimit, setCompanyLimit] = useState<CompanyLimit | null>(null)
@@ -119,6 +147,7 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
   const [emailReason, setEmailReason] = useState('')
   const [emailSending, setEmailSending] = useState(false)
   const [emailError, setEmailError] = useState('')
+  const [copiedField, setCopiedField] = useState<'' | 'to' | 'subject' | 'body'>('')
   const [directEmailSend, setDirectEmailSend] = useState<EmailSend | null>(null)
   const [initialDocs, setInitialDocs] = useState<{
     documents: string[]
@@ -390,156 +419,198 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
   const availableDocuments = session && !ended ? session.documents : initialDocs.documents
   const availableFilenames = (session && !ended ? session.filenames : initialDocs.filenames) ?? {}
   const availableLabels = (session && !ended ? session.document_labels : initialDocs.labels) ?? {}
-  const showEmailCard = Boolean(emailComposerOpen || (session && !ended && (session.email_draft || session.email_send)) || directEmailSend)
+  const showEmailCard = view === 'email'
+    || (view === 'all' && Boolean(emailComposerOpen || (session && !ended && (session.email_draft || session.email_send)) || directEmailSend))
+  const showFormSection = view === 'all' || view === 'form'
+
+  useEffect(() => {
+    if (view === 'email') openEmailComposer()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, initialDocs.defaults.subject, initialDocs.defaults.body, initialDocs.suggestion?.to, initialDocs.documents.length])
+
+  useEffect(() => {
+    onStatusChange?.({
+      sessionActive: Boolean(session && !ended),
+      sessionState: session && !ended ? session.state : undefined,
+      emailDraftReady: Boolean((session && !ended && session.email_draft) || initialDocs.suggestion?.to),
+      emailSent: emailSend?.status === 'sent',
+      recipient: emailTo.trim() || initialDocs.suggestion?.to || '',
+    })
+  }, [session, ended, initialDocs.suggestion?.to, emailSend?.status, emailTo, onStatusChange])
+
+  useEffect(() => {
+    if (!copiedField) return
+    const timer = window.setTimeout(() => setCopiedField(''), 1600)
+    return () => window.clearTimeout(timer)
+  }, [copiedField])
+
+  async function copyEmailField(field: 'to' | 'subject' | 'body', value: string) {
+    if (!value.trim()) return
+    try {
+      await navigator.clipboard.writeText(value.trim())
+      setCopiedField(field)
+    } catch {
+      setEmailError('Your browser blocked the clipboard.')
+    }
+  }
 
   function toggleAttachment(key: string) {
     emailDirty.current = true
     setEmailAttachments(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key])
   }
 
-  return <section id="apply-session-card" className="application-finish-card apply-session" aria-labelledby="apply-session-heading">
-    <div className="apply-session-head">
-      <div>
-        <h2 id="apply-session-heading">Fill the application form</h2>
-        <p className="finish-help">The connected AI assistant opens the employer's form here and fills it from your profile and documents.
-          You review and submit forms yourself. If no form is available, the assistant can prepare an application email — or send it automatically when you opt in below.</p>
-      </div>
-      {session && !ended && <span className={`apply-session-state state-${session.state}`} role="status">{STATE_LABEL[session.state]}</span>}
-    </div>
-
-    {!sessionChecked ? <div className="preparation-actions" aria-busy="true">
-      <span className="visually-hidden">Checking for an active form session…</span>
-      <SkeletonBlock width={210} height={42} radius={8} />
-    </div> : (!session || ended) && <>
-      <div className="preparation-actions">
-        {hasPostingUrl && <button type="button" className="primary-button" disabled={!connected || closed || Boolean(busy) || Boolean(companyLimit?.blocked) || emailLocked} onClick={() => void start()}>
-          {busy || (ended ? 'Start a new session' : 'Fill application with AI')}
-        </button>}
-        {!showEmailCard && !emailLocked && <button type="button" disabled={closed || Boolean(companyLimit?.blocked)} onClick={openEmailComposer}>
-          {initialDocs.suggestion?.to ? `Apply by email (${initialDocs.suggestion.to})` : 'Apply by email instead'}
-        </button>}
-        {!connected && hasPostingUrl && <a className="settings-inline-link" href="/settings#applications">Connect AI in Settings →</a>}
-        {ended && session?.message && <span className="finish-help">{session.message}</span>}
-      </div>
-      {hasPostingUrl && smtpConfigured && !companyLimit?.blocked && !emailLocked && <label className="apply-email-optin">
-        <input type="checkbox" checked={allowEmailSend} disabled={closed || Boolean(busy)} onChange={event => setAllowEmailSend(event.target.checked)} />
-        <span>Allow AI to send application by email if no form is possible</span>
-      </label>}
-    </>}
-    {(!session || ended) && companyLimit?.blocked && <p className="preparation-warning" role="status">{companyLimit.message}</p>}
-    {error && <p className="preparation-error" role="alert">{error}</p>}
-    {pollError && <p className="preparation-warning" role="status">{pollError}</p>}
-
-    {session && !ended && <>
-      <div className="apply-session-progress" aria-live="polite">
-        <span><strong>{filled}</strong> answers filled</span>
-        <span><strong>{uploaded}</strong> of {session.documents.length} documents attached</span>
-        <span className="apply-session-message">{session.message}</span>
+  return <section id="apply-session-card" className="apply-panel" aria-labelledby={showFormSection ? 'apply-session-heading' : 'apply-email-heading'}>
+    {showFormSection && <>
+      <div className="apply-panel-head">
+        <div>
+          <h2 id="apply-session-heading">Application form</h2>
+          {!session || ended ? <p className="apply-panel-sub">AI opens the employer’s form and fills it for your review. You submit yourself.</p> : null}
+        </div>
+        {session && !ended && <span className={`apply-session-state state-${session.state}`} role="status">{STATE_LABEL[session.state]}</span>}
       </div>
 
-      {interactive && session.file_request && <dialog ref={picker} className="apply-file-picker"
-        aria-labelledby="apply-file-title" onCancel={event => { event.preventDefault(); void chooseFile('cancel') }}>
-        <h3 id="apply-file-title">Attach a PDF to the employer’s form</h3>
-        <p>The employer may receive the file as soon as you select it.</p>
-        <fieldset disabled={choosing}>
-          {session.documents.map(key => <button key={key} type="button" onClick={() => void chooseFile(key)}>
-            {session.filenames?.[key] ?? key}
-          </button>)}
-          <label>From this device (PDF up to 10 MB)
-            <input type="file" accept=".pdf,application/pdf" onChange={event => {
-              const file = event.target.files?.[0]
-              event.target.value = ''
-              if (file) void chooseFile('device', file)
-            }} />
-          </label>
-          <button type="button" onClick={() => void chooseFile('cancel')}>Cancel</button>
-        </fieldset>
-        {choosing && <p role="status">Updating form…</p>}
-        {fileError && <p role="alert">{fileError}</p>}
-      </dialog>}
-      <div className="apply-session-browser">
-        <div className="apply-session-address">
-          <span title={session.page_url}>{session.page_title || session.page_url}</span>
-          {wsState === 'reconnecting' && <span className="finish-help" role="status">Reconnecting live view…</span>}
-          <button type="button" aria-pressed={actualSize} onClick={() => setActualSize(current => !current)}>
-            {actualSize ? 'Fit to width' : 'Actual size'}
+      {!sessionChecked ? <div className="preparation-actions" aria-busy="true">
+        <span className="visually-hidden">Checking for an active form session…</span>
+        <SkeletonBlock width={210} height={42} radius={8} />
+      </div> : (!session || ended) && <>
+        <div className="apply-primary-actions">
+          {hasPostingUrl ? <button type="button" className="primary-button" disabled={!connected || closed || Boolean(busy) || Boolean(companyLimit?.blocked) || emailLocked} onClick={() => void start()}>
+            {busy || (ended ? 'Start new AI session' : 'Fill application with AI')}
+          </button> : <p className="apply-panel-sub">This posting has no web form URL. Use the Email tab to send your application.</p>}
+          <div className="apply-secondary-actions">
+            {postingUrl && <a className="apply-ghost-btn" href={postingUrl} target="_blank" rel="noopener noreferrer">Open form manually ↗</a>}
+            {!emailLocked && (onSwitchView ? <button type="button" className="apply-ghost-btn" disabled={closed || Boolean(companyLimit?.blocked)} onClick={() => onSwitchView('email')}>
+              {initialDocs.suggestion?.to ? `Email (${initialDocs.suggestion.to})` : 'Send by email'}
+            </button> : !showEmailCard && <button type="button" className="apply-ghost-btn" disabled={closed || Boolean(companyLimit?.blocked)} onClick={openEmailComposer}>
+              {initialDocs.suggestion?.to ? `Apply by email (${initialDocs.suggestion.to})` : 'Apply by email instead'}
+            </button>)}
+            {!connected && hasPostingUrl && <a className="settings-inline-link" href="/settings#applications">Connect AI →</a>}
+          </div>
+          {ended && session?.message && <p className="apply-panel-sub">{session.message}</p>}
+        </div>
+        {hasPostingUrl && smtpConfigured && !companyLimit?.blocked && !emailLocked && <label className="apply-email-optin">
+          <input type="checkbox" checked={allowEmailSend} disabled={closed || Boolean(busy)} onChange={event => setAllowEmailSend(event.target.checked)} />
+          <span>Allow AI to send by email if no form is available</span>
+        </label>}
+      </>}
+      {(!session || ended) && companyLimit?.blocked && <p className="preparation-warning" role="status">{companyLimit.message}</p>}
+      {error && <p className="preparation-error" role="alert">{error}</p>}
+      {pollError && <p className="preparation-warning" role="status">{pollError}</p>}
+
+      {session && !ended && <>
+        <div className="apply-session-progress" aria-live="polite">
+          <span><strong>{filled}</strong> filled</span>
+          <span><strong>{uploaded}/{session.documents.length}</strong> PDFs</span>
+          {session.message && <span className="apply-session-message">{session.message}</span>}
+        </div>
+
+        {interactive && session.file_request && <dialog ref={picker} className="apply-file-picker"
+          aria-labelledby="apply-file-title" onCancel={event => { event.preventDefault(); void chooseFile('cancel') }}>
+          <h3 id="apply-file-title">Attach a PDF to the employer’s form</h3>
+          <p>The employer may receive the file as soon as you select it.</p>
+          <fieldset disabled={choosing}>
+            {session.documents.map(key => <button key={key} type="button" onClick={() => void chooseFile(key)}>
+              {session.filenames?.[key] ?? key}
+            </button>)}
+            <label>From this device (PDF up to 10 MB)
+              <input type="file" accept=".pdf,application/pdf" onChange={event => {
+                const file = event.target.files?.[0]
+                event.target.value = ''
+                if (file) void chooseFile('device', file)
+              }} />
+            </label>
+            <button type="button" onClick={() => void chooseFile('cancel')}>Cancel</button>
+          </fieldset>
+          {choosing && <p role="status">Updating form…</p>}
+          {fileError && <p role="alert">{fileError}</p>}
+        </dialog>}
+        <div className="apply-session-browser">
+          <div className="apply-session-address">
+            <span title={session.page_url}>{session.page_title || session.page_url}</span>
+            {wsState === 'reconnecting' && <span className="finish-help" role="status">Reconnecting…</span>}
+            <button type="button" aria-pressed={actualSize} onClick={() => setActualSize(current => !current)}>
+              {actualSize ? 'Fit' : '1:1'}
+            </button>
+          </div>
+          <div className={`apply-session-screen${interactive ? ' is-interactive' : ''}${actualSize ? ' is-actual-size' : ''}`}>
+            <canvas ref={canvas} width={session.viewport.width} height={session.viewport.height} tabIndex={interactive ? 0 : -1}
+              aria-label="Live view of the employer's application form"
+              aria-describedby={interactive ? 'apply-session-canvas-help' : undefined}
+              onClick={event => { if (interactive) { canvas.current?.focus(); send({ type: 'click', ...point(event) }) } }}
+              onDoubleClick={event => { if (interactive) send({ type: 'click', double: true, ...point(event) }) }}
+              onKeyDown={event => {
+                if (!interactive) return
+                if (event.shiftKey && event.key === 'Escape') {
+                  event.preventDefault()
+                  ;(instructionInput.current ?? endSessionButton.current)?.focus()
+                  return
+                }
+                const modifier = event.ctrlKey || event.metaKey || event.altKey
+                if (modifier && event.key.length === 1) {
+                  if (event.key.toLowerCase() === 'v') return
+                  event.preventDefault()
+                  send({ type: 'key', key: `${event.ctrlKey || event.metaKey ? 'Control+' : ''}${event.altKey ? 'Alt+' : ''}${event.key}` })
+                } else if (SPECIAL_KEYS.has(event.key)) {
+                  event.preventDefault()
+                  send(event.key === ' ' ? { type: 'text', text: ' ' } : { type: 'key', key: event.shiftKey && event.key === 'Tab' ? 'Shift+Tab' : event.key })
+                } else if (event.key.length === 1) {
+                  event.preventDefault()
+                  send({ type: 'text', text: event.key })
+                }
+              }}
+              onPaste={event => { if (interactive) send({ type: 'text', text: event.clipboardData.getData('text') }) }} />
+            {session.agent_running && <div className="apply-session-overlay">
+              <span>AI is filling…</span>
+              <button type="button" onClick={() => void action('/takeover')}>Take over</button>
+            </div>}
+          </div>
+          {interactive && <p id="apply-session-canvas-help" className="finish-help">Tap the form to type or click. Shift+Esc leaves the form view.</p>}
+        </div>
+
+        {session.state === 'review' && <div className="apply-session-review">
+          <h3>{emailSend?.status === 'sent' ? 'Application email sent' : session.email_draft ? 'No web form — email draft ready' : session.needs_user.length ? 'A few fields need you' : 'Ready for your review'}</h3>
+          {session.summary && <p>{session.summary}</p>}
+          {!!session.needs_user.length && <ul>{session.needs_user.map(item => <li key={item}>{item}</li>)}</ul>}
+          {session.email_draft && onSwitchView && emailSend?.status !== 'sent' && <button type="button" className="primary-button" onClick={() => onSwitchView('email')}>Review & send email →</button>}
+          {emailSend?.status !== 'sent' && !session.email_draft && <p className="finish-help">Check the fields above, then press the employer’s submit button yourself.</p>}
+        </div>}
+
+        <div className="apply-session-controls">
+          {!session.agent_running && session.state !== 'starting' && <>
+            <input ref={instructionInput} className="apply-session-instruction" value={instruction} maxLength={1000}
+              placeholder="Note for AI, e.g. “I logged in, continue”"
+              onChange={event => setInstruction(event.target.value)} />
+            <button type="button" className="apply-ghost-btn" disabled={emailLocked} onClick={() => { void action('/resume', { instruction, allow_email_send: smtpConfigured ? allowEmailSend : false }); setInstruction('') }}>Continue with AI</button>
+            {onSwitchView && !emailLocked && <button type="button" className="apply-ghost-btn" onClick={() => onSwitchView('email')}>Email</button>}
+          </>}
+          <button ref={endSessionButton} type="button" className="apply-ghost-btn is-danger" onClick={() => { if (window.confirm('Close the browser session? Unsent form data is lost.')) void action('') }}>
+            End session
           </button>
         </div>
-        <div className={`apply-session-screen${interactive ? ' is-interactive' : ''}${actualSize ? ' is-actual-size' : ''}`}>
-          <canvas ref={canvas} width={session.viewport.width} height={session.viewport.height} tabIndex={interactive ? 0 : -1}
-            aria-label="Live view of the employer's application form"
-            aria-describedby={interactive ? 'apply-session-canvas-help' : undefined}
-            onClick={event => { if (interactive) { canvas.current?.focus(); send({ type: 'click', ...point(event) }) } }}
-            onDoubleClick={event => { if (interactive) send({ type: 'click', double: true, ...point(event) }) }}
-            onKeyDown={event => {
-              if (!interactive) return
-              if (event.shiftKey && event.key === 'Escape') {
-                event.preventDefault()
-                ;(instructionInput.current ?? endSessionButton.current)?.focus()
-                return
-              }
-              const modifier = event.ctrlKey || event.metaKey || event.altKey
-              if (modifier && event.key.length === 1) {
-                if (event.key.toLowerCase() === 'v') return
-                event.preventDefault()
-                send({ type: 'key', key: `${event.ctrlKey || event.metaKey ? 'Control+' : ''}${event.altKey ? 'Alt+' : ''}${event.key}` })
-              } else if (SPECIAL_KEYS.has(event.key)) {
-                event.preventDefault()
-                send(event.key === ' ' ? { type: 'text', text: ' ' } : { type: 'key', key: event.shiftKey && event.key === 'Tab' ? 'Shift+Tab' : event.key })
-              } else if (event.key.length === 1) {
-                event.preventDefault()
-                send({ type: 'text', text: event.key })
-              }
-            }}
-            onPaste={event => { if (interactive) send({ type: 'text', text: event.clipboardData.getData('text') }) }} />
-          {session.agent_running && <div className="apply-session-overlay">
-            <span>AI is filling in the form…</span>
-            <button type="button" onClick={() => void action('/takeover')}>Take over</button>
-          </div>}
-        </div>
-        {interactive && <p id="apply-session-canvas-help" className="finish-help">Click into the form to edit it. Type, scroll and paste work as usual. Press Shift+Esc to move focus past the form view.</p>}
-      </div>
+        {!session.agent_running && session.state !== 'starting' && smtpConfigured && !emailLocked && <label className="apply-email-optin">
+          <input type="checkbox" checked={allowEmailSend} onChange={event => setAllowEmailSend(event.target.checked)} />
+          <span>Allow AI to send by email if no form is available</span>
+        </label>}
 
-      {session.state === 'review' && <div className="apply-session-review">
-        <h3>{emailSend?.status === 'sent' ? 'Application email sent' : session.email_draft ? 'No web form available — email ready' : session.needs_user.length ? 'Almost there. A few things need you' : 'Ready for your review'}</h3>
-        {session.summary && <p>{session.summary}</p>}
-        {!!session.needs_user.length && <ul>{session.needs_user.map(item => <li key={item}>{item}</li>)}</ul>}
-        {emailSend?.status !== 'sent' && !session.email_draft && <p className="finish-help">Check every field in the form above, then press the employer's submit button yourself.</p>}
-      </div>}
-
-      <div className="preparation-actions">
-        {!session.agent_running && session.state !== 'starting' && <>
-          <input ref={instructionInput} className="apply-session-instruction" value={instruction} maxLength={1000}
-            placeholder="Optional note for the assistant, e.g. “I logged in, continue”"
-            onChange={event => setInstruction(event.target.value)} />
-          <button type="button" disabled={emailLocked} onClick={() => { void action('/resume', { instruction, allow_email_send: smtpConfigured ? allowEmailSend : false }); setInstruction('') }}>Let AI continue</button>
-          {!showEmailCard && !emailLocked && <button type="button" onClick={openEmailComposer}>Apply by email instead</button>}
-        </>}
-        <button ref={endSessionButton} type="button" onClick={() => { if (window.confirm('Close the browser session? Unsent form data is lost.')) void action('') }}>
-          End session
-        </button>
-      </div>
-      {!session.agent_running && session.state !== 'starting' && smtpConfigured && !emailLocked && <label className="apply-email-optin">
-        <input type="checkbox" checked={allowEmailSend} onChange={event => setAllowEmailSend(event.target.checked)} />
-        <span>Allow AI to send application by email if no form is possible</span>
-      </label>}
-
-      <details className="apply-session-log">
-        <summary>Activity ({log.length})</summary>
-        <ol>{[...log].reverse().map(entry => <li key={entry.seq} className={`log-${entry.kind}`}>
-          <span>{entry.kind}</span>{entry.text}
-        </li>)}</ol>
-      </details>
+        <details className="apply-session-log">
+          <summary>Activity ({log.length})</summary>
+          <ol>{[...log].reverse().map(entry => <li key={entry.seq} className={`log-${entry.kind}`}>
+            <span>{entry.kind}</span>{entry.text}
+          </li>)}</ol>
+        </details>
+      </>}
     </>}
 
-    {showEmailCard && <div className="apply-email-card" aria-labelledby="apply-email-heading">
+    {showEmailCard && <div className={view === 'email' ? 'apply-email-panel' : 'apply-email-card'} aria-labelledby="apply-email-heading">
       <div className="apply-email-head">
         <div>
-          <h3 id="apply-email-heading">Apply by email</h3>
-          {emailReason && <p className="finish-help">{emailReason}</p>}
+          <h2 id="apply-email-heading">Send by email</h2>
+          {emailReason && <p className="apply-panel-sub">{emailReason}</p>}
         </div>
-        {!emailLocked && !(session && !ended && session.email_draft) && <button type="button" className="text-button" onClick={() => setEmailComposerOpen(false)}>Hide</button>}
+        {view === 'all' && !emailLocked && !(session && !ended && session.email_draft) && <button type="button" className="text-button" onClick={() => setEmailComposerOpen(false)}>Hide</button>}
       </div>
+
+      {companyLimit?.blocked && <p className="preparation-warning" role="status">{companyLimit.message}</p>}
 
       {emailSend?.status === 'sent' ? <div className="apply-email-status is-sent" role="status">
         <p><strong>{emailSend.message}</strong>{emailSend.sent_by === 'agent' ? ' (sent by AI)' : ''}</p>
@@ -551,41 +622,47 @@ export default function ApplySessionPanel({ profileId, jobId, connected, closed,
         <p>{emailSend.message}</p>
       </div> : <form className="apply-email-form" onSubmit={event => void sendEmail(event)}>
         <label>
-          Recipient email
+          <span>To</span>
           <input type="email" required value={emailTo} maxLength={254} placeholder="bewerbung@company.de"
             disabled={emailSending || Boolean(companyLimit?.blocked)}
             onChange={event => { emailDirty.current = true; setEmailTo(event.target.value) }} />
         </label>
         <label>
-          Subject
+          <span>Subject</span>
           <input type="text" required value={emailSubject} maxLength={200}
             disabled={emailSending || Boolean(companyLimit?.blocked)}
             onChange={event => { emailDirty.current = true; setEmailSubject(event.target.value) }} />
         </label>
         <label>
-          Message
+          <span>Message</span>
           <textarea required rows={7} value={emailBody} maxLength={20000}
             disabled={emailSending || Boolean(companyLimit?.blocked)}
             onChange={event => { emailDirty.current = true; setEmailBody(event.target.value) }} />
         </label>
         {availableDocuments.length > 0 && <fieldset className="apply-email-attachments" disabled={emailSending}>
-          <legend>PDF attachments</legend>
-          {availableDocuments.map(key => <label key={key}>
+          <legend>Attachments</legend>
+          {availableDocuments.map(key => <label key={key} className="apply-attachment-row">
             <input type="checkbox" checked={emailAttachments.includes(key)} onChange={() => toggleAttachment(key)} />
             <span>{availableFilenames[key] ?? key}{availableLabels[key] ? ` — ${availableLabels[key]}` : ''}</span>
           </label>)}
         </fieldset>}
         {emailError && <p className="preparation-error" role="alert">{emailError}</p>}
         {emailSend?.status === 'failed' && !emailError && <p className="preparation-error" role="alert">{emailSend.message}</p>}
-        <div className="preparation-actions">
+        <div className="apply-email-actions">
           {smtpConfigured ? <button type="submit" className="primary-button"
             disabled={emailSending || closed || Boolean(companyLimit?.blocked) || !emailTo.trim() || !emailSubject.trim() || !emailBody.trim()}>
-            {emailSending ? 'Sending email…' : 'Send application email'}
+            {emailSending ? 'Sending…' : 'Send application email'}
           </button> : <>
             {emailTo.trim() && <a className="primary-button" href={mailtoHref(emailTo.trim(), emailSubject.trim(), emailBody.trim())}>
               Open in email app ↗
             </a>}
-            <span className="finish-help">Configure RADIUS_APPLY_SMTP_HOST and RADIUS_APPLY_FROM on the server to send directly from Radius.</span>
+            <div className="apply-copy-row">
+              <span className="apply-copy-label">Copy</span>
+              {emailTo.trim() && <button type="button" className={copiedField === 'to' ? 'is-copied' : ''} onClick={() => void copyEmailField('to', emailTo)}>{copiedField === 'to' ? 'Copied ✓' : 'Email'}</button>}
+              {emailSubject.trim() && <button type="button" className={copiedField === 'subject' ? 'is-copied' : ''} onClick={() => void copyEmailField('subject', emailSubject)}>{copiedField === 'subject' ? 'Copied ✓' : 'Subject'}</button>}
+              {emailBody.trim() && <button type="button" className={copiedField === 'body' ? 'is-copied' : ''} onClick={() => void copyEmailField('body', emailBody)}>{copiedField === 'body' ? 'Copied ✓' : 'Message'}</button>}
+            </div>
+            <p className="finish-help">Set SMTP in server config to send directly from Radius.</p>
           </>}
         </div>
       </form>}

@@ -1,0 +1,11 @@
+Task: rewrite the selected units of the applicant's document together following their instruction.
+
+- Return one revision object per requested `unit_id` in `revisions`, keeping the exact same `unit_id` values and no extra or missing units.
+- Change only what the instruction asks for; keep each unit's role in the document and make the selected units read cohesively together without repetition.
+- Keep each unit's format and change only the wording: similar length, the same number of sentences, and the same separators and number of parts (a headline like "A | B | C" stays three parts joined by " | ").
+- Keep every fact supported by the EVIDENCE block and cite the ids you rely on in `sources`. If the instruction asks for a fact the evidence does not contain, keep to the evidence and write the closest truthful version.
+- TARGETS lists the posting's duties and requirements. Where the evidence supports it, use their key terms in the posting's own wording.
+- Check KEYWORD PLAN for terms that accurately name the work in these units. When relevant to the requested edit, use them in the action or result and cite their supporting evidence. Preserve existing relevant terms, scope and outcomes. Skip unrelated or negated matches.
+- For German CV units, keep natural German Lebenslauf prose matching the base CV's register (matching either active verb-led clauses or concise Nominalstil / Partizip-II constructions), avoid third-person pronouns, and respect VOICE constraints (such as avoiding semicolons).
+- For German and English cover letter units, never use en-dashes, em-dashes, semicolons, or standalone spaced hyphens (–, —, ;, " - "); standard grammatical compound hyphens (such as "C1-Kurs", "3D-Druck", "hands-on", "cross-functional") and verified identifiers are fine. Always show skills in concrete problem-solving context, and keep verified visa status and relevant working language skills unless the instruction explicitly asks to remove them.
+- Return each unit's new `text` as a single paragraph without line breaks.

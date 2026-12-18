@@ -4,7 +4,7 @@ import json
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi import FastAPI, HTTPException
 from sqlalchemy.exc import OperationalError
@@ -407,6 +407,58 @@ class RouterValidationTests(unittest.TestCase):
         status, _, _ = call('POST', '/api/v1/profiles/1/application-documents/letter/revise',
                             {'unit_id': 'u-p1', 'instruction': 'x' * 501}, b'job_id=1')
         self.assertEqual(status, 422)
+        status, _, _ = call('POST', '/api/v1/profiles/1/application-documents/letter/revise',
+                            {'instruction': 'Shorter', 'expected_version': 1, 'expected_revision': 'a' * 32}, b'job_id=1')
+        self.assertEqual(status, 422)
+        status, _, _ = call('POST', '/api/v1/profiles/1/application-documents/letter/revise',
+                            {'unit_ids': [f'u-{i}' for i in range(documents.MAX_REVISE_UNITS + 1)],
+                             'instruction': 'Shorter', 'expected_version': 1, 'expected_revision': 'a' * 32}, b'job_id=1')
+        self.assertEqual(status, 422)
+
+    def test_revise_accepts_multiple_units_up_to_limit_and_rejects_unknown_unit(self):
+        rev = 'a' * 32
+        at_limit = documents.ReviseRequest(
+            unit_ids=[f'u-{i}' for i in range(documents.MAX_REVISE_UNITS)],
+            instruction='Tighten wording.',
+            expected_version=1,
+            expected_revision=rev,
+        )
+        self.assertEqual(len(at_limit.unit_ids), documents.MAX_REVISE_UNITS)
+        self.assertEqual(at_limit.unit_id, 'u-0')
+
+        deduped = documents.ReviseRequest(
+            unit_id='u-p1',
+            unit_ids=['u-p1', 'u-p2', 'u-p1'],
+            instruction='Tighten wording.',
+            expected_version=1,
+            expected_revision=rev,
+        )
+        self.assertEqual(deduped.unit_ids, ['u-p1', 'u-p2'])
+
+        doc_body = letter()
+        doc_body['paragraphs'].append({**doc_body['paragraphs'][0], 'id': 'u-p2', 'text': 'Second paragraph.'})
+        current = Mock(version=1, revision=rev, body=doc_body)
+        with patch.object(documents, 'require_profile'), \
+                patch.object(documents, 'latest', return_value=current), \
+                patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
+                patch('hiring_scraper.app.codex_runtime.selected_model', return_value=''), \
+                patch('hiring_scraper.app.codex_runtime.selected_provider', return_value='codex'), \
+                patch.object(documents.queue, 'enqueue_task', return_value={
+                    'id': 't-rev-1', 'kind': 'revise', 'state': 'running', 'stage': 'queued',
+                    'request': {'document': 'letter', 'unit_id': 'u-p1', 'unit_ids': ['u-p1', 'u-p2'],
+                                'instruction': 'Make cohesive.', 'base_version': 1},
+                }) as enqueue:
+            status, payload, _ = call('POST', '/api/v1/profiles/1/application-documents/letter/revise',
+                                      {'unit_ids': ['u-p1', 'u-p2'], 'instruction': 'Make cohesive.',
+                                       'expected_version': 1, 'expected_revision': rev}, b'job_id=1')
+            self.assertEqual(status, 202)
+            self.assertEqual(enqueue.call_args.args[3]['unit_ids'], ['u-p1', 'u-p2'])
+            self.assertEqual(payload['task']['revision']['unit_ids'], ['u-p1', 'u-p2'])
+
+            status, _, _ = call('POST', '/api/v1/profiles/1/application-documents/letter/revise',
+                                {'unit_ids': ['u-p1', 'u-missing'], 'instruction': 'Make cohesive.',
+                                 'expected_version': 1, 'expected_revision': rev}, b'job_id=1')
+            self.assertEqual(status, 422)
 
     def test_cv_structure_rejects_invalid_documents_before_storage(self):
         status, _, _ = call('PUT', '/api/v1/profiles/1/cv/structure', {'expected_revision': '1', 'document': {'format': 'radius-cv-v2'}},

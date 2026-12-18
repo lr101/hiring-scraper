@@ -15,15 +15,23 @@ export type Version = {
 export type SavedDocument = Version & { body: ApplicationDocument; findings: Finding[] }
 export type Documents = Record<DocumentKind, SavedDocument | null>
 export type Structure = { document: CvDocument | null; source: 'stored' | 'imported'; errors: string[]; revision: string | null }
-export type RevisionRequest = { document: DocumentKind; unit_id: string; instruction: string; base_version: number }
+export type RevisionRequest = { document: DocumentKind; unit_id: string; unit_ids?: string[]; instruction: string; base_version: number }
+export type RevisionItem = {
+  unit_id: string
+  original_text: string
+  text: string
+  findings: Finding[]
+}
 export type Revision = {
   document: DocumentKind
   unit_id: string
+  unit_ids?: string[]
   base_version: number
   base_revision: string
   original_text: string
   text: string
   findings: Finding[]
+  revisions?: RevisionItem[]
   applied: boolean
 }
 export type Task = {

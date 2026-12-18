@@ -3,13 +3,14 @@ from __future__ import annotations
 from datetime import date, timezone
 from hashlib import sha256
 import logging
+import re
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
@@ -113,7 +114,14 @@ def public_task(record: dict | None) -> dict | None:
         if record['kind'] == 'prepare':
             task['preparation'] = {'language': request.get('language', 'en'), 'mode': request.get('mode', 'full')}
         else:
-            task['revision'] = {key: request.get(key) for key in ('document', 'unit_id', 'instruction', 'base_version')}
+            unit_ids = list(request.get('unit_ids') or ([request['unit_id']] if request.get('unit_id') else []))
+            task['revision'] = {
+                'document': request.get('document'),
+                'unit_id': request.get('unit_id') or (unit_ids[0] if unit_ids else None),
+                'unit_ids': unit_ids,
+                'instruction': request.get('instruction'),
+                'base_version': request.get('base_version'),
+            }
     return task
 
 
@@ -512,7 +520,12 @@ def run_prepare(profile_id, request, progress):
 
 def run_revise(profile_id, request, progress):
     from hiring_scraper.app import application_pipeline as pipeline
-    job_id, kind, unit_id = request['job_id'], request['document'], request['unit_id']
+    job_id, kind = request['job_id'], request['document']
+    raw_ids = request.get('unit_ids') or ([request['unit_id']] if request.get('unit_id') else [])
+    unit_ids: list[str] = []
+    for uid in raw_ids:
+        if uid not in unit_ids:
+            unit_ids.append(uid)
     with SessionLocal() as session:
         source = get_version(session, profile_id, job_id, kind, request['base_version'])
         if source is None or source.revision != request.get('base_revision'):
@@ -525,11 +538,44 @@ def run_revise(profile_id, request, progress):
         cancelled=progress.cancelled,
         provider=request.get('provider') or None,
     )
-    revision = pipeline.revise_unit(body, kind, unit_id, request['instruction'], _preparation_input(fields), generate)
-    original = unit_by_id(MODELS[kind].model_validate(body), unit_id)
-    return {'applied': False, 'document': kind, 'base_version': request['base_version'],
-            'base_revision': source.revision, 'unit_id': unit_id, 'original_text': original.text, 'text': revision['text'],
-            'sources': list(revision.get('sources') or []), 'findings': list(revision.get('findings') or [])}
+    validated_doc = MODELS[kind].model_validate(body)
+    if len(unit_ids) == 1:
+        unit_id = unit_ids[0]
+        revision = pipeline.revise_unit(body, kind, unit_id, request['instruction'], _preparation_input(fields), generate)
+        original = unit_by_id(validated_doc, unit_id)
+        item = {
+            'unit_id': unit_id,
+            'original_text': original.text,
+            'text': revision['text'],
+            'sources': list(revision.get('sources') or []),
+            'findings': list(revision.get('findings') or []),
+        }
+        return {
+            'applied': False, 'document': kind, 'base_version': request['base_version'],
+            'base_revision': source.revision, 'unit_id': unit_id, 'unit_ids': [unit_id],
+            'original_text': original.text, 'text': revision['text'],
+            'sources': item['sources'], 'findings': item['findings'],
+            'revisions': [item],
+        }
+    outcome = pipeline.revise_units(body, kind, unit_ids, request['instruction'], _preparation_input(fields), generate)
+    revisions = []
+    for entry in outcome['revisions']:
+        original = unit_by_id(validated_doc, entry['unit_id'])
+        revisions.append({
+            'unit_id': entry['unit_id'],
+            'original_text': original.text,
+            'text': entry['text'],
+            'sources': list(entry.get('sources') or []),
+            'findings': list(entry.get('findings') or []),
+        })
+    first = revisions[0]
+    return {
+        'applied': False, 'document': kind, 'base_version': request['base_version'],
+        'base_revision': source.revision, 'unit_id': first['unit_id'], 'unit_ids': unit_ids,
+        'original_text': first['original_text'], 'text': first['text'],
+        'sources': first['sources'], 'findings': list(outcome.get('findings') or []),
+        'revisions': revisions,
+    }
 
 
 def _photo(session, profile_id):
@@ -595,11 +641,35 @@ class RevertRequest(StrictModel):
     expected_revision: str = Field(pattern=r'^[0-9a-f]{32}$')
 
 
+MAX_REVISE_UNITS = 25
+_UNIT_ID_RE = re.compile(r'^[a-z0-9-]{1,64}$')
+
+
 class ReviseRequest(StrictModel):
-    unit_id: str = Field(min_length=1, max_length=64, pattern=r'^[a-z0-9-]{1,64}$')
+    unit_id: str | None = Field(default=None, min_length=1, max_length=64, pattern=r'^[a-z0-9-]{1,64}$')
+    unit_ids: list[str] | None = Field(default=None, min_length=1, max_length=MAX_REVISE_UNITS)
     instruction: str = Field(min_length=1, max_length=500)
     expected_version: int = Field(gt=0)
     expected_revision: str = Field(pattern=r'^[0-9a-f]{32}$')
+
+    @model_validator(mode='after')
+    def _validate_units(self) -> ReviseRequest:
+        ordered: list[str] = []
+        if self.unit_ids is not None:
+            for item in self.unit_ids:
+                if not isinstance(item, str) or not _UNIT_ID_RE.match(item):
+                    raise ValueError(f'Invalid unit_id: {item!r}')
+                if item not in ordered:
+                    ordered.append(item)
+        if self.unit_id is not None and self.unit_id not in ordered:
+            ordered.insert(0, self.unit_id)
+        if not ordered:
+            raise ValueError('Provide unit_id or unit_ids.')
+        if len(ordered) > MAX_REVISE_UNITS:
+            raise ValueError(f'At most {MAX_REVISE_UNITS} sections may be revised at once.')
+        self.unit_ids = ordered
+        self.unit_id = ordered[0]
+        return self
 
 
 class StructureRequest(StrictModel):
@@ -1017,9 +1087,12 @@ def revise_document(profile_id: int, kind: Kind, job_id: int, request: ReviseReq
         raise HTTPException(404, 'Prepare this document first.')
     if (request.expected_version, request.expected_revision) != (current.version, current.revision):
         raise HTTPException(409, 'This document changed. Reload before requesting a revision.')
-    if unit_by_id(MODELS[kind].model_validate(current.body), request.unit_id) is None:
+    validated_doc = MODELS[kind].model_validate(current.body)
+    target_ids = list(request.unit_ids or [])
+    if any(unit_by_id(validated_doc, uid) is None for uid in target_ids):
         raise HTTPException(422, 'This part of the document no longer exists. Reload to continue.')
-    payload = {'job_id': job_id, 'document': kind, 'unit_id': request.unit_id, 'instruction': request.instruction,
+    payload = {'job_id': job_id, 'document': kind, 'unit_id': target_ids[0], 'unit_ids': target_ids,
+               'instruction': request.instruction,
                'base_version': current.version, 'base_revision': current.revision,
                'model': codex_runtime.selected_model() or '',
                'provider': codex_runtime.selected_provider()}
