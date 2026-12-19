@@ -3298,7 +3298,7 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertIn('profile:career_goals', seen_prompts['letter'])
         self.assertIn('Trainee, Junior, Graduate', seen_prompts['letter'])
         self.assertIn('1 to 3 concise factual sentences', seen_prompts['letter'])
-        self.assertIn('150 to 280 words', seen_prompts['letter'])
+        self.assertIn('220 to 320 words', seen_prompts['letter'])
         self.assertIn('never repeat city/origin facts', seen_prompts['letter'])
         evidence_section = seen_prompts['letter'].split('\nEVIDENCE\n', 1)[1]
         self.assertNotIn('Human-in-the-Loop', evidence_section)
@@ -3842,8 +3842,19 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             ),
             'sources': ['cv:work-1:b1', 'job'],
         }
-        # A focused one-example letter above the 130-word floor now passes without padding a weak 2nd employer.
-        letter_one = pipeline._letter_from_slots(short_one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+        # A skimpy ~155-word one-example draft is rejected as too short under the 180-word floor.
+        with self.assertRaises(pipeline._InvalidResponse) as thin_ctx:
+            pipeline._letter_from_slots(short_one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+        self.assertIn('letter_word_count', thin_ctx.exception.codes)
+
+        rich_one_example = deepcopy(short_one_example)
+        rich_one_example['examples'][first_slot]['text'] += (
+            ' Along the way I tested each new prompt layout with visiting families, documented where '
+            'children paused before picking up tools, and shared a short facilitation checklist with '
+            'weekend staff so every workshop opened calmly and predictably.'
+        )
+        # A richly developed one-example letter above the 180-word floor passes without padding a weak 2nd employer.
+        letter_one = pipeline._letter_from_slots(rich_one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
         self.assertEqual(len(letter_one.paragraphs), 4)
 
         two_examples = deepcopy(short_one_example)
@@ -3867,7 +3878,7 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         short_two_paragraphs['examples'][first_slot]['text'] = 'At Sedge Workshop I redesigned public craft workshops with librarians.'
         with self.assertRaises(pipeline._InvalidResponse) as para_ctx:
             pipeline._letter_from_slots(short_two_paragraphs, letter_response, groups, evidence_two, inp_two, base_two, base_two)
-        # Motivation plus one directly relevant example is a valid shape; only its length (< 130 words) is wrong.
+        # Motivation plus one directly relevant example is a valid shape; only its length (< 180 words) is wrong.
         self.assertNotIn('letter_paragraph_count', para_ctx.exception.codes)
         self.assertIn('letter_word_count', para_ctx.exception.codes)
         only_motivation = deepcopy(short_two_paragraphs)
@@ -3894,11 +3905,22 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         reply['paragraphs'][0]['text'] = (
             'I am drawn to Wren Museum because your tactile exhibits invite visitors to build things themselves. '
             'I focus on designing hands-on gallery activities where families, local schools, and curious newcomers '
-            'explore unfamiliar materials independently, ask open questions, and leave with lasting practical confidence.'
+            'explore unfamiliar materials independently, ask open questions, and leave with lasting practical confidence '
+            'that encourages them to keep experimenting back home.'
+        )
+        reply['paragraphs'][1]['text'] = (
+            'At Sedge Workshop I worked with librarians to design a public workshop for local visitors. '
+            'Together we observed where families hesitated at the workbench, simplified the opening prompts, '
+            'and tested clear visual station guides so visitors could participate right away at their own pace. '
+            'We adjusted the tool trays between sessions, gathered quick feedback from returning parents and school groups, '
+            'and shared practical setup notes with the floor staff. '
+            'That hands-on experience taught me how small layout decisions help people join in calmly without waiting '
+            'for repeated explanations from nearby facilitators during busy weekend hours.'
         )
         reply['paragraphs'][2]['text'] = (
             'I communicate fluently in English and bring practical exhibition testing habits, calm visitor guidance, '
-            'and reliable day-to-day collaboration with floor staff across busy weekend gallery schedules.'
+            'and reliable day-to-day collaboration with floor staff, educators, and volunteer hosts across busy weekend '
+            'gallery schedules, seasonal community workshops, and evolving tactile exhibits.'
         )
         letter = pipeline._letter_draft(reply, inp, base)
         docs = {'cv': base, 'letter': letter}
@@ -3917,8 +3939,10 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             'At Sedge Workshop I partnered with librarians to create a public workshop for local visitors. '
             'That collaboration shaped how I prepare exhibit teams so visitors feel welcome to participate '
             'with clear visual prompts and approachable workbench layouts. '
-            'Thoughtful choices about table materials make it simpler for guests to join in at their own '
-            'pace without waiting for repeated explanations from nearby facilitators.',
+            'We observed where newcomers paused, refined the opening stations, adjusted tool trays between sessions, '
+            'gathered practical feedback from returning families and school groups, reviewed setup notes with floor staff, '
+            'and made thoughtful choices about table materials so guests could join in at their own pace without '
+            'waiting for repeated explanations from nearby facilitators during busy weekend sessions.',
             'ai',
         )
         self.assertTrue(
@@ -4241,8 +4265,9 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         reply = letter_reply()
         reply['paragraphs'][0]['sources'] = ['job']
         reply['paragraphs'][0]['text'] = (
-            'ich bin Eli und arbeite gern mit Menschen zusammen, um komplexe Aufgaben klar zu strukturieren. '
-            'Bei Infodas spricht mich die Arbeit an verlässlichen IT-Projekten besonders an.'
+            'ich bin Eli und arbeite gern mit Menschen zusammen, um komplexe Aufgaben klar zu strukturieren '
+            'und im Alltag greifbare Ergebnisse zu schaffen. '
+            'Bei Infodas spricht mich die Arbeit an verlässlichen IT-Projekten und die enge Zusammenarbeit im Team besonders an.'
         )
         reply['email_body'] = {
             'paragraphs': [

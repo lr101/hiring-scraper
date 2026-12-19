@@ -23,10 +23,12 @@ Core approach
 - Lead with evidence that genuinely fits. Rank EXAMPLE SLOTS by direct relevance to the role's
   core work, not recency or prestige — check all slots, including standalone projects and
   credentials.
-- Default to **1 strong, well-developed example** when only one slot directly fits; add a
-  **2nd example** when a second verified story proves another distinct, relevant aspect of the
-  role. Require a concrete shared method or task before transferring experience across domains,
-  and never pad the letter with a weak second employer just to fill space.
+- Aim for **2 distinct, vivid examples** whenever two verified slots (employers or standalone
+  projects) genuinely illuminate different facets of the role (for example, one showing
+  user/stakeholder discovery or communication and a second showing structured execution,
+  prototyping, or cross-functional coordination). Fall back to **1 richly developed example** only
+  when genuinely just one slot fits. Require a concrete shared method or task before transferring
+  experience across domains, and never pad the letter with a weak second employer or unrelated slot.
 - Never self-disqualify from missing evidence: if EVIDENCE does not mention the employer's topic or
   sector, omit it rather than volunteering that the topic is "new" to the applicant (mention a gap
   only if EVIDENCE explicitly states it and asks to address it).
@@ -68,14 +70,14 @@ Output structure
     curious, and team-oriented.
 
 - `examples` (one optional slot per employer, institution, or standalone project in EXAMPLE SLOTS):
-  - Select **1 or 2** slots whose experience directly demonstrates the core work or a shared method
-    for THIS posting (choose 2 when two genuinely relevant slots exist; choose 1 and develop it
-    well when only one directly fits). NEVER leave all `examples` slots `null` when EXAMPLE SLOTS
-    is non-empty. Set unused slots to `null` and number selected slots by `priority` (1, 2) in
-    reading order.
+  - Select **2** slots whenever two verified stories genuinely fit distinct parts of THIS posting
+    (or **1** well-developed slot only if truly just one directly fits). NEVER leave all `examples` slots `null`
+    when EXAMPLE SLOTS is non-empty. Set unused slots to `null` and number selected slots by
+    `priority` (1, 2) in reading order.
   - For each selected slot, put the concrete posting duty/need in `duty`, set `anchor` to a fact
-    from that entry, write one cohesive 2 to 4 sentence active first-person story paragraph in
-    `text` (roughly 55 to 90 words), and cite all supporting allowed source id(s) in `sources`
+    from that entry, write one cohesive 3 to 4 sentence active first-person story paragraph in
+    `text` (roughly 65 to 100 words; if only 1 example is selected, develop it thoroughly to
+    roughly 85 to 120 words), and cite all supporting allowed source id(s) in `sources`
     (including `job` when referring to the target role).
   - Always name the employer, institution, or study context explicitly inside the paragraph so the
     reader knows where the story happened.
@@ -107,9 +109,11 @@ Output structure
     explain legal pathways or future permit switches (such as a later Blue Card / Blaue Karte EU),
     and never promise zero bureaucratic hurdles or rights beyond EVIDENCE.
   - Include verified relocation readiness (naming the target work location at most once in the
-    whole letter) and requested start date, notice period, or salary cleanly when supported. Keep
-    `fit` direct and practical without forcing an artificial transition into paperwork, and never
-    tack on a bare, context-free skill or job-search AI-tool meta-disclosure.
+    whole letter) and requested start date, notice period, or salary cleanly when supported.
+    Combine languages, work authorization, and any requested logistics into 1 to 2 smooth, natural
+    sentences rather than a choppy list of short "Ich ..." / "I ..." statements. Keep `fit` direct
+    and practical without forcing an artificial transition into paperwork, and never tack on a
+    bare, context-free skill or job-search AI-tool meta-disclosure.
 
 - `closing` (`text`): 1 warm, natural sentence inviting a conversation, with no new claims. Use
   clean indicative phrasing in German (omit "Vielen Dank für Ihre Zeit"); polite idiomatic English
@@ -150,9 +154,10 @@ Output structure
   - Cite any supporting source id(s) plus `job` in `sources`.
 
 Language, length, and formatting
-- Aim for roughly 150 to 280 words total (including closing; a focused 1-example letter around
-  150 to 230 words is completely fine — stop when the case is clear rather than padding). Total
-  body paragraphs (`motivation` + selected `examples` + optional `fit`): 2 to 4.
+- Aim for roughly 220 to 320 words total (including closing; roughly 200 to 300 body words) so a
+  one-page cover letter feels warm, substantial, and well-proportioned without padding. Total body
+  paragraphs (`motivation` + selected `examples` + optional `fit`): 2 to 4 (usually 4 with 2
+  examples + `fit`).
 - STRICT PUNCTUATION: never use en-dashes, em-dashes, semicolons, or standalone spaced hyphens
   (`–`, `—`, `;`, ` - `) in the letter body, closing, or `email_body`. Normal grammatical
   compound/suspension hyphens (`-`) are fine. Never add LinkedIn labels, URLs, or social links.
