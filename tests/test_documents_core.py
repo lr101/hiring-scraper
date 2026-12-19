@@ -354,6 +354,49 @@ class EvidenceTests(unittest.TestCase):
         )
         self.assertEqual(skill_slug('Qualitätsmanagement'), 'qualitaetsmanagement')
 
+    def test_build_evidence_groups_multiline_career_evidence_and_skips_negative_lines(self):
+        cv = _sample_cv()
+        profile = {
+            'application_personalization': {
+                'career_evidence': '\n'.join([
+                    '### Paid work',
+                    '',
+                    '**Alliance Virtual Offices — L&D Coordinator (07/2023–04/2025).**',
+                    '- Problem: onboarding took about 3 months.',
+                    '- Actions: aligned four departments and rewrote SOPs.',
+                    '- Outcome: condensed core training to 2 weeks.',
+                    '- Did not: build HubSpot dashboards, use Power BI.',
+                    '',
+                    '---',
+                    '',
+                    '### Academic projects',
+                    '',
+                    '**CNC cutter — team project.** Built a functional CNC cutter in SolidWorks.',
+                    '- Nicht gemacht: kommerzielle Serienfertigung.',
+                    '',
+                    '- Standalone bullet fact',
+                    'Work authorization: German Chancenkarte.',
+                ]),
+            },
+        }
+        ev = build_evidence(cv, profile)
+        ev_items = {k: v for k, v in ev.items() if k.startswith('evidence:')}
+        self.assertEqual(
+            ev_items,
+            {
+                'evidence:1': (
+                    'Alliance Virtual Offices — L&D Coordinator (07/2023–04/2025). '
+                    'Problem: onboarding took about 3 months. '
+                    'Actions: aligned four departments and rewrote SOPs. '
+                    'Outcome: condensed core training to 2 weeks.'
+                ),
+                'evidence:2': 'CNC cutter — team project. Built a functional CNC cutter in SolidWorks.',
+                'evidence:3': 'Standalone bullet fact',
+                'evidence:4': 'Work authorization: German Chancenkarte.',
+            },
+        )
+        self.assertFalse(any('Power BI' in v or 'Serienfertigung' in v for v in ev_items.values()))
+
 
 if __name__ == '__main__':
     unittest.main()

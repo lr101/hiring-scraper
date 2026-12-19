@@ -44,7 +44,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.41'
+PIPELINE_VERSION = 'application-documents-v2.42'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 _MIN_LETTER_BODY_WORDS = 130
@@ -2134,9 +2134,110 @@ def _letter_evidence(base: CvDocument, evidence: dict[str, str]) -> dict[str, st
     return kept
 
 
+_EVIDENCE_HEADER_SPLIT_RE = re.compile(r'(?:\.\s+|\n)')
+_STANDALONE_HEADER_SPLIT_RE = re.compile(r'\s*[·|]\s*|:\s+|\.\s+')
+_STANDALONE_ACRONYM_RE = re.compile(r'\b[A-Z]{3,6}[0-9]{0,2}\b')
+
+
+def _evidence_header(text: str) -> str:
+    return _EVIDENCE_HEADER_SPLIT_RE.split(text.strip(), maxsplit=1)[0]
+
+
+def _distinctive_tokens(text: str, *, exclude: set[str] | frozenset[str] = frozenset(), min_len: int = 3) -> set[str]:
+    return {
+        editorial._stem(tok)
+        for tok in editorial.words(text)
+        if len(tok) >= min_len
+        and tok not in editorial._NGRAM_STOPWORDS
+        and tok not in editorial._COMMON_ACTIONS
+        and tok not in editorial._LETTER_GENERIC_WORDS
+        and tok not in exclude
+    }
+
+
+def _match_employer_entry(fact: str, entries: dict[str, dict], entry_dates: dict[str, str]) -> str | None:
+    if len(entries) < 2:
+        return None
+    org_words = set(editorial.words(next(iter(entries.values()))['organization']))
+    header_tokens: dict[str, set[str]] = {}
+    fact_tokens: dict[str, set[str]] = {}
+    for entry_id, entry in entries.items():
+        header_text = f"{entry['title']} {entry['location']} {entry_dates.get(entry_id, '')}"
+        header_tokens[entry_id] = {
+            tok for tok in editorial.words(header_text)
+            if len(tok) >= 3 and tok not in editorial._NGRAM_STOPWORDS and tok not in org_words
+        }
+        fact_tokens[entry_id] = _distinctive_tokens(
+            ' '.join(entry['facts'].values()), exclude=org_words, min_len=4,
+        )
+
+    unique_header = {
+        eid: toks - set().union(*(other for oid, other in header_tokens.items() if oid != eid))
+        for eid, toks in header_tokens.items()
+    }
+    unique_fact = {
+        eid: toks - set().union(*(other for oid, other in fact_tokens.items() if oid != eid))
+        for eid, toks in fact_tokens.items()
+    }
+
+    fact_words = _distinctive_tokens(fact, exclude=org_words, min_len=4)
+    fact_hits = {eid: len(fact_words & toks) for eid, toks in unique_fact.items()}
+
+    for word_set in (set(editorial.words(_evidence_header(fact))), set(editorial.words(fact))):
+        header_hits = {eid: len(word_set & toks) for eid, toks in unique_header.items()}
+        strong = [
+            eid for eid, hits in header_hits.items()
+            if hits >= 2 or (hits == 1 and fact_hits[eid] >= 1)
+        ]
+        if len(strong) == 1 and all(header_hits[eid] == 0 for eid in header_hits if eid != strong[0]):
+            return strong[0]
+        if any(hits >= 2 for hits in header_hits.values()):
+            return None
+
+    winners = [eid for eid, hits in fact_hits.items() if hits >= 2]
+    if len(winners) == 1 and all(hits == 0 for eid, hits in fact_hits.items() if eid != winners[0]):
+        return winners[0]
+    return None
+
+
+def _match_standalone_slot(fact: str, standalone_items: dict[str, str]) -> str | None:
+    if not standalone_items:
+        return None
+    title_tokens: dict[str, set[str]] = {}
+    body_tokens: dict[str, set[str]] = {}
+    for slot, text in standalone_items.items():
+        header = _STANDALONE_HEADER_SPLIT_RE.split(text.strip(), maxsplit=1)[0]
+        title_tokens[slot] = _distinctive_tokens(header)
+        body_tokens[slot] = _distinctive_tokens(text)
+
+    unique_title = {
+        slot: toks - set().union(*(other for oslot, other in body_tokens.items() if oslot != slot))
+        for slot, toks in title_tokens.items()
+    }
+    unique_body = {
+        slot: toks - set().union(*(other for oslot, other in body_tokens.items() if oslot != slot))
+        for slot, toks in body_tokens.items()
+    }
+
+    fact_header = _evidence_header(fact)
+    fact_header_tokens = _distinctive_tokens(fact_header)
+    fact_body_tokens = _distinctive_tokens(fact)
+    fact_header_acronyms = {tok.casefold() for tok in _STANDALONE_ACRONYM_RE.findall(fact_header)}
+
+    candidates: list[str] = []
+    for slot in standalone_items:
+        title_hits = len(fact_header_tokens & unique_title[slot])
+        body_hits = len(fact_body_tokens & unique_body[slot])
+        acronym_hits = len(fact_header_acronyms & unique_title[slot])
+        if (title_hits >= 1 and body_hits >= 2) or acronym_hits >= 1:
+            candidates.append(slot)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, type[_LetterSlots]]:
     groups: dict[str, dict] = {}
     employer_slots: dict[tuple[str, str], str] = {}
+    entry_dates: dict[str, str] = {}
     for section in base.sections:
         for entry in section.entries:
             facts = {source: text for source, text in evidence.items() if re.fullmatch(
@@ -2147,6 +2248,7 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
             key = editorial.employer_key(entry.locked.company, entry.id)
             slot = employer_slots.setdefault((entry.kind, key), entry.id)
             group = groups.setdefault(slot, {'entries': {}, 'supplemental': {}})
+            entry_dates[entry.id] = f'{entry.locked.start or ""} {entry.locked.end or ""}'.strip()
             group['entries'][entry.id] = {
                 'organization': entry.locked.company,
                 'title': entry.locked.title,
@@ -2155,27 +2257,47 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
                 'facts': facts,
             }
 
-    named_employers = {
-        key: slot for (kind, key), slot in employer_slots.items() if kind == 'work' and key != slot
-    }
-    for source, fact in evidence.items():
-        if source.startswith('evidence:'):
-            normalized = ' '.join(editorial.words(fact))
-            matches = [slot for key, slot in named_employers.items()
-                       if re.search(rf'(?<!\w){re.escape(key)}(?!\w)', normalized)]
-            if len(matches) == 1:
-                group = groups[matches[0]]
-                if len(group['entries']) == 1:
-                    group['supplemental'][source] = fact
-
+    standalone_items: dict[str, str] = {}
     for item in _standalone_evidence(base, evidence):
         if item['kind'] != 'list' or _LETTER_STATUS_TITLE_RE.search(item['section_title']):
             continue
         source = item['source']
+        standalone_items[source] = item['text']
         groups[source] = {'entries': {item['section_id']: {
             'organization': '', 'title': item['section_title'], 'location': '',
             'role': 'bring', 'facts': {source: item['text']},
         }}, 'supplemental': {}}
+
+    named_employers = {
+        key: slot for (kind, key), slot in employer_slots.items() if kind == 'work' and key != slot
+    }
+    for source, fact in evidence.items():
+        if not source.startswith('evidence:'):
+            continue
+        normalized = ' '.join(editorial.words(fact))
+        matches = [slot for key, slot in named_employers.items()
+                   if re.search(rf'(?<!\w){re.escape(key)}(?!\w)', normalized)]
+        if len(matches) > 1:
+            header_norm = ' '.join(editorial.words(_evidence_header(fact)))
+            header_matches = [slot for key, slot in named_employers.items()
+                              if re.search(rf'(?<!\w){re.escape(key)}(?!\w)', header_norm)]
+            if len(header_matches) == 1:
+                matches = header_matches
+        if len(matches) == 1:
+            group = groups[matches[0]]
+            if len(group['entries']) == 1:
+                group['supplemental'][source] = fact
+            else:
+                matched_entry = _match_employer_entry(fact, group['entries'], entry_dates)
+                if matched_entry is not None:
+                    group['entries'][matched_entry].setdefault('supplemental', {})[source] = fact
+            continue
+        if len(matches) > 1:
+            continue
+        if standalone_items and not _LETTER_STATUS_TEXT_RE.search(fact):
+            matched_slot = _match_standalone_slot(fact, standalone_items)
+            if matched_slot is not None:
+                groups[matched_slot]['supplemental'][source] = fact
 
     letter_ev = _letter_evidence(base, evidence)
     profile_status_sources = tuple(source for source in letter_ev if source.startswith('profile:'))
@@ -2187,8 +2309,10 @@ def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, 
         for entry in group['entries'].values():
             index += 1
             direct = tuple(entry['facts'])
+            entry_supp = tuple(entry.get('supplemental', ()))
             all_sources.extend(direct)
-            allowed = direct + tuple(group['supplemental']) + profile_status_sources + ('job',)
+            all_sources.extend(entry_supp)
+            allowed = direct + tuple(group['supplemental']) + entry_supp + profile_status_sources + ('job',)
             options.append(create_model(
                 f'LetterExample{index}', __base__=_LetterExample,
                 anchor=(Literal[direct], ...),
@@ -3301,6 +3425,7 @@ def prepare_documents(
             letter_sources.update(group['supplemental'])
             for entry in group['entries'].values():
                 letter_sources.update(entry['facts'])
+                letter_sources.update(entry.get('supplemental', ()))
         prompt = _prompt('letter', inp, letter_ev, targets=targets,
                          keyword_plan=[item for item in plan if item['source'] in letter_sources], example_slots=groups)
         captured_email_sources: list[str] = []
