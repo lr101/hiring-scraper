@@ -568,5 +568,116 @@ class BrowserGuard(unittest.TestCase):
         self.assertEqual(SUBMISSIONS, ['/submitted'])
 
 
+class BrowserHandoffData(unittest.TestCase):
+    def _make_session(self, **kwargs):
+        defaults = dict(
+            profile_id=-9,
+            job_id=-9,
+            url='https://jobs.example/apply',
+            title='Platform Engineer',
+            context={
+                'applicant': {
+                    'contact': {
+                        'first_name': 'Ada',
+                        'last_name': 'Lovelace',
+                        'email': 'ada@example.com',
+                        'phone': '+49 170 5550199',
+                        'city': 'Berlin',
+                        'linkedin': 'https://linkedin.com/in/ada',
+                    },
+                },
+                'cover_letter_text': 'Dear team,\n\nI would love to join.',
+            },
+            files={
+                'cv': ('Lebenslauf_Müller.pdf', b'%PDF-1.4\ncv\n%%EOF\n'),
+                'cover_letter': ('Anschreiben.pdf', b'%PDF-1.4\nletter\n%%EOF\n'),
+            },
+            autostart=False,
+        )
+        defaults.update(kwargs)
+        session = apply_session.ApplySession(**defaults)
+        self.addCleanup(lambda: __import__('shutil').rmtree(session._folder, ignore_errors=True))
+        return session
+
+    def test_filled_fields_preserve_full_text_dedupe_and_bound(self):
+        session = self._make_session()
+        long_motivation = ' '.join(['Experienced engineer building resilient systems.'] * 6)
+        self.assertGreater(len(long_motivation), 200)
+
+        session.record_filled_field('f0e1', 'Why this company?', long_motivation)
+        session.record_filled_field('f0e2', 'Start date', '2027-01-15')
+        session.record_filled_field('f0e2', 'Start date', '2027-02-01')
+
+        filled = session.snapshot()['filled_fields']
+        self.assertEqual(len(filled), 2)
+        self.assertEqual(filled[0]['value'], long_motivation)
+        self.assertEqual(filled[1], {'key': 'f0e2', 'label': 'Start date', 'value': '2027-02-01'})
+
+        # Clearing a field removes it from handoff copy items.
+        session.record_filled_field('f0e2', 'Start date', '   ')
+        self.assertEqual([item['key'] for item in session.snapshot()['filled_fields']], ['f0e1'])
+
+        # Enforce MAX_FILLED_FIELDS and MAX_FILLED_VALUE bounds.
+        oversized = 'x' * (apply_session.MAX_FILLED_VALUE + 500)
+        session.record_filled_field('f0e999', 'Long answer', oversized)
+        self.assertEqual(len(session.snapshot()['filled_fields'][-1]['value']), apply_session.MAX_FILLED_VALUE)
+
+        for idx in range(apply_session.MAX_FILLED_FIELDS + 15):
+            session.record_filled_field(f'f0e_b_{idx}', f'Field {idx}', f'Val {idx}')
+        self.assertEqual(len(session.snapshot()['filled_fields']), apply_session.MAX_FILLED_FIELDS)
+
+    def test_profile_handoff_fields_and_password_exclusion(self):
+        import asyncio
+        session = self._make_session()
+        profile_fields = session.snapshot()['profile_fields']
+        labels = [item['label'] for item in profile_fields]
+        self.assertEqual(labels, ['First name', 'Last name', 'Email', 'Phone', 'City', 'LinkedIn', 'Cover letter'])
+        self.assertEqual(profile_fields[-1]['value'], 'Dear team,\n\nI would love to join.')
+
+        # Filling a password field must never enter filled_fields or plain-text logs.
+        session._agent_active = True
+        fake_locator = mock.AsyncMock()
+        fake_locator.get_attribute = mock.AsyncMock(return_value='password')
+        fake_locator.scroll_into_view_if_needed = mock.AsyncMock()
+        fake_locator.fill = mock.AsyncMock()
+        fake_locator.evaluate = mock.AsyncMock(return_value='Password')
+        with mock.patch.object(session, '_locator', return_value=fake_locator), \
+                mock.patch.object(session, '_label', new=mock.AsyncMock(return_value='Password')), \
+                mock.patch.object(session, '_field_state', new=mock.AsyncMock(return_value={'value': '(set)'})):
+            asyncio.run(session._tool('fill', {'ref': 'f0e9', 'value': 'SuperSecret!123'}))
+
+        snap = session.snapshot()
+        self.assertEqual(snap['filled_fields'], [])
+        self.assertNotIn('SuperSecret!123', json.dumps(snap))
+
+    def test_document_download_endpoint_and_filename_sanitization(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from hiring_scraper.app import apply_sessions
+
+        session = self._make_session()
+        app = FastAPI()
+        app.include_router(apply_sessions.router)
+        client = TestClient(app)
+
+        with mock.patch.object(apply_session, 'get', return_value=session):
+            res = client.get(f'/api/v1/apply-sessions/{session.id}/documents/cv')
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.headers['content-type'], 'application/pdf')
+            self.assertEqual(res.headers['cache-control'], 'no-store')
+            self.assertIn('attachment;', res.headers['content-disposition'])
+            self.assertIn("filename*=UTF-8''Lebenslauf_M%C3%BCller.pdf", res.headers['content-disposition'])
+            self.assertEqual(res.content, b'%PDF-1.4\ncv\n%%EOF\n')
+
+            missing = client.get(f'/api/v1/apply-sessions/{session.id}/documents/unknown')
+            self.assertEqual(missing.status_code, 404)
+
+        # Injection characters in filename must be neutralized.
+        unsafe = apply_sessions._pdf_attachment_response('bad"\r\nX-Injected: 1', b'%PDF-1.4\n%%EOF\n')
+        self.assertNotIn('\r', unsafe.headers['content-disposition'])
+        self.assertNotIn('\n', unsafe.headers['content-disposition'])
+        self.assertTrue(unsafe.headers['content-disposition'].startswith('attachment; filename="'))
+
+
 if __name__ == '__main__':
     unittest.main()

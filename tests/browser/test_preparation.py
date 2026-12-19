@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -134,7 +135,7 @@ class ProductionPreparationTests(unittest.TestCase):
         self.assertTrue(saved.ok, saved.text())
 
         application = self.page
-        expect(application.get_by_role('heading', name='Prepare your application')).to_be_visible()
+        expect(application.get_by_role('heading', name=re.compile(r'Prepare your application|Base CV needs review'))).to_be_visible()
         with (
             application.expect_download(timeout=30000) as downloaded,
             application.expect_response(
@@ -177,10 +178,13 @@ class ProductionPreparationTests(unittest.TestCase):
         })();""")
         self.page.goto(self.origin + '/jobs/1574/apply?profile_id=1')
         toolbar = self.page.get_by_role('toolbar', name='Document editor controls')
-        expect(toolbar.get_by_role('button', name='Select', exact=True)).to_have_attribute('aria-pressed', 'true')
+        expect(toolbar.get_by_role('button', name='View', exact=True)).to_have_attribute('aria-pressed', 'true')
+        expect(self.page.get_by_role('toolbar', name='Edit controls')).to_have_count(0)
+        expect(self.page.get_by_role('region', name='AI section editor')).to_have_count(0)
         paragraph = self.page.locator('[data-editable-unit="u-p1"]')
         expect(paragraph).to_have_count(0)
         toolbar.get_by_role('button', name='Edit', exact=True).click()
+        expect(self.page.get_by_role('toolbar', name='Edit controls').get_by_role('button', name='Undo last edit')).to_be_visible()
         expect(paragraph).to_have_attribute('contenteditable', 'true')
         result = paragraph.evaluate("""el => {
           const drop = new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: new DataTransfer()});

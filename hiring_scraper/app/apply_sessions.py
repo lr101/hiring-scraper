@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -51,6 +53,24 @@ def _session_factory(session: Session):
 
 def _raise(error: apply_session.SessionError):
     raise HTTPException(error.status, error.message) from None
+
+
+def _pdf_attachment_response(filename: str, data: bytes) -> Response:
+    cleaned = re.sub(r'[\x00-\x1f\x7f"\\/;]+', '_', str(filename or 'document.pdf')).strip(' ._') or 'document.pdf'
+    if not cleaned.lower().endswith('.pdf'):
+        cleaned += '.pdf'
+    ascii_name = cleaned.encode('ascii', 'ignore').decode('ascii').strip(' ._') or 'document.pdf'
+    if not ascii_name.lower().endswith('.pdf'):
+        ascii_name += '.pdf'
+    disposition = f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{quote(cleaned)}'
+    return Response(
+        content=data,
+        media_type='application/pdf',
+        headers={
+            'Content-Disposition': disposition,
+            'Cache-Control': 'no-store',
+        },
+    )
 
 
 def _letter_text(body: dict) -> str:
@@ -260,6 +280,7 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
     documents: list[str] = []
     filenames: dict[str, str] = {}
     document_labels: dict[str, str] = {}
+    profile_fields: list[dict[str, str]] = []
     if existing is None:
         job = auto_apply._load_job(session, job_id)
         if job is not None:
@@ -268,10 +289,14 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
                 profile = require_profile(profile_id, session)
                 details = (profile.preferences or {}).get('application_details') or {}
                 name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
-                files, _letter, language, document_labels, letter_body = _documents(session, profile, job)
+                files, letter, language, document_labels, letter_body = _documents(session, profile, job)
                 documents = _ordered_document_keys(files)
                 filenames = {key: value[0] for key, value in files.items()}
                 email_defaults = _email_defaults(job, language, letter_body, name)
+                profile_fields = apply_session.profile_handoff_fields({
+                    'applicant': {'contact': {key: details[key] for key in _CONTACT_FIELDS if details.get(key)}},
+                    'cover_letter_text': letter,
+                })
                 suggested_to = auto_apply.fallback_application_email(job, own=auto_apply.own_addresses(session))
                 if suggested_to:
                     email_suggestion = {
@@ -288,6 +313,7 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
         documents = snap['documents']
         filenames = snap['filenames']
         document_labels = snap['document_labels']
+        profile_fields = snap.get('profile_fields') or []
     return {
         'session': existing.snapshot() if existing else None,
         'company_limit': limit,
@@ -297,6 +323,7 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
         'documents': documents,
         'filenames': filenames,
         'document_labels': document_labels,
+        'profile_fields': profile_fields,
     }
 
 
@@ -364,12 +391,42 @@ def send_direct_email(profile_id: int, request: DirectEmailRequest, session: Ses
     }
 
 
+@router.get('/profiles/{profile_id}/apply-documents/{document}')
+def download_profile_apply_document(profile_id: int, document: str, job_id: int, session: Session = Depends(get_session)):
+    existing = apply_session.find(profile_id, job_id)
+    if existing is not None:
+        try:
+            filename, data = existing.get_document(document)
+        except apply_session.SessionError:
+            pass
+        else:
+            return _pdf_attachment_response(filename, data)
+    profile = require_profile(profile_id, session)
+    job = session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(404, 'Job not found')
+    files, _letter, _language, _labels, _letter_body = _documents(session, profile, job)
+    item = files.get(document)
+    if item is None:
+        raise HTTPException(404, 'Document unavailable.')
+    return _pdf_attachment_response(item[0], item[1])
+
+
 @router.get('/apply-sessions/{session_id}')
 def session_status(session_id: str, after: int = 0):
     try:
         return apply_session.get(session_id).snapshot(after)
     except apply_session.SessionError as error:
         _raise(error)
+
+
+@router.get('/apply-sessions/{session_id}/documents/{document}')
+def download_session_document(session_id: str, document: str):
+    try:
+        filename, data = apply_session.get(session_id).get_document(document)
+    except apply_session.SessionError as error:
+        _raise(error)
+    return _pdf_attachment_response(filename, data)
 
 
 @router.post('/apply-sessions/{session_id}/files/{token}/{document}')

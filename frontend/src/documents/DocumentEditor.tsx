@@ -8,7 +8,7 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import type { ClipboardEvent, CSSProperties, KeyboardEvent, ReactNode } from 'react'
-import { DocumentReview, findingReplacement, findingTitle } from './DocumentReview.tsx'
+import { findingReplacement, findingTitle } from './DocumentReview.tsx'
 import { CvView } from './CvView.tsx'
 import { LetterView } from './LetterView.tsx'
 import type { UnitDisplayKind, UnitRenderContext } from './viewShared.tsx'
@@ -18,9 +18,6 @@ import {
   findUnitById,
   isAiChange,
   isReviewed,
-  restoreOriginal,
-  reviewUnits,
-  setUnitReviewed,
   pushHistory,
   redoHistory,
   removeUnit,
@@ -51,6 +48,7 @@ import type {
 import './document-editor.css'
 
 export type DocumentEditorSavingState = 'idle' | 'saving' | 'saved' | 'error' | boolean
+export type DocumentEditorMode = 'view' | 'select' | 'edit'
 
 export interface UnitRevisionPreview {
   unitId: string
@@ -90,6 +88,7 @@ export interface DocumentEditorProps<T extends ApplicationDocument = Application
   saving?: DocumentEditorSavingState
   saveError?: string | null
   readOnly?: boolean
+  defaultMode?: DocumentEditorMode
   className?: string
 }
 
@@ -465,6 +464,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   saving,
   saveError,
   readOnly = false,
+  defaultMode = 'view',
   className,
 }: DocumentEditorProps<T>) {
   const [history, setHistory] = useState<HistoryState<T>>(() => createHistory(value))
@@ -472,14 +472,15 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   const markAi = true
   const narrow = useNarrowScreen()
   const [selectedUnitIds, setSelectedUnitIds] = useState<string[]>([])
-  const [editMode, setEditMode] = useState(false)
+  const [mode, setMode] = useState<DocumentEditorMode>(defaultMode)
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle')
   const [chatText, setChatText] = useState('')
-  const [reviewId, setReviewId] = useState<string | null>(null)
-  const reviewButton = useRef<HTMLButtonElement>(null)
   const chatInputRef = useRef<HTMLTextAreaElement>(null)
   const [openFindingUnitId, setOpenFindingUnitId] = useState<string | null>(null)
   const [activeUnitId, setActiveUnitId] = useState<string | null>(null)
+  const isViewMode = readOnly || mode === 'view'
+  const isSelectMode = !readOnly && mode === 'select'
+  const isEditMode = !readOnly && mode === 'edit'
   const hasAiImprove = Boolean(onImproveUnits || onImproveUnit)
   const selectedUnitSet = useMemo(() => new Set(selectedUnitIds), [selectedUnitIds])
   const normalizedSuggestion = useMemo(() => normalizeSuggestion(suggestion, value), [suggestion, value])
@@ -629,13 +630,18 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     [readOnly, showHidden],
   )
 
-  const switchEditMode = useCallback((next: boolean) => {
-    setEditMode(next)
-    if (!next && typeof document !== 'undefined') {
+  const switchMode = useCallback((next: DocumentEditorMode) => {
+    setMode(next)
+    if (next !== 'edit' && typeof document !== 'undefined') {
       const active = document.activeElement as HTMLElement | null
       if (active && rootRef.current?.contains(active) && active.matches('[data-editable-unit]')) {
         active.blur()
       }
+    }
+    if (next === 'view') {
+      setSelectedUnitIds([])
+      setActiveUnitId(null)
+      setOpenFindingUnitId(null)
     }
   }, [])
 
@@ -692,8 +698,8 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   }, [value, showHidden])
 
   useEffect(() => {
-    if (readOnly && editMode) setEditMode(false)
-  }, [readOnly, editMode])
+    if (readOnly && mode !== 'view') setMode('view')
+  }, [readOnly, mode])
 
   useEffect(() => {
     const pending = pendingFocusRef.current
@@ -707,7 +713,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     pendingFocusRef.current = null
     target.focus()
     setCaretPosition(target, pending.position)
-  }, [value, editMode])
+  }, [value, isEditMode])
 
   useEffect(() => {
     if (!activeUnitId) return
@@ -740,64 +746,11 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
     }
   }, [openFindingUnitId])
 
-  const changes = useMemo(() => reviewUnits(value), [value])
-  const remaining = changes.filter(unit => !isReviewed(unit)).length
-  const reviewIndex = changes.findIndex(unit => unit.id === reviewId)
-  const reviewUnit = changes[reviewIndex]
-
-  useEffect(() => {
-    if (reviewId && reviewIndex < 0) setReviewId(null)
-  }, [reviewId, reviewIndex])
-
-  function startReview() {
-    const first = changes.find(unit => !isReviewed(unit)) ?? changes[0]
-    if (first?.id === reviewId) rootRef.current?.querySelector<HTMLElement>('.doc-review h3')?.focus()
-    else setReviewId(first?.id ?? null)
-  }
-
-  function closeReview() {
-    setReviewId(null)
-    reviewButton.current?.focus()
-  }
-
-  function navigateReview(direction: -1 | 1) {
-    const next = changes[reviewIndex + direction]
-    if (next) setReviewId(next.id)
-  }
-
-  function finishChange(action: 'accept' | 'restore') {
-    if (!reviewUnit || readOnly) return
-    const result = action === 'restore' ? restoreOriginal(value, reviewUnit.id)
-      : setUnitReviewed(value, reviewUnit.id)
-    commitDocument(result)
-    const pending = [...changes.slice(reviewIndex + 1), ...changes.slice(0, reviewIndex)]
-      .find(unit => !isReviewed(unit))
-    if (pending) setReviewId(pending.id)
-    else closeReview()
-  }
-
-  function editInDocument(unitId: string) {
-    if (!editMode) {
-      pendingFocusRef.current = { unitId, position: 'end' }
-      setEditMode(true)
-      return
-    }
-    const target = rootRef.current?.querySelector<HTMLElement>(`[data-editable-unit="${CSS.escape(unitId)}"]`)
-    if (!target) return
-    target.focus()
-    setCaretPosition(target, 'end')
-  }
-
   function handleEditorKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if ((event.target as HTMLElement).closest('.doc-floating-chat')) return
-    if (reviewUnit && event.key === 'Escape' && (event.target as HTMLElement).matches('[data-editable-unit]')) {
-      event.preventDefault()
-      rootRef.current?.querySelector<HTMLElement>('.doc-review h3')?.focus()
-      return
-    }
     if (event.key === 'Escape') {
-      if (editMode && (event.target as HTMLElement).matches('[data-editable-unit]')) {
-        switchEditMode(false)
+      if (isEditMode && (event.target as HTMLElement).matches('[data-editable-unit]')) {
+        switchMode('select')
         return
       }
       if (selectedUnitIds.length > 0) {
@@ -805,17 +758,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
         return
       }
     }
-    if (reviewUnit && event.altKey && !event.ctrlKey && !event.metaKey) {
-      if (event.shiftKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
-        event.preventDefault()
-        navigateReview(event.key === 'ArrowLeft' ? -1 : 1)
-      } else if (!event.shiftKey && event.key === 'Enter' && !isReviewed(reviewUnit)) {
-        event.preventDefault()
-        finishChange('accept')
-      }
-      return
-    }
-    if (readOnly || !(event.ctrlKey || event.metaKey) || event.altKey) return
+    if (isViewMode || !(event.ctrlKey || event.metaKey) || event.altKey) return
     const key = event.key.toLowerCase()
     if (key === 'z') {
       event.preventDefault()
@@ -961,20 +904,19 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
       const severity = highestSeverity(unitFindings)
       const isPopoverOpen = openFindingUnitId === unit.id
       const isBlock = kind !== 'inline' && kind !== 'bullet' && kind !== 'column'
-      const showChange = markAi && isAiChange(unit) && !unit.hidden
+      const showChange = !isViewMode && markAi && isAiChange(unit) && !unit.hidden
       const changeLabel = showChange ? isReviewed(unit) ? 'AI change reviewed' : 'AI change to review' : undefined
-      const isSelected = selectedUnitSet.has(unit.id)
+      const isSelected = !isViewMode && selectedUnitSet.has(unit.id)
 
       const wrapperClasses = [
         'doc-editor-unit',
         isBlock ? 'doc-editor-unit--block' : '',
         unit.hidden ? 'doc-editor-unit--hidden' : '',
-        severity ? `doc-editor-unit--finding-${severity}` : '',
+        !isViewMode && severity ? `doc-editor-unit--finding-${severity}` : '',
         showChange ? isReviewed(unit) ? 'doc-editor-unit--ai-reviewed' : 'doc-editor-unit--ai' : '',
-        reviewId === unit.id ? 'doc-editor-unit--in-review' : '',
-        activeUnitId === unit.id ? 'doc-editor-unit--active' : '',
+        !isViewMode && activeUnitId === unit.id ? 'doc-editor-unit--active' : '',
         isSelected ? 'doc-editor-unit--selected' : '',
-        !editMode && !readOnly ? 'doc-editor-unit--selectable' : '',
+        isSelectMode ? 'doc-editor-unit--selectable' : '',
       ]
         .filter(Boolean)
         .join(' ')
@@ -985,9 +927,9 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
           title={changeLabel}
           data-selected={isSelected ? 'true' : undefined}
           onClick={(event) => {
-            if (readOnly) return
+            if (isViewMode) return
             if ((event.target as HTMLElement).closest('.doc-editor-finding-anchor')) return
-            if (!editMode || event.metaKey || event.ctrlKey) {
+            if (isSelectMode || event.metaKey || event.ctrlKey) {
               const browserSelection = window.getSelection()?.toString().trim()
               if (browserSelection && !event.metaKey && !event.ctrlKey) return
               event.preventDefault()
@@ -996,9 +938,10 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             }
           }}
           onFocus={(event) => {
+            if (isViewMode) return
             if ((event.target as HTMLElement).closest('.doc-editor-unit') === event.currentTarget) {
               setActiveUnitId(unit.id)
-              if (!readOnly && editMode) {
+              if (isEditMode) {
                 setSelectedUnitIds((prev) => (prev.length <= 1 ? [unit.id] : prev))
               }
             }
@@ -1015,12 +958,12 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             kind={kind}
             splittable={splittable}
             changeLabel={changeLabel}
-            readOnly={readOnly || !editMode}
+            readOnly={!isEditMode}
             onTextChange={handleTextChange}
             onSplit={handleSplit}
             onRemoveEmpty={handleRemoveEmpty}
           />
-          {unitFindings.length > 0 && severity ? (
+          {!isViewMode && unitFindings.length > 0 && severity ? (
             <span className="doc-editor-unit-tools" contentEditable={false}>
               <span className="doc-editor-finding-anchor">
                 <button
@@ -1080,7 +1023,6 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
       findingsByUnit,
       commitDocument,
       markAi,
-      reviewId,
       onApplyFinding,
       onDismissFinding,
       handleRemoveEmpty,
@@ -1091,7 +1033,9 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
       openFindingUnitId,
       readOnly,
       selectedUnitSet,
-      editMode,
+      isViewMode,
+      isSelectMode,
+      isEditMode,
     ],
   )
 
@@ -1125,7 +1069,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
       : pageCountLabel
   const allSelectedHidden = selectedUnitIds.length > 0
     && selectedUnitIds.every((id) => findUnitById(value, id)?.hidden === true)
-  const showFloatingChat = !readOnly && hasAiImprove
+  const showFloatingChat = !readOnly && hasAiImprove && (!isViewMode || revising || Boolean(normalizedSuggestion))
   const chatPlaceholder = !aiConnected
     ? 'Connect AI to revise…'
     : selectedUnitIds.length === 0
@@ -1205,20 +1149,28 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             </div>
           ) : (
             <div className="doc-floating-context">
-              <div className="doc-floating-mode-switch" role="group" aria-label="Selection or text edit mode">
+              <div className="doc-floating-mode-switch" role="group" aria-label="Document interaction mode">
                 <button
                   type="button"
-                  className={`doc-floating-mode-btn${!editMode ? ' is-active' : ''}`}
-                  aria-pressed={!editMode}
-                  onClick={() => switchEditMode(false)}
+                  className={`doc-floating-mode-btn${isViewMode ? ' is-active' : ''}`}
+                  aria-pressed={isViewMode}
+                  onClick={() => switchMode('view')}
+                >
+                  View
+                </button>
+                <button
+                  type="button"
+                  className={`doc-floating-mode-btn${isSelectMode ? ' is-active' : ''}`}
+                  aria-pressed={isSelectMode}
+                  onClick={() => switchMode('select')}
                 >
                   Select
                 </button>
                 <button
                   type="button"
-                  className={`doc-floating-mode-btn${editMode ? ' is-active' : ''}`}
-                  aria-pressed={editMode}
-                  onClick={() => switchEditMode(true)}
+                  className={`doc-floating-mode-btn${isEditMode ? ' is-active' : ''}`}
+                  aria-pressed={isEditMode}
+                  onClick={() => switchMode('edit')}
                 >
                   Edit
                 </button>
@@ -1226,7 +1178,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
               <div className="doc-floating-chips" role="list" aria-label="Selected sections">
                 {selectionChips.length === 0 ? (
                   <span className="doc-floating-hint">
-                    {editMode ? 'Tap text to edit directly' : 'Tap sections to select'}
+                    {isEditMode ? 'Tap text to edit directly' : 'Tap sections to select'}
                   </span>
                 ) : (
                   selectionChips.map((chip) => (
@@ -1336,7 +1288,7 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
   return (
     <div
       ref={rootRef}
-      className={`doc-editor${showFloatingChat ? ' doc-editor--with-chat' : ''}${!editMode && !readOnly ? ' doc-editor--select-mode' : ''}${editMode && !readOnly ? ' doc-editor--edit-mode' : ''}${className ? ` ${className}` : ''}`}
+      className={`doc-editor${showFloatingChat ? ' doc-editor--with-chat' : ''}${isSelectMode ? ' doc-editor--select-mode' : ''}${isEditMode ? ' doc-editor--edit-mode' : ''}${className ? ` ${className}` : ''}`}
       role="region"
       aria-label={docKind === 'cv' ? 'CV document editor' : 'Cover letter document editor'}
       onKeyDown={handleEditorKeyDown}
@@ -1344,107 +1296,36 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
       <div className="doc-editor-toolbar" role="toolbar" aria-label="Document editor controls">
         <div className="doc-editor-toolbar-group">
           {!readOnly ? (
-            <>
-              <div className="doc-editor-mode-toggle" role="group" aria-label="Document interaction mode">
-                <button
-                  type="button"
-                  className={`doc-editor-mode-btn${!editMode ? ' is-active' : ''}`}
-                  aria-pressed={!editMode}
-                  onClick={() => switchEditMode(false)}
-                >
-                  Select
-                </button>
-                <button
-                  type="button"
-                  className={`doc-editor-mode-btn${editMode ? ' is-active' : ''}`}
-                  aria-pressed={editMode}
-                  onClick={() => switchEditMode(true)}
-                >
-                  Edit
-                </button>
-              </div>
+            <div className="doc-editor-mode-toggle" role="group" aria-label="Document interaction mode">
               <button
                 type="button"
-                className="doc-editor-btn doc-editor-btn--icon"
-                onClick={handleUndo}
-                disabled={history.past.length === 0}
-                aria-label="Undo last edit"
-                aria-keyshortcuts="Control+Z Meta+Z"
-                title="Undo (Ctrl+Z)"
+                className={`doc-editor-mode-btn${isViewMode ? ' is-active' : ''}`}
+                aria-pressed={isViewMode}
+                onClick={() => switchMode('view')}
               >
-                ↶
+                View
               </button>
               <button
                 type="button"
-                className="doc-editor-btn doc-editor-btn--icon"
-                onClick={handleRedo}
-                disabled={history.future.length === 0}
-                aria-label="Redo edit"
-                aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z"
-                title="Redo (Ctrl+Shift+Z)"
+                className={`doc-editor-mode-btn${isSelectMode ? ' is-active' : ''}`}
+                aria-pressed={isSelectMode}
+                onClick={() => switchMode('select')}
               >
-                ↷
+                Select
               </button>
-            </>
+              <button
+                type="button"
+                className={`doc-editor-mode-btn${isEditMode ? ' is-active' : ''}`}
+                aria-pressed={isEditMode}
+                onClick={() => switchMode('edit')}
+              >
+                Edit
+              </button>
+            </div>
           ) : null}
-
-          {!hasAiImprove && !readOnly && selectedUnitIds.length > 0 ? (
-            <button
-              type="button"
-              className="doc-editor-btn"
-              onClick={() => handleToggleHiddenSelected(selectedUnitIds, !allSelectedHidden)}
-            >
-              {allSelectedHidden ? 'Restore' : 'Hide'}
-            </button>
-          ) : null}
-
-          {changes.length > 0 && (
-            <button type="button" className="doc-editor-btn" ref={reviewButton} aria-expanded={Boolean(reviewUnit)}
-              onClick={reviewUnit ? closeReview : startReview}>
-              Review{remaining > 0 ? ` (${remaining})` : ''}
-            </button>
-          )}
-
-          {hiddenCount > 0 ? (
-            <button
-              type="button"
-              className={`doc-editor-btn${showHidden ? ' doc-editor-btn--active' : ''}`}
-              aria-pressed={showHidden}
-              aria-label={
-                showHidden
-                  ? `Hide ${hiddenCount} hidden units`
-                  : `Show ${hiddenCount} hidden units to restore`
-              }
-              onClick={() => setShowHidden((prev) => !prev)}
-            >
-              {showHidden ? `Hidden (${hiddenCount}) ✓` : `Hidden (${hiddenCount})`}
-            </button>
-          ) : null}
-
-          {toolbarExtra}
         </div>
 
         <div className="doc-editor-toolbar-group">
-          <span
-            className={`doc-editor-pill${metrics.overflows ? ' doc-editor-pill--warning' : ''}`}
-            role="status"
-            aria-live="polite"
-            data-page-count={metrics.pageCount}
-            data-page-overflow={metrics.overflows ? 'true' : 'false'}
-          >
-            {overflowLabel}
-          </span>
-
-          {savingBadge ? (
-            <span
-              className={`doc-editor-save-state${savingBadge.isError ? ' doc-editor-save-state--error' : ''}`}
-              role="status"
-              aria-live="polite"
-            >
-              {savingBadge.text}
-            </span>
-          ) : null}
-
           {canCopyText ? (
             <button
               type="button"
@@ -1469,29 +1350,88 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
         </div>
       </div>
 
-      {reviewUnit && (
-        <DocumentReview
-          unit={reviewUnit}
-          position={reviewIndex + 1}
-          total={changes.length}
-          remaining={remaining}
-          sources={value.review_sources}
-          findings={[...(findingsByUnit.get(reviewUnit.id) ?? [])]
-            .sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity])}
-          readOnly={readOnly}
-          onNavigate={navigateReview}
-          onClose={closeReview}
-          onEdit={() => editInDocument(reviewUnit.id)}
-          onAccept={() => finishChange('accept')}
-          onRestore={() => finishChange('restore')}
-          onApply={text => {
-            commitDocument(updateUnitText(value, reviewUnit.id, text))
-            editInDocument(reviewUnit.id)
-          }}
-        />
-      )}
+      {!isViewMode ? (
+        <div className="doc-editor-edit-bar" role="toolbar" aria-label="Edit controls">
+          <div className="doc-editor-toolbar-group">
+            <button
+              type="button"
+              className="doc-editor-btn"
+              onClick={handleUndo}
+              disabled={history.past.length === 0}
+              aria-label="Undo last edit"
+              aria-keyshortcuts="Control+Z Meta+Z"
+              title="Undo (Ctrl+Z)"
+            >
+              <span aria-hidden="true">↶</span>
+              <span>Undo</span>
+            </button>
+            <button
+              type="button"
+              className="doc-editor-btn"
+              onClick={handleRedo}
+              disabled={history.future.length === 0}
+              aria-label="Redo edit"
+              aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z"
+              title="Redo (Ctrl+Shift+Z)"
+            >
+              <span aria-hidden="true">↷</span>
+              <span>Redo</span>
+            </button>
 
-      {documentFindings.length > 0 ? (
+            {!hasAiImprove && selectedUnitIds.length > 0 ? (
+              <button
+                type="button"
+                className="doc-editor-btn"
+                onClick={() => handleToggleHiddenSelected(selectedUnitIds, !allSelectedHidden)}
+              >
+                {allSelectedHidden ? 'Restore' : 'Hide'}
+              </button>
+            ) : null}
+
+            {hiddenCount > 0 ? (
+              <button
+                type="button"
+                className={`doc-editor-btn${showHidden ? ' doc-editor-btn--active' : ''}`}
+                aria-pressed={showHidden}
+                aria-label={
+                  showHidden
+                    ? `Hide ${hiddenCount} hidden units`
+                    : `Show ${hiddenCount} hidden units to restore`
+                }
+                onClick={() => setShowHidden((prev) => !prev)}
+              >
+                {showHidden ? `Hidden (${hiddenCount}) ✓` : `Hidden (${hiddenCount})`}
+              </button>
+            ) : null}
+
+            {toolbarExtra}
+          </div>
+
+          <div className="doc-editor-toolbar-group">
+            <span
+              className={`doc-editor-pill${metrics.overflows ? ' doc-editor-pill--warning' : ''}`}
+              role="status"
+              aria-live="polite"
+              data-page-count={metrics.pageCount}
+              data-page-overflow={metrics.overflows ? 'true' : 'false'}
+            >
+              {overflowLabel}
+            </span>
+
+            {savingBadge ? (
+              <span
+                className={`doc-editor-save-state${savingBadge.isError ? ' doc-editor-save-state--error' : ''}`}
+                role="status"
+                aria-live="polite"
+              >
+                {savingBadge.text}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {!isViewMode && documentFindings.length > 0 ? (
         <details
           className="doc-editor-doc-findings"
           role="region"
@@ -1528,9 +1468,9 @@ export function DocumentEditor<T extends ApplicationDocument = ApplicationDocume
             photoUrl={photoUrl}
             renderUnit={renderEditableUnit}
             showHidden={showHidden}
-            selectedUnitIds={selectedUnitSet}
-            onToggleSection={readOnly ? undefined : handleToggleSection}
-            onToggleEntry={readOnly ? undefined : handleToggleEntry}
+            selectedUnitIds={isViewMode ? new Set<string>() : selectedUnitSet}
+            onToggleSection={isViewMode ? undefined : handleToggleSection}
+            onToggleEntry={isViewMode ? undefined : handleToggleEntry}
             className="doc-editor-sheet"
             pageRef={pageRef}
             contentRef={contentRef}

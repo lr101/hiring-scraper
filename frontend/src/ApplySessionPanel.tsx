@@ -1,5 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApplicationHttpError, applicationRequest, jsonRequest, pollDocumentPdf } from './applicationDocuments'
+import {
+  copyTextToClipboard,
+  handoffDocumentTitle,
+  hasCaptchaBlocker,
+  isLongAnswer,
+  remainingProfileFields,
+  safeExternalUrl,
+  type HandoffField,
+} from './applyHandoff'
 import { SkeletonBlock } from './Skeleton'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -50,6 +59,8 @@ type Session = {
   file_request?: string | null
   filenames?: Record<string, string>
   document_labels?: Record<string, string>
+  filled_fields?: HandoffField[]
+  profile_fields?: HandoffField[]
   smtp_configured?: boolean
   allow_email_send?: boolean
   email_defaults?: { subject: string; body: string }
@@ -67,6 +78,7 @@ type CurrentSessionResponse = {
   documents?: string[]
   filenames?: Record<string, string>
   document_labels?: Record<string, string>
+  profile_fields?: HandoffField[]
 }
 
 const STATE_LABEL: Record<Session['state'], string> = {
@@ -149,15 +161,23 @@ export default function ApplySessionPanel({
   const [emailError, setEmailError] = useState('')
   const [copiedField, setCopiedField] = useState<'' | 'to' | 'subject' | 'body'>('')
   const [directEmailSend, setDirectEmailSend] = useState<EmailSend | null>(null)
+  const [handoffOpen, setHandoffOpen] = useState(false)
+  const [handoffCopiedKey, setHandoffCopiedKey] = useState('')
+  const [handoffUsedKeys, setHandoffUsedKeys] = useState<Record<string, boolean>>({})
+  const [downloadedDocs, setDownloadedDocs] = useState<Record<string, boolean>>({})
+  const [handoffError, setHandoffError] = useState('')
+  const [savedFilledFields, setSavedFilledFields] = useState<HandoffField[]>([])
   const [initialDocs, setInitialDocs] = useState<{
     documents: string[]
     filenames: Record<string, string>
     labels: Record<string, string>
     defaults: { subject: string; body: string }
     suggestion: EmailDraft | null
-  }>({ documents: [], filenames: {}, labels: {}, defaults: { subject: '', body: '' }, suggestion: null })
+    profileFields: HandoffField[]
+  }>({ documents: [], filenames: {}, labels: {}, defaults: { subject: '', body: '' }, suggestion: null, profileFields: [] })
   const emailDirty = useRef(false)
   const appliedDraftKey = useRef('')
+  const autoOpenedCaptcha = useRef(false)
   const picker = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     setFileError('')
@@ -187,6 +207,13 @@ export default function ApplySessionPanel({
     if (typeof next.smtp_configured === 'boolean') setSmtpConfigured(next.smtp_configured)
     if (typeof next.allow_email_send === 'boolean') setAllowEmailSend(next.allow_email_send)
     if (next.email_draft) applyEmailDraft(next.email_draft)
+    if (next.filled_fields && next.filled_fields.length > 0) {
+      setSavedFilledFields(next.filled_fields)
+    }
+    if (!autoOpenedCaptcha.current && hasCaptchaBlocker([...(next.needs_user ?? []), next.summary, next.message])) {
+      autoOpenedCaptcha.current = true
+      setHandoffOpen(true)
+    }
     const fresh = next.log.filter(entry => entry.seq > lastSeq.current)
     if (fresh.length) {
       lastSeq.current = fresh[fresh.length - 1].seq
@@ -196,6 +223,13 @@ export default function ApplySessionPanel({
 
   useEffect(() => {
     const controller = new AbortController()
+    autoOpenedCaptcha.current = false
+    setHandoffOpen(false)
+    setHandoffCopiedKey('')
+    setHandoffUsedKeys({})
+    setDownloadedDocs({})
+    setHandoffError('')
+    setSavedFilledFields([])
     void applicationRequest<CurrentSessionResponse>(
       `${API}/api/v1/profiles/${profileId}/apply-session?job_id=${jobId}`, { signal: controller.signal },
     ).then(result => {
@@ -207,6 +241,7 @@ export default function ApplySessionPanel({
         labels: result.document_labels ?? {},
         defaults: result.email_defaults ?? { subject: '', body: '' },
         suggestion: result.email_suggestion ?? null,
+        profileFields: result.profile_fields ?? [],
       })
       if (result.session) {
         lastSeq.current = 0
@@ -298,6 +333,9 @@ export default function ApplySessionPanel({
       setBusy('Opening the application page…')
       lastSeq.current = 0
       setLog([])
+      setSavedFilledFields([])
+      setHandoffUsedKeys({})
+      autoOpenedCaptcha.current = false
       emailDirty.current = false
       appliedDraftKey.current = ''
       receive(await applicationRequest<Session>(`${API}/api/v1/profiles/${profileId}/apply-session`,
@@ -419,6 +457,23 @@ export default function ApplySessionPanel({
   const availableDocuments = session && !ended ? session.documents : initialDocs.documents
   const availableFilenames = (session && !ended ? session.filenames : initialDocs.filenames) ?? {}
   const availableLabels = (session && !ended ? session.document_labels : initialDocs.labels) ?? {}
+  const effectiveFilledFields = (session && !ended && session.filled_fields ? session.filled_fields : savedFilledFields) ?? []
+  const effectiveProfileFields = (session && !ended && session.profile_fields?.length ? session.profile_fields : initialDocs.profileFields) ?? []
+  const extraProfileFields = remainingProfileFields(effectiveProfileFields, effectiveFilledFields)
+  const handoffUrl = safeExternalUrl(session && !ended ? session.page_url : null) ?? safeExternalUrl(postingUrl)
+  const captchaDetected = Boolean(
+    session && !ended && hasCaptchaBlocker([...(session.needs_user ?? []), session.summary, session.message]),
+  )
+  const canShowHandoff = Boolean(
+    !emailLocked && !companyLimit?.blocked && (handoffUrl || availableDocuments.length > 0 || effectiveFilledFields.length > 0 || effectiveProfileFields.length > 0),
+  )
+  const handoffSummaryParts: string[] = []
+  if (effectiveFilledFields.length > 0) {
+    handoffSummaryParts.push(`${effectiveFilledFields.length} ${effectiveFilledFields.length === 1 ? 'answer' : 'answers'}`)
+  }
+  if (availableDocuments.length > 0) {
+    handoffSummaryParts.push(`${availableDocuments.length} ${availableDocuments.length === 1 ? 'PDF' : 'PDFs'}`)
+  }
   const showEmailCard = view === 'email'
     || (view === 'all' && Boolean(emailComposerOpen || (session && !ended && (session.email_draft || session.email_send)) || directEmailSend))
   const showFormSection = view === 'all' || view === 'form'
@@ -443,6 +498,137 @@ export default function ApplySessionPanel({
     const timer = window.setTimeout(() => setCopiedField(''), 1600)
     return () => window.clearTimeout(timer)
   }, [copiedField])
+
+  useEffect(() => {
+    if (!handoffCopiedKey) return
+    const timer = window.setTimeout(() => setHandoffCopiedKey(''), 1800)
+    return () => window.clearTimeout(timer)
+  }, [handoffCopiedKey])
+
+  async function copyHandoffItem(key: string, value: string) {
+    setHandoffError('')
+    const ok = await copyTextToClipboard(value)
+    if (!ok) {
+      setHandoffError('Your browser blocked clipboard access.')
+      return
+    }
+    setHandoffCopiedKey(key)
+    setHandoffUsedKeys(current => ({ ...current, [key]: true }))
+  }
+
+  function handoffDownloadUrl(key: string) {
+    if (session && !ended) {
+      return `${sessionUrl}/documents/${encodeURIComponent(key)}`
+    }
+    return `${API}/api/v1/profiles/${profileId}/apply-documents/${encodeURIComponent(key)}?job_id=${jobId}`
+  }
+
+  function renderHandoffField(item: HandoffField) {
+    const copiedNow = handoffCopiedKey === item.key
+    const usedBefore = Boolean(handoffUsedKeys[item.key])
+    const longText = isLongAnswer(item.value)
+    return <button
+      key={item.key}
+      type="button"
+      className={`apply-handoff-field${longText ? ' is-long' : ''}${copiedNow ? ' is-copied' : ''}${usedBefore ? ' is-used' : ''}`}
+      onClick={() => void copyHandoffItem(item.key, item.value)}
+    >
+      <span className="apply-handoff-field-body">
+        <span className="apply-handoff-field-label">{item.label}</span>
+        <span className="apply-handoff-field-value">{item.value}</span>
+      </span>
+      <span className="apply-handoff-field-action" aria-live="polite">
+        {copiedNow ? 'Copied ✓' : usedBefore ? '✓ Copy' : 'Copy'}
+      </span>
+    </button>
+  }
+
+  const handoffSheet = canShowHandoff && handoffOpen ? <section
+    className={`apply-handoff${captchaDetected ? ' is-highlighted' : ''}`}
+    aria-labelledby="apply-handoff-heading"
+  >
+    <div className="apply-handoff-head">
+      <div>
+        <h3 id="apply-handoff-heading">
+          {captchaDetected ? 'Verification check — finish in your browser' : 'Finish in your browser'}
+        </h3>
+        <p className="apply-handoff-sub">
+          {captchaDetected
+            ? 'This site’s verification check works best in your own browser. Open the form, download your PDFs, and tap any answer to copy.'
+            : 'Open the employer’s form in a normal tab. Tap any answer to copy, or download your PDFs for upload.'}
+        </p>
+      </div>
+      <button type="button" className="text-button" onClick={() => setHandoffOpen(false)}>Hide</button>
+    </div>
+
+    {handoffUrl && <div className="apply-handoff-open-row">
+      <a className="primary-button apply-handoff-open" href={handoffUrl} target="_blank" rel="noopener noreferrer">
+        Open application form ↗
+      </a>
+      <button
+        type="button"
+        className={`apply-ghost-btn${handoffCopiedKey === '__url__' ? ' is-copied' : ''}`}
+        onClick={() => void copyHandoffItem('__url__', handoffUrl)}
+      >
+        {handoffCopiedKey === '__url__' ? 'Link copied ✓' : 'Copy link'}
+      </button>
+    </div>}
+
+    {availableDocuments.length > 0 && <div className="apply-handoff-section">
+      <div className="apply-handoff-section-head">
+        <span>PDFs to upload</span>
+        <span className="apply-handoff-hint">Saves to Downloads</span>
+      </div>
+      <div className="apply-handoff-docs">
+        {availableDocuments.map(key => {
+          const filename = availableFilenames[key] ?? `${key}.pdf`
+          const title = handoffDocumentTitle(key, availableLabels)
+          const saved = Boolean(downloadedDocs[key])
+          return <a
+            key={key}
+            className={`apply-handoff-doc${saved ? ' is-saved' : ''}`}
+            href={handoffDownloadUrl(key)}
+            download={filename}
+            onClick={() => setDownloadedDocs(current => ({ ...current, [key]: true }))}
+          >
+            <span className="apply-handoff-doc-icon" aria-hidden="true">{saved ? '✓' : '↓'}</span>
+            <span className="apply-handoff-doc-meta">
+              <strong>{title}</strong>
+              <span>{filename}</span>
+            </span>
+            <span className="apply-handoff-doc-tag">{saved ? 'Saved' : 'PDF'}</span>
+          </a>
+        })}
+      </div>
+    </div>}
+
+    {effectiveFilledFields.length > 0 && <div className="apply-handoff-section">
+      <div className="apply-handoff-section-head">
+        <span>Answers filled by AI ({effectiveFilledFields.length})</span>
+        <span className="apply-handoff-hint">Tap to copy</span>
+      </div>
+      <div className="apply-handoff-list">
+        {effectiveFilledFields.map(renderHandoffField)}
+      </div>
+    </div>}
+
+    {extraProfileFields.length > 0 && (effectiveFilledFields.length > 0 ? <details className="apply-handoff-more">
+      <summary>Profile &amp; cover letter ({extraProfileFields.length})</summary>
+      <div className="apply-handoff-list">
+        {extraProfileFields.map(renderHandoffField)}
+      </div>
+    </details> : <div className="apply-handoff-section">
+      <div className="apply-handoff-section-head">
+        <span>Your details &amp; cover letter</span>
+        <span className="apply-handoff-hint">Tap to copy</span>
+      </div>
+      <div className="apply-handoff-list">
+        {extraProfileFields.map(renderHandoffField)}
+      </div>
+    </div>)}
+
+    {handoffError && <p className="preparation-error" role="alert">{handoffError}</p>}
+  </section> : null
 
   async function copyEmailField(field: 'to' | 'subject' | 'body', value: string) {
     if (!value.trim()) return
@@ -478,7 +664,9 @@ export default function ApplySessionPanel({
             {busy || (ended ? 'Start new AI session' : 'Fill application with AI')}
           </button> : <p className="apply-panel-sub">This posting has no web form URL. Use the Email tab to send your application.</p>}
           <div className="apply-secondary-actions">
-            {postingUrl && <a className="apply-ghost-btn" href={postingUrl} target="_blank" rel="noopener noreferrer">Open form manually ↗</a>}
+            {canShowHandoff && <button type="button" className="apply-ghost-btn" aria-expanded={handoffOpen} onClick={() => setHandoffOpen(current => !current)}>
+              {handoffOpen ? 'Hide browser handoff' : 'Fill in your browser'}
+            </button>}
             {!emailLocked && (onSwitchView ? <button type="button" className="apply-ghost-btn" disabled={closed || Boolean(companyLimit?.blocked)} onClick={() => onSwitchView('email')}>
               {initialDocs.suggestion?.to ? `Email (${initialDocs.suggestion.to})` : 'Send by email'}
             </button> : !showEmailCard && <button type="button" className="apply-ghost-btn" disabled={closed || Boolean(companyLimit?.blocked)} onClick={openEmailComposer}>
@@ -488,6 +676,7 @@ export default function ApplySessionPanel({
           </div>
           {ended && session?.message && <p className="apply-panel-sub">{session.message}</p>}
         </div>
+        {handoffSheet}
         {hasPostingUrl && smtpConfigured && !companyLimit?.blocked && !emailLocked && <label className="apply-email-optin">
           <input type="checkbox" checked={allowEmailSend} disabled={closed || Boolean(busy)} onChange={event => setAllowEmailSend(event.target.checked)} />
           <span>Allow AI to send by email if no form is available</span>
@@ -528,6 +717,9 @@ export default function ApplySessionPanel({
           <div className="apply-session-address">
             <span title={session.page_url}>{session.page_title || session.page_url}</span>
             {wsState === 'reconnecting' && <span className="finish-help" role="status">Reconnecting…</span>}
+            {handoffUrl && <a className="apply-address-link" href={handoffUrl} target="_blank" rel="noopener noreferrer">
+              Open ↗
+            </a>}
             <button type="button" aria-pressed={actualSize} onClick={() => setActualSize(current => !current)}>
               {actualSize ? 'Fit' : '1:1'}
             </button>
@@ -574,6 +766,16 @@ export default function ApplySessionPanel({
           {session.email_draft && onSwitchView && emailSend?.status !== 'sent' && <button type="button" className="primary-button" onClick={() => onSwitchView('email')}>Review & send email →</button>}
           {emailSend?.status !== 'sent' && !session.email_draft && <p className="finish-help">Check the fields above, then press the employer’s submit button yourself.</p>}
         </div>}
+
+        {canShowHandoff && (handoffOpen ? handoffSheet : <div className="apply-handoff-bar">
+          <div className="apply-handoff-bar-text">
+            <strong>Finish in your browser</strong>
+            <span>{handoffSummaryParts.length ? `${handoffSummaryParts.join(' · ')} ready to copy & upload` : 'Open form, copy details & download PDFs'}</span>
+          </div>
+          <button type="button" className="apply-ghost-btn" aria-expanded={false} onClick={() => setHandoffOpen(true)}>
+            Open handoff
+          </button>
+        </div>)}
 
         <div className="apply-session-controls">
           {!session.agent_running && session.state !== 'starting' && <>
