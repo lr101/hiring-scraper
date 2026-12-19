@@ -125,6 +125,28 @@ class ProductionPreparationTests(unittest.TestCase):
         expect(self.page.get_by_role('searchbox', name='Search your Journey')).to_have_value('research LABS')
         expect(role).to_be_visible()
 
+    def test_finish_after_browser_handoff_marks_applied_without_pdfs(self):
+        self.upload_base()
+        self.page.goto(self.origin + '/jobs/1574/apply?profile_id=1&tab=apply')
+        self.page.get_by_role('button', name='Fill in your browser').click()
+        expect(self.page.get_by_role('link', name='Open application form')).to_be_visible()
+        finish = self.page.get_by_role('button', name='Finish', exact=True)
+        expect(finish).to_be_visible()
+        job_url = self.origin + '/api/v1/jobs/1574?profile_id=1&include_analysis=false'
+        self.assertEqual(self.context.request.get(job_url).json()['application']['status'], 'open')
+
+        self.page.route('**/profiles/1/applications/1574', lambda route: route.fulfill(
+            status=503, json={'detail': 'Could not save. Try again.'}), times=1)
+        finish.click()
+        expect(self.page.get_by_text('Could not save. Try again.', exact=True)).to_be_visible()
+        finish.click()
+        workflow = self.page.get_by_role('navigation', name='Application workflow')
+        expect(workflow.get_by_role('status')).to_have_text('Applied')
+        self.assertEqual(self.context.request.get(job_url).json()['application']['status'], 'waiting_for_reply')
+        self.page.reload()
+        expect(workflow.get_by_role('status')).to_have_text('Applied')
+        expect(finish).to_have_count(0)
+
     def test_preparation_downloads_a_verified_pdf(self):
         from pypdf import PdfReader
         from tests.test_application_documents_v2_unit import letter

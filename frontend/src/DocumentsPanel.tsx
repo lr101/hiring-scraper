@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { invalidateCache } from './apiCache'
 import { saveStage } from './StageSelect'
-import type { Application, ApplicationStatus } from './applications'
+import { NOT_YET_APPLIED, type Application, type ApplicationStatus } from './applications'
 import { pollDocumentPdf, taskErrorMessage } from './applicationDocuments'
 import type { Task } from './applicationDocuments'
 import { buildJobApplyHref } from './autoApply/workspaceModel'
@@ -37,8 +37,6 @@ async function readTask(response: Response): Promise<Task | null> {
  * Document status for one application, with the action to (re)generate in place.
  * Generation runs on the server; this polls its task so progress shows live without leaving the page.
  */
-const NOT_YET_APPLIED: ReadonlySet<ApplicationStatus> = new Set(['new', 'open', 'in_gots_hand'])
-
 export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, status, onApplied, compact = false, leadingActions }: {
   profileId: number
   jobId: number

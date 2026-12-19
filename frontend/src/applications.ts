@@ -12,6 +12,7 @@ export const applicationStatuses = [
 ] as const
 
 export type ApplicationStatus = typeof applicationStatuses[number]['value']
+export const NOT_YET_APPLIED: ReadonlySet<ApplicationStatus> = new Set(['new', 'open', 'in_gots_hand'])
 export type SwipeDirection = 'left' | 'right'
 export type ApplicationSwipeAction = { kind: 'stage' | 'undo'; status: ApplicationStatus }
 export const nextApplicationStages: Record<ApplicationStatus, ApplicationStatus[]> = {

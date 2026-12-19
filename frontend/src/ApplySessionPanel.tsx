@@ -557,6 +557,7 @@ export default function ApplySessionPanel({
             ? 'This site’s verification check works best in your own browser. Open the form, download your PDFs, and tap any answer to copy.'
             : 'Open the employer’s form in a normal tab. Tap any answer to copy, or download your PDFs for upload.'}
         </p>
+        <p className="apply-handoff-sub">After you submit the form, select Finish here to mark it as applied in Journey.</p>
       </div>
       <button type="button" className="text-button" onClick={() => setHandoffOpen(false)}>Hide</button>
     </div>
