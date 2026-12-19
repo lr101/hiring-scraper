@@ -587,6 +587,27 @@ _RECRUITING_EMAIL_LOCAL_RE = re.compile(
     r'^(?:bewerb\w*|karriere|careers?|jobs?|recruit\w*|talent\w*|hr|human\.?resources|personal\w*|people|hiring|application\w*)$',
     re.I,
 )
+_GENERIC_NON_RECRUITING_LOCAL_RE = re.compile(
+    r'^(?:info|office|mail|hello|hallo|service|support|sales|vertrieb|presse|press|marketing|'
+    r'kommunikation|media|pr|empfang|zentrale|buchhaltung|accounting|billing|finance|rechnungen|'
+    r'shop|orders?|bestellung\w*|feedback|it|admin|security|compliance|kontakt|contact)$',
+    re.I,
+)
+_CONTACT_EMAIL_CLAUSE_RE = re.compile(
+    r'\b(?:ansprechpartner(?:in)?|ansprechperson|kontakt(?:person)?|recruiting|recruiter(?:in)?|'
+    r'personal(?:referent(?:in)?|abteilung|wesen)?|talent\s+acquisition|hiring|bewerb\w*|karriere|'
+    r'fragen|r(?:ü|ue)ckfragen|questions?|contact(?:\s+person)?|apply)\b',
+    re.I,
+)
+_OBFUSCATED_AT_RE = re.compile(
+    r'(?<=[A-Z0-9._%+-])\s*[\(\[]\s*(?:at|ät|aet)\s*[\)\]]\s*(?=[A-Z0-9-])',
+    re.I,
+)
+_OBFUSCATED_DOT_RE = re.compile(
+    r'(?<=[A-Z0-9-])\s*[\(\[]\s*(?:dot|punkt)\s*[\)\]]\s*(?=[A-Z0-9-])',
+    re.I,
+)
+_MAILTO_LINK_RE = re.compile(r'mailto:([^\s"\'<>?#]+)', re.I)
 _EMAIL_FORBIDDEN_RE = re.compile(
     r'\b(?:keine\s+(?:bewerbung(?:en|sunterlagen)?|unterlagen|e-?mail-?bewerbung(?:en)?)\s*(?:per|via|über|ueber)?\s*e-?mail'
     r'|bewerbung(?:en|sunterlagen)?\s+per\s+e-?mail[^.;!\n]{0,60}\b(?:nicht|ausgeschlossen|unzulässig|abgelehnt)'
@@ -597,10 +618,28 @@ _EMAIL_FORBIDDEN_RE = re.compile(
 )
 
 
+def _normalize_text_for_fallback_emails(raw: str) -> str:
+    from html import unescape
+    from urllib.parse import unquote
+
+    text = unescape(str(raw or ''))
+    mailto_hits = [unquote(m.group(1)).strip() for m in _MAILTO_LINK_RE.finditer(text)]
+    text = re.sub(r'<[^>]*>', ' ', text)
+    text = _OBFUSCATED_AT_RE.sub('@', text)
+    text = _OBFUSCATED_DOT_RE.sub('.', text)
+    if mailto_hits:
+        missing = [addr for addr in mailto_hits if addr and addr.casefold() not in text.casefold()]
+        if missing:
+            text = text + '\n' + ' '.join(missing)
+    return text
+
+
 def _extract_fallback_email_candidates(texts: list[str], own: frozenset[str]) -> str | None:
     accepted: dict[str, str] = {}
+    intent_hits: set[str] = set()
+    contact_hits: set[str] = set()
     for raw in texts:
-        text = str(raw or '')
+        text = _normalize_text_for_fallback_emails(raw)
         if not text:
             continue
         for match in _EMAIL_RE.finditer(text):
@@ -611,16 +650,34 @@ def _extract_fallback_email_candidates(texts: list[str], own: frozenset[str]) ->
             if not candidate or candidate.casefold() in own:
                 continue
             clause = _clause(text, start, end)
-            if _NEGATION_RE.search(_EMAIL_RE.sub('ADDRESS', clause)):
+            masked_clause = _EMAIL_RE.sub('ADDRESS', clause)
+            if _NEGATION_RE.search(masked_clause):
                 continue
-            accepted.setdefault(candidate.casefold(), candidate)
+            key = candidate.casefold()
+            accepted.setdefault(key, candidate)
+            if _INTENT_RE.search(masked_clause):
+                intent_hits.add(key)
+            if _CONTACT_EMAIL_CLAUSE_RE.search(masked_clause):
+                contact_hits.add(key)
     values = list(accepted.values())
     if len(values) == 1:
         return values[0]
     if len(values) > 1:
+        explicit = [addr for key, addr in accepted.items() if key in intent_hits]
+        if len(explicit) == 1:
+            return explicit[0]
         recruiting = [addr for addr in values if _RECRUITING_EMAIL_LOCAL_RE.match(addr.split('@', 1)[0])]
         if len(recruiting) == 1:
             return recruiting[0]
+        non_generic = [addr for addr in values if not _GENERIC_NON_RECRUITING_LOCAL_RE.match(addr.split('@', 1)[0])]
+        contact_non_generic = [addr for addr in non_generic if addr.casefold() in contact_hits]
+        if len(contact_non_generic) == 1:
+            return contact_non_generic[0]
+        if len(non_generic) == 1:
+            return non_generic[0]
+        contact_only = [addr for key, addr in accepted.items() if key in contact_hits]
+        if len(contact_only) == 1:
+            return contact_only[0]
     return None
 
 
@@ -2237,7 +2294,11 @@ def drop_unrequested_terms(body: str, posting: str) -> str:
 
 def compose_application_email_content(*, job_title: str, language: str, letter_body: dict | None,
                                       applicant_name: str,
-                                      job_description: str = '') -> tuple[str, str]:
+                                      job_description: str = '',
+                                      company_name: str = '',
+                                      raw_metadata: dict[str, Any] | None = None) -> tuple[str, str]:
+    from hiring_scraper.app import contact_discovery
+
     title = _header(job_title)
     clean_name = _header(applicant_name, 120)
     german = language == 'de'
@@ -2259,6 +2320,13 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
         200,
     )
     salutation = str((body.get('salutation') or {}).get('text') or '').strip() if isinstance(body.get('salutation'), dict) else ''
+    if not salutation:
+        salutation = contact_discovery.discover_salutation(
+            job_description,
+            company=company_name,
+            raw_metadata=raw_metadata,
+            language='de' if german else 'en',
+        )
     email_text = drop_unrequested_terms(str(body.get('email_body') or ''), job_description)
     prose_title = editorial.clean_job_title_for_prose(title) or title
     if german:

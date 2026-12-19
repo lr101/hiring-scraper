@@ -729,6 +729,11 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
         view={activeTab === 'email' ? 'email' : 'form'}
         onSwitchView={next => selectTab(next === 'email' ? 'email' : 'apply')}
         onStatusChange={handleStatusChange}
+        documentsKey={[
+          cv.draft ? `cv:${cv.draft.saved.version}:${cv.draft.saved.revision}` : '',
+          letter.draft ? `letter:${letter.draft.saved.version}:${letter.draft.saved.revision}` : '',
+          ...(profile.attachments ?? []).map(att => `att:${att.id}:${att.include_by_default ? 1 : 0}`),
+        ].join('|')}
         pdfUrls={[cv, letter].flatMap((draft, index) => draft.draft ? [
           `${documentsUrl}/${index === 0 ? 'cv' : 'letter'}/pdf${query}&version=${draft.draft.saved.version}&revision=${draft.draft.saved.revision}`,
         ] : [])}

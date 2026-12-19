@@ -44,6 +44,10 @@ class DirectEmailRequest(SessionEmailRequest):
     job_id: int
 
 
+class ContactDiscoveryRequest(BaseModel):
+    job_id: int
+
+
 def _session_factory(session: Session):
     bind = session.get_bind()
     if bind is database.engine:
@@ -95,7 +99,16 @@ def _cv_text(body: dict) -> str:
     return cv_text(document).strip()
 
 
-def _documents(session: Session, profile, job: Job):
+def _infer_doc_language(job: Job, language: str | None = None) -> str:
+    if language in ('de', 'en'):
+        return language
+    return 'de' if any(
+        token in f'{job.title}\n{job.description or ""}'.casefold()
+        for token in ('bewerbung', 'lebenslauf', 'm/w/d', 'stellenanzeige', 'wir suchen')
+    ) else 'en'
+
+
+def _document_inventory(session: Session, profile, job: Job) -> dict:
     from sqlalchemy import select
     from hiring_scraper.app.application_documents_v2 import get_render, latest, render_key
     from hiring_scraper.app.application_pdf import export_verified
@@ -103,32 +116,92 @@ def _documents(session: Session, profile, job: Job):
     from hiring_scraper.app.models import ProfileAttachment
     from hiring_scraper.app.profiles import ATTACHMENT_CATEGORY_NAMES
     profile_id, job_id = profile.id, job.id
-    files, labels, letter, language, letter_body = {}, {}, '', None, None
+    files: dict[str, tuple[str, bytes]] = {}
+    filenames: dict[str, str] = {}
+    labels: dict[str, str] = {}
+    default_keys: list[str] = []
+    optional_keys: list[str] = []
+    pending_keys: list[str] = []
+    letter, language, letter_body = '', None, None
     keys = {'cv': 'cv', 'letter': 'cover_letter'}
     for kind in ('cv', 'letter'):
         row = latest(session, profile_id, job_id, kind)
         if row is None:
             continue
+        key = keys[kind]
         language = language or row.language
+        doc_lang = row.language or language or 'en'
+        expected_name = job_document_filename(kind, doc_lang, profile, job)
+        filenames[key] = expected_name
+        default_keys.append(key)
         if kind == 'letter':
             letter = _letter_text(row.body)
             letter_body = row.body if isinstance(row.body, dict) else None
         render = get_render(session, profile_id, job_id, kind, row.version,
                             render_key(session, profile_id, kind, row.body))
         if render is not None and export_verified(render.checks):
-            doc_lang = row.language or language or 'en'
-            files[keys[kind]] = (job_document_filename(kind, doc_lang, profile, job), bytes(render.pdf))
+            files[key] = (expected_name, bytes(render.pdf))
+        else:
+            pending_keys.append(key)
     attachments = session.scalars(
         select(ProfileAttachment)
-        .where(ProfileAttachment.profile_id == profile_id, ProfileAttachment.include_by_default.is_(True))
+        .where(ProfileAttachment.profile_id == profile_id)
         .order_by(ProfileAttachment.id)
     ).all()
     for att in attachments:
         key = f'attachment_{att.id}'
         cat_en, cat_de = ATTACHMENT_CATEGORY_NAMES.get(att.category, ('Additional document', 'Weitere Unterlagen'))
         files[key] = (att.filename, bytes(att.data))
+        filenames[key] = att.filename
         labels[key] = f'{cat_de} / {cat_en}: {att.label} ({att.filename})'
-    return files, letter, language, labels, letter_body
+        if att.include_by_default:
+            default_keys.append(key)
+        else:
+            optional_keys.append(key)
+    return {
+        'files': files,
+        'filenames': filenames,
+        'labels': labels,
+        'default_keys': default_keys,
+        'optional_keys': optional_keys,
+        'all_keys': default_keys + optional_keys,
+        'pending_keys': pending_keys,
+        'letter': letter,
+        'language': language,
+        'letter_body': letter_body,
+    }
+
+
+def _documents(session: Session, profile, job: Job):
+    inv = _document_inventory(session, profile, job)
+    default_files = {key: inv['files'][key] for key in inv['default_keys'] if key in inv['files']}
+    default_labels = {key: inv['labels'][key] for key in inv['default_keys'] if key in inv['labels']}
+    return default_files, inv['letter'], inv['language'], default_labels, inv['letter_body']
+
+
+def _resolve_email_attachments(inv: dict, requested: list[str] | None) -> tuple[list[str], dict[str, tuple[str, bytes]]]:
+    pending_names = {'cv': 'CV', 'cover_letter': 'Cover letter'}
+    if requested is None or len(requested) == 0:
+        selected_keys = list(inv['default_keys'])
+    else:
+        selected_keys = []
+        valid_keys = set(inv['all_keys'])
+        for item in requested:
+            key = str(item or '').strip()
+            if key not in valid_keys:
+                raise HTTPException(422, f'Document {key!r} is not available for this application.')
+            if key not in selected_keys:
+                selected_keys.append(key)
+    for key in selected_keys:
+        if key in inv['pending_keys']:
+            label = pending_names.get(key, key)
+            raise HTTPException(
+                422,
+                f'{label} PDF is not ready yet. Wait for PDF rendering to finish and try again.',
+            )
+        if key not in inv['files']:
+            raise HTTPException(422, f'Document {key!r} is not available as a verified PDF yet.')
+    return selected_keys, {key: inv['files'][key] for key in selected_keys}
 
 
 def _ordered_document_keys(files: dict[str, tuple[str, bytes]]) -> list[str]:
@@ -139,18 +212,37 @@ def _ordered_document_keys(files: dict[str, tuple[str, bytes]]) -> list[str]:
 
 def _email_defaults(job: Job, language: str | None, letter_body: dict | None, name: str) -> dict[str, str]:
     from hiring_scraper.app import auto_apply
-    doc_lang = language or ('de' if any(
-        token in f'{job.title}\n{job.description or ""}'.casefold()
-        for token in ('bewerbung', 'lebenslauf', 'm/w/d', 'stellenanzeige', 'wir suchen')
-    ) else 'en')
+    doc_lang = _infer_doc_language(job, language)
+    company_name = auto_apply.job_company_name(job) or ''
+    raw_metadata = job.raw_metadata if isinstance(job.raw_metadata, dict) else None
     subject, body = auto_apply.compose_application_email_content(
         job_title=job.title,
         language=doc_lang,
         letter_body=letter_body,
         applicant_name=name,
         job_description=job.description or '',
+        company_name=company_name,
+        raw_metadata=raw_metadata,
     )
     return {'subject': subject, 'body': body}
+
+
+def _contact_person_payload(job: Job, *, language: str | None = None, extra_text: str = '') -> dict[str, str] | None:
+    from hiring_scraper.app import auto_apply, contact_discovery
+    doc_lang = _infer_doc_language(job, language)
+    company_name = auto_apply.job_company_name(job) or ''
+    raw_metadata = job.raw_metadata if isinstance(job.raw_metadata, dict) else None
+    text = job.description or ''
+    if extra_text:
+        text = f'{text}\n\n{extra_text}'.strip() if text else extra_text
+    contact = contact_discovery.extract_contact_person(text, raw_metadata=raw_metadata, language=doc_lang)
+    if contact is None:
+        return None
+    return {
+        'name': ' '.join(filter(None, (contact.title, contact.name))),
+        'salutation': contact_discovery.format_salutation(contact, company=company_name, language=doc_lang),
+        'source': contact.source,
+    }
 
 
 def _tailored_cv_text(session: Session, profile_id: int, job_id: int) -> str:
@@ -197,10 +289,12 @@ def apply_details(profile_id: int, job_id: int, session: Session = Depends(get_s
     details = (profile.preferences or {}).get('application_details') or {}
     name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
     defaults = _email_defaults(job, language, letter_body, name)
-    contacts = auto_apply.application_emails(job)
+    contact_email = auto_apply.fallback_application_email(job, own=auto_apply.own_addresses(session))
+    contact_person = _contact_person_payload(job, language=language)
     return {'subject': defaults['subject'], 'email_body': defaults['body'],
             'letter_text': _letter_text(letter_body) if letter_body else '',
-            'contact_email': contacts[0] if contacts else None}
+            'contact_email': contact_email,
+            'contact_name': contact_person['name'] if contact_person else None}
 
 
 @router.post('/profiles/{profile_id}/apply-session', status_code=201)
@@ -228,16 +322,20 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
         raise HTTPException(422, 'This job has no public application link.')
     details = (profile.preferences or {}).get('application_details') or {}
     name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
-    files, letter, language, document_labels, letter_body = _documents(session, profile, job)
+    inv = _document_inventory(session, profile, job)
+    files = dict(inv['files'])
+    letter, language, document_labels, letter_body = inv['letter'], inv['language'], dict(inv['labels']), inv['letter_body']
     cv_summary = _tailored_cv_text(session, profile_id, job.id)
     context = _context(profile, job, letter, cv_text=cv_summary, language=language)
     email_defaults = _email_defaults(job, language, letter_body, name)
     own = auto_apply.own_addresses(session)
     factory = _session_factory(session)
     session.rollback()
+    created_ref: list[apply_session.ApplySession] = []
 
     def _send_email(to_address: str, subject: str, body: str, attachment_keys: list[str], *, strict: bool = False):
-        selected_files = {key: files[key] for key in attachment_keys if key in files}
+        live_files = created_ref[0].files if created_ref else files
+        selected_files = {key: live_files[key] for key in attachment_keys if key in live_files}
         return auto_apply.send_interactive_application_email(
             profile_id=profile_id,
             job_id=job.id,
@@ -264,6 +362,8 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
             email_sender=_send_email,
             own_emails=own,
         )
+        created._default_keys = list(inv['default_keys'])
+        created_ref.append(created)
     except apply_session.SessionError as error:
         _raise(error)
     return created.snapshot()
@@ -277,67 +377,157 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
     limit = None
     email_defaults = {'subject': '', 'body': ''}
     email_suggestion = None
+    contact_person = None
     documents: list[str] = []
+    optional_documents: list[str] = []
+    pending_documents: list[str] = []
     filenames: dict[str, str] = {}
     document_labels: dict[str, str] = {}
     profile_fields: list[dict[str, str]] = []
-    if existing is None:
-        job = auto_apply._load_job(session, job_id)
-        if job is not None:
+    job = auto_apply._load_job(session, job_id)
+    if job is not None and isinstance(session, Session):
+        profile = require_profile(profile_id, session)
+        details = (profile.preferences or {}).get('application_details') or {}
+        name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
+        inv = _document_inventory(session, profile, job)
+        documents = list(inv['default_keys'])
+        optional_documents = list(inv['optional_keys'])
+        pending_documents = list(inv['pending_keys'])
+        filenames = dict(inv['filenames'])
+        document_labels = dict(inv['labels'])
+        email_defaults = _email_defaults(job, inv['language'], inv['letter_body'], name)
+        contact_person = _contact_person_payload(job, language=inv['language'])
+        profile_fields = apply_session.profile_handoff_fields({
+            'applicant': {'contact': {key: details[key] for key in _CONTACT_FIELDS if details.get(key)}},
+            'cover_letter_text': inv['letter'],
+        })
+        if existing is None:
             limit = auto_apply.company_application_limit(session, profile_id, job)
-            if isinstance(session, Session):
-                profile = require_profile(profile_id, session)
-                details = (profile.preferences or {}).get('application_details') or {}
-                name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
-                files, letter, language, document_labels, letter_body = _documents(session, profile, job)
-                documents = _ordered_document_keys(files)
-                filenames = {key: value[0] for key, value in files.items()}
-                email_defaults = _email_defaults(job, language, letter_body, name)
-                profile_fields = apply_session.profile_handoff_fields({
-                    'applicant': {'contact': {key: details[key] for key in _CONTACT_FIELDS if details.get(key)}},
-                    'cover_letter_text': letter,
-                })
-                suggested_to = auto_apply.fallback_application_email(job, own=auto_apply.own_addresses(session))
-                if suggested_to:
-                    email_suggestion = {
-                        'to': suggested_to,
-                        'subject': email_defaults['subject'],
-                        'body': email_defaults['body'],
-                        'attachments': documents,
-                        'reason': 'Employer application email found in the posting.',
-                        'source': 'detected',
-                    }
-    else:
+            suggested_to = auto_apply.fallback_application_email(job, own=auto_apply.own_addresses(session))
+            if suggested_to:
+                reason = (
+                    f'Found contact {contact_person["name"]} ({suggested_to}) in the posting.'
+                    if contact_person
+                    else 'Employer application email found in the posting.'
+                )
+                email_suggestion = {
+                    'to': suggested_to,
+                    'subject': email_defaults['subject'],
+                    'body': email_defaults['body'],
+                    'attachments': documents,
+                    'reason': reason,
+                    'source': 'detected',
+                }
+        else:
+            existing.refresh_documents(inv['files'], inv['labels'], default_keys=inv['default_keys'])
+            existing.email_defaults = dict(email_defaults)
+    elif existing is None and job is not None:
+        limit = auto_apply.company_application_limit(session, profile_id, job)
+    if existing is not None:
         snap = existing.snapshot()
+        if not documents:
+            documents = snap['documents']
+            filenames = snap['filenames']
+            document_labels = snap['document_labels']
         email_defaults = snap['email_defaults']
-        documents = snap['documents']
-        filenames = snap['filenames']
-        document_labels = snap['document_labels']
-        profile_fields = snap.get('profile_fields') or []
+        profile_fields = snap.get('profile_fields') or profile_fields
     return {
         'session': existing.snapshot() if existing else None,
         'company_limit': limit,
         'smtp_configured': smtp_configured,
         'email_defaults': email_defaults,
         'email_suggestion': email_suggestion,
+        'contact_person': contact_person,
         'documents': documents,
+        'optional_documents': optional_documents,
+        'pending_documents': pending_documents,
         'filenames': filenames,
         'document_labels': document_labels,
         'profile_fields': profile_fields,
     }
 
 
+@router.post('/profiles/{profile_id}/apply-contact')
+def discover_apply_contact(profile_id: int, request: ContactDiscoveryRequest, session: Session = Depends(get_session)):
+    """Discover contact email and contact person from the posting text or live posting page."""
+    from hiring_scraper.app import auto_apply, contact_discovery, posting_fetch
+    from hiring_scraper.app.application_documents_v2 import latest
+
+    require_profile(profile_id, session)
+    job = auto_apply._load_job(session, request.job_id)
+    if job is None:
+        raise HTTPException(404, 'Job not found')
+    letter_row = latest(session, profile_id, job.id, 'letter')
+    language = _infer_doc_language(job, letter_row.language if letter_row is not None else None)
+    company_name = auto_apply.job_company_name(job) or ''
+    raw_metadata = dict(job.raw_metadata) if isinstance(job.raw_metadata, dict) else {}
+    description = job.description or ''
+    title = job.title or ''
+    own = auto_apply.own_addresses(session)
+    email_from_job = auto_apply.fallback_application_email(job, own=own)
+    contact_from_job = contact_discovery.extract_contact_person(description, raw_metadata=raw_metadata, language=language)
+    candidate_urls: list[str] = []
+    for raw_url in (raw_metadata.get('apply_url'), job.url):
+        if isinstance(raw_url, str) and apply_session.public_url(raw_url) and raw_url not in candidate_urls:
+            candidate_urls.append(raw_url)
+    # Release DB connection before any outbound HTTP fetch.
+    session.rollback()
+
+    found_email = email_from_job
+    found_contact = contact_from_job
+    source = 'posting' if (found_email or found_contact) else None
+
+    if (found_email is None or found_contact is None) and candidate_urls:
+        fetched_texts: list[str] = []
+        for url in candidate_urls[:2]:
+            snippet = posting_fetch.fetch_posting_contact_text(url, job_title=title)
+            if not snippet:
+                continue
+            fetched_texts.append(snippet)
+            if found_contact is None:
+                found_contact = contact_discovery.extract_contact_person(snippet, language=language)
+                if found_contact is not None:
+                    source = 'fetched'
+            if found_email is None and not auto_apply._EMAIL_FORBIDDEN_RE.search(description):
+                found_email = auto_apply._extract_fallback_email_candidates(fetched_texts, own)
+                if found_email is not None:
+                    source = 'fetched'
+            if found_email is not None and found_contact is not None:
+                break
+
+    salutation = (
+        contact_discovery.format_salutation(found_contact, company=company_name, language=language)
+        if found_contact is not None
+        else None
+    )
+    return {
+        'contact_email': found_email,
+        'contact_name': ' '.join(filter(None, (found_contact.title, found_contact.name))) if found_contact else None,
+        'salutation': salutation,
+        'source': source,
+    }
+
+
 @router.post('/profiles/{profile_id}/apply-email')
 def send_direct_email(profile_id: int, request: DirectEmailRequest, session: Session = Depends(get_session)):
     from hiring_scraper.app import auto_apply
+    profile = require_profile(profile_id, session)
+    job = auto_apply._load_job(session, request.job_id)
+    if job is None:
+        raise HTTPException(404, 'Job not found')
+    inv = _document_inventory(session, profile, job)
+    selected_keys, selected_files = _resolve_email_attachments(inv, request.attachments)
+
     existing = apply_session.find(profile_id, request.job_id)
     if existing is not None:
+        existing.refresh_documents(inv['files'], inv['labels'], default_keys=inv['default_keys'])
+        session.rollback()
         try:
             outcome = existing.send_prepared_email(
                 to=request.to,
                 subject=request.subject,
                 body=request.body,
-                attachments=request.attachments,
+                attachments=selected_keys,
                 sent_by='user',
                 strict=False,
             )
@@ -345,22 +535,6 @@ def send_direct_email(profile_id: int, request: DirectEmailRequest, session: Ses
             _raise(error)
         return {'email_send': outcome, 'session': existing.snapshot()}
 
-    profile = require_profile(profile_id, session)
-    job = auto_apply._load_job(session, request.job_id)
-    if job is None:
-        raise HTTPException(404, 'Job not found')
-    files, _letter, _language, _labels, _letter_body = _documents(session, profile, job)
-    if request.attachments is None:
-        selected_keys = _ordered_document_keys(files)
-    else:
-        selected_keys = []
-        for item in request.attachments:
-            key = str(item or '').strip()
-            if key not in files:
-                raise HTTPException(422, f'Document {key!r} is not available as a verified PDF yet.')
-            if key not in selected_keys:
-                selected_keys.append(key)
-    selected_files = {key: files[key] for key in selected_keys}
     factory = _session_factory(session)
     session.rollback()
     try:
@@ -384,6 +558,7 @@ def send_direct_email(profile_id: int, request: DirectEmailRequest, session: Ses
             'sent_at': result['sent_at'],
             'sent_by': 'user',
             'attachments': selected_keys,
+            'attachment_filenames': list(result['attachments']),
             'message': result['message'],
             'sent_copy_folder': result['sent_copy_folder'],
         },
@@ -471,14 +646,27 @@ def resume(session_id: str, request: ResumeRequest):
 
 
 @router.post('/apply-sessions/{session_id}/send-email')
-def send_session_email(session_id: str, request: SessionEmailRequest):
+def send_session_email(session_id: str, request: SessionEmailRequest, session: Session = Depends(get_session)):
+    from hiring_scraper.app import auto_apply
     try:
         target = apply_session.get(session_id)
+    except apply_session.SessionError as error:
+        _raise(error)
+    selected_keys = request.attachments
+    if isinstance(session, Session):
+        profile = require_profile(target.profile_id, session)
+        job = auto_apply._load_job(session, target.job_id)
+        if job is not None:
+            inv = _document_inventory(session, profile, job)
+            selected_keys, _ = _resolve_email_attachments(inv, request.attachments)
+            target.refresh_documents(inv['files'], inv['labels'], default_keys=inv['default_keys'])
+            session.rollback()
+    try:
         target.send_prepared_email(
             to=request.to,
             subject=request.subject,
             body=request.body,
-            attachments=request.attachments,
+            attachments=selected_keys,
             sent_by='user',
             strict=False,
         )

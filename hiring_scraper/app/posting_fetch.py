@@ -9,7 +9,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 from hiring_scraper import challenges, pages
 from hiring_scraper.app.company_identity import website_domain
@@ -23,7 +23,22 @@ logger = logging.getLogger(__name__)
 _CACHE_MAX_SIZE = 256
 _CACHE_TTL_SECONDS = 6 * 3600
 _CACHE: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+_CONTACT_CACHE: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
 _CACHE_LOCK = Lock()
+
+_CONTACT_ATTR_RE = re.compile(
+    r'(?:^|[-_\s])(?:contact|kontakt|ansprechpartner|recruiter|recruiting|hiring[-_]?manager|bewerbung[-_]?kontakt)(?:$|[-_\s])',
+    re.I,
+)
+_CONTACT_TEXT_CUE_RE = re.compile(
+    r'\b(?:ansprechpartner(?:in)?|ansprechperson|kontakt(?:person)?|recruiter(?:in)?|'
+    r'recruiting|hiring\s+manager|point\s+of\s+contact|contact\s+person|'
+    r'bewerbung(?:en)?\s+(?:an|per\s+e-?mail)|fragen\s+zur\s+stelle|r(?:ü|ue)ckfragen)\b',
+    re.I,
+)
+_MAILTO_HREF_RE = re.compile(r'mailto:([^\s"\'<>?#]+)', re.I)
+_EMAIL_IN_TEXT_RE = re.compile(r'[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}', re.I)
+_MAX_CONTACT_SUPPLEMENT_CHARS = 1200
 
 MAX_HTML_BYTES = 1_500_000
 MAX_POSTING_CHARS = 10_000
@@ -411,6 +426,116 @@ def _trim_around_posting(text: str, job_title: str) -> str:
     return result
 
 
+_BLOCK_LINE_TAGS = frozenset({
+    'p', 'div', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'dt', 'dd',
+    'section', 'article', 'aside', 'header', 'footer', 'address', 'br',
+})
+
+
+def _element_lines(node: _Element) -> list[str]:
+    parts: list[str] = []
+
+    def walk(cur: _Element) -> None:
+        if cur.hidden:
+            return
+        is_block = cur.tag in _BLOCK_LINE_TAGS
+        if is_block:
+            parts.append('\n')
+        for child in cur.children:
+            if isinstance(child, str):
+                parts.append(child)
+            elif isinstance(child, _Element):
+                walk(child)
+        if is_block:
+            parts.append('\n')
+
+    walk(node)
+    text = ''.join(parts)
+    return [' '.join(line.split()).strip() for line in text.splitlines() if line.strip()]
+
+
+def _extract_contact_supplement(html_text: str) -> str:
+    """Extract contact cards (including <aside>/sidebars) and mailto: addresses before boilerplate stripping."""
+    parser = _TreeParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        return ''
+    root = parser.root
+
+    blocks: list[str] = []
+    seen_blocks: set[str] = set()
+    mailto_emails: list[str] = []
+    seen_emails: set[str] = set()
+
+    for node in _walk_elements(root):
+        if node.tag == 'a':
+            href = (node.attrs.get('href') or '').strip()
+            match = _MAILTO_HREF_RE.match(href)
+            if match:
+                addr = unquote(match.group(1)).strip()
+                if addr and '@' in addr and addr.casefold() not in seen_emails:
+                    seen_emails.add(addr.casefold())
+                    mailto_emails.append(addr)
+        if node.tag in {'aside', 'section', 'div', 'article', 'footer'}:
+            cls = node.attrs.get('class') or ''
+            el_id = node.attrs.get('id') or ''
+            role = (node.attrs.get('role') or '').casefold()
+            is_contact_container = bool(
+                node.tag == 'aside'
+                or role == 'complementary'
+                or _CONTACT_ATTR_RE.search(f'{cls} {el_id}')
+            )
+            if not is_contact_container and node.tag != 'footer':
+                continue
+            raw_text = _visible_text(node, limit=1400)
+            if not raw_text or len(raw_text) < 12 or len(raw_text) > 1200:
+                continue
+            if not (_CONTACT_TEXT_CUE_RE.search(raw_text) or _EMAIL_IN_TEXT_RE.search(raw_text)):
+                continue
+            lines = _element_lines(node)
+            block = '\n'.join(lines) if lines else raw_text
+            key = block.casefold()
+            if key in seen_blocks or any(key in existing for existing in seen_blocks):
+                continue
+            seen_blocks = {existing for existing in seen_blocks if existing not in key}
+            seen_blocks.add(key)
+            blocks.append(block)
+
+    combined = '\n\n'.join(blocks[:4])
+    missing_mailto = [addr for addr in mailto_emails if addr.casefold() not in combined.casefold()]
+    if missing_mailto:
+        extra = 'Kontakt E-Mail: ' + ', '.join(missing_mailto[:4])
+        combined = f'{combined}\n{extra}' if combined else extra
+    return combined[:_MAX_CONTACT_SUPPLEMENT_CHARS].strip()
+
+
+def _append_contact_supplement(base_text: str, html_text: str) -> str:
+    supplement = _extract_contact_supplement(html_text)
+    if not supplement:
+        return base_text
+    base_fold = base_text.casefold()
+    new_lines: list[str] = []
+    for line in supplement.splitlines():
+        clean = line.strip()
+        if not clean:
+            continue
+        if clean.casefold() in base_fold:
+            continue
+        new_lines.append(clean)
+    if not new_lines:
+        return base_text
+    addition = '\n'.join(new_lines)
+    if len(base_text) + len(addition) + 2 <= MAX_POSTING_CHARS:
+        return f'{base_text}\n\n{addition}'
+    room = MAX_POSTING_CHARS - len(addition) - 2
+    if room >= _MIN_ENRICHED_CHARS:
+        trimmed_base = base_text[:room].rsplit('\n', 1)[0].rstrip()
+        return f'{trimmed_base}\n\n{addition}'
+    return base_text
+
+
 def extract_full_posting_text(
     body: bytes,
     page_url: str,
@@ -464,7 +589,101 @@ def extract_full_posting_text(
         valid.append(cand)
     if not valid:
         return ''
-    return max(valid, key=len)
+    best = max(valid, key=len)
+    return _append_contact_supplement(best, html_text)
+
+
+def extract_posting_contact_text(
+    body: bytes,
+    page_url: str,
+    job_title: str = '',
+) -> str:
+    """Extract contact cards, mailto links, and main posting text for contact discovery."""
+    html_text = _decode_html(body)
+    if challenges.is_bot_challenge(html_text):
+        return ''
+    parts: list[str] = []
+    supplement = _extract_contact_supplement(html_text)
+    if supplement:
+        parts.append(supplement)
+    cleaned_html = _strip_boilerplate_html(html_text)
+    cleaned_text = description_text(cleaned_html) or ''
+    if cleaned_text and not _LOGIN_WALL_RE.search(cleaned_text[:800]):
+        focused = _trim_around_posting(cleaned_text, job_title) or cleaned_text[:MAX_POSTING_CHARS]
+        if focused:
+            parts.append(focused)
+    return '\n\n'.join(parts)[:MAX_POSTING_CHARS].strip()
+
+
+def fetch_posting_contact_text(
+    url: str | None,
+    *,
+    job_title: str = '',
+    client_factory: Any = None,
+) -> str | None:
+    """Fetch a public job posting page to discover contact person and email details.
+
+    Must only be called outside DB write transactions. Fails open (returns None) on any error.
+    """
+    fetch_url, _ = _normalize_fetch_url(url)
+    if not fetch_url:
+        return None
+    cache_key = (fetch_url, _clean_text(job_title).casefold())
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _CONTACT_CACHE.get(cache_key)
+        if cached is not None and now - cached[0] < _CACHE_TTL_SECONDS:
+            _CONTACT_CACHE.move_to_end(cache_key)
+            return cached[1] or None
+
+    extracted = ''
+    try:
+        client = (
+            client_factory()
+            if client_factory is not None
+            else Client(
+                Path(tempfile.gettempdir()) / 'radius-posting-fetch',
+                timeout=6,
+                delay=0.2,
+                max_requests=4,
+                persist_captures=False,
+            )
+        )
+        record, body = client.get(fetch_url)
+        content_type = str(record.get('content_type') or '').casefold()
+        if record.get('state') != 'ok' or not body or (content_type and 'html' not in content_type):
+            return None
+        final_url = str(record.get('final_url') or fetch_url)
+        html_text = _decode_html(body)
+        if challenges.is_bot_challenge(html_text):
+            return None
+
+        detail_url = _find_card_detail_url(html_text, final_url, job_title)
+        if detail_url:
+            detail_rec, detail_body = client.get(detail_url)
+            detail_ct = str(detail_rec.get('content_type') or '').casefold()
+            if (
+                detail_rec.get('state') == 'ok'
+                and detail_body
+                and (not detail_ct or 'html' in detail_ct)
+            ):
+                extracted = extract_posting_contact_text(
+                    detail_body,
+                    str(detail_rec.get('final_url') or detail_url),
+                    job_title=job_title,
+                )
+        if not extracted:
+            extracted = extract_posting_contact_text(body, final_url, job_title=job_title)
+    except Exception as exc:
+        logger.debug('Posting contact fetch skipped for %s: %s', fetch_url, exc)
+        return None
+
+    with _CACHE_LOCK:
+        _CONTACT_CACHE[cache_key] = (now, extracted)
+        _CONTACT_CACHE.move_to_end(cache_key)
+        while len(_CONTACT_CACHE) > _CACHE_MAX_SIZE:
+            _CONTACT_CACHE.popitem(last=False)
+    return extracted or None
 
 
 def fetch_full_posting_description(
