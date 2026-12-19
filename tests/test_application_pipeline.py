@@ -1185,6 +1185,171 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(result.telemetry['attempt_failures'], {})
         self.assertEqual(result.letter['paragraphs'][1]['sources'], ['cv:work-1:b1', 'job'])
 
+    def test_letter_contract_attaches_multiline_evidence_to_multi_entry_employer_and_standalone_projects(self):
+        base_raw = deepcopy(self.inp.base_cv)
+        base_raw['sections'][1]['entries'] = [
+            {
+                'id': 'work-3',
+                'kind': 'work',
+                'locked': {
+                    'company': 'Mirai Innovation Research Institute',
+                    'title': 'Head of International Affairs & Executive Assistant to the CEO',
+                    'location': 'Remote',
+                    'start': '2020-11',
+                    'end': '2021-06',
+                },
+                'intro': [],
+                'units': [{
+                    'id': 'u-mirai-intl',
+                    'text': 'Represented the institute in partnership talks with universities and moderated hackathons.',
+                }],
+            },
+            {
+                'id': 'work-4',
+                'kind': 'work',
+                'locked': {
+                    'company': 'Mirai Innovation Research Institute',
+                    'title': 'Researcher',
+                    'location': 'Osaka, Japan',
+                    'start': '2020-03',
+                    'end': '2020-10',
+                },
+                'intro': [],
+                'units': [{
+                    'id': 'u-mirai-osaka',
+                    'text': 'Built a Python and MATLAB pipeline for an EEG and eye-tracking prototype.',
+                }],
+            },
+        ]
+        base_raw['sections'].extend([
+            {
+                'id': 's-studienprojekte',
+                'kind': 'list',
+                'title': 'Studienprojekte',
+                'entries': [],
+                'units': [
+                    {
+                        'id': 'u-proj-1',
+                        'text': 'Entwicklung eines Toasters und einer Heißluftfritteuse (zwei Projekte mit Whirlpool) · Nutzerinterviews, Fokusgruppen und Fusion 360.',
+                    },
+                    {
+                        'id': 'u-proj-2',
+                        'text': 'Prozessverbesserung (Projekt mit John Deere) · Stakeholder zu berufsbedingten Umzügen befragt und RACI-Matrix erstellt.',
+                    },
+                    {
+                        'id': 'u-proj-3',
+                        'text': 'Inklusive Lernmaterialien mit RFID (Sozialdienstprojekt) · Koordination von 15 Studierenden in Fusion 360 und 3D-Druck.',
+                    },
+                    {
+                        'id': 'u-proj-4',
+                        'text': 'CNC-Schneidemaschine (Hochschulprojekt im Team) · Bauteile in SOLIDWORKS modelliert und die Maschine mit aufgebaut.',
+                    },
+                ],
+            },
+            {
+                'id': 's-zertifikate',
+                'kind': 'list',
+                'title': 'Zertifikate',
+                'entries': [],
+                'units': [
+                    {'id': 'u-cert-1', 'text': 'Certified SOLIDWORKS Associate (CSWA)'},
+                ],
+            },
+        ])
+        base = CvDocument.model_validate(base_raw)
+        evidence = pipeline.build_evidence(
+            base,
+            {
+                'application_personalization': {
+                    'career_evidence': '\n'.join([
+                        '### Paid work',
+                        '',
+                        '**Mirai Innovation Research Institute (Mirai México) — Head of International Affairs & Executive Assistant to the CEO, remote (11/2020–06/2021).**',
+                        '- Actions: coached about 15 students on project presentations and wrote bilingual newsletters.',
+                        '',
+                        '**Mirai Innovation Research Institute — Research Intern (EMFUTECH) → Researcher, Osaka, Japan (03/2020–10/2020).**',
+                        '- Actions: wavelet-based EEG signal cleaning combined with eye-tracking data and automated PDF reports.',
+                        '- Did not: build the C# user interface.',
+                        '',
+                        'At Mirai Innovation Research Institute, collaborated with international colleagues.',
+                        '',
+                        '### Academic projects',
+                        '',
+                        '**Toaster and air-fryer development — two projects with Whirlpool (two semesters).** Usability tests, ergonomics evaluation, and 3D-printed prototypes.',
+                        '',
+                        '**Employee relocation process improvement — project with John Deere.** Project charter, WBS, RACI matrix, and Gantt chart.',
+                        '',
+                        '**Inclusive educational resources with RFID — social service project.** Basis of a co-authored Springer HCII 2023 paper.',
+                        '',
+                        '**CNC cutter — team project.** Personally led 3D modeling in SolidWorks, bill of materials, and supplier research.',
+                        '',
+                        'Aufenthaltsstatus: Lebt in Heidelberg mit deutscher Chancenkarte.',
+                        'Unrelated note about community book clubs.',
+                    ]),
+                },
+            },
+        )
+
+        groups, response = pipeline._letter_contract(base, evidence)
+        mirai_group = groups['work-3']
+        self.assertEqual(mirai_group['supplemental'], {})
+        self.assertEqual(set(mirai_group['entries']['work-3']['supplemental']), {'evidence:1'})
+        self.assertEqual(set(mirai_group['entries']['work-4']['supplemental']), {'evidence:2'})
+        # Ambiguous Mirai line (evidence:3) must not attach to either entry or group.
+        self.assertNotIn('evidence:3', mirai_group['entries']['work-3']['supplemental'])
+        self.assertNotIn('evidence:3', mirai_group['entries']['work-4']['supplemental'])
+
+        # All four standalone projects uniquely receive their matching career_evidence block.
+        self.assertEqual(set(groups['cv:s-studienprojekte:u1']['supplemental']), {'evidence:4'})
+        self.assertEqual(set(groups['cv:s-studienprojekte:u2']['supplemental']), {'evidence:5'})
+        self.assertEqual(set(groups['cv:s-studienprojekte:u3']['supplemental']), {'evidence:6'})
+        self.assertEqual(set(groups['cv:s-studienprojekte:u4']['supplemental']), {'evidence:7'})
+        # SOLIDWORKS cert does not accidentally steal CNC project evidence.
+        self.assertEqual(groups['cv:s-zertifikate:u1']['supplemental'], {})
+        # Status line goes to letter evidence, not standalone slots; unrelated line attaches nowhere.
+        letter_ev = pipeline._letter_evidence(base, evidence)
+        self.assertIn('evidence:8', letter_ev)
+        self.assertNotIn('evidence:9', letter_ev)
+        for group in groups.values():
+            self.assertNotIn('evidence:8', group['supplemental'])
+            self.assertNotIn('evidence:9', group['supplemental'])
+
+        # Schema enforces per-entry boundaries on the multi-entry Mirai slot.
+        valid_reply = {
+            'subject': {'text': 'UX Researcher'},
+            'contact_name': '',
+            'motivation': {'text': 'Short motivation.', 'sources': ['job']},
+            'examples': {
+                'work-3': {
+                    'anchor': 'cv:work-4:b1',
+                    'priority': 1,
+                    'duty': 'Run attention studies',
+                    'text': 'In Osaka I cleaned EEG signals with wavelets.',
+                    'sources': ['cv:work-4:b1', 'evidence:2'],
+                },
+                'cv:s-studienprojekte:u1': {
+                    'anchor': 'cv:s-studienprojekte:u1',
+                    'priority': 2,
+                    'duty': 'Run usability tests',
+                    'text': 'In two Whirlpool projects I ran usability tests and built 3D-printed prototypes.',
+                    'sources': ['cv:s-studienprojekte:u1', 'evidence:4'],
+                },
+                'cv:s-studienprojekte:u2': None,
+                'cv:s-studienprojekte:u3': None,
+                'cv:s-studienprojekte:u4': None,
+                'cv:s-zertifikate:u1': None,
+            },
+            'fit': {'text': 'German Chancenkarte.', 'sources': ['evidence:8', 'job']},
+            'closing': {'text': 'Looking forward to talking.'},
+            'email_body': {'paragraphs': ['Opening.', 'Attached is my CV.'], 'sources': ['job']},
+        }
+        response.model_validate(valid_reply)
+
+        cross_entry_reply = deepcopy(valid_reply)
+        cross_entry_reply['examples']['work-3']['sources'] = ['cv:work-4:b1', 'evidence:1']
+        with self.assertRaises(pipeline.ValidationError):
+            response.model_validate(cross_entry_reply)
+
     def test_letter_receives_the_matchers_posting_targets(self):
         self.inp.targets = {'duties': ['Teach CAD'], 'requirements': [
             {'text': 'Engineering qualification', 'need': 'must', 'kind': 'qualification'},

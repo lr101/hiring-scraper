@@ -8,6 +8,58 @@ from typing import Any
 from hiring_scraper.documents.schema import CvDocument, Entry, Unit
 from hiring_scraper.documents.text import unit_full_text
 
+_MD_HEADING_RE = re.compile(r'^\s*#{1,6}\s+\S')
+_MD_RULE_RE = re.compile(r'^\s*(?:[-*_]\s*){3,}$')
+_BULLET_LINE_RE = re.compile(r'^\s*[-•*]\s+')
+_NEGATIVE_EVIDENCE_RE = re.compile(
+    r'^(?:did\s+not|nicht\s+gemacht|nicht\s+verwendet|nicht\s+eingesetzt)\s*:',
+    re.I,
+)
+_MD_BOLD_RE = re.compile(r'\*\*([^*\n]+)\*\*')
+
+
+def _clean_evidence_text(text: str) -> str:
+    return ' '.join(_MD_BOLD_RE.sub(r'\1', text).split()).strip()
+
+
+def _parse_career_evidence_items(raw: str) -> list[str]:
+    items: list[str] = []
+    block_parts: list[str] | None = None
+
+    def flush() -> None:
+        nonlocal block_parts
+        if not block_parts:
+            block_parts = None
+            return
+        joined = block_parts[0]
+        for part in block_parts[1:]:
+            sep = ' ' if joined.endswith(('.', '!', '?', ':')) else '. '
+            joined = f'{joined}{sep}{part}'
+        items.append(joined)
+        block_parts = None
+
+    for raw_line in raw.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or _MD_HEADING_RE.match(raw_line) or _MD_RULE_RE.match(raw_line):
+            flush()
+            continue
+        is_bullet = bool(_BULLET_LINE_RE.match(raw_line))
+        text = _clean_evidence_text(_BULLET_LINE_RE.sub('', raw_line, count=1) if is_bullet else raw_line)
+        if not text:
+            continue
+        if _NEGATIVE_EVIDENCE_RE.match(text):
+            continue
+        if is_bullet:
+            if block_parts is not None:
+                block_parts.append(text)
+            else:
+                items.append(text)
+        else:
+            flush()
+            block_parts = [text]
+    flush()
+    return items
+
 
 def skill_slug(name: str) -> str:
     cleaned = name.strip()
@@ -184,12 +236,8 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
         career_evidence_raw = str(personalization['career_evidence'])
 
     if career_evidence_raw:
-        ev_idx = 0
-        for raw_line in career_evidence_raw.splitlines():
-            line = re.sub(r'^\s*[-•*]\s+', '', raw_line).strip()
-            if line:
-                ev_idx += 1
-                evidence[f'evidence:{ev_idx}'] = line
+        for ev_idx, item in enumerate(_parse_career_evidence_items(career_evidence_raw), 1):
+            evidence[f'evidence:{ev_idx}'] = item
 
     for field_name, ev_key in (('personal_story', 'profile:personal_story'), ('career_goals', 'profile:career_goals')):
         val = ''
