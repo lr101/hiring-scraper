@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { NOT_YET_APPLIED, type ApplicationStatus } from './applications'
+import { stageLabel } from './journeyModel'
+import { saveStage } from './StageSelect'
 import SiteHeader from './SiteHeader'
 import { ApplyPrepSkeleton, SkeletonBlock, SkeletonLine } from './Skeleton'
 import { selectCVLanguage } from './cv-language.js'
@@ -66,13 +69,6 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
   const editHref = profile ? `/profile/${profile.id}/edit?return_to=${encodeURIComponent(returnTo)}#profile-cv` : '/profile/new'
 
   const postingUrl = data?.job ? applicationPostingURL(data.job.url) : ''
-  const autoApplyOrigin = parseAutoApplyOrigin(window.location.search)
-  const startProfileId = data && profile && !autoApplyOrigin.fromAutoApply ? profile.id : undefined
-  useEffect(() => {
-    // Starting an application yourself moves the job to In progress, which takes it out of the auto-apply queue.
-    if (startProfileId === undefined) return
-    void fetch(`${API}/api/v1/profiles/${startProfileId}/applications/${jobId}/start`, { method: 'POST' }).catch(() => undefined)
-  }, [jobId, startProfileId])
   const { href: backHref, label: backLabel, activeNav } = resolveApplyBackTarget({
     jobId,
     search: window.location.search,
@@ -114,11 +110,66 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
           }}><option value="">Choose a profile</option>{data.profiles.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
             : <a className="primary-button" href={`/profile/new?return_to=${encodeURIComponent(returnTo)}`}>Create profile</a>}
         </section> : !profile.cv ? <section className="application-finish-card"><h2>Attach a base CV</h2>
+          <FinishApplication key={`${data.job.id}:${profile.id}`} profileId={profile.id!} jobId={data.job.id} />
           <p>Add your CV to {profile.name} to prepare an application.</p>
           <a className="primary-button" href={editHref}>Attach CV to profile</a>
         </section> : <Preparation key={`${data.job.id}:${profile.id}`} job={data.job} profile={profile} editHref={editHref} />}
       </>}
     </main>
+  </div>
+}
+
+function FinishApplication({ profileId, jobId }: { profileId: number; jobId: number }) {
+  const [stage, setStage] = useState<ApplicationStatus | null>()
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const { fromAutoApply } = parseAutoApplyOrigin(window.location.search)
+  const jobUrl = `${API}/api/v1/jobs/${jobId}?profile_id=${profileId}&include_analysis=false`
+
+  const currentStage = useCallback(async (signal?: AbortSignal) => {
+    const job = await applicationRequest<{ application?: { status: ApplicationStatus } | null }>(jobUrl, { signal })
+    return job.application?.status ?? null
+  }, [jobUrl])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    // Starting manually takes the job out of the auto-apply queue. Previewing it must not.
+    const load = fromAutoApply ? currentStage(signal) : applicationRequest<{ status: ApplicationStatus | null }>(
+      `${API}/api/v1/profiles/${profileId}/applications/${jobId}/start`, { method: 'POST', signal },
+    ).then(result => result.status)
+    void load.then(status => { if (!signal.aborted) setStage(status) })
+      .catch(() => { if (!signal.aborted) setStage(null) })
+    return () => controller.abort()
+  }, [profileId, jobId, fromAutoApply, currentStage])
+
+  async function finish() {
+    setSaving(true)
+    setError('')
+    try {
+      // The stage may have advanced while the applicant was on the employer's site.
+      const latest = await currentStage()
+      if (latest && !NOT_YET_APPLIED.has(latest)) {
+        setStage(latest)
+        return
+      }
+      setStage((await saveStage(profileId, jobId, 'waiting_for_reply')).status)
+    } catch (reason) {
+      setError(message(reason))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (stage === undefined) return null
+  if (stage && !NOT_YET_APPLIED.has(stage)) return <span className="preparation-summary-pill" role="status">{stageLabel(stage)}</span>
+  return <div className="apply-finish">
+    {error && <span className="preparation-error" role="alert">{error}</span>}
+    <span id="finish-hint">Already applied?</span>
+    <button type="button" className="apply-compact-action" aria-describedby="finish-hint"
+      title="Mark as applied in Journey" disabled={saving} onClick={finish}>
+      {saving ? 'Saving…' : 'Finish'}
+    </button>
   </div>
 }
 
@@ -604,6 +655,7 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
           </button>
         ))}
       </div>
+      <FinishApplication profileId={profile.id!} jobId={job.id} />
     </nav>
 
     {showCompactPrepBanner && (

@@ -62,7 +62,20 @@
 }
 
 /* Sticky workflow tabs (CV / Letter / Apply / Email / Setup) */
+.apply-finish,
 .apply-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.apply-finish {
+  font-size: 13px;
+}
+
+.apply-nav {
+  justify-content: space-between;
   position: sticky;
   top: 60px;
   z-index: 25;
