@@ -44,10 +44,10 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.42'
+PIPELINE_VERSION = 'application-documents-v2.43'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
-_MIN_LETTER_BODY_WORDS = 130
+_MIN_LETTER_BODY_WORDS = 180
 _MAX_LETTER_BODY_WORDS = 450
 _MAX_LETTER_MOTIVATION_WORDS = 95
 DocumentKind = Literal['cv', 'letter']
@@ -2785,7 +2785,7 @@ def _letter_draft(
     if not (0 if sparse else _MIN_LETTER_BODY_WORDS) <= body_words <= _MAX_LETTER_BODY_WORDS:
         issues.append(_ProseIssue(
             'letter_word_count',
-            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (roughly 150 to 280 words including the closing) with focused, concrete examples.',
+            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (roughly 220 to 320 words including the closing) with 2 concrete examples (or 1 richly developed example when only one directly fits).',
             'review_format',
             f'The letter body length is outside the {_MIN_LETTER_BODY_WORDS} to {_MAX_LETTER_BODY_WORDS} word range.',
         ))
