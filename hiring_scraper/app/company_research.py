@@ -228,21 +228,19 @@ def _page_brief(html_bytes: bytes, base_url: str, *, max_chars: int) -> tuple[st
         return '', {'about': None, 'products': None}
     parser._flush_text()
 
-    parts: list[str] = []
+    # Keep a concrete use case visible even when the SEO description fills the budget.
     title = ' '.join(''.join(parser.title_parts).split())
-    if title and not _COOKIE_NOISE_RE.search(title):
-        parts.append(title)
-    for desc in parser.meta_descriptions[:1]:
-        if not _COOKIE_NOISE_RE.search(desc) and desc not in parts:
-            parts.append(desc)
-    for heading in dict.fromkeys(parser.headings):
-        if heading not in parts and len(parts) < 5:
-            parts.append(heading)
-    for para in dict.fromkeys(parser.paragraphs):
-        if para in parts:
+    headings = list(dict.fromkeys(parser.headings))
+    candidates = [
+        title, *headings[:1], *parser.paragraphs[:1], *parser.meta_descriptions[:1],
+        *headings[1:4], *parser.paragraphs[1:],
+    ]
+    parts: list[str] = []
+    for item in dict.fromkeys(candidates):
+        if not item or _COOKIE_NOISE_RE.search(item):
             continue
-        parts.append(para)
-        if sum(len(item) for item in parts) >= max_chars:
+        parts.append(item)
+        if sum(len(part) for part in parts) >= max_chars:
             break
 
     brief = ' | '.join(parts)
