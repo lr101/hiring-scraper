@@ -118,10 +118,10 @@ def letter_reply():
         'closing': {'text': 'I would welcome a conversation about your upcoming exhibits.'},
         'email_body': {
             'paragraphs': [
-                'For the Designer role, I bring hands-on public workshop design experience from Sedge Workshop.',
+                'I am applying for the Designer role at Wren Museum. Your hands-on gallery workshops caught my attention right away.',
                 'I have attached my CV and cover letter for your review and would be glad to hear from you.',
             ],
-            'sources': ['cv:work-1:b1', 'job'],
+            'sources': ['job'],
         },
     }
 
@@ -2869,6 +2869,7 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         self.assertIn('Friendly, direct first-person opener', prompt)
         self.assertIn('`contact_name`', prompt)
         self.assertIn('attached CV and cover letter', prompt)
+        self.assertIn('NO previous jobs or CV bullets in `email_body`', prompt)
         self.assertIn('separate sentence', prompt)
         self.assertIn('phone', prompt)
         self.assertNotIn('NO bureaucratic hurdle or risk', prompt)
@@ -2877,17 +2878,19 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         inp = inputs()
         raw = deepcopy(inp.base_cv)
         text = json.dumps(raw).replace('Sedge Workshop', 'SEDGE WORKSHOP')
-        inp = replace(inp, base_cv=json.loads(text))
+        inp = replace(inp, base_cv=json.loads(text), job={**inp.job, 'company_name': 'WREN MUSEUM'})
         base = CvDocument.model_validate(inp.base_cv)
         evidence = pipeline.build_evidence(base, inp.profile)
         groups, response = pipeline._letter_contract(base, evidence)
         output = json.loads(json.dumps(slot_letter_reply(response.model_json_schema(), letter_reply()))
-                            .replace('Sedge Workshop', 'SEDGE WORKSHOP'))
+                            .replace('Sedge Workshop', 'SEDGE WORKSHOP')
+                            .replace('Wren Museum', 'WREN MUSEUM'))
         letter = pipeline._letter_from_slots(output, response, groups, evidence, inp, base, base)
         prose = ' '.join([*(p.text for p in letter.paragraphs), letter.email_body])
         self.assertIn('At Sedge Workshop I worked', prose)
-        self.assertIn('experience from Sedge Workshop', letter.email_body)
+        self.assertIn('Wren Museum', letter.email_body)
         self.assertNotIn('SEDGE', prose)
+        self.assertNotIn('WREN', prose)
 
         styled = pipeline._styled_caps_words(['BASF SE', 'DATEV eG', 'HONEYWELL', 'Block X Block', 'DIGITAL CONNECT GMBH'])
         self.assertEqual(styled, {'HONEYWELL': 'Honeywell', 'DIGITAL': 'Digital', 'CONNECT': 'Connect'})
@@ -3969,19 +3972,32 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             'Bei OnlineDialog gefällt mir die enge Abstimmung zwischen Kundenanfragen und Ihren Fachteams.'
         )
         # Company name anchor alone passes without generic words like "Stelle"/"Rolle",
-        # and the standard German closing "stehe ich Ihnen für ein Gespräch zur Verfügung" is NOT flagged as logistics.
+        # the standard German closing "stehe ich Ihnen für ein Gespräch zur Verfügung" is NOT flagged as logistics,
+        # and a friendly interest opening without past employers has zero issues.
         base_reply['email_body'] = {
             'paragraphs': [
                 'ich bin Eli und möchte OnlineDialog bei digitalen Kundenprojekten unterstützen. '
-                'Bei Sedge Workshop habe ich Workshops gemeinsam mit Fachkräften geplant.',
+                'Euer Fokus auf digitale Kampagnen und enge Zusammenarbeit im Team hat mich direkt neugierig gemacht.',
                 'Lebenslauf und Anschreiben finden Sie im Anhang, und ich stehe Ihnen gerne für ein Gespräch zur Verfügung.',
             ],
-            'sources': ['cv:work-1:b1', 'job'],
+            'sources': ['job'],
         }
         accepted = pipeline._letter_draft(base_reply, inp, base)
         self.assertIn('OnlineDialog', accepted.email_body)
         accepted_codes = {i.code for i in pipeline._letter_email_issues(accepted, base, inp.job['title'], 'OnlineDialog GmbH')}
         self.assertNotIn('letter_email_merged_logistics', accepted_codes)
+        self.assertNotIn('letter_email_mentions_past_employer', accepted_codes)
+
+        # Mentioning a previous employer from the CV in email_body surfaces an advisory document-level finding.
+        past_job = deepcopy(base_reply)
+        past_job['email_body']['paragraphs'][0] = (
+            'ich bin Eli und bewerbe mich bei OnlineDialog als Projektmanagerin Digital. '
+            'Bei Sedge Workshop habe ich öffentliche Workshops geplant.'
+        )
+        past_job_letter = pipeline._letter_draft(past_job, inp, base)
+        past_job_issues = pipeline._letter_email_issues(past_job_letter, base, inp.job['title'], 'OnlineDialog GmbH')
+        self.assertIn('letter_email_mentions_past_employer', {i.code for i in past_job_issues})
+        self.assertTrue(all(i.unit_id is None for i in past_job_issues))
 
         # Merged attachment + salary/start date surfaces as an advisory document-level (unit_id=None) finding.
         merged_logistics = deepcopy(base_reply)
@@ -4107,7 +4123,7 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
                         'document': 'letter', 'unit_id': 'u-letter-email', 'kind': 'rephrase',
                         'text': (
                             'Ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT. '
-                            'Bei Sedge Workshop habe ich einen öffentlichen Workshop gemeinsam mit Fachkräften aufgebaut.\n\n'
+                            'Eure Arbeit an verlässlichen Sicherheitsprojekten hat mich sofort neugierig gemacht.\n\n'
                             'Lebenslauf und Anschreiben finden Sie im Anhang. '
                             'Meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr. Über ein Gespräch freue ich mich.'
                         ),
@@ -4128,12 +4144,12 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertEqual(malformed_ok, 0)
         self.assertEqual(applied, [{'document': 'letter', 'unit_id': 'u-letter-email', 'kind': 'rephrase'}])
         self.assertTrue(reviewed['letter'].email_body.startswith('ich bin Eli und bewerbe mich bei Infodas'))
-        self.assertIn('Sedge Workshop', reviewed['letter'].email_body)
+        self.assertIn('Sicherheitsprojekten', reviewed['letter'].email_body)
         self.assertEqual(len(extra_findings), 1)
         self.assertIsNone(extra_findings[0].unit_id)
 
         # Reject patches that (a) drop salary, (b) cite an uncited number "5" from unrelated evidence,
-        # (c) introduce forbidden punctuation, or (d) merge attachments + logistics.
+        # (c) introduce forbidden punctuation, (d) merge attachments + logistics, or (e) introduce a past employer.
         for bad_email in (
             'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT.\n\n'
             'Lebenslauf und Anschreiben finden Sie im Anhang. Über ein Gespräch freue ich mich.',
@@ -4143,6 +4159,9 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             'Lebenslauf und Anschreiben finden Sie im Anhang. Meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr.',
             'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT.\n\n'
             'Lebenslauf und Anschreiben habe ich angehängt, meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr.',
+            'ich bin Eli und bewerbe mich bei Infodas als Projektleiterin IT. '
+            'Bei Sedge Workshop habe ich Workshops geplant.\n\n'
+            'Lebenslauf und Anschreiben finden Sie im Anhang. Meine Gehaltsvorstellung liegt bei 60.000 EUR pro Jahr.',
         ):
             with self.subTest(bad_email=bad_email[:60]):
                 reviewed_bad, bad_findings, applied_bad, _ = pipeline._review(

@@ -123,27 +123,31 @@ Output structure
 - `contact_name`: exact named vacancy contact from JOB without titles or honorifics (full name in
   German, or first name if that is all English gives); empty string if unnamed.
 
-- `email_body` (`paragraphs` + `sources`, 2 short paragraphs, roughly 50 to 85 words):
-  - Short, direct cover email sent with the CV and cover letter PDFs attached. The application adds
-    greeting, sign-off, and full name automatically. Never include greetings, sign-offs, surname,
-    phone, email, or links.
-  - Paragraph 1 (2 crisp sentences):
+- `email_body` (`paragraphs` + `sources`, 2 short paragraphs, roughly 45 to 80 words):
+  - Short, friendly, catchy cover email sent with the CV and cover letter PDFs attached. The
+    application adds greeting, sign-off, and full name automatically. Never include greetings,
+    sign-offs, surname, phone, email, or links.
+  - **NO previous jobs or CV bullets in `email_body`**: never name former employers or recite
+    past job achievements here — save work history and project stories strictly for the attached
+    CV and cover letter.
+  - Paragraph 1 (2 crisp, warm sentences):
     - Sentence 1: Friendly, direct first-person opener using the applicant's first name/nickname
-      from `profile:personal_story` (when present) paired directly with the target employer and
-      clean role title (strip gender tags like `(m/w/d)` and awkward tags like `(Junior)`). In
-      German, start lowercase after the comma-ended salutation (for example naming the applicant
-      and stating the role and employer directly, without stiff boilerplate openers or origin/city
-      biography unless directly relevant to this role).
-    - Sentence 2: ONE concrete, verified proof fact from the applicant's work or studies relevant
-      to THIS role (roughly 12–24 words). Never make generic fit claims or abstract value
-      statements, and use fresh wording completely distinct from Paragraph 1 of the cover letter.
+      from `profile:personal_story` (when present) paired directly with the clean role title and
+      target employer (strip gender tags like `(m/w/d)` and awkward tags like `(Junior)`, and use
+      the natural company name without clunky legal suffixes where natural). In German, start
+      lowercase after the comma-ended salutation, without stiff boilerplate openers.
+    - Sentence 2: A warm, catchy, human sentence showing genuine interest in THIS specific
+      project, product, mission, or team from JOB (what specifically caught the applicant's eye
+      or excites them about contributing). Keep it distinct from Paragraph 1 of the cover letter,
+      and avoid generic fit claims or mentioning past jobs.
   - Paragraph 2 (2 to 5 crisp sentences):
-    - Sentence 1: Reference the attached CV and cover letter in its own standalone sentence.
+    - Sentence 1: Reference the attached CV and cover letter in its own standalone sentence
+      (plain and natural, e.g. "Meinen Lebenslauf und mein Anschreiben finden Sie im Anhang.").
     - Optional logistics: ONLY if JOB explicitly asks for start date, salary, or weekly hours and
       EVIDENCE supplies them, put EACH requested detail in its own separate sentence (never merge
       salary, start date, or weekly hours into the attachment sentence or with each other).
-    - Final sentence: One short, natural invitation to speak, distinct from the letter's closing.
-  - Cite all supporting source id(s) plus `job` in `sources`.
+    - Final sentence: One short, warm invitation to speak, distinct from the letter's closing.
+  - Cite any supporting source id(s) plus `job` in `sources`.
 
 Language, length, and formatting
 - Aim for roughly 150 to 280 words total (including closing; a focused 1-example letter around

@@ -44,7 +44,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.40'
+PIPELINE_VERSION = 'application-documents-v2.41'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 _MIN_LETTER_BODY_WORDS = 130
@@ -66,6 +66,7 @@ _EMAIL_ADVISORY_CODES = frozenset({
     'letter_email_punctuation',
     'letter_email_merged_logistics',
     'letter_email_duplicates_letter',
+    'letter_email_mentions_past_employer',
 })
 _EMAIL_ALL_CODES = _EMAIL_BLOCKING_CODES | _EMAIL_ADVISORY_CODES
 
@@ -2372,6 +2373,22 @@ def _email_has_role_or_company_anchor(first_paragraph: str, title: str, company:
     return False
 
 
+def _former_work_companies(base: CvDocument, target_company: str = '') -> tuple[str, ...]:
+    target_key = editorial.employer_key(target_company, '')
+    found: list[str] = []
+    seen_keys: set[str] = set()
+    for section in base.sections:
+        for entry in section.entries:
+            if entry.kind != 'work' or not entry.locked or not entry.locked.company:
+                continue
+            key = editorial.employer_key(entry.locked.company, '')
+            if not key or len(key) < 4 or key == target_key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            found.append(entry.locked.company)
+    return tuple(found)
+
+
 def _email_body_issues(
     email_paragraphs: list[str],
     *,
@@ -2381,6 +2398,7 @@ def _email_body_issues(
     company: str,
     letter_opening: str,
     hyphen_names: tuple[str, ...] = (),
+    former_companies: tuple[str, ...] = (),
 ) -> list[_ProseIssue]:
     issues: list[_ProseIssue] = []
     email_body_text = '\n\n'.join(email_paragraphs)[:2000]
@@ -2471,7 +2489,7 @@ def _email_body_issues(
     elif not _email_has_role_or_company_anchor(first_email_paragraph, title, company):
         issues.append(_ProseIssue(
             'letter_email_opening',
-            'Paragraph 1 of email_body must name the advertised role or employer naturally, followed by one concrete verified proof point.',
+            'Paragraph 1 of email_body must name the advertised role or employer naturally, followed by a warm line showing genuine interest in this role or company.',
             'review_format',
             'The application email opening paragraph did not reference the advertised role or employer.',
         ))
@@ -2508,6 +2526,19 @@ def _email_body_issues(
                 'review_style',
                 'The application email opening duplicates the cover letter opening.',
             ))
+    for emp_label in former_companies:
+        emp_key = editorial.employer_key(emp_label, '')
+        if not emp_key or len(emp_key) < 4:
+            continue
+        emp_pat = re.compile(r'(?<!\w)' + r'[\W_]+'.join(map(re.escape, emp_key.split())) + r'(?!\w)', re.I)
+        if emp_pat.search(email_body_text):
+            issues.append(_ProseIssue(
+                'letter_email_mentions_past_employer',
+                f'Do not mention previous employers ({emp_label}) in email_body; keep past jobs in the CV and cover letter and use a warm, catchy sentence showing genuine interest in this company and role.',
+                'review_style',
+                f'The application email mentions a previous employer ({emp_label}); keep work history in the cover letter and focus the email on friendly interest in this role.',
+            ))
+            break
     return issues
 
 
@@ -2530,6 +2561,7 @@ def _letter_email_issues(letter: LetterDocument, base: CvDocument, title: str, c
         company=company,
         letter_opening=letter.paragraphs[0].text if letter.paragraphs else '',
         hyphen_names=hyphen_names,
+        former_companies=_former_work_companies(base, company),
     )
 
 
@@ -2588,6 +2620,7 @@ def _letter_draft(
             company=company,
             letter_opening=paragraphs[0].text if paragraphs else '',
             hyphen_names=hyphen_names,
+            former_companies=_former_work_companies(base, company),
         )
     if title:
         subject_text = editorial.format_application_subject(title, inp.language, max_length=MAX_UNIT_TEXT)
@@ -2821,18 +2854,19 @@ def _review(
                 new_paragraphs = [p for p in re.split(r'\n\s*\n', text.strip()) if p.strip()]
                 letter_opening = doc.paragraphs[0].text if doc.paragraphs else ''
                 effective_title = title or doc.subject.text
+                former_companies = _former_work_companies(base, company)
                 old_email_issues = {
                     issue.code for issue in _email_body_issues(
                         old_paragraphs, name=doc.signature, language=doc.language,
                         title=effective_title, company=company, letter_opening=letter_opening,
-                        hyphen_names=hyphen_names,
+                        hyphen_names=hyphen_names, former_companies=former_companies,
                     ) if issue.code in _EMAIL_ALL_CODES
                 }
                 new_email_issues = {
                     issue.code for issue in _email_body_issues(
                         new_paragraphs, name=doc.signature, language=doc.language,
                         title=effective_title, company=company, letter_opening=letter_opening,
-                        hyphen_names=hyphen_names,
+                        hyphen_names=hyphen_names, former_companies=former_companies,
                     ) if issue.code in _EMAIL_ALL_CODES
                 }
                 old_ground = _high(ground(_email_probe(doc, doc.email_body, effective_email_sources)))
