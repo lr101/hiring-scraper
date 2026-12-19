@@ -53,6 +53,41 @@ export function remainingProfileFields(
   })
 }
 
+export function resolveEmailAttachments(
+  defaultDocuments: string[],
+  optionalDocuments: string[],
+  overrides: Record<string, boolean>,
+): { allDocuments: string[]; selected: string[]; customized: boolean } {
+  const defaultSet = new Set(defaultDocuments)
+  const allDocuments = [
+    ...defaultDocuments,
+    ...optionalDocuments.filter(key => !defaultSet.has(key)),
+  ]
+  const selected = allDocuments.filter(key => {
+    if (Object.prototype.hasOwnProperty.call(overrides, key)) {
+      return Boolean(overrides[key])
+    }
+    return defaultSet.has(key)
+  })
+  const customized = allDocuments.some(key => (
+    Object.prototype.hasOwnProperty.call(overrides, key) && Boolean(overrides[key]) !== defaultSet.has(key)
+  ))
+  return { allDocuments, selected, customized }
+}
+
+const GENERIC_GREETING_LINE_RE =
+  /^(?:Liebes(?:\s+[^\n,]{1,60})?Team\s*,|Liebes\s+Team\s+von\s+[^\n,]{1,60},|Sehr\s+geehrte\s+Damen\s+und\s+Herren\s*,|Dear(?:\s+[^\n,]{1,60})?\s+Hiring\s+Team\s*,|Dear\s+Hiring\s+Manager\s*,)$/i
+
+export function applyDiscoveredSalutation(body: string, salutation: string | null | undefined): string {
+  const cleanSalutation = (salutation ?? '').trim()
+  if (!cleanSalutation || !body.trim()) return body
+  const firstBreak = body.indexOf('\n')
+  if (firstBreak < 0) return body
+  const firstLine = body.slice(0, firstBreak).trim()
+  if (!GENERIC_GREETING_LINE_RE.test(firstLine)) return body
+  return `${cleanSalutation}${body.slice(firstBreak)}`
+}
+
 export async function copyTextToClipboard(text: string): Promise<boolean> {
   const value = text.trim()
   if (!value) return false

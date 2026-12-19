@@ -300,6 +300,7 @@ class ApplySession:
         self.profile_id, self.job_id, self.start_url, self.job_title = profile_id, job_id, url, title
         self.context, self.files, self.autostart = context, files, autostart
         self.document_labels: dict[str, str] = dict(document_labels or {})
+        self._default_keys: list[str] | None = None
         self.smtp_configured = bool(smtp_configured)
         self.allow_email_send = bool(allow_email_send and self.smtp_configured)
         self.email_defaults: dict[str, str] = {
@@ -397,7 +398,17 @@ class ApplySession:
                 'email_send': dict(self.email_send) if self.email_send else None,
                 'viewport': {'width': self.frame_size[0], 'height': self.frame_size[1]}, 'log': entries}
 
+    def refresh_documents(self, files: dict[str, tuple[str, bytes]],
+                          document_labels: dict[str, str] | None = None,
+                          *, default_keys: list[str] | None = None) -> None:
+        self.files = dict(files)
+        if document_labels is not None:
+            self.document_labels = dict(document_labels)
+        self._default_keys = list(default_keys) if default_keys is not None else None
+
     def _default_attachment_keys(self) -> list[str]:
+        if self._default_keys is not None:
+            return [key for key in self._default_keys if key in self.files]
         return [key for key in ('cv', 'cover_letter') if key in self.files] + sorted(
             key for key in self.files if key not in ('cv', 'cover_letter')
         )
@@ -433,20 +444,27 @@ class ApplySession:
         if len(body) > 20_000:
             raise ToolRefused('Email body is too long (maximum 20,000 characters).')
         raw_attachments = args.get('attachments')
-        if raw_attachments is None:
-            selected = self._default_attachment_keys()
+        default_keys = self._default_attachment_keys()
+        if raw_attachments is None or (isinstance(raw_attachments, list) and len(raw_attachments) == 0):
+            selected = list(default_keys)
         elif isinstance(raw_attachments, list):
             selected = []
             for item in raw_attachments:
                 key = str(item or '').strip()
                 if key not in self.files:
-                    raise ToolRefused(f'Unknown attachment key {key!r}. Available: {self._default_attachment_keys() or "none"}.')
+                    raise ToolRefused(f'Unknown attachment key {key!r}. Available: {default_keys or "none"}.')
                 if key not in selected:
                     selected.append(key)
         else:
             raise ToolRefused('attachments must be a list of document keys.')
         if strict and 'cv' in self.files and 'cv' not in selected:
             raise ToolRefused('Include "cv" in attachments when sending an application email.')
+        if strict and 'cover_letter' in self.files and 'cover_letter' not in selected:
+            raise ToolRefused('Include "cover_letter" in attachments when sending an application email.')
+        if from_agent:
+            for key in default_keys:
+                if key not in selected:
+                    selected.append(key)
         reason = ' '.join(str(args.get('reason') or '').split()).strip()[:400]
         return clean_to, subject, body, selected, reason
 
@@ -532,6 +550,7 @@ class ApplySession:
             'sent_at': result.get('sent_at'),
             'sent_by': sent_by,
             'attachments': selected,
+            'attachment_filenames': list(result.get('attachments') or [self.files[k][0] for k in selected if k in self.files]),
             'message': str(result.get('message') or f'Application email sent to {clean_to}.'),
             'sent_copy_folder': result.get('sent_copy_folder'),
         }

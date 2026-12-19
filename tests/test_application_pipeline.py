@@ -956,17 +956,24 @@ class PipelineTests(unittest.TestCase):
             ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan', 'de', 'Liebes Team von Wren Museum,'),
             ('Recruiting: Morgan. Collaborate with designer Avery Frost.', 'Morgan Frost', 'de', 'Liebes Team von Wren Museum,'),
             ('Recruiting: Morgan. Collaborate with designer Avery Frost.', '', 'de', 'Liebes Team von Wren Museum,'),
-            ('Kontakt: Morgan Alder', 'Morgan Alder', 'de', 'Liebes Team von Wren Museum,'),
+            ('Kontakt: Morgan Alder', 'Morgan Alder', 'de', 'Guten Tag Morgan Alder,'),
+            ('Kontakt: Morgan Alder', '', 'de', 'Guten Tag Morgan Alder,'),
             ('Ansprechpartnerin: Robin Hale, Tel. 0221 123', 'Robin Hale', 'de', 'Liebe Frau Hale,'),
+            ('Ansprechpartnerin: Robin Hale, Tel. 0221 123', '', 'de', 'Liebe Frau Hale,'),
+            ('Ihre Ansprechpartnerin für diese Stelle ist Dr. Anna Müller.', '', 'de', 'Liebe Frau Dr. Müller,'),
             ('Ihr Ansprechpartner Robin Hale', 'Robin Hale', 'de', 'Lieber Herr Hale,'),
             ('Ansprechpartnerin: Anna von Berg', 'Anna von Berg', 'de', 'Liebe Frau von Berg,'),
-            ('Ansprechpartner:in: Robin Hale', 'Robin Hale', 'de', 'Liebes Team von Wren Museum,'),
-            ('Ansprechpartnerin: Avery Frost. Fragen an Robin Hale', 'Robin Hale', 'de', 'Liebes Team von Wren Museum,'),
+            ('Ansprechpartner:in: Robin Hale', 'Robin Hale', 'de', 'Guten Tag Robin Hale,'),
+            ('Ansprechpartnerin: Avery Frost. Fragen an Robin Hale', 'Robin Hale', 'de', 'Guten Tag Robin Hale,'),
             ('Ansprechpartnerin: Robin Hale', 'Kim Hale', 'de', 'Liebes Team von Wren Museum,'),
             ('Ansprechpartnerin: Robin', 'Robin', 'de', 'Liebes Team von Wren Museum,'),
+            ('Kontakt: Personalabteilung', '', 'de', 'Liebes Team von Wren Museum,'),
             ('Kontakt: Frau Michele Wagner', 'Michele Wagner', 'de', 'Liebe Frau Wagner,'),
+            ('Kontakt: Frau Michele Wagner', 'Wagner', 'de', 'Liebe Frau Wagner,'),
             ('Ansprechpartner: Herrn Dr. Max Mustermann', 'Max Mustermann', 'de', 'Lieber Herr Dr. Mustermann,'),
+            ('Kontakt\nAnna Müller\nHR Manager\nanna.mueller@wren.de', '', 'de', 'Guten Tag Anna Müller,'),
             ('Kontakt: Morgan Alder', 'Morgan Alder', 'en', 'Dear Morgan Alder,'),
+            ('Contact: Sarah Jenkins', '', 'en', 'Dear Sarah Jenkins,'),
         ]:
             with self.subTest(name=name, language=language, description=description):
                 self.inp.job['description'] = description
@@ -975,6 +982,7 @@ class PipelineTests(unittest.TestCase):
                 letter = pipeline._letter_draft(reply, self.inp, base)
                 self.assertEqual(letter.salutation.text, expected)
         # Single-word and noisy company names format cleanly as warm German team salutations.
+        self.inp.job['description'] = 'Wir suchen Verstärkung für unser Team.'
         self.inp.language = 'de'
         self.assertEqual(pipeline._salutation(self.inp, 'XPOSE360', ''), 'Liebes XPOSE360-Team,')
         self.assertEqual(pipeline._salutation(self.inp, 'OnlineDialog GmbH', ''), 'Liebes OnlineDialog-Team,')

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApplicationHttpError, applicationRequest, jsonRequest, pollDocumentPdf } from './applicationDocuments'
 import {
+  applyDiscoveredSalutation,
   copyTextToClipboard,
   handoffDocumentTitle,
   hasCaptchaBlocker,
   isLongAnswer,
   remainingProfileFields,
+  resolveEmailAttachments,
   safeExternalUrl,
   type HandoffField,
 } from './applyHandoff'
@@ -43,8 +45,20 @@ type EmailSend = {
   sent_at?: string | null
   sent_by?: 'agent' | 'user'
   attachments: string[]
+  attachment_filenames?: string[]
   message: string
   sent_copy_folder?: string | null
+}
+type ContactPersonInfo = {
+  name: string
+  salutation: string
+  source?: string
+}
+type ContactDiscoveryResponse = {
+  contact_email: string | null
+  contact_name: string | null
+  salutation: string | null
+  source: string | null
 }
 type Session = {
   id: string
@@ -75,7 +89,10 @@ type CurrentSessionResponse = {
   smtp_configured?: boolean
   email_defaults?: { subject: string; body: string }
   email_suggestion?: EmailDraft | null
+  contact_person?: ContactPersonInfo | null
   documents?: string[]
+  optional_documents?: string[]
+  pending_documents?: string[]
   filenames?: Record<string, string>
   document_labels?: Record<string, string>
   profile_fields?: HandoffField[]
@@ -119,6 +136,7 @@ export default function ApplySessionPanel({
   connected,
   closed,
   pdfUrls,
+  documentsKey = '',
   hasPostingUrl = true,
   postingUrl,
   view = 'all',
@@ -130,6 +148,7 @@ export default function ApplySessionPanel({
   connected: boolean
   closed: boolean
   pdfUrls: string[]
+  documentsKey?: string
   hasPostingUrl?: boolean
   postingUrl?: string | null
   view?: 'all' | 'form' | 'email'
@@ -155,10 +174,13 @@ export default function ApplySessionPanel({
   const [emailTo, setEmailTo] = useState('')
   const [emailSubject, setEmailSubject] = useState('')
   const [emailBody, setEmailBody] = useState('')
-  const [emailAttachments, setEmailAttachments] = useState<string[]>([])
+  const [attachmentOverrides, setAttachmentOverrides] = useState<Record<string, boolean>>({})
   const [emailReason, setEmailReason] = useState('')
   const [emailSending, setEmailSending] = useState(false)
   const [emailError, setEmailError] = useState('')
+  const [contactSearching, setContactSearching] = useState(false)
+  const [contactHint, setContactHint] = useState('')
+  const [discoveredContact, setDiscoveredContact] = useState<ContactPersonInfo | null>(null)
   const [copiedField, setCopiedField] = useState<'' | 'to' | 'subject' | 'body'>('')
   const [directEmailSend, setDirectEmailSend] = useState<EmailSend | null>(null)
   const [handoffOpen, setHandoffOpen] = useState(false)
@@ -169,14 +191,31 @@ export default function ApplySessionPanel({
   const [savedFilledFields, setSavedFilledFields] = useState<HandoffField[]>([])
   const [initialDocs, setInitialDocs] = useState<{
     documents: string[]
+    optionalDocuments: string[]
+    pendingDocuments: string[]
     filenames: Record<string, string>
     labels: Record<string, string>
     defaults: { subject: string; body: string }
     suggestion: EmailDraft | null
+    contactPerson: ContactPersonInfo | null
     profileFields: HandoffField[]
-  }>({ documents: [], filenames: {}, labels: {}, defaults: { subject: '', body: '' }, suggestion: null, profileFields: [] })
-  const emailDirty = useRef(false)
+  }>({
+    documents: [],
+    optionalDocuments: [],
+    pendingDocuments: [],
+    filenames: {},
+    labels: {},
+    defaults: { subject: '', body: '' },
+    suggestion: null,
+    contactPerson: null,
+    profileFields: [],
+  })
+  const emailToDirty = useRef(false)
+  const emailSubjectDirty = useRef(false)
+  const emailBodyDirty = useRef(false)
   const appliedDraftKey = useRef('')
+  const autoContactSearchedKey = useRef('')
+  const prewarmedPdfKey = useRef('')
   const autoOpenedCaptcha = useRef(false)
   const picker = useRef<HTMLDialogElement>(null)
   useEffect(() => {
@@ -192,12 +231,11 @@ export default function ApplySessionPanel({
 
   const applyEmailDraft = useCallback((draft: EmailDraft, force = false) => {
     const key = `${draft.source ?? ''}|${draft.to}|${draft.subject}|${draft.body}|${draft.attachments.join(',')}`
-    if (!force && (emailDirty.current || appliedDraftKey.current === key)) return
+    if (!force && appliedDraftKey.current === key) return
     appliedDraftKey.current = key
-    setEmailTo(draft.to)
-    setEmailSubject(draft.subject)
-    setEmailBody(draft.body)
-    setEmailAttachments(draft.attachments)
+    if (force || !emailToDirty.current) setEmailTo(draft.to)
+    if (force || !emailSubjectDirty.current) setEmailSubject(draft.subject)
+    if (force || !emailBodyDirty.current) setEmailBody(draft.body)
     setEmailReason(draft.reason ?? '')
     setEmailComposerOpen(true)
   }, [])
@@ -222,47 +260,77 @@ export default function ApplySessionPanel({
   }, [applyEmailDraft])
 
   useEffect(() => {
-    const controller = new AbortController()
     autoOpenedCaptcha.current = false
+    emailToDirty.current = false
+    emailSubjectDirty.current = false
+    emailBodyDirty.current = false
+    appliedDraftKey.current = ''
+    autoContactSearchedKey.current = ''
+    prewarmedPdfKey.current = ''
+    setAttachmentOverrides({})
+    setEmailTo('')
+    setEmailSubject('')
+    setEmailBody('')
+    setEmailReason('')
+    setContactHint('')
+    setDiscoveredContact(null)
+    setDirectEmailSend(null)
     setHandoffOpen(false)
     setHandoffCopiedKey('')
     setHandoffUsedKeys({})
     setDownloadedDocs({})
     setHandoffError('')
     setSavedFilledFields([])
-    void applicationRequest<CurrentSessionResponse>(
-      `${API}/api/v1/profiles/${profileId}/apply-session?job_id=${jobId}`, { signal: controller.signal },
+    setSessionChecked(false)
+  }, [profileId, jobId])
+
+  const loadSessionState = useCallback((signal?: AbortSignal) => {
+    return applicationRequest<CurrentSessionResponse>(
+      `${API}/api/v1/profiles/${profileId}/apply-session?job_id=${jobId}`,
+      signal ? { signal } : {},
     ).then(result => {
       setCompanyLimit(result.company_limit?.blocked ? result.company_limit : null)
       setSmtpConfigured(Boolean(result.smtp_configured))
       setInitialDocs({
         documents: result.documents ?? [],
+        optionalDocuments: result.optional_documents ?? [],
+        pendingDocuments: result.pending_documents ?? [],
         filenames: result.filenames ?? {},
         labels: result.document_labels ?? {},
         defaults: result.email_defaults ?? { subject: '', body: '' },
         suggestion: result.email_suggestion ?? null,
+        contactPerson: result.contact_person ?? null,
         profileFields: result.profile_fields ?? [],
       })
+      if (result.contact_person) {
+        setDiscoveredContact(current => current ?? result.contact_person ?? null)
+      }
       if (result.session) {
         lastSeq.current = 0
         setLog([])
         receive(result.session)
-      } else if (result.email_suggestion) {
-        setEmailTo(result.email_suggestion.to)
-        setEmailSubject(result.email_suggestion.subject)
-        setEmailBody(result.email_suggestion.body)
-        setEmailAttachments(result.email_suggestion.attachments)
-        setEmailReason(result.email_suggestion.reason ?? '')
-      } else {
-        setEmailSubject(result.email_defaults?.subject ?? '')
-        setEmailBody(result.email_defaults?.body ?? '')
-        setEmailAttachments(result.documents ?? [])
       }
-    }).catch(() => {}).finally(() => {
+      if (!result.session || !result.session.email_draft) {
+        if (result.email_suggestion) {
+          if (!emailToDirty.current) setEmailTo(result.email_suggestion.to)
+          if (!emailSubjectDirty.current) setEmailSubject(result.email_suggestion.subject)
+          if (!emailBodyDirty.current) setEmailBody(result.email_suggestion.body)
+          setEmailReason(result.email_suggestion.reason ?? '')
+        } else {
+          if (!emailSubjectDirty.current) setEmailSubject(result.email_defaults?.subject ?? '')
+          if (!emailBodyDirty.current) setEmailBody(result.email_defaults?.body ?? '')
+        }
+      }
+    })
+  }, [profileId, jobId, receive])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadSessionState(controller.signal).catch(() => {}).finally(() => {
       if (!controller.signal.aborted) setSessionChecked(true)
     })
     return () => controller.abort()
-  }, [profileId, jobId, receive])
+  }, [loadSessionState, documentsKey, view])
 
   const id = session?.id
   const ended = session?.state === 'closed'
@@ -336,12 +404,55 @@ export default function ApplySessionPanel({
       setSavedFilledFields([])
       setHandoffUsedKeys({})
       autoOpenedCaptcha.current = false
-      emailDirty.current = false
+      emailToDirty.current = false
+      emailSubjectDirty.current = false
+      emailBodyDirty.current = false
       appliedDraftKey.current = ''
       receive(await applicationRequest<Session>(`${API}/api/v1/profiles/${profileId}/apply-session`,
         jsonRequest('POST', { job_id: jobId, allow_email_send: allowEmailSend && smtpConfigured })))
     } catch (reason) { setError(message(reason)) }
     finally { setBusy('') }
+  }
+
+  async function discoverContact(manual = false) {
+    if (contactSearching || !hasPostingUrl) return
+    setContactSearching(true)
+    if (manual) setContactHint('')
+    try {
+      const result = await applicationRequest<ContactDiscoveryResponse>(
+        `${API}/api/v1/profiles/${profileId}/apply-contact`,
+        jsonRequest('POST', { job_id: jobId }),
+      )
+      const foundParts: string[] = []
+      if (result.contact_name && result.salutation) {
+        setDiscoveredContact({
+          name: result.contact_name,
+          salutation: result.salutation,
+          source: result.source ?? undefined,
+        })
+        foundParts.push(result.contact_name)
+        if (!emailBodyDirty.current) {
+          setEmailBody(current => applyDiscoveredSalutation(current, result.salutation))
+        }
+      }
+      if (result.contact_email) {
+        foundParts.push(result.contact_email)
+        if (!emailToDirty.current || !emailTo.trim()) {
+          setEmailTo(result.contact_email)
+        }
+      }
+      if (foundParts.length > 0) {
+        const where = result.source === 'fetched' ? 'on the posting page' : 'in the posting'
+        setEmailReason(`Found contact ${foundParts.join(' · ')} ${where}.`)
+        setContactHint('')
+      } else if (manual) {
+        setContactHint('No contact person or email address found on the posting page.')
+      }
+    } catch {
+      if (manual) setContactHint('Could not check the posting page right now.')
+    } finally {
+      setContactSearching(false)
+    }
   }
 
   async function sendEmail(event: React.FormEvent) {
@@ -350,12 +461,21 @@ export default function ApplySessionPanel({
     setEmailError('')
     setEmailSending(true)
     try {
-      await Promise.allSettled(pdfUrls.map(url => pollDocumentPdf(url, AbortSignal.timeout(120000))))
-      const payload = {
+      if (pdfUrls.length > 0) {
+        await Promise.all(pdfUrls.map(url => pollDocumentPdf(url, AbortSignal.timeout(120000))))
+      }
+      const { selected, customized } = resolveEmailAttachments(
+        defaultEmailDocuments,
+        initialDocs.optionalDocuments,
+        attachmentOverrides,
+      )
+      const payload: { to: string; subject: string; body: string; attachments?: string[] } = {
         to: emailTo.trim(),
         subject: emailSubject.trim(),
         body: emailBody.trim(),
-        attachments: emailAttachments,
+      }
+      if (customized && selected.length > 0) {
+        payload.attachments = selected
       }
       if (session && !ended) {
         receive(await applicationRequest<Session>(`${sessionUrl}/send-email`, jsonRequest('POST', payload)))
@@ -384,9 +504,6 @@ export default function ApplySessionPanel({
     if (!emailTo && initialDocs.suggestion?.to) {
       setEmailTo(initialDocs.suggestion.to)
       setEmailReason(initialDocs.suggestion.reason ?? '')
-    }
-    if (!emailAttachments.length) {
-      setEmailAttachments(session && !ended ? session.documents : initialDocs.documents)
     }
     setEmailComposerOpen(true)
   }
@@ -454,9 +571,27 @@ export default function ApplySessionPanel({
     new Set(log.filter(entry => entry.kind === 'upload').map(entry => entry.text.split(': ').slice(1).join(': '))).size)
   const emailSend = (session && !ended ? session.email_send : null) ?? directEmailSend
   const emailLocked = emailSend?.status === 'sending' || emailSend?.status === 'sent' || emailSend?.status === 'uncertain'
-  const availableDocuments = session && !ended ? session.documents : initialDocs.documents
-  const availableFilenames = (session && !ended ? session.filenames : initialDocs.filenames) ?? {}
-  const availableLabels = (session && !ended ? session.document_labels : initialDocs.labels) ?? {}
+  const defaultEmailDocuments = initialDocs.documents.length > 0
+    ? initialDocs.documents
+    : (session && !ended ? session.documents : [])
+  const {
+    allDocuments: allEmailDocuments,
+    selected: selectedEmailAttachments,
+  } = resolveEmailAttachments(defaultEmailDocuments, initialDocs.optionalDocuments, attachmentOverrides)
+  const pendingDocumentsSet = new Set(initialDocs.pendingDocuments)
+  const optionalDocumentsSet = new Set(initialDocs.optionalDocuments)
+  const availableDocuments = (session && !ended && session.documents.length > 0)
+    ? session.documents
+    : initialDocs.documents.filter(key => !pendingDocumentsSet.has(key))
+  const availableFilenames = {
+    ...(session && !ended ? session.filenames : {}),
+    ...initialDocs.filenames,
+  }
+  const availableLabels = {
+    ...(session && !ended ? session.document_labels : {}),
+    ...initialDocs.labels,
+  }
+  const activeContact = discoveredContact ?? initialDocs.contactPerson
   const effectiveFilledFields = (session && !ended && session.filled_fields ? session.filled_fields : savedFilledFields) ?? []
   const effectiveProfileFields = (session && !ended && session.profile_fields?.length ? session.profile_fields : initialDocs.profileFields) ?? []
   const extraProfileFields = remainingProfileFields(effectiveProfileFields, effectiveFilledFields)
@@ -482,6 +617,31 @@ export default function ApplySessionPanel({
     if (view === 'email') openEmailComposer()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view, initialDocs.defaults.subject, initialDocs.defaults.body, initialDocs.suggestion?.to, initialDocs.documents.length])
+
+  useEffect(() => {
+    if (view !== 'email' || !sessionChecked || !pdfUrls.length || initialDocs.pendingDocuments.length === 0) return
+    const key = `${profileId}:${jobId}:${documentsKey}:${pdfUrls.join('|')}`
+    if (prewarmedPdfKey.current === key) return
+    prewarmedPdfKey.current = key
+    const controller = new AbortController()
+    void Promise.allSettled(pdfUrls.map(url => pollDocumentPdf(url, controller.signal)))
+      .then(() => {
+        if (!controller.signal.aborted) {
+          void loadSessionState(controller.signal).catch(() => {})
+        }
+      })
+    return () => controller.abort()
+  }, [view, sessionChecked, profileId, jobId, documentsKey, pdfUrls, initialDocs.pendingDocuments.length, loadSessionState])
+
+  useEffect(() => {
+    if (view !== 'email' || !sessionChecked || !hasPostingUrl || emailLocked) return
+    if (emailTo.trim() && activeContact) return
+    const key = `${profileId}:${jobId}`
+    if (autoContactSearchedKey.current === key) return
+    autoContactSearchedKey.current = key
+    void discoverContact(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, sessionChecked, hasPostingUrl, emailLocked, profileId, jobId])
 
   useEffect(() => {
     onStatusChange?.({
@@ -641,8 +801,8 @@ export default function ApplySessionPanel({
   }
 
   function toggleAttachment(key: string) {
-    emailDirty.current = true
-    setEmailAttachments(current => current.includes(key) ? current.filter(item => item !== key) : [...current, key])
+    const currentlyChecked = selectedEmailAttachments.includes(key)
+    setAttachmentOverrides(current => ({ ...current, [key]: !currentlyChecked }))
   }
 
   return <section id="apply-session-card" className="apply-panel" aria-labelledby={showFormSection ? 'apply-session-heading' : 'apply-email-heading'}>
@@ -816,6 +976,11 @@ export default function ApplySessionPanel({
 
       {emailSend?.status === 'sent' ? <div className="apply-email-status is-sent" role="status">
         <p><strong>{emailSend.message}</strong>{emailSend.sent_by === 'agent' ? ' (sent by AI)' : ''}</p>
+        {(emailSend.attachment_filenames?.length || emailSend.attachments?.length) ? <p className="finish-help">
+          Attached: {(emailSend.attachment_filenames?.length
+            ? emailSend.attachment_filenames
+            : emailSend.attachments.map(key => availableFilenames[key] ?? key)).join(', ')}
+        </p> : null}
         <p className="finish-help">
           Journey updated to Waiting for reply.{emailSend.sent_copy_folder ? ` Copy saved to ${emailSend.sent_copy_folder}.` : ''}
         </p>
@@ -824,30 +989,52 @@ export default function ApplySessionPanel({
         <p>{emailSend.message}</p>
       </div> : <form className="apply-email-form" onSubmit={event => void sendEmail(event)}>
         <label>
-          <span>To</span>
+          <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span>To{activeContact ? ` · ${activeContact.name}` : ''}</span>
+            {hasPostingUrl && <button
+              type="button"
+              className="text-button"
+              disabled={contactSearching || emailSending}
+              onClick={() => void discoverContact(true)}
+            >
+              {contactSearching ? 'Checking posting…' : 'Find contact'}
+            </button>}
+          </span>
           <input type="email" required value={emailTo} maxLength={254} placeholder="bewerbung@company.de"
             disabled={emailSending || Boolean(companyLimit?.blocked)}
-            onChange={event => { emailDirty.current = true; setEmailTo(event.target.value) }} />
+            onChange={event => { emailToDirty.current = true; setEmailTo(event.target.value) }} />
         </label>
+        {contactHint && <p className="finish-help" role="status">{contactHint}</p>}
         <label>
           <span>Subject</span>
           <input type="text" required value={emailSubject} maxLength={200}
             disabled={emailSending || Boolean(companyLimit?.blocked)}
-            onChange={event => { emailDirty.current = true; setEmailSubject(event.target.value) }} />
+            onChange={event => { emailSubjectDirty.current = true; setEmailSubject(event.target.value) }} />
         </label>
         <label>
           <span>Message</span>
           <textarea required rows={7} value={emailBody} maxLength={20000}
             disabled={emailSending || Boolean(companyLimit?.blocked)}
-            onChange={event => { emailDirty.current = true; setEmailBody(event.target.value) }} />
+            onChange={event => { emailBodyDirty.current = true; setEmailBody(event.target.value) }} />
         </label>
-        {availableDocuments.length > 0 && <fieldset className="apply-email-attachments" disabled={emailSending}>
-          <legend>Attachments</legend>
-          {availableDocuments.map(key => <label key={key} className="apply-attachment-row">
-            <input type="checkbox" checked={emailAttachments.includes(key)} onChange={() => toggleAttachment(key)} />
-            <span>{availableFilenames[key] ?? key}{availableLabels[key] ? ` — ${availableLabels[key]}` : ''}</span>
-          </label>)}
-        </fieldset>}
+        {allEmailDocuments.length > 0 ? <fieldset className="apply-email-attachments" disabled={emailSending}>
+          <legend>Attachments ({selectedEmailAttachments.length})</legend>
+          {allEmailDocuments.map(key => {
+            const checked = selectedEmailAttachments.includes(key)
+            const pending = pendingDocumentsSet.has(key)
+            const optional = optionalDocumentsSet.has(key)
+            const title = handoffDocumentTitle(key, availableLabels)
+            const filename = availableFilenames[key] ?? key
+            return <label key={key} className="apply-attachment-row">
+              <input type="checkbox" checked={checked} onChange={() => toggleAttachment(key)} />
+              <span>
+                <strong>{title}</strong> — {filename}
+                {pending ? ' (PDF ready on send)' : ''}
+                {optional ? ' (optional)' : ''}
+              </span>
+            </label>
+          })}
+        </fieldset> : <p className="finish-help">No CV, cover letter, or additional PDFs prepared yet. Generate documents first so they are attached.</p>}
         {emailError && <p className="preparation-error" role="alert">{emailError}</p>}
         {emailSend?.status === 'failed' && !emailError && <p className="preparation-error" role="alert">{emailSend.message}</p>}
         <div className="apply-email-actions">

@@ -461,7 +461,12 @@ def run_prepare(profile_id, request, progress):
     posting_url = str(inputs.job.get('url') or '').strip()
     posting_fetch_info: dict[str, Any] = {'attempted': False, 'fetched': False}
     if posting_url and not progress.cancelled():
-        from hiring_scraper.app.posting_fetch import fetch_full_posting_description, needs_full_posting_fetch
+        from hiring_scraper.app import contact_discovery
+        from hiring_scraper.app.posting_fetch import (
+            fetch_full_posting_description,
+            fetch_posting_contact_text,
+            needs_full_posting_fetch,
+        )
 
         previous_description = str(inputs.job.get('description') or '')
         if needs_full_posting_fetch(previous_description, posting_url):
@@ -484,6 +489,19 @@ def run_prepare(profile_id, request, progress):
                 duty_count = len(existing_targets.get('duties') or [])
                 if (req_count == 0 or req_count + duty_count < 3) and len(fetched_description) >= len(previous_description) + 400:
                     inputs.targets = None
+        current_description = str(inputs.job.get('description') or '')
+        if contact_discovery.extract_contact_person(current_description, language=inputs.language) is None:
+            contact_text = fetch_posting_contact_text(
+                posting_url,
+                job_title=str(inputs.job.get('title') or ''),
+            )
+            if contact_text:
+                discovered = contact_discovery.extract_contact_person(contact_text, language=inputs.language)
+                if discovered is not None:
+                    contact_prefix = 'Frau ' if discovered.gender == 'female' else ('Herr ' if discovered.gender == 'male' else '')
+                    contact_line = f'Kontakt: {contact_prefix}{" ".join(filter(None, (discovered.title, discovered.name)))}'
+                    inputs.job['description'] = f'{current_description}\n\n{contact_line}'.strip()
+                    posting_fetch_info['contact_discovered'] = True
     company_website = str(inputs.job.get('company_website') or '').strip()
     if company_website and not progress.cancelled():
         from hiring_scraper.app.company_research import research_company_brief

@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import {
+  applyDiscoveredSalutation,
   handoffDocumentTitle,
   hasCaptchaBlocker,
   isLongAnswer,
   remainingProfileFields,
+  resolveEmailAttachments,
   safeExternalUrl,
 } from '../frontend/src/applyHandoff.ts'
 
@@ -55,6 +57,42 @@ assert.deepEqual(
 assert.deepEqual(
   remainingProfileFields(profile, []).map(item => item.key),
   profile.map(item => item.key),
+)
+
+// Email attachment resolution: defaults always selected even when arriving later
+const initialEmpty = resolveEmailAttachments([], [], {})
+assert.deepEqual(initialEmpty, { allDocuments: [], selected: [], customized: false })
+
+const afterGenerate = resolveEmailAttachments(['cv', 'cover_letter', 'attachment_1'], ['attachment_2'], {})
+assert.deepEqual(afterGenerate.allDocuments, ['cv', 'cover_letter', 'attachment_1', 'attachment_2'])
+assert.deepEqual(afterGenerate.selected, ['cv', 'cover_letter', 'attachment_1'])
+assert.equal(afterGenerate.customized, false)
+
+const withOptionalChecked = resolveEmailAttachments(
+  ['cv', 'cover_letter', 'attachment_1'],
+  ['attachment_2'],
+  { attachment_2: true },
+)
+assert.deepEqual(withOptionalChecked.selected, ['cv', 'cover_letter', 'attachment_1', 'attachment_2'])
+assert.equal(withOptionalChecked.customized, true)
+
+// Discovered salutation replaces only generic team greetings
+assert.equal(
+  applyDiscoveredSalutation('Liebes Orbit-Team,\n\ngerne schicke ich Ihnen meine Bewerbung.', 'Liebe Frau Müller,'),
+  'Liebe Frau Müller,\n\ngerne schicke ich Ihnen meine Bewerbung.',
+)
+assert.equal(
+  applyDiscoveredSalutation('Liebes Team von Orbit Werke,\n\ngerne bewerbe ich mich.', 'Guten Tag Robin Hale,'),
+  'Guten Tag Robin Hale,\n\ngerne bewerbe ich mich.',
+)
+assert.equal(
+  applyDiscoveredSalutation('Dear Orbit Hiring Team,\n\nI am happy to apply.', 'Dear Sarah Jenkins,'),
+  'Dear Sarah Jenkins,\n\nI am happy to apply.',
+)
+// Existing personal salutation must never be overwritten
+assert.equal(
+  applyDiscoveredSalutation('Liebe Frau Schmidt,\n\ngerne schicke ich Ihnen meine Bewerbung.', 'Guten Tag Anna Müller,'),
+  'Liebe Frau Schmidt,\n\ngerne schicke ich Ihnen meine Bewerbung.',
 )
 
 console.log('frontend_apply_handoff passed')
