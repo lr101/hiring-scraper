@@ -44,7 +44,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.43'
+PIPELINE_VERSION = 'application-documents-v2.44'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 _MIN_LETTER_BODY_WORDS = 180
@@ -2195,6 +2195,13 @@ def _match_standalone_slot(fact: str, standalone_items: dict[str, str]) -> str |
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _work_slots(groups: dict) -> list[str]:
+    return [
+        slot for slot, group in groups.items()
+        if any(entry['role'] == 'experience' for entry in group['entries'].values())
+    ]
+
+
 def _letter_contract(base: CvDocument, evidence: dict[str, str]) -> tuple[dict, type[_LetterSlots]]:
     groups: dict[str, dict] = {}
     employer_slots: dict[tuple[str, str], str] = {}
@@ -2746,7 +2753,7 @@ def _letter_draft(
     if not (0 if sparse else _MIN_LETTER_BODY_WORDS) <= body_words <= _MAX_LETTER_BODY_WORDS:
         issues.append(_ProseIssue(
             'letter_word_count',
-            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (roughly 220 to 320 words including the closing) with 2 concrete examples (or 1 richly developed example when only one directly fits).',
+            f'Body has {body_words} words; keep the body between {_MIN_LETTER_BODY_WORDS} and {_MAX_LETTER_BODY_WORDS} words (roughly 220 to 320 words including the closing) with two distinct relevant work stories when available. Deepen one strong story if necessary. Never add coursework for length.',
             'review_format',
             f'The letter body length is outside the {_MIN_LETTER_BODY_WORDS} to {_MAX_LETTER_BODY_WORDS} word range.',
         ))
@@ -3388,7 +3395,8 @@ def prepare_documents(
                 letter_sources.update(entry['facts'])
                 letter_sources.update(entry.get('supplemental', ()))
         prompt = _prompt('letter', inp, letter_ev, targets=targets,
-                         keyword_plan=[item for item in plan if item['source'] in letter_sources], example_slots=groups)
+                         keyword_plan=[item for item in plan if item['source'] in letter_sources],
+                         work_slots=_work_slots(groups), example_slots=groups)
         captured_email_sources: list[str] = []
 
         def accept_letter(reply: dict) -> LetterDocument:

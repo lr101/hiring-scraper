@@ -20,15 +20,18 @@ Core approach
      invitation to talk.
 - When EVIDENCE includes `profile:job_motivation`, weave its substance naturally into the opening,
   cite it, and never stretch it into claims it does not make.
-- Lead with evidence that genuinely fits. Rank EXAMPLE SLOTS by direct relevance to the role's
-  core work, not recency or prestige — check all slots, including standalone projects and
-  credentials.
-- Aim for **2 distinct, vivid examples** whenever two verified slots (employers or standalone
-  projects) genuinely illuminate different facets of the role (for example, one showing
-  user/stakeholder discovery or communication and a second showing structured execution,
-  prototyping, or cross-functional coordination). Fall back to **1 richly developed example** only
-  when genuinely just one slot fits. Require a concrete shared method or task before transferring
-  experience across domains, and never pad the letter with a weak second employer or unrelated slot.
+- Start with WORK SLOTS, the IDs of professional experience groups in EXAMPLE SLOTS. Read all
+  roles within each group, including internships, research jobs and client work. Choose two
+  relevant workplaces when they show different strengths. Look beyond industry keywords for
+  shared tasks, such as clarifying a client's brief in one job and training colleagues in another.
+  Prefer a second work story to coursework that repeats the first story's method.
+- Zero university projects is normal. Use at most one academic example, only when it demonstrates
+  a central requirement that the relevant work stories cannot show. Keep it second when work
+  fits. A company-sponsored class project is still coursework. An actual job at a university
+  or research institute is work. Check standalone facts for independent professional projects.
+  If only academic evidence fits, develop the strongest single project and label it accurately.
+- Require a concrete shared method or task before transferring experience across domains, and
+  never pad the letter with a weak second employer, a credential or coursework to reach a word count.
 - Never self-disqualify from missing evidence: if EVIDENCE does not mention the employer's topic or
   sector, omit it rather than volunteering that the topic is "new" to the applicant (mention a gap
   only if EVIDENCE explicitly states it and asks to address it).
@@ -60,8 +63,14 @@ Output structure
     words (such as enjoying working with people, making a real difference, or bringing clarity to
     tricky tasks). Never sound stiff or bureaucratic, and if the job is in another city/state do
     not phrase the applicant's current city as living there to stay.
-  - Sentence 2 (and optional Sentence 3): connect warmly and concretely to THIS employer's
-    specific product, mission, team, or work from JOB (or `profile:job_motivation` when supplied).
+  - In one or two short statements, speak directly to the team about something they work on
+    that interests the applicant. Choose one concrete use case from `company_research` or the
+    posting. Let a real detail show what makes the work challenging or meaningful to them.
+    Keep it conversational. Skip the discovery story ("I came across", "ich bin auf ... gestoßen"),
+    rhetorical questions, and indirect question formulas like "Mich fasziniert die Frage, wie ...".
+    Avoid a technical explanation followed by a generic claim about enjoying challenges.
+    If JOB is sparse, focus on one real task in the posting and why it matters to the applicant.
+    Never guess customers, product features, impact, or the applicant's personal history.
   - **CRITICAL**: keep `motivation` concise and do NOT tell a past employer or project story here
     (do not narrate `Block X Block`, `Alliance Virtual Offices`, study projects, etc. in Paragraph
     1) — save concrete stories strictly for `examples` so Paragraph 1 stays short and never
@@ -70,14 +79,14 @@ Output structure
     curious, and team-oriented.
 
 - `examples` (one optional slot per employer, institution, or standalone project in EXAMPLE SLOTS):
-  - Select **2** slots whenever two verified stories genuinely fit distinct parts of THIS posting
-    (or **1** well-developed slot only if truly just one directly fits). NEVER leave all `examples` slots `null`
-    when EXAMPLE SLOTS is non-empty. Set unused slots to `null` and number selected slots by
-    `priority` (1, 2) in reading order.
+  - Select **2** complementary examples under the work-first rules above, or **1** well-developed
+    example when a second adds little. NEVER leave all `examples` slots `null` when EXAMPLE SLOTS
+    is non-empty. Set unused slots to `null` and number selected slots by `priority` (1, 2) in
+    reading order.
   - For each selected slot, put the concrete posting duty/need in `duty`, set `anchor` to a fact
     from that entry, write one cohesive 3 to 4 sentence active first-person story paragraph in
     `text` (roughly 65 to 100 words; if only 1 example is selected, develop it thoroughly to
-    roughly 85 to 120 words), and cite all supporting allowed source id(s) in `sources`
+    roughly 100 to 120 words), and cite all supporting allowed source id(s) in `sources`
     (including `job` when referring to the target role).
   - Always name the employer, institution, or study context explicitly inside the paragraph so the
     reader knows where the story happened.

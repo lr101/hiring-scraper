@@ -1171,6 +1171,8 @@ class PipelineTests(unittest.TestCase):
             self.assertNotIn(cv['entries']['work-1']['bullets']['u-base-bullet']['text'], prompt)
             self.assertIn(duplicate_employer['units'][0]['text'], prompt)
             self.assertIn(other_employer['units'][0]['text'], prompt)
+            work_slots = json.loads(prompt.split('\nWORK SLOTS\n')[1].split('\n\n')[0])
+            self.assertEqual(work_slots, ['work-1', 'work-3'])
             groups = json.loads(prompt.split('\nEXAMPLE SLOTS\n')[1])
             self.assertEqual(set(groups['work-3']['supplemental']), {'evidence:1'})
             self.assertEqual(groups['work-3']['entries']['work-3']['location'], 'North Cove')
@@ -1299,6 +1301,8 @@ class PipelineTests(unittest.TestCase):
         )
 
         groups, response = pipeline._letter_contract(base, evidence)
+        self.assertEqual(pipeline._work_slots(groups), ['work-3'])
+        self.assertEqual(pipeline._work_slots({k: v for k, v in groups.items() if k != 'work-3'}), [])
         mirai_group = groups['work-3']
         self.assertEqual(mirai_group['supplemental'], {})
         self.assertEqual(set(mirai_group['entries']['work-3']['supplemental']), {'evidence:1'})
@@ -3077,6 +3081,13 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
         review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
         self.assertIn('Apply a swap test', letter_prompt)
+        self.assertIn('Start with WORK SLOTS', letter_prompt)
+        self.assertIn('at most one academic example', letter_prompt)
+        self.assertIn('concrete use case', letter_prompt)
+        self.assertIn('Skip the discovery story', letter_prompt)
+        self.assertIn('indirect question formulas', letter_prompt)
+        self.assertIn('direct statements of interest', review_prompt)
+        self.assertIn('multiple academic examples', review_prompt)
         self.assertIn('Stay fair to former colleagues', letter_prompt)
         self.assertIn('explain legal pathways', letter_prompt)
         self.assertIn('legal-pathway explanations', review_prompt)
@@ -3562,6 +3573,20 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertIn('Partizip II', cv_prompt)
         self.assertIn('Nominalstil', cv_prompt)
         self.assertIn('Partizip-II', review_prompt)
+
+    def test_company_brief_keeps_product_use_case_ahead_of_long_marketing_metadata(self):
+        from hiring_scraper.app import company_research
+
+        detail = 'Dispatchers can share route changes with drivers while keeping customer records private.'
+        metadata = 'Reliable logistics solutions for international partners. ' * 20
+        html = f'<meta name="description" content="{metadata}"><h1>Route Desk</h1><p>{detail}</p>'
+        brief, _ = company_research.extract_page_brief(html.encode(), 'https://routes.example/', max_chars=800)
+        self.assertIn('Route Desk', brief)
+        self.assertIn(detail, brief)
+        self.assertLessEqual(len(brief), 800)
+        meta_only = b'<meta name="description" content="Regional freight services">'
+        self.assertEqual(company_research.extract_page_brief(meta_only, 'https://routes.example/')[0],
+                         'Regional freight services')
 
     def test_company_research_flows_into_letter_prompt_and_grounding_without_changing_digest(self):
         from types import SimpleNamespace

@@ -27,6 +27,14 @@ Review priorities
      `content` finding — do not force an artificial benefit bridge). Flag if an example omits the
      employer or study context it came from, or if verified work authorization or relevant working
      languages from EVIDENCE were omitted.
+   - Check whether the opening explains why one specific aspect of the employer's work matters
+     to this applicant. If it only lists business areas, suggest a supported use case from JOB
+     and a personal connection. Accept a specific task when company information is thin.
+     Rephrase discovery stories and rhetorical or indirect question formulas in the opening as
+     direct statements of interest in the team's work. Preserve the warm personal introduction.
+   - Flag multiple academic examples or coursework that displaces equally relevant work. Suggest
+     a verified professional alternative as a manual content change when available. Keep a single
+     project that uniquely demonstrates a core requirement. Treat research jobs as work.
    - CV: compare visible CV coverage against TARGETS and MISSING CV KEYWORDS. For a relevant
      missing term supported by an AI unit's own citations, return a clean `rephrase` patch only
      when it reads naturally (never force literal keyword stuffing or invent proficiency). Flag
