@@ -160,9 +160,19 @@ class PostgresConcurrencyTests(unittest.TestCase):
                 application_done.set()
 
         def persist_feed():
+            from contextlib import contextmanager
+            from types import SimpleNamespace
+
+            @contextmanager
+            def begin_worker():
+                with self.factory.begin() as session:
+                    session.execute(text("SET LOCAL lock_timeout = '8s'"))
+                    yield session
+
             try:
-                with patch.object(worker, 'refresh_application_matches_for_jobs',
-                              lambda session, ids, **_kwargs: source_changes.jobs_changed(session, ids)):
+                with patch.object(worker, 'SessionLocal', SimpleNamespace(begin=begin_worker)), \
+                        patch.object(worker, 'refresh_application_matches_for_jobs',
+                                     lambda session, ids, **_kwargs: source_changes.jobs_changed(session, ids)):
                     worker._persist_result(feed_id, run_id, {
                         'state': 'ok', 'status': 200,
                         'parsed_feed': {'complete': False, 'jobs': [

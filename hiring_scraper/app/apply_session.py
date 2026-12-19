@@ -30,6 +30,44 @@ TEXT_CHUNK = 6000
 VIEWPORT = {'width': 1280, 'height': 860}
 MAX_LOG = 400
 MAX_FIELDS = 220
+MAX_FILLED_FIELDS = 100
+MAX_FILLED_VALUE = 4000
+MAX_FILLED_LABEL = 120
+
+_PROFILE_HANDOFF_FIELDS = (
+    ('first_name', 'First name'),
+    ('last_name', 'Last name'),
+    ('email', 'Email'),
+    ('phone', 'Phone'),
+    ('street', 'Street'),
+    ('postal_code', 'Postal code'),
+    ('city', 'City'),
+    ('country', 'Country'),
+    ('linkedin', 'LinkedIn'),
+    ('github', 'GitHub'),
+    ('portfolio', 'Portfolio'),
+    ('website', 'Website'),
+)
+
+
+def profile_handoff_fields(context: dict | None) -> list[dict[str, str]]:
+    if not isinstance(context, dict):
+        return []
+    applicant = context.get('applicant')
+    contact = applicant.get('contact') if isinstance(applicant, dict) else None
+    fields: list[dict[str, str]] = []
+    if isinstance(contact, dict):
+        for key, label in _PROFILE_HANDOFF_FIELDS:
+            raw = contact.get(key)
+            if raw is None:
+                continue
+            value = ' '.join(str(raw).split()).strip()[:MAX_FILLED_VALUE]
+            if value:
+                fields.append({'key': f'profile:{key}', 'label': label, 'value': value})
+    letter = str(context.get('cover_letter_text') or '').strip()
+    if letter:
+        fields.append({'key': 'profile:cover_letter', 'label': 'Cover letter', 'value': letter[:MAX_FILLED_VALUE]})
+    return fields
 
 _SESSIONS: dict[str, 'ApplySession'] = {}
 _REGISTRY_LOCK = threading.Lock()
@@ -286,6 +324,8 @@ class ApplySession:
         self._log: list[dict] = []
         self._seq = 0
         self._lock = threading.Lock()
+        self._filled_fields: list[dict[str, str]] = []
+        self._profile_fields: list[dict[str, str]] = profile_handoff_fields(context)
         self.frame: bytes | None = None
         self.frame_seq = 0
         self.frame_size = (VIEWPORT['width'], VIEWPORT['height'])
@@ -311,10 +351,37 @@ class ApplySession:
             self._log.append({'seq': self._seq, 'kind': kind, 'text': text[:600], 'at': time.time()})
             del self._log[:-MAX_LOG]
 
+    def record_filled_field(self, key: str, label: str, value: str) -> None:
+        clean_key = str(key or '').strip()[:80]
+        if not clean_key:
+            return
+        clean_value = str(value or '').strip()[:MAX_FILLED_VALUE]
+        clean_label = ' '.join(str(label or '').split()).strip()[:MAX_FILLED_LABEL] or 'Field'
+        with self._lock:
+            existing_index = next((idx for idx, item in enumerate(self._filled_fields) if item['key'] == clean_key), None)
+            if not clean_value:
+                if existing_index is not None:
+                    self._filled_fields.pop(existing_index)
+                return
+            entry = {'key': clean_key, 'label': clean_label, 'value': clean_value}
+            if existing_index is not None:
+                self._filled_fields[existing_index] = entry
+            else:
+                self._filled_fields.append(entry)
+                if len(self._filled_fields) > MAX_FILLED_FIELDS:
+                    del self._filled_fields[:-MAX_FILLED_FIELDS]
+
+    def get_document(self, document: str) -> tuple[str, bytes]:
+        item = self.files.get(str(document or ''))
+        if item is None:
+            raise SessionError(404, 'Document unavailable.')
+        return item
+
     def snapshot(self, after: int = 0) -> dict:
         pending = self._chooser
         with self._lock:
             entries = [entry for entry in self._log if entry['seq'] > after]
+            filled_fields = [dict(item) for item in self._filled_fields]
         return {'id': self.id, 'profile_id': self.profile_id, 'job_id': self.job_id, 'state': self.state,
                 'message': self.message, 'summary': self.summary, 'needs_user': self.needs_user,
                 'page_url': self.page_url, 'page_title': self.page_title, 'job_title': self.job_title,
@@ -322,6 +389,8 @@ class ApplySession:
                 'filenames': {key: value[0] for key, value in self.files.items()},
                 'document_labels': dict(self.document_labels),
                 'agent_running': self._agent_active, 'documents': self._default_attachment_keys(),
+                'filled_fields': filled_fields,
+                'profile_fields': [dict(item) for item in self._profile_fields],
                 'smtp_configured': self.smtp_configured, 'allow_email_send': self.allow_email_send,
                 'email_defaults': dict(self.email_defaults),
                 'email_draft': dict(self.email_draft) if self.email_draft else None,
@@ -913,18 +982,28 @@ class ApplySession:
             return 'ok'
         if name == 'fill':
             value = str(args.get('value') if args.get('value') is not None else '')
+            field_type = (await locator.get_attribute('type') or '').casefold()
             await locator.fill(value, timeout=6000)
             await locator.evaluate('el => { el.dataset.radiusTouched = "1"; el.blur(); }')
             self._filled_form_fields += 1
-            self.log('fill', f'{label}: {_preview(value)}')
+            if field_type != 'password':
+                self.record_filled_field(ref, label, value)
+                self.log('fill', f'{label}: {_preview(value)}')
+            else:
+                self.log('fill', f'{label}: (set)')
         elif name == 'type_text':
             value = str(args.get('value') or '')
+            field_type = (await locator.get_attribute('type') or '').casefold()
             await locator.click(timeout=6000)
             await locator.press_sequentially(value, delay=40, timeout=20000)
             await locator.evaluate('el => { el.dataset.radiusTouched = "1"; }')
             await asyncio.sleep(0.8)
             self._filled_form_fields += 1
-            self.log('fill', f'{label}: {_preview(value)}')
+            if field_type != 'password':
+                self.record_filled_field(ref, label, value)
+                self.log('fill', f'{label}: {_preview(value)}')
+            else:
+                self.log('fill', f'{label}: (set)')
         elif name == 'select_option':
             option = str(args.get('option') or '')
             try:
@@ -933,6 +1012,7 @@ class ApplySession:
                 await locator.select_option(value=option, timeout=4000)
             await locator.evaluate('el => { el.dataset.radiusTouched = "1"; }')
             self._filled_form_fields += 1
+            self.record_filled_field(ref, label, option)
             self.log('fill', f'{label}: {option}')
         elif name == 'set_checked':
             checked = bool(args.get('checked', True))
