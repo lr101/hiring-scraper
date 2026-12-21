@@ -138,6 +138,10 @@ def _deduplicate_pending_roles(session: Session, profile_ids, states):
             if row.status == 'new' and not keys.isdisjoint(dismissed[row.profile_id]):
                 dismissed_copies.add(pair)
             parents[pair] = pair
+            # A generic careers page gives no vacancy identity. Still honor Apply's
+            # history above, but don't join pending listings by title alone.
+            if not dedicated:
+                continue
             seen = owners[row.profile_id]
             roots = {representative(seen.setdefault(key, pair)) for key in keys}
             roots.add(pair)
