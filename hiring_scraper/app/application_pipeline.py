@@ -2513,7 +2513,7 @@ def _email_body_issues(
     if email_words > 130:
         issues.append(_ProseIssue(
             'letter_email_too_long',
-            f'email_body has {email_words} words; keep the application email brief (around 50 to 85 words, at most 130).',
+            f'email_body has {email_words} words; keep the application email brief (two short paragraphs, at most 130 words).',
             'review_format',
             'The application email body is too long.',
         ))
@@ -2581,7 +2581,7 @@ def _email_body_issues(
     elif not _email_has_role_or_company_anchor(first_email_paragraph, title, company):
         issues.append(_ProseIssue(
             'letter_email_opening',
-            'Paragraph 1 of email_body must name the advertised role or employer naturally, followed by a warm line showing genuine interest in this role or company.',
+            'Paragraph 1 of email_body must name the advertised role in the attachment sentence.',
             'review_format',
             'The application email opening paragraph did not reference the advertised role or employer.',
         ))
@@ -2626,9 +2626,9 @@ def _email_body_issues(
         if emp_pat.search(email_body_text):
             issues.append(_ProseIssue(
                 'letter_email_mentions_past_employer',
-                f'Do not mention previous employers ({emp_label}) in email_body; keep past jobs in the CV and cover letter and use a warm, catchy sentence showing genuine interest in this company and role.',
+                f'Do not mention previous employers ({emp_label}) in email_body; keep work history and motivation in the cover letter.',
                 'review_style',
-                f'The application email mentions a previous employer ({emp_label}); keep work history in the cover letter and focus the email on friendly interest in this role.',
+                f'The application email mentions a previous employer ({emp_label}); keep work history in the cover letter.',
             ))
             break
     return issues
