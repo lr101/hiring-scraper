@@ -3043,7 +3043,8 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
     def test_letter_prompt_guides_short_friendly_job_focused_email_without_phone(self):
         prompt = pipeline._instructions('letter')
         self.assertIn('`email_body`', prompt)
-        self.assertIn('Friendly, direct first-person opener', prompt)
+        self.assertIn('im Anhang dieser E-Mail finden Sie meine Bewerbungsunterlagen', prompt)
+        self.assertIn('Do not explain why', prompt)
         self.assertIn('`contact_name`', prompt)
         self.assertIn('attached CV and cover letter', prompt)
         self.assertIn('NO previous jobs or CV bullets in `email_body`', prompt)
@@ -3214,14 +3215,14 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         reply = letter_reply()
         reply['email_body'] = {
             'paragraphs': [
-                'Ich bewerbe mich um die Stelle als Designerin.',
-                'Meinen Lebenslauf und mein Anschreiben habe ich dieser E-Mail angehängt.',
+                'Im Anhang dieser E-Mail finden Sie meine Bewerbungsunterlagen für die Stelle als Designerin.',
+                'Bei eventuellen Rückfragen stehe ich Ihnen gerne zur Verfügung.',
             ],
             'sources': ['job'],
         }
         letter = pipeline._letter_draft(reply, inp, base)
-        self.assertTrue(letter.email_body.startswith('ich bewerbe mich um die Stelle'))
-        self.assertIn('E-Mail angehängt.', letter.email_body)
+        self.assertTrue(letter.email_body.startswith('im Anhang dieser E-Mail'))
+        self.assertIn('für die Stelle als Designerin.', letter.email_body)
 
         for bad_opening in (
             'Die Planung und Koordination von Produktentwicklungsprojekten spricht mich an, weil dabei Anforderungen und Teamabstimmung zusammenkommen.',

@@ -2331,16 +2331,16 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
     if german:
         greeting = salutation or 'Liebes Team,'
         closing = 'Mit freundlichen Grüßen'
-        opener = 'gerne' if greeting.rstrip().endswith(',') else 'Gerne'
+        opener = 'im' if greeting.rstrip().endswith(',') else 'Im'
         role_phrase = (
             f'den Bereich {prose_title}'
             if editorial.is_german_area_title(prose_title)
             else f'die Stelle als {prose_title}'
         )
         fallback_body = (
-            f'{opener} schicke ich Ihnen meine Bewerbung für {role_phrase}.\n\n'
-            'Lebenslauf und Anschreiben finden Sie im Anhang. '
-            'Ich freue mich darauf, Sie in einem persönlichen Gespräch kennenzulernen.'
+            f'{opener} Anhang dieser E-Mail finden Sie meine Bewerbungsunterlagen für {role_phrase}.\n\n'
+            'Bei eventuellen Rückfragen stehe ich Ihnen gerne zur Verfügung. '
+            'Ich freue mich, von Ihnen zu hören und mich persönlich bei Ihnen vorstellen zu können.'
         )
     else:
         greeting = salutation or 'Dear Hiring Team,'
