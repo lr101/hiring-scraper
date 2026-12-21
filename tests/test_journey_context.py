@@ -60,6 +60,105 @@ class JourneyContextTests(unittest.TestCase):
             profile_id=self.pid, job_id=job.id, state=state, updated_at=at or utcnow(),
             record={'id': f't{job.id}', 'kind': 'prepare', 'state': state, 'stage': 'letter', 'error': 'boom'}))
 
+    def test_pending_reposts_keep_saved_role_across_stages_and_sorts(self):
+        saved, board, translated = self.jobs
+        saved.title = 'Backend Engineer'
+        board.title = self.elsewhere.title = 'Backend Engineer (m/w/d)'
+        translated.title = 'Backend Entwickler'
+        board.raw_metadata = {'apply_url': 'https://lumen.test/apply/42?utm_source=board'}
+        translated.raw_metadata = {'apply_url': 'https://lumen.test/apply/42'}
+        source_changes.jobs_changed(self.session, [job.id for job in [*self.jobs, self.elsewhere]])
+        self.save(saved, 'open')
+        for job in (board, translated, self.elsewhere):
+            self.save(job, 'new')
+
+        page = self.journey(statuses='new', limit=1)
+        self.assertEqual(page['total'], 1)
+        self.assertEqual(page['items'][0]['id'], self.elsewhere.id)
+        self.assertEqual(page['counts']['open'], 1)
+        self.assertEqual({item['id'] for item in self.journey(sort='posted')['items']},
+                         {saved.id, self.elsewhere.id})
+        self.assertEqual(self.journey(statuses='new', offset=1)['items'], [])
+        self.save(saved, 'waiting_for_reply')
+        self.assertEqual([item['id'] for item in self.journey(statuses='new')['items']], [self.elsewhere.id])
+
+    def test_pending_reposts_ignore_generic_apply_links_and_keep_unresolved_send(self):
+        first, second, other = self.jobs
+        first.title = second.title = 'Backend Engineer'
+        first.raw_metadata = other.raw_metadata = {'apply_url': 'https://lumen.test/apply'}
+        source_changes.jobs_changed(self.session, [job.id for job in self.jobs])
+        for job in self.jobs:
+            self.save(job, 'new')
+        self.assertEqual(self.journey()['counts']['new'], 2)
+        self.save(second, 'open')
+        self.session.add(AutoApplication(profile_id=self.pid, job_id=first.id, vacancy_key='pending',
+                                         channel='form', target=first.url, mode='live', state='uncertain',
+                                         send_attempted=True))
+        self.session.commit()
+        self.assertEqual({item['id'] for item in self.journey()['items']}, {first.id, other.id})
+
+    def test_dismissing_a_role_does_not_resurface_a_new_copy_or_hide_a_saved_one(self):
+        dismissed, repost, saved = self.jobs
+        for job in self.jobs:
+            job.title = 'Backend Engineer'
+        source_changes.jobs_changed(self.session, [job.id for job in self.jobs])
+        self.save(dismissed, 'not_interested')
+        self.save(repost, 'new')
+        self.assertEqual(self.journey(statuses='new')['total'], 0)
+        self.save(saved, 'open')
+        self.assertEqual({item['id'] for item in self.journey()['items']}, {dismissed.id, saved.id})
+
+    def test_journey_excludes_applied_reposts_before_counting_and_paging(self):
+        from hiring_scraper.app import auto_apply
+
+        applied, repost, different = self.jobs
+        applied.title = 'Backend Engineer (m/w/d)'
+        repost.title = self.elsewhere.title = 'Backend Engineer'
+        applied.raw_metadata = different.raw_metadata = {'apply_url': 'https://lumen.test/apply'}
+        source_changes.jobs_changed(self.session, [job.id for job in [*self.jobs, self.elsewhere]])
+        self.save(applied, 'waiting_for_reply')
+        self.save(repost, 'new')
+        self.save(different, 'new')
+        self.save(self.elsewhere, 'open')
+        self.assertTrue(auto_apply.company_application_limit(self.session, self.pid, repost)['same_job'])
+        page = self.journey(statuses='new', limit=1)
+        self.assertEqual(page['total'], 1)
+        self.assertEqual(page['counts']['new'], 1)
+        self.assertEqual(page['items'][0]['id'], different.id)
+        self.assertEqual({item['id'] for item in self.journey()['items']},
+                         {applied.id, different.id, self.elsewhere.id})
+
+    def test_journey_recognizes_shared_application_link_and_external_history(self):
+        from hiring_scraper.auto_apply_sheet import company_keys, normalize_title
+
+        sent, repost, imported = self.jobs
+        sent.raw_metadata = {'apply_url': 'https://lumen.test/apply/42?utm_source=board'}
+        repost.raw_metadata = {'apply_url': 'https://lumen.test/apply/42'}
+        source_changes.jobs_changed(self.session, [sent.id, repost.id])
+        self.save(repost, 'open')
+        self.save(imported, 'new')
+        self.save(self.elsewhere, 'new')
+        self.session.add(models.AutoApplySendReceipt(job_id=sent.id))
+        self.session.add(models.ExternalApplication(
+            row_key='sheet', company='Lumen Werke', company_keys=company_keys('Lumen Werke'),
+            title=imported.title, title_key=normalize_title(imported.title), status='interview'))
+        self.session.commit()
+        self.assertEqual([item['id'] for item in self.journey()['items']], [self.elsewhere.id])
+
+    def test_unresolved_send_stays_visible_until_confirmed(self):
+        job = self.jobs[0]
+        self.save(job, 'open')
+        attempt = AutoApplication(profile_id=self.pid, job_id=job.id, vacancy_key='pending', channel='form',
+                                  target=job.url, mode='live', state='uncertain', send_attempted=True)
+        self.session.add(attempt)
+        self.session.flush()
+        self.session.add(models.AutoApplySendReceipt(job_id=job.id, auto_application_id=attempt.id))
+        self.session.commit()
+        self.assertTrue(self.journey()['items'][0]['auto_application']['needs_you'])
+        attempt.state = 'sent'
+        self.session.commit()
+        self.assertEqual(self.journey()['total'], 0)
+
     def test_stage_reason_names_who_moved_each_job_from_stored_evidence(self):
         from hiring_scraper.app import applications, auto_apply, auto_apply_inbox, job_search
         from hiring_scraper.app.models import JobApplication

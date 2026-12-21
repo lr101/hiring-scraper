@@ -1046,24 +1046,20 @@ def _job_dedicated_urls(job: Job) -> set[str]:
     return {u for u in (_dedicated_vacancy_url(job.url), _dedicated_vacancy_url(apply_url)) if u}
 
 
-def _digest_role_keys(job: Job) -> set[str]:
-    keys = {f'url:{url}' for url in _job_dedicated_urls(job)}
-    title_key = normalize_title(job.title)
+def application_role_keys(c_keys, title_key, urls) -> set[str]:
+    keys = {f'url:{url}' for url in urls}
     if title_key:
-        for c_key in job_company_keys(job):
+        for c_key in c_keys:
             keys.add(f'role:{c_key}\0{title_key}')
     return keys
 
 
+def _digest_role_keys(job: Job) -> set[str]:
+    return application_role_keys(job_company_keys(job), normalize_title(job.title), _job_dedicated_urls(job))
+
+
 def _same_role_as_job(other_job: Job, c_keys: tuple[str, ...], title_key: str, job_urls: set[str]) -> bool:
-    if job_urls and (_job_dedicated_urls(other_job) & job_urls):
-        return True
-    if not c_keys or not title_key:
-        return False
-    other_title = normalize_title(other_job.title)
-    if not other_title or other_title != title_key:
-        return False
-    return bool(set(c_keys).intersection(job_company_keys(other_job)))
+    return not _digest_role_keys(other_job).isdisjoint(application_role_keys(c_keys, title_key, job_urls))
 
 
 def _ledger_row_blocks_vacancy(mode: str):
@@ -1270,6 +1266,10 @@ def _format_company_block(block: _CompanyBlock, company_name: str | None, now: d
     }
 
 
+APPLIED_ROLE_STATUSES = ('waiting_for_reply', 'automated_application', 'interview', 'accepted', 'rejected')
+APPLIED_SHEET_STATUSES = ('applied', 'interview', 'accepted', 'rejected')
+
+
 def company_application_limit(
     session: Session,
     profile_id: int,
@@ -1293,9 +1293,8 @@ def company_application_limit(
         )
     ).unique().all()
 
-    applied_same_job_statuses = ('waiting_for_reply', 'automated_application', 'interview', 'accepted', 'rejected')
     for app in tracked_apps:
-        if app.status not in applied_same_job_statuses:
+        if app.status not in APPLIED_ROLE_STATUSES:
             continue
         if app.job_id in job_ids or (app.job is not None and _same_role_as_job(app.job, c_keys, title_key, job_urls)):
             return _format_company_block(
@@ -1356,7 +1355,7 @@ def company_application_limit(
         sheet_conds.append(and_(ExternalApplication.company_keys.overlap(list(c_keys)),
                                 ExternalApplication.title_key == title_key))
     same_sheet = session.scalar(select(ExternalApplication).where(
-        ExternalApplication.status.in_(('applied', 'interview', 'accepted', 'rejected')),
+        ExternalApplication.status.in_(APPLIED_SHEET_STATUSES),
         or_(*sheet_conds),
     ).limit(1))
     if same_sheet is not None:
