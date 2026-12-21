@@ -95,7 +95,7 @@ class ContactPersonDiscoveryTests(unittest.TestCase):
             job_description='Ihre Ansprechpartnerin für diese Position ist Anna Müller (a.mueller@orbit-werke.de).',
             company_name='Orbit Werke GmbH',
         )
-        self.assertTrue(body.startswith('Liebe Frau Müller,\n\ngerne schicke ich Ihnen'))
+        self.assertTrue(body.startswith('Liebe Frau Müller,\n\nim Anhang dieser E-Mail'))
 
 
 class FallbackEmailDiscoveryTests(unittest.TestCase):

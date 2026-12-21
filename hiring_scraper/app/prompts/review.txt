@@ -73,10 +73,10 @@ Review priorities
        automatically. Do NOT flag a missing greeting/sign-off or a German lowercase opening word
        after a comma-ended `prepended_salutation` (that casing is grammatically required).
      - You may emit `rephrase` or `shorten` patches with `document: "letter"` and
-       `unit_id: "u-letter-email"` (using `\n\n` between paragraphs) to fix mentions of previous
-       employers or CV achievements (keep past jobs in the cover letter and replace with a warm,
-       catchy line showing genuine interest in this specific role/project/company), generic fit
-       claims, cliché wording, wrong gendered role form, verbatim duplication of `letter_opening`,
+       `unit_id: "u-letter-email"` (using `\n\n` between paragraphs) to remove previous employers,
+       CV achievements, motivation and fit claims. Keep the email to the role, attachments, requested
+       logistics and a brief invitation to get in touch. You may also fix cliché wording,
+       wrong gendered role form, verbatim duplication of `letter_opening`,
        or a merged attachment-and-logistics sentence (keep attachments and each requested logistics
        item in separate sentences). Emit a finding for unsupported claims or missing
        role/attachment references.

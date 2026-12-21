@@ -246,7 +246,7 @@ _INVISIBLE_TITLE_RE = re.compile(r'[\u00ad\u200b-\u200d\u2060\ufeff]')
 _JOB_TITLE_GENDER_TAG_RE = re.compile(
     r'\s*(?:'
     r'[\(\[]\s*(?:all\s+genders?|gn|div(?:ers)?/[mfw]/[mfw]|'
-    r'[mfw]/[mfw]/(?:d(?:iv)?|x|n|gn)|[mfw]/(?:d(?:iv)?|x|n)/[mfw]|'
+    r'[mfw]\s*[/|]\s*[mfw]\s*[/|]\s*(?:d(?:iv)?|x|n|gn)|[mfw]/(?:d(?:iv)?|x|n)/[mfw]|'
     r'(?:d(?:iv)?|x|n)/[mfw]/[mfw]|m/w|w/m|m/f|f/m)\s*[\)\]]'
     r'|(?:[,–—/-]\s*|\s+)(?:all\s+genders?|[mfw]/[mfw]/(?:d(?:iv)?|x|n|gn)|'
     r'(?:d(?:iv)?|x|n)/[mfw]/[mfw]|[mfw]/(?:d(?:iv)?|x|n)/[mfw])\b'
