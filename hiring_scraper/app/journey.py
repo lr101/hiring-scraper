@@ -34,6 +34,128 @@ JOURNEY_SEARCH_MAX_TERMS = 8
 JOURNEY_SEARCH_BATCH = 1000
 
 
+def _deduplicate_pending_roles(session: Session, profile_ids, states):
+    """Use Apply's role evidence for pending cards only, without merging vacancy groups."""
+    from hiring_scraper.app import auto_apply
+    from hiring_scraper.app.models import AutoApplication, AutoApplySendReceipt, ExternalApplication
+    from hiring_scraper.auto_apply_sheet import company_keys, normalize_title, normalize_url, resolve_company_name
+
+    pending = ('new', 'open', 'in_gots_hand')
+    candidates = {(row.profile_id, row.job_id): row for row in states if row.status in pending}
+    if not candidates:
+        return states
+
+    # Sheet rows and send receipts are shared. Journey decisions belong to one profile.
+    shared = set()
+    sheet_urls = set()
+    for row in session.execute(
+        select(ExternalApplication.company_keys, ExternalApplication.title_key, ExternalApplication.url_key,
+               ExternalApplication.matched_job_id, JobVacancyGroup.vacancy_group_id)
+        .outerjoin(JobVacancyGroup, JobVacancyGroup.job_id == ExternalApplication.matched_job_id)
+        .where(ExternalApplication.status.in_(auto_apply.APPLIED_SHEET_STATUSES))
+        .execution_options(yield_per=500)
+    ):
+        shared.update(auto_apply.application_role_keys(row.company_keys, row.title_key, ()))
+        if row.matched_job_id:
+            shared.add(f'job:{row.matched_job_id}')
+        if row.vacancy_group_id:
+            shared.add(f'vg:{row.vacancy_group_id}')
+        if row.url_key:
+            sheet_urls.add(row.url_key)
+
+    # A receipt is reserved before submission. Keep unresolved attempts visible for reconciliation.
+    receipts = select(AutoApplySendReceipt.job_id, None, None).outerjoin(
+        AutoApplication, AutoApplication.id == AutoApplySendReceipt.auto_application_id
+    ).where(or_(AutoApplySendReceipt.auto_application_id.is_(None), AutoApplication.state == 'sent'))
+    tracked = select(JobApplication.job_id, JobApplication.profile_id, JobApplication.status).where(
+        JobApplication.profile_id.in_(profile_ids),
+        JobApplication.status.in_((*pending, 'not_interested', *auto_apply.APPLIED_ROLE_STATUSES)),
+    ).union_all(receipts).subquery()
+    employer, source = aliased(Company), aliased(Company)
+    unresolved = select(AutoApplication.profile_id, AutoApplication.job_id).where(
+        AutoApplication.profile_id.in_(profile_ids), AutoApplication.mode == 'live',
+        AutoApplication.state.in_(('sending', 'uncertain', 'needs_manual', 'awaiting_approval')),
+    ).distinct().subquery()
+    roles = select(
+        tracked, unresolved.c.job_id.label('needs_attention'), Job.title, Job.url,
+        Job.raw_metadata['apply_url'].as_string().label('apply_url'),
+        Job.raw_metadata['company_name'].as_string().label('metadata_name'),
+        employer.name.label('employer'), source.name.label('source'), source.category,
+        JobVacancyGroup.vacancy_group_id,
+    ).join_from(tracked, Job, Job.id == tracked.c.job_id).join(JobFeed, JobFeed.id == Job.feed_id).join(
+        source, source.id == JobFeed.company_id
+    ).outerjoin(employer, employer.id == Job.employer_company_id).outerjoin(
+        JobVacancyGroup, JobVacancyGroup.job_id == Job.id
+    )
+    roles = roles.outerjoin(unresolved, and_(unresolved.c.job_id == tracked.c.job_id,
+                                            unresolved.c.profile_id == tracked.c.profile_id))
+    applied = {pid: set() for pid in profile_ids}
+    dismissed = {pid: set() for pid in profile_ids}
+    dismissed_copies = set()
+    owners = {pid: {} for pid in profile_ids}
+    parents = {}
+    blocked = set()
+    attention = set()
+
+    def representative(pair):
+        while parents[pair] != pair:
+            parents[pair] = parents[parents[pair]]
+            pair = parents[pair]
+        return pair
+
+    def priority(pair):
+        row = candidates[pair]
+        return (pair in attention, pair in blocked, row.status != 'new',
+                pair in dismissed_copies, not row.auto_created,
+                row.match_rank, row.discovered_rank, -row.id)
+
+    # Read history first, then connect pending cards by title or dedicated URL.
+    # A board posting can link two otherwise unrelated-looking copies.
+    roles = roles.order_by(tracked.c.status.in_(pending).nulls_first())
+    for row in session.execute(roles.execution_options(yield_per=500)):
+        name = resolve_company_name(row.employer, row.source, row.category, row.metadata_name)
+        urls = (row.url, row.apply_url)
+        dedicated = {key for url in urls if (key := auto_apply._dedicated_vacancy_url(url))}
+        keys = auto_apply.application_role_keys(company_keys(name), normalize_title(row.title), dedicated)
+        keys.add(f'job:{row.job_id}')
+        if row.vacancy_group_id:
+            keys.add(f'vg:{row.vacancy_group_id}')
+        if row.profile_id is None:
+            shared.update(keys)
+        elif row.status == 'not_interested':
+            dismissed[row.profile_id].update(keys)
+        elif row.status not in pending:
+            applied[row.profile_id].update(keys)
+        else:
+            pair = (row.profile_id, row.job_id)
+            if pair not in candidates:
+                continue
+            if row.needs_attention:
+                attention.add(pair)
+            if (not keys.isdisjoint(shared) or not keys.isdisjoint(applied[row.profile_id])
+                    or (sheet_urls and any(normalize_url(url) in sheet_urls for url in urls))):
+                blocked.add(pair)
+            if row.status == 'new' and not keys.isdisjoint(dismissed[row.profile_id]):
+                dismissed_copies.add(pair)
+            parents[pair] = pair
+            # A generic careers page gives no vacancy identity. Still honor Apply's
+            # history above, but don't join pending listings by title alone.
+            if not dedicated:
+                continue
+            seen = owners[row.profile_id]
+            roots = {representative(seen.setdefault(key, pair)) for key in keys}
+            roots.add(pair)
+            winner = max(roots, key=priority)
+            for root in roots:
+                parents[root] = winner
+
+    # Preserve every unresolved send, even if two copies need reconciliation.
+    winners = {pair for pair, parent in parents.items() if pair == parent}
+    visible = attention | (winners - blocked - dismissed_copies)
+    return [row for row in states if (row.profile_id, row.job_id) not in parents
+            or (row.profile_id, row.job_id) in visible]
+
+
 def journey_search_job_ids(session: Session, job_ids: set[int], search: str) -> set[int]:
     """Jobs whose title, employer, location or department contain every search word."""
     terms = list(dict.fromkeys(search.lower().split()))[:JOURNEY_SEARCH_MAX_TERMS]
@@ -429,6 +551,7 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
                         or session.scalar(select(MatchDirtyJob.job_id).limit(1)) is not None)
 
     canonical_states = canonical_application_states(session, selected_ids)
+    canonical_states = _deduplicate_pending_roles(session, selected_ids, canonical_states)
     search = ' '.join((q or '').split())
     if search:
         found = journey_search_job_ids(session, {row.job_id for row in canonical_states}, search)
