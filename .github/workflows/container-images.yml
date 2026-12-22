@@ -196,7 +196,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/radius-ai-runtimes
-          key: ai-runtimes-linux-x64-${{ hashFiles('runtime/codex/package-lock.json', 'runtime/claude/package-lock.json', 'runtime/antigravity/manifest.json') }}
+          key: ai-runtimes-linux-x64-${{ hashFiles('runtime/codex/package-lock.json', 'runtime/claude/package-lock.json', 'runtime/antigravity/manifest.json', 'runtime/agent-browser/package-lock.json') }}
 
       - name: Install pinned AI subscription runtimes
         env:
@@ -206,6 +206,7 @@ jobs:
           codex_runtime_dir="$runtimes_dir/codex"
           claude_runtime_dir="$runtimes_dir/claude"
           antigravity_runtime_dir="$runtimes_dir/antigravity"
+          agent_browser_runtime_dir="$runtimes_dir/agent-browser"
           if [[ "$AI_RUNTIMES_CACHE_HIT" != "true" ]]; then
             rm -rf "$runtimes_dir"
             mkdir -p "$runtimes_dir"
@@ -214,6 +215,8 @@ jobs:
             npm --prefix runtime/claude ci --ignore-scripts
             node runtime/claude/export-runtime.mjs "$claude_runtime_dir"
             node runtime/antigravity/export-runtime.mjs "$antigravity_runtime_dir"
+            npm --prefix runtime/agent-browser ci --ignore-scripts
+            node runtime/agent-browser/export-runtime.mjs "$agent_browser_runtime_dir"
           fi
           codex_state_dir="$RUNNER_TEMP/radius-codex-state"
           mkdir -p "$codex_state_dir"
@@ -221,10 +224,16 @@ jobs:
           "$codex_runtime_dir/bin/codex" --version
           "$claude_runtime_dir/bin/claude" --version
           "$antigravity_runtime_dir/bin/agy" --version
+          "$agent_browser_runtime_dir/bin/agent-browser" --version
+          shopt -s nullglob
+          shells=("$PLAYWRIGHT_BROWSERS_PATH"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell)
           {
             printf 'RADIUS_CODEX_BIN=%s/bin/codex\n' "$codex_runtime_dir"
             printf 'RADIUS_CLAUDE_BIN=%s/bin/claude\n' "$claude_runtime_dir"
             printf 'RADIUS_ANTIGRAVITY_BIN=%s/bin/agy\n' "$antigravity_runtime_dir"
+            printf 'RADIUS_AGENT_BROWSER_BIN=%s/bin/agent-browser\n' "$agent_browser_runtime_dir"
+            printf 'AGENT_BROWSER_EXECUTABLE_PATH=%s\n' "${shells[0]}"
+            printf 'AGENT_BROWSER_NO_VERSION_CHECK=1\n'
             printf 'RADIUS_CODEX_STATE_DIR=%s\n' "$codex_state_dir"
           } >> "$GITHUB_ENV"
 
@@ -244,7 +253,7 @@ jobs:
         if: matrix.shard == 1
         env:
           RADIUS_APPLY_BROWSER_TESTS: '1'
-        run: uv run python -m unittest -v tests.apply_session.test_apply_session
+        run: uv run python -m unittest -v tests.apply_session.test_apply_session tests.test_auto_apply_browser tests.test_agent_browser_backend
 
       - name: Check browser memory and process baselines
         if: matrix.shard == 1

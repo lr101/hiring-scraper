@@ -69,6 +69,7 @@ jobs:
           git checkout -B "$branch"
           git add runtime/codex/package.json runtime/codex/package-lock.json \
                   runtime/claude/package.json runtime/claude/package-lock.json \
+                  runtime/agent-browser/package.json runtime/agent-browser/package-lock.json \
                   runtime/antigravity/manifest.json \
                   runtime/playwright/requirements.txt uv.lock
           git commit -m "chore(deps): upgrade pinned AI runtimes and Playwright"

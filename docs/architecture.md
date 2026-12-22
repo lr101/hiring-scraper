@@ -54,7 +54,7 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
   `tests/test_postgres_idle_cost.py` measures every worker's idle cycle at two inventory
   sizes and fails if its cost grows; add new poll loops to it.
 
-- Bound browser slots per process and parser work per page. Treat truncated input as partial. On shutdown, stop claiming work and let expired leases recover unfinished tasks.
+- Bound browser slots per process and parser work per page. Treat truncated input as partial. On shutdown, stop claiming work and let expired leases recover unfinished tasks. Interactive Apply Prep and autonomous website Auto-apply share the bounded `agent-browser` CDP backend and per-session daemon teardown documented in [auto-apply](auto-apply.md#browser-automation-backend-agent-browser-over-cdp).
 
 ## HTML posting feeds
 

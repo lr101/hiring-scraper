@@ -145,6 +145,31 @@ the verified PDFs, creates/logs into necessary accounts and accepts application 
 consent. Optional newsletters, talent pools and marketing are not authorised. Each browser mutation
 rechecks the live gate, website opt-in, claim, eligibility and documents.
 
+#### Browser automation backend (`agent-browser` over CDP)
+
+Both interactive Apply Prep (`ApplySession`) and autonomous website Auto-apply (`AutonomousApplySession`)
+use the pinned `agent-browser` CLI (`runtime/agent-browser/`, exported to `/opt/radius-agent-browser/bin/agent-browser`
+in the release image) over CDP by default whenever the binary is available (`RADIUS_APPLY_BROWSER_BACKEND=auto`),
+pointing `AGENT_BROWSER_EXECUTABLE_PATH` at the existing Chromium binary rather than downloading a second browser.
+The AI model never gets shell access to `agent-browser`; every action still flows through Radius's MCP tool server
+(`hiring_scraper/app/apply_mcp.py`) and enforces all Radius invariants before executing:
+
+* **Context-preserving snapshots & bounded output:** `observe` captures `agent-browser snapshot -c` (compact tree,
+  preserving screening questions, upload slot headings, cross-origin iframes, and Shadow DOM) bounded by
+  `RADIUS_AGENT_BROWSER_MAX_OUTPUT` (default `18000`, clamped to `2000–80000`), alongside structured DOM frame
+  metadata (`f0eN` refs, validation errors, and toggle `pressed` state).
+* **ATS edge-case handling:** `upload_file` resolves hidden `<input type="file">` controls (inside labels, dropzones,
+  and cross-origin iframes) or intercepts file choosers when clicking upload buttons; `fill` normalizes full dates on
+  decomposed HTML5 `<input type="date">` spinbuttons and falls back to keystroke typing on autocomplete/combobox
+  inputs that ignore synthetic fills; covered custom selects/controls fall back safely after passing all guards; and
+  modal/Radix dropdowns report `overlay_open` and refuse stale background refs cleanly until refreshed.
+* **SSRF, live takeover & daemon teardown:** Playwright attaches to the `agent-browser`-owned Chromium over CDP on
+  `about:blank` before any external URL is opened, keeping `_route` SSRF (`_public_host`) and unauthorized non-GET
+  POST blocking, live `Page.startScreencast` streaming, manual `user_input`, and manual `choose_file` intact. Every
+  session isolates its daemon socket under its private `0o700` temp directory and terminates both the daemon and
+  browser process on close, timeout, or failure. Set `RADIUS_APPLY_BROWSER_BACKEND=playwright` to use the legacy
+  Playwright-only backend, or `agent-browser` to require it strictly without fallback.
+
 Account passwords are generated and reused per exact site origin and applicant email, stored in
 mode-0600 files in `RADIUS_AUTO_APPLY_ACCOUNTS_DIR`. Compose stores these in the persistent
 `radius_codex` volume; local development defaults to `RADIUS_CODEX_STATE_DIR/application-accounts`
@@ -218,6 +243,10 @@ last attempt, or is older than max(2 × interval, 6 h).
 | Variable | Purpose |
 |---|---|
 | `RADIUS_AUTO_APPLY_LIVE=1` | Server gate for live email and website submission. |
+| `RADIUS_APPLY_BROWSER_BACKEND` | Browser backend for interactive Apply Prep and autonomous website Auto-apply: `auto` (default: uses `agent-browser` when installed, else `playwright`), `agent-browser` (strict), or `playwright`. |
+| `RADIUS_AGENT_BROWSER_BIN` | Optional path to the pinned `agent-browser` binary (image default `/opt/radius-agent-browser/bin/agent-browser`). |
+| `AGENT_BROWSER_EXECUTABLE_PATH` | Existing Chromium executable used by `agent-browser` (image default `/opt/radius-chromium/chrome-headless-shell`). |
+| `RADIUS_AGENT_BROWSER_MAX_OUTPUT` | Character cap for compact accessibility snapshots (`2000–80000`, default `18000`). |
 | `RADIUS_AUTO_APPLY_TIMEZONE` | IANA timezone for the `07:00–22:00` live sending window (defaults to `TZ`, then `Europe/Berlin`). |
 | `RADIUS_AUTO_APPLY_ACCOUNTS_DIR` | Private persistent account-password directory for website automation. |
 | `RADIUS_APPLY_SMTP_HOST`, `_PORT` (587), `_USER`, `_PASSWORD` or `_PASSWORD_FILE` | SMTP mailbox. |

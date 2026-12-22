@@ -20,6 +20,8 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 
+from hiring_scraper.app import agent_browser
+
 LOG = logging.getLogger(__name__)
 
 MAX_SESSIONS = 2
@@ -93,9 +95,26 @@ _CONSENT_WORDS = re.compile(
     r'(datenschutz|privacy|consent|einwillig|zustimm|stimme .* zu|agree|terms|agb|nutzungsbedingungen|'
     r'talent ?pool|talentpool|newsletter|marketing|job ?alert|kontaktier)', re.I)
 
+_CAPTCHA_WORDS = re.compile(
+    r'captcha|recaptcha|hcaptcha|turnstile|altcha|not\s+a\s+robot|kein\s+roboter|'
+    r'verify\s+you\s+are\s+human|are\s+you\s+human|human\s+verification|'
+    r'mensch.*bestätig|bot\s+check|anti.?bot|security\s+challenge|datadome',
+    re.I,
+)
+_CAPTCHA_HOSTS = re.compile(
+    r'recaptcha|hcaptcha|challenges\.cloudflare\.com|turnstile|altcha|arkoselabs|funcaptcha|geetest|datadome',
+    re.I,
+)
+
 
 def is_consent(label: str) -> bool:
     return bool(_CONSENT_WORDS.search(' '.join(str(label or '').split())))
+
+
+def is_captcha_text(text: str, *, frame_url: str = '') -> bool:
+    if frame_url and _CAPTCHA_HOSTS.search(frame_url):
+        return True
+    return bool(_CAPTCHA_WORDS.search(' '.join(str(text or '').split())))
 
 
 def is_final_submit(control: dict) -> bool:
@@ -194,8 +213,20 @@ _OBSERVE_JS = r"""
   };
   const filledIn = (scope) => [...scope.querySelectorAll('input,textarea,select')].filter((f) =>
     !/^(hidden|submit|button|search|checkbox|radio|file)$/i.test(f.type || '') && f.value && f.value.trim()).length;
+  const collectAll = (root) => {
+    const out = [];
+    const visit = (node) => {
+      if (!node || !node.querySelectorAll) return;
+      for (const el of node.querySelectorAll(sel)) out.push(el);
+      for (const el of node.querySelectorAll('*')) {
+        if (el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(root);
+    return out;
+  };
   const fields = [], buttons = [], links = [];
-  for (const el of document.querySelectorAll(sel)) {
+  for (const el of collectAll(document)) {
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute('type') || '').toLowerCase();
     if (tag === 'input' && type === 'hidden') continue;
@@ -220,10 +251,16 @@ _OBSERVE_JS = r"""
     }
     if (isButton) {
       const scope = el.form || el.closest('form') || document;
-      buttons.push({ref, text: clean(el.innerText || el.value || el.getAttribute('aria-label') || el.title, 80),
+      const btn = {ref, text: clean(el.innerText || el.value || el.getAttribute('aria-label') || el.title, 80),
                     type: tag === 'button' ? (type || (el.form ? 'submit' : 'button')) : type,
                     disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true',
-                    filled: filledIn(scope)});
+                    filled: filledIn(scope)};
+      const dataState = (el.getAttribute('data-state') || '').toLowerCase();
+      if (el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-selected') === 'true'
+          || ['on', 'checked', 'active', 'selected'].includes(dataState)) {
+        btn.pressed = true;
+      }
+      buttons.push(btn);
       continue;
     }
     const item = {ref, kind: role || (tag === 'input' ? (type || 'text') : tag), label: labelFor(el)};
@@ -256,7 +293,7 @@ _OBSERVE_JS = r"""
     } else {
       item.value = clean(el.value, 300);
       if (el.maxLength > 0) item.max_length = el.maxLength;
-      if (role === 'combobox' || el.getAttribute('aria-autocomplete')) item.autocomplete = true;
+      if (role === 'combobox' || el.getAttribute('aria-autocomplete') || el.getAttribute('list')) item.autocomplete = true;
     }
     const customMissing = !el.required && item.required &&
       (typeof item.checked === 'boolean' ? !item.checked : !item.value);
@@ -288,6 +325,140 @@ _CLICK_INFO_JS = r"""
 }
 """
 
+_CAPTCHA_INFO_JS = r"""
+el => ({
+  frameUrl: location.href,
+  label: [...(el.labels || [])].map(l => l.textContent).join(' '),
+  aria: el.getAttribute('aria-label') || '',
+  id: el.id || '',
+  name: el.name || '',
+  placeholder: el.placeholder || '',
+  title: el.title || '',
+  cls: typeof el.className === 'string' ? el.className : '',
+  text: el.innerText || '',
+  closest: el.closest(
+    '[class*="captcha" i],[id*="captcha" i],[class*="turnstile" i],[id*="turnstile" i],' +
+    '[class*="altcha" i],[id*="altcha" i],[class*="datadome" i],[id*="datadome" i]'
+  ) ? 'captcha' : '',
+})
+"""
+
+_PROBE_DOM_AT_POINT_JS = r"""
+([x, y, hintId, hintName, hintRole, tagToken]) => {
+  const deepElementsAt = (root, px, py) => {
+    const seen = new Set();
+    const out = [];
+    const stack = (root.elementsFromPoint ? root.elementsFromPoint(px, py) : []) || [];
+    for (const el of stack) {
+      if (!seen.has(el)) { seen.add(el); out.push(el); }
+      let cur = el;
+      while (cur && cur.shadowRoot && cur.shadowRoot.elementsFromPoint) {
+        const inner = cur.shadowRoot.elementsFromPoint(px, py) || [];
+        let next = null;
+        for (const sub of inner) {
+          if (!seen.has(sub)) { seen.add(sub); out.push(sub); if (!next && sub !== cur) next = sub; }
+        }
+        if (!next) break;
+        cur = next;
+      }
+    }
+    return out;
+  };
+  const roleMatches = (el, role) => {
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const r = (el.getAttribute('role') || '').toLowerCase();
+    if (!role) return false;
+    if (r === role) return true;
+    if (role === 'button') return tag === 'button' || (tag === 'input' && /^(submit|button|reset|image)$/.test(type));
+    if (role === 'link') return tag === 'a';
+    if (role === 'checkbox') return tag === 'input' && type === 'checkbox';
+    if (role === 'radio') return tag === 'input' && type === 'radio';
+    if (role === 'combobox') return tag === 'select' || (tag === 'input' && (r === 'combobox' || el.hasAttribute('aria-autocomplete')));
+    if (role === 'textbox') return tag === 'textarea' || (tag === 'input' && !/^(checkbox|radio|submit|button|file|hidden)$/.test(type)) || el.isContentEditable;
+    if (role === 'spinbutton') return tag === 'input' && /^(date|number|time|datetime-local|month|week)$/.test(type);
+    if (role === 'option') return tag === 'option' || r === 'option';
+    return false;
+  };
+  let target = null;
+  if (hintId) {
+    target = document.getElementById(hintId);
+  }
+  if (!target && Number.isFinite(x) && Number.isFinite(y)) {
+    const hits = deepElementsAt(document, x, y);
+    if (hintName) target = hits.find(el => el.getAttribute('name') === hintName) || null;
+    if (!target && hintRole) target = hits.find(el => roleMatches(el, hintRole)) || null;
+    if (!target) target = hits.find(el => /^(input|select|textarea|button|a|label)$/i.test(el.tagName)) || hits[0] || null;
+  }
+  if (!target && hintName) {
+    target = document.querySelector(`[name="${CSS.escape(hintName)}"]`);
+  }
+  if (!target) return null;
+  if (tagToken) target.setAttribute('data-radius-ab-probe', tagToken);
+  const ctrl = target.closest('button,a,summary,[role=button],[role=link],[role=menuitem],input,select,textarea,[onclick]') || target;
+  const scope = ctrl.form || ctrl.closest('form') || document;
+  const filled = [...scope.querySelectorAll('input,textarea,select')].filter((f) =>
+    !/^(hidden|submit|button|search|checkbox|radio|file)$/i.test(f.type || '') && f.value && f.value.trim()).length;
+  const tag = ctrl.tagName.toLowerCase();
+  const type = (ctrl.getAttribute('type') || '').toLowerCase();
+  const isChoice = /^(checkbox|radio)$/i.test(type) || /^(checkbox|switch|radio)$/.test(ctrl.getAttribute('role') || '')
+    || !!ctrl.querySelector?.('input[type=checkbox]');
+  const fullLabel = ([...(ctrl.labels || [])].map(l => l.textContent).join(' ') + ' ' +
+    (ctrl.getAttribute('aria-label') || '') + ' ' +
+    (ctrl.closest('label')?.textContent || '') + ' ' +
+    (ctrl.innerText || '')).replace(/\s+/g, ' ').trim();
+  const closestCaptcha = ctrl.closest(
+    '[class*="captcha" i],[id*="captcha" i],[class*="turnstile" i],[id*="turnstile" i],' +
+    '[class*="altcha" i],[id*="altcha" i],[class*="datadome" i],[id*="datadome" i]'
+  ) ? 'captcha' : '';
+  return {
+    frameUrl: location.href,
+    tag,
+    type: tag === 'button' ? (type || (ctrl.form ? 'submit' : 'button')) : type,
+    text: (ctrl.innerText || ctrl.value || ctrl.getAttribute('aria-label') || ctrl.title || '').trim(),
+    hasForm: !!(ctrl.form || ctrl.closest('form')),
+    hasPasswordInForm: !!(ctrl.form || ctrl.closest('form'))?.querySelector('input[type=password]'),
+    filled,
+    isChoice,
+    isFileInput: tag === 'input' && type === 'file',
+    isSelect: tag === 'select',
+    autocomplete: ctrl.getAttribute('role') === 'combobox' || !!ctrl.getAttribute('aria-autocomplete') || !!ctrl.getAttribute('list'),
+    fullLabel,
+    id: ctrl.id || '',
+    name: ctrl.name || '',
+    cls: typeof ctrl.className === 'string' ? ctrl.className : '',
+    closestCaptcha,
+    validationMessage: (ctrl.validationMessage || '').slice(0, 120),
+    value: type === 'password' ? (ctrl.value ? '(set)' : '') : (
+      ctrl.isContentEditable ? ctrl.innerText : (tag === 'select' ? (ctrl.selectedOptions[0]?.label || '') : (ctrl.value || ''))
+    ).slice(0, 300),
+    checked: typeof ctrl.checked === 'boolean' ? ctrl.checked : (ctrl.getAttribute('aria-checked') === 'true' ? true : undefined),
+    pressed: ctrl.getAttribute('aria-pressed') === 'true' || ctrl.getAttribute('aria-selected') === 'true'
+      || ['on', 'checked', 'active', 'selected'].includes((ctrl.getAttribute('data-state') || '').toLowerCase()),
+  };
+}
+"""
+
+_SET_DATE_INPUT_JS = r"""
+(el, isoDate) => {
+  const input = (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'date')
+    ? el
+    : (el.closest('label')?.querySelector('input[type="date"]')
+       || el.parentElement?.querySelector('input[type="date"]'));
+  if (!input) return null;
+  const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  if (proto && proto.set) {
+    proto.set.call(input, isoDate);
+  } else {
+    input.value = isoDate;
+  }
+  input.dataset.radiusTouched = '1';
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+  input.dispatchEvent(new Event('change', {bubbles: true}));
+  return input.value;
+}
+"""
+
 
 class ApplySession:
     def __init__(self, *, profile_id: int, job_id: int, url: str, title: str, context: dict,
@@ -295,10 +466,17 @@ class ApplySession:
                  document_labels: dict[str, str] | None = None,
                  allow_email_send: bool = False, smtp_configured: bool = False,
                  email_defaults: dict[str, str] | None = None, email_sender=None,
-                 own_emails: frozenset[str] = frozenset()):
+                 own_emails: frozenset[str] = frozenset(),
+                 backend: str | None = None):
         self.id = secrets.token_urlsafe(18)
         self.profile_id, self.job_id, self.start_url, self.job_title = profile_id, job_id, url, title
         self.context, self.files, self.autostart = context, files, autostart
+        self.backend: str = (backend or '').strip().lower().replace('_', '-')
+        self._ab: agent_browser.AgentBrowserClient | None = None
+        self._ab_refs: dict[str, agent_browser.SnapshotRefInfo] = {}
+        self._ab_overlay_open: bool = False
+        self._ab_snapshot_gen: int = 0
+        self._target_id: str | None = None
         self.document_labels: dict[str, str] = dict(document_labels or {})
         self._default_keys: list[str] | None = None
         self.smtp_configured = bool(smtp_configured)
@@ -396,6 +574,7 @@ class ApplySession:
                 'email_defaults': dict(self.email_defaults),
                 'email_draft': dict(self.email_draft) if self.email_draft else None,
                 'email_send': dict(self.email_send) if self.email_send else None,
+                'backend': self.backend or None,
                 'viewport': {'width': self.frame_size[0], 'height': self.frame_size[1]}, 'log': entries}
 
     def refresh_documents(self, files: dict[str, tuple[str, bytes]],
@@ -663,23 +842,56 @@ class ApplySession:
         finally:
             self.loop.close()
             self.close()
+            if self._ab is not None:
+                self._ab.force_cleanup_sync()
             shutil.rmtree(self._folder, ignore_errors=True)
 
     async def _main(self):
         from playwright.async_api import async_playwright
         sandbox = os.environ.get('RADIUS_APPLY_CHROMIUM_SANDBOX', '1') != '0'
+        backend = self.backend or agent_browser.selected_backend()
+        self.backend = backend
         async with async_playwright() as playwright:
-            browser = await playwright.chromium.launch(
-                headless=True, chromium_sandbox=sandbox,
-                args=['--disable-dev-shm-usage', '--no-first-run', '--disable-extensions'])
+            browser = None
             try:
-                self.browser_context = await browser.new_context(
-                    viewport=VIEWPORT, locale=self.context.get('locale') or 'de-DE', accept_downloads=False)
+                if backend == 'agent-browser':
+                    self._ab = agent_browser.AgentBrowserClient(
+                        session_folder=self._folder,
+                        session_id=self.id,
+                        locale=self.context.get('locale') or 'de-DE',
+                        viewport=VIEWPORT,
+                        sandbox=sandbox,
+                    )
+                    cdp_url = await self._ab.start()
+                    browser = await playwright.chromium.connect_over_cdp(cdp_url)
+                    self.browser_context = browser.contexts[0] if browser.contexts else await browser.new_context(
+                        viewport=VIEWPORT, locale=self.context.get('locale') or 'de-DE', accept_downloads=False)
+                else:
+                    launch_kwargs: dict = {
+                        'headless': True,
+                        'chromium_sandbox': sandbox,
+                        'args': ['--disable-dev-shm-usage', '--no-first-run', '--disable-extensions'],
+                    }
+                    if not Path(playwright.chromium.executable_path).is_file():
+                        fallback_exe = agent_browser.resolve_chromium_executable()
+                        if fallback_exe:
+                            launch_kwargs['executable_path'] = fallback_exe
+                    browser = await playwright.chromium.launch(**launch_kwargs)
+                    self.browser_context = await browser.new_context(
+                        viewport=VIEWPORT, locale=self.context.get('locale') or 'de-DE', accept_downloads=False)
+
                 await self.browser_context.route('**/*', self._route)
                 self.browser_context.on('page', lambda page: asyncio.ensure_future(self._attach_safely(page)))
                 server = await asyncio.start_unix_server(self._serve_tools, path=self.socket_path)
                 os.chmod(self.socket_path, 0o600)
-                page = await self.browser_context.new_page()
+                if backend == 'agent-browser' and self.browser_context.pages:
+                    page = self.browser_context.pages[0]
+                    try:
+                        await page.set_viewport_size(VIEWPORT)
+                    except PlaywrightError:
+                        pass
+                else:
+                    page = await self.browser_context.new_page()
                 await self._attach(page)
                 try:
                     response = await page.goto(self.start_url, wait_until='domcontentloaded', timeout=45_000)
@@ -700,7 +912,19 @@ class ApplySession:
                             break
             finally:
                 self.stop_agent('Session closed.')
-                await browser.close()
+                try:
+                    if getattr(self, '_cdp', None) is not None:
+                        await self._cdp.send('Page.stopScreencast')
+                        await self._cdp.detach()
+                except Exception:
+                    pass
+                if browser is not None:
+                    try:
+                        await browser.close()
+                    except Exception:
+                        pass
+                if self._ab is not None:
+                    await self._ab.close()
 
     async def _route(self, route):
         request = route.request
@@ -750,6 +974,13 @@ class ApplySession:
         cdp.on('Page.screencastFrame', frame)
         await cdp.send('Page.startScreencast', {'format': 'jpeg', 'quality': 72, 'everyNthFrame': 1,
                                                 'maxWidth': VIEWPORT['width'], 'maxHeight': VIEWPORT['height']})
+        if self._ab is not None:
+            try:
+                target_info = await cdp.send('Target.getTargetInfo')
+                self._target_id = (target_info.get('targetInfo') or {}).get('targetId')
+                await self._ab.sync_tab(self._target_id)
+            except Exception:
+                LOG.debug('Could not sync agent-browser active tab', exc_info=True)
         page.on('framenavigated', lambda f: self._navigated(page, f))
         page.on('close', lambda _: self._page_closed(page))
         if page is not self.browser_context.pages[0]:
@@ -843,6 +1074,546 @@ class ApplySession:
         if frame is None or not re.fullmatch(r'f\d+e\d+', ref or ''):
             raise ToolRefused(f'Unknown ref {ref!r}. Call observe again to get current refs.')
         return frame.locator(f'[data-radius-ref="{ref}"]').first
+
+    def _is_ab_ref(self, ref: str) -> bool:
+        return self._ab is not None and agent_browser.is_ab_ref(ref)
+
+    def _ab_ref_info(self, ref: str) -> agent_browser.SnapshotRefInfo:
+        bare = agent_browser.bare_ab_ref(ref)
+        info = self._ab_refs.get(bare)
+        if info is None:
+            raise ToolRefused(
+                f'Ref {ref!r} is no longer valid (a dropdown, modal, or page update changed the active refs). '
+                'Call observe again to get current refs.'
+            )
+        return info
+
+    def _write_upload_file(self, filename: str, data: bytes) -> Path:
+        uploads_dir = self._folder / 'uploads'
+        uploads_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        safe_name = re.sub(r'[\x00-\x1f\x7f/\\]+', '_', str(filename or 'document.pdf')).strip(' .') or 'document.pdf'
+        if not safe_name.lower().endswith('.pdf'):
+            safe_name += '.pdf'
+        path = uploads_dir / safe_name
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return path
+
+    async def _page_form_stats(self) -> tuple[bool, int]:
+        has_form = False
+        max_filled = 0
+        for frame in getattr(self, 'page', None).frames if getattr(self, 'page', None) else ():
+            if frame.is_detached():
+                continue
+            try:
+                stats = await frame.evaluate(
+                    "() => ({hasForm: !!document.querySelector('form'), "
+                    "filled: [...document.querySelectorAll('input,textarea,select')].filter(f => "
+                    "!/^(hidden|submit|button|search|checkbox|radio|file)$/i.test(f.type || '') "
+                    "&& f.value && f.value.trim()).length})"
+                )
+                if isinstance(stats, dict):
+                    has_form = has_form or bool(stats.get('hasForm'))
+                    max_filled = max(max_filled, int(stats.get('filled') or 0))
+            except PlaywrightError:
+                continue
+        return has_form, max_filled
+
+    async def _probe_ab_dom(self, snap: agent_browser.SnapshotRefInfo, ab_info: dict, *, tag_token: str = ''):
+        page = getattr(self, 'page', None)
+        if page is None:
+            return None, None
+        box = ab_info.get('box')
+        cx = (box['x'] + box['width'] / 2.0) if box and box['width'] > 0 and box['height'] > 0 else float('nan')
+        cy = (box['y'] + box['height'] / 2.0) if box and box['width'] > 0 and box['height'] > 0 else float('nan')
+        hint_id = ab_info.get('id') or ''
+        hint_name = ab_info.get('name') or ''
+        hint_role = (snap.role or ab_info.get('role') or '').lower()
+
+        candidate_frames = []
+        if snap.iframe_ref:
+            candidate_frames = [f for f in page.frames[1:] if not f.is_detached()]
+            if not candidate_frames:
+                candidate_frames = [f for f in page.frames if not f.is_detached()]
+        else:
+            candidate_frames = [page.main_frame] + [f for f in page.frames[1:] if not f.is_detached()]
+
+        for frame in candidate_frames:
+            if frame.is_detached():
+                continue
+            try:
+                dom = await frame.evaluate(
+                    _PROBE_DOM_AT_POINT_JS,
+                    [cx, cy, hint_id, hint_name, hint_role, tag_token],
+                )
+            except PlaywrightError:
+                continue
+            if isinstance(dom, dict):
+                return frame, dom
+        return None, None
+
+    async def _ab_element_metadata(self, ref: str, *, tag_token: str = '') -> dict:
+        snap = self._ab_ref_info(ref)
+        target = agent_browser.normalize_ab_ref(ref)
+        try:
+            ab_info = await self._ab.inspect_ref(target)
+        except agent_browser.AgentBrowserError as error:
+            if error.is_stale_ref:
+                raise ToolRefused(
+                    f'Ref {ref!r} is no longer valid (a dropdown, modal, or page update changed the active refs). '
+                    'Call observe again to get current refs.'
+                ) from None
+            raise ToolRefused(f'Could not inspect {ref!r}: {error.message}') from None
+
+        frame, dom = await self._probe_ab_dom(snap, ab_info, tag_token=tag_token)
+        if dom is None:
+            has_form, filled = await self._page_form_stats()
+            frame_url = getattr(getattr(self, 'page', None), 'url', '') or ''
+        else:
+            has_form = bool(dom.get('hasForm'))
+            filled = int(dom.get('filled') or 0)
+            frame_url = str(dom.get('frameUrl') or '')
+
+        role = (snap.role or ab_info.get('role') or '').lower()
+        elem_type = (dom.get('type') if dom else '') or ab_info.get('type') or ''
+        text = (dom.get('text') if dom else '') or ab_info.get('text') or snap.name or ''
+        full_label = ' '.join(filter(None, (
+            dom.get('fullLabel') if dom else '',
+            ab_info.get('aria_label') or '',
+            snap.name,
+            snap.context,
+            ab_info.get('text') or '',
+        ))).strip()
+        label = _preview(snap.name or (dom.get('fullLabel') if dom else '') or ab_info.get('aria_label') or ab_info.get('name') or text or role or 'field', 60)
+        is_choice = bool(
+            (dom.get('isChoice') if dom else False)
+            or role in {'checkbox', 'radio', 'switch'}
+            or elem_type in {'checkbox', 'radio'}
+        )
+        captcha_haystack = ' '.join(filter(None, (
+            full_label,
+            dom.get('id') if dom else '',
+            dom.get('name') if dom else '',
+            dom.get('cls') if dom else '',
+            dom.get('closestCaptcha') if dom else '',
+            ab_info.get('id') or '',
+            ab_info.get('name') or '',
+            ab_info.get('class') or '',
+            ab_info.get('placeholder') or '',
+            ab_info.get('title') or '',
+        )))
+        is_captcha = is_captcha_text(captcha_haystack, frame_url=frame_url)
+        if not is_captcha and snap.iframe_ref and getattr(self, 'page', None) is not None:
+            # Fail closed if any subframe is a known CAPTCHA provider and we couldn't pin the DOM frame.
+            if frame is None and any(is_captcha_text('', frame_url=f.url) for f in self.page.frames[1:] if not f.is_detached()):
+                is_captcha = True
+
+        return {
+            'ref': target,
+            'bare_ref': snap.ref,
+            'snap': snap,
+            'ab': ab_info,
+            'frame': frame,
+            'dom': dom,
+            'role': role,
+            'type': elem_type,
+            'text': text,
+            'label': label,
+            'full_label': full_label,
+            'is_choice': is_choice,
+            'has_form': has_form,
+            'has_password_in_form': bool(dom.get('hasPasswordInForm')) if dom else False,
+            'filled': filled,
+            'is_captcha': is_captcha,
+            'is_password': elem_type == 'password',
+            'is_file_input': bool(dom.get('isFileInput')) if dom else elem_type == 'file',
+            'is_select': bool(dom.get('isSelect')) if dom else False,
+            'is_date_part': bool(snap.date_label) or elem_type == 'date',
+            'autocomplete': bool(
+                (dom.get('autocomplete') if dom else False)
+                or ab_info.get('aria_autocomplete')
+                or (role == 'combobox' and not (dom.get('isSelect') if dom else False))
+            ),
+        }
+
+    async def _check_not_captcha_locator(self, locator) -> None:
+        info = await locator.evaluate(_CAPTCHA_INFO_JS)
+        if not isinstance(info, dict):
+            return
+        haystack = ' '.join(
+            str(info.get(k) or '')
+            for k in ('label', 'aria', 'id', 'name', 'placeholder', 'title', 'cls', 'text', 'closest')
+        )
+        if is_captcha_text(haystack, frame_url=str(info.get('frameUrl') or '')):
+            raise ToolRefused(
+                'CAPTCHA and anti-bot challenges require the applicant. Stop and call finish with this blocker.'
+            )
+
+    async def _check_not_captcha_ab(self, meta: dict) -> None:
+        if meta.get('is_captcha'):
+            raise ToolRefused(
+                'CAPTCHA and anti-bot challenges require the applicant. Stop and call finish with this blocker.'
+            )
+
+    async def _ab_field_state(self, ref: str, *, is_password: bool = False, extra: dict | None = None) -> dict:
+        target = agent_browser.normalize_ab_ref(ref)
+        try:
+            results = await self._ab.batch(
+                [
+                    ['get', 'value', target],
+                    ['is', 'checked', target],
+                    ['get', 'attr', target, 'aria-pressed'],
+                    ['get', 'attr', target, 'aria-selected'],
+                    ['get', 'attr', target, 'data-state'],
+                ],
+                omit_command=True,
+                timeout=8.0,
+            )
+        except agent_browser.AgentBrowserError:
+            return {'note': 'The page changed. Call observe.', **(extra or {})}
+        if not results or all(not r.get('success') for r in results):
+            return {'note': 'The page changed. Call observe.', **(extra or {})}
+
+        def _val(idx: int, key: str = 'value'):
+            if idx >= len(results) or not results[idx].get('success'):
+                return None
+            res = results[idx].get('result')
+            return res.get(key) if isinstance(res, dict) else None
+
+        raw_val = _val(0)
+        state: dict = {
+            'value': '(set)' if is_password else (str(raw_val or '')[:300]),
+            'checked': _val(1, 'checked'),
+            'error': '',
+        }
+        pressed = (
+            str(_val(2) or '').lower() == 'true'
+            or str(_val(3) or '').lower() == 'true'
+            or str(_val(4) or '').lower() in {'on', 'checked', 'active', 'selected'}
+        )
+        if pressed:
+            state['pressed'] = True
+        if extra:
+            state.update(extra)
+        return state
+
+    async def _set_date_in_frame(self, frame, locator, iso_date: str) -> str | None:
+        try:
+            return await locator.evaluate(_SET_DATE_INPUT_JS, iso_date)
+        except PlaywrightError:
+            return None
+
+    async def _ab_fill_date(self, meta: dict, value: str) -> dict | None:
+        iso_date = agent_browser.parse_iso_date(value)
+        if not iso_date:
+            return None
+        tag_token = f'ab-date-{secrets.token_hex(6)}'
+        frame, _dom = await self._probe_ab_dom(meta['snap'], meta['ab'], tag_token=tag_token)
+        if frame is not None:
+            loc = frame.locator(f'[data-radius-ab-probe="{tag_token}"]').first
+            try:
+                updated = await self._set_date_in_frame(frame, loc, iso_date)
+            finally:
+                try:
+                    await loc.evaluate('el => el.removeAttribute("data-radius-ab-probe")')
+                except PlaywrightError:
+                    pass
+            if updated:
+                return {'value': updated, 'error': ''}
+
+        # Fallback: locate matching <input type="date"> by label in candidate frames.
+        date_label = (meta['snap'].date_label or '').strip().lower()
+        frames = [f for f in self.page.frames if not f.is_detached()]
+        for cand_frame in frames:
+            try:
+                updated = await cand_frame.evaluate(
+                    """([targetLabel, isoDate]) => {
+                      const inputs = [...document.querySelectorAll('input[type="date"]')];
+                      if (!inputs.length) return null;
+                      let chosen = inputs.length === 1 ? inputs[0] : null;
+                      if (!chosen && targetLabel) {
+                        chosen = inputs.find(el => {
+                          const txt = ([...(el.labels || [])].map(l => l.textContent).join(' ') + ' ' +
+                            (el.getAttribute('aria-label') || '') + ' ' + (el.name || '')).toLowerCase();
+                          return txt.includes(targetLabel);
+                        }) || null;
+                      }
+                      if (!chosen) return null;
+                      const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+                      if (proto && proto.set) proto.set.call(chosen, isoDate);
+                      else chosen.value = isoDate;
+                      chosen.dataset.radiusTouched = '1';
+                      chosen.dispatchEvent(new Event('input', {bubbles: true}));
+                      chosen.dispatchEvent(new Event('change', {bubbles: true}));
+                      return chosen.value;
+                    }""",
+                    [date_label, iso_date],
+                )
+                if updated:
+                    return {'value': updated, 'error': ''}
+            except PlaywrightError:
+                continue
+        return None
+
+    async def _ab_click_with_covered_fallback(self, meta: dict) -> None:
+        target = meta['ref']
+        try:
+            await self._ab.run('click', target, timeout=10.0)
+            return
+        except agent_browser.AgentBrowserError as error:
+            if error.is_stale_ref:
+                raise ToolRefused(
+                    f'Ref {target!r} is no longer valid (a dropdown, modal, or page update changed the active refs). '
+                    'Call observe again to get current refs.'
+                ) from None
+            if not error.is_covered:
+                raise ToolRefused(f'Could not click {target!r}: {error.message}') from None
+
+        # Covered control fallback (e.g. Softgarden styled wrapper div over select/control).
+        tag_token = f'ab-cov-{secrets.token_hex(6)}'
+        frame, _dom = await self._probe_ab_dom(meta['snap'], meta['ab'], tag_token=tag_token)
+        if frame is not None:
+            loc = frame.locator(f'[data-radius-ab-probe="{tag_token}"]').first
+            try:
+                await loc.evaluate('el => el.click()')
+                return
+            finally:
+                try:
+                    await loc.evaluate('el => el.removeAttribute("data-radius-ab-probe")')
+                except PlaywrightError:
+                    pass
+        raise ToolRefused(f'Control {target!r} is covered by another element. Dismiss any overlay or try select_option.')
+
+    async def _ab_guarded_click(self, meta: dict) -> dict | None:
+        await self._check_not_captcha_ab(meta)
+        if meta['is_choice'] and is_consent(meta['full_label']):
+            raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it.')
+        info = {'text': meta['text'], 'type': meta['type'], 'filled': meta['filled']}
+        if is_final_submit(info):
+            self.log('guard', f'Stopped before "{_preview(info.get("text") or "submit")}". You submit.')
+            raise ToolRefused('This control would submit the application. Radius never submits. '
+                              'Make sure everything is filled, then call finish.')
+        self._post_allowed_until = time.monotonic() + POST_AFTER_CLICK_SECONDS
+        await self._ab_click_with_covered_fallback(meta)
+        self.log('click', _preview(meta['text'] or meta['label']))
+        await self._settle(4000)
+        if meta['snap'].in_overlay:
+            return {'note': 'Dropdown/menu option selected; call observe to refresh page refs.'}
+        return None
+
+    async def _ab_upload_file(self, meta: dict, filename: str, data: bytes) -> dict:
+        await self._check_not_captcha_ab(meta)
+        if meta['is_choice'] and is_consent(meta['full_label']):
+            raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it.')
+        info = {'text': meta['text'], 'type': meta['type'], 'filled': meta['filled']}
+        if is_final_submit(info) or re.search(
+            r'\b(submit|send|absenden|abschicken|senden|einreichen|übermitteln)\b', info.get('text') or '', re.I
+        ):
+            self.log('guard', f'Stopped before "{_preview(info.get("text") or "submit")}". You submit.')
+            raise ToolRefused('This control would submit the application. Radius never submits. '
+                              'Make sure everything is filled, then call finish.')
+
+        payload = {'name': filename, 'mimeType': 'application/pdf', 'buffer': data}
+        if meta['is_file_input']:
+            file_path = self._write_upload_file(filename, data)
+            try:
+                await self._ab.run('upload', meta['ref'], str(file_path), timeout=12.0)
+                await self._settle(4000)
+                state = await self._ab_field_state(meta['ref'])
+                return {'uploaded': filename, **state}
+            except agent_browser.AgentBrowserError as error:
+                if not error.is_not_file_input:
+                    raise ToolRefused(f'Could not upload file to {meta["ref"]!r}: {error.message}') from None
+
+        # Resolve hidden <input type="file"> (inside, via label, or unambiguous sibling in dropzone container).
+        tag_token = f'ab-up-{secrets.token_hex(6)}'
+        frame, _dom = await self._probe_ab_dom(meta['snap'], meta['ab'], tag_token=tag_token)
+        if frame is not None:
+            loc = frame.locator(f'[data-radius-ab-probe="{tag_token}"]').first
+            try:
+                state = await self._upload_to_locator_state(frame, loc, payload)
+                await self._settle(4000)
+                return {'uploaded': filename, **state}
+            finally:
+                try:
+                    await loc.evaluate('el => el.removeAttribute("data-radius-ab-probe")', timeout=2000)
+                except PlaywrightError:
+                    pass
+
+        # Last fallback: intercept file chooser when clicking the agent-browser ref directly.
+        try:
+            async with self.page.expect_file_chooser(timeout=5000) as fc_info:
+                await self._ab_click_with_covered_fallback(meta)
+            chooser = await fc_info.value
+            await chooser.set_files(payload)
+            await self._settle(4000)
+            return {'uploaded': filename, 'value': filename, 'error': ''}
+        except PlaywrightError as error:
+            raise ToolRefused(
+                'This control is not a file input and did not open a file chooser. '
+                'Call observe to find the file input or upload option.'
+            ) from error
+
+    async def _ab_tool(self, name: str, args: dict):
+        ref = str(args.get('ref') or '').strip()
+        target = agent_browser.normalize_ab_ref(ref)
+        if name == 'scroll':
+            self._ab_ref_info(ref)
+            try:
+                await self._ab.run('scrollintoview', target, timeout=8.0)
+            except agent_browser.AgentBrowserError as error:
+                if error.is_stale_ref:
+                    raise ToolRefused(f'Ref {ref!r} is no longer valid. Call observe again.') from None
+                raise ToolRefused(f'Could not scroll to {ref!r}: {error.message}') from None
+            return 'ok'
+
+        meta = await self._ab_element_metadata(ref)
+        await self._check_not_captcha_ab(meta)
+        label = meta['label']
+
+        if name == 'fill':
+            value = str(args.get('value') if args.get('value') is not None else '')
+            if meta['is_date_part']:
+                date_res = await self._ab_fill_date(meta, value)
+                if date_res is not None:
+                    self._filled_form_fields += 1
+                    self.record_filled_field(target, label, date_res['value'])
+                    self.log('fill', f'{label}: {_preview(date_res["value"])}')
+                    return date_res
+            try:
+                await self._ab.batch(
+                    [['fill', target, value]],
+                    omit_command=True,
+                    bail=True,
+                    timeout=12.0,
+                )
+            except agent_browser.AgentBrowserError as error:
+                if error.is_stale_ref:
+                    raise ToolRefused(f'Ref {ref!r} is no longer valid. Call observe again.') from None
+                raise ToolRefused(f'Could not fill {ref!r}: {error.message}') from None
+
+            state = await self._ab_field_state(target, is_password=meta['is_password'])
+            # Autocomplete/combobox readback guard (e.g. Lever "Current location" clears on synthetic fill).
+            if value.strip() and not meta['is_password'] and (meta['autocomplete'] or not (state.get('value') or '').strip()):
+                typed_state = await self._ab_type_text(meta, value)
+                self._filled_form_fields += 1
+                self.record_filled_field(target, label, value)
+                self.log('fill', f'{label}: {_preview(value)}')
+                return {
+                    **typed_state,
+                    'autocomplete_typed': True,
+                    'note': 'Typed key-by-key for autocomplete; call observe and click the matching suggestion if shown.',
+                }
+
+            self._filled_form_fields += 1
+            if not meta['is_password']:
+                self.record_filled_field(target, label, value)
+                self.log('fill', f'{label}: {_preview(value)}')
+            else:
+                self.log('fill', f'{label}: (set)')
+            return state
+
+        if name == 'type_text':
+            value = str(args.get('value') or '')
+            state = await self._ab_type_text(meta, value)
+            self._filled_form_fields += 1
+            if not meta['is_password']:
+                self.record_filled_field(target, label, value)
+                self.log('fill', f'{label}: {_preview(value)}')
+            else:
+                self.log('fill', f'{label}: (set)')
+            return state
+
+        if name == 'select_option':
+            option = str(args.get('option') or '')
+            try:
+                await self._ab.run('select', target, '--by', 'label', '--', option, timeout=10.0)
+            except agent_browser.AgentBrowserError as first_error:
+                if first_error.is_stale_ref:
+                    raise ToolRefused(f'Ref {ref!r} is no longer valid. Call observe again.') from None
+                try:
+                    await self._ab.run('select', target, '--by', 'value', '--', option, timeout=10.0)
+                except agent_browser.AgentBrowserError as second_error:
+                    raise ToolRefused(
+                        f'Could not select {option!r} on {ref!r} ({second_error.message}). '
+                        'If this is a custom dropdown, click it, call observe, and click the option.'
+                    ) from None
+            self._filled_form_fields += 1
+            self.record_filled_field(target, label, option)
+            self.log('fill', f'{label}: {option}')
+            return await self._ab_field_state(target)
+
+        if name == 'set_checked':
+            checked = bool(args.get('checked', True))
+            if meta['is_choice'] and is_consent(meta['full_label']):
+                raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it; '
+                                  'leave it as it is and list it in needs_user.')
+            await self._ab_set_checked_raw(meta, checked)
+            self.log('fill', f'{label}: {"checked" if checked else "unchecked"}')
+            return await self._ab_field_state(target)
+
+        if name == 'click':
+            extra = await self._ab_guarded_click(meta)
+            return await self._ab_field_state(target, extra=extra)
+
+        if name == 'upload_file':
+            document = str(args.get('document') or '')
+            if document not in self.files:
+                raise ToolRefused(f'No {document!r} PDF is available. Available: {sorted(self.files) or "none"}.')
+            filename, data = self.files[document]
+            result = await self._ab_upload_file(meta, filename, data)
+            self.log('upload', f'{label}: {filename}')
+            return result
+
+        raise ToolRefused(f'Unknown tool {name!r}.')
+
+    async def _ab_type_text(self, meta: dict, value: str) -> dict:
+        target = meta['ref']
+        try:
+            await self._ab.run('focus', target, timeout=8.0)
+        except agent_browser.AgentBrowserError:
+            await self._ab_click_with_covered_fallback(meta)
+        try:
+            # Real keyDown/keyUp CDP events (unlike insertText) trigger autocomplete widgets such as Lever.
+            await self.page.keyboard.type(value, delay=40)
+        except PlaywrightError:
+            try:
+                await self._ab.batch(
+                    [['type', target, value]],
+                    omit_command=True,
+                    bail=True,
+                    timeout=20.0,
+                )
+            except agent_browser.AgentBrowserError as error:
+                raise ToolRefused(f'Could not type into {target!r}: {error.message}') from None
+        await asyncio.sleep(0.8)
+        return await self._ab_field_state(target, is_password=meta['is_password'])
+
+    async def _ab_set_checked_raw(self, meta: dict, checked: bool) -> None:
+        target = meta['ref']
+        cmd = 'check' if checked else 'uncheck'
+        try:
+            await self._ab.run(cmd, target, timeout=8.0)
+            return
+        except agent_browser.AgentBrowserError as error:
+            if error.is_stale_ref:
+                raise ToolRefused(f'Ref {target!r} is no longer valid. Call observe again.') from None
+            if not error.is_covered:
+                # Try clicking/toggling via DOM when hidden checkbox is styled via label.
+                pass
+        tag_token = f'ab-chk-{secrets.token_hex(6)}'
+        frame, _dom = await self._probe_ab_dom(meta['snap'], meta['ab'], tag_token=tag_token)
+        if frame is not None:
+            loc = frame.locator(f'[data-radius-ab-probe="{tag_token}"]').first
+            try:
+                await loc.evaluate('(el, v) => { if (el.checked !== v) (el.labels?.[0] || el).click(); }', checked)
+                return
+            finally:
+                try:
+                    await loc.evaluate('el => el.removeAttribute("data-radius-ab-probe")')
+                except PlaywrightError:
+                    pass
+        raise ToolRefused(f'Could not update checkbox/radio {target!r}.')
 
     async def _tool(self, name: str, args: dict):
         self.touched = time.monotonic()
@@ -990,20 +1761,49 @@ class ApplySession:
             locator = await self._by_text(text, bool(args.get('exact')))
             await self._guarded_click(locator, text)
             return {'url': self.page.url, 'title': self.page_title}
-        ref = str(args.get('ref') or '')
+        ref = str(args.get('ref') or '').strip()
+        if self._is_ab_ref(ref):
+            return await self._ab_tool(name, args)
         locator = self._locator(ref)
         if name in {'upload_file', 'set_checked'}:
             await self._scroll_control_into_view(locator)
         else:
             await locator.scroll_into_view_if_needed(timeout=4000)
+        if name in {'fill', 'type_text', 'select_option', 'set_checked', 'click', 'upload_file'}:
+            await self._check_not_captcha_locator(locator)
         label = await self._label(locator)
         if name == 'scroll':
             return 'ok'
         if name == 'fill':
             value = str(args.get('value') if args.get('value') is not None else '')
             field_type = (await locator.get_attribute('type') or '').casefold()
+            if field_type == 'date':
+                iso_date = agent_browser.parse_iso_date(value)
+                if iso_date:
+                    value = iso_date
             await locator.fill(value, timeout=6000)
             await locator.evaluate('el => { el.dataset.radiusTouched = "1"; el.blur(); }')
+            is_auto = (await locator.evaluate(
+                "el => el.getAttribute('role') === 'combobox' || !!el.getAttribute('aria-autocomplete') || !!el.getAttribute('list')"
+            )) is True
+            readback = await locator.evaluate("el => el.type === 'password' ? '(set)' : (el.isContentEditable ? el.innerText : (el.value || ''))")
+            if value.strip() and field_type != 'password' and (is_auto or not str(readback or '').strip()):
+                try:
+                    await locator.click(timeout=4000)
+                except PlaywrightError:
+                    await locator.evaluate('el => el.focus()')
+                await locator.press_sequentially(value, delay=40, timeout=20000)
+                await locator.evaluate('el => { el.dataset.radiusTouched = "1"; }')
+                await asyncio.sleep(0.8)
+                self._filled_form_fields += 1
+                self.record_filled_field(ref, label, value)
+                self.log('fill', f'{label}: {_preview(value)}')
+                state = await self._field_state(locator)
+                return {
+                    **state,
+                    'autocomplete_typed': True,
+                    'note': 'Typed key-by-key for autocomplete; call observe and click the matching suggestion if shown.',
+                }
             self._filled_form_fields += 1
             if field_type != 'password':
                 self.record_filled_field(ref, label, value)
@@ -1013,7 +1813,10 @@ class ApplySession:
         elif name == 'type_text':
             value = str(args.get('value') or '')
             field_type = (await locator.get_attribute('type') or '').casefold()
-            await locator.click(timeout=6000)
+            try:
+                await locator.click(timeout=6000)
+            except PlaywrightError:
+                await locator.evaluate('el => el.focus()')
             await locator.press_sequentially(value, delay=40, timeout=20000)
             await locator.evaluate('el => { el.dataset.radiusTouched = "1"; }')
             await asyncio.sleep(0.8)
@@ -1051,10 +1854,9 @@ class ApplySession:
                 raise ToolRefused(f'No {document!r} PDF is available. Available: {sorted(self.files) or "none"}.')
             filename, data = self.files[document]
             payload = {'name': filename, 'mimeType': 'application/pdf', 'buffer': data}
-            target = await self._upload_to_locator(self._refs[ref], locator, payload)
+            state = await self._upload_to_locator_state(self._refs[ref], locator, payload)
             self.log('upload', f'{label}: {filename}')
             await self._settle(4000)
-            state = await self._field_state(target)
             return {'uploaded': filename, **state}
         else:
             raise ToolRefused(f'Unknown tool {name!r}.')
@@ -1072,13 +1874,13 @@ class ApplySession:
             except PlaywrightError:
                 pass
 
-    async def _upload_to_locator(self, frame, locator, payload: dict):
+    async def _upload_to_locator_state(self, frame, locator, payload: dict) -> dict:
         is_file_input = await locator.evaluate(
             'el => el.tagName === "INPUT" && (el.type || "").toLowerCase() === "file"'
         )
         if is_file_input:
             await locator.set_input_files(payload, timeout=8000)
-            return locator
+            return await self._field_state(locator)
 
         target_tag = f'radius-upload-{secrets.token_hex(6)}'
         resolved = await locator.evaluate(
@@ -1088,6 +1890,14 @@ class ApplySession:
               if (!target) {
                 const inside = el.querySelectorAll('input[type="file"]');
                 if (inside.length === 1) target = inside[0];
+              }
+              if (!target) {
+                for (let p = el.parentElement, depth = 0; p && depth < 3; p = p.parentElement, depth++) {
+                  if (/^(form|main|body|html)$/i.test(p.tagName)) break;
+                  const found = p.querySelectorAll('input[type="file"]');
+                  if (found.length === 1) { target = found[0]; break; }
+                  if (found.length > 1) break;
+                }
               }
               if (!target) return false;
               target.setAttribute('data-radius-upload-target', tag);
@@ -1099,12 +1909,12 @@ class ApplySession:
             target = frame.locator(f'[data-radius-upload-target="{target_tag}"]').first
             try:
                 await target.set_input_files(payload, timeout=8000)
+                return await self._field_state(target)
             finally:
                 try:
-                    await target.evaluate('el => el.removeAttribute("data-radius-upload-target")')
+                    await target.evaluate('el => el.removeAttribute("data-radius-upload-target")', timeout=2000)
                 except PlaywrightError:
                     pass
-            return target
 
         info = await locator.evaluate(_CLICK_INFO_JS)
         if await self._is_choice(locator) and is_consent(await self._full_label(locator)):
@@ -1123,7 +1933,7 @@ class ApplySession:
                     await locator.evaluate('el => el.click()')
             chooser = await fc_info.value
             await chooser.set_files(payload)
-            return locator
+            return await self._field_state(locator)
         except PlaywrightError as error:
             raise ToolRefused(
                 'This control is not a file input and did not open a file chooser. '
@@ -1131,6 +1941,7 @@ class ApplySession:
             ) from error
 
     async def _guarded_click(self, locator, label):
+        await self._check_not_captcha_locator(locator)
         info = await locator.evaluate(_CLICK_INFO_JS)
         if await self._is_choice(locator) and is_consent(await self._full_label(locator)):
             raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it.')
@@ -1201,9 +2012,15 @@ class ApplySession:
     async def _field_state(self, locator):
         try:
             return await locator.evaluate(
-                "el => ({value: el.type === 'password' ? '(set)' : (el.isContentEditable ? el.innerText : "
+                "el => { const st = {value: el.type === 'password' ? '(set)' : (el.isContentEditable ? el.innerText : "
                 "(el.tagName === 'SELECT' ? (el.selectedOptions[0]?.label || '') : el.value))?.slice(0, 300), "
-                "checked: el.checked, error: el.validationMessage || ''})")
+                "checked: el.checked, error: el.validationMessage || ''}; "
+                "const ds = (el.getAttribute('data-state') || '').toLowerCase(); "
+                "if (el.getAttribute('aria-pressed') === 'true' || el.getAttribute('aria-selected') === 'true' "
+                "|| ['on', 'checked', 'active', 'selected'].includes(ds)) st.pressed = true; "
+                "return st; }",
+                timeout=3000,
+            )
         except PlaywrightError:
             return {'note': 'The page changed. Call observe.'}
 
@@ -1212,6 +2029,7 @@ class ApplySession:
         page = self.page
         self._refs = {}
         frames = []
+        text_parts: list[str] = []
         for index, frame in enumerate(page.frames):
             if frame.is_detached() or (index and not frame.url.startswith('http')):
                 continue
@@ -1224,18 +2042,47 @@ class ApplySession:
                     self._refs[item['ref']] = frame
             if index == 0 or data['fields'] or data['buttons']:
                 frames.append({'frame': index, 'url': frame.url[:200], **data})
-        try:
-            text = await page.evaluate('() => document.body ? document.body.innerText : ""')
-        except PlaywrightError:
-            text = ''
+            try:
+                ftext = await frame.evaluate('() => document.body ? document.body.innerText : ""')
+                if ftext and ftext.strip():
+                    text_parts.append(ftext)
+            except PlaywrightError:
+                pass
+        text = '\n'.join(text_parts)
         text = re.sub(r'\n\s*\n+', '\n', text)
         chunk = text[text_offset:text_offset + TEXT_CHUNK]
         tabs = []
         for index, other in enumerate(p for p in self.browser_context.pages if not p.is_closed()):
             tabs.append({'index': index, 'url': other.url[:200], 'current': other is page})
-        return {'url': page.url, 'title': self.page_title, 'tabs': tabs,
-                'text': chunk, 'text_offset': text_offset, 'text_total': len(text),
-                'frames': frames}
+        result: dict = {'url': page.url, 'title': self.page_title, 'tabs': tabs,
+                        'text': chunk, 'text_offset': text_offset, 'text_total': len(text),
+                        'frames': frames}
+        if self._ab is not None:
+            parsed = None
+            for attempt in range(2):
+                try:
+                    await self._ab.sync_tab(self._target_id)
+                    parsed = await self._ab.snapshot_compact()
+                    break
+                except agent_browser.AgentBrowserError:
+                    if attempt == 0:
+                        await asyncio.sleep(0.3)
+                    else:
+                        LOG.debug('agent-browser snapshot failed during observe', exc_info=True)
+            if parsed is not None:
+                self._ab_refs = parsed.refs
+                self._ab_overlay_open = parsed.overlay_open
+                self._ab_snapshot_gen += 1
+                result['backend'] = 'agent-browser'
+                result['snapshot'] = parsed.text
+                result['snapshot_truncated'] = parsed.truncated
+                result['overlay_open'] = parsed.overlay_open
+                if parsed.overlay_open:
+                    result['overlay_note'] = (
+                        'A dropdown or modal overlay is open; background refs are hidden until it closes. '
+                        'Select an option or press Escape, then call observe again.'
+                    )
+        return result
 
     def agent_prompt(self, instruction: str) -> str:
         return build_prompt(
@@ -1312,7 +2159,10 @@ PROMPT = """You fill in a job application form for the applicant in a live brows
 The applicant watches the screen and will review and submit the application themselves.
 
 How to work:
-1. Call `observe` to see the page: its text, open tabs and every field/button/link with a `ref`.
+1. Call `observe` to see the page: its text, open tabs, compact accessibility `snapshot` (`@eN` refs,
+   including cross-origin iframes and Shadow DOM) and DOM `frames` (`f0eN` refs with validation errors
+   and hidden file inputs). When `overlay_open` is true (e.g. a custom dropdown or modal), select an
+   option or press Escape, then call `observe` again to refresh background refs.
    Before navigating further or filling fields, accept any visible website cookie banner using
    its "Accept" / "Accept all" / "Alle akzeptieren" control, then `observe` again. Repeat this
    check on a new employer or ATS page; if no banner is visible, continue with the application.
