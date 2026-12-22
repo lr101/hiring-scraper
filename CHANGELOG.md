@@ -30,7 +30,7 @@
 
 ### Fixed
 
-- Cover letters open with one true detail that is linked to the job instead of a general belief or an unrelated hobby. Custom application instructions reach the writer in full, up to the 5,000 characters the profile form accepts.
+- Cover letters open with one true detail that is linked to the job instead of a general belief or an unrelated hobby. Work experience comes first, and a study project opens a letter only when nothing else fits. Custom application instructions reach the writer in full, up to the 5,000 characters the profile form accepts.
 - Journey and auto-apply stay in sync. Starting an application yourself moves the job to In progress and out of the auto-apply queue. Marking a queued role Not interested also updates Journey. Unsent queue entries are cleared when the posting closes or disappears, or when Journey or your sheet already tracks the role.
 - Bounded document parsing, browser reuse and indexed work selection reduce memory and disk pressure during discovery.
 - Matching discards stale results after profile edits. Document preparation checks generated claims against CV evidence.

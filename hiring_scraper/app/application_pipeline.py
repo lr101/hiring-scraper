@@ -44,7 +44,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.45'
+PIPELINE_VERSION = 'application-documents-v2.46'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 # Matches the profile form and API limit, so nothing the applicant saved is cut silently.

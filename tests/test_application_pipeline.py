@@ -3353,6 +3353,17 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         self.assertNotIn('what energizes them', letter_prompt)
         self.assertNotIn('what drives them', letter_prompt)
 
+    def test_letter_opening_prefers_work_and_keeps_study_projects_as_a_fallback(self):
+        letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
+        review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
+        self.assertIn('Look at paid work first', letter_prompt)
+        self.assertLess(letter_prompt.index('Look at paid work first'),
+                        letter_prompt.index('A study or team project is the last choice'))
+        # Applicants without linked work can still open with coursework, labelled as such.
+        self.assertIn('Open with one only when no work or personal detail', letter_prompt)
+        self.assertIn('a study or team project, say so', letter_prompt)
+        self.assertIn('If it is a study project although EVIDENCE has', review_prompt)
+
     def test_plain_strips_soft_hyphens_and_reading_order_ignores_soft_hyphens(self):
         from hiring_scraper.app.application_pdf import _reading_order_check
 
