@@ -808,7 +808,7 @@ class HistoricalUpgradeTests(unittest.TestCase):
                             'require_approval', 'paused_at', 'pause_reason', 'pause_resumed_at', 'manual_recheck',
                         }
                     if not at_head and table_name == 'auto_applications':
-                        expected_cols.remove('layout_repair_digest')
+                        expected_cols -= {'layout_repair_digest', 'manual_at'}
                     self.assertEqual(cols(table_name), expected_cols, table_name)
                     indexes = query("SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() "
                                     "AND tablename = :t", t=table_name)
@@ -840,6 +840,38 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertNotIn('manual_recheck', cols('auto_apply_settings'))
             command.upgrade(self.config, 'head')
             assert_schema_matches_models(at_head=True)
+
+    def test_0064_daily_cap_up_down_up(self):
+        def limit():
+            with engine.connect() as connection:
+                return connection.execute(text('SELECT daily_limit FROM auto_apply_settings')).scalar_one()
+
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0063_query_performance_indexes')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+            with engine.begin() as connection:
+                connection.execute(text('INSERT INTO auto_apply_settings (id, daily_limit, updated_at) VALUES (1, 7, now())'))
+                connection.execute(text(
+                    'INSERT INTO user_profiles (id, name, preferences, created_at, updated_at) '
+                    "VALUES (1, 'Fixture', '{}', now(), now())"))
+                connection.execute(text(
+                    'INSERT INTO auto_applications (profile_id, vacancy_key, channel, target, mode, state, created_at, updated_at) '
+                    "SELECT 1, state, 'email', 'x', 'live', state, now(), '2026-01-02T00:00:00Z' "
+                    "FROM unnest(ARRAY['needs_manual', 'queued']) AS state"))
+
+            command.upgrade(self.config, '0064_auto_apply_daily_cap')
+            self.assertEqual(limit(), 7)
+            with engine.begin() as connection:
+                self.assertEqual(dict(connection.execute(text(
+                    'SELECT state, manual_at = updated_at FROM auto_applications')).all()),
+                    {'needs_manual': True, 'queued': None})
+                connection.execute(text('UPDATE auto_apply_settings SET daily_limit = 100'))
+
+            command.downgrade(self.config, '0063_query_performance_indexes')
+            self.assertEqual(limit(), 25)
+            command.upgrade(self.config, '0064_auto_apply_daily_cap')
+            self.assertEqual(limit(), 25)
 
     def test_0056_autonomous_forms_up_down_up(self):
         with patch.dict(os.environ, {'DATABASE_URL': self.target}):

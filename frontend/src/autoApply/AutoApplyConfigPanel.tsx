@@ -193,7 +193,8 @@ export function AutoApplyConfigPanel({
   const liveAllowed = liveStatus.live_allowed
   const notifyConfigured = Boolean(notify?.configured)
   const dryRunDoneCount = counts.dry_run_done ?? 0
-  const sentToday = counts.sent_today ?? 0
+  const usedToday = counts.used_today ?? 0
+  const manualToday = counts.manual_today ?? 0
   const dailyCap = Math.max(1, counts.daily_limit ?? settings.daily_limit)
   const thresholdsDirty =
     Number(minScore) !== settings.min_score ||
@@ -246,7 +247,8 @@ export function AutoApplyConfigPanel({
               </p>
             )}
             <p className="settings-note">
-              Today: <strong>{sentToday}/{dailyCap}</strong> live sends
+              Today: <strong>{usedToday}/{dailyCap}</strong> live applications
+              {manualToday > 0 && ` (${manualToday} ${manualToday === 1 ? 'needs' : 'need'} you)`}
               {sendWindow && (
                 <>
                   {' · '}
@@ -335,7 +337,7 @@ export function AutoApplyConfigPanel({
         <div className="settings-row">
           <div className="settings-row-label">
             <h3>Score band &amp; daily limit</h3>
-            <p>Auto-apply targets eligible matches between the minimum score and manual threshold. Very fitting matches at or above the manual threshold stay for you.</p>
+            <p>Auto-apply targets eligible matches between the minimum score and manual threshold. Very fitting matches at or above the manual threshold stay for you. The daily limit counts sent applications and those that could not be sent and need you. It resets at midnight UTC.</p>
           </div>
           <div className="settings-row-control">
             <form
@@ -376,7 +378,7 @@ export function AutoApplyConfigPanel({
                 <input
                   type="number"
                   min={1}
-                  max={25}
+                  max={100}
                   value={dailyLimit}
                   disabled={saving}
                   onChange={event => onDailyLimitChange(event.target.value)}

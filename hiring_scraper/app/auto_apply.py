@@ -444,17 +444,24 @@ def sheet_is_stale(settings: AutoApplySettings, now: datetime | None = None) -> 
     return (now or utcnow()) - imported > max_age
 
 
-def live_sends_today(session: Session, profile_id: int, *, ignore_ledger_id: int | None = None) -> int:
+def daily_slots_used(session: Session, profile_id: int, *, ignore_ledger_id: int | None = None) -> tuple[int, int]:
+    """Live applications that used today's limit, and how many of them still need manual work."""
+    session.flush()
     day_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-    stmt = select(func.count()).select_from(AutoApplication).where(
+    used_at = case(
+        (AutoApplication.send_attempted.is_(True),
+         func.coalesce(AutoApplication.sent_at, AutoApplication.sending_started_at)),
+        else_=AutoApplication.manual_at,
+    )
+    stmt = select(func.count(), func.count().filter(AutoApplication.state == 'needs_manual')).where(
         AutoApplication.profile_id == profile_id,
         AutoApplication.mode == 'live',
-        AutoApplication.send_attempted.is_(True),
-        func.coalesce(AutoApplication.sent_at, AutoApplication.sending_started_at) >= day_start,
+        used_at >= day_start,
     )
     if ignore_ledger_id is not None:
         stmt = stmt.where(AutoApplication.id != ignore_ledger_id)
-    return int(session.scalar(stmt) or 0)
+    used, manual = session.execute(stmt).one()
+    return int(used), int(manual)
 
 
 def ledger_counts(session: Session, profile_id: int | None, settings: AutoApplySettings | None) -> dict[str, int]:
@@ -468,8 +475,9 @@ def ledger_counts(session: Session, profile_id: int | None, settings: AutoApplyS
             counts[state] += int(count)
             if state == 'needs_manual':
                 counts[f'manual_{mode}'] = int(count)
-    counts['sent_today'] = live_sends_today(session, profile_id) if profile_id is not None else 0
-    counts['daily_limit'] = min(int(settings.daily_limit), 25) if settings is not None else 25
+    counts['used_today'], counts['manual_today'] = (
+        daily_slots_used(session, profile_id) if profile_id is not None else (0, 0))
+    counts['daily_limit'] = settings_json(settings)['daily_limit']
     stale = stale_summary(session, profile_id)
     counts['stale_live'] = stale['live']['count']
     counts['stale_dry_run'] = stale['dry_run']['count']
@@ -1531,13 +1539,17 @@ def check_eligibility(
         return Eligibility(False, reason)
 
     resolved = resolve_channel(job, settings, smtp_configured=mode != 'live' or smtp_config() is not None)
+    if resolved.channel is None and resolved.reason != 'ambiguous_channel':
+        return Eligibility(False, resolved.reason, vacancy_key=vacancy_key, company_keys=c_keys, score=score)
+    if mode == 'live':
+        sendable = resolved.channel == 'email' or (resolved.channel == 'form' and settings.form_automation)
+        if sendable and sheet_is_stale(settings):
+            return Eligibility(False, 'sheet_stale')
+        # Jobs that can only end in manual work use the limit too, so they must also respect it.
+        if daily_slots_used(session, profile.id, ignore_ledger_id=own_id)[0] >= settings.daily_limit:
+            return Eligibility(False, 'daily_limit_reached')
     if resolved.channel is None:
         return Eligibility(False, resolved.reason, vacancy_key=vacancy_key, company_keys=c_keys, score=score)
-    if mode == 'live' and (resolved.channel == 'email' or settings.form_automation):
-        if sheet_is_stale(settings):
-            return Eligibility(False, 'sheet_stale')
-        if live_sends_today(session, profile.id, ignore_ledger_id=own_id) >= min(settings.daily_limit, 25):
-            return Eligibility(False, 'daily_limit_reached')
     return Eligibility(True, None, resolved.channel, resolved.target, vacancy_key, c_keys, score)
 
 
@@ -3232,7 +3244,8 @@ def _digest_overview(session: Session, profile_id: int, settings: AutoApplySetti
                                f'{high_new} ≥ {settings.manual_score}'),
         ('Checked (24h)', f'{companies_checked} companies · {feeds_scanned} feeds'),
         ('Auto-sent (24h)', f'{sum(sends.values())} · {sends.get("email", 0)} email · {sends.get("form", 0)} website'),
-        ('Live attempts today (UTC)', f'{counts["sent_today"]}/{counts["daily_limit"]}'),
+        ('Daily limit used (UTC)', f'{counts["used_today"]}/{counts["daily_limit"]} · '
+                                   f'{counts["manual_today"]} need manual work'),
         (f'Queue ({settings.mode.replace("_", " ")})', queue),
     ]
     if inbox_counts:
@@ -4748,6 +4761,7 @@ def resolve_auto_application(session: Session, ledger_id: int, *, resolution: st
     elif confirm_not_sent:
         session.execute(delete(AutoApplySendReceipt).where(AutoApplySendReceipt.auto_application_id == row.id))
         row.state, row.send_attempted, row.claim_token, row.reason, row.updated_at = 'skipped', False, None, 'rearmed', now
+        row.manual_at = None
         append_log(row, 'user', 'Confirmed it did not go out; the role may be planned again.')
     else:
         row.state, row.claim_token, row.reason, row.updated_at = 'skipped', None, USER_SKIPPED, now

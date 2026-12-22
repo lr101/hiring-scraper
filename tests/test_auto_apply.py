@@ -2717,7 +2717,7 @@ class ReminderTests(AutoApplyPostgresTestCase):
                              ('Inbox replies (24h)', '2 · 1 interview · 1 acknowledgement')):
             self.assertIn(f'{label}: {value}', plain)
             self.assertRegex(rich, rf'<th[^>]*>{re.escape(label)}</th><td[^>]*>{re.escape(value)}</td>')
-        self.assertIn('Live attempts today (UTC): 1/', plain)
+        self.assertIn('Daily limit used (UTC): 1/25', plain)
         self.assertIn(now.strftime('sent %Y-%m-%d %H:%M UTC'), plain)
         self.assertIn('Berlin & <Remote>', plain)
         self.assertIn('Berlin &amp; &lt;Remote&gt;', rich)
@@ -3069,6 +3069,61 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(candidate).reason, 'daily_limit_reached')
 
+    def _add_manual_row(self, job_id, *, mode='live', **values):
+        with self.factory.begin() as session:
+            row = AutoApplication(profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                                  company_keys=[], mode=mode, channel='email', target='jobs@fixture-werke.de',
+                                  state='needs_manual', reason='Documents need review', **values)
+            session.add(row)
+            session.flush()
+            return row.id
+
+    def test_unsent_manual_applications_use_the_daily_limit_once(self):
+        candidate = self._add_job('manualcandidate', email_to='jobs@kestrel-werke.de')
+        ambiguous = self._add_job('manualambiguous', company='Vesper Logistics GmbH')
+        blocked = self._add_job('manualblocked', company='Fixture Werke GmbH')
+        self._settings(enabled=True, mode='live', daily_limit=1)
+        yesterday = utcnow() - timedelta(days=1)
+        with patch.dict(os.environ, LIVE_ENV):
+            self._add_manual_row(blocked, mode='dry_run')
+            self.assertTrue(self._check(candidate).eligible)
+
+            row_id = self._add_manual_row(blocked, manual_at=yesterday)
+            with self.factory.begin() as session:
+                row = session.get(AutoApplication, row_id)
+                row.state = 'queued'
+                row.state = 'needs_manual'
+            self.assertTrue(self._check(candidate).eligible)
+
+            with self.factory.begin() as session:
+                session.get(AutoApplication, row_id).manual_at = utcnow()
+            self.assertEqual(self._check(candidate).reason, 'daily_limit_reached')
+            with patch.object(auto_apply, 'resolve_channel',
+                              return_value=auto_apply.ChannelResolution(None, None, 'ambiguous_channel')):
+                self.assertEqual(self._check(ambiguous).reason, 'daily_limit_reached')
+                self._settings(daily_limit=2)
+                self.assertEqual(self._check(ambiguous).reason, 'ambiguous_channel')
+            self.assertTrue(self._check(candidate).eligible)
+            counts = self._client().get('/api/v1/auto-apply').json()['counts']
+            self.assertEqual((counts['used_today'], counts['manual_today']), (1, 1))
+
+            with self.factory.begin() as session:
+                auto_apply.resolve_auto_application(session, row_id, resolution='skipped')
+            counts = self._client().get('/api/v1/auto-apply').json()['counts']
+            self.assertEqual((counts['used_today'], counts['manual_today']), (1, 0))
+
+    def test_manual_rows_in_one_batch_stop_at_the_limit(self):
+        for name, company in (('batchone', 'Kestrel Werke GmbH'), ('batchtwo', 'Vesper Logistics GmbH')):
+            job_id = self._add_job(name, company=company)
+            self._add_ready_docs(job_id)
+        self._settings(enabled=True, mode='live', daily_limit=1)
+        with patch.dict(os.environ, LIVE_ENV):
+            self._plan_and_prepare()
+        with self.factory() as session:
+            rows = session.scalars(select(AutoApplication).order_by(AutoApplication.state)).all()
+        self.assertEqual([(row.state, row.reason) for row in rows],
+                         [('needs_manual', 'form_ready'), ('preparing', 'daily_limit_reached')])
+
     def test_website_dry_run_never_opens_browser(self):
         job_id = self._add_job('drybrowser')
         self._add_ready_docs(job_id)
@@ -3237,7 +3292,7 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
             next_job = self._add_job('nextslot', company='Vesper Logistics GmbH', email_to='jobs@vesper-logistics.de')
             self.assertEqual(self._check(next_job).reason, 'daily_limit_reached')
 
-    def test_autonomous_forms_are_opt_in_and_cannot_exceed_25_per_day(self):
+    def test_autonomous_forms_are_opt_in_and_limit_is_editable_up_to_100(self):
         client = self._client()
         initial = client.get('/api/v1/auto-apply').json()['settings']
         self.assertFalse(initial.get('form_automation', True))
@@ -3247,7 +3302,11 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()['settings']['form_automation'])
         self.assertEqual(response.json()['settings']['digest_interval_hours'], 12)
-        self.assertEqual(client.put('/api/v1/auto-apply', json={'daily_limit': 26}).status_code, 422)
+        raised = client.put('/api/v1/auto-apply', json={'daily_limit': 100})
+        self.assertEqual(raised.json()['settings']['daily_limit'], 100)
+        self.assertEqual(raised.json()['counts']['daily_limit'], 100)
+        for invalid in (0, 101):
+            self.assertEqual(client.put('/api/v1/auto-apply', json={'daily_limit': invalid}).status_code, 422)
         self.assertEqual(client.put('/api/v1/auto-apply', json={'digest_interval_hours': 0}).status_code, 422)
         self.assertEqual(client.put('/api/v1/auto-apply', json={'digest_interval_hours': 169}).status_code, 422)
 
