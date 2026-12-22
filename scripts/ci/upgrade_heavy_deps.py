@@ -87,6 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     changes = [
         _check_npm_runtime(ROOT / 'runtime/codex', '@openai/codex', apply=args.apply),
         _check_npm_runtime(ROOT / 'runtime/claude', '@anthropic-ai/claude-code', apply=args.apply),
+        _check_npm_runtime(ROOT / 'runtime/agent-browser', 'agent-browser', apply=args.apply),
         _check_antigravity(apply=args.apply),
         _check_playwright(apply=args.apply),
     ]

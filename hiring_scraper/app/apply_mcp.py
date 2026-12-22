@@ -4,16 +4,20 @@ import json
 import socket
 import sys
 
-_REF = {'type': 'string', 'description': 'Element ref from the latest observe result, e.g. "f0e12".'}
+_REF = {'type': 'string', 'description': 'Element ref from the latest observe result, e.g. "@e12" (from snapshot) or "f0e12" (from frames).'}
 
 TOOLS = [
     {'name': 'observe', 'description': (
-        'Describe the current page: URL, visible text (6000 chars from text_offset), open tabs and every '
-        'visible field, button and link with a ref, label, current value, options, required flag and validation '
-        'error. Refs change after navigation; call observe again after each step.'),
+        'Describe the current page: URL, visible text (6000 chars from text_offset), open tabs, a compact '
+        'context-preserving accessibility tree (snapshot with @eN refs, including cross-origin iframes and '
+        'Shadow DOM), and structured DOM frames (f0eN refs with labels, values, options, hidden file inputs, '
+        'required flags and validation errors). Refs change after navigation or opening/closing dropdown '
+        'modals; call observe again after each step.'),
      'inputSchema': {'type': 'object', 'properties': {
          'text_offset': {'type': 'integer', 'minimum': 0, 'description': 'Read more page text from here.'}}}},
-    {'name': 'fill', 'description': 'Replace the value of a text input, textarea, date/number input or contenteditable.',
+    {'name': 'fill', 'description': (
+        'Replace the value of a text input, textarea, date/number input (YYYY-MM-DD sets full HTML5 date '
+        'inputs even when shown as spinbuttons) or contenteditable.'),
      'inputSchema': {'type': 'object', 'required': ['ref', 'value'],
                      'properties': {'ref': _REF, 'value': {'type': 'string'}}}},
     {'name': 'type_text', 'description': (

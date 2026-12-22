@@ -139,6 +139,9 @@ moves the job in Journey to `waiting_for_reply`.
 Sessions run in the API process, at most two at a time. A session closes after
 20 minutes without a viewer. The browser reaches only public hosts. Each session
 starts without saved cookies, so an employer login lasts only for that session.
+Interactive Apply Prep shares the `agent-browser` CDP automation backend, safety
+guards, and configuration (`RADIUS_APPLY_BROWSER_BACKEND`, `RADIUS_AGENT_BROWSER_BIN`,
+`AGENT_BROWSER_EXECUTABLE_PATH`) documented in [Auto-apply](auto-apply.md#browser-automation-backend-agent-browser-over-cdp).
 
 ## Data and deployment
 

@@ -12,21 +12,13 @@ from urllib.parse import urlsplit
 
 from playwright.async_api import Error as PlaywrightError
 
-from hiring_scraper.app import apply_session
+from hiring_scraper.app import agent_browser, apply_session
 
 _OPTIONAL_CONSENT = re.compile(r'talent.?pool|newsletter|marketing|job.?alert|werbung', re.I)
 _TERMS = re.compile(r'privacy|datenschutz|terms|agb|nutzungsbedingungen|verarbeitung|processing', re.I)
 _ACCOUNT = re.compile(r'create.?account|register|registrier|konto.*(?:erstellen|anlegen)|sign.?up|log.?in|sign.?in|anmelden', re.I)
-_CAPTCHA = re.compile(
-    r'captcha|recaptcha|hcaptcha|turnstile|altcha|not\s+a\s+robot|kein\s+roboter|'
-    r'verify\s+you\s+are\s+human|are\s+you\s+human|human\s+verification|'
-    r'mensch.*bestätig|bot\s+check|anti.?bot|security\s+challenge',
-    re.I,
-)
-_CAPTCHA_HOST = re.compile(
-    r'recaptcha|hcaptcha|challenges\.cloudflare\.com|turnstile|altcha|arkoselabs|funcaptcha|geetest|datadome',
-    re.I,
-)
+_CAPTCHA = apply_session._CAPTCHA_WORDS
+_CAPTCHA_HOST = apply_session._CAPTCHA_HOSTS
 _CONFIRMATION = re.compile(
     r'\bapplication\s+(?:(?:has been|was|successfully)\s+)*(?:received|submitted|sent)\b'
     r'|\bbewerbung\s+(?:(?:ist|wurde|erfolgreich|bei uns)\s+)*(?:eingegangen|eingereicht|erhalten|versandt|gesendet)\b'
@@ -60,7 +52,10 @@ Answer quality (critical — employers read these directly without human review)
   2–3 focused sentences tied to the job description. Paste the full cover letter body only when
   the field explicitly asks for a full cover letter; never paste address blocks, salutations,
   subject lines or signatures into a motivation field.
-- Keep names, addresses, dates and phone numbers in the format the field expects.
+- Keep names, addresses, dates and phone numbers in the format the field expects. For HTML5 date
+  inputs (including spinbutton groups), pass an ISO date `YYYY-MM-DD` to `fill`.
+- When `observe` reports `overlay_open: true` (custom dropdown or modal), pick an option or press
+  Escape, then call `observe` again to refresh background refs.
 - Inputs marked `readonly` are usually datepickers or custom dropdowns: click the field or its
   picker icon to choose from the widget rather than treating it as disabled.
 - If a mandatory screening question cannot be answered truthfully from the provided facts, do NOT
@@ -179,24 +174,7 @@ class AutonomousApplySession(apply_session.ApplySession):
             raise apply_session.ToolRefused(f'Automatic application paused: {reason}. Call finish.')
 
     async def _check_not_captcha(self, locator):
-        info = await locator.evaluate(
-            "el => ({frameUrl: location.href, "
-            "label: [...(el.labels || [])].map(l => l.textContent).join(' '), "
-            "aria: el.getAttribute('aria-label') || '', "
-            "id: el.id || '', name: el.name || '', placeholder: el.placeholder || '', "
-            "title: el.title || '', cls: typeof el.className === 'string' ? el.className : '', "
-            "text: el.innerText || '', "
-            "closest: el.closest('[class*=\"captcha\" i],[id*=\"captcha\" i],"
-            "[class*=\"turnstile\" i],[id*=\"turnstile\" i],[class*=\"altcha\" i],[id*=\"altcha\" i]') ? 'captcha' : ''})"
-        )
-        haystack = ' '.join(
-            str(info.get(k) or '')
-            for k in ('label', 'aria', 'id', 'name', 'placeholder', 'title', 'cls', 'text', 'closest')
-        )
-        if _CAPTCHA_HOST.search(str(info.get('frameUrl') or '')) or _CAPTCHA.search(haystack):
-            raise apply_session.ToolRefused(
-                'CAPTCHA and anti-bot challenges require the applicant. Stop and call finish with this blocker.'
-            )
+        await self._check_not_captcha_locator(locator)
 
     async def _consent(self, locator, checked=True):
         if not await self._is_choice(locator):
@@ -212,6 +190,25 @@ class AutonomousApplySession(apply_session.ApplySession):
             await locator.evaluate('(el, v) => { if (el.checked !== v) (el.labels?.[0] || el).click(); }', checked)
         self.log('fill', f'{await self._label(locator)}: {"checked" if checked else "unchecked"}')
         return True
+
+    async def _ab_consent(self, meta: dict, checked=True) -> bool:
+        if not meta.get('is_choice'):
+            return False
+        label = meta.get('full_label') or ''
+        if not apply_session.is_consent(label):
+            return False
+        if checked and (_OPTIONAL_CONSENT.search(label) or not _TERMS.search(label)):
+            raise apply_session.ToolRefused('Optional consent is not authorised. Leave it off.')
+        await self._ab_set_checked_raw(meta, checked)
+        self.log('fill', f'{meta["label"]}: {"checked" if checked else "unchecked"}')
+        return True
+
+    @staticmethod
+    def _visible_corpus(observed: dict) -> str:
+        parts = [str(observed.get('text') or '')]
+        if observed.get('snapshot'):
+            parts.append(str(observed['snapshot']))
+        return ' '.join(' '.join(parts).split())
 
     def _account_password(self) -> str:
         parts = urlsplit(self.page.url)
@@ -274,7 +271,7 @@ class AutonomousApplySession(apply_session.ApplySession):
             return result
         if name == 'confirm_submission':
             observed = await self._observe(0)
-            text = ' '.join(observed['text'].split())
+            text = self._visible_corpus(observed)
             evidence = ' '.join(str(args.get('evidence') or '').split())
             if (not self.submission_attempted or len(evidence) < 10 or evidence not in text
                     or evidence in self._before_submit_text or not _CONFIRMATION.search(evidence)):
@@ -282,9 +279,18 @@ class AutonomousApplySession(apply_session.ApplySession):
             self.submitted, self.confirmation = True, evidence[:500]
             return 'Application receipt confirmed. Call finish.'
         if name == 'submit_application':
-            locator = self._locator(str(args.get('ref') or ''))
-            await self._check_not_captcha(locator)
-            info = await locator.evaluate(apply_session._CLICK_INFO_JS)
+            ref = str(args.get('ref') or '').strip()
+            is_ab = self._is_ab_ref(ref)
+            ab_meta = None
+            locator = None
+            if is_ab:
+                ab_meta = await self._ab_element_metadata(ref)
+                await self._check_not_captcha_ab(ab_meta)
+                info = {'text': ab_meta['text'], 'type': ab_meta['type']}
+            else:
+                locator = self._locator(ref)
+                await self._check_not_captcha(locator)
+                info = await locator.evaluate(apply_session._CLICK_INFO_JS)
             if not (apply_session._SUBMIT_WORDS.search(info.get('text') or '') or info.get('type') == 'submit'):
                 raise apply_session.ToolRefused('Select the final application submit control.')
             observed = await self._observe(0)
@@ -312,10 +318,16 @@ class AutonomousApplySession(apply_session.ApplySession):
             errors = [f for frame in observed['frames'] for f in frame['fields'] if f.get('error')]
             if errors:
                 raise apply_session.ToolRefused('Required or invalid fields remain. Fix them before submitting.')
-            self._before_submit_text = ' '.join(observed['text'].split())
+            self._before_submit_text = self._visible_corpus(observed)
             self.submission_attempted = True
             self._post_allowed_until = time.monotonic() + apply_session.POST_AFTER_CLICK_SECONDS
-            await locator.click(timeout=10000)
+            if is_ab:
+                await self._ab_click_with_covered_fallback(ab_meta)
+            else:
+                try:
+                    await locator.click(timeout=10000)
+                except PlaywrightError:
+                    await locator.evaluate('el => el.click()')
             self.log('submit', 'Application submission attempted; checking confirmation.')
             await self._settle(6000)
             return 'Submission attempted. Observe and confirm receipt; never submit again.'
@@ -330,7 +342,26 @@ class AutonomousApplySession(apply_session.ApplySession):
                 self._saw_cv_file_input = True
             return observed
         if name == 'account_password':
-            locator = self._locator(str(args.get('ref') or ''))
+            ref = str(args.get('ref') or '').strip()
+            if self._is_ab_ref(ref):
+                meta = await self._ab_element_metadata(ref)
+                await self._check_not_captcha_ab(meta)
+                if not meta['is_password']:
+                    raise apply_session.ToolRefused('Select a password input.')
+                password = self._account_password()
+                try:
+                    await self._ab.batch(
+                        [['fill', meta['ref'], password]],
+                        omit_command=True,
+                        bail=True,
+                        timeout=10.0,
+                    )
+                except agent_browser.AgentBrowserError as error:
+                    raise apply_session.ToolRefused(f'Could not fill password input: {error.message}') from None
+                self.log('fill', 'Account password filled from private account storage.')
+                return {'value': '(set)'}
+            locator = self._locator(ref)
+            await self._check_not_captcha(locator)
             if await locator.get_attribute('type') != 'password':
                 raise apply_session.ToolRefused('Select a password input.')
             await locator.fill(self._account_password(), timeout=6000)
@@ -341,18 +372,50 @@ class AutonomousApplySession(apply_session.ApplySession):
             if 'enter' in key or 'space' in key:
                 raise apply_session.ToolRefused('Enter and Space can implicitly activate controls. Use explicit tools instead.')
         if name in {'fill', 'type_text', 'select_option', 'set_checked', 'upload_file'}:
-            locator = self._locator(str(args.get('ref') or ''))
-            await self._check_not_captcha(locator)
-            if name in {'fill', 'type_text'} and await locator.get_attribute('type') == 'password':
-                raise apply_session.ToolRefused('Use account_password for password inputs.')
-            if name == 'set_checked' and await self._consent(locator, bool(args.get('checked', True))):
-                return await self._field_state(locator)
+            ref = str(args.get('ref') or '').strip()
+            if self._is_ab_ref(ref):
+                meta = await self._ab_element_metadata(ref)
+                await self._check_not_captcha_ab(meta)
+                if name in {'fill', 'type_text'} and meta['is_password']:
+                    raise apply_session.ToolRefused('Use account_password for password inputs.')
+                if name == 'set_checked' and await self._ab_consent(meta, bool(args.get('checked', True))):
+                    return await self._ab_field_state(meta['ref'])
+            else:
+                locator = self._locator(ref)
+                await self._check_not_captcha(locator)
+                if name in {'fill', 'type_text'} and await locator.get_attribute('type') == 'password':
+                    raise apply_session.ToolRefused('Use account_password for password inputs.')
+                if name == 'set_checked' and await self._consent(locator, bool(args.get('checked', True))):
+                    return await self._field_state(locator)
         result = await super()._tool(name, args)
         if name == 'upload_file':
             doc_key = str(args.get('document') or '')
             if doc_key in self.files:
                 self._uploaded_documents.add(doc_key)
         return result
+
+    async def _ab_guarded_click(self, meta: dict) -> dict | None:
+        await self._check_not_captcha_ab(meta)
+        if meta['is_choice'] and apply_session.is_consent(meta['full_label']):
+            checked = bool(meta['ab'].get('checked')) or (
+                str(meta['ab'].get('aria_checked') or '').lower() == 'true'
+            )
+            await self._ab_consent(meta, not checked)
+            return None
+        text = meta.get('text') or ''
+        account = bool(_ACCOUNT.search(text)) and bool(meta.get('has_password_in_form'))
+        if account:
+            self._post_allowed_until = time.monotonic() + apply_session.POST_AFTER_CLICK_SECONDS
+            await self._ab_click_with_covered_fallback(meta)
+            await self._settle(4000)
+            return None
+        has_form = bool(meta.get('has_form'))
+        final_words = re.search(r'\b(submit|send|absenden|abschicken|senden|einreichen|übermitteln|finish|complete)\b', text, re.I)
+        possible_final = (has_form and meta.get('type') == 'submit') or (
+            bool(apply_session._SUBMIT_WORDS.search(text)) and (has_form or meta.get('filled', 0) > 0))
+        if final_words or (possible_final and not apply_session._STEP_WORDS.search(text)):
+            raise apply_session.ToolRefused('Use submit_application for final application submission.')
+        return await super()._ab_guarded_click(meta)
 
     async def _guarded_click(self, locator, label):
         await self._check_not_captcha(locator)

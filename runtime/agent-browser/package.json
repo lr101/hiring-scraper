@@ -1,0 +1,9 @@
+{
+  "name": "radius-agent-browser-runtime",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "dependencies": {
+    "agent-browser": "0.45.1"
+  }
+}

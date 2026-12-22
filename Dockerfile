@@ -17,6 +17,13 @@ WORKDIR /antigravity-build
 COPY runtime/antigravity/manifest.json runtime/antigravity/export-runtime.mjs ./
 RUN node export-runtime.mjs /antigravity-runtime
 
+FROM mirror.gcr.io/library/node:26-bookworm-slim@sha256:bc0a2afd3b74ce12222fc8bab99271e66257f021078f5f4a5d687a77d280c1d9 AS agent-browser-build
+WORKDIR /agent-browser-build
+COPY runtime/agent-browser/package.json runtime/agent-browser/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
+COPY runtime/agent-browser/export-runtime.mjs ./
+RUN node export-runtime.mjs /agent-browser-runtime
+
 FROM mirror.gcr.io/library/python:3.14-slim-bookworm@sha256:48b13b003dda20b16f9442b8475aa05fe21bf6579a8c881db92ffb4d8fd20f83 AS semantic-model-build
 WORKDIR /semantic-model-build
 COPY runtime/semantic-model/manifest.json runtime/semantic-model/fetch.py ./
@@ -52,7 +59,12 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv venv /tmp/pw-venv \
     && uv pip install --python /tmp/pw-venv/bin/python --no-cache -r /tmp/playwright-requirements.txt \
     && /tmp/pw-venv/bin/python -m playwright install --with-deps --only-shell chromium \
+    && mkdir -p /opt/radius-chromium \
+    && ln -sf "$(find /ms-playwright -maxdepth 3 -type f -name chrome-headless-shell | head -n 1)" /opt/radius-chromium/chrome-headless-shell \
+    && test -x /opt/radius-chromium/chrome-headless-shell \
     && rm -rf /tmp/pw-venv /tmp/playwright-requirements.txt /var/lib/apt/lists/*
+ENV AGENT_BROWSER_EXECUTABLE_PATH=/opt/radius-chromium/chrome-headless-shell \
+    AGENT_BROWSER_NO_VERSION_CHECK=1
 
 # Heavy, infrequently updated runtime layers (semantic model + AI CLI binaries).
 # Each component is copied from its own build stage so updating one does not rebuild the others.
@@ -61,14 +73,17 @@ COPY --from=semantic-model-build /opt/models/multilingual-e5-small /opt/models/m
 COPY --from=codex-build /codex-runtime /opt/radius-codex
 COPY --from=claude-build /claude-runtime /opt/radius-claude
 COPY --from=antigravity-build /antigravity-runtime /opt/radius-antigravity
+COPY --from=agent-browser-build /agent-browser-runtime /opt/radius-agent-browser
 ENV RADIUS_CODEX_BIN=/opt/radius-codex/bin/codex \
     RADIUS_CLAUDE_BIN=/opt/radius-claude/bin/claude \
     RADIUS_ANTIGRAVITY_BIN=/opt/radius-antigravity/bin/agy \
+    RADIUS_AGENT_BROWSER_BIN=/opt/radius-agent-browser/bin/agent-browser \
     RADIUS_CODEX_STATE_DIR=/var/lib/radius/codex
 RUN /opt/radius-codex/bin/codex --version \
     && test -x /opt/radius-codex/bin/codex-code-mode-host \
     && /opt/radius-claude/bin/claude --version \
-    && /opt/radius-antigravity/bin/agy --version
+    && /opt/radius-antigravity/bin/agy --version \
+    && /opt/radius-agent-browser/bin/agent-browser --version
 
 FROM runtime-base AS app
 COPY pyproject.toml uv.lock ./
