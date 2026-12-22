@@ -44,9 +44,11 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.44'
+PIPELINE_VERSION = 'application-documents-v2.45'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
+# Matches the profile form and API limit, so nothing the applicant saved is cut silently.
+MAX_CUSTOM_INSTRUCTIONS = 5000
 _MIN_LETTER_BODY_WORDS = 180
 _MAX_LETTER_BODY_WORDS = 450
 _MAX_LETTER_MOTIVATION_WORDS = 95
@@ -497,7 +499,7 @@ def _voice(inp: PreparationInput, stage: str | None = None) -> dict:
                 voice['exemplars'] = matched
     instructions = inp.profile.get('custom_instructions')
     if isinstance(instructions, str) and instructions.strip():
-        voice['custom_instructions'] = instructions.strip()[:2000]
+        voice['custom_instructions'] = instructions.strip()[:MAX_CUSTOM_INSTRUCTIONS]
     return voice
 
 
