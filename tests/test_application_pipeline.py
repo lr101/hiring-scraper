@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from fastapi import HTTPException
 from pydantic import ValidationError
 
+from hiring_scraper.app.profiles import ProfileRequest
 from hiring_scraper.app import application_pipeline as pipeline
 from hiring_scraper.app.application_pdf import RenderResult
 from hiring_scraper.documents import CvDocument
@@ -3333,6 +3334,24 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         })
         voice = pipeline._voice(inp)
         self.assertEqual(voice['custom_instructions'], 'CV rules: no semicolons. Put VP briefing bullet first.')
+
+    def test_voice_keeps_every_custom_instruction_the_profile_form_accepts(self):
+        limit = ProfileRequest.model_fields['custom_instructions'].metadata[0].max_length
+        text = 'x' * (limit - 4) + ' end'
+        prompt = pipeline._prompt('letter', replace(inputs(), profile={**inputs().profile, 'custom_instructions': text}), {})
+        self.assertIn(text, prompt)
+        oversized = replace(inputs(), profile={**inputs().profile, 'custom_instructions': 'x' * (limit + 1)})
+        self.assertEqual(len(pipeline._voice(oversized)['custom_instructions']), limit)
+
+    def test_letter_and_review_prompts_require_a_job_link_for_the_opening_detail(self):
+        letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
+        review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
+        self.assertIn('The link must be a shared task, tool, language, subject, or group of people', letter_prompt)
+        self.assertIn('If no detail passes', letter_prompt)
+        self.assertIn('Check the personal detail in the opening', review_prompt)
+        # Asking for a general motivation made every letter open with the same belief.
+        self.assertNotIn('what energizes them', letter_prompt)
+        self.assertNotIn('what drives them', letter_prompt)
 
     def test_plain_strips_soft_hyphens_and_reading_order_ignores_soft_hyphens(self):
         from hiring_scraper.app.application_pdf import _reading_order_check
