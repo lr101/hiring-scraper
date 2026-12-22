@@ -2479,6 +2479,7 @@ class EmailSendTests(AutoApplyPostgresTestCase):
         with self.factory.begin() as session:
             session.add(JobApplication(profile_id=self.profile_id, job_id=interview_job, status='interview',
                                        auto_created=False))
+        with self.factory.begin() as session:
             auto_apply.ensure_job_in_review(session, self.profile_id, interview_job, utcnow())
             auto_apply.mark_job_applied_on_sent(session, self.profile_id, interview_job, utcnow())
         with self.factory() as session:
