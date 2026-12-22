@@ -11,7 +11,9 @@ from sqlalchemy.orm import Session, joinedload
 from hiring_scraper.app import auto_apply, auto_apply_inbox
 from hiring_scraper.app.database import SessionLocal, get_session
 from hiring_scraper.app.document_filenames import content_disposition
-from hiring_scraper.app.models import AutoApplication, AutoApplySettings, Job, JobFeed, UserProfile, utcnow
+from hiring_scraper.app.models import (
+    MAX_AUTO_APPLY_DAILY_LIMIT, AutoApplication, AutoApplySettings, Job, JobFeed, UserProfile, utcnow,
+)
 from hiring_scraper.auto_apply_sheet import sheet_csv_url
 
 router = APIRouter(prefix='/api/v1/auto-apply', tags=['Auto-apply'])
@@ -30,7 +32,7 @@ class AutoApplySettingsUpdate(BaseModel):
     mode: Literal['dry_run', 'live'] | None = None
     min_score: int | None = Field(default=None, ge=0, le=100)
     manual_score: int | None = Field(default=None, ge=0, le=100)
-    daily_limit: int | None = Field(default=None, ge=1, le=25)
+    daily_limit: int | None = Field(default=None, ge=1, le=MAX_AUTO_APPLY_DAILY_LIMIT)
     form_automation: bool | None = None
     require_approval: bool | None = None
     digest_interval_hours: int | None = Field(default=None, ge=1, le=168)

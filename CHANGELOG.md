@@ -19,6 +19,7 @@
 
 ### Changed
 
+- The daily auto-apply limit can be set up to 100. It now also counts live applications that could not be sent and need manual work.
 - Journey is an inbox-style list. Each row shows match score, document status, auto-apply state, matched emails and the last application to the same employer. Rows expand in place or preview beside the list, and a swipe left dismisses a job. Changed rows are marked like unread mail, and the page returns to where you left it. Each job says who moved it into its stage. Shortlist is now called To apply. Weekly goals, momentum and Today's focus are removed.
 - The documents section regenerates in place with live status, opens PDFs directly and copies paste-ready application text.
 - The job preview shows document status first across its full width, with a prominent button to generate missing documents.

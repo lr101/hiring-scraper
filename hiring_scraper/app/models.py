@@ -8,7 +8,7 @@ from sqlalchemy import (
     JSON, String, Text, UniqueConstraint, false, select, text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, validates
 from pgvector.sqlalchemy import Vector
 
 
@@ -985,6 +985,9 @@ class JobSheetMatchDirty(Base):
     job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True)
 
 
+MAX_AUTO_APPLY_DAILY_LIMIT = 100
+
+
 class AutoApplySettings(Base):
     __tablename__ = 'auto_apply_settings'
     __table_args__ = (
@@ -993,7 +996,8 @@ class AutoApplySettings(Base):
         CheckConstraint('min_score >= 0 AND min_score <= 100', name='ck_auto_apply_settings_min_score'),
         CheckConstraint('manual_score >= 0 AND manual_score <= 100 AND manual_score >= min_score',
                         name='ck_auto_apply_settings_manual_score'),
-        CheckConstraint('daily_limit >= 1 AND daily_limit <= 25', name='ck_auto_apply_settings_daily_limit'),
+        CheckConstraint(f'daily_limit >= 1 AND daily_limit <= {MAX_AUTO_APPLY_DAILY_LIMIT}',
+                        name='ck_auto_apply_settings_daily_limit'),
         CheckConstraint('sheet_interval_minutes >= 5 AND sheet_interval_minutes <= 1440',
                         name='ck_auto_apply_settings_sheet_interval'),
         CheckConstraint('digest_interval_hours >= 1 AND digest_interval_hours <= 168',
@@ -1115,6 +1119,7 @@ class AutoApplication(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    manual_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     notify_skipped: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     notify_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text('0'))
@@ -1122,6 +1127,13 @@ class AutoApplication(Base):
     notify_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     job: Mapped[Job | None] = relationship()
+
+    @validates('state')
+    def _record_first_manual(self, _key: str, state: str) -> str:
+        # Only the first time counts, so re-checking an old backlog never uses up a later day's limit.
+        if state == 'needs_manual' and self.manual_at is None:
+            self.manual_at = utcnow()
+        return state
 
 
 class AutoApplySendReceipt(Base):

@@ -38,10 +38,14 @@ Auto-apply starts disabled and in dry run. Configure it under **Settings → Aut
 re-checks call it. A job must be active, unexpired, not on LinkedIn, freshly scored
 (current `score_version`, no pending rematch), eligible (never `match_tier = 'unlikely'`,
 `eligible = false`, or unverified language/work-authorization gates) and inside the score band.
-It must also pass the duplicate and activity rules above. For live email it also needs a fresh sheet
-and room under the daily limit. Autonomous websites pass the same sheet and daily-limit checks. Live `sending`,
-`sent` and `uncertain` attempts across both channels consume the shared budget; the maximum and
-default daily limit is 25. Existing lower configured limits are preserved during upgrade.
+It must also pass the duplicate and activity rules above. Live email and
+autonomous websites also need a fresh sheet. Every live job also needs room under the daily limit.
+
+The daily limit is editable in Settings from 1 to 100 (default 25) and resets at midnight UTC. Both
+channels share it. A live application uses one slot when it is sent or attempted, or when it could
+not be sent and first moves to `needs_manual` (`manual_at`), including `form_ready` and
+`ambiguous_channel` rows. Re-checking a row does not use another slot unless it is then sent on a
+later day. Dismissing it does not free the slot. Dry runs never count.
 
 ### Approval queue and circuit breaker
 
@@ -140,7 +144,7 @@ Dry run sends no application. **Rerun dry-run in live** rechecks eligibility and
 
 Enable **Website applications**, then **Allow automatic website submission, required account creation,
 and required terms / privacy consent** in Settings. Connect ChatGPT, enable auto-apply, select Live,
-and permit live submissions with `RADIUS_AUTO_APPLY_LIVE=1`. Select a daily limit up to 25.
+and permit live submissions with `RADIUS_AUTO_APPLY_LIVE=1`. Choose a daily limit.
 
 The worker rechecks eligibility and document freshness, then commits `sending`, `send_attempted`
 and vacancy-wide receipts **before opening the browser**, releasing its database lock before network
@@ -197,8 +201,8 @@ and SMTP + email channel are enabled, Radius checks for an unambiguous, non-forb
 address (from the posting or discovered on the employer's page) and falls back to sending the application
 by email using the same verified CV and cover letter PDFs. If no valid fallback email exists, a known
 blocker becomes `needs_manual` and retains its reservation and daily slot: some websites save application
-data on intermediate steps or uploads. The daily budget therefore counts started website attempts,
-including blocked ones. Only explicit `confirm_not_sent` resolution releases a reservation.
+data on intermediate steps or uploads. Only explicit `confirm_not_sent` resolution releases a
+reservation and its daily slot.
 
 Existing `form_ready` rows of the current mode are picked up when website automation is enabled
 and live approval is off. With live approval on, use **Re-evaluate all** to route them to approval.
