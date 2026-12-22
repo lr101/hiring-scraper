@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { invalidateCache } from './apiCache'
 import { SkeletonBlock, SkeletonLine } from './Skeleton'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -84,12 +85,31 @@ export type AutoApplicationFormAudit = {
   actions: AutoApplicationLogEntry[]
 }
 
+export type AutoApplicationIssue = {
+  title: string
+  action: string
+  tone: 'ok' | 'info' | 'warn' | 'error' | 'muted'
+  detail: string | null
+}
+
 export type AutoApplicationDetail = AutoApplicationSummary & {
   profile_id: number
   planned_score: number | null
   sending_started_at: string | null
   receipt_recorded: boolean
   language: string | null
+  apply_url?: string | null
+  issue?: AutoApplicationIssue | null
+  stale_inputs?: boolean
+  has_user_edits?: boolean
+  can_regenerate?: boolean
+  can_rerender?: boolean
+  can_recheck?: boolean
+  evidence?: {
+    final_url: string | null
+    confirmation_attempt: string | null
+    stopped_without_finish: boolean
+  } | null
   email: AutoApplicationEmailPreview | null
   form_audit?: AutoApplicationFormAudit | null
   approval?: { approved_at: string | null; allow_user_origin: boolean } | null
@@ -152,21 +172,53 @@ function verificationSummary(detail: AutoApplicationDetail): {
       description: 'This is the exact application Radius prepared without contacting the employer.',
     }
   }
+  if (detail.state === 'awaiting_approval') {
+    if (detail.stale_inputs) {
+      return {
+        tone: 'warn',
+        heading: detail.has_user_edits
+          ? 'Profile changed — update hand-edited documents'
+          : 'Profile changed — regenerate before approving',
+        description: detail.has_user_edits
+          ? 'Your profile changed after these documents were prepared. Open Edit documents to update them before approving.'
+          : 'Your profile or base CV changed after these documents were prepared. Regenerate documents before approving.',
+      }
+    }
+    if (detail.issue?.title) {
+      return {
+        tone: detail.issue.tone === 'muted' ? 'info' : detail.issue.tone,
+        heading: detail.issue.title,
+        description: detail.issue.action || detail.reason || 'Review the prepared application below and approve to send.',
+      }
+    }
+    return {
+      tone: 'info',
+      heading: 'Waiting for your approval before sending',
+      description: detail.reason || 'Review the prepared email and PDFs below, then approve to send.',
+    }
+  }
   if (detail.state === 'uncertain') {
     return {
       tone: 'warn',
-      heading: 'Submission status needs your verification',
-      description: detail.reason || 'Transmission stopped after starting. Check your sent mail or employer portal before retrying.',
+      heading: detail.issue?.title || 'Submission status needs your verification',
+      description: detail.issue?.action || detail.reason || 'Transmission stopped after starting. Check your sent mail or employer portal before retrying.',
     }
   }
   if (detail.state === 'failed') {
     return {
       tone: 'error',
-      heading: 'Automatic application failed',
-      description: detail.reason || 'Radius stopped retrying this application.',
+      heading: detail.issue?.title || 'Automatic application failed',
+      description: detail.issue?.action || detail.reason || 'Radius stopped retrying this application.',
     }
   }
   if (detail.state === 'needs_manual') {
+    if (detail.issue?.title) {
+      return {
+        tone: detail.issue.tone === 'muted' ? 'warn' : detail.issue.tone,
+        heading: detail.issue.title,
+        description: detail.issue.action || detail.reason || 'This application requires your input.',
+      }
+    }
     return {
       tone: 'warn',
       heading: detail.reason === 'form_ready' ? 'Ready for you to complete' : 'Paused for manual completion',
@@ -185,19 +237,64 @@ function verificationSummary(detail: AutoApplicationDetail): {
 export default function AutoApplicationPreview({
   ledgerId,
   compactHeader = false,
+  onChanged,
 }: {
   ledgerId: number
   compactHeader?: boolean
+  onChanged?: () => Promise<void> | void
 }) {
   const [detail, setDetail] = useState<AutoApplicationDetail | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [previewKind, setPreviewKind] = useState<'cv' | 'letter' | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
+  const [busyAction, setBusyAction] = useState<string | null>(null)
+  const [actionError, setActionError] = useState('')
+  const [actionNotice, setActionNotice] = useState('')
+  const [confirmNotSent, setConfirmNotSent] = useState(false)
 
   const reload = useCallback(() => {
     setReloadKey(prev => prev + 1)
   }, [])
+
+  useEffect(() => {
+    setConfirmNotSent(false)
+    setActionError('')
+    setActionNotice('')
+  }, [ledgerId])
+
+  async function runAction(
+    key: string,
+    path: string,
+    { body, notice }: { body?: Record<string, unknown>; notice: string },
+  ) {
+    setBusyAction(key)
+    setActionError('')
+    setActionNotice('')
+    try {
+      const response = await fetch(`${API}${path}`, {
+        method: 'POST',
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body: body ? JSON.stringify(body) : undefined,
+      })
+      const data = await response.json().catch(() => null)
+      if (!response.ok) {
+        throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not update this application.')
+      }
+      setConfirmNotSent(false)
+      setActionNotice(notice)
+      invalidateCache(cacheKey =>
+        cacheKey.startsWith(`${API}/api/v1/applications?`)
+        || (detail?.job_id != null && cacheKey.startsWith(`${API}/api/v1/jobs/${detail.job_id}`)),
+      )
+      reload()
+      await onChanged?.()
+    } catch (reason) {
+      setActionError(reason instanceof Error ? reason.message : 'Could not update this application.')
+    } finally {
+      setBusyAction(null)
+    }
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -259,6 +356,18 @@ export default function AutoApplicationPreview({
   const logEntries = detail.log ?? []
   const logDefaultOpen = detail.state === 'uncertain' || detail.state === 'failed'
   const languageLabel = detail.language === 'de' ? 'German' : detail.language === 'en' ? 'English' : null
+  const totalPdfIssues = docs.reduce((sum, doc) => sum + (doc.pdf_issues ?? 0), 0)
+  const portalUrl = detail.evidence?.final_url && isHttpUrl(detail.evidence.final_url)
+    ? detail.evidence.final_url
+    : isHttpUrl(detail.apply_url)
+      ? detail.apply_url!.trim()
+      : isHttpUrl(detail.target)
+        ? detail.target.trim()
+        : null
+  const showManualActions =
+    detail.state === 'awaiting_approval'
+    || detail.state === 'uncertain'
+    || detail.state === 'needs_manual'
 
   return (
     <div className="auto-apply-preview">
@@ -266,6 +375,14 @@ export default function AutoApplicationPreview({
         <div className="auto-apply-verify-copy">
           <strong>{summary.heading}</strong>
           <p>{summary.description}</p>
+          {detail.state === 'uncertain' && detail.evidence?.final_url && (
+            <p>
+              Last page:{' '}
+              <a href={detail.evidence.final_url} target="_blank" rel="noopener noreferrer">
+                {detail.evidence.final_url} ↗
+              </a>
+            </p>
+          )}
         </div>
         <div className="auto-apply-verify-badges">
           {detail.receipt_recorded && (
@@ -293,6 +410,243 @@ export default function AutoApplicationPreview({
           )}
         </div>
       </div>
+
+      {showManualActions && (
+        <div className="auto-apply-preview-actions" role="toolbar" aria-label="Auto-apply actions">
+          {detail.state === 'awaiting_approval' && (
+            <>
+              {detail.can_regenerate && (
+                <button
+                  type="button"
+                  className="auto-apply-primary-btn"
+                  disabled={busyAction !== null}
+                  onClick={() => void runAction(
+                    'regenerate',
+                    `/api/v1/auto-apply/applications/${detail.id}/regenerate`,
+                    { notice: 'Queued document regeneration from your updated profile.' },
+                  )}
+                >
+                  {busyAction === 'regenerate' ? 'Queuing…' : 'Regenerate documents'}
+                </button>
+              )}
+              <button
+                type="button"
+                className={detail.can_regenerate ? 'auto-apply-secondary-btn' : 'auto-apply-primary-btn'}
+                disabled={busyAction !== null || Boolean(detail.stale_inputs)}
+                title={detail.stale_inputs ? 'Regenerate outdated documents before approving.' : undefined}
+                onClick={() => void runAction(
+                  'approve',
+                  `/api/v1/auto-apply/applications/${detail.id}/approve`,
+                  { notice: 'Approved for sending.' },
+                )}
+              >
+                {busyAction === 'approve'
+                  ? 'Approving…'
+                  : totalPdfIssues > 0 || (detail.reason || '').startsWith('Review before approving:')
+                    ? `Approve despite ${Math.max(1, totalPdfIssues)} ${Math.max(1, totalPdfIssues) === 1 ? 'issue' : 'issues'}`
+                    : 'Approve & send'}
+              </button>
+              {detail.can_rerender && (
+                <button
+                  type="button"
+                  className="auto-apply-secondary-btn"
+                  disabled={busyAction !== null}
+                  onClick={() => void runAction(
+                    'rerender',
+                    `/api/v1/auto-apply/applications/${detail.id}/rerender`,
+                    { notice: 'Queued fresh PDF render.' },
+                  )}
+                >
+                  {busyAction === 'rerender' ? 'Re-rendering…' : 'Re-render PDFs'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="auto-apply-secondary-btn"
+                disabled={busyAction !== null}
+                onClick={() => void runAction(
+                  'skip',
+                  `/api/v1/auto-apply/applications/${detail.id}/resolve`,
+                  { body: { resolution: 'skipped' }, notice: 'Marked as not interested.' },
+                )}
+              >
+                Not interested
+              </button>
+            </>
+          )}
+
+          {detail.state === 'uncertain' && (
+            <>
+              <button
+                type="button"
+                className="auto-apply-primary-btn"
+                disabled={busyAction !== null}
+                onClick={() => void runAction(
+                  'sent',
+                  `/api/v1/auto-apply/applications/${detail.id}/resolve`,
+                  { body: { resolution: 'sent' }, notice: 'Marked as sent and moved to Applied.' },
+                )}
+              >
+                {busyAction === 'sent' ? 'Saving…' : 'It went out'}
+              </button>
+              {confirmNotSent ? (
+                <>
+                  <button
+                    type="button"
+                    className="auto-apply-danger-btn"
+                    disabled={busyAction !== null}
+                    onClick={() => void runAction(
+                      'not_sent',
+                      `/api/v1/auto-apply/applications/${detail.id}/resolve`,
+                      {
+                        body: { resolution: 'skipped', confirm_not_sent: true },
+                        notice: 'Confirmed it did not go out; cleared reservation.',
+                      },
+                    )}
+                  >
+                    {busyAction === 'not_sent' ? 'Saving…' : 'Confirm: didn’t go out'}
+                  </button>
+                  <button
+                    type="button"
+                    className="auto-apply-secondary-btn"
+                    disabled={busyAction !== null}
+                    onClick={() => setConfirmNotSent(false)}
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="auto-apply-secondary-btn"
+                  disabled={busyAction !== null}
+                  onClick={() => setConfirmNotSent(true)}
+                >
+                  Didn’t go out — allow again?
+                </button>
+              )}
+              {portalUrl && (
+                <a className="auto-apply-link-btn" href={portalUrl} target="_blank" rel="noopener noreferrer">
+                  Open portal ↗
+                </a>
+              )}
+            </>
+          )}
+
+          {detail.state === 'needs_manual' && (
+            <>
+              <button
+                type="button"
+                className="auto-apply-primary-btn"
+                disabled={busyAction !== null}
+                onClick={() => void runAction(
+                  'sent',
+                  `/api/v1/auto-apply/applications/${detail.id}/resolve`,
+                  { body: { resolution: 'sent' }, notice: 'Marked as sent and moved to Applied.' },
+                )}
+              >
+                {busyAction === 'sent' ? 'Saving…' : 'Mark as sent'}
+              </button>
+              {detail.can_regenerate && (
+                <button
+                  type="button"
+                  className="auto-apply-secondary-btn"
+                  disabled={busyAction !== null}
+                  onClick={() => void runAction(
+                    'regenerate',
+                    `/api/v1/auto-apply/applications/${detail.id}/regenerate`,
+                    { notice: 'Queued document regeneration from your updated profile.' },
+                  )}
+                >
+                  {busyAction === 'regenerate' ? 'Queuing…' : 'Regenerate documents'}
+                </button>
+              )}
+              {detail.can_recheck && (
+                <button
+                  type="button"
+                  className="auto-apply-secondary-btn"
+                  disabled={busyAction !== null}
+                  onClick={() => void runAction(
+                    'recheck',
+                    `/api/v1/auto-apply/applications/${detail.id}/recheck`,
+                    { notice: 'Queued for fresh eligibility & document checks.' },
+                  )}
+                >
+                  {busyAction === 'recheck' ? 'Re-checking…' : 'Re-check now'}
+                </button>
+              )}
+              {detail.can_rerender && (
+                <button
+                  type="button"
+                  className="auto-apply-secondary-btn"
+                  disabled={busyAction !== null}
+                  onClick={() => void runAction(
+                    'rerender',
+                    `/api/v1/auto-apply/applications/${detail.id}/rerender`,
+                    { notice: 'Queued fresh PDF render.' },
+                  )}
+                >
+                  {busyAction === 'rerender' ? 'Re-rendering…' : 'Re-render PDFs'}
+                </button>
+              )}
+              {detail.send_attempted ? (
+                confirmNotSent ? (
+                  <>
+                    <button
+                      type="button"
+                      className="auto-apply-danger-btn"
+                      disabled={busyAction !== null}
+                      onClick={() => void runAction(
+                        'not_sent',
+                        `/api/v1/auto-apply/applications/${detail.id}/resolve`,
+                        {
+                          body: { resolution: 'skipped', confirm_not_sent: true },
+                          notice: 'Confirmed it did not go out; cleared reservation.',
+                        },
+                      )}
+                    >
+                      {busyAction === 'not_sent' ? 'Saving…' : 'Confirm: didn’t go out'}
+                    </button>
+                    <button
+                      type="button"
+                      className="auto-apply-secondary-btn"
+                      disabled={busyAction !== null}
+                      onClick={() => setConfirmNotSent(false)}
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="auto-apply-secondary-btn"
+                    disabled={busyAction !== null}
+                    onClick={() => setConfirmNotSent(true)}
+                  >
+                    Didn’t go out — allow again?
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  className="auto-apply-secondary-btn"
+                  disabled={busyAction !== null}
+                  onClick={() => void runAction(
+                    'skip',
+                    `/api/v1/auto-apply/applications/${detail.id}/resolve`,
+                    { body: { resolution: 'skipped' }, notice: 'Marked as not interested.' },
+                  )}
+                >
+                  Not interested
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {actionNotice && <p className="settings-saved" role="status">{actionNotice}</p>}
+      {actionError && <p className="settings-error" role="alert">{actionError}</p>}
 
       {detail.channel === 'email' && detail.email && (
         <div className="auto-apply-email-card" aria-label="Sent email preview">

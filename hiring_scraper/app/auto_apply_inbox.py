@@ -342,6 +342,12 @@ def apply_effect(
         email.previous_stage = ledger.state
         ledger.state, ledger.reason, ledger.updated_at = 'needs_manual', 'bounced', now
         auto_apply.append_log(ledger, 'inbox', 'The email bounced; apply another way or skip.')
+        if ledger.job_id is not None:
+            app = _journey_row(session, ledger.profile_id, ledger.job_id, for_update=True)
+            if app is not None and app.status == 'automated_application':
+                app.previous_status, app.status, app.updated_at = 'automated_application', 'new', now
+            elif app is None:
+                auto_apply.ensure_job_in_review(session, ledger.profile_id, ledger.job_id, now)
         auto_apply.evaluate_circuit_breaker(session)
     elif email.kind in EFFECT_STAGE:
         allowed = AUTO_STAGES_BY_KIND[email.kind] if automatic else CONFIRM_STAGES[email.kind]
@@ -374,8 +380,13 @@ def undo_effect(session: Session, email: ApplicationEmail) -> None:
             AutoApplication.id == email.auto_application_id).with_for_update()) if email.auto_application_id else None
         if ledger is None or (ledger.state, ledger.reason) != ('needs_manual', 'bounced'):
             raise HTTPException(409, 'The auto-apply entry changed since; nothing was undone.')
-        ledger.state, ledger.reason, ledger.updated_at = email.previous_stage or 'sent', None, now
+        restored_state = email.previous_stage or 'sent'
+        ledger.state, ledger.reason, ledger.updated_at = restored_state, None, now
         auto_apply.append_log(ledger, 'user', 'Bounce undone.')
+        if restored_state == 'sent' and ledger.job_id is not None:
+            app = _journey_row(session, ledger.profile_id, ledger.job_id, for_update=True)
+            if app is not None and app.status == 'new' and app.previous_status == 'automated_application':
+                app.status, app.previous_status, app.updated_at = 'automated_application', None, now
     else:
         expected = EFFECT_STAGE.get(email.kind)
         if expected is None:

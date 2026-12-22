@@ -1,6 +1,6 @@
 # Auto-apply
 
-Auto-apply starts disabled and in dry run. Configure it under **Auto-apply**. [Inbox polling](auto-apply-inbox.md) has its own switch.
+Auto-apply starts disabled and in dry run. Configure it under **Settings → Auto-apply**. [Inbox polling](auto-apply-inbox.md) has its own switch there. Sent auto-applications appear in **Journey → Applied**; anything needing approval, confirmation, or manual intervention appears in **Journey → To review**.
 
 ## Hard rules
 
@@ -46,19 +46,19 @@ default daily limit is 25. Existing lower configured limits are preserved during
 ### Approval queue and circuit breaker
 
 * **Approval queue (`require_approval`):** Optional setting (default off). When enabled, prepared live
-  applications pause in `awaiting_approval` instead of sending immediately. Approving pins the exact
+  applications pause in `awaiting_approval` and stay in **Journey → To review** instead of sending immediately. Approving pins the exact
   document versions, renders, and target (`POST /api/v1/auto-apply/applications/{id}/approve`) and moves
   the row to `ready` for the worker to send through every normal live gate and receipt boundary.
   Hand-edited documents are allowed only through explicit approval; any post-approval change invalidates
   the approval back to `awaiting_approval`. Disabling `require_approval` never silently sends already-waiting rows.
 * **Regenerating after profile changes:** Updating profile application inputs or the base CV marks
   prepared documents stale. Unattempted `awaiting_approval`, `dry_run_done`, `ready`, and `needs_manual`
-  rows with outdated AI-generated documents can be re-queued in bulk (`POST /api/v1/auto-apply/regenerate-stale`,
-  **Regenerate all**) or individually (`POST /api/v1/auto-apply/applications/{id}/regenerate`). Sent,
+  rows with outdated AI-generated documents can be re-queued in bulk (`POST /api/v1/auto-apply/regenerate-stale`)
+  or individually from the job preview in Journey (`POST /api/v1/auto-apply/applications/{id}/regenerate`). Sent,
   attempted, receipted, and hand-edited rows are never overwritten automatically.
 * **Circuit breaker:** Three consecutive live bounced emails or three consecutive live `uncertain`
   submissions pause future live sends while keeping inbox polling, sheet imports and digests active.
-  Inspect the cause and call `POST /api/v1/auto-apply/resume` (or **Resume sending** in Settings) to continue.
+  Inspect the cause and call `POST /api/v1/auto-apply/resume` (or **Resume sending** in **Settings → Auto-apply**) to continue.
 
 Reasons that clear by themselves (`daily_limit_reached`, `sheet_stale`, `smtp_not_configured`,
 stale matches, active company blocks and the 15-day `company_cooldown`) defer a row. Any other
@@ -66,8 +66,12 @@ reason skips it.
 
 ### Staying in sync with Journey
 
-* **Start application** on a job (outside the Auto-apply page) moves an untracked job to Journey
-  **In progress** (`POST /api/v1/profiles/{id}/applications/{job_id}/start`). It never moves a job
+* Sent live auto-applications move to **Journey → Applied** (`automated_application`). Applications
+  needing approval, confirmation, manual completion, or recovery after a bounce stay in (or return to)
+  **Journey → To review** (`new`), where the job preview exposes approval, re-check, re-render, and
+  resolution controls directly.
+* **Start application** on a job moves an untracked job to Journey
+  **To apply** (`POST /api/v1/profiles/{id}/applications/{job_id}/start`). It never moves a job
   backwards and leaves closed postings alone.
 * Moving a job to any Journey stage other than `new` immediately skips its unsent queue entries.
   The worker also sweeps the queue every `AUTO_APPLY_SUPERSEDE_SWEEP_SECONDS` (default 300), even
@@ -76,7 +80,7 @@ reason skips it.
   Journey or the sheet already tracks. Rows with a send attempt, plus `sending` and `uncertain` rows,
   are never touched.
   Moving the job back to `new` in Journey lets the planner consider it again.
-* **Not interested** in the queue skips the entry for good and sets an untracked Journey job to
+* **Not interested** in the auto-apply preview skips the entry for good and sets an untracked Journey job to
   `not_interested`. It never overwrites an existing Journey stage.
 
 ### Planning and preparation
@@ -95,14 +99,14 @@ up an attempt.
 
 ### Recovering applications in Needs manual
 
-Open **Auto-apply → Queue & activity → Needs manual**. Select **Live** or **Dry run** and
-select a reason to see the affected applications. Counts cover every page. The reason under
-each title gives the specific problem.
+Applications that need manual intervention appear in **Journey → To review** with an **Auto-apply: needs you**
+(or **Auto-apply: approve** / **Auto-apply: check send**) badge. Open the role in Journey to inspect the
+blocker, preview or download the prepared PDFs, re-check or re-render the application, mark it as sent,
+or dismiss it as not interested.
 
-After fixing a blocker, such as a missing base CV, choose **Re-evaluate all**. This checks every
-reason in the configured mode, even when a reason filter is selected. **Confirm live re-evaluation**
-can lead to automatic submissions when approval is off. Mark any applications you already finished
-outside Radius as sent first. Dry runs stay in dry run.
+You can also trigger batch re-evaluation via `POST /api/v1/auto-apply/recheck-manual`. This checks every
+reason in the configured mode. Live re-evaluation can lead to automatic submissions when approval is off,
+so mark any applications you already finished outside Radius as sent first. Dry runs stay in dry run.
 
 The worker scans the existing backlog in batches, saving progress together with the rows it
 queues. Repeating the request during a scan returns its progress. Switching modes or turning off

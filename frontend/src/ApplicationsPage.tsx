@@ -3,6 +3,7 @@ import SiteHeader from './SiteHeader'
 import JobPage, { type Job } from './JobPage'
 import StageSelect, { saveStage } from './StageSelect'
 import DocumentsPanel from './DocumentsPanel'
+import AutoApplicationPreview from './AutoApplicationPreview'
 import { JobDescription } from './JobDescription'
 import { getJson, invalidateCache, prefetch, useCached, writeCache } from './apiCache'
 import { JOURNEY_SEARCH_MAX_LENGTH as SEARCH_MAX_LENGTH, normalizeJourneySearch } from './applications'
@@ -340,7 +341,6 @@ export default function ApplicationsPage() {
               <option value="">All profiles</option>
               {profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
             </select>}
-            <a className="journey2-auto" href="/auto-apply">Auto-apply</a>
             <button type="button" className="journey2-auto journey2-guide-toggle" aria-expanded={guideOpen}
               aria-controls="journey-guide" onClick={toggleGuide}>{guideOpen ? 'Hide stage guide' : 'How stages work'}</button>
             {wide && <div className="journey2-layout" role="group" aria-label="Layout">
@@ -382,7 +382,7 @@ export default function ApplicationsPage() {
                       const key = rowKey(row)
                       return <JourneyListRow key={key} row={row} change={changeLabel(seen, row)} selected={key === selected} expanded={!split && key === expanded}
                         showProfile={activeProfileIds.length > 1} onToggle={toggleRow}
-                        onStageSaved={onStageSaved} onError={setError} />
+                        onStageSaved={onStageSaved} onRefreshList={() => void list.refresh()} onError={setError} />
                     })}
                   </ol>}
             {page && total > PAGE_SIZE && <footer className="journey2-pager">
@@ -470,6 +470,7 @@ function StageGuide() {
         <ul>
           <li>a new job matches your profile → <strong>To review</strong> (and it leaves again if it stops matching before you touch it)</li>
           <li>auto-apply sends an application → <strong>Applied</strong></li>
+          <li>auto-apply needs your approval, manual intervention, or an email bounces → <strong>To review</strong></li>
           <li>an employer email is recognised as an interview invitation or a rejection → <strong>Interview</strong> or <strong>Rejected</strong></li>
           <li>you import your applications sheet → the stage from the sheet</li>
           <li>the posting is taken down → <strong>Archive</strong>, or <strong>Rejected</strong> if you had applied; it comes back if the posting does</li>
@@ -518,7 +519,7 @@ function MailBadge({ row }: { row: JourneyRow }) {
   </a>
 }
 
-function JourneyListRow({ row, change, selected, expanded, showProfile, onToggle, onStageSaved, onError }: {
+function JourneyListRow({ row, change, selected, expanded, showProfile, onToggle, onStageSaved, onRefreshList, onError }: {
   row: JourneyRow
   change: string | null
   selected: boolean
@@ -526,6 +527,7 @@ function JourneyListRow({ row, change, selected, expanded, showProfile, onToggle
   showProfile: boolean
   onToggle: (row: JourneyRow) => void
   onStageSaved: (row: JourneyRow, application: Application) => void
+  onRefreshList: () => void
   onError: (message: string) => void
 }) {
   const key = rowKey(row)
@@ -570,15 +572,16 @@ function JourneyListRow({ row, change, selected, expanded, showProfile, onToggle
       </span>
       <time className="journey2-row-date" dateTime={rowUpdatedAt(row)}>{relativeDate(rowUpdatedAt(row))}</time>
     </div>
-    {expanded && <RowDetail row={row} onApplied={application => onStageSaved(row, application)} />}
+    {expanded && <RowDetail row={row} onApplied={application => onStageSaved(row, application)} onRefreshList={onRefreshList} />}
   </li>
 }
 
 const AUTO_STAGE_REASONS = new Set(['posting_closed', 'email', 'auto_apply', 'import'])
 
-function RowDetail({ row, onApplied }: {
+function RowDetail({ row, onApplied, onRefreshList }: {
   row: JourneyRow
   onApplied: (application: Application) => void
+  onRefreshList: () => void
 }) {
   const url = jobDetailUrl(API, row.id, row.profile_id)
   const detail = useCached(url, () => getJson<Job>(url), { maxAgeMs: 30_000 })
@@ -614,6 +617,10 @@ function RowDetail({ row, onApplied }: {
           {row.employer_history.applied_count > 1 && ` (${row.employer_history.applied_count}×)`}
         </p>}
       </div>
+    )}
+
+    {row.auto_application?.needs_you && (
+      <AutoApplicationPreview ledgerId={row.auto_application.id} compactHeader onChanged={onRefreshList} />
     )}
 
     <div className="journey2-detail-footer">

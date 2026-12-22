@@ -1,7 +1,6 @@
-import { parseAutoApplyOrigin } from './autoApply/workspaceModel.ts'
 import { isJourneyPath } from './journeyView.ts'
 
-export type NavSection = 'directory' | 'applications' | 'auto-apply' | 'profiles' | 'settings'
+export type NavSection = 'directory' | 'applications' | 'profiles' | 'settings'
 
 export type BackTarget = {
   href: string
@@ -76,10 +75,30 @@ function buildDiscoverBackHref(kind: 'company' | 'job', search: string): string 
   return `/discover${params.size ? `?${params}` : ''}`
 }
 
+export function buildJobApplyHref(
+  jobId: number,
+  profileId: number | null,
+  currentSearch: string,
+): string {
+  const params = new URLSearchParams()
+  if (profileId != null && profileId > 0) params.set('profile_id', String(profileId))
+  const current = new URLSearchParams(currentSearch)
+  const from = current.get('from')
+  if (from === 'applications') {
+    params.set('from', 'applications')
+    for (const key of ['profile_ids', 'status', 'statuses']) {
+      const value = current.get(key)
+      if (value !== null) params.set(key, value)
+    }
+  } else if (from === 'discover') {
+    params.set('from', 'discover')
+  }
+  const query = params.toString()
+  return `/jobs/${jobId}/apply${query ? `?${query}` : ''}`
+}
+
 function navFromJobUrl(url: URL): NavSection {
-  const from = url.searchParams.get('from')
-  if (from === 'auto-apply') return 'auto-apply'
-  if (from === 'discover') return 'directory'
+  if (url.searchParams.get('from') === 'discover') return 'directory'
   return 'applications'
 }
 
@@ -101,9 +120,6 @@ export function resolveDetailBackTarget({
   origin?: string
 }): BackTarget {
   const searchParams = new URLSearchParams(search)
-  const autoApplyOrigin = kind === 'job'
-    ? parseAutoApplyOrigin(search)
-    : { fromAutoApply: false, viaJob: false, returnHref: '/auto-apply', returnHash: null }
   const applicationsBackHref = buildApplicationsBackHref(searchParams, profileId, savedJourneyHref)
   const discoverBackHref = buildDiscoverBackHref(kind, search)
   const safePrevious = previousUrl ? readSafePreviousUrl({ previousUrl }, origin) : null
@@ -117,13 +133,6 @@ export function resolveDetailBackTarget({
     if (!isSelf && !isOwnApply) {
       if (isJourneyPath(prevPath)) {
         return { href: safePrevious, label: 'Back to Journey', activeNav: 'applications' }
-      }
-      if (prevPath === '/auto-apply') {
-        return {
-          href: autoApplyOrigin.fromAutoApply ? autoApplyOrigin.returnHref : safePrevious,
-          label: 'Back to Auto-apply',
-          activeNav: 'auto-apply',
-        }
       }
       if (prevPath === '/discover') {
         return { href: safePrevious, label: 'Back to Explore', activeNav: 'directory' }
@@ -159,9 +168,6 @@ export function resolveDetailBackTarget({
   }
 
   if (kind === 'job') {
-    if (autoApplyOrigin.fromAutoApply) {
-      return { href: autoApplyOrigin.returnHref, label: 'Back to Auto-apply', activeNav: 'auto-apply' }
-    }
     if (searchParams.get('from') === 'discover') {
       return { href: discoverBackHref, label: 'Back to Explore', activeNav: 'directory' }
     }
@@ -184,22 +190,13 @@ export function resolveApplyBackTarget({
   previousUrl: string | null
   origin?: string
 }): BackTarget {
-  const autoApplyOrigin = parseAutoApplyOrigin(search)
-  const backToAutoApplyDirect = autoApplyOrigin.fromAutoApply && !autoApplyOrigin.viaJob
-  if (backToAutoApplyDirect) {
-    return { href: autoApplyOrigin.returnHref, label: 'Auto-apply', activeNav: 'auto-apply' }
-  }
-
   const jobParams = new URLSearchParams(search)
   jobParams.delete('via')
   jobParams.delete('tab')
   if (profileId) jobParams.set('profile_id', profileId)
   const backToJobHref = `/jobs/${jobId}${jobParams.size ? `?${jobParams}` : ''}`
-  const fallbackActiveNav: NavSection = autoApplyOrigin.fromAutoApply
-    ? 'auto-apply'
-    : jobParams.get('from') === 'discover'
-      ? 'directory'
-      : 'applications'
+  const fallbackActiveNav: NavSection =
+    jobParams.get('from') === 'discover' ? 'directory' : 'applications'
 
   const safePrevious = previousUrl ? readSafePreviousUrl({ previousUrl }, origin) : null
   if (safePrevious) {
@@ -214,13 +211,6 @@ export function resolveApplyBackTarget({
       }
       if (prevPath === '/discover') {
         return { href: safePrevious, label: 'Explore', activeNav: 'directory' }
-      }
-      if (prevPath === '/auto-apply') {
-        return {
-          href: autoApplyOrigin.fromAutoApply ? autoApplyOrigin.returnHref : safePrevious,
-          label: 'Auto-apply',
-          activeNav: 'auto-apply',
-        }
       }
     }
   }

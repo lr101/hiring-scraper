@@ -696,16 +696,18 @@ class AutomaticEffectTests(InboxPostgresTestCase):
 
 class BounceTests(InboxPostgresTestCase):
     def test_dsn_of_a_sent_email_marks_it_bounced_and_undo_restores_it(self):
-        _job_id, ledger_id, sent_id = self._sent()
+        job_id, ledger_id, sent_id = self._sent()
         self._poll(FakeImap({1: dsn(sent_id)}))
         (stored,) = self._emails()
         self.assertEqual((stored.kind, stored.state, stored.auto_application_id), ('bounce', 'applied', ledger_id))
         with self.factory() as session:
             row = session.get(AutoApplication, ledger_id)
             self.assertEqual((row.state, row.reason), ('needs_manual', 'bounced'))
+        self.assertEqual(self._stage(job_id), 'new', 'bounced auto-apply returns to To review for manual intervention')
         self._client().post(f'/api/v1/auto-apply/inbox/{stored.id}', json={'action': 'undo'})
         with self.factory() as session:
             self.assertEqual(session.get(AutoApplication, ledger_id).state, 'sent')
+        self.assertEqual(self._stage(job_id), 'automated_application')
 
     def test_unusual_bounces_are_not_automatic(self):
         _job_id, ledger_id, sent_id = self._sent()

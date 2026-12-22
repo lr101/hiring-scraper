@@ -3,7 +3,6 @@ import FeedSourcesPage from './FeedSourcesPage'
 import LocationsPage from './LocationsPage'
 import ProfilesPage from './ProfilesPage'
 import ApplicationsPage from './ApplicationsPage'
-import AutoApplyPage from './AutoApplyPage'
 import SettingsPage from './SettingsPage'
 import ApplicationPreparationPage from './ApplicationPreparationPage'
 import DirectoryPage from './DirectoryPage'
@@ -30,7 +29,6 @@ function App() {
   const path = usePathname()
   if (/^\/profile(?:\/(?:new|\d+\/edit))?\/?$/.test(path)) return <ProfilesPage key={path} />
   if (path === '/applications' || path === '/applications/') return <ApplicationsPage />
-  if (path === '/auto-apply' || path === '/auto-apply/') return <AutoApplyPage />
   if (path === '/discover' || path === '/discover/') return <DirectoryPage />
   if (path === '/settings' || path === '/settings/') return <SettingsPage />
   if (path === '/locations' || path === '/locations/') return <LocationsPage />

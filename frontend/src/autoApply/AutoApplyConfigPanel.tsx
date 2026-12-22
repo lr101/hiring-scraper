@@ -1,10 +1,21 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { InboxStatusData } from '../AutoApplyInbox'
 import { SkeletonBlock, SkeletonLine } from '../Skeleton'
 import { sheetImportMessage } from '../sheetImport'
-import type { AutoApplyMode, Channel } from './workspaceModel'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
+
+export type AutoApplyMode = 'dry_run' | 'live'
+export type Channel = 'email' | 'form'
+
+export type InboxStatusData = {
+  configured: boolean
+  enabled: boolean
+  folder: string | null
+  last_poll_at: string | null
+  last_attempt_at: string | null
+  last_error: string | null
+  counts: { suggestions: number; total: number }
+}
 
 export type AutoApplySettingsData = {
   enabled: boolean
@@ -141,7 +152,9 @@ type AutoApplyConfigPanelProps = {
   onToggleChannel: (channel: Channel, checked: boolean) => void
   onSendDigestNow: () => Promise<void>
   onImportNow: () => Promise<void>
-  embedded?: boolean
+  onRerunDryRun?: () => Promise<void>
+  rerunningDryRun?: boolean
+  rerunMessage?: string
 }
 
 export function AutoApplyConfigPanel({
@@ -172,11 +185,16 @@ export function AutoApplyConfigPanel({
   onToggleChannel,
   onSendDigestNow,
   onImportNow,
-  embedded = false,
+  onRerunDryRun,
+  rerunningDryRun = false,
+  rerunMessage = '',
 }: AutoApplyConfigPanelProps) {
-  const { smtp, sent_copy: sentCopy, notify, inbox, sheet } = liveStatus
+  const { smtp, sent_copy: sentCopy, notify, inbox, sheet, counts, send_window: sendWindow, circuit_breaker: breaker } = liveStatus
   const liveAllowed = liveStatus.live_allowed
   const notifyConfigured = Boolean(notify?.configured)
+  const dryRunDoneCount = counts.dry_run_done ?? 0
+  const sentToday = counts.sent_today ?? 0
+  const dailyCap = Math.max(1, counts.daily_limit ?? settings.daily_limit)
   const thresholdsDirty =
     Number(minScore) !== settings.min_score ||
     Number(manualScore) !== settings.manual_score ||
@@ -186,21 +204,19 @@ export function AutoApplyConfigPanel({
     sheetUrl.trim() !== (settings.sheet_url ?? '') ||
     Number(sheetInterval) !== settings.sheet_interval_minutes
 
-  const modeHeadingId = embedded ? 'settings-auto-apply-mode-heading' : 'auto-apply-mode-heading'
+  const modeHeadingId = 'settings-auto-apply-mode-heading'
 
   return (
     <div className="auto-apply-config">
       {saveMessage && <p className="settings-saved" role="status">{saveMessage}</p>}
       {saveError && <p className="settings-error" role="alert">{saveError}</p>}
 
-      <section className={embedded ? 'settings-subsection' : 'settings-section'} aria-labelledby={embedded ? 'settings-aa-safety-heading' : 'auto-apply-safety-heading'}>
-        {embedded
-          ? <h3 id="settings-aa-safety-heading" className="settings-subsection-title">Automation &amp; safety</h3>
-          : <h2 id="auto-apply-safety-heading">Automation &amp; safety</h2>}
+      <section className="settings-subsection" aria-labelledby="settings-aa-safety-heading">
+        <h3 id="settings-aa-safety-heading" className="settings-subsection-title">Automation &amp; safety</h3>
         <div className="settings-row">
           <div className="settings-row-label">
             <h3 id={modeHeadingId}>Mode &amp; channels</h3>
-            <p>Dry run prepares documents and previews applications without contacting employers. Live mode submits by email or website between 07:00 and 22:00 within the shared daily cap.</p>
+            <p>Dry run prepares documents and previews applications without contacting employers. Live mode submits by email or website between 07:00 and 22:00 within the shared daily cap. Sent applications appear under <strong>Applied</strong> in Journey; anything needing manual intervention appears in <strong>To review</strong>.</p>
           </div>
           <div className="settings-row-control">
             <div className="settings-segmented" role="radiogroup" aria-labelledby={modeHeadingId}>
@@ -229,6 +245,30 @@ export function AutoApplyConfigPanel({
                 Live sends are locked on the server. Set <code>RADIUS_AUTO_APPLY_LIVE=1</code> in the server environment to permit live mode.
               </p>
             )}
+            <p className="settings-note">
+              Today: <strong>{sentToday}/{dailyCap}</strong> live sends
+              {sendWindow && (
+                <>
+                  {' · '}
+                  {sendWindow.open
+                    ? `Sending hours ${String(sendWindow.start_hour).padStart(2, '0')}:00–${String(sendWindow.end_hour).padStart(2, '0')}:00`
+                    : `Sending resumes ${formatAutoApplyDate(sendWindow.next_open_at)}`}
+                </>
+              )}
+            </p>
+            {dryRunDoneCount > 0 && onRerunDryRun && (
+              <div className="auto-apply-mailbox">
+                <button
+                  type="button"
+                  className="auto-apply-secondary-btn"
+                  disabled={rerunningDryRun || saving || !settings.enabled || settings.mode !== 'live' || !liveAllowed || Boolean(breaker?.paused)}
+                  onClick={() => void onRerunDryRun()}
+                >
+                  {rerunningDryRun ? 'Queuing…' : `Rerun dry-run in live (${dryRunDoneCount})`}
+                </button>
+              </div>
+            )}
+            {rerunMessage && <p className="settings-note" role="status">{rerunMessage}</p>}
             <div className="auto-apply-channels">
               <label className="settings-check">
                 <input
@@ -261,7 +301,7 @@ export function AutoApplyConfigPanel({
                   Allow automatic website submission, required account creation, and required terms / privacy consent
                 </label>
                 <p className="settings-note">
-                  CAPTCHAs, verification codes and missing facts pause the job for you. Optional marketing stays off. With this off, website jobs stay <strong>Open to complete</strong>.
+                  CAPTCHAs, verification codes and missing facts pause the job for you in <strong>To review</strong>. Optional marketing stays off. With this off, website jobs stay in <strong>To review</strong> with documents ready to complete.
                 </p>
               </div>
             )}
@@ -271,7 +311,7 @@ export function AutoApplyConfigPanel({
         <div className="settings-row">
           <div className="settings-row-label">
             <h3>Approval before sending</h3>
-            <p>Hold prepared live applications in Awaiting approval so you can review or edit them before clicking Approve &amp; send.</p>
+            <p>Hold prepared live applications in <strong>To review</strong> so you can inspect or edit them before clicking Approve &amp; send.</p>
           </div>
           <div className="settings-row-control">
             <label className="settings-check">
@@ -284,16 +324,14 @@ export function AutoApplyConfigPanel({
               Review and approve each live application before sending
             </label>
             <p className="settings-note">
-              Turning this off later never auto-sends rows already waiting in <strong>Awaiting approval</strong>.
+              Turning this off later never auto-sends applications already waiting for your approval.
             </p>
           </div>
         </div>
       </section>
 
-      <section className={embedded ? 'settings-subsection' : 'settings-section'} aria-labelledby={embedded ? 'settings-aa-targeting-heading' : 'auto-apply-targeting-heading'}>
-        {embedded
-          ? <h3 id="settings-aa-targeting-heading" className="settings-subsection-title">Targeting &amp; pace</h3>
-          : <h2 id="auto-apply-targeting-heading">Targeting &amp; pace</h2>}
+      <section className="settings-subsection" aria-labelledby="settings-aa-targeting-heading">
+        <h3 id="settings-aa-targeting-heading" className="settings-subsection-title">Targeting &amp; pace</h3>
         <div className="settings-row">
           <div className="settings-row-label">
             <h3>Score band &amp; daily limit</h3>
@@ -352,10 +390,8 @@ export function AutoApplyConfigPanel({
         </div>
       </section>
 
-      <section className={embedded ? 'settings-subsection' : 'settings-section'} aria-labelledby={embedded ? 'settings-aa-mailbox-heading' : 'auto-apply-mailbox-heading'}>
-        {embedded
-          ? <h3 id="settings-aa-mailbox-heading" className="settings-subsection-title">Mailbox, digests &amp; replies</h3>
-          : <h2 id="auto-apply-mailbox-heading">Mailbox, digests &amp; replies</h2>}
+      <section className="settings-subsection" aria-labelledby="settings-aa-mailbox-heading">
+        <h3 id="settings-aa-mailbox-heading" className="settings-subsection-title">Mailbox, digests &amp; replies</h3>
         <div className="settings-row">
           <div className="settings-row-label">
             <h3>Application mailbox</h3>
@@ -431,7 +467,7 @@ export function AutoApplyConfigPanel({
             </label>
             <p className="settings-note">
               {settings.inbox_enabled
-                ? 'Radius polls new mail every 5 minutes and classifies replies in Replies.'
+                ? 'Radius polls new mail every 5 minutes and shows matched replies on each role in Journey.'
                 : 'Off: Radius never connects to IMAP or sends mail text to the model.'}
             </p>
             {inbox?.last_error && (
@@ -451,10 +487,8 @@ export function AutoApplyConfigPanel({
         </div>
       </section>
 
-      <section className={embedded ? 'settings-subsection' : 'settings-section'} aria-labelledby={embedded ? 'settings-aa-sheet-heading' : 'auto-apply-sheet-heading'}>
-        {embedded
-          ? <h3 id="settings-aa-sheet-heading" className="settings-subsection-title">Manual applications sheet</h3>
-          : <h2 id="auto-apply-sheet-heading">Manual applications sheet</h2>}
+      <section className="settings-subsection" aria-labelledby="settings-aa-sheet-heading">
+        <h3 id="settings-aa-sheet-heading" className="settings-subsection-title">Manual applications sheet</h3>
         <div className="settings-row">
           <div className="settings-row-label">
             <h3>Google Sheets tracking</h3>
@@ -512,13 +546,6 @@ export function AutoApplyConfigPanel({
           </div>
         </div>
       </section>
-
-      {!embedded && (
-        <p className="settings-note auto-apply-config-footer">
-          Looking for AI provider connection, application model or matching settings? Manage them in{' '}
-          <a className="auto-apply-inbox-link" href="/settings#applications">Settings</a>.
-        </p>
-      )}
     </div>
   )
 }
@@ -535,6 +562,8 @@ export function AutoApplySettingsSection() {
   const [saveMessage, setSaveMessage] = useState('')
   const [saveError, setSaveError] = useState('')
   const [resuming, setResuming] = useState(false)
+  const [rerunningDryRun, setRerunningDryRun] = useState(false)
+  const [rerunMessage, setRerunMessage] = useState('')
   const [actionError, setActionError] = useState('')
 
   const [minScore, setMinScore] = useState('60')
@@ -694,6 +723,43 @@ export function AutoApplySettingsSection() {
     }
   }
 
+  async function handleRerunDryRun() {
+    setRerunningDryRun(true)
+    setActionError('')
+    setRerunMessage('')
+    try {
+      const response = await fetch(`${API}/api/v1/auto-apply/rerun-dry-run`, { method: 'POST' })
+      if (response.ok) {
+        const data = (await response.json()) as {
+          queued: number
+          skipped: number
+          total: number
+          reasons?: Record<string, number>
+          status?: AutoApplyStatusResponse
+        }
+        if (data.status) {
+          setSavedSettings(data.status.settings)
+          setLiveStatus(extractLiveStatus(data.status))
+        } else {
+          await refreshLiveStatus()
+        }
+        const detail = Object.entries(data.reasons ?? {})
+          .map(([reason, count]) => `${count} ${reason}`)
+          .join(', ')
+        setRerunMessage(
+          data.queued > 0
+            ? `Queued ${data.queued} dry-run ${data.queued === 1 ? 'application' : 'applications'} in live mode${data.skipped ? ` (${data.skipped} skipped${detail ? `: ${detail}` : ''})` : ''}.`
+            : `No eligible dry-run applications to queue${data.skipped ? ` (${data.skipped} skipped${detail ? `: ${detail}` : ''})` : ''}.`,
+        )
+      } else {
+        const err = (await response.json().catch(() => ({}))) as { detail?: string }
+        setActionError(err.detail || 'Could not rerun dry-run applications in live mode.')
+      }
+    } finally {
+      setRerunningDryRun(false)
+    }
+  }
+
   const breaker = liveStatus?.circuit_breaker
   const statusMeta = savedSettings ? autoApplyStatusMeta(savedSettings, breaker) : null
 
@@ -720,9 +786,6 @@ export function AutoApplySettingsSection() {
               {savedSettings.enabled ? 'Pause' : 'Enable'}
             </button>
           )}
-          <a className="auto-apply-secondary-btn settings-link-btn" href="/auto-apply">
-            Open queue &amp; replies →
-          </a>
         </div>
       </div>
 
@@ -758,7 +821,6 @@ export function AutoApplySettingsSection() {
           {actionError && <p className="settings-error" role="alert">{actionError}</p>}
 
           <AutoApplyConfigPanel
-            embedded
             settings={savedSettings}
             liveStatus={liveStatus}
             saving={saving}
@@ -786,6 +848,9 @@ export function AutoApplySettingsSection() {
             onToggleChannel={toggleChannel}
             onSendDigestNow={handleSendDigestNow}
             onImportNow={handleImportNow}
+            onRerunDryRun={handleRerunDryRun}
+            rerunningDryRun={rerunningDryRun}
+            rerunMessage={rerunMessage}
           />
         </>
       )}
