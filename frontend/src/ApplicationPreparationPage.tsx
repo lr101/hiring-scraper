@@ -19,7 +19,6 @@ import { useApplicationDraft } from './useApplicationDraft'
 import ApplySessionPanel from './ApplySessionPanel'
 import type { ApplyPanelStatus } from './ApplySessionPanel'
 import type { Profile } from './profile'
-import { parseAutoApplyOrigin } from './autoApply/workspaceModel'
 import { readSafePreviousUrl, resolveApplyBackTarget } from './navigation'
 import { goBackOrNavigate } from './router'
 import './application-preparation.css'
@@ -123,7 +122,6 @@ function FinishApplication({ profileId, jobId }: { profileId: number; jobId: num
   const [stage, setStage] = useState<ApplicationStatus | null>()
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
-  const { fromAutoApply } = parseAutoApplyOrigin(window.location.search)
   const jobUrl = `${API}/api/v1/jobs/${jobId}?profile_id=${profileId}&include_analysis=false`
 
   const currentStage = useCallback(async (signal?: AbortSignal) => {
@@ -134,14 +132,14 @@ function FinishApplication({ profileId, jobId }: { profileId: number; jobId: num
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
-    // Starting manually takes the job out of the auto-apply queue. Previewing it must not.
-    const load = fromAutoApply ? currentStage(signal) : applicationRequest<{ status: ApplicationStatus | null }>(
+    // Starting manually takes the job out of the auto-apply queue.
+    const load = applicationRequest<{ status: ApplicationStatus | null }>(
       `${API}/api/v1/profiles/${profileId}/applications/${jobId}/start`, { method: 'POST', signal },
     ).then(result => result.status)
     void load.then(status => { if (!signal.aborted) setStage(status) })
       .catch(() => { if (!signal.aborted) setStage(null) })
     return () => controller.abort()
-  }, [profileId, jobId, fromAutoApply, currentStage])
+  }, [profileId, jobId])
 
   async function finish() {
     setSaving(true)

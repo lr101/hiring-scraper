@@ -467,6 +467,9 @@ def stage_reasons(session: Session, applications: Iterable[Any], *, jobs: dict[i
         elif (app.status in ('closed', 'rejected') and job is not None and not job.is_active
               and _same_write(job.closed_at, app.updated_at)):
             reason['by'] = 'posting_closed'
+        elif app.status == 'new' and auto and auto.get('needs_you'):
+            reason['by'] = 'auto_apply'
+            reason['auto_state'] = auto['state']
         elif app.auto_created and app.status == 'new':
             reason['by'] = 'match'
         elif app.status == 'automated_application' or (app.auto_created and app.status == 'waiting_for_reply'):

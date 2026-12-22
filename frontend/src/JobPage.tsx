@@ -11,7 +11,7 @@ import JourneyEmails from './JourneyEmails'
 import { autoApplyLabel, relativeDate } from './journeyModel'
 import type { DocumentStatus, EmployerHistory, JourneyEmail, StageReason } from './journeyModel'
 import type { CityElectionResult } from './profile'
-import { buildJobApplyHref } from './autoApply/workspaceModel'
+import { buildJobApplyHref } from './navigation'
 import AutoApplicationPreview, { type AutoApplicationSummary } from './AutoApplicationPreview'
 import './journey.css'
 
@@ -233,7 +233,14 @@ export default function JobPage({ job, profileId, onApplicationSaved, onEmailUpd
   const [trackingError, setTrackingError] = useState('')
   const autoApp = job.auto_application ?? null
   const autoAppImportant =
-    autoApp !== null && (autoApp.state === 'sent' || autoApp.state === 'uncertain' || autoApp.state === 'dry_run_done')
+    autoApp !== null && (
+      autoApp.state === 'sent'
+      || autoApp.state === 'uncertain'
+      || autoApp.state === 'dry_run_done'
+      || autoApp.state === 'awaiting_approval'
+      || autoApp.state === 'needs_manual'
+      || autoApp.state === 'failed'
+    )
   const [sentPreviewOpen, setSentPreviewOpen] = useState(
     () => autoAppImportant || (typeof window !== 'undefined' && window.location?.hash === '#sent-application'),
   )
@@ -303,14 +310,21 @@ export default function JobPage({ job, profileId, onApplicationSaved, onEmailUpd
               ? autoApp.channel === 'email' ? 'Auto-sent email application' : 'Auto-sent application'
               : autoApp.state === 'dry_run_done'
                 ? 'Auto-apply dry run preview'
-                : 'Auto-apply record'}
+                : autoApp.state === 'awaiting_approval'
+                  ? 'Auto-apply awaiting your approval'
+                  : autoApp.state === 'uncertain'
+                    ? 'Auto-apply needs confirmation'
+                    : autoApp.state === 'needs_manual'
+                      ? 'Auto-apply needs manual intervention'
+                      : autoApp.state === 'failed'
+                        ? 'Auto-apply failed'
+                        : 'Auto-apply record'}
           </h2>
           {autoApp.channel === 'email' && autoApp.target && (
             <p className="job-sent-application-sub">To: <code>{autoApp.target}</code></p>
           )}
         </div>
         <div className="job-sent-application-controls">
-          <a className="auto-apply-inbox-link" href="/auto-apply">All auto-apply activity</a>
           <button
             type="button"
             className="auto-apply-secondary-btn"
@@ -321,7 +335,7 @@ export default function JobPage({ job, profileId, onApplicationSaved, onEmailUpd
           </button>
         </div>
       </div>
-      {sentPreviewOpen && <AutoApplicationPreview ledgerId={autoApp.id} compactHeader />}
+      {sentPreviewOpen && <AutoApplicationPreview ledgerId={autoApp.id} compactHeader onChanged={onEmailUpdated} />}
     </section>}
     <div className="job-page-body">
       <div className="job-page-main">

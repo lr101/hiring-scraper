@@ -1755,12 +1755,40 @@ def import_sheet_now(*, session_factory=None, sheet_url: str | None = None, fetc
         _SHEET_IMPORT_INFLIGHT.release()
 
 
-def mark_job_applied_on_sent(session: Session, profile_id: int, job_id: int | None, now: datetime) -> None:
+def ensure_job_in_review(session: Session, profile_id: int, job_id: int | None, now: datetime) -> None:
+    """Ensure a job needing manual auto-apply attention appears in Journey under 'To review'."""
     job = session.get(Job, job_id) if job_id is not None else None
     if job is None:
         return
-    _upsert_job_application(session, profile_id, _canonical_job_id(session, profile_id, job),
-                            'automated_application', now)
+    canonical_id = _canonical_job_id(session, profile_id, job)
+    stmt = dialect_insert(session)(JobApplication).values(
+        profile_id=profile_id, job_id=canonical_id, status='new', previous_status=None, auto_created=True,
+        created_at=now, updated_at=now,
+    )
+    session.execute(stmt.on_conflict_do_nothing(index_elements=['profile_id', 'job_id']))
+
+
+def mark_job_applied_on_sent(session: Session, profile_id: int, job_id: int | None, now: datetime,
+                             *, allowed_from: tuple[str, ...] = ('new',)) -> None:
+    job = session.get(Job, job_id) if job_id is not None else None
+    if job is None:
+        return
+    canonical_id = _canonical_job_id(session, profile_id, job)
+    stmt = dialect_insert(session)(JobApplication).values(
+        profile_id=profile_id, job_id=canonical_id, status='automated_application', previous_status=None,
+        auto_created=True, created_at=now, updated_at=now,
+    )
+    session.execute(stmt.on_conflict_do_update(
+        index_elements=['profile_id', 'job_id'],
+        set_={
+            'status': 'automated_application',
+            'previous_status': case((JobApplication.status != 'automated_application', JobApplication.status),
+                                    else_=JobApplication.previous_status),
+            'auto_created': True,
+            'updated_at': now,
+        },
+        where=JobApplication.status.in_(allowed_from),
+    ))
     record_momentum_once_returning_id(session, profile_id, job, 'applied', occurred_at=now)
 
 
@@ -2049,6 +2077,7 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', manual_reason, None, now
         _reset_notification(row)
         append_log(row, 'system', manual_reason)
+        ensure_job_in_review(session, row.profile_id, row.job_id, now)
         return None
 
     task = application_preparation_queue.status(session, profile.id, job.id)
@@ -2063,6 +2092,8 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
             label = ('Document preparation incomplete (review failed)' if task.get('state') == 'partial'
                      else 'Document preparation failed')
             record_transient_failure(row, label, fallback_state='preparing')
+            if row.state == 'failed':
+                ensure_job_in_review(session, row.profile_id, row.job_id, now)
             return None
 
     meta = verified_documents(
@@ -2076,6 +2107,7 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
             row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', email_blocker, None, now
             _reset_notification(row)
             append_log(row, 'system', email_blocker)
+            ensure_job_in_review(session, row.profile_id, row.job_id, now)
             return None
         row.documents = meta
         row.next_attempt_at, row.updated_at = None, now
@@ -2083,10 +2115,12 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
             row.state, row.reason = 'needs_manual', FORM_READY
             _reset_notification(row)
             append_log(row, 'system', 'Documents ready; open the apply link to complete the form.')
+            ensure_job_in_review(session, row.profile_id, row.job_id, now)
         elif approval_required:
             row.state, row.reason = 'awaiting_approval', None
             _reset_notification(row)
             append_log(row, 'system', f'Documents ready ({language}); awaiting your approval before sending.')
+            ensure_job_in_review(session, row.profile_id, row.job_id, now)
         else:
             row.state, row.reason = 'ready', None
             append_log(row, 'system', f'Documents ready ({language}).')
@@ -2118,6 +2152,8 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
                 if row.state == 'preparing':
                     application_preparation_queue.enqueue_render(session, profile.id, job.id, kind, doc.version,
                                                                  template, retry=True)
+                elif row.state == 'failed':
+                    ensure_job_in_review(session, row.profile_id, row.job_id, now)
                 return None
         if len(renders) == 2:
             issues = _documents_quality_issues(latest, renders, task=task, language=language, digest=digest)
@@ -2148,6 +2184,7 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
                     row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', reason, None, now
                 _reset_notification(row)
                 append_log(row, 'system', reason)
+                ensure_job_in_review(session, row.profile_id, row.job_id, now)
         return None
 
     if has_user_edits:
@@ -2155,6 +2192,7 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', reason, None, now
         _reset_notification(row)
         append_log(row, 'system', reason)
+        ensure_job_in_review(session, row.profile_id, row.job_id, now)
         return None
 
     if not codex_runtime.status().get('enabled'):
@@ -2604,6 +2642,7 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
         row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', email_blocker, None, now
         _reset_notification(row)
         append_log(row, 'system', email_blocker)
+        ensure_job_in_review(session, row.profile_id, row.job_id, now)
         return 'needs_manual', None, None
 
     meta = row.documents if isinstance(row.documents, dict) else {}
@@ -2624,6 +2663,7 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
             row.next_attempt_at, row.updated_at = None, now
             _reset_notification(row)
             append_log(row, 'system', row.reason)
+            ensure_job_in_review(session, row.profile_id, row.job_id, now)
             return 'awaiting_approval', None, None
         return None, profile, job
 
@@ -2631,6 +2671,7 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
         row.state, row.reason, row.next_attempt_at, row.updated_at = 'awaiting_approval', None, None, now
         _reset_notification(row)
         append_log(row, 'system', 'Approval mode is enabled; review and approve before sending.')
+        ensure_job_in_review(session, row.profile_id, row.job_id, now)
         return 'awaiting_approval', None, None
 
     pinned = _pinned_document_meta(meta)
@@ -2721,6 +2762,8 @@ def _send_failed_before_data(factory, ledger_id: int, claim_token: str | None, e
                 append_log(row, 'system', f'Not sent: {error.reason} changed before DATA; deferred 5 minutes.')
             return 'deferred'
         record_transient_failure(row, format_smtp_error(error), fallback_state='ready')
+        if row.state == 'failed':
+            ensure_job_in_review(session, row.profile_id, row.job_id, utcnow())
         return row.state
 
 
@@ -2783,6 +2826,7 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         except Exception as error:
             row.state, row.reason, row.updated_at = 'failed', f'Email construction failed ({type(error).__name__})', now
             append_log(row, 'error', row.reason)
+            ensure_job_in_review(session, row.profile_id, row.job_id, now)
             return 'failed'
         if row.mode != 'live':
             row.state, row.updated_at = 'dry_run_done', now
@@ -2843,10 +2887,12 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
             row = session.scalar(select(AutoApplication).where(
                 AutoApplication.id == ledger_id, AutoApplication.claim_token == claim_token).with_for_update())
             if row is not None:
-                row.state, row.reason, row.claim_token, row.updated_at = 'uncertain', reason, None, utcnow()
+                now = utcnow()
+                row.state, row.reason, row.claim_token, row.updated_at = 'uncertain', reason, None, now
                 row.documents = {**(row.documents or {}), 'email_snapshot': snapshot}
                 _reset_notification(row)
                 append_log(row, 'error', f'{reason}; check your sent mail before deciding.')
+                ensure_job_in_review(session, row.profile_id, row.job_id, now)
                 evaluate_circuit_breaker(session)
         return 'uncertain'
     finally:
@@ -3574,6 +3620,7 @@ def reconcile_sending_once(*, session_factory=None) -> int:
             row.reason = 'Sending did not finish; check your sent mail before deciding.'
             _reset_notification(row)
             append_log(row, 'system', 'Stale sending row marked uncertain (never retried automatically).')
+            ensure_job_in_review(session, row.profile_id, row.job_id, now)
         return len(rows)
 
 
@@ -4222,6 +4269,8 @@ def plan_candidates_once(*, session_factory=None) -> int:
                     ))
             except IntegrityError:
                 continue
+            if state == 'needs_manual':
+                ensure_job_in_review(session, profile.id, job.id, now)
             if state == 'queued':
                 planned += 1
                 budget -= 1
@@ -4422,11 +4471,15 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
             row.state, row.sent_at, row.reason = 'sent', now, None
             _reset_notification(row)
             append_log(row, 'system', f'Website application received: {str(result.get("reason") or "")[:400]}')
-            mark_job_applied_on_sent(session, row.profile_id, row.job_id, now)
+            mark_job_applied_on_sent(
+            session, row.profile_id, row.job_id, now,
+            allowed_from=('new', 'open', 'in_gots_hand'),
+        )
         elif result.get('attempted', True):
             row.state, row.reason = 'uncertain', str(result.get('reason') or 'Submission outcome unknown.')[:1500]
             _reset_notification(row)
             append_log(row, 'system', row.reason)
+            ensure_job_in_review(session, row.profile_id, row.job_id, now)
             evaluate_circuit_breaker(session)
         elif result.get('posting_unavailable'):
             evidence = str(result.get('unavailable_evidence') or result.get('reason') or '').strip()[:300]
@@ -4479,6 +4532,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
                         f'Web form did not complete ({form_reason[:240]}); switched to email ({fallback_email}) '
                         f'and waiting for your approval.',
                     )
+                    ensure_job_in_review(session, row.profile_id, row.job_id, now)
                 else:
                     row.state = 'ready'
                     row.reason = None
@@ -4492,6 +4546,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
                 row.state, row.reason = 'needs_manual', form_reason
                 _reset_notification(row)
                 append_log(row, 'system', row.reason)
+                ensure_job_in_review(session, row.profile_id, row.job_id, now)
         state = row.state
     if fallback_to_email:
         return execute_email_application(
@@ -4686,7 +4741,10 @@ def resolve_auto_application(session: Session, ledger_id: int, *, resolution: st
                 {'job_id': job_id, 'claim_token': None, 'auto_application_id': row.id, 'created_at': now}
                 for job_id in sorted(_group_job_ids(session, row.job_id))
             ]).on_conflict_do_nothing())
-        mark_job_applied_on_sent(session, row.profile_id, row.job_id, now)
+        mark_job_applied_on_sent(
+            session, row.profile_id, row.job_id, now,
+            allowed_from=('new', 'open', 'in_gots_hand'),
+        )
     elif confirm_not_sent:
         session.execute(delete(AutoApplySendReceipt).where(AutoApplySendReceipt.auto_application_id == row.id))
         row.state, row.send_attempted, row.claim_token, row.reason, row.updated_at = 'skipped', False, None, 'rearmed', now

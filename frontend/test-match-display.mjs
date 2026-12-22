@@ -248,34 +248,18 @@ try {
   console.log('CV entry header assertions passed')
 
   globalThis.window ??= { localStorage: { getItem: () => null, setItem() {} } }
-  const { default: ManualQueue } = await server.ssrLoadModule('/src/ManualQueue.tsx')
-  const manual = (mode, recheck, disabledReason = '') => renderToStaticMarkup(React.createElement(ManualQueue, {
-    summary: { manual_counts: { live: 27, dry_run: 3 }, blockers: { documents: 21, captcha: 6 }, recheck },
-    mode, blocker: 'documents', disabledReason, requireApproval: false,
-  }))
-  const live = manual('live', null)
-  assert.match(live, /Live \(27\)/)
-  assert.match(live, /Dry run \(3\)/)
-  assert.match(live, /aria-pressed="true">PDF layout \(21\)/)
-  assert.match(live, /CAPTCHA \(6\)/)
-  assert.match(live, /Eligible applications may be sent automatically/)
-  assert.match(manual('dry_run', null), /No applications will be sent/)
-  assert.match(manual('live', null, 'Paused'), /disabled=""[^>]*>Re-evaluate all/)
-  const running = manual('live', { mode: 'live', running: true, checked: 23, queued: 4 })
-  assert.match(running, /23 checked · 4 queued for preparation/)
-  assert.doesNotMatch(running, /Re-evaluate all<\/button>/)
-  console.log('Manual queue assertions passed')
 
   const { default: SettingsPage } = await server.ssrLoadModule('/src/SettingsPage.tsx')
   const settings = renderToStaticMarkup(React.createElement(SettingsPage))
   const order = ['<h1>Settings</h1>', 'aria-label="Settings sections"', 'id="ai-heading"',
-    'id="sources-heading"', 'id="appearance-heading"']
+    'id="auto-apply-heading"', 'id="sources-heading"', 'id="appearance-heading"']
   const positions = order.map(marker => settings.indexOf(marker))
   assert.ok(positions.every(position => position >= 0), `missing settings landmark: ${order[positions.indexOf(-1)]}`)
   assert.deepEqual([...positions].sort((a, b) => a - b), positions, 'settings sections keep their order')
   assert.match(settings, /href="#ai">AI &amp; Models</)
+  assert.match(settings, /href="#auto-apply">Auto-apply</)
   assert.match(settings, /role="radiogroup" aria-labelledby="theme-heading"/)
-  assert.doesNotMatch(settings, /Manage profiles|Companies &amp; jobs|Open Auto-apply/)
+  assert.doesNotMatch(settings, /Manage profiles|Companies &amp; jobs|Open Auto-apply|\/auto-apply/)
   assert.doesNotMatch(settings, /class="eyebrow"/)
 
   const { default: AnalysisProgressCard } = await server.ssrLoadModule('/src/AnalysisProgress.tsx')
@@ -299,92 +283,69 @@ try {
     /doc-nowrap/,
   )
 
-  const { default: QueueRow } = await server.ssrLoadModule('/src/autoApply/QueueRow.tsx')
-  const { default: Inspector } = await server.ssrLoadModule('/src/autoApply/Inspector.tsx')
-  const workspaceItem = {
-    id: 171,
-    job_id: 126472,
-    job_title: 'Projektmanager (w/m/d)',
-    company_name: 'Hisolutions AG',
-    channel: 'form',
-    target: 'https://karriere.hisolutions.com/jobs/67455282',
-    apply_url: 'https://karriere.hisolutions.com/jobs/67455282',
-    mode: 'live',
-    state: 'awaiting_approval',
-    planned_score: 74,
-    language: 'de',
-    send_attempted: false,
-    reason: 'Review before approving: Cover letter PDF check pdfium_control_chars failed.',
-    issue: {
-      title: 'Review flagged documents before sending',
-      action: '1 PDF check issue flagged.',
-      tone: 'error',
-      detail: 'Cover letter PDF check pdfium_control_chars failed.',
-    },
-    attempts: 0,
-    next_attempt_at: null,
-    created_at: '2026-12-11T06:12:06Z',
-    updated_at: '2026-12-14T00:30:56Z',
-    sent_at: null,
-    notified_at: null,
-    notification_status: null,
-    has_documents: true,
-    can_rerender: true,
-    can_recheck: false,
-    documents_summary: {
-      cv: {
-        filename: 'Lebenslauf.pdf',
-        pages: 2,
-        pdf_available: true,
-        pdf_verified: true,
-        pdf_issues: 0,
-        pdf_url: '/api/v1/auto-apply/applications/171/documents/cv/pdf',
-        download_url: '/api/v1/auto-apply/applications/171/documents/cv/pdf?download=true',
+  const { default: JobPage } = await server.ssrLoadModule('/src/JobPage.tsx')
+  const manualJobHtml = renderToStaticMarkup(React.createElement(JobPage, {
+    profileId: 9,
+    onApplicationSaved() {},
+    job: {
+      id: 126472,
+      title: 'Projektmanager (w/m/d)',
+      url: 'https://karriere.hisolutions.com/jobs/67455282',
+      company_id: 4,
+      company_name: 'Hisolutions AG',
+      company_domain: 'hisolutions.com',
+      company_website: null,
+      company_source_url: null,
+      provider: 'html_jobs',
+      board_url: null,
+      location_text: 'Berlin',
+      locations: [],
+      is_remote: false,
+      work_arrangement: null,
+      employment_type: null,
+      schedule: null,
+      department: null,
+      last_seen_at: '2026-12-14T00:00:00Z',
+      seniority: null,
+      date_posted: null,
+      first_seen_at: '2026-12-11T00:00:00Z',
+      salary: null,
+      description: 'Project work.',
+      is_active: true,
+      enrichment: { skills: [], languages: [], warnings: [], seniority: null, experience_years: null },
+      application: {
+        profile_id: 9,
+        job_id: 126472,
+        status: 'new',
+        previous_status: null,
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-14T00:00:00Z',
       },
-      letter: {
-        filename: 'Anschreiben.pdf',
-        pages: 1,
-        pdf_available: true,
-        pdf_verified: true,
-        pdf_issues: 1,
-        pdf_url: '/api/v1/auto-apply/applications/171/documents/letter/pdf',
-        download_url: '/api/v1/auto-apply/applications/171/documents/letter/pdf?download=true',
+      auto_application: {
+        id: 171,
+        job_id: 126472,
+        job_title: 'Projektmanager (w/m/d)',
+        company_name: 'Hisolutions AG',
+        channel: 'form',
+        target: 'https://karriere.hisolutions.com/jobs/67455282',
+        mode: 'live',
+        state: 'awaiting_approval',
+        send_attempted: false,
+        reason: null,
+        attempts: 0,
+        next_attempt_at: null,
+        created_at: '2026-12-11T06:12:06Z',
+        updated_at: '2026-12-14T00:30:56Z',
+        sent_at: null,
+        notified_at: null,
+        notification_status: null,
       },
+      raw_metadata: {},
     },
-  }
-  const rowHtml = renderToStaticMarkup(React.createElement(QueueRow, {
-    item: workspaceItem,
-    selected: true,
-    onSelect() {},
   }))
-  assert.match(rowHtml, /aa-score-pill[^>]*>74</)
-  assert.match(rowHtml, /href="\/api\/v1\/auto-apply\/applications\/171\/documents\/cv\/pdf"/)
-  assert.match(rowHtml, /href="\/api\/v1\/auto-apply\/applications\/171\/documents\/letter\/pdf"/)
-  assert.match(rowHtml, /⚠ 1/)
-
-  const inspectorHtml = renderToStaticMarkup(React.createElement(Inspector, {
-    item: workspaceItem,
-    activeDocTab: 'letter',
-    onSelectDocTab() {},
-    approveArmed: false,
-    busyAction: null,
-    hasPrev: false,
-    hasNext: true,
-    onPrev() {},
-    onNext() {},
-    onCloseMobile() {},
-    onApprove() {},
-    onSkip() {},
-    onMarkSent() {},
-    onConfirmNotSent() {},
-    onRecheck() {},
-    onRerender() {},
-  }))
-  assert.match(inspectorHtml, /Review flagged documents before sending/)
-  assert.match(inspectorHtml, /Approve despite 1 issue/)
-  assert.match(inspectorHtml, /Re-render PDFs/)
-  assert.match(inspectorHtml, /<iframe[^>]*src="\/api\/v1\/auto-apply\/applications\/171\/documents\/letter\/pdf#view=FitH"/)
-  console.log('Auto-apply workspace SSR & hyphen wrapping assertions passed')
+  assert.match(manualJobHtml, /Auto-apply awaiting your approval/)
+  assert.doesNotMatch(manualJobHtml, /href="\/auto-apply"/)
+  console.log('JobPage auto-apply & hyphen wrapping assertions passed')
 
   const { default: DocumentsPanel } = await server.ssrLoadModule('/src/DocumentsPanel.tsx')
   const renderDocsPanel = (props) => renderToStaticMarkup(React.createElement(DocumentsPanel, {

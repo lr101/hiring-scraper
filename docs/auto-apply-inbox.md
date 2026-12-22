@@ -1,6 +1,6 @@
 # Application inbox
 
-Enable **Read employer replies** in Auto-apply to poll a dedicated mailbox. Polling is off by default. Saving sent copies uses a separate IMAP connection and can run with polling off.
+Enable **Read employer replies** in **Settings → Auto-apply** to poll a dedicated mailbox. Polling is off by default. Saving sent copies uses a separate IMAP connection and can run with polling off.
 
 ## Read-only IMAP
 
@@ -73,7 +73,8 @@ messages without a Message-ID, a model that is unavailable or unsure, and anythi
   interview also records one interview momentum event. Matched emails appear on the job page (with
   Confirm, Dismiss and Undo controls) and as a mail icon with count next to the stage picker in
   Journey.
-* **Bounce:** the ledger row goes from `sent` or `uncertain` to `needs_manual` (`bounced`). A
+* **Bounce:** the ledger row goes from `sent` or `uncertain` to `needs_manual` (`bounced`) and an
+  `automated_application` Journey row moves back to `new` (**To review**) for manual intervention. A
   bounced row no longer blocks its company.
 * **Confirm** a suggestion: the same effect, allowed from a few more stages (a rejection also
   from `open` or `interview`; an interview also from `new` or `open`).

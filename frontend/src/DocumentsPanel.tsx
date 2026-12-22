@@ -5,7 +5,7 @@ import { saveStage } from './StageSelect'
 import { NOT_YET_APPLIED, type Application, type ApplicationStatus } from './applications'
 import { pollDocumentPdf, taskErrorMessage } from './applicationDocuments'
 import type { Task } from './applicationDocuments'
-import { buildJobApplyHref } from './autoApply/workspaceModel'
+import { buildJobApplyHref } from './navigation'
 import { documentCopy, documentLabel, jobNegativeStageAction } from './journeyModel'
 import type { DocumentStatus } from './journeyModel'
 

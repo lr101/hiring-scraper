@@ -161,6 +161,14 @@ assert.equal(stageReasonText({ by: 'email', at: null, from: 'open', subject: 'Le
 assert.equal(stageReasonText({ by: 'you', at: null, from: 'open' }, 'waiting_for_reply'), 'You moved it here from To apply')
 assert.equal(stageReasonText({ by: 'you', at: null, from: 'open' }, 'in_gots_hand'), 'You set this stage',
   'moving between stages with the same name is not reported as a move')
+assert.equal(stageReasonText({ by: 'auto_apply', at: null, from: null }, 'automated_application'),
+  'Auto-apply sent the application')
+assert.equal(stageReasonText({ by: 'auto_apply', at: null, from: null, auto_state: 'awaiting_approval' }, 'new'),
+  'Auto-apply prepared this application and is waiting for your approval')
+assert.equal(stageReasonText({ by: 'auto_apply', at: null, from: null, auto_state: 'uncertain' }, 'new'),
+  'Auto-apply started sending; confirm whether it went out')
+assert.equal(stageReasonText({ by: 'auto_apply', at: null, from: null, auto_state: 'needs_manual' }, 'new'),
+  'Auto-apply needs manual intervention')
 // After your own change the row says so, instead of keeping an older automatic reason.
 const reasonPage = { items: [{ id: 3, profile_id: 1, application: { status: 'waiting_for_reply' },
   stage_reason: { by: 'auto_apply', at: null, from: null } }], total: 1, counts: { waiting_for_reply: 1 } }

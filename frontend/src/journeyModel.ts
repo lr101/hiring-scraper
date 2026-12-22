@@ -28,7 +28,7 @@ export const stageChoices: ReadonlyArray<{ value: ApplicationStatus; label: stri
 
 /** One line per tab: what is in it and how a job gets there or leaves. */
 export const bucketHelp: Record<BucketKey, string> = {
-  review: 'Jobs Radius found that match your profile. Move the ones you want to apply to into To apply, swipe left on the rest.',
+  review: 'Jobs Radius found that match your profile, plus any auto-apply items needing approval or manual intervention. Move the ones you want to apply to into To apply, swipe left on the rest.',
   'to-apply': 'Jobs you want to apply to. Prepare documents, then mark them as applied once you have sent them.',
   applied: 'Applications you or auto-apply sent. Interview and rejection emails from the employer can move them on.',
   interview: 'You have been invited to talk. Move a job to Offer or Rejected when you hear back.',
@@ -57,6 +57,7 @@ export type StageReason = {
   from: ApplicationStatus | null
   subject?: string
   confirmed?: boolean
+  auto_state?: string
 }
 
 /** Why the job is in its stage, as a short sentence; null when there is nothing to say. */
@@ -70,7 +71,14 @@ export function stageReasonText(reason: StageReason | null | undefined, status: 
     case 'email': return reason.confirmed
       ? `You confirmed the email “${reason.subject ?? ''}”`
       : `Moved by the email “${reason.subject ?? ''}”`
-    case 'auto_apply': return 'Auto-apply sent the application'
+    case 'auto_apply':
+      if (status === 'new') {
+        if (reason.auto_state === 'awaiting_approval') return 'Auto-apply prepared this application and is waiting for your approval'
+        if (reason.auto_state === 'uncertain') return 'Auto-apply started sending; confirm whether it went out'
+        if (reason.auto_state === 'failed') return 'Auto-apply failed; review and apply manually'
+        return 'Auto-apply needs manual intervention'
+      }
+      return 'Auto-apply sent the application'
     case 'import': return 'Imported from your applications sheet'
     default: return reason.from && reason.from !== status && stageLabel(reason.from) !== stageLabel(status)
       ? `You moved it here from ${stageLabel(reason.from)}`

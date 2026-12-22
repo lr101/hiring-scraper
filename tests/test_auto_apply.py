@@ -2447,6 +2447,46 @@ class EmailSendTests(AutoApplyPostgresTestCase):
         response = client.post(f'/api/v1/auto-apply/applications/{other_id}/resolve', json={'resolution': 'sent'})
         self.assertEqual(response.json()['state'], 'sent')
         self.assertEqual(sorted(receipt.job_id for receipt in self._receipts()), sorted([job_id, other_job]))
+        with self.factory() as session:
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == other_job)),
+                'automated_application',
+            )
+
+    def test_auto_apply_places_sent_in_applied_and_manual_intervention_in_to_review(self):
+        # Viewing a job creates a non-auto-created 'new' row; live send must still move it to Applied.
+        ledger_id, job_id = self._ready_live_row(slug='viewed', email_to='jobs@viewed-werke.de')
+        with self.factory.begin() as session:
+            session.add(JobApplication(profile_id=self.profile_id, job_id=job_id, status='new', auto_created=False))
+        self.assertEqual(self._send(ledger_id, FakeSmtp()), 'sent')
+        with self.factory() as session:
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == job_id)),
+                'automated_application',
+            )
+
+        # An uncertain send ensures a missing Journey row is placed in To review ('new'),
+        # while a nearby job already moved to Interview is not overwritten.
+        uncertain_id, uncertain_job = self._ready_live_row(slug='uncertain-j', email_to='jobs@uncertain-j.de')
+        self.assertEqual(self._send(uncertain_id, FakeSmtp(fail={'data': TimeoutError()})), 'uncertain')
+        with self.factory() as session:
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == uncertain_job)),
+                'new',
+            )
+
+        interview_job = self._add_job('interviewed', email_to='jobs@interviewed-werke.de')
+        with self.factory.begin() as session:
+            session.add(JobApplication(profile_id=self.profile_id, job_id=interview_job, status='interview',
+                                       auto_created=False))
+        with self.factory.begin() as session:
+            auto_apply.ensure_job_in_review(session, self.profile_id, interview_job, utcnow())
+            auto_apply.mark_job_applied_on_sent(session, self.profile_id, interview_job, utcnow())
+        with self.factory() as session:
+            self.assertEqual(
+                session.scalar(select(JobApplication.status).where(JobApplication.job_id == interview_job)),
+                'interview',
+            )
 
 
 class JourneyQueueSyncTests(AutoApplyPostgresTestCase):

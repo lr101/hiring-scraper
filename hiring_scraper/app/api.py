@@ -1613,7 +1613,9 @@ def get_job(job_id: int, session: Session = Depends(get_session),
             data['employer_history'] = journey_context.employer_history(session, [profile.id], [job])[job.id]
             auto_summary = (
                 {(application.profile_id, application.job_id): (
-                    {'state': auto_row.state, 'mode': auto_row.mode} if auto_row is not None else None
+                    {'state': auto_row.state, 'mode': auto_row.mode,
+                     'needs_you': auto_row.state in journey_context.AUTO_APPLY_NEEDS_YOU}
+                    if auto_row is not None else None
                 )}
                 if application is not None else None
             )

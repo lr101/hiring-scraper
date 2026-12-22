@@ -330,6 +330,8 @@ class JourneyContextTests(unittest.TestCase):
         self.assertEqual(items[self.jobs[0].id]['auto_application']['state'], 'sent')
         self.assertFalse(items[self.jobs[0].id]['auto_application']['needs_you'])
         self.assertTrue(items[self.jobs[1].id]['auto_application']['needs_you'])
+        self.assertEqual(items[self.jobs[1].id]['stage_reason']['by'], 'auto_apply')
+        self.assertEqual(items[self.jobs[1].id]['stage_reason']['auto_state'], 'needs_manual')
 
     def test_list_rows_drop_raw_metadata_and_context_calls_are_bounded(self):
         self.save(self.jobs[0], 'open')
