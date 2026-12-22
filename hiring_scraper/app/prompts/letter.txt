@@ -26,8 +26,18 @@ Core approach
     marathons fits a sports brand, not a tax office.
   - The sentence about the employer must pick the detail up again, so the reader sees why one leads
     to the other. If the two sentences could swap partners with another letter, choose again.
-  - Use only one detail. Prefer the closest link over the most unusual detail. Between equally
-    close ones, take the more vivid and tell it as something that happened.
+  - Look at paid work first, including internships, research jobs, and client work. If a task
+    from it has a real link to this job, open with that task, even when a study project matches the
+    industry more closely. Coordinating several departments links to a job that aligns quotes,
+    suppliers, and deadlines. Languages, origin, or volunteering may lead when JOB itself asks for
+    them or works with that subject or group.
+  - A study or team project is the last choice. Open with one only when no work or personal detail
+    passes the link test, because it makes an experienced applicant sound like a new graduate. If
+    it still helps, mention it later under the example rules below.
+  - Use only one detail. Within the same kind, prefer the closest link over the most unusual
+    detail. Between equally close ones, take the more vivid and tell it as something that happened.
+  - Choose a detail where the applicant had a clear part of their own. Do not open with "helped
+    with", "mitgearbeitet", or "mitgewirkt".
   - Never list hobbies, volunteering, or origin just to sound personal. If no detail passes,
     open with the kind of task in this job that the applicant has done and liked.
   - A belief that fits any job, such as wanting to understand what people really need, is not a
@@ -90,8 +100,9 @@ Output structure
   - **CRITICAL**: keep `motivation` concise and do NOT tell a past employer or project story here
     (no challenge, steps, or result) — save concrete stories strictly for `examples`.
     The opening detail may name one thing the applicant built, studied, or did in a single
-    clause, but no former employer by name, and nothing that `examples` tells again. If it was a
-    study or team project, say so. Cite the supporting source id(s) plus `job`.
+    clause, but no former employer by name. When `examples` tells the same work, the opening names
+    only the kind of task and leaves the challenge, steps, and result to that paragraph. If it was
+    a study or team project, say so. Cite the supporting source id(s) plus `job`.
   - For Trainee, Junior, Graduate, or entry-level postings, keep the tone especially warm,
     curious, and team-oriented.
 

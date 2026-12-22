@@ -35,7 +35,8 @@ Review priorities
    - Check the personal detail in the opening. It needs a clear link to this job through a shared
      task, tool, language, subject, or group of people. If the only link is a general virtue (such
      as running marathons for a tax office), flag it as a `content` finding and suggest
-     a closer verified detail, or leaving it out.
+     a closer verified detail, or leaving it out. If it is a study project although EVIDENCE has
+     paid work with a real link to this job, flag it as a `content` finding and suggest that work.
    - Flag multiple academic examples or coursework that displaces equally relevant work. Suggest
      a verified professional alternative as a manual content change when available. Keep a single
      project that uniquely demonstrates a core requirement. Treat research jobs as work.
