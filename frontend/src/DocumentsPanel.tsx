@@ -230,10 +230,12 @@ export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, s
       {running && <span className="documents-spinner" aria-hidden="true" />}
       {running ? (task ? taskLabel(task) : 'Generating…') : documentLabel(documents && { ...documents, state: shownState })}
       {!running && documents?.hand_edited && state !== 'none' ? ' · edited' : ''}
-      {action && <button type="button" className="documents-panel-action" disabled={starting} onClick={() => void generate()}>
-        {starting ? 'Starting…' : action}
+      {action && <button type="button" className={`documents-panel-action${shownState === 'none' ? ' is-primary' : ''}`}
+        disabled={starting} onClick={() => void generate()}>
+        {starting ? 'Starting…' : action === 'Generate' ? 'Generate documents' : action}
       </button>}
     </p>
+    {shownState === 'none' && action && <p className="documents-panel-note">Radius writes a CV and cover letter for this job. You can review them before applying.</p>}
     {shownState === 'outdated' && !running && <p className="documents-panel-note">Your profile or the posting changed after these were written.</p>}
     {failedTask && <p className="documents-panel-note is-error">{taskErrorMessage(failedTask) || failedTask.error || 'Generation failed.'}</p>}
     {!failedTask && !running && state === 'failed' && documents?.error && <p className="documents-panel-note is-error">{documents.error}</p>}

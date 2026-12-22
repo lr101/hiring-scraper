@@ -125,6 +125,37 @@ class ProductionPreparationTests(unittest.TestCase):
         expect(self.page.get_by_role('searchbox', name='Search your Journey')).to_have_value('research LABS')
         expect(role).to_be_visible()
 
+    def test_journey_preview_actions_scroll_away_with_the_posting(self):
+        saved = self.context.request.put(self.origin + '/api/v1/profiles/1/applications/1574', data={'status': 'open'})
+        self.assertTrue(saved.ok, saved.text())
+        self.page.set_viewport_size({'width': 1600, 'height': 500})
+        self.page.goto(self.origin + '/?profile_ids=1&statuses=all')
+        preview = self.page.get_by_role('complementary', name='Selected job')
+        expect(preview.locator('.job-page-main')).to_be_visible(timeout=30000)
+        # Documents use the full panel width, and generation can be started from here.
+        panel = preview.get_by_role('region', name='Application status')
+        expect(panel.locator('.documents-panel-status')).to_contain_text('No documents')
+        expect(panel.get_by_role('button', name='Generate documents', exact=True)).to_be_enabled()
+        widths = panel.evaluate("el => [el.querySelector('.job-status-documents').offsetWidth, el.querySelector('dl').offsetWidth]")
+        self.assertEqual(widths[0], widths[1])
+        # The gap between the actions and the posting must not shrink while the preview scrolls.
+        gaps = preview.evaluate("""el => {
+          const main = el.querySelector('.job-page-main');
+          main.style.minHeight = '2000px';
+          const gap = () => main.getBoundingClientRect().top
+            - el.querySelector('.job-page-aside').getBoundingClientRect().bottom;
+          const before = gap();
+          el.scrollTop = 1200;
+          return [before, gap(), el.scrollTop];
+        }""")
+        self.assertEqual(gaps[2], 1200)
+        self.assertGreaterEqual(gaps[0], 0)
+        self.assertAlmostEqual(gaps[1], gaps[0], delta=1)
+
+        # The full job page keeps its actions in view beside the posting.
+        self.page.goto(self.origin + '/jobs/1574?profile_id=1')
+        expect(self.page.locator('.job-page-aside')).to_have_css('position', 'sticky', timeout=30000)
+
     def test_finish_after_browser_handoff_marks_applied_without_pdfs(self):
         self.upload_base()
         self.page.goto(self.origin + '/jobs/1574/apply?profile_id=1&tab=apply')

@@ -124,7 +124,7 @@
 .journey2-preview-empty, .journey2-preview-loading { display: grid; gap: 10px; padding: 28px 20px; color: var(--j-muted); font-size: 13.5px; }
 .journey2-preview .job-page-header { grid-template-columns: minmax(0, 1fr); }
 .journey2-preview .job-page-body { grid-template-columns: minmax(0, 1fr); }
-.journey2-preview .job-page-aside { order: -1; }
+.journey2-preview .job-page-aside { position: static; order: -1; }
 
 @media (max-width: 760px) {
   .content.journey2 { padding-left: 12px; padding-right: 12px; }
@@ -213,6 +213,8 @@
 .documents-panel-status.tone-busy { color: var(--at-primary); }
 .documents-panel-action { height: 28px; padding: 0 11px; border: 1px solid var(--at-primary-border); border-radius: 7px; background: var(--at-primary-soft); color: var(--at-primary); font: 600 12.5px var(--at-sans); cursor: pointer; }
 .documents-panel-action:disabled { opacity: .6; cursor: default; }
+.documents-panel-action.is-primary { border-color: var(--at-primary); background: var(--at-primary); color: #fff; }
+.documents-panel-action.is-primary:hover:not(:disabled) { background: var(--at-primary-hover); }
 .documents-panel-note { color: var(--at-muted); font-size: 12.5px; }
 .documents-panel-note.is-error { color: var(--at-danger); }
 .documents-panel-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -230,6 +232,23 @@
 .documents-panel-dismiss { height: 32px; padding: 0 13px; border: 1px solid var(--at-line); border-radius: 8px; background: var(--at-surface); color: var(--at-muted); font: 600 13px var(--at-sans); cursor: pointer; transition: border-color 120ms, background-color 120ms, color 120ms; }
 .documents-panel-dismiss:hover:not(:disabled) { border-color: color-mix(in srgb, var(--at-danger) 35%, transparent); background: var(--at-danger-soft); color: var(--at-danger); }
 .documents-panel-dismiss:disabled { opacity: .6; cursor: default; }
+
+/* Stacked above the posting (preview, narrow job page) the panel is wide: documents get a full row, the rest share one. */
+.job-page-aside { container: job-status / inline-size; }
+.job-status-documents .documents-panel-status { color: var(--at-ink); font-size: 15px; font-weight: 650; }
+.job-status-documents .documents-panel-status.tone-ok { color: var(--at-ok); }
+.job-status-documents .documents-panel-status.tone-warn { color: var(--at-warm); }
+.job-status-documents .documents-panel-status.tone-error { color: var(--at-danger); }
+.job-status-documents .documents-panel-status.tone-busy { color: var(--at-primary); }
+@container job-status (min-width: 520px) {
+  .job-status-panel dl { display: flex; flex-wrap: wrap; gap: 16px 24px; }
+  .job-status-panel dl > div { flex: 1 1 130px; min-width: 0; }
+  .job-status-panel dl > .job-status-documents { flex-basis: 100%; padding: 12px 14px 14px; border-radius: var(--at-radius-sm); background: var(--at-subtle); }
+  .job-status-documents .documents-panel { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+  .job-status-documents .documents-panel > p { flex: 1 0 100%; }
+  .job-status-documents .documents-panel-action { height: 34px; margin-left: auto; padding: 0 16px; font-size: 13px; }
+  .job-status-documents .documents-panel-footer { margin-left: auto; padding-top: 0; }
+}
 
 /* Changed since last visit */
 .journey2-row.is-unread .journey2-row-title { font-weight: 750; }
