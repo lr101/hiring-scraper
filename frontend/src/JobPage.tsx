@@ -378,11 +378,11 @@ function ApplicationStatusPanel({ job, profileId, onSaved }: {
   const auto = autoApplyLabel(job.auto_application)
   return <section className="job-status-panel" aria-label="Application status">
     <dl>
+      <div className="job-status-documents"><dt>Documents</dt><dd><DocumentsPanel profileId={profileId} jobId={job.id} documents={docs}
+        jobOpen={job.is_active && !job.expired} status={job.application?.status ?? 'new'} onApplied={onSaved} /></dd></div>
       <div><dt>Stage</dt><dd><StageSelect profileId={profileId} jobId={job.id} status={job.application?.status ?? 'new'}
         onSaved={application => { setError(''); onSaved(application) }} onError={setError} />
         <StageNote status={job.application?.status ?? 'new'} reason={job.stage_reason} /></dd></div>
-      <div><dt>Documents</dt><dd><DocumentsPanel profileId={profileId} jobId={job.id} documents={docs}
-        jobOpen={job.is_active && !job.expired} status={job.application?.status ?? 'new'} onApplied={onSaved} /></dd></div>
       {auto && <div><dt>Auto-apply</dt><dd>{auto}{job.auto_application?.mode === 'dry_run' ? ' (dry run)' : ''}</dd></div>}
       <div><dt>This employer</dt><dd>{history
         ? <>Applied {relativeDate(history.last_applied_at)} for{' '}
