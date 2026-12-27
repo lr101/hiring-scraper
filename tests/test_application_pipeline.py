@@ -127,7 +127,7 @@ def letter_reply():
     }
 
 
-def slot_letter_reply(schema, reply):
+def slot_letter_reply(schema, reply, *, duty='Plan hands-on exhibits'):
     defs = schema['$defs']
     fields = defs['LetterExamples']['properties']
     examples = dict.fromkeys(fields)
@@ -142,7 +142,7 @@ def slot_letter_reply(schema, reply):
                    for option in field['anyOf'] if '$ref' in option
                    for anchor in [defs[option['$ref'].rsplit('/', 1)[-1]]['properties']['anchor']]):
                 examples[slot] = {
-                    'anchor': source, 'priority': 1, 'duty': 'Plan hands-on exhibits',
+                    'anchor': source, 'priority': 1, 'duty': duty,
                     'text': paragraph['text'], 'sources': list(paragraph['sources']),
                 }
                 break
@@ -166,11 +166,24 @@ class PipelineTests(unittest.TestCase):
         if checkpoint is not None:
             self.checkpoints[key] = checkpoint
 
+    def _default_duty(self):
+        targets = self.inp.targets if isinstance(self.inp.targets, dict) else {}
+        for item in targets.get('duties') or ():
+            text = item.get('text') if isinstance(item, dict) else item
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+        for item in targets.get('requirements') or ():
+            if isinstance(item, dict) and str(item.get('text') or '').strip():
+                return str(item['text']).strip()
+        desc = str(self.inp.job.get('description') or '').strip()
+        title = str(self.inp.job.get('title') or '').strip()
+        return title or desc or 'Plan hands-on exhibits'
+
     def prepare(self, generate, hooks, render=None):
         def generate_for_schema(prompt, schema):
             reply = generate(prompt, schema)
             if 'LetterExamples' in schema.get('$defs', {}) and 'paragraphs' in reply:
-                return slot_letter_reply(schema, reply)
+                return slot_letter_reply(schema, reply, duty=self._default_duty())
             return reply
 
         return pipeline.prepare_documents(self.inp, generate_for_schema, hooks, render)
@@ -514,8 +527,10 @@ class PipelineTests(unittest.TestCase):
         base = CvDocument.model_validate(self.inp.base_cv)
         duplicate = letter_reply()
         duplicate['paragraphs'][2]['sources'].append('cv:work-1:i1')
-        letter = pipeline._letter_draft(duplicate, self.inp, base)
-        issues = pipeline._letter_prose_issues(letter, base, base, 'Wren Museum')
+        with self.assertRaises(pipeline._InvalidResponse) as ctx:
+            pipeline._letter_draft(duplicate, self.inp, base)
+        self.assertIn('letter_duplicate_employer', ctx.exception.codes)
+        issues = pipeline._letter_prose_issues(ctx.exception.candidate, base, base, 'Wren Museum')
         self.assertIn('letter_duplicate_employer', {issue.code for issue in issues})
 
     @patch.object(pipeline, 'SLEEP', lambda _: None)
@@ -1168,7 +1183,7 @@ class PipelineTests(unittest.TestCase):
             if self.stages[-1] == 'cv':
                 return cv
             props = schema['$defs']['LetterExamples']['properties']
-            self.assertEqual(set(props), {'work-1', 'work-3'})
+            self.assertEqual(set(props), {'work-1', 'work-3', 'general_evidence'})
             self.assertNotIn(cv['entries']['work-1']['bullets']['u-base-bullet']['text'], prompt)
             self.assertIn(duplicate_employer['units'][0]['text'], prompt)
             self.assertIn(other_employer['units'][0]['text'], prompt)
@@ -1178,14 +1193,15 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(set(groups['work-3']['supplemental']), {'evidence:1'})
             self.assertEqual(groups['work-3']['entries']['work-3']['location'], 'North Cove')
             self.assertEqual(groups['work-1']['supplemental'], {})
-            self.assertNotIn('Helped catalogue exhibit labels.', prompt)
+            self.assertIn('Helped catalogue exhibit labels.', prompt)
+            self.assertEqual(set(groups['general_evidence']['entries']), {'2', '3'})
             return {
                 'subject': {'text': 'Designer'}, 'contact_name': '',
                 'motivation': {'text': letter_reply()['paragraphs'][0]['text'], 'sources': ['job']},
                 'examples': {'work-1': {
                     'anchor': 'cv:work-1:b1', 'priority': 1, 'duty': 'Plan hands-on exhibits',
                     'text': letter_reply()['paragraphs'][1]['text'], 'sources': ['cv:work-1:b1'],
-                }, 'work-3': None},
+                }, 'work-3': None, 'general_evidence': None},
                 'fit': {'text': letter_reply()['paragraphs'][2]['text'], 'sources': ['job']},
                 'closing': letter_reply()['closing'],
                 'email_body': letter_reply()['email_body'],
@@ -1319,15 +1335,16 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(set(groups['cv:s-studienprojekte:u4']['supplemental']), {'evidence:7'})
         # SOLIDWORKS cert does not accidentally steal CNC project evidence.
         self.assertEqual(groups['cv:s-zertifikate:u1']['supplemental'], {})
-        # Status line goes to letter evidence, not standalone slots; unrelated line attaches nowhere.
         letter_ev = pipeline._letter_evidence(base, evidence)
         self.assertIn('evidence:8', letter_ev)
-        self.assertNotIn('evidence:9', letter_ev)
-        for group in groups.values():
+        self.assertIn('evidence:3', letter_ev)
+        self.assertIn('evidence:9', letter_ev)
+        self.assertEqual(set(groups['general_evidence']['entries']), {'3', '9'})
+        for slot_name, group in groups.items():
             self.assertNotIn('evidence:8', group['supplemental'])
-            self.assertNotIn('evidence:9', group['supplemental'])
+            if slot_name != 'general_evidence':
+                self.assertNotIn('evidence:9', group['supplemental'])
 
-        # Schema enforces per-entry boundaries on the multi-entry Mirai slot.
         valid_reply = {
             'subject': {'text': 'UX Researcher'},
             'contact_name': '',
@@ -1351,6 +1368,7 @@ class PipelineTests(unittest.TestCase):
                 'cv:s-studienprojekte:u3': None,
                 'cv:s-studienprojekte:u4': None,
                 'cv:s-zertifikate:u1': None,
+                'general_evidence': None,
             },
             'fit': {'text': 'German Chancenkarte.', 'sources': ['evidence:8', 'job']},
             'closing': {'text': 'Looking forward to talking.'},
@@ -1392,6 +1410,7 @@ class PipelineTests(unittest.TestCase):
                 {'id': 'u-cad-cert', 'text': 'Certified SOLIDWORKS Associate (CSWA).'},
             ]},
         ])
+        self.inp.targets = {'duties': ['Plan hands-on exhibits', 'Teach CAD']}
         base = CvDocument.model_validate(self.inp.base_cv)
         evidence = pipeline.build_evidence(base)
         groups, response = pipeline._letter_contract(base, evidence)
@@ -1629,6 +1648,7 @@ class PipelineTests(unittest.TestCase):
         self.assertNotIn('unsupported_number', [f['code'] for f in result.findings])
 
     @patch.object(pipeline, 'SLEEP', lambda _: None)
+    @patch.object(pipeline, 'SLEEP', lambda _: None)
     def test_render_findings_and_final_render_of_patched_unit(self):
         rendered = []
 
@@ -1640,9 +1660,9 @@ class PipelineTests(unittest.TestCase):
         review = {'findings': [], 'patches': [{
             'document': 'cv', 'unit_id': 'u-headline', 'kind': 'shorten', 'text': 'Workshop designer',
         }]}
-        replies = iter([cv_reply(), cv_reply(), cv_reply(), letter_reply(), review])
+        replies = iter([cv_reply(), cv_reply(), cv_reply(), letter_reply(), letter_reply(), letter_reply(), review])
         result = self.prepare(lambda *_: next(replies), self.hooks, render)
-        self.assertEqual(rendered, ['cv', 'cv', 'cv', 'letter', 'cv'])
+        self.assertEqual(rendered, ['cv', 'cv', 'cv', 'letter', 'letter', 'letter', 'cv'])
         self.assertEqual({f['code'] for f in result.findings}, {'extra_page', 'review_format', 'overflow'})
         self.assertEqual(result.telemetry['render']['cv']['pages'], 3)
 
@@ -1806,7 +1826,7 @@ class PipelineTests(unittest.TestCase):
                 self.assertIn('Example 2', prompt)
                 self.assertNotIn('Example 3', prompt)
                 self.assertNotIn('CV summary exemplar', prompt)
-                self.assertNotIn('Led a seminar on clay glazes.', prompt)
+                self.assertIn('Led a seminar on clay glazes.', prompt)
             return cv_reply() if self.stages[-1] == 'cv' else letter_reply()
 
         self.prepare(generate, self.hooks)
@@ -1894,12 +1914,18 @@ class PipelineTests(unittest.TestCase):
         cv2['entries']['work-1']['bullets']['u-base-bullet']['text'] = f'Successfully {copied_clause}.'
         bad_letter = letter_reply()
         bad_letter['paragraphs'][1]['text'] += f' I {copied_clause}.'
+        clean_letter = letter_reply()
+        seen_prompts = []
+        replies = iter([cv2, bad_letter, clean_letter])
 
-        result2 = self.run_with(cv=cv2, letter=bad_letter)
-        self.assertEqual(result2.telemetry['attempts']['letter'], 1)
-        self.assertEqual(result2.telemetry['attempt_failures'], {})
-        self.assertTrue(any(f['document'] == 'letter' and 'word for word from the CV' in f['message']
-                            for f in result2.findings))
+        def generate_retry(prompt, schema):
+            seen_prompts.append(prompt)
+            return next(replies)
+
+        result2 = self.prepare(generate_retry, self.hooks)
+        self.assertEqual(result2.telemetry['attempts']['letter'], 2)
+        self.assertEqual(result2.telemetry['attempt_failures']['letter'][0]['reasons'], ['letter_cv_ngram_overlap'])
+        self.assertIn('repeats phrasing from the CV', seen_prompts[-1])
 
     @patch.object(pipeline, 'SLEEP', lambda _: None)
     def test_letter_fallback_publishes_best_attempt_after_prose_or_timeout_exhaustion(self):
@@ -3904,11 +3930,17 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
                 'I am authorized to work in Germany and communicate fluently in English while strengthening my '
                 'German in daily project work across cross-functional museum and community workshop teams.'
             ),
-            'sources': ['cv:work-1:b1', 'job'],
+            'sources': ['job'],
         }
-        # A skimpy ~155-word one-example draft is rejected as too short under the 180-word floor.
+        letter_concise_one = pipeline._letter_from_slots(short_one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+        self.assertEqual(len(letter_concise_one.paragraphs), 4)
+
+        too_short_one = deepcopy(short_one_example)
+        too_short_one['motivation']['text'] = 'Building clear public craft exhibits matches my workshop background.'
+        too_short_one['examples'][first_slot]['text'] = 'At Sedge Workshop I simplified public workshop guides with library staff so families joined in calmly.'
+        too_short_one['fit'] = None
         with self.assertRaises(pipeline._InvalidResponse) as thin_ctx:
-            pipeline._letter_from_slots(short_one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
+            pipeline._letter_from_slots(too_short_one, letter_response, groups, evidence_two, inp_two, base_two, base_two)
         self.assertIn('letter_word_count', thin_ctx.exception.codes)
 
         rich_one_example = deepcopy(short_one_example)
@@ -3917,14 +3949,13 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             'children paused before picking up tools, and shared a short facilitation checklist with '
             'weekend staff so every workshop opened calmly and predictably.'
         )
-        # A richly developed one-example letter above the 180-word floor passes without padding a weak 2nd employer.
         letter_one = pipeline._letter_from_slots(rich_one_example, letter_response, groups, evidence_two, inp_two, base_two, base_two)
         self.assertEqual(len(letter_one.paragraphs), 4)
 
         two_examples = deepcopy(short_one_example)
         two_examples['examples'][second_slot] = {
             'priority': 2,
-            'duty': 'Activity iteration',
+            'duty': 'Design hands-on exhibits',
             'anchor': second_anchor,
             'text': (
                 'At Second Co, product teams lacked a clear view of which onboarding steps slowed users down across weekly feature releases and partner demos. '
@@ -4440,7 +4471,7 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             if 'Tailor the CV' in prompt:
                 return cv_reply()
             if 'LetterExamples' in schema.get('$defs', {}):
-                return slot_letter_reply(schema, reply)
+                return slot_letter_reply(schema, reply, duty='IT-Projekte steuern')
             seen_review.append(prompt)
             return {'findings': [], 'patches': []}
 

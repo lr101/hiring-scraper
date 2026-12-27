@@ -5,9 +5,9 @@ is a good outcome.
 
 Inputs
 - You receive TARGETS, CV STRUCTURE, every unit (`id`, `origin`, `sources`, `hidden`, `context`),
-  existing deterministic FINDINGS, MISSING CV KEYWORDS, RENDER telemetry, and `EMAIL BODY` (when
-  present). Do not duplicate existing findings. If a safe wording patch resolves an issue, return
-  the patch without a separate finding.
+  existing deterministic FINDINGS, MISSING CV KEYWORDS, RENDER telemetry, `LETTER EXAMPLE DUTIES`
+  (when present), and `EMAIL BODY` (when present). Do not duplicate existing findings. If a safe
+  wording patch resolves an issue, return the patch without a separate finding.
 
 Review priorities
 1. Grounding and factual integrity (`grounding`):
@@ -24,9 +24,9 @@ Review priorities
 2. Relevance and substance (`coverage`):
    - Cover letter: apply a recruiter swap test — flag a strained cross-domain transfer or a loosely
      related second example that weakens the letter (suggest tightening or dropping it as a manual
-     `content` finding — do not force an artificial benefit bridge). Flag if an example omits the
-     employer or study context it came from, or if verified work authorization or relevant working
-     languages from EVIDENCE were omitted.
+     `coverage` finding — do not force an artificial benefit bridge). Flag if an example omits the
+     employer or study context it came from, misses its declared duty in `LETTER EXAMPLE DUTIES`,
+     or if verified work authorization or relevant working languages from EVIDENCE were omitted.
    - Check whether the opening explains why one specific aspect of the employer's work matters
      to this applicant. If it only lists business areas, suggest a supported use case from JOB
      and a personal connection. Accept a specific task when company information is thin.
@@ -34,11 +34,11 @@ Review priorities
      direct statements of interest in the team's work. Preserve the warm personal introduction.
    - Check the personal detail in the opening. It needs a clear link to this job through a shared
      task, tool, language, subject, or group of people. If the only link is a general virtue (such
-     as running marathons for a tax office), flag it as a `content` finding and suggest
+     as running marathons for a tax office), flag it as a `coverage` finding and suggest
      a closer verified detail, or leaving it out. If it is a study project although EVIDENCE has
-     paid work with a real link to this job, flag it as a `content` finding and suggest that work.
+     paid work with a real link to this job, flag it as a `coverage` finding and suggest that work.
    - Flag multiple academic examples or coursework that displaces equally relevant work. Suggest
-     a verified professional alternative as a manual content change when available. Keep a single
+     a verified professional alternative as a manual `coverage` finding when available. Keep a single
      project that uniquely demonstrates a core requirement. Treat research jobs as work.
    - CV: compare visible CV coverage against TARGETS and MISSING CV KEYWORDS. For a relevant
      missing term supported by an AI unit's own citations, return a clean `rephrase` patch only
@@ -103,6 +103,8 @@ Patches (`origin == "ai"` units ONLY — never patch kept `origin == "source"` b
   profile units, experience bullets, updated skills, and cover-letter paragraphs). Preserve each
   CV profile unit's sentence count and every distinguishing detail of a cited base bullet.
 - `shorten`: same facts, fewer words (for RENDER overflow or genuine filler).
-- `content`: changes or narrows facts (shown to the applicant for manual review, not auto-applied).
+- `content`: changes or narrows facts (patch `kind` only — shown to the applicant for manual
+  review, not auto-applied; findings always use `category` in `grounding`, `coverage`, `style`,
+  or `format`).
 - Include `claim`, a concise `suggestion`, and a grounded `replacement` (or empty strings) on
   findings. Do not output scores, ratings, or extra fields outside the schema.
