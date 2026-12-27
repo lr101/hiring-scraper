@@ -9,6 +9,7 @@ import smtplib
 from typing import Any
 import unittest
 from unittest.mock import Mock, patch
+import uuid
 
 from fastapi.testclient import TestClient
 from sqlalchemy import event, func, select, text
@@ -2617,7 +2618,7 @@ class JourneyQueueSyncTests(AutoApplyPostgresTestCase):
             'uncertain': self._blocked_form('uncertainclick', 'uncertain'),
             'legacy': self._blocked_form('legacyform', None),
             'crashed': self._blocked_form('crashedform', False, state='uncertain'),
-            'running': self._blocked_form('runningform', False, claim_token='claim-running-form-1'),
+            'running': self._blocked_form('runningform', False, claim_token=str(uuid.uuid4())),
             'bounced': self._blocked_form('bouncedmail', False, channel='email', reason='bounced'),
         }
         for name, (ledger_id, job_id) in cases.items():

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property, lru_cache
 
-from sqlalchemy import Integer, and_, case, cast, exists, func, literal, literal_column, not_, or_, select, union_all
+from sqlalchemy import Integer, and_, case, cast, exists, func, inspect as sa_inspect, literal, literal_column, not_, or_, select, union_all
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from hiring_scraper.app.job_location_scope import germany_bounds
@@ -302,8 +302,17 @@ def feedback_score_points(adjustment: float) -> float:
     return round(_clamp_feedback(adjustment) / FEEDBACK_MAX_PRERANK * FEEDBACK_MAX_POINTS, 2)
 
 
+def _has_semantic_documents_table(session) -> bool:
+    if session is None:
+        return False
+    bind = session.get_bind()
+    return bind is not None and sa_inspect(bind).has_table(SemanticSearchDocument.__tablename__)
+
+
 def load_feedback_centroids(session, profile_ids: Iterable[int] | None = None, *,
                             max_examples: int = FEEDBACK_MAX_EXAMPLES) -> dict[int, FeedbackCentroids]:
+    if not _has_semantic_documents_table(session):
+        return {}
     ranked = (
         select(
             JobApplication.profile_id.label('profile_id'),
@@ -359,7 +368,7 @@ def load_journey_feedback(session, job_ids: Iterable[int | None], profile_ids: I
                           centroids: Mapping[int, FeedbackCentroids] | None = None) -> JourneyFeedback:
     jobs = sorted({job_id for job_id in job_ids if job_id is not None})
     profiles = sorted({profile_id for profile_id in profile_ids if profile_id is not None})
-    if session is None or not jobs or not profiles:
+    if session is None or not jobs or not profiles or not _has_semantic_documents_table(session):
         return JourneyFeedback()
     loaded = load_feedback_centroids(session, profiles) if centroids is None else centroids
     active = {profile_id: loaded[profile_id] for profile_id in profiles
