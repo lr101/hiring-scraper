@@ -16,7 +16,7 @@ export type ApplicationDetails = {
   salutation?: string; birth_name?: string; birth_date?: string; birth_place?: string
   nationality?: string; driving_licence?: string; additional_information?: string
   first_name?: string; last_name?: string; email?: string; phone?: string; linkedin?: string
-  city?: string; country?: string; street?: string; postal_code?: string
+  city?: string; country?: string; street?: string; house_number?: string; postal_code?: string
   website?: string; portfolio?: string; github?: string
   experiences?: ApplicationExperience[]
   preferences?: {
@@ -118,6 +118,21 @@ export function profileSetupSections(profile: Partial<Profile>) {
     { id: 'details' as const, title: 'Application details', ready: ['first_name', 'last_name', 'email'].every(key => present(profile.application_details?.[key as 'email'])), hint: 'Add your name and email for application forms.' },
     { id: 'documents' as const, title: 'CVs & writing', ready: Object.values(profile.cv?.languages ?? {}).some(cv => present(cv?.filename)), hint: 'Attach a base LaTeX CV when you’re ready to apply.' },
   ]
+}
+
+export type WebFormField = 'postal_code' | 'house_number' | 'birth_date' | 'notice_period'
+export function missingFormFields(profile: Partial<Profile>): WebFormField[] {
+  const details = profile.application_details
+  const saved: Record<WebFormField, (string | undefined)[]> = {
+    postal_code: [details?.postal_code],
+    house_number: [details?.house_number],
+    birth_date: [details?.birth_date],
+    notice_period: [
+      details?.preferences?.notice_period,
+      ...Object.values(profile.localized_content ?? {}).map(content => content?.application_preferences?.notice_period),
+    ],
+  }
+  return (Object.keys(saved) as WebFormField[]).filter(field => !saved[field].some(value => value?.trim()))
 }
 
 export function selectedLanguageLevels(languages: string[], levels: Record<string, string>) {

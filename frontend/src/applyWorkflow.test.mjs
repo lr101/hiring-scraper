@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
-import { describe, it } from 'node:test'
+import { after, before, describe, it } from 'node:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createServer } from 'vite'
 import {
   buildEmailSendPayload,
   extractAddressedTo,
@@ -15,6 +18,7 @@ import {
   shouldDefaultHandoffOpen,
   withApplyTab,
 } from './applyHandoff.ts'
+import { missingFormFields } from './profile.ts'
 import { flushDraftCoordinator } from './useApplicationDraft.ts'
 
 const NOT_YET_APPLIED = new Set(['new', 'open', 'in_gots_hand'])
@@ -467,5 +471,69 @@ describe('Goal 4: Auto-Apply audit preview extraction', () => {
       'Dear Sarah Jenkins,',
     )
     assert.equal(extractAddressedTo({}), null)
+  })
+})
+
+describe('Auto-apply readiness: profile fields that unlock more web forms', () => {
+  const complete = {
+    id: 7,
+    application_details: {
+      postal_code: '22301',
+      house_number: '12a',
+      birth_date: '1992-02-29',
+      preferences: { notice_period: '3 months' },
+    },
+  }
+  let server
+  let WebFormReadiness
+
+  before(async () => {
+    server = await createServer({
+      root: new URL('..', import.meta.url).pathname,
+      server: { middlewareMode: true },
+      appType: 'custom',
+      logLevel: 'error',
+    });
+    ({ WebFormReadiness } = await server.ssrLoadModule('/src/autoApply/AutoApplyConfigPanel.tsx'))
+  })
+  after(() => server?.close())
+
+  const render = profile => renderToStaticMarkup(createElement(WebFormReadiness, { profile }))
+
+  it('reports every empty field, including a house number that only appears in the street', () => {
+    assert.deepEqual(missingFormFields({}), ['postal_code', 'house_number', 'birth_date', 'notice_period'])
+    assert.deepEqual(
+      missingFormFields({
+        application_details: { ...complete.application_details, street: 'Lindenallee 12a', house_number: ' ' },
+      }),
+      ['house_number'],
+    )
+    assert.deepEqual(missingFormFields(complete), [])
+  })
+
+  it('accepts a notice period saved in German only', () => {
+    const { preferences: _, ...details } = complete.application_details
+    assert.deepEqual(missingFormFields({ application_details: details }), ['notice_period'])
+    assert.deepEqual(
+      missingFormFields({
+        application_details: details,
+        localized_content: { de: { application_preferences: { notice_period: 'Drei Monate' } } },
+      }),
+      [],
+    )
+  })
+
+  it('lists missing fields with a profile link and hides once complete or while the profile is unavailable', () => {
+    const markup = render({
+      ...complete,
+      application_details: { ...complete.application_details, house_number: '', birth_date: '' },
+    })
+    assert.match(markup, /Unlock more web forms/)
+    assert.match(markup, /House number/)
+    assert.match(markup, /Date of birth/)
+    assert.doesNotMatch(markup, /Postal code|Notice period/)
+    assert.match(markup, /href="\/profile\/7\/edit#profile-details"/)
+    assert.equal(render(complete), '')
+    assert.equal(render(null), '')
   })
 })

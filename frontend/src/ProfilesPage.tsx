@@ -23,7 +23,7 @@ function withProfileDefaults(profile: Profile): Profile {
 const stepOrder = ['goals', 'experience', 'details', 'documents', 'review'] as const
 const contactLabels = {
   first_name: 'First name', last_name: 'Last name', email: 'Email', phone: 'Phone',
-  street: 'Street', postal_code: 'Postal code', city: 'City', country: 'Country',
+  street: 'Street', house_number: 'House number / Hausnummer', postal_code: 'Postal code', city: 'City', country: 'Country',
   linkedin: 'LinkedIn URL', website: 'Website URL', portfolio: 'Portfolio URL', github: 'GitHub URL',
   salutation: 'Salutation / Anrede', birth_name: 'Birth name / Geburtsname', birth_date: 'Date of birth / Geburtsdatum',
   birth_place: 'Place of birth / Geburtsort', nationality: 'Nationality / Staatsangehörigkeit', driving_licence: 'Driving licence / Führerschein',
@@ -599,7 +599,7 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
           <p className="muted">Saved with this profile for application preparation and form filling. Enter confirmed facts only; leave unknown answers blank. Your profile name above is a label, not your applicant name.</p>
           <div className="profile-contact-grid">{(['first_name', 'last_name', 'email', 'phone', 'city', 'country'] as const).map(key => applicationField(key))}</div>
           <details className="profile-advanced"><summary>Address, links and additional personal details</summary><p className="muted">Only add details you want to reuse in application forms.</p>
-          <div className="profile-contact-grid">{(['street', 'postal_code', 'linkedin', 'website', 'portfolio', 'github', 'salutation', 'birth_name', 'birth_date', 'birth_place', 'nationality', 'driving_licence'] as const).map(key => applicationField(key))}</div>
+          <div className="profile-contact-grid">{(['street', 'house_number', 'postal_code', 'linkedin', 'website', 'portfolio', 'github', 'salutation', 'birth_name', 'birth_date', 'birth_place', 'nationality', 'driving_licence'] as const).map(key => applicationField(key))}</div>
           </details>
           <label>Additional information / Weitere Informationen<textarea maxLength={10000} value={form.application_details?.additional_information ?? ''}
             onChange={event => setForm({ ...form, application_details: { ...form.application_details, additional_information: event.target.value } })} /></label>

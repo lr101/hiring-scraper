@@ -18,8 +18,8 @@ from hiring_scraper.app.profiles import require_profile
 router = APIRouter(prefix='/api/v1', tags=['Apply sessions'])
 
 _CONTACT_FIELDS = ('salutation', 'first_name', 'last_name', 'birth_name', 'birth_date', 'birth_place',
-                   'nationality', 'email', 'phone', 'street', 'postal_code', 'city', 'country', 'linkedin',
-                   'website', 'portfolio', 'github', 'driving_licence', 'additional_information')
+                   'nationality', 'email', 'phone', 'street', 'house_number', 'postal_code', 'city',
+                   'country', 'linkedin', 'website', 'portfolio', 'github', 'driving_licence', 'additional_information')
 
 
 class StartRequest(BaseModel):
@@ -266,11 +266,24 @@ def _shorten_posting(description: str) -> str:
     return f'{head}{_CONTEXT_GAP}{description[-_CONTEXT_TAIL:].lstrip()}'
 
 
+def _application_answers(profile, language: str | None) -> dict:
+    from hiring_scraper.app import auto_apply
+    answers = {key: value for key, value in auto_apply.saved_application_preferences(profile, language).items()
+               if value not in ('', None)}
+    if answers.get('available_from'):
+        start_date = auto_apply.PostingApplicationRequirements(asks_start_date=True)
+        sentence = auto_apply.requested_fact_sentences(start_date, answers, language or 'en').get('start_date')
+        if sentence:
+            answers['start_date_sentence'] = sentence
+    return answers
+
+
 def _context(profile, job: Job, letter: str, *, cv_text: str = '', language: str | None = None) -> dict:
     from hiring_scraper.app import auto_apply
     preferences = profile.preferences or {}
     details = preferences.get('application_details') or {}
-    facts = profile_data(profile, language=language)
+    facts = {**profile_data(profile, language=language),
+             'application_preferences': _application_answers(profile, language)}
     applicant = {'contact': {key: details[key] for key in _CONTACT_FIELDS if details.get(key)}}
     for key in ('work_history', 'education', 'languages', 'language_levels', 'cv_language_levels',
                 'certifications', 'application_preferences', 'experience_years', 'skills', 'cv_career_facts'):
