@@ -96,13 +96,14 @@ _CONSENT_WORDS = re.compile(
     r'talent ?pool|talentpool|newsletter|marketing|job ?alert|kontaktier)', re.I)
 
 _CAPTCHA_WORDS = re.compile(
-    r'captcha|recaptcha|hcaptcha|turnstile|altcha|not\s+a\s+robot|kein\s+roboter|'
+    r'captcha|recaptcha|hcaptcha|turnstile|altcha|friendlycaptcha|frc-captcha|not\s+a\s+robot|kein\s+roboter|'
+    r'anti.?roboter(?:-verifizierung)?|sicherheitspr(?:ü|ue)fung|sicherheitsabfrage|'
     r'verify\s+you\s+are\s+human|are\s+you\s+human|human\s+verification|'
-    r'mensch.*bestätig|bot\s+check|anti.?bot|security\s+challenge|datadome',
+    r'best(?:ä|ae)tigen\s+sie,\s+dass\s+sie\s+ein\s+mensch|mensch.*bestätig|bot\s+check|anti.?bot|security\s+challenge|datadome',
     re.I,
 )
 _CAPTCHA_HOSTS = re.compile(
-    r'recaptcha|hcaptcha|challenges\.cloudflare\.com|turnstile|altcha|arkoselabs|funcaptcha|geetest|datadome',
+    r'recaptcha|hcaptcha|challenges\.cloudflare\.com|turnstile|altcha|friendlycaptcha|arkoselabs|funcaptcha|geetest|datadome',
     re.I,
 )
 
@@ -292,6 +293,18 @@ _OBSERVE_JS = r"""
       item.value = clean(el.innerText, 300);
     } else {
       item.value = clean(el.value, 300);
+      if (!item.value) {
+        const container = el.closest('[class*="select"], .chosen-container, .select2-container, [role="combobox"]');
+        const display = container && container.querySelector(
+          '[class*="singleValue"], [class*="single-value"], .chosen-single span, .select2-selection__rendered'
+        );
+        if (display && shown(display)) {
+          const rendered = clean(display.innerText || display.textContent, 120);
+          if (rendered && !/^(?:please select|bitte wählen|bitte ausw|select\b|auswählen)/i.test(rendered)) {
+            item.value = rendered;
+          }
+        }
+      }
       if (el.maxLength > 0) item.max_length = el.maxLength;
       if (role === 'combobox' || el.getAttribute('aria-autocomplete') || el.getAttribute('list')) item.autocomplete = true;
     }
@@ -309,6 +322,37 @@ _OBSERVE_JS = r"""
   links.sort((a, b) => rank(a) - rank(b));
   buttons.sort((a, b) => rank(a) - rank(b));
   return {fields, buttons: buttons.slice(0, 150), links: links.slice(0, 150)};
+}
+"""
+
+_VISIBLE_TEXT_JS = r"""
+() => {
+  if (!document.body) return '';
+  const chunks = [];
+  const skipTag = (tag) => /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|SVG|HEAD)$/.test(tag);
+  const isVisibleEl = (el) => {
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+    if (el !== document.body && el.getClientRects().length === 0) return false;
+    return true;
+  };
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const value = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (value) chunks.push(value);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return;
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      if (skipTag(node.tagName) || !isVisibleEl(node)) return;
+      if (node.shadowRoot) walk(node.shadowRoot);
+    }
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(document.body);
+  return chunks.join('\n');
 }
 """
 
@@ -2035,7 +2079,7 @@ class ApplySession:
             if index == 0 or data['fields'] or data['buttons']:
                 frames.append({'frame': index, 'url': frame.url[:200], **data})
             try:
-                ftext = await frame.evaluate('() => document.body ? document.body.innerText : ""')
+                ftext = await frame.evaluate(_VISIBLE_TEXT_JS)
                 if ftext and ftext.strip():
                     text_parts.append(ftext)
             except PlaywrightError:

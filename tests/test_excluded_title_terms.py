@@ -21,7 +21,8 @@ class ExcludedTitleTermTests(unittest.TestCase):
                       "Bachelor's Thesis: Stress Analysis", 'Abschlussarbeit - Qualität in der Batterieproduktion',
                       'Ausbildungsplatz Fachinformatiker', 'Auszubildender zum Industriekaufmann (m/w/d)',
                       'Consultant mit Promotionsabsicht', 'Mitarbeiter Innenvertrieb', 'Teamassistenz (m/w/d)',
-                      'Telefonische Kundenberaterin (m/w/d)', 'Sales-Manager (m/w/d)'):
+                      'Telefonische Kundenberaterin (m/w/d)', 'Sales-Manager (m/w/d)',
+                      'Salesmanager:in/ Mediaberater:in (m/w/d)', 'Bachelorand / Masterand (m/w/d)'):
             with self.subTest(title=title):
                 self.assertTrue(hidden(title))
 

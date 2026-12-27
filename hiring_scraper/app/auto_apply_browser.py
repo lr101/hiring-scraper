@@ -21,7 +21,7 @@ _CAPTCHA = apply_session._CAPTCHA_WORDS
 _CAPTCHA_HOST = apply_session._CAPTCHA_HOSTS
 _CONFIRMATION = re.compile(
     r'\bapplication\s+(?:(?:has been|was|successfully)\s+)*(?:received|submitted|sent)\b'
-    r'|\bbewerbung\s+(?:(?:ist|wurde|erfolgreich|bei uns)\s+)*(?:eingegangen|eingereicht|erhalten|versandt|gesendet)\b'
+    r'|\bbewerbung\s+(?:(?:ist|wurde|erfolgreich|bei uns)\s+)*(?:eingegangen|eingereicht|erhalten|versandt|versendet|gesendet)\b'
     r'|\b(?:we have|we\x27ve) received your application\b'
     r'|\bvielen dank (?:für|fuer) (?:ihre|deine|die) bewerbung[.!]?$'
     r'|\bthank you for (?:applying|submitting your application|your application)[.!]?$', re.I)
@@ -145,6 +145,32 @@ def _field_name(field: dict) -> str:
     return next((text for key in ('label', 'group', 'name') if (text := str(field.get(key) or '').strip())), 'unnamed field')[:120]
 
 
+_REQUIRED_LABEL_MARKER = re.compile(r'(?:\*\s*$|\(\s*(?:\*|pflichtfeld|required)\s*\))', re.I)
+_ACCOUNT_PASSWORD_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+_ACCOUNT_PASSWORD_LOWER = 'abcdefghijkmnopqrstuvwxyz'
+_ACCOUNT_PASSWORD_DIGITS = '23456789'
+_ACCOUNT_PASSWORD_SYMBOLS = '!@#$%'
+_ACCOUNT_PASSWORD_ALL = _ACCOUNT_PASSWORD_UPPER + _ACCOUNT_PASSWORD_LOWER + _ACCOUNT_PASSWORD_DIGITS + _ACCOUNT_PASSWORD_SYMBOLS
+
+
+def _generate_account_password(length: int = 16) -> str:
+    chars = [
+        secrets.choice(_ACCOUNT_PASSWORD_UPPER),
+        secrets.choice(_ACCOUNT_PASSWORD_LOWER),
+        secrets.choice(_ACCOUNT_PASSWORD_DIGITS),
+        secrets.choice(_ACCOUNT_PASSWORD_SYMBOLS),
+        *(secrets.choice(_ACCOUNT_PASSWORD_ALL) for _ in range(max(length - 4, 8))),
+    ]
+    secrets.SystemRandom().shuffle(chars)
+    return ''.join(chars)
+
+
+def _field_is_required(field: dict) -> bool:
+    if field.get('required'):
+        return True
+    return any(_REQUIRED_LABEL_MARKER.search(str(field.get(key) or '').strip()) for key in ('label', 'group', 'placeholder'))
+
+
 def _empty_required_fields(fields: list[dict]) -> list[str]:
     """Name required fields without an answer, including read-only ones the browser never validates."""
     answered_groups = {
@@ -152,7 +178,7 @@ def _empty_required_fields(fields: list[dict]) -> list[str]:
     } - {None, ''}
     empty = []
     for field in fields:
-        if not field.get('required') or field.get('disabled'):
+        if not _field_is_required(field) or field.get('disabled'):
             continue
         if _is_file_field(field):
             continue
@@ -288,7 +314,7 @@ class AutonomousApplySession(apply_session.ApplySession):
             with os.fdopen(fd) as stream:
                 password = json.load(stream)['password']
         else:
-            password = secrets.token_urlsafe(24) + '!aA9'
+            password = _generate_account_password()
             with os.fdopen(fd, 'w') as stream:
                 json.dump({'password': password}, stream)
                 stream.flush()

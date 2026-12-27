@@ -366,6 +366,55 @@ class EmailAttachmentLimitTests(unittest.TestCase):
         self.assertEqual(auto_apply.oversized_default_attachments(profile), [])
 
 
+class LivePassRegressionTests(unittest.TestCase):
+    def test_generated_account_password_fits_strict_ats_limits(self):
+        for _ in range(10):
+            pw = auto_apply_browser._generate_account_password()
+            self.assertEqual(len(pw), 16)
+            self.assertTrue(any(c.isupper() for c in pw))
+            self.assertTrue(any(c.islower() for c in pw))
+            self.assertTrue(any(c.isdigit() for c in pw))
+            self.assertTrue(any(c in '!@#$%' for c in pw))
+
+    def test_confirmation_regex_matches_versendet_and_rejects_unrelated_text(self):
+        self.assertIsNotNone(auto_apply_browser._CONFIRMATION.search('Ihre Bewerbung wurde erfolgreich versendet!'))
+        self.assertIsNone(auto_apply_browser._CONFIRMATION.search('Bitte prüfen Sie Ihre Angaben vor dem Absenden.'))
+
+    def test_starred_required_label_blocks_when_empty_and_passes_when_filled(self):
+        starred = {'kind': 'text', 'label': 'Welche Kündigungsfrist hast du? *', 'required': False, 'value': ''}
+        optional = {'kind': 'text', 'label': 'Website (optional)', 'required': False, 'value': ''}
+        self.assertEqual(auto_apply_browser._empty_required_fields([starred, optional]), ['Welche Kündigungsfrist hast du? *'])
+        self.assertEqual(auto_apply_browser._empty_required_fields([{**starred, 'value': '4 Wochen'}, optional]), [])
+
+    def test_captcha_detection_and_blocker_classification(self):
+        self.assertTrue(apply_session.is_captcha_text('Anti-Roboter-Verifizierung'))
+        self.assertTrue(apply_session.is_captcha_text('JOIN Sicherheitsprüfung'))
+        self.assertTrue(apply_session.is_captcha_text('Bestätigen Sie, dass Sie ein Mensch sind'))
+        self.assertTrue(apply_session.is_captcha_text('', frame_url='https://api.friendlycaptcha.eu/v1/widget'))
+        self.assertFalse(apply_session.is_captcha_text('Bewerbung absenden'))
+
+        cloudflare_row = SimpleNamespace(
+            state='needs_manual',
+            send_attempted=True,
+            reason='Complete the Cloudflare "Verify you are human" check on https://example.jobs.personio.com/apply',
+        )
+        normal_website_row = SimpleNamespace(
+            state='needs_manual',
+            send_attempted=True,
+            reason='Notice period is missing from profile.',
+        )
+        self.assertEqual(auto_apply._row_blocker_python(cloudflare_row), 'captcha')
+        self.assertEqual(auto_apply._row_blocker_python(normal_website_row), 'website')
+
+    def test_obfuscated_at_symbol_email_is_decoded_for_explicit_application_intent(self):
+        with_intent = _job(
+            'Bitte senden Sie Ihre Bewerbung per E-Mail an personal[@]orbit-werke.de.',
+        )
+        self.assertEqual(auto_apply.fallback_application_email(with_intent), 'personal@orbit-werke.de')
+        no_intent = _job('Presseanfragen an presse[@]orbit-werke.de')
+        self.assertIsNone(auto_apply.fallback_application_email(no_intent))
+
+
 class TrustedSendingTests(AutoApplyPostgresTestCase):
     def _prepare(self, slug: str, description: str, *, letter: dict | None = None, **settings) -> int:
         job_id = self._add_job(slug, company='Solstice GmbH', description=description)

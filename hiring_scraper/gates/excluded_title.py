@@ -15,7 +15,8 @@ EXCLUDED_TERM_FAMILIES: tuple[tuple[str, ...], ...] = (
     ('Werkstudent', 'Working Student', 'Studentische Hilfskraft', 'Wissenschaftliche Hilfskraft',
      'Studenten', 'Studierende', 'Studierenden', 'Studentenjob', 'Student Assistant', 'Student Job', 'Student Jobs',
      'Student Internship', 'Student:in'),
-    ('Masterarbeit', 'Bachelorarbeit', 'Abschlussarbeit', 'Thesis', 'Masterthesis', 'Bachelorthesis'),
+    ('Masterarbeit', 'Bachelorarbeit', 'Abschlussarbeit', 'Thesis', 'Masterthesis', 'Bachelorthesis',
+     'Bachelorand', 'Masterand', 'Diplomand'),
     ('Ausbildung', 'Azubi', 'Auszubildende', 'Auszubildender', 'Ausbildungsplatz', 'Ausbildungsstelle',
      'Apprenticeship', 'Apprentice'),
     ('Duales Studium', 'Dualer Student', 'Duale Studentin', 'Dual Study', 'Dual Student'),
@@ -24,7 +25,12 @@ EXCLUDED_TERM_FAMILIES: tuple[tuple[str, ...], ...] = (
     ('Zeitarbeit', 'Arbeitnehmerüberlassung', 'Personalüberlassung', 'Leiharbeit'),
 )
 COMPOUND_TAIL_MIN_CHARS = 8
-NOT_COMPOUND_TAILS = frozenset({'teilzeitarbeit', 'vollzeitarbeit'})
+COMPOUND_HEAD_MIN_CHARS = 5
+_COMPOUND_ROLE_TAILS = (
+    r's?(?:manager|director|lead|engineer|consultant|berater|leiter|mitarbeiter|specialist|'
+    r'coordinator|assistant|associate|executive|representative|entwickler|support|ops|operations)'
+)
+NOT_COMPOUND_TAILS = frozenset({'teilzeitarbeit', 'vollzeitarbeit', 'ausbildungsleiter', 'ausbildungsleiterin'})
 
 
 def _fold(text: str) -> str:
@@ -39,7 +45,8 @@ def excluded_term_pattern(term: str) -> re.Pattern[str]:
     words = [re.escape(word) for word in term.split()]
     body = r'[\s-]+'.join(words)
     lead = r'[^\W\d_]*' if len(words) == 1 and len(term) >= COMPOUND_TAIL_MIN_CHARS else ''
-    return re.compile(rf'(?<![\w+#]){lead}{body}(?:in|innen)?(?![\w+#])', re.IGNORECASE)
+    tail = rf'(?:{_COMPOUND_ROLE_TAILS})?' if len(words) == 1 and len(term) >= COMPOUND_HEAD_MIN_CHARS else ''
+    return re.compile(rf'(?<![\w+#]){lead}{body}{tail}(?:in|innen)?(?![\w+#])', re.IGNORECASE)
 
 
 def excluded_term_variants(terms: Iterable[Any]) -> list[tuple[str, str]]:

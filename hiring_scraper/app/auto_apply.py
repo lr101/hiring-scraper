@@ -609,7 +609,7 @@ _CONTACT_EMAIL_CLAUSE_RE = re.compile(
     re.I,
 )
 _OBFUSCATED_AT_RE = re.compile(
-    r'(?<=[A-Z0-9._%+-])\s*[\(\[]\s*(?:at|ät|aet)\s*[\)\]]\s*(?=[A-Z0-9-])',
+    r'(?<=[A-Z0-9._%+-])\s*[\(\[]\s*(?:@|at|ät|aet)\s*[\)\]]\s*(?=[A-Z0-9-])',
     re.I,
 )
 _OBFUSCATED_DOT_RE = re.compile(
@@ -4312,11 +4312,25 @@ def _planner_candidates(session: Session, profile_id: int, settings: AutoApplySe
     return [(job, int(score)) for job, score in session.execute(stmt).unique().all()]
 
 
+_CAPTCHA_BLOCKER_PATTERNS = (
+    '%captcha%',
+    '%turnstile%',
+    '%cloudflare%',
+    '%verify you are human%',
+    '%bestätigen sie, dass sie ein mensch%',
+    '%sicherheitsabfrage%',
+    '%sicherheitsprüfung%',
+    '%anti-roboter%',
+)
+_CAPTCHA_BLOCKER_TOKENS = tuple(p.strip('%') for p in _CAPTCHA_BLOCKER_PATTERNS)
+
+
 def manual_blocker():
     reason = AutoApplication.reason
+    is_captcha = or_(*(reason.ilike(pattern) for pattern in _CAPTCHA_BLOCKER_PATTERNS))
     return case(
         (reason == 'bounced', 'bounced'),
-        (and_(AutoApplication.send_attempted.is_(True), reason.ilike('%captcha%')), 'captcha'),
+        (and_(AutoApplication.send_attempted.is_(True), is_captcha), 'captcha'),
         (AutoApplication.send_attempted.is_(True), 'website'),
         (reason == FORM_READY, 'form'),
         (reason == 'ambiguous_channel', 'channel'),
@@ -5466,7 +5480,7 @@ def _row_blocker_python(row: AutoApplication) -> str | None:
     reason = row.reason or ''
     if reason == 'bounced':
         return 'bounced'
-    if row.send_attempted and 'captcha' in reason.casefold():
+    if row.send_attempted and any(token in reason.casefold() for token in _CAPTCHA_BLOCKER_TOKENS):
         return 'captcha'
     if row.send_attempted:
         return 'website'
