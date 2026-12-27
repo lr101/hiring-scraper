@@ -151,7 +151,6 @@ export default function ApplySessionPanel({
   onStatusChange,
   applied = false,
   markingApplied = false,
-  markAppliedError = '',
   onMarkApplied,
   onHandoffOpened,
   onBeforeSubmit,
@@ -169,7 +168,6 @@ export default function ApplySessionPanel({
   onStatusChange?: (status: ApplyPanelStatus) => void
   applied?: boolean
   markingApplied?: boolean
-  markAppliedError?: string
   onMarkApplied?: () => Promise<void> | void
   onHandoffOpened?: () => void
   onBeforeSubmit?: () => Promise<string[] | null>
@@ -805,7 +803,6 @@ export default function ApplySessionPanel({
           </button>
       )}
     </div>}
-    {markAppliedError && <p className="preparation-error" role="alert">{markAppliedError}</p>}
 
     {(availableDocuments.length > 0 || pendingHandoffDocuments.length > 0) && <div className="apply-handoff-section">
       <div className="apply-handoff-section-head">

@@ -2617,7 +2617,7 @@ class JourneyQueueSyncTests(AutoApplyPostgresTestCase):
             'uncertain': self._blocked_form('uncertainclick', 'uncertain'),
             'legacy': self._blocked_form('legacyform', None),
             'crashed': self._blocked_form('crashedform', False, state='uncertain'),
-            'running': self._blocked_form('runningform', False, claim_token='6f6f7d0a-9a39-4bb0-8f8f-2b1f3f0f8a11'),
+            'running': self._blocked_form('runningform', False, claim_token='claim-running-form-1'),
             'bounced': self._blocked_form('bouncedmail', False, channel='email', reason='bounced'),
         }
         for name, (ledger_id, job_id) in cases.items():

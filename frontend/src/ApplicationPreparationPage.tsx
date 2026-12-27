@@ -1007,7 +1007,6 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
         onStatusChange={handleStatusChange}
         applied={applied}
         markingApplied={markingApplied}
-        markAppliedError={markAppliedError}
         onMarkApplied={markApplied}
         onHandoffOpened={() => setHandedOff(true)}
         onBeforeSubmit={flushDrafts}

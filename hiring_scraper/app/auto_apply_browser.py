@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import string
 import time
 from urllib.parse import urlsplit
 
@@ -190,20 +191,21 @@ def _field_name(field: dict) -> str:
 
 
 _REQUIRED_LABEL_MARKER = re.compile(r'(?:\*\s*$|\(\s*(?:\*|pflichtfeld|required)\s*\))', re.I)
-_ACCOUNT_PASSWORD_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
-_ACCOUNT_PASSWORD_LOWER = 'abcdefghijkmnopqrstuvwxyz'
-_ACCOUNT_PASSWORD_DIGITS = '23456789'
-_ACCOUNT_PASSWORD_SYMBOLS = '!@#$%'
-_ACCOUNT_PASSWORD_ALL = _ACCOUNT_PASSWORD_UPPER + _ACCOUNT_PASSWORD_LOWER + _ACCOUNT_PASSWORD_DIGITS + _ACCOUNT_PASSWORD_SYMBOLS
+_AMBIGUOUS_CHARS = frozenset('IOl01')
+_UPPER_POOL = ''.join(c for c in string.ascii_uppercase if c not in _AMBIGUOUS_CHARS)
+_LOWER_POOL = ''.join(c for c in string.ascii_lowercase if c not in _AMBIGUOUS_CHARS)
+_DIGIT_POOL = ''.join(c for c in string.digits if c not in _AMBIGUOUS_CHARS)
+_SYMBOL_POOL = '!@#$%'
+_CHAR_POOL = _UPPER_POOL + _LOWER_POOL + _DIGIT_POOL + _SYMBOL_POOL
 
 
 def _generate_account_password(length: int = 16) -> str:
     chars = [
-        secrets.choice(_ACCOUNT_PASSWORD_UPPER),
-        secrets.choice(_ACCOUNT_PASSWORD_LOWER),
-        secrets.choice(_ACCOUNT_PASSWORD_DIGITS),
-        secrets.choice(_ACCOUNT_PASSWORD_SYMBOLS),
-        *(secrets.choice(_ACCOUNT_PASSWORD_ALL) for _ in range(max(length - 4, 8))),
+        secrets.choice(_UPPER_POOL),
+        secrets.choice(_LOWER_POOL),
+        secrets.choice(_DIGIT_POOL),
+        secrets.choice(_SYMBOL_POOL),
+        *(secrets.choice(_CHAR_POOL) for _ in range(max(length - 4, 8))),
     ]
     secrets.SystemRandom().shuffle(chars)
     return ''.join(chars)
