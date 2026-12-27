@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta, timezone, tzinfo
 import math
 from email import policy as email_policy
@@ -107,6 +107,7 @@ MAX_NOTIFY_ATTEMPTS = 5
 NOTIFY_RETRY_BACKOFF = (timedelta(minutes=5), timedelta(minutes=15), timedelta(hours=1), timedelta(hours=4))
 NOTIFY_LEASE = timedelta(minutes=15)
 MAX_LOG_ENTRIES = 60
+MAX_AUDIT_FIELDS = 100
 PLAN_BATCH_LIMIT = 25
 MAX_IN_FLIGHT = 5
 CIRCUIT_BREAKER_THRESHOLD = 3
@@ -626,6 +627,14 @@ _EMAIL_FORBIDDEN_RE = re.compile(
 )
 
 
+_PORTAL_ONLY_RE = re.compile(
+    r'\b(?:ausschlie(?:ß|ss)lich|nur)\b[^.;!?\n]{0,60}\b(?:online|portal\w*|karriereportal\w*|bewerbungsportal\w*|\w*formular\w*)\b'
+    r'|\bonly\s+(?:accept|consider)\b[^.;!?\n]{0,60}\b(?:online|portal|form)\b'
+    r'|\bapply\s+(?:only|exclusively)\b[^.;!?\n]{0,40}\b(?:online|portal|form)\b',
+    re.I,
+)
+
+
 def _normalize_text_for_fallback_emails(raw: str) -> str:
     from html import unescape
     from urllib.parse import unquote
@@ -642,14 +651,21 @@ def _normalize_text_for_fallback_emails(raw: str) -> str:
     return text
 
 
-def _extract_fallback_email_candidates(texts: list[str], own: frozenset[str]) -> str | None:
-    accepted: dict[str, str] = {}
-    intent_hits: set[str] = set()
-    contact_hits: set[str] = set()
+@dataclass(frozen=True)
+class _PostedAddress:
+    address: str
+    intent: bool
+    contact: bool
+
+    @property
+    def local(self) -> str:
+        return self.address.split('@', 1)[0]
+
+
+def _posted_addresses(texts: list[str], own: frozenset[str]) -> list[_PostedAddress]:
+    found: dict[str, _PostedAddress] = {}
     for raw in texts:
         text = _normalize_text_for_fallback_emails(raw)
-        if not text:
-            continue
         for match in _EMAIL_RE.finditer(text):
             start, end, address = match.start(), match.end(), match.group(0)
             if _address_ambiguous(text, start, end, address):
@@ -657,36 +673,115 @@ def _extract_fallback_email_candidates(texts: list[str], own: frozenset[str]) ->
             candidate = _employer_address(address)
             if not candidate or candidate.casefold() in own:
                 continue
-            clause = _clause(text, start, end)
-            masked_clause = _EMAIL_RE.sub('ADDRESS', clause)
-            if _NEGATION_RE.search(masked_clause):
+            clause = _EMAIL_RE.sub('ADDRESS', _clause(text, start, end))
+            if _NEGATION_RE.search(clause):
                 continue
             key = candidate.casefold()
-            accepted.setdefault(key, candidate)
-            if _INTENT_RE.search(masked_clause):
-                intent_hits.add(key)
-            if _CONTACT_EMAIL_CLAUSE_RE.search(masked_clause):
-                contact_hits.add(key)
-    values = list(accepted.values())
-    if len(values) == 1:
-        return values[0]
-    if len(values) > 1:
-        explicit = [addr for key, addr in accepted.items() if key in intent_hits]
-        if len(explicit) == 1:
-            return explicit[0]
-        recruiting = [addr for addr in values if _RECRUITING_EMAIL_LOCAL_RE.match(addr.split('@', 1)[0])]
-        if len(recruiting) == 1:
-            return recruiting[0]
-        non_generic = [addr for addr in values if not _GENERIC_NON_RECRUITING_LOCAL_RE.match(addr.split('@', 1)[0])]
-        contact_non_generic = [addr for addr in non_generic if addr.casefold() in contact_hits]
-        if len(contact_non_generic) == 1:
-            return contact_non_generic[0]
-        if len(non_generic) == 1:
-            return non_generic[0]
-        contact_only = [addr for key, addr in accepted.items() if key in contact_hits]
-        if len(contact_only) == 1:
-            return contact_only[0]
-    return None
+            known = found.get(key) or _PostedAddress(candidate, False, False)
+            found[key] = _PostedAddress(
+                known.address,
+                known.intent or bool(_INTENT_RE.search(clause)),
+                known.contact or bool(_CONTACT_EMAIL_CLAUSE_RE.search(clause)),
+            )
+    return list(found.values())
+
+
+def _only_address(candidates: list[_PostedAddress]) -> str | None:
+    return candidates[0].address if len(candidates) == 1 else None
+
+
+@dataclass(frozen=True)
+class EmployerIdentity:
+    domains: frozenset[str] = frozenset()
+    name_keys: tuple[str, ...] = ()
+
+    def owns(self, address: str) -> bool:
+        from hiring_scraper.app.auto_apply_inbox import _SHARED_DOMAINS
+
+        domain = registrable_domain(address.rsplit('@', 1)[-1])
+        if not domain or domain in _SHARED_DOMAINS:
+            return False
+        if domain in self.domains:
+            return True
+        label = domain.split('.', 1)[0].split('-')
+        for key in self.name_keys:
+            words = key.split()
+            if ''.join(words) == ''.join(label):
+                return True
+            shared = min(len(words), len(label))
+            if words[:shared] == label[:shared] and len(''.join(words[:shared])) >= 4:
+                return True
+        return False
+
+
+def employer_identity(job: Job) -> EmployerIdentity:
+    from hiring_scraper.app.auto_apply_inbox import _SHARED_DOMAINS
+    from hiring_scraper.app.company_identity import is_hosted_job_site
+
+    feed_company = job.feed.company if job.feed is not None else None
+    posted_on_board = feed_company is not None and feed_company.category == 'job_board_source'
+    urls: list[Any] = []
+    for company in (job.employer_company, None if posted_on_board else feed_company):
+        if company is not None:
+            urls.extend((company.website_url, company.career_url, company.domain))
+    if not posted_on_board:
+        urls.extend((job.url, (job.raw_metadata or {}).get('apply_url')))
+    domains: set[str] = set()
+    for value in urls:
+        if not isinstance(value, str) or not value.strip():
+            continue
+        url = value if '//' in value else f'https://{value}'
+        try:
+            domain = '' if is_hosted_job_site(url) else registrable_domain(urlsplit(url).hostname)
+        except ValueError:
+            continue
+        if domain and domain not in _SHARED_DOMAINS:
+            domains.add(domain)
+    return EmployerIdentity(frozenset(domains), tuple(job_company_keys(job)))
+
+
+def _extract_fallback_email_candidates(
+    texts: list[str],
+    own: frozenset[str],
+    *,
+    employer: EmployerIdentity | None = None,
+) -> str | None:
+    """Return the one address safe for unattended sending: named for applications, or the employer's recruiting mailbox."""
+    posted = _posted_addresses(texts, own)
+    explicit = [item for item in posted if item.intent]
+    if explicit:
+        return _only_address(explicit)
+    if employer is None:
+        return None
+    return _only_address([
+        item for item in posted
+        if _RECRUITING_EMAIL_LOCAL_RE.match(item.local) and employer.owns(item.address)
+    ])
+
+
+def suggest_email_candidate(texts: list[str], own: frozenset[str]) -> str | None:
+    """Return the most likely contact address for a person to review. Never use it for unattended sending."""
+    posted = _posted_addresses(texts, own)
+    named = [item for item in posted if not _GENERIC_NON_RECRUITING_LOCAL_RE.match(item.local)]
+    tiers = (
+        posted,
+        [item for item in posted if item.intent],
+        [item for item in posted if _RECRUITING_EMAIL_LOCAL_RE.match(item.local)],
+        [item for item in named if item.contact],
+        named,
+        [item for item in posted if item.contact],
+    )
+    return next((address for tier in tiers if (address := _only_address(tier))), None)
+
+
+def _explicit_application_email(job: Job, own: frozenset[str]) -> str | None:
+    explicit = [addr for addr in application_emails(job) if addr.casefold() not in own]
+    return explicit[0] if len(explicit) == 1 else None
+
+
+def _posting_address_texts(job: Job) -> list[str]:
+    listed = _employer_address((job.raw_metadata or {}).get('application_email'))
+    return [*([listed] if listed else []), job.description or '']
 
 
 def fallback_application_email(
@@ -695,20 +790,38 @@ def fallback_application_email(
     browser_texts: list[str] | tuple[str, ...] = (),
     own: frozenset[str] = frozenset(),
 ) -> str | None:
-    explicit = [addr for addr in application_emails(job) if addr.casefold() not in own]
-    if len(explicit) == 1:
-        return explicit[0]
+    """Find a verified application address for unattended sending.
+
+    `browser_texts` must quote the employer's page, never the browser assistant's own wording.
+    """
+    if explicit := _explicit_application_email(job, own):
+        return explicit
+    description = job.description or ''
+    if _EMAIL_FORBIDDEN_RE.search(description) or _PORTAL_ONLY_RE.search(description):
+        return None
+    employer = employer_identity(job)
+    for texts in (list(browser_texts), _posting_address_texts(job)):
+        if found := _extract_fallback_email_candidates(texts, own, employer=employer):
+            return found
+    return None
+
+
+def suggest_application_email(
+    job: Job,
+    *,
+    browser_texts: list[str] | tuple[str, ...] = (),
+    own: frozenset[str] = frozenset(),
+) -> str | None:
+    """Find a contact address the applicant can review and send to themselves."""
+    if verified := fallback_application_email(job, browser_texts=browser_texts, own=own):
+        return verified
     description = job.description or ''
     if _EMAIL_FORBIDDEN_RE.search(description):
         return None
-    meta_email = _employer_address((job.raw_metadata or {}).get('application_email'))
-    if meta_email and meta_email.casefold() not in own:
-        return meta_email
-    if browser_texts:
-        found_browser = _extract_fallback_email_candidates(list(browser_texts), own)
-        if found_browser is not None:
-            return found_browser
-    return _extract_fallback_email_candidates([description], own)
+    listed = _employer_address((job.raw_metadata or {}).get('application_email'))
+    if listed and listed.casefold() not in own:
+        return listed
+    return suggest_email_candidate(list(browser_texts), own) or suggest_email_candidate([description], own)
 
 
 def _target_matches_row(row: AutoApplication, check: Eligibility, settings: AutoApplySettings) -> bool:
@@ -2121,6 +2234,12 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
             ensure_job_in_review(session, row.profile_id, row.job_id, now)
             return None
         row.documents = meta
+        if row.channel == 'email' and (issues := application_email_issues(
+            profile, job, recipient_email=row.target or '', language=language,
+            letter_body=latest['letter'].body if latest['letter'] is not None else None,
+        )):
+            _hold_email_for_applicant(session, row, profile, issues, now)
+            return None
         row.next_attempt_at, row.updated_at = None, now
         if row.channel == 'form' and not (settings and settings.form_automation):
             row.state, row.reason = 'needs_manual', FORM_READY
@@ -2239,9 +2358,25 @@ _SINGLE_PDF_RE = re.compile(
     r')\b',
     re.I,
 )
+_REF_CODE = r'((?-i:[A-Z]{1,6} (?=\d))?[A-Z0-9][A-Z0-9._/-]{1,31})\b'
+_REF_SEPARATOR = r'\s*(?:\([^)\n]{0,60}\)\s*)?(?::|#|\bis\b|\blautet\b)?\s*'
 _POSTING_REF_RE = re.compile(
-    r'\b(?:kennziffer|referenznummer|ref\.?-?nr\.?|stellen-?(?:id|nummer)|job-?id|reference\s+(?:number|code|id))'
-    r'\s*(?::|#|\bis\b|\blautet\b)?\s*([A-Z0-9][A-Z0-9._/-]{1,31})\b',
+    r'\b(?:kenn(?:ziffer|zahl|-?nr\.?)|referenz(?:nummer|code|-?nr\.?|-?id)|ref\.?-?nr\.?|ausschreibungsnummer|'
+    r'reference\s+(?:number|code|id|no\.?))' + _REF_SEPARATOR + _REF_CODE
+    + r'|\b(?:referenz|reference|ref\.?)\s*[:#]\s*' + _REF_CODE,
+    re.I,
+)
+_POSTING_ID_RE = re.compile(
+    r'\b(?:stellen-?(?:id|nummer|code)|job-?\s?(?:id|code|nummer))' + _REF_SEPARATOR + _REF_CODE, re.I,
+)
+_REFERENCE_LABEL = (
+    r'(?:kenn(?:ziffer|zahl)|referenz(?:nummer|code|-?nr|-?id)|ref\.?-?nr|ausschreibungsnummer|'
+    r'stellen-?(?:id|nummer)|job-?\s?id|reference\s+(?:number|code|id))'
+)
+_REFERENCE_ASK_RE = re.compile(
+    rf'\b(?:angaben?|angeben|geben\s+sie|gib|nennen|nenne|vermerken|betreff|unter|quot(?:e|ing)|mention|stat(?:e|ing)|'
+    rf'include|citing)\b[^.!?\n]{{0,60}}\b{_REFERENCE_LABEL}\b'
+    rf'|\b{_REFERENCE_LABEL}\b[^.!?\n]{{0,60}}\b(?:an(?:zu)?geben|nennen|vermerken|betreff(?:zeile)?|subject(?:\s+line)?)\b',
     re.I,
 )
 
@@ -2253,26 +2388,152 @@ def _email_posting_blocker(job: Job) -> str | None:
 
 
 def _extract_posting_reference(description: str | None) -> str | None:
-    found: dict[str, str] = {}
-    for match in _POSTING_REF_RE.finditer(description or ''):
-        code = match.group(1).strip('.,;:')
-        if any(ch.isdigit() for ch in code):
-            found.setdefault(code.casefold(), code)
-    return next(iter(found.values())) if len(found) == 1 else None
+    for pattern in (_POSTING_REF_RE, _POSTING_ID_RE):
+        found: dict[str, str] = {}
+        for match in pattern.finditer(description or ''):
+            code = next(group for group in match.groups() if group).strip('.,;:')
+            if any(ch.isdigit() for ch in code):
+                found.setdefault(code.casefold(), code)
+        if found:
+            return next(iter(found.values())) if len(found) == 1 else None
+    return None
 
 
 _SALARY_ASK_RE = re.compile(
-    r'\b(?:gehaltsvorstellung\w*|gehaltswunsch\w*|gehaltsangabe\w*|'
-    r'vergütungsvorstellung\w*|einkommensvorstellung\w*|'
-    r'salary\s+(?:expectations?|requirements?)|desired\s+salary|expected\s+salary)\b',
+    r'\b(?:gehalts(?:vorstellung|wunsch|wünsch|erwartung|forderung|angabe)\w*|wunschgehalt\w*|'
+    r'(?:vergütungs|einkommens|lohn)(?:vorstellung|erwartung|wunsch)\w*|'
+    r'(?:salary|compensation|pay)\s+(?:expectations?|requirements?)|'
+    r'(?:desired|expected)\s+(?:salary|compensation))\b',
     re.I,
 )
 _START_ASK_RE = re.compile(
-    r'\b(?:eintrittstermin\w*|frühestmöglich\w*|frühesten\s+eintritt\w*|verfügbarkeit|'
-    r'kündigungsfrist\w*|starttermin\w*|earliest\s+(?:possible\s+)?start\w*|start\s+date|'
-    r'availability|notice\s+period)\b',
+    r'\b(?:(?:eintritts|start|einstiegs)(?:termin|datum)\w*|eintrittszeitpunkt\w*|'
+    r'frühest(?:möglich)?\w*\s+(?:\w+\s+)?(?:eintritt|start|beginn|arbeitsbeginn|einstieg|verfügbar|termin)\w*|'
+    r'verfügbarkeit(?!\s+(?:unser|der\b|des\b|von\b|eine|aller\b))|kündigungsfrist\w*|'
+    r'ab\s+wann\s+(?:sie|du)\b[^.!?\n]{0,60}\b(?:anfangen|starten|beginnen|verfügbar|verfügung)|'
+    r'earliest\s+(?:possible\s+)?(?:start\w*|joining|entry|availability)|start(?:ing)?\s+date|'
+    r'(?:your|current|earliest)\s+(?:\w+\s+)?availability|notice\s+period|'
+    r'when\s+you\s+(?:can|could|would\s+be\s+able\s+to|are\s+able\s+to)\s+start)\b',
     re.I,
 )
+_WEEKLY_HOURS_ASK_RE = re.compile(
+    r'\b(?:(?:gewünscht|bevorzugt|ihr|dein)\w*\s+(?:\w+\s+)?(?:stundenumfang|stundenzahl|wochenstunden\w*|'
+    r'wochenarbeitszeit|arbeitszeitumfang|arbeitsumfang)|(?:desired|preferred|your)\s+(?:weekly\s+)?(?:working\s+)?hours)\b',
+    re.I,
+)
+_REQUEST_RE = re.compile(
+    r'\b(?:angaben?|angeben|anzugeben|gib|geben\s+sie|nenn\w*|teil\w*\s+(?:sie\s+)?uns|mitteil\w*|mitzuteilen|schreib\w*|inkl|'
+    r'inklusive|einschließlich|samt|bitte|please|includ(?:e|ing)|indicate|specify|state|tell\s+us|let\s+us\s+know|'
+    r'mention|send\w*|schick\w*|unterlagen|bewerbungsunterlagen|lebenslauf|zeugniss\w*|cv|resume|'
+    r'gehalts(?:vorstellung|wunsch|erwartung)\w*|wunschgehalt|salary\s+(?:expectation|requirement)\w*)\b',
+    re.I,
+)
+_LIST_ITEM_CONTEXT_RE = re.compile(
+    r'\b(?:lebenslauf|anschreiben|zeugniss\w*|gehalts(?:vorstellung|wunsch|erwartung)\w*|wunschgehalt|'
+    r'cv|resume|cover\s+letter|salary\s+(?:expectation|requirement)\w*)\b',
+    re.I,
+)
+_POSSESSIVE_LEAD_RE = re.compile(r'\b(?:ihr|dein|eur|your)\w*\s+(?:\w+\s+){0,2}$', re.I)
+_DECLINED_LEAD_RE = re.compile(r'\b(?:keine?[nr]?|ohne|no)\s+(?:angaben?\s+)?(?:\w+\s+){0,2}$', re.I)
+_DECLINED_TAIL_RE = re.compile(
+    r'^[^.!?\n]{0,40}\b(?:nicht\s+(?:nötig|notwendig|erforderlich)|optional|freiwillig|not\s+(?:required|necessary|needed))\b', re.I,
+)
+_STATED_VALUE_RE = re.compile(
+    r'[^\S\n]*(?:\([^)\n]{0,40}\)[^\S\n]*)?(?:range[^\S\n]*|band[^\S\n]*)?(?::|[-–—]|\bist\b|\bis\b|\bof\b)?[^\S\n]*'
+    r'(?:(?:ab|zum|der|from|the|ca\.?|as\s+of)[^\S\n]+){0,2}(?:sofort\b|asap\b|as\s+soon\s+as|immediately\b|'
+    r'nach\s+(?:vereinbarung|absprache)|€|eur\b|\$|£|\d)'
+    r'|[^\S\n]*:?[^\S\n]*\n(?:ab[^\S\n]+)?(?:sofort|asap|nach\s+(?:vereinbarung|absprache)|\d{1,2}\.\d{1,2}\.\d{2,4})[^\S\n]*(?:\n|$)',
+    re.I,
+)
+_POSTING_SENTENCE_BREAK_RE = re.compile(
+    r'(?<!\binkl)(?<!\bbzw)(?<!\bggf)(?<!\bevtl)(?<!\bca)(?<!\bz\.B)(?<!\bz\. B)(?<!\bincl)[.!?](?=\s|$)|\n'
+)
+_ATTACHMENT_ASK_PATTERNS = {
+    'work_reference': re.compile(r'\b(?:arbeitszeugnis\w*|reference\s+letters?|letters?\s+of\s+(?:reference|recommendation))\b', re.I),
+    'certificate': re.compile(r'\b(?:zeugniss?\w*|zertifikat\w*|abschlusszeugnis\w*|certificates?|transcripts?)\b', re.I),
+    'portfolio': re.compile(r'\b(?:arbeitsproben?|portfolio|work\s+samples?)\b', re.I),
+}
+_ATTACHMENT_REQUEST_RE = re.compile(
+    r'\b(?:send\w*|schick\w*|einreich\w*|beifüg\w*|hochladen|bewerbung\s+(?:mit|inkl)|unterlagen|bewerbungsunterlagen|'
+    r'lebenslauf|please\s+(?:send|include|attach|submit)|submit|attach|cv|resume)\b',
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class PostingApplicationRequirements:
+    asks_salary: bool = False
+    asks_start_date: bool = False
+    reference_code: str | None = None
+    asks_reference: bool = False
+    asks_weekly_hours: bool = False
+    single_pdf_only: bool = False
+    requested_attachments: tuple[str, ...] = ()
+
+
+def _posting_sentence(text: str, start: int, end: int) -> tuple[int, int]:
+    left, right = 0, len(text)
+    for match in _POSTING_SENTENCE_BREAK_RE.finditer(text):
+        if match.end() <= start:
+            left = match.end()
+        elif match.start() >= end:
+            right = match.start()
+            break
+    return left, right
+
+
+def _listed_among_requested_items(text: str, line_start: int, sentence: str) -> bool:
+    if len(sentence.split()) > 8:
+        return False
+    for line in reversed(text[:line_start].splitlines()[-6:]):
+        if line.endswith(':'):
+            return bool(_REQUEST_RE.search(line))
+        if len(line.split()) > 8:
+            return False
+        if _LIST_ITEM_CONTEXT_RE.search(line):
+            return True
+    return False
+
+
+def _asks_applicant_for(pattern: re.Pattern[str], text: str, *, self_evident: bool) -> bool:
+    for match in pattern.finditer(text):
+        left, right = _posting_sentence(text, match.start(), match.end())
+        lead, tail = text[left:match.start()], text[match.end():right]
+        if _DECLINED_LEAD_RE.search(lead) or _DECLINED_TAIL_RE.search(tail):
+            continue
+        if _STATED_VALUE_RE.match(text, match.end()):
+            continue
+        if (self_evident and not match.group(0).casefold().startswith('gehaltsangabe')) or (
+            _POSSESSIVE_LEAD_RE.search(lead) or _REQUEST_RE.search(lead) or _REQUEST_RE.search(tail)
+            or _listed_among_requested_items(text, left, text[left:right])
+        ):
+            return True
+    return False
+
+
+def extract_posting_requirements(description: str | None) -> PostingApplicationRequirements:
+    """Read what the posting explicitly asks applicants to state or attach."""
+    from hiring_scraper.app import contact_discovery
+
+    text = '\n'.join(contact_discovery.posting_lines(description or ''))
+    requested = tuple(
+        kind for kind, pattern in _ATTACHMENT_ASK_PATTERNS.items()
+        if any(
+            _ATTACHMENT_REQUEST_RE.search(text[slice(*_posting_sentence(text, match.start(), match.end()))])
+            for match in pattern.finditer(text)
+        )
+    )
+    return PostingApplicationRequirements(
+        asks_salary=_asks_applicant_for(_SALARY_ASK_RE, text, self_evident=True),
+        asks_start_date=_asks_applicant_for(_START_ASK_RE, text, self_evident=False),
+        reference_code=_extract_posting_reference(text),
+        asks_reference=bool(_REFERENCE_ASK_RE.search(text)),
+        asks_weekly_hours=_asks_applicant_for(_WEEKLY_HOURS_ASK_RE, text, self_evident=False),
+        single_pdf_only=bool(_SINGLE_PDF_RE.search(text)),
+        requested_attachments=requested,
+    )
+
+
 _SALARY_MENTION_RE = re.compile(
     r'\b(?:gehalt\w*|jahresgehalt\w*|vergütung\w*|brutto\w*|salary|compensation)\b'
     r'|\d[\d.,]*\s*(?:€|k€|eur\b|euro\b|usd\b)|\$\s*\d[\d.,]*',
@@ -2320,8 +2581,9 @@ def _strip_blocked_clauses(sentence: str, blocked: list[re.Pattern[str]], *, pre
 
 def drop_unrequested_terms(body: str, posting: str) -> str:
     """Remove salary or start-date sentences from an email body unless the posting asks for them."""
-    blocked = [pattern for ask, pattern in ((_SALARY_ASK_RE, _SALARY_MENTION_RE), (_START_ASK_RE, _START_MENTION_RE))
-               if not ask.search(posting or '')]
+    requirements = extract_posting_requirements(posting)
+    blocked = [pattern for asked, pattern in ((requirements.asks_salary, _SALARY_MENTION_RE),
+                                              (requirements.asks_start_date, _START_MENTION_RE)) if not asked]
     if not blocked:
         return body.strip()
     paragraphs = []
@@ -2339,19 +2601,134 @@ def drop_unrequested_terms(body: str, posting: str) -> str:
     return '\n\n'.join(paragraphs)
 
 
+_WITHIN_SENTENCE = r'(?:(?!\.\s)[^!?\n]|\bca\.\s)'
+_STATED_SALARY_RE = re.compile(
+    r'\b(?:gehalts(?:vorstellung|wunsch|erwartung|forderung)\w*|wunschgehalt\w*|\w*jahresgehalt\w*|bruttogehalt\w*|'
+    r'(?:vergütungs|einkommens|lohn)(?:vorstellung|erwartung|wunsch)\w*|salary|compensation)\b' + _WITHIN_SENTENCE + r'{0,80}?\d{2}',
+    re.I,
+)
+_START_VALUE = (
+    r'(?:\d{1,2}\.\s*(?:\d{1,2}\.|[a-zä]{3,})|\b\d{4}\b|\bsofort\b|\bimmediately\b|\b(?:monat|woche|month|week|quartal)\w*|'
+    r'\b(?:januar|februar|märz|april|mai|juni|juli|august|september|oktober|november|dezember|'
+    r'january|february|march|may|june|july|october|december)\b)'
+)
+_STATED_START_RE = re.compile(
+    r'\b(?:frühest\w*|(?:eintritts|start)(?:termin|datum)\w*|kündigungsfrist\w*|verfügbar\w*|available|availability|'
+    r'earliest|start(?:ing)?\s+date|notice\s+period)\b' + _WITHIN_SENTENCE + r'{0,60}?' + _START_VALUE
+    + r'|\b(?:ab|am|zum|from|on|as\s+of)\s+(?:dem\s+|the\s+)?' + _START_VALUE + _WITHIN_SENTENCE
+    + r'{0,50}?\b(?:beginnen|starten|anfangen|verfügbar|verfügung|available|start|join)\b'
+    + r'|\b(?:beginnen|starten|anfangen|start|join)\b\s+(?:ab|am|zum|from|on|as\s+of)?\s*' + _START_VALUE,
+    re.I,
+)
+_SALARY_PERIODS = {'year': ('pro Jahr', 'per year'), 'month': ('pro Monat', 'per month'), 'hour': ('pro Stunde', 'per hour')}
+
+
+def saved_application_preferences(profile: UserProfile | None, language: str | None) -> dict[str, Any]:
+    preferences = (profile.preferences if profile is not None else None) or {}
+    details = preferences.get('application_details')
+    saved = details.get('preferences') if isinstance(details, dict) else None
+    localized = (preferences.get('localized_content') or {}).get(language or '')
+    translated = localized.get('application_preferences') if isinstance(localized, dict) else None
+    return {
+        **(saved if isinstance(saved, dict) else {}),
+        **{key: value for key, value in (translated or {}).items() if value},
+    }
+
+
+def _format_amount(raw: str, german: bool) -> str | None:
+    if not re.fullmatch(r'\d+(?:\.\d{1,2})?', raw):
+        return None
+    whole, _, cents = raw.partition('.')
+    text = f'{int(whole):,}' + (f'.{cents.ljust(2, "0")}' if cents.strip('0') else '')
+    return text.translate(str.maketrans(',.', '.,')) if german else text
+
+
+def _start_date_sentence(preferences: dict[str, Any], german: bool, today: date) -> str | None:
+    notice = _header(preferences.get('notice_period'), 300).rstrip('.')
+    try:
+        available = date.fromisoformat(str(preferences.get('available_from') or ''))
+    except ValueError:
+        available = None
+    if available is not None and available > today:
+        if german:
+            return f'Mein frühestmöglicher Eintrittstermin ist der {available:%d.%m.%Y}.'
+        return f'My earliest possible start date is {available.day} {available:%B %Y}.'
+    if notice:
+        if notice[0].isdigit():
+            return f'Meine Kündigungsfrist beträgt {notice}.' if german else f'My notice period is {notice}.'
+        return f'Meine Kündigungsfrist: {notice}.' if german else f'My notice period: {notice}.'
+    if available is not None:
+        return 'Ich bin ab sofort verfügbar.' if german else 'I am available immediately.'
+    return None
+
+
+def requested_fact_sentences(requirements: PostingApplicationRequirements, preferences: dict[str, Any] | None,
+                             language: str, *, today: date | None = None) -> dict[str, str]:
+    """Phrase the saved profile facts a posting asks for. Facts that are not saved are left out."""
+    saved = preferences or {}
+    german = language == 'de'
+    sentences: dict[str, str] = {}
+    amount = _format_amount(str(saved.get('salary_amount') or ''), german)
+    if requirements.asks_salary and amount:
+        currency = _header(saved.get('salary_currency'), 3)
+        period = _SALARY_PERIODS.get(str(saved.get('salary_period') or ''), ('', ''))[0 if german else 1]
+        figure = ' '.join(filter(None, (amount, currency, period) if german else (currency, amount, period)))
+        sentences['salary'] = (
+            f'Meine Gehaltsvorstellung liegt bei {figure}.' if german else f'My salary expectation is {figure}.'
+        )
+    if requirements.asks_start_date and (start := _start_date_sentence(saved, german, today or utcnow().date())):
+        sentences['start_date'] = start
+    hours = _header(saved.get('weekly_hours'), 5)
+    if requirements.asks_weekly_hours and hours:
+        sentences['weekly_hours'] = (
+            f'Mein gewünschter Stundenumfang beträgt {hours.replace(".", ",")} Stunden pro Woche.' if german
+            else f'My preferred working time is {hours} hours per week.'
+        )
+    return sentences
+
+
+def _unstated_fact_sentences(sentences: dict[str, str], stated_text: str) -> list[str]:
+    stated = {
+        'salary': bool(_STATED_SALARY_RE.search(stated_text)),
+        'start_date': bool(_STATED_START_RE.search(stated_text)),
+    }
+    return [sentence for key, sentence in sentences.items() if not stated.get(key)]
+
+
+def _with_fact_sentences(body: str, sentences: list[str]) -> str:
+    if not sentences:
+        return body
+    paragraphs = re.split(r'\n\s*\n', body.strip())
+    paragraphs.insert(max(1, len(paragraphs) - 1), ' '.join(sentences))
+    return '\n\n'.join(paragraphs)
+
+
+def _letter_field(letter_body: dict | None, key: str) -> str:
+    field = letter_body.get(key) if isinstance(letter_body, dict) else None
+    return str(field.get('text') or '').strip() if isinstance(field, dict) else ''
+
+
+def _letter_prose(letter_body: dict | None) -> str:
+    paragraphs = letter_body.get('paragraphs') if isinstance(letter_body, dict) else None
+    return '\n'.join(str(item.get('text') or '') for item in paragraphs or () if isinstance(item, dict))
+
+
 def compose_application_email_content(*, job_title: str, language: str, letter_body: dict | None,
                                       applicant_name: str,
                                       job_description: str = '',
                                       company_name: str = '',
-                                      raw_metadata: dict[str, Any] | None = None) -> tuple[str, str]:
+                                      raw_metadata: dict[str, Any] | None = None,
+                                      recipient_email: str = '',
+                                      application_preferences: dict[str, Any] | None = None) -> tuple[str, str]:
     from hiring_scraper.app import contact_discovery
 
     title = _header(job_title)
     clean_name = _header(applicant_name, 120)
     german = language == 'de'
-    ref_code = _extract_posting_reference(job_description)
+    requirements = extract_posting_requirements(job_description)
+    ref_code = requirements.reference_code
     body = letter_body if isinstance(letter_body, dict) else {}
-    letter_subject = str((body.get('subject') or {}).get('text') or '').strip() if isinstance(body.get('subject'), dict) else ''
+    letter_subject = _letter_field(body, 'subject')
     generic_subjects = {'bewerbung', 'application', 'anschreiben', 'cover letter'}
     use_letter_subject = bool(
         letter_subject
@@ -2366,13 +2743,14 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
         ),
         200,
     )
-    salutation = str((body.get('salutation') or {}).get('text') or '').strip() if isinstance(body.get('salutation'), dict) else ''
+    salutation = _letter_field(body, 'salutation')
     if not salutation:
         salutation = contact_discovery.discover_salutation(
             job_description,
             company=company_name,
             raw_metadata=raw_metadata,
             language='de' if german else 'en',
+            recipient_email=recipient_email,
         )
     email_text = drop_unrequested_terms(str(body.get('email_body') or ''), job_description)
     prose_title = editorial.clean_job_title_for_prose(title) or title
@@ -2399,9 +2777,106 @@ def compose_application_email_content(*, job_title: str, language: str, letter_b
             'I look forward to telling you more in a conversation.'
         )
     main_body = email_text or fallback_body
+    facts = requested_fact_sentences(requirements, application_preferences, 'de' if german else 'en')
+    main_body = _with_fact_sentences(
+        main_body, _unstated_fact_sentences(facts, f'{main_body}\n{_letter_prose(body)}'),
+    )
     signature = '\n'.join(part for part in (closing, clean_name) if part)
     text_body = f'{greeting}\n\n{main_body}\n\n{signature}\n'
     return subject, text_body
+
+
+SALUTATION_MISMATCH = 'salutation_recipient_mismatch'
+MISSING_SALARY = 'missing_requested_salary'
+MISSING_START_DATE = 'missing_requested_start_date'
+MISSING_REFERENCE = 'missing_posting_reference'
+ATTACHMENTS_TOO_LARGE = 'attachments_too_large'
+EMAIL_CHECK_REASONS = (
+    SALUTATION_MISMATCH, MISSING_SALARY, MISSING_START_DATE, MISSING_REFERENCE, ATTACHMENTS_TOO_LARGE,
+)
+
+
+def check_recipient_salutation_consistency(recipient_email: str, salutation: str, *, job_description: str = '',
+                                           raw_metadata: dict[str, Any] | None = None) -> str | None:
+    """Return a blocking reason when a personal mailbox belongs to someone other than the person greeted."""
+    from hiring_scraper.app import contact_discovery
+
+    matches = contact_discovery.salutation_matches_recipient(
+        recipient_email, salutation, description=job_description, raw_metadata=raw_metadata,
+    )
+    return None if matches else SALUTATION_MISMATCH
+
+
+def check_requested_items(job_description: str, *, subject: str, body: str, letter_body: dict | None,
+                          language: str = '', application_preferences: dict[str, Any] | None = None) -> list[str]:
+    """List what the posting explicitly asks for that neither the email nor the letter states."""
+    requirements = extract_posting_requirements(job_description)
+    outgoing = '\n'.join((_letter_field(letter_body, 'subject'), subject, body, _letter_prose(letter_body)))
+    facts = requested_fact_sentences(requirements, application_preferences, language)
+    missing = []
+    for asked, key, stated, reason in (
+        (requirements.asks_salary, 'salary', _STATED_SALARY_RE, MISSING_SALARY),
+        (requirements.asks_start_date, 'start_date', _STATED_START_RE, MISSING_START_DATE),
+    ):
+        if asked and not stated.search(outgoing) and facts.get(key, '\0') not in outgoing:
+            missing.append(reason)
+    code = requirements.reference_code
+    quoted = code.casefold() in outgoing.casefold() if code else _extract_posting_reference(outgoing) is not None
+    if requirements.asks_reference and not quoted:
+        missing.append(MISSING_REFERENCE)
+    return missing
+
+
+def application_email_issues(profile: UserProfile, job: Job, *, recipient_email: str, language: str,
+                             letter_body: dict | None) -> list[str]:
+    """Return every reason an unattended application email must wait for the applicant, most important first."""
+    description = job.description or ''
+    raw_metadata = job.raw_metadata if isinstance(job.raw_metadata, dict) else None
+    subject, body = job_email_content(
+        profile, job, recipient_email=recipient_email, language=language, letter_body=letter_body,
+    )
+    greetings = {_letter_field(letter_body, 'salutation'), body.split('\n', 1)[0]}
+    issues = [
+        reason for greeting in greetings
+        if (reason := check_recipient_salutation_consistency(
+            recipient_email, greeting, job_description=description, raw_metadata=raw_metadata))
+    ][:1]
+    issues.extend(check_requested_items(
+        description, subject=subject, body=body, letter_body=letter_body, language=language,
+        application_preferences=saved_application_preferences(profile, language),
+    ))
+    if oversized_default_attachments(profile):
+        issues.append(ATTACHMENTS_TOO_LARGE)
+    return issues
+
+
+def job_email_content(profile: UserProfile | None, job: Job, *, recipient_email: str, language: str,
+                      letter_body: dict | None) -> tuple[str, str]:
+    return compose_application_email_content(
+        job_title=job.title,
+        language=language,
+        letter_body=letter_body,
+        applicant_name=_applicant_name(profile),
+        job_description=job.description or '',
+        company_name=job_company_name(job) or '',
+        raw_metadata=job.raw_metadata if isinstance(job.raw_metadata, dict) else None,
+        recipient_email=recipient_email,
+        application_preferences=saved_application_preferences(profile, language),
+    )
+
+
+def _attachment_order(files: dict[str, tuple[str, bytes]]) -> list[str]:
+    return [key for key in ('cv', 'cover_letter') if key in files] + [
+        key for key in files if key not in ('cv', 'cover_letter')
+    ]
+
+
+def _attachment_manifest(message: EmailMessage, files: dict[str, tuple[str, bytes]]) -> dict[str, str]:
+    names = [part.get_filename() or '' for part in message.iter_attachments()]
+    return {
+        'letter' if key == 'cover_letter' else key: name
+        for key, name in zip(_attachment_order(files), names, strict=True)
+    }
 
 
 def build_custom_application_email(*, from_address: str, to_address: str, subject: str,
@@ -2426,10 +2901,7 @@ def build_custom_application_email(*, from_address: str, to_address: str, subjec
     body_text = text_body if text_body.endswith('\n') else f'{text_body}\n'
     msg.set_content(body_text, charset='utf-8')
     used_names: set[str] = set()
-    ordered_keys = [k for k in ('cv', 'cover_letter') if k in files] + [
-        k for k in files if k not in ('cv', 'cover_letter')
-    ]
-    for key in ordered_keys:
+    for key in _attachment_order(files):
         filename, pdf = files[key]
         clean_filename = _header(filename, 180) or f'{key}.pdf'
         base_lower = clean_filename.casefold()
@@ -2449,10 +2921,15 @@ def build_application_email(*, from_address: str, to_address: str, job_title: st
                             letter_body: dict | None, applicant_name: str,
                             files: dict[str, tuple[str, bytes]], message_id: str,
                             sent_at: datetime | None = None,
-                            job_description: str = '') -> EmailMessage:
+                            job_description: str = '',
+                            company_name: str = '',
+                            raw_metadata: dict[str, Any] | None = None,
+                            application_preferences: dict[str, Any] | None = None) -> EmailMessage:
     subject, text_body = compose_application_email_content(
         job_title=job_title, language=language, letter_body=letter_body,
         applicant_name=applicant_name, job_description=job_description,
+        company_name=company_name, raw_metadata=raw_metadata, recipient_email=to_address,
+        application_preferences=application_preferences,
     )
     return build_custom_application_email(
         from_address=from_address, to_address=to_address, subject=subject,
@@ -2464,6 +2941,30 @@ def build_application_email(*, from_address: str, to_address: str, job_title: st
 MAX_EMAIL_EXTRA_ATTACHMENT_BYTES = 18 * 1024 * 1024
 
 
+def _split_by_email_limit(rows: list[ProfileAttachment]) -> tuple[list[ProfileAttachment], list[ProfileAttachment]]:
+    kept: list[ProfileAttachment] = []
+    skipped: list[ProfileAttachment] = []
+    total = 0
+    for row in rows:
+        size = int(row.size_bytes or 0)
+        if total + size > MAX_EMAIL_EXTRA_ATTACHMENT_BYTES:
+            skipped.append(row)
+            continue
+        total += size
+        kept.append(row)
+    return kept, skipped
+
+
+def _default_attachment_rows(profile: UserProfile | None) -> list[ProfileAttachment]:
+    rows = profile.attachments if profile is not None else ()
+    return sorted((row for row in rows if row.include_by_default), key=lambda row: row.id)
+
+
+def oversized_default_attachments(profile: UserProfile | None) -> list[str]:
+    """Name the default documents that do not fit into one application email."""
+    return [row.filename for row in _split_by_email_limit(_default_attachment_rows(profile))[1]]
+
+
 def _default_profile_attachments(session: Session, profile_id: int) -> tuple[dict[str, tuple[str, bytes]], dict[str, str]]:
     from hiring_scraper.app.profiles import ATTACHMENT_CATEGORY_NAMES
     rows = session.scalars(
@@ -2473,12 +2974,8 @@ def _default_profile_attachments(session: Session, profile_id: int) -> tuple[dic
     ).all()
     files: dict[str, tuple[str, bytes]] = {}
     labels: dict[str, str] = {}
-    total = 0
-    for row in rows:
+    for row in _split_by_email_limit(list(rows))[0]:
         blob = bytes(row.data)
-        if total + len(blob) > MAX_EMAIL_EXTRA_ATTACHMENT_BYTES:
-            continue
-        total += len(blob)
         key = f'attachment_{row.id}'
         cat_en, cat_de = ATTACHMENT_CATEGORY_NAMES.get(row.category, ('Additional document', 'Weitere Unterlagen'))
         files[key] = (row.filename, blob)
@@ -2497,7 +2994,7 @@ def _email_snapshot(message: EmailMessage, filenames: dict[str, str]) -> dict[st
 
 
 def _application_message(session: Session, row: AutoApplication, profile: UserProfile, job: Job,
-                         from_address: str, *, sent_at: datetime | None = None) -> EmailMessage:
+                         from_address: str, *, sent_at: datetime | None = None) -> tuple[EmailMessage, dict[str, str]]:
     name = _applicant_name(profile)
     meta = row.documents or {}
     approval = meta.get('approval') if isinstance(meta.get('approval'), dict) else None
@@ -2523,12 +3020,16 @@ def _application_message(session: Session, row: AutoApplication, profile: UserPr
         files[key] = (job_document_filename(kind, language, profile, job), bytes(render.pdf))
     extra_files, _ = _default_profile_attachments(session, row.profile_id)
     files.update(extra_files)
-    return build_application_email(
+    message = build_application_email(
         from_address=from_address, to_address=row.target, job_title=job.title, language=language,
         letter_body=letter_body, applicant_name=name,
         files=files, message_id=row.message_id or make_msgid(domain=from_address.rsplit('@', 1)[-1]),
         sent_at=sent_at, job_description=job.description or '',
+        company_name=job_company_name(job) or '',
+        raw_metadata=job.raw_metadata if isinstance(job.raw_metadata, dict) else None,
+        application_preferences=saved_application_preferences(profile, language),
     )
+    return message, _attachment_manifest(message, files)
 
 
 def classify_smtp_error(error: BaseException) -> tuple[str, int | None]:
@@ -2621,6 +3122,30 @@ def _load_job(session: Session, job_id: int | None) -> Job | None:
     )).first()
 
 
+def _hold_email_for_applicant(session: Session, row: AutoApplication, profile: UserProfile, issues: list[str],
+                              now: datetime) -> None:
+    meta = row.documents if isinstance(row.documents, dict) else {}
+    row.documents = {key: value for key, value in meta.items() if key != 'approval'}
+    row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', issues[0], None, now
+    row.message_id = None
+    _reset_notification(row)
+    summary = '; '.join(auto_apply_reasons.human_reason(issue) or issue for issue in issues)
+    if ATTACHMENTS_TOO_LARGE in issues:
+        summary += f' ({", ".join(oversized_default_attachments(profile))})'
+    append_log(row, 'system', f'Email not sent: {summary}.')
+    ensure_job_in_review(session, row.profile_id, row.job_id, now)
+
+
+def _pinned_email_issues(session: Session, row: AutoApplication, profile: UserProfile, job: Job) -> list[str]:
+    meta = row.documents if isinstance(row.documents, dict) else {}
+    pinned = _document_meta_entry(meta, 'letter')
+    letter = documents.get_version(session, row.profile_id, row.job_id, 'letter', pinned[0]) if pinned else None
+    return application_email_issues(
+        profile, job, recipient_email=row.target, language=meta.get('language') or 'en',
+        letter_body=letter.body if letter is not None else None,
+    )
+
+
 def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApplySettings,
                        now: datetime) -> tuple[str | None, UserProfile | None, Job | None]:
     if row.mode == 'live':
@@ -2675,6 +3200,9 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
             append_log(row, 'system', row.reason)
             ensure_job_in_review(session, row.profile_id, row.job_id, now)
             return 'awaiting_approval', None, None
+        if row.channel == 'email' and (issues := _pinned_email_issues(session, row, profile, job)):
+            _hold_email_for_applicant(session, row, profile, issues, now)
+            return 'needs_manual', None, None
         return None, profile, job
 
     if row.mode == 'live' and getattr(settings, 'require_approval', False):
@@ -2689,6 +3217,9 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
         row.state, row.reason, row.next_attempt_at, row.updated_at = 'preparing', 'documents_changed', None, now
         append_log(row, 'system', 'Documents changed before sending; preparing again.')
         return 'preparing', None, None
+    if row.channel == 'email' and (issues := _pinned_email_issues(session, row, profile, job)):
+        _hold_email_for_applicant(session, row, profile, issues, now)
+        return 'needs_manual', None, None
     return None, profile, job
 
 
@@ -2723,6 +3254,8 @@ def _blocked_before_data(factory, ledger_id: int, claim_token: str) -> str | Non
                     return 'target_changed'
                 if row.channel == 'email' and _email_posting_blocker(job):
                     return 'email_instruction_unsupported'
+                if row.channel == 'email' and (issues := _pinned_email_issues(session, row, profile, job)):
+                    return issues[0]
                 meta = row.documents if isinstance(row.documents, dict) else {}
                 approval = meta.get('approval') if isinstance(meta.get('approval'), dict) else None
                 if approval is not None:
@@ -2826,13 +3359,9 @@ def execute_email_application(ledger_id: int, *, session_factory=None, smtp_conn
         cfg = smtp_config()
         from_address = cfg.from_address if cfg else 'dry-run@radius.invalid'
         try:
-            message = _application_message(session, row, profile, job, from_address, sent_at=now)
+            message, manifest = _application_message(session, row, profile, job, from_address, sent_at=now)
             raw_message = message.as_bytes(policy=email_policy.SMTP)
-            lang = (row.documents or {}).get('language') or 'en'
-            snapshot = _email_snapshot(message, {
-                'cv': job_document_filename('cv', lang, profile, job),
-                'letter': job_document_filename('letter', lang, profile, job),
-            })
+            snapshot = _email_snapshot(message, manifest)
         except Exception as error:
             row.state, row.reason, row.updated_at = 'failed', f'Email construction failed ({type(error).__name__})', now
             append_log(row, 'error', row.reason)
@@ -2945,6 +3474,22 @@ def _save_sent_copy_best_effort(raw_message: bytes, *, sent_at: datetime,
         return None, 'imap:other'
 
 
+def _written_email_issues(session: Session, profile: UserProfile, job: Job, *, to_address: str, subject: str,
+                          body: str) -> list[str]:
+    description = job.description or ''
+    mismatch = check_recipient_salutation_consistency(
+        to_address, body.split('\n', 1)[0], job_description=description,
+        raw_metadata=job.raw_metadata if isinstance(job.raw_metadata, dict) else None,
+    )
+    missing = check_requested_items(description, subject=subject, body=body, letter_body=None)
+    if missing:
+        letter = documents.latest(session, profile.id, job.id, 'letter')
+        missing = check_requested_items(
+            description, subject=subject, body=body, letter_body=letter.body if letter is not None else None,
+        )
+    return [*([mismatch] if mismatch else []), *missing]
+
+
 def send_interactive_application_email(
     *,
     profile_id: int,
@@ -3001,6 +3546,9 @@ def send_interactive_application_email(
                 raise InteractiveEmailError(409, 'This posting states that applications by email are not accepted.')
             if blocker := _email_posting_blocker(job):
                 raise InteractiveEmailError(422, blocker)
+            issues = _written_email_issues(session, profile, job, to_address=clean_to, subject=clean_subject, body=clean_body)
+            if issues:
+                raise InteractiveEmailError(422, ' '.join(auto_apply_reasons.instruction(issue) for issue in issues))
         limit = company_application_limit(session, profile_id, job, now=now)
         if limit is not None:
             raise InteractiveEmailError(409, limit['message'])
@@ -3183,6 +3731,8 @@ def _digest_reason(reason: str | None) -> str:
         return 'Waiting for ChatGPT to be connected in Settings.'
     if reason == 'form_automation_off':
         return 'Website automation is turned off.'
+    if reason in EMAIL_CHECK_REASONS:
+        return auto_apply_reasons.instruction(reason)
     return _header(reason, 300)
 
 
@@ -3770,6 +4320,7 @@ def manual_blocker():
         (AutoApplication.send_attempted.is_(True), 'website'),
         (reason == FORM_READY, 'form'),
         (reason == 'ambiguous_channel', 'channel'),
+        (reason.in_(EMAIL_CHECK_REASONS), 'documents'),
         (reason.startswith('Prepared documents need manual review: Document preparation fell back'), 'draft'),
         (and_(reason.startswith('Prepared documents need manual review:'),
               reason.contains('high-severity')), 'findings'),
@@ -4408,8 +4959,13 @@ def _sanitize_form_audit(raw: Any) -> dict[str, Any] | None:
         })
     final_url = str(raw.get('final_url') or '').strip()[:500] or None
     stopped_without_finish = bool(raw.get('stopped_without_finish'))
+    filled_fields = [
+        {'label': str(entry.get('label') or '')[:200], 'value': str(entry.get('value') or '')[:300]}
+        for entry in (raw.get('filled_fields') or ())[:MAX_AUDIT_FIELDS] if isinstance(entry, dict)
+    ]
     return {
         'uploaded_documents': uploaded,
+        'filled_fields': filled_fields,
         'confirmation': confirmation,
         'final_url': final_url,
         'stopped_without_finish': stopped_without_finish,
@@ -4502,18 +5058,17 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
             form_reason = str(result.get('reason') or 'Website requires your input.')[:1500]
             settings = get_or_create_settings(session)
             job = _load_job(session, row.job_id)
-            fallback_email = None
+            fallback_email = suggested_email = None
             if (job is not None and 'email' in (settings.channels or ()) and smtp_config() is not None
                     and not _email_posting_blocker(job)):
-                browser_texts = [
-                    *( [str(result['fallback_email'])] if result.get('fallback_email') else [] ),
-                    form_reason,
-                    *(str(item) for item in (result.get('page_emails') or ())),
-                    *(str(a.get('text') or '') for a in (audit or {}).get('actions', ()) if a.get('kind') == 'agent'),
+                page_texts = [
+                    *(address for item in (result.get('fallback_email'), *(result.get('page_emails') or ()))
+                      if (address := clean_address(item))),
+                    *(str(item) for item in (result.get('page_email_texts') or ())),
                 ]
-                fallback_email = fallback_application_email(
-                    job, browser_texts=browser_texts, own=own_addresses(session),
-                )
+                own = own_addresses(session)
+                fallback_email = fallback_application_email(job, browser_texts=page_texts, own=own)
+                suggested_email = suggest_application_email(job, browser_texts=page_texts, own=own)
             if fallback_email is not None:
                 original_target = row.target
                 session.execute(delete(AutoApplySendReceipt).where(AutoApplySendReceipt.claim_token == claim))
@@ -4523,11 +5078,10 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
                     'from_target': original_target,
                     'from_form_reason': form_reason[:400],
                 }
-                needs_reapproval = row.mode == 'live' and bool(getattr(settings, 'require_approval', False))
-                if needs_reapproval:
-                    meta.pop('approval', None)
-                elif isinstance(meta.get('approval'), dict):
-                    meta['approval'] = {**meta['approval'], 'channel': 'email', 'target': fallback_email}
+                was_approved = meta.pop('approval', None) is not None
+                needs_reapproval = row.mode == 'live' and (
+                    was_approved or bool(getattr(settings, 'require_approval', False))
+                )
                 row.documents = meta
                 row.channel = 'email'
                 row.target = fallback_email
@@ -4555,6 +5109,9 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
                     fallback_to_email = True
             else:
                 row.state, row.reason = 'needs_manual', form_reason
+                if suggested_email is not None:
+                    row.reason += (f' Possible contact: {suggested_email}. The posting does not name it for '
+                                   'applications, so check it before you email it.')
                 _reset_notification(row)
                 append_log(row, 'system', row.reason)
                 ensure_job_in_review(session, row.profile_id, row.job_id, now)
@@ -4713,6 +5270,11 @@ def approve_auto_application(session: Session, ledger_id: int) -> AutoApplicatio
     if approved_meta is None:
         raise HTTPException(422, 'Prepared CV and cover letter PDFs must be current and verified before approving.')
     latest = {kind: documents.latest(session, profile.id, job.id, kind) for kind in ('cv', 'letter')}
+    if row.channel == 'email' and (issues := application_email_issues(
+        profile, job, recipient_email=row.target, language=approved_meta.get('language') or 'en',
+        letter_body=latest['letter'].body if latest['letter'] is not None else None,
+    )):
+        raise HTTPException(422, ' '.join(auto_apply_reasons.instruction(issue) for issue in issues))
     allow_user_origin = any(doc is not None and doc.origin != 'ai' for doc in latest.values())
     now = utcnow()
     row.documents = {
@@ -4912,6 +5474,8 @@ def _row_blocker_python(row: AutoApplication) -> str | None:
         return 'form'
     if reason == 'ambiguous_channel':
         return 'channel'
+    if reason in EMAIL_CHECK_REASONS:
+        return 'documents'
     if reason.startswith('Prepared documents need manual review: Document preparation fell back'):
         return 'draft'
     if reason.startswith('Prepared documents need manual review:') and 'high-severity' in reason:
@@ -4969,7 +5533,8 @@ def auto_application_json(
         and not has_approval
         and (
             (row.state == 'awaiting_approval' and (pdf_issue_count > 0 or (row.reason or '').startswith('Review before approving:')))
-            or (row.state == 'needs_manual' and resolved_blocker in ('documents', 'findings'))
+            or (row.state == 'needs_manual' and resolved_blocker in ('documents', 'findings')
+                and row.reason not in EMAIL_CHECK_REASONS)
         )
     )
     can_recheck = bool(
@@ -5083,6 +5648,18 @@ def _document_meta_entry(meta: dict[str, Any], kind: str) -> tuple[int, str] | N
     return version, template
 
 
+def _email_attachment_items(row: AutoApplication, profile: UserProfile | None, doc_items: list[dict[str, Any]],
+                            snapshot: dict[str, Any] | None) -> list[dict[str, str]]:
+    if row.channel != 'email':
+        return []
+    if snapshot is not None:
+        attached = snapshot.get('attachments')
+        return [{'key': str(key), 'filename': str(name)} for key, name in attached.items()] if isinstance(attached, dict) else []
+    prepared = [{'key': item['kind'], 'filename': item['filename']} for item in doc_items if item['pdf_available']]
+    kept, _skipped = _split_by_email_limit(_default_attachment_rows(profile))
+    return prepared + [{'key': f'attachment_{item.id}', 'filename': item.filename} for item in kept]
+
+
 def auto_application_detail_json(session: Session, row: AutoApplication, notify_configured: bool = False) -> dict[str, Any]:
     from hiring_scraper.app import auto_apply_inbox
 
@@ -5090,7 +5667,6 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
     base = auto_application_json(row, notify_configured, stale_info=stale_info)
     profile = session.get(UserProfile, row.profile_id)
     job = row.job
-    name = _applicant_name(profile)
     meta = row.documents if isinstance(row.documents, dict) else {}
     language = meta.get('language') if isinstance(meta.get('language'), str) and meta.get('language') else None
     effective_lang = language or 'en'
@@ -5180,12 +5756,8 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
                 'source': 'snapshot',
             }
         elif job is not None and letter_doc is not None:
-            subject, body_text = compose_application_email_content(
-                job_title=job.title,
-                language=effective_lang,
-                letter_body=letter_doc.body,
-                applicant_name=name,
-                job_description=job.description or '',
+            subject, body_text = job_email_content(
+                profile, job, recipient_email=row.target or '', language=effective_lang, letter_body=letter_doc.body,
             )
             email_preview = {
                 'to': row.target,
@@ -5195,12 +5767,8 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
                 'source': 'reconstructed',
             }
         elif job is not None:
-            subject, body_text = compose_application_email_content(
-                job_title=job.title,
-                language=effective_lang,
-                letter_body=None,
-                applicant_name=name,
-                job_description=job.description or '',
+            subject, body_text = job_email_content(
+                profile, job, recipient_email=row.target or '', language=effective_lang, letter_body=None,
             )
             email_preview = {
                 'to': row.target,
@@ -5271,6 +5839,11 @@ def auto_application_detail_json(session: Session, row: AutoApplication, notify_
         'stopped_without_finish': evidence['stopped_without_finish'],
         'approval': approval_info,
         'documents': doc_items,
+        'attachments': _email_attachment_items(row, profile, doc_items, snapshot),
+        'skipped_attachments': (
+            oversized_default_attachments(profile) if row.channel == 'email' and snapshot is None else []
+        ),
+        'application_requirements': asdict(extract_posting_requirements(job.description)) if job is not None else None,
         'replies': [auto_apply_inbox.application_email_json(email) for email in replies],
     }
 

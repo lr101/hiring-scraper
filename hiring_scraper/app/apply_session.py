@@ -296,7 +296,7 @@ _OBSERVE_JS = r"""
       if (role === 'combobox' || el.getAttribute('aria-autocomplete') || el.getAttribute('list')) item.autocomplete = true;
     }
     const customMissing = !el.required && item.required &&
-      (typeof item.checked === 'boolean' ? !item.checked : !item.value);
+      (file ? !item.files.length : typeof item.checked === 'boolean' ? !item.checked : !item.value);
     const nativeMsg = clean(el.validationMessage || '', 120);
     if (nativeMsg && !item.disabled) item.native_error = nativeMsg;
     const message = nativeMsg || (el.getAttribute('aria-invalid') === 'true' ? 'Invalid value.' : '') ||
@@ -621,7 +621,7 @@ class ApplySession:
             raise ToolRefused('Email body is too long (maximum 20,000 characters).')
         raw_attachments = args.get('attachments')
         default_keys = self._default_attachment_keys()
-        if raw_attachments is None or (isinstance(raw_attachments, list) and len(raw_attachments) == 0):
+        if raw_attachments is None or (from_agent and raw_attachments == []):
             selected = list(default_keys)
         elif isinstance(raw_attachments, list):
             selected = []
@@ -755,11 +755,11 @@ class ApplySession:
         texts.extend(self.needs_user)
         if self.summary:
             texts.append(self.summary)
-        candidate = auto_apply._extract_fallback_email_candidates(texts, self.own_emails)
+        candidate = auto_apply.suggest_email_candidate(texts, self.own_emails)
         if candidate is None and self._filled_form_fields == 0:
             description = str((self.context.get('job') or {}).get('description') or '')
             if description and not auto_apply._EMAIL_FORBIDDEN_RE.search(description):
-                candidate = auto_apply._extract_fallback_email_candidates([description], self.own_emails)
+                candidate = auto_apply.suggest_email_candidate([description], self.own_emails)
         if candidate is None:
             return
         self.email_draft = {

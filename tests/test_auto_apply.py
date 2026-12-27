@@ -1057,20 +1057,23 @@ class CompanyCooldownUnitTests(unittest.TestCase):
             self.assertEqual(payload['company_limit'], fake_limit)
 
     def test_fallback_application_email_selection_and_guards(self):
-        contact_job = _job('Fragen zur Stelle? Kontakt: m.wagner@orbit-werke.de')
-        self.assertEqual(auto_apply.fallback_application_email(contact_job), 'm.wagner@orbit-werke.de')
+        posting_url = 'https://karriere.orbit-werke.de/jobs/1'
+        contact_job = _job('Fragen zur Stelle? Kontakt: m.wagner@orbit-werke.de', url=posting_url)
+        self.assertIsNone(auto_apply.fallback_application_email(contact_job))
+        self.assertEqual(auto_apply.suggest_application_email(contact_job), 'm.wagner@orbit-werke.de')
 
-        multi_job = _job('Presse: presse@orbit-werke.de. Karriere: karriere@orbit-werke.de.')
+        multi_job = _job('Presse: presse@orbit-werke.de. Karriere: karriere@orbit-werke.de.', url=posting_url)
         self.assertEqual(auto_apply.fallback_application_email(multi_job), 'karriere@orbit-werke.de')
 
         ambig_job = _job('Kontakt A: alice@orbit-werke.de. Kontakt B: bob@orbit-werke.de.')
         self.assertIsNone(auto_apply.fallback_application_email(ambig_job))
+        self.assertIsNone(auto_apply.suggest_application_email(ambig_job))
 
-        no_desc_email = _job('Bitte nutzen Sie unser Karriereportal.')
+        no_desc_email = _job('Bitte nutzen Sie unser Karriereportal.', url=posting_url)
         self.assertEqual(
             auto_apply.fallback_application_email(
                 no_desc_email,
-                browser_texts=['Form requires account; employer page lists bewerbung@orbit-werke.de'],
+                browser_texts=['bewerbung@orbit-werke.de'],
             ),
             'bewerbung@orbit-werke.de',
         )
@@ -1082,8 +1085,12 @@ class CompanyCooldownUnitTests(unittest.TestCase):
         self.assertIsNone(auto_apply.fallback_application_email(
             own_job, own=frozenset({'ada@fictional-mailbox.invalid'}),
         ))
+        self.assertIsNone(auto_apply.suggest_application_email(
+            own_job, own=frozenset({'ada@fictional-mailbox.invalid'}),
+        ))
         privacy_job = _job('Datenschutz: datenschutz@orbit-werke.de, noreply@orbit-werke.de')
         self.assertIsNone(auto_apply.fallback_application_email(privacy_job))
+        self.assertIsNone(auto_apply.suggest_application_email(privacy_job))
 
 
 class SendWindowUnitTests(unittest.TestCase):

@@ -109,10 +109,68 @@ _SENSITIVE_AUDIT_LABEL = re.compile(
 )
 
 
-def _field_requires_cv_upload(field: dict) -> bool:
-    if (field.get('kind') or field.get('type')) != 'file':
+_SECRET_AUDIT_LABEL = re.compile(
+    r'\b(?:password|passwort|kennwort|passphrase|pin|otp|tan|token|secret|captcha|iban|bic|bank\w*|credit.?card|kreditkarte\w*|'
+    r'ssn|social.?security|sozialversicherung\w*|tax.?(?:id|number)|steuer\w*|passport|ausweis\w*|disabilit\w*|behinder\w*|'
+    r'schwerbehind\w*|religion\w*|konfession|ethnic\w*|race)\b',
+    re.I,
+)
+_COVER_LETTER_FIELD = re.compile(r'anschreiben|cover.?letter|motivationsschreiben', re.I)
+_CV_WORDS = re.compile(r'\b(?:cv|resume|r[ée]sum[ée]|lebenslauf|curriculum)\b', re.I)
+_PAGE_EMAIL_LINES_JS = """() => (document.body?.innerText || '').split('\\n')
+    .map(line => line.replace(/\\s+/g, ' ').trim()).filter(line => line.includes('@')).slice(0, 10)
+    .map(line => line.slice(0, 300))"""
+MAX_AUDIT_VALUE = 300
+
+
+def _field_words(field: dict, *keys: str) -> str:
+    return ' '.join(str(field.get(key) or '') for key in keys)
+
+
+def _is_file_field(field: dict) -> bool:
+    return (field.get('kind') or field.get('type')) == 'file'
+
+
+def _wants_cover_letter(field: dict) -> bool:
+    if not _is_file_field(field):
         return False
-    haystack = ' '.join(str(field.get(k) or '') for k in ('label', 'group', 'name', 'placeholder', 'context'))
+    own = _field_words(field, 'label', 'name', 'placeholder')
+    if _COVER_LETTER_FIELD.search(own):
+        return True
+    surroundings = _field_words(field, 'group', 'context')
+    return bool(_COVER_LETTER_FIELD.search(surroundings)) and not (_CV_WORDS.search(own) or _CV_WORDS.search(surroundings))
+
+
+def _field_name(field: dict) -> str:
+    return next((text for key in ('label', 'group', 'name') if (text := str(field.get(key) or '').strip())), 'unnamed field')[:120]
+
+
+def _empty_required_fields(fields: list[dict]) -> list[str]:
+    """Name required fields without an answer, including read-only ones the browser never validates."""
+    answered_groups = {
+        field.get('name') or field.get('group') for field in fields if field.get('kind') == 'radio' and field.get('checked')
+    } - {None, ''}
+    empty = []
+    for field in fields:
+        if not field.get('required') or field.get('disabled'):
+            continue
+        if _is_file_field(field):
+            continue
+        if 'checked' in field:
+            answered = bool(field['checked']) or (
+                field.get('kind') == 'radio' and (field.get('name') or field.get('group')) in answered_groups
+            )
+        else:
+            answered = bool(str(field.get('value') or '').strip())
+        if not answered:
+            empty.append(_field_name(field))
+    return empty
+
+
+def _field_requires_cv_upload(field: dict) -> bool:
+    if not _is_file_field(field):
+        return False
+    haystack = _field_words(field, 'label', 'group', 'name', 'placeholder', 'context')
     if field.get('required'):
         return not (_OPTIONAL_ATTACHMENT_FIELD.search(haystack) and not _CV_FILE_FIELD.search(haystack))
     return bool(_CV_FILE_FIELD.search(haystack)) and not bool(_OPTIONAL_ATTACHMENT_FIELD.search(haystack))
@@ -148,7 +206,7 @@ class AutonomousApplySession(apply_session.ApplySession):
         self._before_submit_text = ''
         self._passwords: set[str] = set()
         self._uploaded_documents: set[str] = set()
-        self._saw_cv_file_input = False
+        self._saw_file_input = False
 
     def agent_prompt(self, instruction: str) -> str:
         rendered = []
@@ -238,6 +296,33 @@ class AutonomousApplySession(apply_session.ApplySession):
         self._passwords.add(password)
         return password
 
+    def _check_documents_attached(self, fields: list[dict]) -> None:
+        file_fields = [field for field in fields if _is_file_field(field) and not field.get('disabled')]
+        cv_fields = [field for field in file_fields if _field_requires_cv_upload(field)]
+        other_documents = {filename for key, (filename, _data) in self.files.items() if key != 'cv'}
+        cv_attached = 'cv' in self._uploaded_documents or any(
+            name not in other_documents for field in file_fields for name in field.get('files') or ()
+        )
+        if 'cv' in self.files:
+            if not cv_attached:
+                raise apply_session.ToolRefused(
+                    'Upload the CV before submitting the application.' if file_fields or self._saw_file_input
+                    else 'No CV was uploaded. Find the CV upload step, or call finish so the applicant can complete this form.'
+                )
+            if not any(field.get('files') for field in cv_fields) and any(field.get('required') for field in cv_fields):
+                raise apply_session.ToolRefused('A required CV file input is empty; upload the CV before submitting.')
+        if 'cover_letter' not in self.files:
+            return
+        for field in file_fields:
+            if not _wants_cover_letter(field) or field.get('files'):
+                continue
+            accepts_cv = bool(_CV_WORDS.search(_field_words(field, 'label', 'name', 'placeholder')))
+            sent_earlier = 'cover_letter' in self._uploaded_documents or (accepts_cv and cv_attached)
+            if field.get('required') or not sent_earlier:
+                raise apply_session.ToolRefused(
+                    f'The cover letter field "{_field_name(field)}" is empty; upload cover_letter before submitting.'
+                )
+
     async def _tool(self, name: str, args: dict):
         if not self._agent_active:
             raise apply_session.ToolRefused('Automatic browser is no longer active.')
@@ -294,30 +379,15 @@ class AutonomousApplySession(apply_session.ApplySession):
             if not (apply_session._SUBMIT_WORDS.search(info.get('text') or '') or info.get('type') == 'submit'):
                 raise apply_session.ToolRefused('Select the final application submit control.')
             observed = await self._observe(0)
-            cv_inputs = [
-                f for frame in observed['frames'] for f in frame['fields']
-                if _field_requires_cv_upload(f)
-            ]
-            if 'cv' in self.files:
-                if cv_inputs:
-                    attached_now = False
-                    for field in cv_inputs:
-                        try:
-                            count = await self._locator(field['ref']).evaluate('el => (el.files ? el.files.length : 0)')
-                            if count and int(count) > 0:
-                                attached_now = True
-                                break
-                        except PlaywrightError:
-                            continue
-                    if not attached_now and 'cv' not in self._uploaded_documents:
-                        raise apply_session.ToolRefused('Upload the CV before submitting the application.')
-                    if not attached_now and any(f.get('required') for f in cv_inputs):
-                        raise apply_session.ToolRefused('A required CV file input is empty; upload the CV before submitting.')
-                elif self._saw_cv_file_input and 'cv' not in self._uploaded_documents:
-                    raise apply_session.ToolRefused('Upload the CV before submitting the application.')
-            errors = [f for frame in observed['frames'] for f in frame['fields'] if f.get('error')]
-            if errors:
-                raise apply_session.ToolRefused('Required or invalid fields remain. Fix them before submitting.')
+            fields = [f for frame in observed['frames'] for f in frame['fields']]
+            self._check_documents_attached(fields)
+            unanswered = _empty_required_fields(fields)
+            errors = [_field_name(f) for f in fields if f.get('error')]
+            if errors or unanswered:
+                names = ', '.join(dict.fromkeys([*unanswered, *errors]))[:400]
+                raise apply_session.ToolRefused(
+                    f'Required or invalid fields remain. Fix them before submitting: {names}.'
+                )
             self._before_submit_text = self._visible_corpus(observed)
             self.submission_attempted = True
             self._post_allowed_until = time.monotonic() + apply_session.POST_AFTER_CLICK_SECONDS
@@ -337,9 +407,8 @@ class AutonomousApplySession(apply_session.ApplySession):
             )
         if name == 'observe':
             observed = await super()._tool(name, args)
-            if any(_field_requires_cv_upload(f)
-                   for frame in observed.get('frames') or () for f in frame.get('fields') or ()):
-                self._saw_cv_file_input = True
+            if any(_is_file_field(f) for frame in observed.get('frames') or () for f in frame.get('fields') or ()):
+                self._saw_file_input = True
             return observed
         if name == 'account_password':
             ref = str(args.get('ref') or '').strip()
@@ -440,13 +509,23 @@ class AutonomousApplySession(apply_session.ApplySession):
             raise apply_session.ToolRefused('Use submit_application for final application submission.')
         await super()._guarded_click(locator, label)
 
+    def _audit_field(self, entry: dict) -> dict[str, str]:
+        label, value = str(entry.get('label') or ''), str(entry.get('value') or '')
+        if _SECRET_AUDIT_LABEL.search(label) or any(password in value for password in self._passwords):
+            value = '[redacted]'
+        elif len(value) > MAX_AUDIT_VALUE:
+            value = f'{value[:MAX_AUDIT_VALUE - 1]}…'
+        return {'label': label, 'value': value}
+
     def audit_summary(self) -> dict:
         with self._lock:
             raw_entries = list(self._log)[-60:]
+            filled = [dict(entry) for entry in self._filled_fields]
         actions = [cleaned for entry in raw_entries if isinstance(entry, dict)
                    and (cleaned := _sanitize_audit_action(entry)) is not None]
         return {
             'uploaded_documents': sorted(self._uploaded_documents),
+            'filled_fields': [self._audit_field(entry) for entry in filled],
             'confirmation': self.confirmation[:500] if self.confirmation else None,
             'final_url': str(getattr(self, 'page_url', '') or '')[:500] or None,
             'stopped_without_finish': bool(getattr(self, 'stopped_without_finish', False)),
@@ -470,6 +549,7 @@ def run_application(*, authorise, **kwargs) -> dict:
                     'reason': 'Browser application timed out; check status.',
                     'audit': session.audit_summary()}
         page_emails: list[str] = list(getattr(session, '_page_emails', ()) or ())
+        page_email_texts: list[str] = []
         if not session.submitted and not session.submission_attempted and session.state not in {'failed', 'closed'}:
             try:
                 raw = session.call(session.page.evaluate(
@@ -481,6 +561,8 @@ def run_application(*, authorise, **kwargs) -> dict:
                     for item in raw:
                         if isinstance(item, str) and item[:254] not in page_emails:
                             page_emails.append(item[:254])
+                lines = session.call(session.page.evaluate(_PAGE_EMAIL_LINES_JS), timeout=5)
+                page_email_texts = [str(line) for line in lines or ()]
             except (PlaywrightError, apply_session.SessionError, TimeoutError):
                 pass
         fallback_reason = (
@@ -498,6 +580,7 @@ def run_application(*, authorise, **kwargs) -> dict:
             'reason': session.confirmation or '; '.join(session.needs_user) or session.summary or fallback_reason,
             'fallback_email': session.fallback_email if not session.submission_attempted else '',
             'page_emails': page_emails,
+            'page_email_texts': page_email_texts,
             'audit': session.audit_summary(),
         }
     finally:

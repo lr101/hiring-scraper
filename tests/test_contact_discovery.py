@@ -44,6 +44,7 @@ class ContactPersonDiscoveryTests(unittest.TestCase):
             ('Anna Müller\nHR Manager\nanna.mueller@orbit-werke.de', '', 'Guten Tag Anna Müller,'),
             ('Kontakt: Frau Michele Wagner', 'Wagner', 'Liebe Frau Wagner,'),
             ('Ansprechpartnerin: Avery Frost. Fragen an Robin Hale', 'Robin Hale', 'Guten Tag Robin Hale,'),
+            ('Ansprechpartnerin: Robin Hale', 'Kim Hale', 'Liebe Frau Hale,'),
         ]
         for description, proposed, expected in cases:
             with self.subTest(description=description, proposed=proposed):
@@ -73,7 +74,6 @@ class ContactPersonDiscoveryTests(unittest.TestCase):
             ('Contact: Recruiting Team', '', 'en', 'Dear Orbit Werke Hiring Team,'),
             ('Recruiting: Morgan@example.test', 'Morgan', 'en', 'Dear Orbit Werke Hiring Team,'),
             ('Wir suchen Verstärkung für unser Team.', '', 'de', 'Liebes Orbit Werke-Team,'),
-            ('Ansprechpartnerin: Robin Hale', 'Kim Hale', 'de', 'Liebes Orbit Werke-Team,'),
             ('Unsere Geschäftsführerin Frau Klara Brandt gründete die Firma 1998.', '', 'de', 'Liebes Orbit Werke-Team,'),
         ]:
             with self.subTest(description=description, proposed=proposed):
@@ -104,23 +104,27 @@ class FallbackEmailDiscoveryTests(unittest.TestCase):
         self.assertEqual(auto_apply.fallback_application_email(obfuscated), 'karriere@orbit-werke.de')
 
         obfuscated_dot = _job('Kontakt: anna.mueller [at] orbit-werke [dot] de')
-        self.assertEqual(auto_apply.fallback_application_email(obfuscated_dot), 'anna.mueller@orbit-werke.de')
+        self.assertEqual(auto_apply.suggest_application_email(obfuscated_dot), 'anna.mueller@orbit-werke.de')
+        self.assertIsNone(auto_apply.fallback_application_email(obfuscated_dot))
 
         mailto_html = _job('Bei Fragen <a href="mailto:m.wagner@orbit-werke.de?subject=Job">E-Mail schreiben</a>.')
-        self.assertEqual(auto_apply.fallback_application_email(mailto_html), 'm.wagner@orbit-werke.de')
+        self.assertEqual(auto_apply.suggest_application_email(mailto_html), 'm.wagner@orbit-werke.de')
+        self.assertIsNone(auto_apply.fallback_application_email(mailto_html))
 
         with_footer = _job(
             'Ihre Ansprechpartnerin: Anna Müller (anna.mueller@orbit-werke.de).\n'
             'Impressum: info@orbit-werke.de'
         )
-        self.assertEqual(auto_apply.fallback_application_email(with_footer), 'anna.mueller@orbit-werke.de')
+        self.assertEqual(auto_apply.suggest_application_email(with_footer), 'anna.mueller@orbit-werke.de')
+        self.assertIsNone(auto_apply.fallback_application_email(with_footer))
 
         # Truly ambiguous two equal personal contacts must still return None.
         ambig = _job('Kontakt A: alice@orbit-werke.de. Kontakt B: bob@orbit-werke.de.')
-        self.assertIsNone(auto_apply.fallback_application_email(ambig))
+        self.assertIsNone(auto_apply.suggest_application_email(ambig))
 
         # Forbidden postings must still return None.
         forbidden = _job('Keine Bewerbungen per E-Mail. Kontakt: anna.mueller@orbit-werke.de')
+        self.assertIsNone(auto_apply.suggest_application_email(forbidden))
         self.assertIsNone(auto_apply.fallback_application_email(forbidden))
 
 
@@ -159,7 +163,7 @@ class PostingFetchContactCardTests(unittest.TestCase):
         self.assertEqual(contact.name, 'Anna Müller')
         self.assertEqual(contact.gender, 'female')
         self.assertEqual(
-            auto_apply._extract_fallback_email_candidates([contact_text], frozenset()),
+            auto_apply.suggest_email_candidate([contact_text], frozenset()),
             'anna.mueller@orbit-werke.de',
         )
 
@@ -197,12 +201,16 @@ class EmailAttachmentEnforcementTests(unittest.TestCase):
             'letter_body': None,
         }
 
-    def test_empty_or_omitted_attachments_always_attach_cv_letter_and_default_documents(self):
+    def test_omitted_attachments_use_defaults_and_an_empty_selection_attaches_nothing(self):
         inv = self._sample_inventory()
-        for requested in (None, []):
-            keys, selected_files = apply_sessions._resolve_email_attachments(inv, requested)
-            self.assertEqual(keys, ['cv', 'cover_letter', 'attachment_1'])
-            self.assertEqual(list(selected_files.keys()), ['cv', 'cover_letter', 'attachment_1'])
+        keys, selected_files = apply_sessions._resolve_email_attachments(inv, None)
+        self.assertEqual(keys, ['cv', 'cover_letter', 'attachment_1'])
+        self.assertEqual(list(selected_files.keys()), ['cv', 'cover_letter', 'attachment_1'])
+
+        self.assertEqual(apply_sessions._resolve_email_attachments(inv, []), ([], {}))
+        self.assertEqual(
+            apply_sessions._resolve_email_attachments(self._sample_inventory(pending=['cover_letter']), []), ([], {}),
+        )
 
         # Explicit selection can include optional profile attachment too.
         keys_opt, _ = apply_sessions._resolve_email_attachments(inv, ['cv', 'cover_letter', 'attachment_1', 'attachment_2'])
@@ -217,11 +225,11 @@ class EmailAttachmentEnforcementTests(unittest.TestCase):
 
         inv_missing_letter = self._sample_inventory(pending=['cover_letter'])
         with self.assertRaises(HTTPException) as ctx2:
-            apply_sessions._resolve_email_attachments(inv_missing_letter, [])
+            apply_sessions._resolve_email_attachments(inv_missing_letter, ['cover_letter'])
         self.assertEqual(ctx2.exception.status_code, 422)
         self.assertIn('Cover letter PDF is not ready yet', str(ctx2.exception.detail))
 
-    def test_apply_session_empty_attachments_and_agent_calls_always_include_all_default_documents(self):
+    def test_agent_calls_include_default_documents_and_the_applicant_can_deselect_them(self):
         pdf = b'%PDF-1.4\n%%EOF\n'
         sent_payloads: list[list[str]] = []
 
@@ -271,7 +279,6 @@ class EmailAttachmentEnforcementTests(unittest.TestCase):
                 'attachments': ['cv'],
             }))
 
-        # User calling send_prepared_email with attachments=[] still attaches all defaults and returns filenames.
         outcome = session.send_prepared_email(
             to='karriere@orbit-werke.de',
             subject='Bewerbung',
@@ -280,9 +287,17 @@ class EmailAttachmentEnforcementTests(unittest.TestCase):
             sent_by='user',
             strict=False,
         )
-        self.assertEqual(sent_payloads, [['cv', 'cover_letter', 'attachment_1']])
-        self.assertEqual(outcome['attachments'], ['cv', 'cover_letter', 'attachment_1'])
-        self.assertEqual(outcome['attachment_filenames'], ['Lebenslauf.pdf', 'Anschreiben.pdf', 'Arbeitszeugnis.pdf'])
+        self.assertEqual(sent_payloads, [[]])
+        self.assertEqual(outcome['attachments'], [])
+        self.assertEqual(outcome['attachment_filenames'], [])
+
+        session.email_send = None
+        defaults = session.send_prepared_email(
+            to='karriere@orbit-werke.de', subject='Bewerbung', body='Anbei meine Unterlagen.',
+            sent_by='user', strict=False,
+        )
+        self.assertEqual(defaults['attachments'], ['cv', 'cover_letter', 'attachment_1'])
+        self.assertEqual(defaults['attachment_filenames'], ['Lebenslauf.pdf', 'Anschreiben.pdf', 'Arbeitszeugnis.pdf'])
 
     def test_discover_apply_contact_fetches_live_posting_after_releasing_db_transaction(self):
         profile = UserProfile(id=1, name='Ada', preferences={})

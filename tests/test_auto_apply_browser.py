@@ -163,3 +163,72 @@ class AutonomousBrowserTests(unittest.TestCase):
         self.tool('submit_application', ref=submit_ref)
         self.assertEqual(SUBMISSIONS, ['/submit'])
         self.assertIn('cv', self.session.audit_summary()['uploaded_documents'])
+
+    def _documents(self):
+        self.session.files = {'cv': ('CV - Ada.pdf', b'%PDF-1.4 cv'), 'cover_letter': ('Letter - Ada.pdf', b'%PDF-1.4 letter')}
+
+    def _submit_ref(self, page):
+        return next(button['ref'] for button in page['buttons'] if button['text'] == 'Submit application')
+
+    def test_submit_refused_when_the_form_never_offered_a_cv_upload(self):
+        self._documents()
+        page = self.content('''<form method=post action=/submit>
+            <input name=first value=Ada><button type=submit>Submit application</button></form>''')
+        with self.assertRaisesRegex(apply_session.ToolRefused, 'No CV was uploaded'):
+            self.tool('submit_application', ref=self._submit_ref(page))
+        self.assertEqual(SUBMISSIONS, [])
+
+    def test_cv_uploaded_on_an_earlier_step_allows_submit(self):
+        self._documents()
+        first = self.content('<label>Datei <input type=file name=upload1></label>')
+        self.tool('upload_file', ref=first['fields'][0]['ref'], document='cv')
+        last = self.content('''<form method=post action=/submit>
+            <input name=first value=Ada><button type=submit>Submit application</button></form>''')
+        self.tool('submit_application', ref=self._submit_ref(last))
+        self.assertEqual(SUBMISSIONS, ['/submit'])
+
+    def test_empty_cover_letter_upload_refuses_submit_until_filled(self):
+        self._documents()
+        page = self.content('''<form method=post action=/submit>
+            <p><label>Lebenslauf <input type=file name=file_a></label></p>
+            <p><label>Anschreiben <input type=file name=file_b></label></p>
+            <button type=submit>Submit application</button></form>''')
+        refs = {field['name']: field['ref'] for field in page['fields']}
+        self.tool('upload_file', ref=refs['file_a'], document='cv')
+        with self.assertRaisesRegex(apply_session.ToolRefused, 'cover letter field "Anschreiben"'):
+            self.tool('submit_application', ref=self._submit_ref(page))
+        self.assertEqual(SUBMISSIONS, [])
+        self.tool('upload_file', ref=refs['file_b'], document='cover_letter')
+        self.tool('submit_application', ref=self._submit_ref(page))
+        self.assertEqual(SUBMISSIONS, ['/submit'])
+
+    def test_empty_read_only_required_date_refuses_submit(self):
+        form = '''<form method=post action=/submit><label>Eintrittsdatum <input name=start required readonly value="{}"></label>
+            <button type=submit>Submit application</button></form>'''
+        page = self.content(form.format(''))
+        with self.assertRaisesRegex(apply_session.ToolRefused, 'Eintrittsdatum'):
+            self.tool('submit_application', ref=self._submit_ref(page))
+        self.assertEqual(SUBMISSIONS, [])
+        page = self.content(form.format('01.03.2027'))
+        self.tool('submit_application', ref=self._submit_ref(page))
+        self.assertEqual(SUBMISSIONS, ['/submit'])
+
+    def test_filled_custom_required_upload_is_not_reported_as_missing(self):
+        self._documents()
+        page = self.content('<label>Lebenslauf <input type=file name=cv aria-required=true></label>')
+        self.assertIn('error', page['fields'][0])
+        self.tool('upload_file', ref=page['fields'][0]['ref'], document='cv')
+        self.assertNotIn('error', self.tool('observe')['frames'][0]['fields'][0])
+
+    def test_audit_lists_filled_answers(self):
+        page = self.content('<label>Gehaltsvorstellung <input name=salary></label>')
+        self.tool('fill', ref=page['fields'][0]['ref'], value='52000')
+        self.assertEqual(self.session.audit_summary()['filled_fields'], [{'label': 'Gehaltsvorstellung', 'value': '52000'}])
+
+    def test_page_lines_with_addresses_are_quoted_as_evidence(self):
+        from hiring_scraper.app import auto_apply_browser
+        self.content('<p>Bitte   senden Sie Ihre Bewerbung an jobs@orbit-werke.de</p><p>Impressum</p>')
+        self.assertEqual(
+            self.session.call(self.session.page.evaluate(auto_apply_browser._PAGE_EMAIL_LINES_JS)),
+            ['Bitte senden Sie Ihre Bewerbung an jobs@orbit-werke.de'],
+        )
