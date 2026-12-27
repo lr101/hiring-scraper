@@ -217,7 +217,7 @@ class RoleSourceAndSeniorityTests(unittest.TestCase):
             found = title_level({'title': title})
             self.assertEqual(found[1] if found else None, expected, title)
 
-    def test_seniority_penalty_is_mild_for_senior_and_grows_for_leadership(self):
+    def test_seniority_penalty_is_meaningful_for_senior_and_grows_for_leadership(self):
         def amount(title):
             penalty = seniority_penalty({'title': title}, self.PROFILE)
             return penalty['amount'] if penalty else 0.0
@@ -226,7 +226,7 @@ class RoleSourceAndSeniorityTests(unittest.TestCase):
         senior, lead, director, vp = (amount(title) for title in (
             'Senior Product Manager', 'Lead Product Manager', 'Director of Product', 'VP Product'))
         self.assertTrue(0 < senior < lead < director < vp)
-        self.assertLessEqual(senior, 3.0)
+        self.assertTrue(6.0 <= senior <= 8.0)
         self.assertGreater(amount('Werkstudent Produktmanagement'), 0.0)
         self.assertIsNone(seniority_penalty({'title': 'Director of Product'}, {**self.PROFILE, 'seniority_levels': []}))
         self.assertIsNone(seniority_penalty({'title': 'Senior Product Manager'},

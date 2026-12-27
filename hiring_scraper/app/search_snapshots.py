@@ -22,6 +22,7 @@ from hiring_scraper.app.job_location_scope import (
     location_text_patterns,
     state_text_patterns,
 )
+from hiring_scraper.app.analysis_gate import JourneyFeedback, load_journey_feedback
 from hiring_scraper.app.application_deduplication import index_vacancy_identities
 from hiring_scraper.app.company_queries import company_jobs_clause
 from hiring_scraper.app.database import dialect_insert, SessionLocal
@@ -344,7 +345,7 @@ def canonical_state(state: str | None) -> str | None:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
-def profile_match(job, profile, scope, semantic_documents=None):
+def profile_match(job, profile, scope, semantic_documents=None, feedback: JourneyFeedback | None = None):
     from sqlalchemy.orm import object_session
     from hiring_scraper.app.job_search import profile_match_index_stale
     from hiring_scraper.app.match_documents import load_match_documents
@@ -370,7 +371,8 @@ def profile_match(job, profile, scope, semantic_documents=None):
             if stored is not None:
                 return stored
         semantic_documents = load_match_documents(session, [job], [profile])
-        return compute_match(job, profile, semantic_documents, scope=scope)
+        pair_feedback = load_journey_feedback(session, [job.id], [profile.id]).for_pair(profile.id, job.id)
+        return compute_match(job, profile, semantic_documents, scope=scope, feedback=pair_feedback)
 
     stored = None
     if hasattr(semantic_documents, 'match_snapshots'):
@@ -396,7 +398,8 @@ def profile_match(job, profile, scope, semantic_documents=None):
             )
     if stored is not None:
         return stored
-    return compute_match(job, profile, semantic_documents, scope=scope)
+    return compute_match(job, profile, semantic_documents, scope=scope,
+                         feedback=feedback.for_pair(profile.id, job.id) if feedback is not None else None)
 
 
 def _apply_profile_match_scope(match, scope):
@@ -577,8 +580,10 @@ def _jobs_page(jobs, sort, offset, limit, latitude, longitude, radius_km,
                         fallback_jobs.append(job)
             if fallback_jobs:
                 semantic_documents = load_match_documents(profile_session, fallback_jobs, [profile])
+                feedback = load_journey_feedback(profile_session, [job.id for job in fallback_jobs], [profile.id])
                 for job in fallback_jobs:
-                    matches[job.id] = compute_match(job, profile, semantic_documents, scope=scopes[job.id])
+                    matches[job.id] = compute_match(job, profile, semantic_documents, scope=scopes[job.id],
+                                                    feedback=feedback.for_pair(profile.id, job.id))
         elif indexed_matches is not None:
             profile_is_stale = profile_match_index_stale(profile)
             dirty_ids = set(dirty_job_ids or ())
@@ -617,8 +622,10 @@ def _jobs_page(jobs, sort, offset, limit, latitude, longitude, radius_km,
                     matches[job.id] = compute_match(job, profile, semantic_documents, scope=scopes[job.id])
         else:
             semantic_documents = load_match_documents(profile_session, matching, [profile])
+            feedback = load_journey_feedback(profile_session, [job.id for job in matching], [profile.id])
             for job in matching:
-                matches[job.id] = compute_match(job, profile, semantic_documents, scope=scopes[job.id])
+                matches[job.id] = compute_match(job, profile, semantic_documents, scope=scopes[job.id],
+                                                feedback=feedback.for_pair(profile.id, job.id))
         for job in matching:
             match = matches[job.id]
             if not match['eligible']:

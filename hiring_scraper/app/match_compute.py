@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import and_, select, tuple_
 from sqlalchemy.orm import object_session
 
+from hiring_scraper.app.analysis_gate import NO_FEEDBACK, PairFeedback, load_journey_feedback
 from hiring_scraper.app.enrichment import current_enrichment, job_input
 from hiring_scraper.app.models import (
     Job,
@@ -209,6 +210,7 @@ def match_input_hash(
     score_version: str,
     source: dict | None = None,
     job_rev: str | None = None,
+    feedback: PairFeedback = NO_FEEDBACK,
 ) -> str:
     resolved_job_rev = job_revision(job, source=source) if job_rev is None else job_rev
     feed_company = getattr(getattr(job, 'feed', None), 'company', None)
@@ -250,6 +252,7 @@ def match_input_hash(
         'min_match_score': min_score,
         'include_unknown': include_unknown,
         'score_version': score_version,
+        'journey_feedback': [feedback.fingerprint, feedback.points] if feedback.points else None,
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)
     return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
@@ -264,11 +267,16 @@ def compute_match(
     source: dict | None = None,
     enrichment: dict | None = None,
     matcher=None,
+    feedback: PairFeedback | None = None,
 ) -> dict:
     resolved_source = job_input(job) if source is None else source
     resolved_enrichment = current_enrichment(job) if enrichment is None else enrichment
     if documents is None:
-        documents = load_match_documents(_session_for(job, profile), [job], [profile])
+        session = _session_for(job, profile)
+        documents = load_match_documents(session, [job], [profile])
+        if feedback is None:
+            feedback = load_journey_feedback(session, [job.id], [profile.id]).for_pair(profile.id, job.id)
+    adjustment = {'feedback_adjustment': feedback.points} if feedback is not None and feedback.points else {}
     match_fn = match_job_v3 if matcher is None else matcher
     analysis, evidence = pair_inputs(documents, job.id, profile.id)
     local = match_fn(
@@ -277,6 +285,7 @@ def compute_match(
         resolved_enrichment,
         analysis=analysis,
         evidence=evidence,
+        **adjustment,
     )
     return apply_profile_match_scope(local, scope)
 
@@ -446,6 +455,15 @@ def _project_custom_skill_evidence(raw: Any, *, max_items: int = 12, text_chars:
     return items, trimmed
 
 
+def _project_must_coverage(raw: dict[str, Any], text_chars: int) -> dict[str, Any]:
+    return {
+        **{key: int(raw.get(key) or 0) for key in ('direct', 'partial', 'unsupported', 'unchecked', 'total')},
+        'summary': _trim_text(raw.get('summary'), 80),
+        'top_gap': _trim_text(raw.get('top_gap'), text_chars),
+        'substantial_gaps': bool(raw.get('substantial_gaps')),
+    }
+
+
 def _project_local_context(
     raw: Any,
     *,
@@ -555,6 +573,8 @@ def _build_explanation_pass(
         explanation['job_context'] = {
             key: _trim_text(job_context.get(key), 120) for key in ('occupation', 'industry')
         }
+    if isinstance(result.get('must_coverage'), dict):
+        explanation['must_coverage'] = _project_must_coverage(result['must_coverage'], nested_chars)
     if len(raw_label) > gate_chars:
         truncated = True
     for field in _STRING_LIST_FIELDS:

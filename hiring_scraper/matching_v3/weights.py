@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-VERSION = 'v3-evidence-7'
+VERSION = 'v3-evidence-8'
 
 COMPONENT_WEIGHTS: dict[str, float] = {
     'duties': 0.32,
@@ -25,7 +25,7 @@ ROLE_SOURCE_FACTORS: dict[str, float] = {
     'past_excluded': 0.4,
 }
 
-SENIORITY_STEP_UP: tuple[float, ...] = (0.0, 0.0, 2.0, 4.0, 5.0, 5.0)
+SENIORITY_STEP_UP: tuple[float, ...] = (0.0, 0.0, 7.0, 4.0, 5.0, 5.0)
 SENIORITY_STEP_DOWN = 3.0
 
 SOFT_PENALTIES: dict[str, float] = {
@@ -35,6 +35,12 @@ SOFT_PENALTIES: dict[str, float] = {
     'language_visa_flag_max': 5.0,
     'total_soft_penalty_cap': 20.0,
 }
+
+MUST_GAP_MIN_REQUIREMENTS = 3
+MUST_GAP_MIN_COVERAGE = 0.5
+MUST_GAP_BASE_PENALTY = 2.0
+MUST_GAP_MAX_PENALTY = 50.0
+MUST_GAP_SCORE_CEILINGS: tuple[float, float] = (45.0, 60.0)
 
 CALIBRATION_KNOTS: tuple[tuple[float, float], ...] = (
     (-8.0, 0.0),

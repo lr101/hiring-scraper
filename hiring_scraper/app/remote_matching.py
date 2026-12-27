@@ -10,7 +10,7 @@ from fastapi import HTTPException
 
 from hiring_scraper.app import codex_runtime
 from hiring_scraper.job_analysis import clean_text, prompt_messages
-from hiring_scraper.matching_v3.evidence import _job_context, scored_items
+from hiring_scraper.matching_v3.evidence import _job_context, is_work_unit, scored_items
 
 LOG = logging.getLogger(__name__)
 MODEL = 'gpt-6-luna'
@@ -34,7 +34,6 @@ _MODE_LABELS = {
     'antigravity': 'Google Antigravity',
 }
 CALL_TIMEOUT_SECONDS = 240
-WORK_UNIT_SOURCES = ('cv.', 'experience', 'summary')
 
 
 class LunaContextLimit(ValueError):
@@ -164,6 +163,7 @@ def evidence_prompt(analysis: dict, title: str, source: dict) -> str:
     units, roles = source['units'], source['roles']
     context = _job_context(analysis, clean_text(title))
     field = '; '.join(part for part in (analysis.get('occupation'), analysis.get('industry')) if part)
+    work_lines = ', '.join(str(index) for index, unit in enumerate(units) if is_work_unit(unit))
     return (f'You check a candidate CV against one job. Job: {context}.\n\n'
             'ITEMS (duties the candidate will perform, and requirements the candidate must meet):\n'
             + '\n'.join(f'{item["ref"]} [{item["type"]}] {item["text"]}' for item in scored_items(analysis))
@@ -173,7 +173,8 @@ def evidence_prompt(analysis: dict, title: str, source: dict) -> str:
             'this requirement in a comparable field, and give support = probability (0-1) that it really does. '
             'Use 0-0.1 when no line shows it; do not reward keyword overlap without the actual skill. '
             f'role: the candidate role most like the job title "{title}" and the probability it is the same kind of role. '
-            f'domain: the work CV line (job, experience or summary) that best shows professional background in '
+            f'domain: the work CV line (only lines {work_lines or "none"}; education is not work) that best shows '
+            'professional background in '
             f'"{field or "this field"}" and its probability. Return JSON only.')
 
 
@@ -206,7 +207,7 @@ def evidence_from_reply(reply: dict, analysis: dict, title: str, source: dict, *
         result['role'] = {'support': clamp(role_reply.get('support', 0)) if valid else 0.0,
                           'role': roles[index] if valid else roles[0]}
     field = '; '.join(part for part in (analysis.get('occupation'), analysis.get('industry')) if part)
-    work_units = [index for index, unit in enumerate(units) if _is_work_unit(unit)]
+    work_units = [index for index, unit in enumerate(units) if is_work_unit(unit)]
     if field and work_units:
         domain_reply = reply.get('domain') if isinstance(reply.get('domain'), dict) else {}
         line = domain_reply.get('line')
@@ -216,10 +217,6 @@ def evidence_from_reply(reply: dict, analysis: dict, title: str, source: dict, *
                             'quote': unit['text'][:240] if valid else '',
                             'source': unit['source'] if valid else '', 'field': field}
     return result
-
-
-def _is_work_unit(unit: dict) -> bool:
-    return str(unit.get('source') or '').startswith(WORK_UNIT_SOURCES)
 
 
 def compute_evidence(analysis: dict, title: str, source: dict) -> dict:

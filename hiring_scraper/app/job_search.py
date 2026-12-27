@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from datetime import datetime
 from tempfile import SpooledTemporaryFile
 from typing import Callable
@@ -11,6 +12,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import dialect_insert, SessionLocal
+from hiring_scraper.app.analysis_gate import load_feedback_centroids, load_journey_feedback
 from hiring_scraper.app.board_scope import geographic_scope, unknown_location_scope
 from hiring_scraper.app.application_deduplication import (
     consolidate_application_duplicates, index_vacancy_identities, reserve_vacancy_identity_writer,
@@ -43,6 +45,9 @@ _PENDING_MATCH_MAX_BYTES = 1_048_576
 _MATCH_JOB_BATCH_SIZE = 500
 _MATCH_PROFILE_BATCH_SIZE = 100
 _MATCH_WORK_PAGE_SIZE = 100
+FEEDBACK_CHECK_SECONDS = 60.0
+_FEEDBACK_SWEEP_PREFIX = 'feedback:'
+_FEEDBACK_CLOCK = {'next_check': 0.0}
 
 
 _JOB_MATCH_FIELDS = {
@@ -133,7 +138,7 @@ def refresh_profile_match_indexes_once() -> bool:
         if pending:
             return _apply_pending_presentation_refresh(session, pending[0])
         if not stale:
-            return False
+            return _refresh_feedback_matches(session, profiles, progress)
         profile = min(stale, key=lambda p: (p.id in progress,
             progress[p.id].advanced_at.isoformat() if p.id in progress else '', p.id))
         version = _profile_index_version(profile)
@@ -167,10 +172,52 @@ def refresh_profile_match_indexes_once() -> bool:
             if locked.presentation_refresh_pending:
                 reevaluate_profile_new_applications(session, locked)
             session.execute(delete(ProfileMatchProgress).where(ProfileMatchProgress.profile_id == profile.id))
+            _FEEDBACK_CLOCK['next_check'] = 0.0
         else:
             session.merge(state)
         session.commit()
         return True
+
+
+def _next_feedback_sweep(session: Session, profiles, progress, centroids) -> ProfileMatchProgress | None:
+    states = {profile_id: row for profile_id, row in progress.items()
+              if row.version.startswith(_FEEDBACK_SWEEP_PREFIX)}
+    for profile in profiles:
+        state = states.get(profile.id)
+        if state is not None and state.cursor < state.high_water:
+            return state
+    for profile in profiles:
+        state = states.get(profile.id)
+        fingerprint = centroids[profile.id].fingerprint if profile.id in centroids else None
+        version = f"{_FEEDBACK_SWEEP_PREFIX}{fingerprint or 'none'}"
+        if (state is None and fingerprint is None) or (state is not None and state.version == version):
+            continue
+        high_water = int(session.scalar(select(func.max(ProfileJobMatch.job_id)).where(
+            ProfileJobMatch.profile_id == profile.id)) or 0)
+        return ProfileMatchProgress(profile_id=profile.id, version=version, cursor=0, high_water=high_water)
+    return None
+
+
+def _refresh_feedback_matches(session: Session, profiles, progress) -> bool:
+    if time.monotonic() < _FEEDBACK_CLOCK['next_check']:
+        return False
+    centroids = load_feedback_centroids(session, [profile.id for profile in profiles]) if profiles else {}
+    state = _next_feedback_sweep(session, profiles, progress, centroids)
+    if state is None:
+        _FEEDBACK_CLOCK['next_check'] = time.monotonic() + FEEDBACK_CHECK_SECONDS
+        return False
+    ids = session.scalars(
+        select(ProfileJobMatch.job_id).join(Job, Job.id == ProfileJobMatch.job_id).where(
+            ProfileJobMatch.profile_id == state.profile_id, Job.is_active.is_(True),
+            ProfileJobMatch.job_id > state.cursor, ProfileJobMatch.job_id <= state.high_water,
+        ).order_by(ProfileJobMatch.job_id).limit(_MATCH_WORK_PAGE_SIZE)).all()
+    _refresh_application_matches_for_jobs(session, ids, profile_ids=[state.profile_id], verify_sources=True,
+                                          centroids=centroids)
+    state.cursor = ids[-1] if len(ids) == _MATCH_WORK_PAGE_SIZE else state.high_water
+    state.advanced_at = utcnow()
+    session.merge(state)
+    session.commit()
+    return True
 
 
 def _apply_pending_presentation_refresh(session: Session, profile: UserProfile) -> bool:
@@ -412,6 +459,7 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
     active_job_ids = session.scalars(
         select(Job.id).where(Job.is_active.is_(True)).order_by(Job.id)
     ).all()
+    centroids = load_feedback_centroids(session, list(expected_versions))
     pending_matches: list[dict] = []
     pending_states: list[dict] = []
     now = utcnow()
@@ -426,6 +474,8 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
                 )
             ).unique().all()
             match_documents = load_match_documents(session, jobs, stale_profiles)
+            feedback = load_journey_feedback(session, [job.id for job in jobs], expected_versions,
+                                             centroids=centroids)
             score_version = current_score_version()
             matcher = None if match_job is _DEFAULT_MATCH_JOB else match_job
             for job in jobs:
@@ -433,9 +483,10 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
                 enrichment = current_enrichment(job)
                 job_rev = job_revision(job, source=source)
                 for profile in stale_profiles:
+                    pair_feedback = feedback.for_pair(profile.id, job.id)
                     result = compute_match(
                         job, profile, match_documents,
-                        source=source, enrichment=enrichment, matcher=matcher,
+                        source=source, enrichment=enrichment, matcher=matcher, feedback=pair_feedback,
                     )
                     if not result.get("eligible"):
                         continue
@@ -443,7 +494,7 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
                         job, profile, match_documents,
                         profile_index_version=expected_versions[profile.id],
                         score_version=score_version,
-                        source=source, job_rev=job_rev,
+                        source=source, job_rev=job_rev, feedback=pair_feedback,
                     )
                     pending_matches.append(
                         match_row_payload(
@@ -535,6 +586,7 @@ def _refresh_application_matches_for_jobs(
     profile_ids: list[int] | None = None,
     verify_sources: bool = False,
     exclusive_profiles: bool = False,
+    centroids: dict | None = None,
 ) -> None:
     ids = sorted({int(job_id) for job_id in job_ids if job_id is not None})
     if not ids:
@@ -554,6 +606,8 @@ def _refresh_application_matches_for_jobs(
     profile_versions = {profile.id: _profile_index_version(profile) for profile in profiles}
     profile_sources = {profile.id: profile.source_version for profile in profiles}
     source_snapshot = _batch_source_snapshot(session, ids, list(profile_versions)) if verify_sources else None
+    if centroids is None:
+        centroids = load_feedback_centroids(session, list(profile_versions))
     search_generation = int(session.scalar(select(func.max(JobSearchState.id))) or 0)
     now = utcnow()
     explanation = ProfileJobMatch.explanation
@@ -574,6 +628,8 @@ def _refresh_application_matches_for_jobs(
                 ).execution_options(populate_existing=True)
             ).unique().all()
             match_documents = load_match_documents(session, jobs, profiles)
+            feedback = load_journey_feedback(session, [job.id for job in jobs], profile_versions,
+                                             centroids=centroids)
             score_version = current_score_version()
             matcher = None if match_job is _DEFAULT_MATCH_JOB else match_job
             hidden = _filtered_without_user_state(session, job_batch)
@@ -615,11 +671,12 @@ def _refresh_application_matches_for_jobs(
                 for job, source, enrichment in matching_jobs:
                     job_rev = job_revisions[job.id]
                     for profile in profile_batch:
+                        pair_feedback = feedback.for_pair(profile.id, job.id)
                         pair_hash = match_input_hash(
                             job, profile, match_documents,
                             profile_index_version=profile_versions[profile.id],
                             score_version=score_version,
-                            source=source, job_rev=job_rev,
+                            source=source, job_rev=job_rev, feedback=pair_feedback,
                         )
                         pair_key = (profile.id, job.id)
                         stored = existing_matches.get(pair_key)
@@ -628,7 +685,7 @@ def _refresh_application_matches_for_jobs(
                         if decision == "defer":
                             result = compute_match(
                                 job, profile, match_documents,
-                                source=source, enrichment=enrichment, matcher=matcher,
+                                source=source, enrichment=enrichment, matcher=matcher, feedback=pair_feedback,
                             )
                             if not result.get("eligible"):
                                 if pair_key in existing_matches:
