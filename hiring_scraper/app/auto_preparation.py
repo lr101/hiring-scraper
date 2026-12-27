@@ -22,16 +22,54 @@ LOG = logging.getLogger(__name__)
 RETRY_SECONDS = 3600
 
 
+_EXPLICIT_DOC_NOUNS = (
+    r'(?:apply|application(?:\s+documents?)?|cv|resum[eé]|cover\s+letter|'
+    r'bewerbung(?:en|sunterlagen)?|lebenslauf|anschreiben|'
+    r'(?:ihre[nr]?|deine[nr]?)\s+unterlagen|'
+    r'bewerben\s+sie\s+sich|bewirb\s+dich)'
+)
 _EXPLICIT_DE_RE = re.compile(
-    r'(?:apply|application|cv|resume|cover letter)[^.\n]{0,90}\bin (?:german|deutsch)\b'
-    r'|bewerbung[^.\n]{0,90}auf deutsch',
+    rf'\b{_EXPLICIT_DOC_NOUNS}\b[^.\n;!?]{{0,90}}\b(?:in\s+(?:german|deutsch)|auf\s+deutsch|in\s+deutscher\s+sprache)\b'
+    r'|\b(?:auf\s+deutsch|in\s+deutscher\s+sprache)\s+(?:zu\s+)?(?:bewerben|einreichen|einzureichen|senden|zusenden|schicken|bereitzustellen|bereitstellen)\b'
+    r'|\bdeutschsprachige[nr]?\s+(?:bewerbung(?:en|sunterlagen)?|lebenslauf|anschreiben|cv)\b',
     re.I,
 )
 _EXPLICIT_EN_RE = re.compile(
-    r'(?:apply|application|cv|resume|cover letter)[^.\n]{0,90}\bin english\b'
-    r'|bewerbung[^.\n]{0,90}auf englisch',
+    rf'\b{_EXPLICIT_DOC_NOUNS}\b[^.\n;!?]{{0,90}}\b(?:in\s+english|auf\s+englisch|in\s+englischer\s+sprache)\b'
+    r'|\b(?:auf\s+englisch|in\s+englischer\s+sprache)\s+(?:zu\s+)?(?:bewerben|einreichen|einzureichen|senden|zusenden|schicken|bereitzustellen|bereitstellen)\b'
+    r'|\benglischsprachige[nr]?\s+(?:bewerbung(?:en|sunterlagen)?|lebenslauf|anschreiben|cv)\b',
     re.I,
 )
+_EXPLICIT_EITHER_LANG_RE = re.compile(
+    r'\b(?:deutsch\w*|german)\s*(?:oder|or|/)\s*(?:auf\s+|in\s+)?(?:englisch\w*|english)\b'
+    r'|\b(?:englisch\w*|english)\s*(?:oder|or|/)\s*(?:auf\s+|in\s+)?(?:deutsch\w*|german)\b',
+    re.I,
+)
+_PROSE_SCORE_LIMIT = 4000
+_LEAD_PROSE_LIMIT = 1500
+_HTML_BLOCK_TAG_RE = re.compile(r'<(?:br|/?(?:p|div|li|h[1-6]|tr|section|article|header|footer|nav|dd|dt))\b[^>]*>', re.I)
+_HTML_ANY_TAG_RE = re.compile(r'<[^>]+>')
+_NAV_CHROME_LINE_RE = re.compile(
+    r'^(?:'
+    r'skip\s+to\s+(?:main\s+)?content|home|jobs?|careers?|apply(?:\s+now)?|save(?:\s+job)?|'
+    r'share(?:\s+this\s+job)?|print|back(?:\s+to\s+\w+)?|menu|search|log\s*in|sign\s*in|'
+    r'accept\s+(?:all\s+)?cookies?|cookie\s+(?:settings?|policy|preferences?)|privacy\s+policy|'
+    r'terms\s+(?:of\s+use|&\s+conditions)|follow\s+us|all\s+jobs|related\s+jobs|similar\s+jobs|'
+    r'more\s+jobs|job\s+id\s*:.*|req(?:uisition)?\s+id\s*:.*|location\s*:.*|date\s+posted\s*:.*|'
+    r'employment\s+type\s*:.*|work\s+type\s*:.*|department\s*:.*|category\s*:.*'
+    r')$',
+    re.I,
+)
+_FOOTER_STOP_LINE_RE = re.compile(
+    r'^(?:#{1,6}\s+)?(?:'
+    r'similar\s+(?:jobs|roles|positions)|related\s+(?:jobs|roles|positions)|more\s+(?:jobs|openings)|'
+    r'cookie\s+(?:settings?|policy|notice)|privacy\s+(?:policy|notice)|terms\s+of\s+use|'
+    r'follow\s+us(?:\s+on)?|share\s+this\s+(?:job|vacancy|position)|'
+    r'ähnliche\s+stellen|weitere\s+(?:stellen|jobs)|datenschutz|impressum'
+    r')\b',
+    re.I,
+)
+_BARE_URL_LINE_RE = re.compile(r'^https?://\S+$', re.I)
 _DE_WORDS_RE = re.compile(
     r'(?<!\w)(?:wir|suchen|einen|eine|einem|einer|für|und|sie|ihre|ihren|ihrer|aufgaben|kenntnisse|bewerbung|'
     r'unser|unsere|unserem|unserer|vollzeit|teilzeit|berufserfahrung|deutschland|unbefristet|befristet|'
@@ -54,13 +92,22 @@ _FOREIGN_WORDS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.I,
     )),
     ('sv', re.compile(
-        r'(?<!\w)(?:och|att|för|med|på|är|som|har|till|vill|vara|utveckla|tjänst|söker|vår|våra|'
-        r'arbete|erfarenhet|ansökan|tjänster)(?!\w)',
+        r'(?<!\w)(?:och|att|för|med|på|är|som|har|till|vill|vara|utveckla|tjänst|tjänster|tjänsten|'
+        r'söker|vår|våra|vårt|arbete|arbeta|arbetar|erfarenhet|ansökan|ansök|dina|ditt|hos|från|inom|'
+        r'genom|eller|inte|även|samt|ska|skulle|kan|kommer|blir|får|gör|göra|kunna|olika|nya|goda|'
+        r'flera|tillsammans|kollegor|kunder|företag|verksamhet|avdelning|ansvar|uppgifter|'
+        r'arbetsuppgifter|kunskaper|kompetens|utbildning|svenska|sverige|möjlighet|möjligheter|bidra|'
+        r'skapa|driva|samarbete|samarbeta|välkommen|anställning|heltid|deltid|tillsvidare|finns|också|'
+        r'utan|mellan|efter|mycket|både|krav|meriterande)(?!\w)',
         re.I,
     )),
     ('nl', re.compile(
-        r'(?<!\w)(?:wij|voor|met|een|van|het|zijn|onze|jouw|functie|werk|ervaring|solliciteer|'
-        r'vacature|zoeken|binnen)(?!\w)',
+        r'(?<!\w)(?:wij|voor|met|een|van|het|zijn|onze|jouw|jij|functie|werk|werken|ervaring|'
+        r'solliciteer|solliciteren|sollicitatie|vacature|zoeken|binnen|bij|aan|naar|ook|maar|niet|uit|'
+        r'hebben|hebt|kunnen|kunt|samen|klanten|collega|organisatie|bedrijf|werkzaamheden|'
+        r'verantwoordelijk|ontwikkelen|nieuwe|goede|deze|daarnaast|bieden|vragen|salaris|'
+        r'arbeidsvoorwaarden|nederland|nederlands|kennis|samenwerken|ondersteunen|verbeteren|afdeling|'
+        r'mogelijkheden|toekomst|waar|hoe|geen|omdat|waarbij|waarin|waarmee)(?!\w)',
         re.I,
     )),
     ('es', re.compile(
@@ -86,6 +133,77 @@ _DE_TITLE_WORDS_RE = re.compile(
 )
 
 
+def _has_exclusive_explicit_language(text: str, pattern: re.Pattern[str]) -> bool:
+    for match in pattern.finditer(text):
+        tail_end = min(len(text), match.end() + 40)
+        tail_chunk = re.split(r'[.\n;!?]', text[match.end():tail_end], maxsplit=1)[0]
+        head_start = max(0, match.start() - 25)
+        head_chunk = re.split(r'[.\n;!?]', text[head_start:match.start()])[-1]
+        clause = f'{head_chunk}{match.group(0)}{tail_chunk}'
+        if not _EXPLICIT_EITHER_LANG_RE.search(clause):
+            return True
+    return False
+
+
+def _meaningful_posting_prose(text: str, *, limit: int = _PROSE_SCORE_LIMIT) -> str:
+    raw = text or ''
+    if '<' in raw and '>' in raw:
+        raw = _HTML_BLOCK_TAG_RE.sub('\n', raw)
+        raw = _HTML_ANY_TAG_RE.sub(' ', raw)
+    prose_lines: list[str] = []
+    prose_chars = 0
+    for raw_line in raw.splitlines():
+        line = ' '.join(raw_line.split()).strip()
+        if not line:
+            continue
+        if prose_chars >= 400 and _FOOTER_STOP_LINE_RE.match(line):
+            break
+        if _NAV_CHROME_LINE_RE.match(line) or _BARE_URL_LINE_RE.match(line):
+            continue
+        if len(line.split()) < 4:
+            continue
+        prose_lines.append(line)
+        prose_chars += len(line) + 1
+        if prose_chars >= limit:
+            break
+    if prose_chars >= 200:
+        return '\n'.join(prose_lines)[:limit]
+    return raw.strip()[:limit]
+
+
+def _score_language_window(
+    sample: str,
+    *,
+    title: str = '',
+    url: str = '',
+    include_hints: bool = True,
+) -> tuple[int, int, str, int]:
+    de_score = len(_DE_WORDS_RE.findall(sample))
+    en_score = len(_EN_WORDS_RE.findall(sample))
+    foreign_scores = [(code, len(pattern.findall(sample))) for code, pattern in _FOREIGN_WORDS]
+    best_foreign_code, best_foreign = max(foreign_scores, key=lambda pair: pair[1])
+
+    if include_hints:
+        title_str = title or ''
+        if _DE_TITLE_MARKER_RE.search(title_str):
+            de_score += 2
+        if _EN_TITLE_MARKER_RE.search(title_str):
+            en_score += 1
+        de_score += len(_DE_TITLE_WORDS_RE.findall(title_str))
+
+        url_str = url or ''
+        if url_str and best_foreign < 3:
+            match = _URL_LANG_QUERY_RE.search(url_str) or _URL_LANG_PATH_RE.search(url_str)
+            if match:
+                hint = match.group(1).lower()
+                if hint == 'de':
+                    de_score += 2
+                elif hint == 'en':
+                    en_score += 2
+
+    return de_score, en_score, best_foreign_code, best_foreign
+
+
 def _score_posting_language(
     text: str,
     *,
@@ -93,45 +211,46 @@ def _score_posting_language(
     url: str = '',
 ) -> tuple[str | None, str | None]:
     combined = f'{title}\n{text}'.strip() if title and text else (text or title or '')
-    if _EXPLICIT_DE_RE.search(combined):
+    if _has_exclusive_explicit_language(combined, _EXPLICIT_DE_RE):
         return 'de', None
-    if _EXPLICIT_EN_RE.search(combined):
+    if _has_exclusive_explicit_language(combined, _EXPLICIT_EN_RE):
         return 'en', None
 
-    de_score = len(_DE_WORDS_RE.findall(combined))
-    en_score = len(_EN_WORDS_RE.findall(combined))
+    prose = _meaningful_posting_prose(text or '', limit=_PROSE_SCORE_LIMIT)
+    scored_text = f'{title}\n{prose}'.strip() if title and prose else (prose or title or '')
+    de_score, en_score, best_foreign_code, best_foreign = _score_language_window(
+        scored_text, title=title, url=url, include_hints=True,
+    )
 
-    title_str = title or ''
-    if _DE_TITLE_MARKER_RE.search(title_str):
-        de_score += 2
-    if _EN_TITLE_MARKER_RE.search(title_str):
-        en_score += 1
-    de_score += len(_DE_TITLE_WORDS_RE.findall(title_str))
-
-    url_str = url or ''
-    if url_str:
-        match = _URL_LANG_QUERY_RE.search(url_str) or _URL_LANG_PATH_RE.search(url_str)
-        if match:
-            hint = match.group(1).lower()
-            if hint == 'de':
-                de_score += 2
-            elif hint == 'en':
-                en_score += 2
-
-    foreign_scores = [(code, len(pattern.findall(combined))) for code, pattern in _FOREIGN_WORDS]
-    best_foreign_code, best_foreign = max(foreign_scores, key=lambda pair: pair[1])
     best_supported = max(de_score, en_score)
-    if best_foreign >= 3 and best_foreign > best_supported and best_foreign >= 1.5 * max(best_supported, 1):
+    if best_foreign >= 3 and best_foreign > best_supported:
         return 'other', best_foreign_code
 
-    if de_score >= 2 and de_score >= 2 * en_score:
+    if best_foreign >= 6 and len(prose) > _LEAD_PROSE_LIMIT:
+        lead_text = f'{title}\n{prose[:_LEAD_PROSE_LIMIT]}'.strip() if title else prose[:_LEAD_PROSE_LIMIT]
+        lead_de, lead_en, lead_foreign_code, lead_foreign = _score_language_window(
+            lead_text, include_hints=False,
+        )
+        if lead_foreign >= 3 and lead_foreign > max(lead_de, lead_en):
+            return 'other', lead_foreign_code
+
+    if de_score >= 2 and de_score >= 2 * max(en_score, best_foreign):
         return 'de', None
-    if en_score >= 2 and en_score >= 2 * de_score:
+    if en_score >= 2 and en_score >= 2 * max(de_score, best_foreign):
         return 'en', None
-    if de_score > en_score and en_score == 0 and de_score >= 1:
-        return 'de', None
-    if en_score > de_score and de_score == 0 and en_score >= 1:
-        return 'en', None
+    if best_foreign == 0:
+        if de_score > en_score and en_score == 0 and de_score >= 1:
+            return 'de', None
+        if en_score > de_score and de_score == 0 and en_score >= 1:
+            return 'en', None
+
+    if best_foreign >= 3 and len(prose) > _LEAD_PROSE_LIMIT:
+        lead_text = f'{title}\n{prose[:_LEAD_PROSE_LIMIT]}'.strip() if title else prose[:_LEAD_PROSE_LIMIT]
+        lead_de, lead_en, lead_foreign_code, lead_foreign = _score_language_window(
+            lead_text, include_hints=False,
+        )
+        if lead_foreign >= 3 and lead_foreign > max(lead_de, lead_en):
+            return 'other', lead_foreign_code
     return None, None
 
 

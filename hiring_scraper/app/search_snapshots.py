@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+from html import unescape
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlsplit
@@ -270,14 +272,130 @@ def _job_date_rank(value: Any) -> float:
         return float("-inf")
 
 
+_EXPLICIT_EMPLOYER_SCAN_CHARS = 8000
+_EXPLICIT_EMPLOYER_HTML_DT_RE = re.compile(
+    r'<dt\b[^>]*>\s*(Arbeitgeber(?:in)?|Employer|Hiring\s+(?:Employer|Company|Organization|Organisation))\s*:?\s*</dt>\s*<dd\b[^>]*>(.*?)</dd>',
+    re.I | re.S,
+)
+_EXPLICIT_EMPLOYER_HTML_BLOCK_RE = re.compile(
+    r'<(?:br|/?(?:p|div|li|tr|h[1-6]|section|article|dd|dt))\b[^>]*>',
+    re.I,
+)
+_EXPLICIT_EMPLOYER_HTML_TAG_RE = re.compile(r'<[^>]+>')
+_EXPLICIT_EMPLOYER_INLINE_RE = re.compile(
+    r'^(?:[-*•·]|#{1,6})?\s*(?:\*\*|__)?'
+    r'(?:Arbeitgeber(?:in)?|Employer|Hiring\s+(?:Employer|Company|Organization|Organisation))'
+    r'(?:\*\*|__)?\s*:\s*(?:\*\*|__)?(?P<value>.+?)\s*$',
+    re.I,
+)
+_EXPLICIT_EMPLOYER_LABEL_ONLY_RE = re.compile(
+    r'^(?:[-*•·]|#{1,6})?\s*(?:\*\*|__)?'
+    r'(?:Arbeitgeber(?:in)?|Employer|Hiring\s+(?:Employer|Company|Organization|Organisation))'
+    r'(?:\*\*|__)?\s*:\s*$',
+    re.I,
+)
+_EXPLICIT_EMPLOYER_TRAILER_RE = re.compile(
+    r'\s*(?:[|•·]|\s+[-–—]\s+(?:Standort|Arbeitsort|Ort|Einsatzort|Location|Vollzeit|Teilzeit|Befristet|Unbefristet|Beginn|Start|Full[- ]?time|Part[- ]?time)\b).*$',
+    re.I,
+)
+_EXPLICIT_EMPLOYER_PLACEHOLDERS = frozenset({
+    'vertraulich', 'confidential', 'anonym', 'anonymous', 'unbekannt', 'unknown',
+    'direktvermittlung', 'unser kunde', 'our client', 'kunde', 'client',
+    'auftraggeber', 'mandant', 'n/a', 'k.a.', 'k. a.', 'keine angabe',
+    'nicht angegeben', 'on request', 'auf anfrage', 'equal opportunity employer',
+    'vollzeit', 'teilzeit', 'festanstellung', 'befristet', 'unbefristet',
+    'full-time', 'part-time', 'permanent', 'remote', 'hybrid',
+})
+_EXPLICIT_EMPLOYER_PROSE_WORD_RE = re.compile(
+    r'\b(?:wir|ich|du|uns|unser(?:e|er|em|en)?|ihr(?:e|er|em|en)?|dein(?:e|er|em|en)?|'
+    r'sind|ist|haben|hat|bieten|bietet|suchen|sucht|freuen|entwickeln|entwickelt|'
+    r'arbeiten|arbeitet|werden|wird|können|kann|'
+    r'we|you|our|your|they|are|is|have|has|offer|offers|looking|seeking|'
+    r'provide|provides|will|can|based\s+in)\b',
+)
+_EXPLICIT_EMPLOYER_PROSE_START_RE = re.compile(
+    r'^(?:ein|eine|einem|einer|eines|als|bei|für|mit|seit|über|nach|auf|im|am|zum|zur|'
+    r'was|wer|wie|wo|wenn|weil|ob|a|an|as|at|in|for|with|from|this|that|these|here|there)\b'
+    r'|^(?:Wir|Sie|Du|Ich|Ein|Eine|Einem|Einer|Als|Bei|Für|Mit|Seit|Über|Nach|Auf|Was|Wer|Wie|Wo|Wenn|Weil|'
+    r'We|You|Our|Your|They|An|As|At|In|For|With|From|This|That|These|Here|There)\s+[a-zäöüß]',
+)
+_EXPLICIT_EMPLOYER_SENTENCE_BREAK_RE = re.compile(
+    r'(?<!\b[A-Za-zÄÖÜäöüß])(?<!\bCo)(?<!\bSt)(?<!\bDr)(?<!\bProf)(?<!\bInc)(?<!\bLtd)\.\s+[A-ZÄÖÜa-zäöüß]',
+)
+
+
+def _clean_explicit_employer_candidate(raw: str) -> str | None:
+    text = unescape(raw)
+    text = _EXPLICIT_EMPLOYER_TRAILER_RE.sub('', text)
+    text = re.sub(r'[*_`]+', '', text)
+    text = ' '.join(text.split()).strip(' \t\r\n"\'„“‚‘:;,-–—')
+    if text.endswith('.') and not re.search(r'\b(?:Co|Inc|Ltd|Corp|e\.V|e\.G|K\.d\.ö\.R)\.$', text, re.I):
+        text = text.rstrip('.').strip()
+    if not (2 <= len(text) <= 100):
+        return None
+    if any(token in text.casefold() for token in ('http://', 'https://', 'www.', '@', '!', '?', ':')):
+        return None
+    if text.count(',') >= 2 or _EXPLICIT_EMPLOYER_SENTENCE_BREAK_RE.search(text):
+        return None
+    words = text.split()
+    if not (1 <= len(words) <= 10):
+        return None
+    if not any(ch.isalpha() for ch in text) or not any(ch.isupper() for ch in text):
+        return None
+    folded = text.casefold()
+    if folded in _EXPLICIT_EMPLOYER_PLACEHOLDERS:
+        return None
+    if _EXPLICIT_EMPLOYER_PROSE_WORD_RE.search(text) or _EXPLICIT_EMPLOYER_PROSE_START_RE.search(text):
+        return None
+    return text
+
+
+def extract_explicit_employer_name(description: str | None) -> str | None:
+    """Extract an explicit `Arbeitgeber:` / `Employer:` organization name from posting text."""
+    if not isinstance(description, str) or not description:
+        return None
+    head = description[:_EXPLICIT_EMPLOYER_SCAN_CHARS]
+    lower = head.casefold()
+    if 'arbeitgeber' not in lower and 'employer' not in lower and 'hiring ' not in lower:
+        return None
+
+    normalized = head
+    if '<' in normalized and '>' in normalized:
+        normalized = _EXPLICIT_EMPLOYER_HTML_DT_RE.sub(
+            lambda m: f'\n{m.group(1)}: {_EXPLICIT_EMPLOYER_HTML_TAG_RE.sub(" ", m.group(2))}\n',
+            normalized,
+        )
+        normalized = _EXPLICIT_EMPLOYER_HTML_BLOCK_RE.sub('\n', normalized)
+        normalized = _EXPLICIT_EMPLOYER_HTML_TAG_RE.sub(' ', normalized)
+
+    lines = [line.strip() for line in normalized.splitlines() if line.strip()]
+    for idx, line in enumerate(lines):
+        segments = [seg.strip() for seg in re.split(r'\s*[|•·]\s*', line) if seg.strip()]
+        for seg in segments:
+            match = _EXPLICIT_EMPLOYER_INLINE_RE.match(seg)
+            if match:
+                candidate = _clean_explicit_employer_candidate(match.group('value'))
+                if candidate:
+                    return candidate
+        if _EXPLICIT_EMPLOYER_LABEL_ONLY_RE.match(line) and idx + 1 < len(lines):
+            candidate = _clean_explicit_employer_candidate(lines[idx + 1])
+            if candidate:
+                return candidate
+    return None
+
+
 def job_employer_name(job: Job) -> str:
-    if job.employer_company is not None:
+    if getattr(job, 'employer_company', None) is not None:
         return job.employer_company.name
-    metadata = job.raw_metadata if isinstance(job.raw_metadata, dict) else {}
+    explicit = extract_explicit_employer_name(getattr(job, 'description', None))
+    if explicit:
+        return explicit
+    metadata = job.raw_metadata if isinstance(getattr(job, 'raw_metadata', None), dict) else {}
     organization = metadata.get("hiring_organization")
     if isinstance(organization, dict) and isinstance(organization.get("name"), str) and organization["name"].strip():
         return organization["name"].strip()
-    return job.feed.company.name if job.feed is not None and job.feed.company is not None else ''
+    feed = getattr(job, 'feed', None)
+    return feed.company.name if feed is not None and feed.company is not None else ''
 
 
 def job_json(job: Job, *, include_description: bool = False) -> dict[str, Any]:
@@ -307,8 +425,8 @@ def job_json(job: Job, *, include_description: bool = False) -> dict[str, Any]:
             "employer_company_id": job.employer_company_id,
             "company_name": resolved_employer_name,
             "company_name_is_employer": bool(job.employer_company is not None or
-                                                (employer_name and employer_name.strip() and
-                                                 employer_name.strip().casefold() != source_company_name.casefold())),
+                                                (resolved_employer_name and
+                                                 resolved_employer_name.casefold() != source_company_name.casefold())),
             "company_domain": company.domain or (employer_host if job.employer_company is None else None) or source_company.domain,
             "company_website": company.website_url or (employer_url if job.employer_company is None else None) or source_company.website_url,
             "company_source_url": company.source_url or source_company.source_url,

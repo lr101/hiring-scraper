@@ -344,6 +344,11 @@ def _restore_fetched_posting(inputs: Any, saved: Any) -> dict[str, Any] | None:
     current_desc = str(inputs.job.get('description') or '')
     if len(saved_desc.strip()) > len(current_desc.strip()):
         inputs.job['description'] = saved_desc
+        saved_company = str(saved.get('company_name') or '').strip()
+        if saved_company and saved_company.casefold() != str(inputs.job.get('company_name') or '').strip().casefold():
+            inputs.job['company_name'] = saved_company
+            inputs.job.pop('company_profile', None)
+            inputs.job.pop('company_website', None)
         if saved.get('clear_targets'):
             inputs.targets = None
         info = saved.get('info')
@@ -383,6 +388,18 @@ def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple
 
     company = job_employer_name(job)
     company_profile, company_website = employer_metadata(job)
+    source_company = job.feed.company if job.feed is not None else None
+    if (
+        job.employer_company is None
+        and source_company is not None
+        and company
+        and company.casefold() != (source_company.name or '').strip().casefold()
+    ):
+        raw_meta = job.raw_metadata if isinstance(job.raw_metadata, dict) else {}
+        org = raw_meta.get('hiring_organization') if isinstance(raw_meta.get('hiring_organization'), dict) else {}
+        org_name = str(org.get('name') or '').strip()
+        if not org_name or org_name.casefold() != company.casefold():
+            company_profile, company_website = '', ''
     job_payload = {
         'title': job.title,
         'company_name': company,
@@ -605,8 +622,18 @@ def run_prepare(profile_id, request, progress):
                         inputs.job['description'] = f'{current_description}\n\n{contact_line}'.strip()
                     posting_fetch_info['contact_discovered'] = True
         if inputs.job['description'] != previous_description:
+            from hiring_scraper.app.search_snapshots import extract_explicit_employer_name
+            from hiring_scraper.documents import editorial
+
+            stated_employer = extract_explicit_employer_name(str(inputs.job.get('description') or ''))
+            current_company = str(inputs.job.get('company_name') or '').strip()
+            if stated_employer and editorial.employer_key(stated_employer, '') != editorial.employer_key(current_company, ''):
+                inputs.job['company_name'] = stated_employer
+                inputs.job.pop('company_profile', None)
+                inputs.job.pop('company_website', None)
             progress.checkpoint(fetch_checkpoint_key, {
                 'description': inputs.job['description'],
+                'company_name': inputs.job.get('company_name') or '',
                 'clear_targets': had_targets and inputs.targets is None,
                 'info': posting_fetch_info,
             })

@@ -6,7 +6,8 @@ Core approach
 - Before writing, identify the core work behind THIS hire in JOB (`description`, `company_profile`,
   `company_research` when present) and TARGETS, then choose the strongest verified link and stories
   from EVIDENCE and EXAMPLE SLOTS. Keep every employer fact strictly grounded in JOB; never invent
-  details or generic flattery.
+  details, personal preferences (such as "what I enjoy most"), unsupported causal connectors
+  (`weil`, `dafür`), or generic flattery not stated in EVIDENCE.
 - Follow a clear, warm 3-part narrative arc:
   1. **Warm human opening + link to the employer (`motivation`)**: open with one true, job-linked
      detail that leads naturally to a concrete use case or task at THIS employer. Keep it brief and
@@ -71,7 +72,8 @@ Output structure
     used and `job` when linking to the target role).
   - Always name the employer, institution, or study context explicitly inside the paragraph. Tell
     ONE vivid story per slot: the starting challenge, what the applicant concretely did (preserving
-    `ich`/`wir` agency and collaborators), and the verified outcome. At most ONE example paragraph may end with a forward-looking sentence,
+    `ich`/`wir` agency and collaborators), and any verified outcome — an action-only example is
+    fine when EVIDENCE states no metric or outcome (never invent one). At most ONE example paragraph may end with a forward-looking sentence,
     and at most one example paragraph may repeat the target company name. Label standalone
     coursework accurately as academic when stated.
 
@@ -100,7 +102,8 @@ Output structure
 - `contact_name`: exact named vacancy contact from JOB without titles or honorifics; empty string
   if unnamed.
 
-- `email_body` (`paragraphs` + `sources`, two short paragraphs):
+- `email_body` (`paragraphs` + `sources`, two short paragraphs; set to `null` when `EMAIL ALLOWED`
+  is `false`):
   - Write a brief note about the attached CV and cover letter (the application adds greeting,
     sign-off, and full name; omit introductions, names, phone numbers, email addresses, and links).
     Do not explain why the role appeals, and include NO previous jobs or CV bullets in `email_body`.

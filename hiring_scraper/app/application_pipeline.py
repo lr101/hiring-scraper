@@ -44,7 +44,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.47'
+PIPELINE_VERSION = 'application-documents-v2.48'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 MAX_CUSTOM_INSTRUCTIONS = 5000
@@ -180,6 +180,41 @@ _ONGOING_COURSE_FACT_RE = re.compile(
     r'currently\s+attending\s+a\s+[abc][12]\s+course|ongoing\s+[abc][12]\s+course)\b',
     re.I,
 )
+_EMAIL_APPLICATION_FORBIDDEN_RE = re.compile(
+    r'(?:'
+    r'\bkeine\s+e-?mail-?bewerbung(?:en)?\b'
+    r'|\bkeine\s+(?:bewerbung(?:en|sunterlagen)?|unterlagen)\b[^.;!?\n]{0,40}\b(?:per|via|über|ueber)\s+e-?mail\b'
+    r'|\b(?:bewerbung(?:en|sunterlagen)?|unterlagen)\b[^.;!?\n]{0,40}\b(?:per|via|über|ueber)\s+e-?mail\b'
+    r'[^.;!?\n]{0,90}\b(?:nicht\s+(?:\w+\s+){0,2}(?:ber(?:ü|ue)cksichtig(?:t|en)|angenommen|annehmen|'
+    r'akzeptiert|akzeptieren|bearbeitet|bearbeiten|zugelassen|zulassen|m(?:ö|oe)glich|erw(?:ü|ue)nscht|'
+    r'gepr(?:ü|ue)ft|pr(?:ü|ue)fen)'
+    r'|ausgeschlossen|unzul(?:ä|ae)ssig|abgelehnt)\b'
+    r'|\be-?mail-?bewerbung(?:en)?\b[^.;!?\n]{0,90}\b(?:'
+    r'nicht\s+(?:\w+\s+){0,2}(?:ber(?:ü|ue)cksichtig(?:t|en)|angenommen|annehmen|akzeptiert|akzeptieren|'
+    r'bearbeitet|bearbeiten|zugelassen|zulassen|m(?:ö|oe)glich|erw(?:ü|ue)nscht)'
+    r'|ausgeschlossen|unzul(?:ä|ae)ssig|abgelehnt)\b'
+    r'|\b(?:bitte\s+)?(?:sehen|verzichten)\s+sie\b[^.;!?\n]{0,45}\b(?:'
+    r'bewerbung(?:en|sunterlagen)?\s+(?:per|via|über|ueber)\s+e-?mail|e-?mail-?bewerbung(?:en)?)\b'
+    r'|\b(?:senden|schicken|richten)\s+sie\b[^.;!?\n]{0,60}\b(?:keine|nicht)\b[^.;!?\n]{0,60}\b(?:per|via|über|ueber)\s+e-?mail\b'
+    r'|\b(?:do\s+not|don\'?t|never|please\s+do\s+not)\s+(?:send|e-?mail|submit|apply)\b'
+    r'[^.;!?\n]{0,70}\b(?:by|via)\s+e-?mail\b'
+    r'|\bwe\s+(?:do\s+not|don\'?t|cannot|can\'?t)\s+(?:accept|consider|process)\b'
+    r'[^.;!?\n]{0,70}\b(?:by|via)\s+e-?mail\b'
+    r'|\b(?:no|not)\s+(?:applications?|cvs?|resumes?)\s+(?:accepted\s+|considered\s+)?(?:by|via)\s+e-?mail\b'
+    r'|\b(?:e-?mail\s+applications?|applications?\s+(?:sent|submitted|received)\s+(?:by|via)\s+e-?mail)'
+    r'[^.;!?\n]{0,90}\b(?:cannot|can\'?t|will\s+not|won\'?t|are\s+not|not)\b'
+    r'[^.;!?\n]{0,40}\b(?:accepted|considered|processed|reviewed)\b'
+    r')',
+    re.I,
+)
+
+
+def posting_allows_email(posting: str | None) -> bool:
+    """Return False when a job posting explicitly forbids email applications."""
+    text = str(posting or '')
+    return not bool(text and _EMAIL_APPLICATION_FORBIDDEN_RE.search(text))
+
+
 _EMAIL_UNIT_ID = 'u-letter-email'
 _PROFILE_CEFR_LEAK_RE = re.compile(
     r'\b(?:[ABC][12]\s*[-–]?\s*(?:Niveau|Kurs|level|course)|(?:Deutsch|Englisch|Spanisch|Französisch|German|English|Spanish|French)(?:kenntnisse)?\s+(?:auf\s+)?[ABC][12]\b)',
@@ -2483,6 +2518,7 @@ def _letter_contract(
     posting: str = '',
     targets: dict | None = None,
     profile: dict | None = None,
+    email_allowed: bool = True,
 ) -> tuple[dict, type[_LetterSlots]]:
     groups, general_evidence = _build_letter_groups(base, evidence, posting=posting, targets=targets)
     letter_ev = _letter_evidence(
@@ -2530,7 +2566,7 @@ def _letter_contract(
         examples=(examples, ...),
         fit=(fit | None, ...),
         closing=(_Text, ...),
-        email_body=(email_body, ...),
+        email_body=(email_body, ...) if email_allowed else (email_body | None, ...),
     )
     return groups, response
 
@@ -2615,7 +2651,7 @@ def _email_body_grounding_findings(
 def _letter_from_slots(
     output: dict, response: type[_LetterSlots], groups: dict, evidence: dict[str, str],
     inp: PreparationInput, base: CvDocument, cv: CvDocument,
-    *, duty_map: dict[str, str] | None = None,
+    *, duty_map: dict[str, str] | None = None, email_allowed: bool = True,
 ) -> LetterDocument:
     reply = response.model_validate(output).model_dump(by_alias=True)
     examples = sorted(
@@ -2624,10 +2660,12 @@ def _letter_from_slots(
     )
     motivation = reply.pop('motivation')
     email_payload = reply.pop('email_body')
-    email_body = {
-        'paragraphs': email_payload['paragraphs'],
-        'sources': list(dict.fromkeys([*email_payload['sources'], 'job'])),
-    }
+    email_body: dict | None = None
+    if email_allowed and email_payload is not None:
+        email_body = {
+            'paragraphs': email_payload['paragraphs'],
+            'sources': list(dict.fromkeys([*email_payload['sources'], 'job'])),
+        }
     paragraphs = [{
         'role': 'motivation',
         'text': motivation['text'],
@@ -2666,7 +2704,8 @@ def _letter_from_slots(
     ])
     for paragraph in paragraphs:
         paragraph['text'] = _soften_caps(paragraph['text'], styled)
-    email_body['paragraphs'] = [_soften_caps(text, styled) for text in email_body['paragraphs']]
+    if email_body is not None:
+        email_body['paragraphs'] = [_soften_caps(text, styled) for text in email_body['paragraphs']]
     if len(groups) >= 1 and len(examples) == 0:
         sample_slots = ', '.join(list(groups.keys())[:16])
         extra_issues.append(_ProseIssue(
@@ -2690,21 +2729,22 @@ def _letter_from_slots(
         letter = _letter_draft(
             {**reply, 'paragraphs': paragraphs, 'email_body': email_body},
             inp, base, cv, sparse=len(groups) < 2, extra_issues=extra_issues,
-            min_body_words=min_body_words,
+            min_body_words=min_body_words, email_allowed=email_allowed,
         )
     except _InvalidResponse as error:
-        if isinstance(error.candidate, LetterDocument):
+        if email_body is not None and isinstance(error.candidate, LetterDocument):
             email_grounding = _email_body_grounding_findings(error.candidate, email_body['sources'], evidence, inp, base)
             if email_grounding:
                 codes = tuple(dict.fromkeys([*error.codes, *(f.code for f in email_grounding)]))
                 instructions = ' '.join(dict.fromkeys([str(error), *(f.suggestion for f in email_grounding)]))
                 raise _InvalidResponse(instructions, code=codes[0], codes=codes) from None
         raise
-    email_grounding = _email_body_grounding_findings(letter, email_body['sources'], evidence, inp, base)
-    if email_grounding:
-        codes = tuple(dict.fromkeys(f.code for f in email_grounding))
-        instructions = ' '.join(dict.fromkeys(f.suggestion for f in email_grounding))
-        raise _InvalidResponse(f'Email body grounding issue: {instructions}', codes=codes)
+    if email_body is not None:
+        email_grounding = _email_body_grounding_findings(letter, email_body['sources'], evidence, inp, base)
+        if email_grounding:
+            codes = tuple(dict.fromkeys(f.code for f in email_grounding))
+            instructions = ' '.join(dict.fromkeys(f.suggestion for f in email_grounding))
+            raise _InvalidResponse(f'Email body grounding issue: {instructions}', codes=codes)
     return letter
 
 
@@ -2970,7 +3010,7 @@ def _normalize_email_patch_text(raw: str, salutation_text: str, language: Docume
 def _letter_draft(
     output: dict, inp: PreparationInput, base: CvDocument, cv: CvDocument | None = None,
     *, sparse: bool = False, extra_issues: list[_ProseIssue] | None = None,
-    min_body_words: int | None = None,
+    min_body_words: int | None = None, email_allowed: bool = True,
 ) -> LetterDocument:
     reply = _LetterResponse.model_validate(output)
     if not reply.paragraphs:
@@ -2999,7 +3039,7 @@ def _letter_draft(
     ))
     email_issues: list[_ProseIssue] = []
     email_body_text = ''
-    if reply.email_body is not None:
+    if email_allowed and reply.email_body is not None:
         email_paragraphs = [
             ' '.join(str(part).split())
             for part in reply.email_body.paragraphs
@@ -3180,18 +3220,47 @@ def _email_probe(letter: LetterDocument, text: str, sources: list[str]) -> Lette
     })
 
 
+def _extract_exact_claim(raw_claim: str, unit_text: str) -> str:
+    claim = raw_claim.strip()
+    if not claim or not unit_text:
+        return ''
+    if claim in unit_text:
+        return claim
+    unquoted = claim.strip('"\'„“‚‘«»`').strip()
+    if unquoted and unquoted in unit_text:
+        return unquoted
+    return ''
+
+
+def _valid_replacement_shape(doc: Document, unit: Unit, text: str) -> bool:
+    old_words = len(unit.text.split())
+    new_words = len(text.split())
+    if isinstance(doc, LetterDocument) and old_words >= 15:
+        if not re.search(r'[.!?][)"\'“”»]*\s*$', text):
+            return False
+        if new_words < max(8, old_words // 3):
+            return False
+    elif isinstance(doc, CvDocument) and old_words >= 12:
+        if new_words < max(4, old_words // 3):
+            return False
+    return True
+
+
 def _review(
     output: dict, docs: dict[DocumentKind, Document], ground: Callable[[Document], list[Finding]],
     base: CvDocument, evidence: dict[str, str], posting: str, company: str = '',
     *, forbid_semicolons: bool = False, title: str = '', email_sources: list[str] | None = None,
+    email_allowed: bool = True, skip_edits_for: set[DocumentKind] | frozenset[DocumentKind] = frozenset(),
 ) -> tuple[dict, list[Finding], list[dict], int]:
     reply = _ReviewEnvelope.model_validate(output)
     docs = docs.copy()
-    review_findings = []
+    review_findings: list[Finding] = []
     review_finding_targets: list[tuple[DocumentKind, str | None]] = []
-    patch_findings = []
-    applied = []
-    touched = set()
+    finding_email_replacements: list[str] = []
+    patch_findings: list[Finding] = []
+    applied: list[dict] = []
+    touched: set[tuple[DocumentKind, str]] = set()
+    patched_targets: set[tuple[DocumentKind, str]] = set()
     malformed = 0
     locked_cv_education = _education_unit_ids(docs['cv']) if isinstance(docs.get('cv'), CvDocument) else set()
     hyphen_names = tuple(dict.fromkeys(
@@ -3207,37 +3276,99 @@ def _review(
         if email_sources
         else ([*(s for p in letter_doc.paragraphs for s in p.sources), 'job'] if letter_doc else ['job'])
     ))[:32]
+    former_companies = _former_work_companies(base, company)
+
+    def _try_apply_email_edit(raw_text: str, edit_kind: str) -> bool:
+        doc = docs['letter']
+        if not isinstance(doc, LetterDocument) or not doc.email_body.strip():
+            return False
+        key = ('letter', _EMAIL_UNIT_ID)
+        if 'letter' in skip_edits_for or key in touched:
+            return False
+        text = _normalize_email_patch_text(raw_text, doc.salutation.text, doc.language)
+        if not text or text == doc.email_body:
+            return False
+        old_paragraphs = [p for p in re.split(r'\n\s*\n', doc.email_body.strip()) if p.strip()]
+        new_paragraphs = [p for p in re.split(r'\n\s*\n', text.strip()) if p.strip()]
+        letter_opening = doc.paragraphs[0].text if doc.paragraphs else ''
+        effective_title = title or doc.subject.text
+        old_email_issues = {
+            issue.code for issue in _email_body_issues(
+                old_paragraphs, name=doc.signature, language=doc.language,
+                title=effective_title, company=company, letter_opening=letter_opening,
+                hyphen_names=hyphen_names, former_companies=former_companies,
+            ) if issue.code in _EMAIL_ALL_CODES
+        }
+        new_email_issues = {
+            issue.code for issue in _email_body_issues(
+                new_paragraphs, name=doc.signature, language=doc.language,
+                title=effective_title, company=company, letter_opening=letter_opening,
+                hyphen_names=hyphen_names, former_companies=former_companies,
+            ) if issue.code in _EMAIL_ALL_CODES
+        }
+        old_ground = _high(ground(_email_probe(doc, doc.email_body, effective_email_sources)))
+        new_ground = _high(ground(_email_probe(doc, text, effective_email_sources)))
+        if (not (new_email_issues - old_email_issues)
+                and not (new_ground - old_ground)
+                and not _drops_sensitive_letter_fact(doc.email_body, text)):
+            docs['letter'] = doc.model_copy(update={'email_body': text})
+            touched.add(key)
+            applied.append({'document': 'letter', 'unit_id': _EMAIL_UNIT_ID, 'kind': edit_kind})
+            return True
+        return False
+
+    def _try_apply_unit_edit(kind: DocumentKind, unit: Unit, text: str, edit_kind: str) -> bool:
+        doc = docs[kind]
+        key = (kind, unit.id)
+        if kind in skip_edits_for or key in touched:
+            return False
+        if kind == 'cv' and unit.id in locked_cv_education:
+            return False
+        if unit.origin != 'ai' or unit.hidden or text == unit.text:
+            return False
+        candidate = apply_patch(doc, unit.id, text, 'ai')
+        if (_valid_review_edit(candidate, docs, unit, base, evidence, posting, company,
+                               forbid_semicolons=forbid_semicolons)
+                and not _high(ground(candidate)) - _high(ground(doc))):
+            docs[kind] = candidate
+            touched.add(key)
+            applied.append({'document': kind, 'unit_id': unit.id, 'kind': edit_kind})
+            return True
+        return False
+
     for item in reply.findings:
         try:
             if not isinstance(item, dict):
                 malformed += 1
                 continue
             normalized_item = {'claim': '', 'replacement': '', **item}
+            if not normalized_item.get('claim') and isinstance(normalized_item.get('quote'), str):
+                normalized_item['claim'] = normalized_item['quote']
+            normalized_item.pop('quote', None)
             if normalized_item.get('category') == 'content':
                 normalized_item['category'] = 'coverage'
             review = _ReviewFinding.model_validate(normalized_item)
-            is_email_unit = (
-                review.document == 'letter'
-                and review.unit_id == _EMAIL_UNIT_ID
-                and isinstance(docs.get('letter'), LetterDocument)
-                and bool(docs['letter'].email_body.strip())
-            )
-            if is_email_unit:
-                email_text = docs['letter'].email_body
-                claim = review.claim.strip()
-                review_findings.append(_finding(
-                    'letter', f'review_{review.category}', _plain(review.message, 500),
-                    unit_id=None, severity=review.severity, suggestion=review.suggestion,
-                    claim=claim if claim and claim in email_text else '', replacement='',
-                ))
-                review_finding_targets.append(('letter', _EMAIL_UNIT_ID))
-                continue
+            if review.document == 'letter' and review.unit_id == _EMAIL_UNIT_ID:
+                if not email_allowed:
+                    continue
+                if isinstance(docs.get('letter'), LetterDocument) and bool(docs['letter'].email_body.strip()):
+                    email_text = docs['letter'].email_body
+                    claim = _extract_exact_claim(review.claim, email_text)
+                    review_findings.append(_finding(
+                        'letter', f'review_{review.category}', _plain(review.message, 500),
+                        unit_id=None, severity=review.severity, suggestion=review.suggestion,
+                        claim=claim, replacement='',
+                    ))
+                    review_finding_targets.append(('letter', _EMAIL_UNIT_ID))
+                    finding_email_replacements.append(review.replacement.strip())
+                    continue
             unit = unit_by_id(docs[review.document], review.unit_id) if review.unit_id is not None else None
             if review.unit_id is not None and unit is None:
                 review_findings.append(_finding(review.document, 'review_format', 'The review referred to an unknown unit.'))
                 review_finding_targets.append((review.document, None))
+                finding_email_replacements.append('')
                 continue
-            claim = review.claim.strip()
+            claim = _extract_exact_claim(review.claim, unit.text) if unit else ''
             replacement = ' '.join(review.replacement.split())
             if (len(replacement) > MAX_UNIT_TEXT or not unit or unit.origin != 'ai'
                     or '\x00' in replacement or re.search(r'[\ud800-\udfff]', replacement)):
@@ -3245,9 +3376,10 @@ def _review(
             review_findings.append(_finding(
                 review.document, f'review_{review.category}', _plain(review.message, 500),
                 unit_id=review.unit_id, severity=review.severity, suggestion=review.suggestion,
-                claim=claim if unit and claim in unit.text else '', replacement=replacement,
+                claim=claim, replacement=replacement,
             ))
             review_finding_targets.append((review.document, review.unit_id))
+            finding_email_replacements.append('')
         except (ValidationError, _InvalidResponse):
             malformed += 1
     for item in reply.patches:
@@ -3255,6 +3387,10 @@ def _review(
             proposed = _ReviewPatch.model_validate(item)
             kind = proposed.document
             doc = docs[kind]
+            if kind == 'letter' and proposed.unit_id == _EMAIL_UNIT_ID and not email_allowed:
+                continue
+            if kind in skip_edits_for:
+                continue
             is_email_patch = (
                 kind == 'letter'
                 and proposed.unit_id == _EMAIL_UNIT_ID
@@ -3268,39 +3404,12 @@ def _review(
         except (ValidationError, _InvalidResponse):
             malformed += 1
             continue
+        patched_targets.add((kind, proposed.unit_id))
         if is_email_patch:
-            key = ('letter', _EMAIL_UNIT_ID)
             if text == doc.email_body:
                 continue
-            if proposed.kind in ('rephrase', 'shorten') and key not in touched:
-                old_paragraphs = [p for p in re.split(r'\n\s*\n', doc.email_body.strip()) if p.strip()]
-                new_paragraphs = [p for p in re.split(r'\n\s*\n', text.strip()) if p.strip()]
-                letter_opening = doc.paragraphs[0].text if doc.paragraphs else ''
-                effective_title = title or doc.subject.text
-                former_companies = _former_work_companies(base, company)
-                old_email_issues = {
-                    issue.code for issue in _email_body_issues(
-                        old_paragraphs, name=doc.signature, language=doc.language,
-                        title=effective_title, company=company, letter_opening=letter_opening,
-                        hyphen_names=hyphen_names, former_companies=former_companies,
-                    ) if issue.code in _EMAIL_ALL_CODES
-                }
-                new_email_issues = {
-                    issue.code for issue in _email_body_issues(
-                        new_paragraphs, name=doc.signature, language=doc.language,
-                        title=effective_title, company=company, letter_opening=letter_opening,
-                        hyphen_names=hyphen_names, former_companies=former_companies,
-                    ) if issue.code in _EMAIL_ALL_CODES
-                }
-                old_ground = _high(ground(_email_probe(doc, doc.email_body, effective_email_sources)))
-                new_ground = _high(ground(_email_probe(doc, text, effective_email_sources)))
-                if (not (new_email_issues - old_email_issues)
-                        and not (new_ground - old_ground)
-                        and not _drops_sensitive_letter_fact(doc.email_body, text)):
-                    docs['letter'] = doc.model_copy(update={'email_body': text})
-                    touched.add(key)
-                    applied.append({'document': 'letter', 'unit_id': _EMAIL_UNIT_ID, 'kind': proposed.kind})
-                    continue
+            if proposed.kind in ('rephrase', 'shorten') and _try_apply_email_edit(proposed.text, proposed.kind):
+                continue
             code = 'review_coverage' if proposed.kind == 'content' else 'review_style'
             patch_findings.append(_finding('letter', code, 'Review suggested a manual wording change for the application email.',
                                            unit_id=None, suggestion=text, replacement=''))
@@ -3314,21 +3423,72 @@ def _review(
         if (isinstance(doc, LetterDocument) and doc.language == 'de'
                 and doc.paragraphs and unit.id == doc.paragraphs[0].id):
             text = editorial.normalize_de_salutation_opening(doc.salutation.text, text)
-        key = (kind, unit.id)
         if text == unit.text:
             continue
-        if proposed.kind in ('rephrase', 'shorten') and unit.origin == 'ai' and not unit.hidden and key not in touched:
-            candidate = apply_patch(doc, unit.id, text, 'ai')
-            if (_valid_review_edit(candidate, docs, unit, base, evidence, posting, company,
-                                   forbid_semicolons=forbid_semicolons)
-                    and not _high(ground(candidate)) - _high(ground(doc))):
-                docs[kind] = candidate
-                touched.add(key)
-                applied.append({'document': kind, 'unit_id': unit.id, 'kind': proposed.kind})
-                continue
+        if proposed.kind in ('rephrase', 'shorten') and _try_apply_unit_edit(kind, unit, text, proposed.kind):
+            continue
         code = 'review_coverage' if proposed.kind == 'content' else 'review_style'
         patch_findings.append(_finding(kind, code, 'Review suggested a manual wording change.',
                                        unit_id=unit.id, suggestion=text, replacement=text if unit.origin == 'ai' else ''))
+
+    applied_replacement_targets: set[tuple[DocumentKind, str]] = set()
+    for finding, target, raw_email_replacement in zip(
+        review_findings, review_finding_targets, finding_email_replacements, strict=True,
+    ):
+        kind, unit_id = target
+        if unit_id is None or target in patched_targets or target in touched or kind in skip_edits_for:
+            continue
+        auto_eligible = (
+            finding.code in {'review_style', 'review_coverage', 'review_format'}
+            or (finding.code == 'review_grounding' and finding.severity == 'high')
+        )
+        if not auto_eligible:
+            continue
+        if target == ('letter', _EMAIL_UNIT_ID):
+            if not raw_email_replacement:
+                continue
+            doc = docs['letter']
+            if not isinstance(doc, LetterDocument):
+                continue
+            normalized_email = _normalize_email_patch_text(raw_email_replacement, doc.salutation.text, doc.language)
+            if finding.code == 'review_grounding' and finding.claim and finding.claim.casefold() in normalized_email.casefold():
+                continue
+            if _try_apply_email_edit(raw_email_replacement, 'replacement'):
+                applied_replacement_targets.add(target)
+            continue
+        if not finding.replacement:
+            continue
+        doc = docs[kind]
+        unit = unit_by_id(doc, unit_id)
+        if unit is None:
+            continue
+        try:
+            text = _plain(finding.replacement)
+        except _InvalidResponse:
+            continue
+        if (isinstance(doc, LetterDocument) and doc.language == 'de'
+                and doc.paragraphs and unit.id == doc.paragraphs[0].id):
+            text = editorial.normalize_de_salutation_opening(doc.salutation.text, text)
+        if not _valid_replacement_shape(doc, unit, text):
+            continue
+        if finding.code == 'review_grounding' and finding.claim and finding.claim.casefold() in text.casefold():
+            continue
+        if _try_apply_unit_edit(kind, unit, text, 'replacement'):
+            applied_replacement_targets.add(target)
+
+    post_edit_grounding: dict[DocumentKind, list[Finding]] = {}
+
+    def _unit_grounding_clean(target: tuple[DocumentKind, str | None], edited_text: str) -> bool:
+        kind, unit_id = target
+        if target == ('letter', _EMAIL_UNIT_ID):
+            doc = docs['letter']
+            if not isinstance(doc, LetterDocument):
+                return False
+            return not _high(ground(_email_probe(doc, edited_text, effective_email_sources)))
+        if kind not in post_edit_grounding:
+            post_edit_grounding[kind] = ground(docs[kind])
+        return not any(f.unit_id == unit_id and f.severity == 'high' for f in post_edit_grounding[kind])
+
     kept_findings = []
     for finding, target in zip(review_findings, review_finding_targets, strict=True):
         if target in touched:
@@ -3340,9 +3500,13 @@ def _review(
                 else:
                     edited = unit_by_id(docs[finding.document], finding.unit_id)
                     edited_text = edited.text if edited else ''
-                if edited_text and finding.claim not in edited_text:
+                if edited_text and len(finding.claim) >= 2 and finding.claim.casefold() not in edited_text.casefold():
+                    if finding.code == 'review_grounding' and finding.severity == 'high' and _unit_grounding_clean(target, edited_text):
+                        continue
                     finding.replacement = ''
                     finding.claim = ''
+            if target in applied_replacement_targets:
+                finding.replacement = ''
         kept_findings.append(finding)
     return docs, kept_findings + patch_findings, applied, malformed
 
@@ -3588,6 +3752,7 @@ def prepare_documents(
                      attempts=checkpoint.attempts, seconds=checkpoint.seconds)
 
     forbid_semicolons = _forbids_cv_semicolons(inp.profile)
+    email_allowed = posting_allows_email(posting)
 
     started, key, stats = start('cv')
     targets = posting_targets(inp)
@@ -3723,7 +3888,10 @@ def prepare_documents(
         letter_example_duties = dict(checkpoint.example_duties)
         resume(stats, checkpoint, fallback=checkpoint.fallback)
     else:
-        groups, response = _letter_contract(base, evidence, posting=posting, targets=targets, profile=inp.profile)
+        groups, response = _letter_contract(
+            base, evidence, posting=posting, targets=targets, profile=inp.profile,
+            email_allowed=email_allowed,
+        )
         letter_ev = _letter_evidence(base, evidence, posting=posting, targets=targets, profile=inp.profile)
         letter_sources = set(letter_ev)
         for group in groups.values():
@@ -3733,6 +3901,7 @@ def prepare_documents(
                 letter_sources.update(entry.get('supplemental', ()))
         prompt = _prompt('letter', inp, letter_ev, targets=targets,
                          keyword_plan=[item for item in plan if item['source'] in letter_sources],
+                         email_allowed=email_allowed,
                          work_slots=_work_slots(groups), example_slots=groups)
         last_letter_render = None
         email_sources_by_doc: dict[str, list[str]] = {}
@@ -3740,7 +3909,7 @@ def prepare_documents(
 
         def accept_letter(reply: dict) -> LetterDocument:
             nonlocal last_letter_render
-            raw_email = reply.get('email_body')
+            raw_email = reply.get('email_body') if email_allowed else None
             current_email_sources: list[str] = []
             if isinstance(raw_email, dict) and isinstance(raw_email.get('sources'), list):
                 current_email_sources = list(dict.fromkeys([
@@ -3751,7 +3920,8 @@ def prepare_documents(
             try:
                 doc = accept_grounded(
                     lambda output: _letter_from_slots(
-                        output, response, groups, evidence, inp, base, cv, duty_map=example_duties,
+                        output, response, groups, evidence, inp, base, cv,
+                        duty_map=example_duties, email_allowed=email_allowed,
                     ),
                     reply,
                 )
@@ -3846,10 +4016,11 @@ def prepare_documents(
                 'documents': {k: _units(d) for k, d in docs.items()},
                 'findings': _numbered(findings),
                 'render': renders,
+                'email_allowed': email_allowed,
             }
             if letter_example_duties:
                 review_blocks['letter_example_duties'] = letter_example_duties
-            if letter.email_body.strip():
+            if email_allowed and letter.email_body.strip():
                 review_blocks['email_body'] = {
                     'unit_id': _EMAIL_UNIT_ID,
                     'prepended_salutation': letter.salutation.text,
@@ -3864,8 +4035,10 @@ def prepare_documents(
                     forbid_semicolons=forbid_semicolons,
                     title=job_title,
                     email_sources=letter_email_sources,
+                    email_allowed=email_allowed,
                 )
                 checked = {}
+                reverted_kinds: set[DocumentKind] = set()
                 for kind, doc in reviewed.items():
                     if doc == docs[kind]:
                         continue
@@ -3873,10 +4046,18 @@ def prepare_documents(
                     limit = PAGE_LIMITS[kind]
                     if (1 <= renders[kind].get('pages', 0) <= limit
                             and any(finding.code == 'extra_page' for finding in render_findings)):
-                        reviewed[kind] = docs[kind]
-                        patches = [patch for patch in patches if patch['document'] != kind]
+                        reverted_kinds.add(kind)
                     else:
                         checked[kind] = (telemetry, render_findings)
+                if reverted_kinds:
+                    reviewed, review_findings, patches, malformed = _review(
+                        output, docs, ground, base, evidence, posting, company,
+                        forbid_semicolons=forbid_semicolons,
+                        title=job_title,
+                        email_sources=letter_email_sources,
+                        email_allowed=email_allowed,
+                        skip_edits_for=reverted_kinds,
+                    )
                 return reviewed, review_findings, patches, malformed, checked
 
             reviewed, review_findings, applied, malformed, checked = _generate(
