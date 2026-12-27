@@ -305,7 +305,10 @@ def feedback_score_points(adjustment: float) -> float:
 def _has_semantic_documents_table(session) -> bool:
     if session is None:
         return False
-    bind = session.get_bind()
+    get_bind = getattr(session, 'get_bind', None)
+    if get_bind is None:
+        return True
+    bind = get_bind()
     return bind is not None and sa_inspect(bind).has_table(SemanticSearchDocument.__tablename__)
 
 
