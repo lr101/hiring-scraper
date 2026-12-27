@@ -183,10 +183,22 @@ export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, s
             {task ? taskLabel(task) : 'Generating…'}
           </span>
         ) : pdfs.length > 0 ? (
-          <button type="button" className={`journey2-button${drawerOpen ? ' is-open' : ''}`}
-            aria-expanded={drawerOpen} onClick={() => setDrawerOpen(open => !open)}>
-            {hasCopy ? 'PDFs & copy' : 'PDFs'} {drawerOpen ? '▴' : '▾'}
-          </button>
+          <>
+            <button type="button" className={`journey2-button${drawerOpen ? ' is-open' : ''}`}
+              aria-expanded={drawerOpen} onClick={() => setDrawerOpen(open => !open)}>
+              {hasCopy ? 'PDFs & copy' : 'PDFs'} {drawerOpen ? '▴' : '▾'}
+            </button>
+            {canMarkApplied && (
+              <button
+                type="button"
+                className="journey2-button"
+                disabled={savingStage !== null}
+                onClick={() => void updateStage('waiting_for_reply')}
+              >
+                {savingStage === 'waiting_for_reply' ? 'Saving…' : 'Mark as applied'}
+              </button>
+            )}
+          </>
         ) : compactActionLabel ? (
           <button type="button" className="journey2-button" disabled={starting} onClick={() => void generate()}>
             {starting ? 'Starting…' : compactActionLabel}

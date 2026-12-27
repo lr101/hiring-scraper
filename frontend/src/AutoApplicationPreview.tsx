@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
 import { invalidateCache } from './apiCache'
+import {
+  extractAddressedTo,
+  extractCompletenessWarnings,
+  extractEmailAttachments,
+  extractFilledFields,
+  extractUploadedDocuments,
+  handoffDocumentTitle,
+} from './applyHandoff'
 import { SkeletonBlock, SkeletonLine } from './Skeleton'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -45,7 +53,7 @@ export type AutoApplicationLogEntry = {
 }
 
 export type AutoApplicationDocumentInfo = {
-  kind: 'cv' | 'letter'
+  kind: string
   label: string
   filename: string
   version: number | null
@@ -67,6 +75,11 @@ export type AutoApplicationEmailPreview = {
   body: string | null
   message_id: string | null
   source: 'snapshot' | 'reconstructed' | 'fallback' | 'unavailable'
+  attachments?: Record<string, string> | string[] | null
+  contact_name?: string | null
+  salutation?: string | null
+  completeness_warnings?: unknown
+  missing_asks?: unknown
 }
 
 export type AutoApplicationReply = {
@@ -80,7 +93,10 @@ export type AutoApplicationReply = {
 }
 
 export type AutoApplicationFormAudit = {
-  uploaded_documents: string[]
+  uploaded_documents?: string[]
+  filled_fields?: unknown
+  completeness_warnings?: unknown
+  missing_asks?: unknown
   confirmation: string | null
   actions: AutoApplicationLogEntry[]
 }
@@ -111,7 +127,19 @@ export type AutoApplicationDetail = AutoApplicationSummary & {
     stopped_without_finish: boolean
   } | null
   email: AutoApplicationEmailPreview | null
+  email_snapshot?: {
+    to?: string | null
+    subject?: string | null
+    body?: string | null
+    attachments?: Record<string, string> | string[] | null
+    contact_name?: string | null
+    salutation?: string | null
+  } | null
   form_audit?: AutoApplicationFormAudit | null
+  filled_fields?: unknown
+  uploaded_documents?: unknown
+  completeness_warnings?: unknown
+  missing_asks?: unknown
   approval?: { approved_at: string | null; allow_user_origin: boolean } | null
   documents: AutoApplicationDocumentInfo[]
   replies: AutoApplicationReply[]
@@ -246,7 +274,7 @@ export default function AutoApplicationPreview({
   const [detail, setDetail] = useState<AutoApplicationDetail | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [previewKind, setPreviewKind] = useState<'cv' | 'letter' | null>(null)
+  const [previewKind, setPreviewKind] = useState<string | null>(null)
   const [reloadKey, setReloadKey] = useState(0)
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [actionError, setActionError] = useState('')
@@ -350,6 +378,16 @@ export default function AutoApplicationPreview({
 
   const summary = verificationSummary(detail)
   const docs = detail.documents ?? []
+  const snapshotAttachments = extractEmailAttachments(detail)
+  const docFilenames = new Set(docs.map(doc => doc.filename.trim().toLowerCase()))
+  const docKinds = new Set(docs.map(doc => doc.kind.trim().toLowerCase()))
+  const extraAttachments = snapshotAttachments.filter(item => (
+    !docFilenames.has(item.filename.toLowerCase()) && !docKinds.has(item.key.toLowerCase())
+  ))
+  const filledFields = extractFilledFields(detail)
+  const uploadedDocuments = extractUploadedDocuments(detail)
+  const completenessWarnings = extractCompletenessWarnings(detail)
+  const addressedTo = extractAddressedTo(detail)
   const verifiedPdfCount = docs.filter(doc => doc.pdf_available && doc.pdf_verified).length
   const availablePdfCount = docs.filter(doc => doc.pdf_available).length
   const activePdf = previewKind ? docs.find(doc => doc.kind === previewKind && doc.pdf_url) ?? null : null
@@ -391,15 +429,15 @@ export default function AutoApplicationPreview({
           {docs.length > 0 && (
             <span
               className={`auto-apply-verify-pill ${
-                verifiedPdfCount === 2
+                verifiedPdfCount === docs.length
                   ? 'auto-apply-verify-pill-ok'
                   : availablePdfCount > 0
                     ? 'auto-apply-verify-pill-warn'
                     : 'auto-apply-verify-pill-muted'
               }`}
             >
-              {verifiedPdfCount === 2
-                ? '2/2 verified PDFs'
+              {verifiedPdfCount === docs.length
+                ? `${verifiedPdfCount}/${docs.length} verified PDFs`
                 : `${availablePdfCount}/${docs.length} PDFs stored`}
             </span>
           )}
@@ -648,6 +686,21 @@ export default function AutoApplicationPreview({
       {actionNotice && <p className="settings-saved" role="status">{actionNotice}</p>}
       {actionError && <p className="settings-error" role="alert">{actionError}</p>}
 
+      {completenessWarnings.length > 0 && (
+        <div className="auto-apply-verify auto-apply-verify-warn" role="status" aria-label="Completeness warnings">
+          <div className="auto-apply-verify-copy">
+            <strong>Check before sending ({completenessWarnings.length})</strong>
+            <ul className="auto-apply-log-list">
+              {completenessWarnings.map(warning => (
+                <li key={warning}>
+                  <span>{warning}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
       {detail.channel === 'email' && detail.email && (
         <div className="auto-apply-email-card" aria-label="Sent email preview">
           <dl className="auto-apply-email-headers">
@@ -655,10 +708,22 @@ export default function AutoApplicationPreview({
               <dt>To</dt>
               <dd><code>{detail.email.to}</code></dd>
             </div>
+            {addressedTo && (
+              <div>
+                <dt>Addressed to</dt>
+                <dd>{addressedTo}</dd>
+              </div>
+            )}
             <div>
               <dt>Subject</dt>
               <dd><strong>{detail.email.subject || 'Unavailable'}</strong></dd>
             </div>
+            {snapshotAttachments.length > 0 && (
+              <div>
+                <dt>Attachments</dt>
+                <dd>{snapshotAttachments.map(item => item.filename).join(', ')}</dd>
+              </div>
+            )}
             <div>
               <dt>{detail.sent_at ? 'Sent' : 'Prepared'}</dt>
               <dd>
@@ -724,10 +789,10 @@ export default function AutoApplicationPreview({
                 </dd>
               </div>
             )}
-            {detail.form_audit?.uploaded_documents && detail.form_audit.uploaded_documents.length > 0 && (
+            {uploadedDocuments.length > 0 && (
               <div>
                 <dt>Uploaded</dt>
-                <dd>{detail.form_audit.uploaded_documents.join(', ')}</dd>
+                <dd>{uploadedDocuments.join(', ')}</dd>
               </div>
             )}
             {detail.form_audit?.confirmation && (
@@ -737,6 +802,19 @@ export default function AutoApplicationPreview({
               </div>
             )}
           </dl>
+          {filledFields.length > 0 && (
+            <details className="auto-apply-activity-details" open={filledFields.length <= 6}>
+              <summary>Filled form fields ({filledFields.length})</summary>
+              <dl className="auto-apply-email-headers">
+                {filledFields.map((field, index) => (
+                  <div key={`${field.label}-${index}`}>
+                    <dt>{field.label}</dt>
+                    <dd>{field.value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
+          )}
           {detail.form_audit?.actions && detail.form_audit.actions.length > 0 && (
             <details className="auto-apply-activity-details">
               <summary>Form answers &amp; actions ({detail.form_audit.actions.length})</summary>
@@ -753,7 +831,7 @@ export default function AutoApplicationPreview({
         </div>
       )}
 
-      {docs.length > 0 && (
+      {(docs.length > 0 || extraAttachments.length > 0) && (
         <div className="auto-apply-attachments">
           <div className="auto-apply-attachments-head">
             <h4>{detail.channel === 'email' ? 'Attached PDFs' : 'Prepared PDFs'}</h4>
@@ -826,6 +904,17 @@ export default function AutoApplicationPreview({
                 </li>
               )
             })}
+            {extraAttachments.map(item => (
+              <li key={item.key} className="auto-apply-attachment-item">
+                <div className="auto-apply-attachment-info">
+                  <div className="auto-apply-attachment-name">
+                    <strong>{item.filename}</strong>
+                    <span className="auto-apply-chip auto-apply-chip-sent">Attached</span>
+                  </div>
+                  <span className="auto-apply-attachment-meta">{handoffDocumentTitle(item.key)}</span>
+                </div>
+              </li>
+            ))}
           </ul>
           {activePdf && activePdf.pdf_url && (
             <div className="auto-apply-pdf-viewer">

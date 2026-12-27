@@ -18,6 +18,7 @@ import { SkeletonLine } from './Skeleton'
 import MatchScore from './MatchScore'
 import { useSwipeDismiss } from './useSwipeDismiss'
 import { applicationStartLink } from './applicationDocuments'
+import { hasReadyDocuments, recommendedSubmissionTab, withApplyTab } from './applyHandoff'
 import { changeLabel, emptySeen, loadSeen, markSeen, saveSeen, untrackedOldRows } from './journeySeen'
 import type { SeenStore, SignatureRow } from './journeySeen'
 import type { JourneyViewState } from './journeyView'
@@ -579,6 +580,18 @@ function RowDetail({ row, onApplied, onRefreshList }: {
     ? stageReasonText(reason, row.application.status)
     : null
 
+  const baseApplyHref = applicationStartLink(row.id, row.profile_id)
+  const recommendedTab = recommendedSubmissionTab({
+    documents: docs,
+    autoApplicationChannel: job?.auto_application?.channel ?? row.auto_application?.channel,
+    rawMetadata: job?.raw_metadata,
+    description: job?.description,
+    hasPostingUrl: Boolean(row.url),
+  })
+  const docsReady = hasReadyDocuments(docs)
+  const primaryApplyHref = withApplyTab(baseApplyHref, recommendedTab)
+  const editDocsHref = withApplyTab(baseApplyHref, 'cv')
+
   return <div className="journey2-detail">
     <div className="journey2-detail-desc">
       <div className={`journey2-description${fullDescription ? ' is-full' : ''}`}>
@@ -619,7 +632,10 @@ function RowDetail({ row, onApplied, onRefreshList }: {
         status={row.application.status}
         onApplied={onApplied}
         leadingActions={<>
-          <a className="journey2-button is-primary" href={applicationStartLink(row.id, row.profile_id)}>Apply in Radius</a>
+          <a className="journey2-button is-primary" href={primaryApplyHref}>
+            {recommendedTab === 'email' ? 'Review & send email' : recommendedTab === 'apply' ? 'Apply now' : 'Apply in Radius'}
+          </a>
+          {docsReady && <a className="journey2-button" href={editDocsHref}>Edit documents</a>}
           {row.url && <a className="journey2-button" href={row.url} target="_blank" rel="noreferrer">Original post ↗</a>}
           <a className="journey2-button" href={jobHref(row)}>Open job</a>
         </>}

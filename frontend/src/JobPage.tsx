@@ -12,6 +12,7 @@ import { autoApplyLabel, relativeDate } from './journeyModel'
 import type { DocumentStatus, EmployerHistory, JourneyEmail, StageReason } from './journeyModel'
 import type { CityElectionResult } from './profile'
 import { buildJobApplyHref } from './navigation'
+import { hasReadyDocuments, recommendedSubmissionTab, withApplyTab } from './applyHandoff'
 import AutoApplicationPreview, { type AutoApplicationSummary } from './AutoApplicationPreview'
 import './journey.css'
 
@@ -266,6 +267,18 @@ export default function JobPage({ job, profileId, onApplicationSaved, onEmailUpd
       setTrackingError('Could not update this role’s stage. You can set it below.')
     }
   }
+  const baseApplyHref = buildJobApplyHref(job.id, profileId, typeof window !== 'undefined' ? window.location?.search ?? '' : '')
+  const recommendedTab = recommendedSubmissionTab({
+    documents: job.documents,
+    autoApplicationChannel: autoApp?.channel,
+    rawMetadata: job.raw_metadata,
+    description: job.description,
+    hasPostingUrl: Boolean(job.url),
+  })
+  const docsReady = hasReadyDocuments(job.documents)
+  const primaryApplyHref = withApplyTab(baseApplyHref, recommendedTab)
+  const editDocsHref = withApplyTab(baseApplyHref, 'cv')
+
   return <article className="job-page">
     <header className="job-page-header">
       <div className="job-page-title">
@@ -281,9 +294,20 @@ export default function JobPage({ job, profileId, onApplicationSaved, onEmailUpd
             ? <a className="job-page-primary" href="#sent-application" onClick={() => setSentPreviewOpen(true)}>
               {autoApp.channel === 'email' ? 'View sent email' : 'View sent application'}
             </a>
-            : <a className="job-page-primary" href={buildJobApplyHref(job.id, profileId, typeof window !== 'undefined' ? window.location?.search ?? '' : '')}>
-              {documentsActionLabel(job)}
-            </a>}
+            : <>
+              <a className="job-page-primary" href={primaryApplyHref}>
+                {recommendedTab === 'email'
+                  ? 'Review & send email'
+                  : recommendedTab === 'apply'
+                    ? 'Apply now'
+                    : documentsActionLabel(job)}
+              </a>
+              {docsReady && (
+                <a className="job-page-secondary" href={editDocsHref}>
+                  Edit documents
+                </a>
+              )}
+            </>}
           <a className="job-page-secondary" href={job.url} target="_blank" rel="noreferrer" onClick={() => { void markOriginalPostOpened() }}>
             Original post
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M6 3.5H3.5v9h9V10M9 3.5h3.5V7M12.5 3.5 7 9" /></svg>
