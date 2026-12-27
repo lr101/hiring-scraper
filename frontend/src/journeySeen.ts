@@ -1,11 +1,6 @@
 import { stageLabel } from './journeyModel.ts'
 import type { JourneyRow } from './journeyModel'
 
-// "Unread" for Journey rows: what each row looked like when you last opened it. A row whose
-// stage, documents, emails, auto-apply state or posting state changed since then is marked,
-// like unread mail. Kept in localStorage, bounded, newest first. Rows that joined the Journey
-// before tracking started (`since`) are taken as seen on first sight instead of all being "New".
-
 export type SeenEntry = { sig: string; at: number }
 export type SeenStore = { since: number; rows: Record<string, SeenEntry> }
 
@@ -18,7 +13,6 @@ export const emptySeen = (now = Date.now()): SeenStore => ({ since: now, rows: {
 
 const joinedAt = (row: SignatureRow) => Date.parse(row.application?.created_at ?? row.first_seen_at)
 
-/** Rows never tracked that joined before tracking began: record them silently as seen. */
 export const untrackedOldRows = (store: SeenStore, rows: SignatureRow[]) =>
   rows.filter(row => !store.rows[seenKey(row)] && !(joinedAt(row) > store.since))
 
@@ -34,7 +28,6 @@ export function rowSignature(row: SignatureRow) {
   ].join('|')
 }
 
-/** What changed since the row was last seen, or null when nothing did. */
 export function changeLabel(store: SeenStore, row: SignatureRow): string | null {
   const entry = store.rows[seenKey(row)]
   if (!entry) return joinedAt(row) > store.since ? 'New' : null
@@ -81,6 +74,5 @@ export function saveSeen(store: SeenStore) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(store))
   } catch {
-    // Storage full or blocked: unread marks just won't persist.
   }
 }

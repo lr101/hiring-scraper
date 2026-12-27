@@ -204,7 +204,6 @@ export default function DetailPage({ kind, id }: { kind: 'company' | 'job'; id: 
                   writeCache(detailUrl, fresh)
                   setRecord(fresh)
                 } catch {
-                  // Keep current view if refresh fails.
                 }
               }} /> : null}
     </main>

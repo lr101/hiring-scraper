@@ -2,8 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from html import unescape
+import itertools
 import re
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 import unicodedata
 
 from hiring_scraper.documents import editorial
@@ -31,8 +32,17 @@ _PARTICLES = frozenset({
     'zum', 'zur', 'da', 'di', 'dos', 'das',
 })
 
-_NON_PERSON_WORDS = frozenset({
-    # German departments, roles, legal forms, boilerplate, cities, contact labels
+_BOILERPLATE_HEADING_WORDS = frozenset({
+    'scam', 'scams', 'fraud', 'fraudulent', 'phishing', 'awareness', 'alert', 'warning', 'notice', 'notices',
+    'privacy', 'protection', 'gdpr', 'cookie', 'cookies', 'policy', 'policies', 'disclaimer', 'statement',
+    'terms', 'conditions', 'equal', 'equality', 'opportunity', 'opportunities', 'diversity', 'inclusion',
+    'accessibility', 'accommodation', 'accommodations', 'imprint', 'copyright', 'datenschutz',
+    'datenschutzhinweis', 'datenschutzhinweise', 'datenschutzerklärung', 'datenschutzbestimmungen',
+    'nutzungsbedingungen', 'geschäftsbedingungen', 'betrugswarnung', 'warnung', 'warnhinweis', 'impressum',
+    'chancengleichheit', 'gleichstellung', 'gleichbehandlung', 'barrierefreiheit', 'vielfalt',
+})
+
+_NON_PERSON_WORDS = _BOILERPLATE_HEADING_WORDS | frozenset({
     'team', 'karriere', 'bewerbung', 'bewerbungen', 'bewerbungsmanagement',
     'bewerbermanagement', 'bewerbungsunterlagen', 'unterlagen', 'lebenslauf',
     'anschreiben', 'personal', 'personalabteilung', 'personalwesen',
@@ -122,7 +132,6 @@ _CONTACT_CUE_RE = re.compile(
 )
 
 _NEUTRAL_LABEL_PATTERNS = (
-    # German/English direct cues (case-insensitive cue, case-sensitive person name)
     re.compile(
         rf'(?i:(?<!\w)(?:Ihre?\s+|Deine?\s+)?'
         rf'(?:Ansprechpartner(?:[:*/_][iI]n|\([iI]n\)|Innen)|Ansprechperson|'
@@ -131,7 +140,6 @@ _NEUTRAL_LABEL_PATTERNS = (
         rf'(?!\w)[^.!?;:\n]{{0,45}}(?:[:\-–—]|\bist\b|\s)\s*'
         rf'(?:(?:{_HONORIFIC_DE_RE}|{_HONORIFIC_EN_RE})\s+)?)({_TITLES_RE}){_FULL_NAME_RE.pattern}',
     ),
-    # German sentence patterns: "wenden Sie sich (gerne/bitte) an [Frau/Herrn] Name"
     re.compile(
         rf'(?i:\b(?:wenden\s+sie\s+sich|richte[nt]?\s+(?:sie\s+)?(?:ihre\s+)?(?:bewerbung(?:en)?|fragen|r(?:ü|ue)ckfragen)?|'
         rf'r(?:ü|ue)ckfragen|fragen|bewerbung(?:en)?)\s+'
@@ -139,13 +147,11 @@ _NEUTRAL_LABEL_PATTERNS = (
         rf'(?:an|zu\s+Händen(?:\s+von)?|z\.?\s*H\.?(?:\s+von)?)\s*:?\s+)'
         rf'(?:(?P<hon>{_HONORIFIC_DE_RE})\s+)?({_TITLES_RE}){_FULL_NAME_RE.pattern}',
     ),
-    # German inverted sentence: "steht Ihnen [Frau/Herr] Name (gerne) zur Verfügung" / "beantwortet Ihnen Name"
     re.compile(
         rf'(?i:\b(?:steht\s+(?:ihnen|dir)|beantwortet\s+(?:ihnen|dir)?)\s+'
         rf'(?:bitte\s+|gerne\s+|jederzeit\s+){{0,2}})'
         rf'(?:(?P<hon>{_HONORIFIC_DE_RE})\s+)?({_TITLES_RE}){_FULL_NAME_RE.pattern}',
     ),
-    # English sentence patterns: "please contact / reach out to / send your application to [Ms.] Name"
     re.compile(
         rf'(?i:\b(?:please\s+)?(?:contact|reach\s+out\s+to|get\s+in\s+touch\s+with|'
         rf'send\s+(?:us\s+)?your\s+(?:application|cv|resume)\s+to|apply\s+to)\s+'
@@ -183,6 +189,43 @@ _CONTACT_HEADING_LINE_RE = re.compile(
     r'kontakt(?:person|daten)?|contact(?:\s+person)?|point\s+of\s+contact|'
     r'recruiting|recruiter(?:in)?|hiring\s+manager|fragen\s+zur\s+stelle|'
     r'bei\s+fragen|r(?:ü|ue)ckfragen)\b',
+    re.I,
+)
+
+_APPLICATION_PURPOSE = (
+    r'\b(?:bewerb\w*|bewirb\w*|unterlagen|lebenslauf|personal(?:referent|leiter|abteilung|wesen|verantwortlich)\w*|'
+    r'recruit\w*|talent\s+acquisition|human\s+resources|hiring\s+manager|'
+    r'applications?|apply|cv|resume)\b'
+)
+_TECHNICAL_PURPOSE = (
+    r'\b(?:fachlich\w*|inhaltlich\w*|fach(?:bereich|abteilung|frage|vorgesetzt)\w*|'
+    r'technische\w*\s+(?:r(?:ü|ue)ck)?fragen|aufgaben(?:gebiet|bereich)\w*|'
+    r'(?:technical|functional|role-specific)\s+(?:\w+\s+){0,2}(?:questions?|inquiries|enquiries|contact))\b'
+)
+_PURPOSE_RE = re.compile(rf'(?P<application>{_APPLICATION_PURPOSE})|(?P<technical>{_TECHNICAL_PURPOSE})', re.I)
+_BACKGROUND_MENTION_RE = re.compile(
+    r'\b(?:gegründet|gründete[nr]?|(?:mit)?gründer(?:in)?|inhaber(?:in)?|geschäftsführ\w*|vorstand\w*|'
+    r'founded|(?:co-?)?founders?|owned|owner|ceo|cto|led|headed)\b',
+    re.I,
+)
+_DIRECT_CONTACT_RE = re.compile(
+    r'\b(?:ansprech\w*|kontakt\w*|bewerb\w*|wenden|(?:rück|rueck)?fragen|contact|apply|applications?|questions?)\b',
+    re.I,
+)
+_SENTENCE_BREAK_RE = re.compile(
+    r'(?<!\bDr)(?<!\bProf)(?<!\bMr)(?<!\bMs)(?<!\bMx)(?<!\bMrs)(?<!\bz)(?<!\bH)(?<!\bbzw)[.!?](?=\s|$)|[;|•]'
+)
+
+_ROLE_MAILBOX_WORDS = frozenset({
+    'bewerbung', 'bewerbungen', 'bewerber', 'bewerbermanagement', 'job', 'jobs', 'hr', 'karriere', 'career',
+    'careers', 'recruiting', 'recruitment', 'recruiter', 'talent', 'talents', 'people', 'hiring', 'personal',
+    'personalabteilung', 'ausbildung', 'praktikum', 'praktika', 'team', 'info', 'mail', 'email', 'kontakt',
+    'contact', 'office', 'hello', 'hallo', 'support', 'service', 'no', 'noreply', 'reply', 'admin', 'stellen',
+    'application', 'applications', 'apply', 'work', 'join', 'us', 'de', 'en', 'at', 'ch', 'com', 'dach', 'eu',
+    'nord', 'sued', 'ost', 'west', 'gmbh', 'ag', 'group', 'kanzlei', 'praxis', 'buero', 'studio', 'agentur',
+})
+_SALUTATION_RE = re.compile(
+    r'^(?:sehr\s+geehrte[rs]?|liebe[rs]?|guten\s+tag|hallo|dear|hello|hi)\s+(?P<name>[^,!:\n]+?)\s*[,!:]?$',
     re.I,
 )
 
@@ -267,14 +310,13 @@ def _is_plausible_person_name(name: str, *, allow_single: bool = False) -> bool:
             return False
         if not word[0].isupper():
             return False
-        # Check hyphenated sub-parts too (e.g. "HR-Manager" is not a person name)
         parts = re.split(r"[-'’]", low)
         if low in _NON_PERSON_WORDS or any(part in _NON_PERSON_WORDS for part in parts):
             return False
     return non_particle >= min_words
 
 
-def _clean_lines(description: str) -> list[str]:
+def posting_lines(description: str) -> list[str]:
     if not description:
         return []
     text = _BLOCK_TAG_RE.sub('\n', str(description))
@@ -289,7 +331,7 @@ def _clean_lines(description: str) -> list[str]:
 
 
 def _strip_emails(text: str) -> str:
-    return re.sub(r'\S+@\S+', ' ', text)
+    return re.sub(r'\S+@\S+?(?=[.!?;]?(?:\s|$))', ' ', text)
 
 
 def _styled_caps_words(names: list[str]) -> dict[str, str]:
@@ -383,6 +425,70 @@ def _name_matches_email(full_name: str, email_addr: str) -> bool:
     return False
 
 
+def _surname_variants(surname: str) -> set[str]:
+    folded = _fold_ascii(surname)
+    plain = ''.join(
+        ch for ch in unicodedata.normalize('NFKD', surname.casefold().replace('ß', 'ss')) if not unicodedata.combining(ch)
+    )
+    variants: set[str] = set()
+    for value in (folded, plain):
+        parts = [part for part in re.split(r"[-'’]", value) if len(part) >= 2]
+        variants.update({*parts, ''.join(parts)})
+    return variants - {''}
+
+
+def _is_boilerplate_heading(name: str) -> bool:
+    return not _BOILERPLATE_HEADING_WORDS.isdisjoint(re.findall(r'[^\W\d_]+', str(name or '').casefold()))
+
+
+def personal_mailbox_names(address: str) -> tuple[str, ...]:
+    """Return the name parts of a `firstname.lastname@` mailbox, or an empty tuple for shared mailboxes."""
+    local, _, domain = _fold_ascii(str(address or '')).rpartition('@')
+    tokens = [re.sub(r'\d+$', '', token) for token in re.split(r'[._-]+', local)]
+    if not 2 <= len(tokens) <= 4 or not all(token.isalpha() for token in tokens):
+        return ()
+    if len(tokens[-1]) < 2 and len(tokens[0]) < 2:
+        return ()
+    if set(tokens) <= set(re.split(r'[.-]', domain)):
+        return ()
+    if any(
+        token in _ROLE_MAILBOX_WORDS or (token in _NON_PERSON_WORDS and token not in _PARTICLES)
+        for token in tokens
+    ):
+        return ()
+    return tuple(tokens)
+
+
+def mailbox_belongs_to(address: str, name: str) -> bool:
+    """Tell whether a mailbox address carries this person's surname."""
+    words = [word for word in str(name or '').split() if word.casefold() not in _PARTICLES]
+    if not words:
+        return False
+    variants = _surname_variants(words[-1])
+    local = _fold_ascii(str(address or '')).split('@', 1)[0]
+    if variants & {re.sub(r'\d+$', '', token) for token in re.split(r'[._-]+', local)}:
+        return True
+    initial = _fold_ascii(words[0])[:1] if len(words) > 1 else ''
+    return bool(initial) and any(local in (initial + surname, surname + initial) for surname in variants)
+
+
+def salutation_person(salutation: str) -> str | None:
+    """Return the person a salutation line addresses, or None when it greets a team."""
+    line = next((part.strip() for part in str(salutation or '').splitlines() if part.strip()), '')
+    match = _SALUTATION_RE.match(line)
+    if match is None:
+        return None
+    bare, _gender, _title = _strip_titles_and_honorifics(match.group('name'))
+    return bare if _is_plausible_person_name(bare, allow_single=True) else None
+
+
+def _greets_boilerplate_heading(salutation: str) -> bool:
+    line = next((part.strip() for part in str(salutation or '').splitlines() if part.strip()), '')
+    match = _SALUTATION_RE.match(line)
+    return (match is not None and _is_boilerplate_heading(match.group('name'))
+            and not re.search(r'\bteam\b', match.group('name'), re.I))
+
+
 def _from_metadata(raw_metadata: dict[str, Any] | None) -> ContactPerson | None:
     if not isinstance(raw_metadata, dict):
         return None
@@ -403,16 +509,15 @@ def _match_proposed_in_description(
     language: str,
 ) -> ContactPerson | None:
     bare_name, proposed_gender, proposed_title = _strip_titles_and_honorifics(proposed_name)
-    if (not bare_name or len(bare_name) > 200
+    if (not bare_name or len(bare_name) > 200 or _is_boilerplate_heading(bare_name)
             or not re.fullmatch(rf'{_NAME_WORD}(?: {_NAME_WORD})*', bare_name)
             or bare_name.split()[0].casefold() in {'mr', 'ms', 'mrs', 'miss', 'mx', 'dr', 'prof', 'frau', 'herr', 'herrn'}):
         return None
 
-    lines = _clean_lines(description)
+    lines = posting_lines(description)
     flat_no_email = _strip_emails(' '.join(lines))
 
     if language == 'de':
-        # 1. Explicit "Frau/Herr(n) [Prof./Dr.] [Optional first name(s)] <bare_name>"
         hon_exact = re.search(
             rf'(?<!\w)(Frau|Herrn?)\s+({_TITLES_RE}){re.escape(bare_name)}(?!\w)',
             flat_no_email,
@@ -427,9 +532,6 @@ def _match_proposed_in_description(
             titles = _normalize_title(hon_exact.group(2)) or proposed_title
             return ContactPerson(name=bare_name, gender=gender, title=titles, source='posting')
 
-        # 2. Gendered German contact role (e.g. "Ansprechpartnerin: Robin Hale",
-        #    "Ihre Ansprechpartnerin für diese Stelle ist Dr. Robin Hale",
-        #    or multi-line "Ihre Ansprechpartnerin\nRobin Hale")
         if len(bare_name.split()) >= 2:
             role_match = re.search(
                 rf'(?<!\w)(?P<role>{_FEMININE_ROLE_RE}|{_MASCULINE_ROLE_RE}){_GENDER_NEUTRAL_SUFFIX_NEG}'
@@ -442,7 +544,6 @@ def _match_proposed_in_description(
                 if gender_r in ('female', 'male'):
                     return ContactPerson(name=bare_name, gender=gender_r, title=titles, source='posting')
 
-            # Multi-line contact card: gendered heading on line i, bare_name on line i+1 or i+2
             for idx, line in enumerate(lines):
                 if not re.search(rf'(?<!\w){re.escape(bare_name)}(?!\w)', _strip_emails(line)):
                     continue
@@ -461,12 +562,10 @@ def _match_proposed_in_description(
                             titles = _normalize_title(title_in_line.group(1) if title_in_line else '') or proposed_title
                             return ContactPerson(name=bare_name, gender=gender_r, title=titles, source='posting')
 
-            # 3. Gender-neutral full name grounded verbatim in description in a contact context
             if _is_plausible_person_name(bare_name, allow_single=False):
                 name_match = re.search(rf'(?<!\w)({_TITLES_RE}){re.escape(bare_name)}(?!\w)', flat_no_email)
-                if name_match is not None:
+                if name_match is not None and not _named_only_as_background(lines, bare_name):
                     start, end = name_match.start(), name_match.end()
-                    # Check nearby context (same sentence / window) for contact cues, OR email/phone on adjacent lines
                     win_start = max(0, start - 90)
                     win_end = min(len(flat_no_email), end + 90)
                     window = flat_no_email[win_start:win_end]
@@ -483,31 +582,97 @@ def _match_proposed_in_description(
                         return ContactPerson(name=bare_name, gender='unknown', title=titles, source='posting')
         return None
 
-    # English: accept grounded name (full or single first name if explicitly proposed and present verbatim)
-    en_match = re.search(rf'(?<!\w)({_TITLES_RE}){re.escape(bare_name)}(?!\w)', flat_no_email)
-    if en_match is not None:
-        titles = _normalize_title(en_match.group(1)) or proposed_title
-        return ContactPerson(name=bare_name, gender=proposed_gender, title=titles, source='posting')
+    for idx, line in enumerate(lines):
+        for en_match in re.finditer(rf'(?<!\w)({_TITLES_RE}){re.escape(bare_name)}(?!\w)', _strip_emails(line)):
+            if _has_contact_context(lines, idx, en_match.start(), en_match.end()):
+                titles = _normalize_title(en_match.group(1)) or proposed_title
+                return ContactPerson(name=bare_name, gender=proposed_gender, title=titles, source='posting')
     return None
 
 
-def extract_contact_person(
-    description: str,
-    *,
-    raw_metadata: dict[str, Any] | None = None,
-    language: str = 'de',
-) -> ContactPerson | None:
-    """Deterministically extract a vacancy contact person grounded in posting text or metadata."""
-    meta_contact = _from_metadata(raw_metadata)
-    if meta_contact is not None:
-        return meta_contact
+def _sentence_span(line: str, start: int, end: int) -> tuple[int, int]:
+    left, right = 0, len(line)
+    for match in _SENTENCE_BREAK_RE.finditer(line):
+        if match.end() <= start:
+            left = match.end()
+        elif match.start() >= end:
+            right = match.start()
+            break
+    return left, right
 
-    lines = _clean_lines(description)
-    if not lines:
-        return None
 
-    # 1. Explicit gendered German contact role + name on the same line
-    for line in lines:
+def _is_name_card(line: str, start: int, end: int) -> bool:
+    return len(f'{line[:start]} {line[end:]}'.split()) <= 4
+
+
+def _is_background_mention(text: str, start: int, end: int) -> bool:
+    left, right = _sentence_span(text, start, end)
+    sentence = text[left:right]
+    return bool(_BACKGROUND_MENTION_RE.search(sentence)) and not _DIRECT_CONTACT_RE.search(sentence)
+
+
+def _named_only_as_background(lines: list[str], name: str) -> bool:
+    mentions = [
+        _is_background_mention(line, match.start(), match.end())
+        for line in map(_strip_emails, lines)
+        for match in re.finditer(rf'(?<!\w){re.escape(name)}(?!\w)', line)
+    ]
+    return bool(mentions) and all(mentions)
+
+
+def _has_contact_context(lines: list[str], idx: int, start: int, end: int) -> bool:
+    line = _strip_emails(lines[idx])
+    if _is_background_mention(line, start, end):
+        return False
+    left, right = _sentence_span(line, start, end)
+    if _CONTACT_CUE_RE.search(line[left:right]):
+        return True
+    if not _is_name_card(line, start, end):
+        return False
+    neighbors = ' '.join(lines[max(0, idx - 2):idx + 3])
+    return bool(_CONTACT_CUE_RE.search(neighbors) or _EMAIL_RAW_RE.search(neighbors) or _PHONE_LINE_RE.search(neighbors))
+
+
+def _last_purpose(text: str) -> str | None:
+    matches = list(_PURPOSE_RE.finditer(text))
+    return matches[-1].lastgroup if matches else None
+
+
+def _first_purpose(text: str) -> str | None:
+    match = _PURPOSE_RE.search(text)
+    return match.lastgroup if match else None
+
+
+def _contact_purpose(lines: list[str], idx: int, start: int, end: int) -> str:
+    line = _strip_emails(lines[idx])
+    left, right = _sentence_span(line, start, end)
+    lead, tail = line[left:start], line[end:right]
+    bracket = re.match(r'\s*\(([^)]*)\)', tail)
+    purpose = (
+        (_first_purpose(bracket.group(1)) if bracket else None)
+        or _last_purpose(lead.rsplit(',', 1)[-1])
+        or _first_purpose(tail.split(',', 1)[0])
+        or _last_purpose(lead)
+        or _first_purpose(tail)
+    )
+    if purpose:
+        return purpose
+    if idx + 1 < len(lines) and not lines[idx + 1].endswith(':') and len(lines[idx + 1].split()) <= 6:
+        purpose = _first_purpose(_strip_emails(lines[idx + 1]))
+    for back in (1, 2):
+        if purpose or idx - back < 0 or _EMAIL_RAW_RE.search(lines[idx - back]):
+            break
+        purpose = _last_purpose(lines[idx - back])
+    return purpose or 'general'
+
+
+def _name_position(line: str, name: str) -> tuple[int, int]:
+    start = line.find(name)
+    return (start, start + len(name)) if start >= 0 else (0, len(line))
+
+
+def _posting_contacts(lines: list[str]) -> Iterator[tuple[ContactPerson, int, int, int]]:
+    for idx, line in enumerate(lines):
         clean_line = _strip_emails(line)
         for match in _GENDERED_LABEL_RE.finditer(clean_line):
             candidate = match.group(match.lastindex).strip()
@@ -519,9 +684,9 @@ def extract_contact_person(
             else:
                 gender = _role_gender(match.group('role'))
             titles = _normalize_title(match.group('titles') or '')
-            return ContactPerson(name=candidate, gender=gender, title=titles, source='posting')
+            yield (ContactPerson(name=candidate, gender=gender, title=titles, source='posting'),
+                   idx, match.start(match.lastindex), match.end())
 
-    # 2. Explicit "Frau/Herr(n) [Prof./Dr.] <Name>" near a contact cue (same line or neighboring line)
     for idx, line in enumerate(lines):
         clean_line = _strip_emails(line)
         neighbors = ' '.join(lines[max(0, idx - 2):min(len(lines), idx + 3)])
@@ -532,12 +697,13 @@ def extract_contact_person(
             candidate = match.group('name').strip()
             if not _is_plausible_person_name(candidate, allow_single=True):
                 continue
+            if _is_background_mention(clean_line, match.start(), match.end()):
+                continue
             gender = 'female' if match.group('hon') == 'Frau' else 'male'
             titles = _normalize_title(match.group('titles') or '')
-            return ContactPerson(name=candidate, gender=gender, title=titles, source='posting')
+            yield (ContactPerson(name=candidate, gender=gender, title=titles, source='posting'),
+                   idx, match.start(), match.end())
 
-    # 3. Multi-line contact card: heading line (e.g. "Ihre Ansprechpartnerin" / "Kontakt")
-    #    followed within 1-2 lines by a standalone plausible person name
     for idx, line in enumerate(lines):
         heading = _CONTACT_HEADING_LINE_RE.match(_strip_emails(line))
         if heading is None:
@@ -552,22 +718,20 @@ def extract_contact_person(
         for offset in (1, 2):
             if idx + offset >= len(lines):
                 break
-            next_line = _strip_emails(lines[idx + offset]).strip(' ,;:|•·-–—')
+            next_line = _strip_emails(lines[idx + offset]).strip(' .,;:|•·-–—')
             if not next_line:
                 continue
             bare, hon_gender, titles = _strip_titles_and_honorifics(next_line)
             if _is_plausible_person_name(bare, allow_single=hon_gender != 'unknown'):
                 gender = hon_gender if hon_gender != 'unknown' else heading_gender
-                return ContactPerson(name=bare, gender=gender, title=titles, source='posting')
-            # Allow a role/department title line ("Personalabteilung" / "HR Manager") between heading and name
+                yield (ContactPerson(name=bare, gender=gender, title=titles, source='posting'),
+                       idx + offset, *_name_position(_strip_emails(lines[idx + offset]), bare))
+                break
             if offset == 1 and _ROLE_LINE_RE.search(next_line):
                 continue
             break
 
-    # 4. Gender-neutral / English inline contact labels ("Kontakt: Anna Müller",
-    #    "Ansprechpartner:in: Robin Hale", "Contact: Sarah Jenkins",
-    #    "Bei Fragen wenden Sie sich gerne an Max Mustermann")
-    for line in lines:
+    for idx, line in enumerate(lines):
         clean_line = _strip_emails(line)
         for pattern in _NEUTRAL_LABEL_PATTERNS:
             for match in pattern.finditer(clean_line):
@@ -576,13 +740,11 @@ def extract_contact_person(
                     continue
                 hon = next((g for g in match.groups() if g and g.casefold() in {'frau', 'herr', 'herrn'}), None)
                 gender = ('female' if hon.casefold() == 'frau' else 'male') if hon else 'unknown'
-                # Extract optional title group (the group right before candidate)
                 title_raw = match.group(match.lastindex - 1) if match.lastindex and match.lastindex >= 2 else ''
                 titles = _normalize_title(title_raw or '')
-                return ContactPerson(name=candidate, gender=gender, title=titles, source='posting')
+                yield (ContactPerson(name=candidate, gender=gender, title=titles, source='posting'),
+                       idx, match.start(match.lastindex), match.end())
 
-    # 5. Standalone name line immediately above a matching personal email address
-    #    (e.g. "Anna Müller\nHR Manager\nanna.mueller@firma.de")
     for idx, line in enumerate(lines):
         emails = _EMAIL_RAW_RE.findall(line)
         if not emails:
@@ -590,14 +752,56 @@ def extract_contact_person(
         for back in (1, 2):
             if idx - back < 0:
                 continue
-            prev_clean = _strip_emails(lines[idx - back]).strip(' ,;:|•·-–—')
+            prev_clean = _strip_emails(lines[idx - back]).strip(' .,;:|•·-–—')
             bare, hon_gender, titles = _strip_titles_and_honorifics(prev_clean)
             if not _is_plausible_person_name(bare, allow_single=False):
                 continue
             if any(_name_matches_email(bare, addr) for addr in emails):
-                return ContactPerson(name=bare, gender=hon_gender, title=titles, source='posting')
+                yield (ContactPerson(name=bare, gender=hon_gender, title=titles, source='posting'),
+                       idx - back, *_name_position(_strip_emails(lines[idx - back]), bare))
+                break
 
-    return None
+
+_PURPOSE_RANK = {'application': 1, 'general': 2, 'technical': 3}
+_MAX_CONTACT_CANDIDATES = 50
+
+
+def _ranked_contacts(
+    description: str,
+    *,
+    raw_metadata: dict[str, Any] | None = None,
+    recipient_email: str = '',
+) -> list[tuple[int, ContactPerson]]:
+    def rank(contact: ContactPerson, purpose: str) -> int:
+        if recipient_email and mailbox_belongs_to(recipient_email, contact.name):
+            return 0
+        return _PURPOSE_RANK[purpose]
+
+    ranked: list[tuple[int, ContactPerson]] = []
+    meta_contact = _from_metadata(raw_metadata)
+    if meta_contact is not None:
+        ranked.append((rank(meta_contact, 'application'), meta_contact))
+    lines = posting_lines(description)
+    for contact, idx, start, end in itertools.islice(_posting_contacts(lines), _MAX_CONTACT_CANDIDATES):
+        ranked.append((rank(contact, _contact_purpose(lines, idx, start, end)), contact))
+    ranked.sort(key=lambda item: item[0])
+    return ranked
+
+
+def extract_contact_person(
+    description: str,
+    *,
+    raw_metadata: dict[str, Any] | None = None,
+    language: str = 'de',
+    recipient_email: str = '',
+) -> ContactPerson | None:
+    """Deterministically extract the vacancy contact grounded in posting text or metadata.
+
+    The owner of `recipient_email` wins, then an explicit application contact, a general contact,
+    and last a contact named only for technical questions.
+    """
+    ranked = _ranked_contacts(description, raw_metadata=raw_metadata, recipient_email=recipient_email)
+    return ranked[0][1] if ranked else None
 
 
 def resolve_contact_person(
@@ -606,18 +810,26 @@ def resolve_contact_person(
     proposed_name: str = '',
     raw_metadata: dict[str, Any] | None = None,
     language: str = 'de',
+    recipient_email: str = '',
 ) -> ContactPerson | None:
     """Resolve a grounded vacancy contact person, validating any proposed name first and falling back deterministically."""
+    ranked = _ranked_contacts(description, raw_metadata=raw_metadata, recipient_email=recipient_email)
+    best = ranked[0] if ranked else None
     clean_proposed = ' '.join(str(proposed_name or '').split())
-    if clean_proposed:
-        matched = _match_proposed_in_description(description, clean_proposed, language=language)
-        if matched is not None:
-            return matched
-        # If the LLM proposed a name that did not match verbatim (e.g. garbled or fabricated
-        # like "Morgan Frost" or "Kim Hale"), do NOT replace it with another person if it was
-        # explicitly proposed — only fall back when proposed_name was empty.
-        return None
-    return extract_contact_person(description, raw_metadata=raw_metadata, language=language)
+    matched = (
+        _match_proposed_in_description(description, clean_proposed, language=language) if clean_proposed else None
+    )
+    if matched is None:
+        return best[1] if best else None
+    surname = matched.name.split()[-1].casefold()
+    proposed_rank = min(
+        (rank for rank, contact in ranked if contact.name.split()[-1].casefold() == surname),
+        default=_PURPOSE_RANK['general'],
+    )
+    outranked = best is not None and best[0] < proposed_rank and (
+        best[0] == 0 or proposed_rank == _PURPOSE_RANK['technical']
+    )
+    return best[1] if outranked else matched
 
 
 def discover_salutation(
@@ -627,11 +839,37 @@ def discover_salutation(
     proposed_name: str = '',
     raw_metadata: dict[str, Any] | None = None,
     language: str = 'de',
+    recipient_email: str = '',
 ) -> str:
     contact = resolve_contact_person(
         description,
         proposed_name=proposed_name,
         raw_metadata=raw_metadata,
         language=language,
+        recipient_email=recipient_email,
     )
     return format_salutation(contact, company=company, language=language)
+
+
+def salutation_matches_recipient(
+    recipient_email: str,
+    salutation: str,
+    *,
+    description: str = '',
+    raw_metadata: dict[str, Any] | None = None,
+) -> bool:
+    """Tell whether a salutation can go to a mailbox.
+
+    Team salutations and shared mailboxes always match. A personal mailbox, or one belonging to a contact
+    the posting names, must belong to the person the salutation addresses. A salutation that greets a posting
+    heading such as "Scam Awareness" never matches.
+    """
+    if _greets_boilerplate_heading(salutation):
+        return False
+    person = salutation_person(salutation)
+    if person is None or mailbox_belongs_to(recipient_email, person):
+        return True
+    if personal_mailbox_names(recipient_email):
+        return False
+    ranked = _ranked_contacts(description, raw_metadata=raw_metadata, recipient_email=recipient_email)
+    return not (ranked and ranked[0][0] == 0)

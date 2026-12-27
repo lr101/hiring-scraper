@@ -33,19 +33,13 @@ async function readTask(response: Response): Promise<Task | null> {
   return data?.task ?? null
 }
 
-/**
- * Document status for one application, with the action to (re)generate in place.
- * Generation runs on the server; this polls its task so progress shows live without leaving the page.
- */
 export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, status, onApplied, compact = false, leadingActions }: {
   profileId: number
   jobId: number
   documents: DocumentStatus | undefined
   jobOpen: boolean
-  /** The application's stage; controls quick stage buttons ("Mark as applied", "Mark as not interested" / "Mark as rejected"). */
   status?: ApplicationStatus
   onApplied?: (application: Application) => void
-  /** Compact unified footer bar for Journey expanded rows: "PDFs & copy" sits last so its tray opens directly underneath. */
   compact?: boolean
   leadingActions?: ReactNode
 }) {
@@ -189,10 +183,22 @@ export default function DocumentsPanel({ profileId, jobId, documents, jobOpen, s
             {task ? taskLabel(task) : 'Generating…'}
           </span>
         ) : pdfs.length > 0 ? (
-          <button type="button" className={`journey2-button${drawerOpen ? ' is-open' : ''}`}
-            aria-expanded={drawerOpen} onClick={() => setDrawerOpen(open => !open)}>
-            {hasCopy ? 'PDFs & copy' : 'PDFs'} {drawerOpen ? '▴' : '▾'}
-          </button>
+          <>
+            <button type="button" className={`journey2-button${drawerOpen ? ' is-open' : ''}`}
+              aria-expanded={drawerOpen} onClick={() => setDrawerOpen(open => !open)}>
+              {hasCopy ? 'PDFs & copy' : 'PDFs'} {drawerOpen ? '▴' : '▾'}
+            </button>
+            {canMarkApplied && (
+              <button
+                type="button"
+                className="journey2-button"
+                disabled={savingStage !== null}
+                onClick={() => void updateStage('waiting_for_reply')}
+              >
+                {savingStage === 'waiting_for_reply' ? 'Saving…' : 'Mark as applied'}
+              </button>
+            )}
+          </>
         ) : compactActionLabel ? (
           <button type="button" className="journey2-button" disabled={starting} onClick={() => void generate()}>
             {starting ? 'Starting…' : compactActionLabel}
@@ -267,7 +273,6 @@ const COPY_LABELS: Record<CopyField, string> = {
   contact_email: 'Email address', subject: 'Subject', email_body: 'Email text', letter_text: 'Letter text',
 }
 
-/** One-click copies of what an employer's form or mail needs, from the latest documents. */
 function CopyDetails({ profileId, jobId, letterVersion, showLabel = true }: {
   profileId: number
   jobId: number

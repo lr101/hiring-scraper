@@ -1,5 +1,3 @@
-/* Journey: an inbox-style list of applications, plus the job page's status panel and emails. */
-
 .content.journey2 { max-width: 1480px; padding-top: 18px; padding-bottom: 40px; }
 .journey2 { --j-line: var(--at-line); --j-muted: var(--at-muted); --j-ink: var(--at-ink); --j-surface: var(--at-surface); --j-subtle: var(--at-subtle); font-family: var(--at-sans); }
 
@@ -138,7 +136,6 @@
   .journey2-detail { padding-left: 16px; }
 }
 
-/* Emails, shared by the job page and preview. */
 .journey-emails-wrap { display: grid; gap: 6px; }
 .journey-emails-error { margin: 0; color: var(--at-danger); font-size: 12.5px; }
 .journey-emails { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; border: 1px solid var(--at-line); border-radius: var(--at-radius-sm); background: var(--at-surface); }
@@ -164,7 +161,6 @@
 .journey-email-btn:disabled { opacity: .6; cursor: default; }
 .journey-emails-empty { margin: 0; color: var(--at-muted); font-size: 13px; }
 
-/* Job page: status panel and emails section. */
 .job-status-panel { padding: 14px 16px; border: 1px solid var(--at-line); border-radius: var(--at-radius-md); background: var(--at-surface); font-size: 13.5px; }
 .job-status-panel dl { display: grid; gap: 10px; margin: 0; }
 .job-status-panel dt { color: var(--at-muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; }
@@ -178,7 +174,6 @@
 .job-emails h2 { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; font-size: 16px; }
 .job-emails-count { padding: 1px 7px; border-radius: 99px; background: var(--at-subtle); color: var(--at-muted); font-size: 12px; font-weight: 600; }
 
-/* Swipe left to dismiss, as in a mail app. */
 .journey2-row { position: relative; overflow: hidden; }
 .journey2-row-line { position: relative; z-index: 1; background: inherit; touch-action: pan-y; transition: transform 180ms cubic-bezier(.2,.8,.2,1); }
 .journey2-rows .journey2-row:not(.is-selected) .journey2-row-line { background: var(--at-surface); }
@@ -187,7 +182,6 @@
 .journey2-swipe-cue { position: absolute; inset: 0 0 auto auto; display: flex; align-items: center; justify-content: flex-end; width: 100%; height: 100%; max-height: 64px; padding-right: 18px; background: var(--at-subtle); color: var(--at-muted); font-size: 13px; font-weight: 600; }
 .journey2-swipe-cue.is-armed { background: var(--at-danger-soft); color: var(--at-danger); }
 
-/* Description excerpt in an expanded row. */
 .journey2-description { position: relative; max-height: 12em; overflow: hidden; margin: 0; font-size: 13.5px; line-height: 1.5; }
 .journey2-description::after { content: ''; position: absolute; inset: auto 0 0; height: 2.6em; background: linear-gradient(transparent, color-mix(in srgb, var(--at-subtle) 28%, var(--at-surface))); pointer-events: none; }
 .journey2-description.is-full { max-height: none; }
@@ -197,7 +191,6 @@
 .journey2-description p, .journey2-description ul { margin: 0 0 8px; }
 .journey2-description-toggle { margin-bottom: 6px; font-size: 13px; }
 
-/* Documents panel: live generation status and PDFs. */
 .documents-panel { display: grid; gap: 8px; }
 .documents-panel.is-compact { gap: 8px; }
 .documents-tray { display: grid; gap: 10px; padding: 12px 14px; border: 1px solid var(--at-line); border-radius: 10px; background: var(--at-surface); }
@@ -233,7 +226,6 @@
 .documents-panel-dismiss:hover:not(:disabled) { border-color: color-mix(in srgb, var(--at-danger) 35%, transparent); background: var(--at-danger-soft); color: var(--at-danger); }
 .documents-panel-dismiss:disabled { opacity: .6; cursor: default; }
 
-/* Stacked above the posting (preview, narrow job page) the panel is wide: documents get a full row, the rest share one. */
 .job-page-aside { container: job-status / inline-size; }
 .job-status-documents .documents-panel-status { color: var(--at-ink); font-size: 15px; font-weight: 650; }
 .job-status-documents .documents-panel-status.tone-ok { color: var(--at-ok); }
@@ -250,12 +242,10 @@
   .job-status-documents .documents-panel-footer { margin-left: auto; padding-top: 0; }
 }
 
-/* Changed since last visit */
 .journey2-row.is-unread .journey2-row-title { font-weight: 750; }
 .journey2-unread-dot { display: inline-block; width: 7px; height: 7px; margin: 0 7px 1px 0; border-radius: 50%; background: var(--at-primary); vertical-align: middle; }
 .journey2-change { flex: none; color: var(--at-primary); font-size: 11.5px; font-weight: 650; white-space: nowrap; }
 
-/* Copy-ready application details */
 .documents-copy { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--at-line) 75%, transparent); font-size: 12.5px; }
 .documents-copy.is-bare { padding-top: 0; border-top: 0; }
 .documents-copy-label { color: var(--at-muted); font-size: 11px; font-weight: 650; text-transform: uppercase; letter-spacing: .04em; margin-right: 2px; }
@@ -263,7 +253,6 @@
 .documents-copy button:hover { border-color: var(--at-primary-border); background: var(--at-subtle); }
 .documents-copy button.is-copied { border-color: var(--at-primary-border); background: var(--at-primary-soft); color: var(--at-primary); }
 
-/* Stage hint, guide and reasons */
 .journey2-guide-toggle { border: 0; background: none; cursor: pointer; font-family: inherit; }
 .journey2-guide { margin: 10px 0 4px; padding: 14px 16px; border: 1px solid var(--j-line); border-radius: var(--at-radius-md); background: var(--j-surface); color: var(--j-ink); }
 .journey2-flow { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; padding: 0; list-style: none; }
@@ -277,7 +266,6 @@
 .stage-note { display: flex; flex-direction: column; gap: 2px; margin: 4px 0 0; font-size: 12.5px; line-height: 1.45; color: var(--at-muted); }
 .stage-note-why { color: var(--at-ink-soft, var(--at-ink)); }
 
-/* Explore: same list as Journey, for jobs not decided yet */
 .explore2-toggle { height: 32px; padding: 0 11px; border: 1px solid var(--j-line); border-radius: 8px; background: var(--j-surface); color: var(--j-muted); font: 500 13px var(--at-sans); cursor: pointer; }
 .explore2-toggle:hover { color: var(--j-ink); }
 .explore2-toggle.is-on { border-color: var(--at-primary-border); background: var(--at-primary-soft); color: var(--at-primary); }

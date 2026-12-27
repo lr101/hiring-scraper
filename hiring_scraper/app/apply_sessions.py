@@ -18,8 +18,8 @@ from hiring_scraper.app.profiles import require_profile
 router = APIRouter(prefix='/api/v1', tags=['Apply sessions'])
 
 _CONTACT_FIELDS = ('salutation', 'first_name', 'last_name', 'birth_name', 'birth_date', 'birth_place',
-                   'nationality', 'email', 'phone', 'street', 'postal_code', 'city', 'country', 'linkedin',
-                   'website', 'portfolio', 'github', 'driving_licence', 'additional_information')
+                   'nationality', 'email', 'phone', 'street', 'house_number', 'postal_code', 'city',
+                   'country', 'linkedin', 'website', 'portfolio', 'github', 'driving_licence', 'additional_information')
 
 
 class StartRequest(BaseModel):
@@ -181,7 +181,7 @@ def _documents(session: Session, profile, job: Job):
 
 def _resolve_email_attachments(inv: dict, requested: list[str] | None) -> tuple[list[str], dict[str, tuple[str, bytes]]]:
     pending_names = {'cv': 'CV', 'cover_letter': 'Cover letter'}
-    if requested is None or len(requested) == 0:
+    if requested is None:
         selected_keys = list(inv['default_keys'])
     else:
         selected_keys = []
@@ -210,7 +210,8 @@ def _ordered_document_keys(files: dict[str, tuple[str, bytes]]) -> list[str]:
     )
 
 
-def _email_defaults(job: Job, language: str | None, letter_body: dict | None, name: str) -> dict[str, str]:
+def _email_defaults(job: Job, language: str | None, letter_body: dict | None, name: str,
+                    *, profile=None, recipient_email: str = '') -> dict[str, str]:
     from hiring_scraper.app import auto_apply
     doc_lang = _infer_doc_language(job, language)
     company_name = auto_apply.job_company_name(job) or ''
@@ -223,6 +224,8 @@ def _email_defaults(job: Job, language: str | None, letter_body: dict | None, na
         job_description=job.description or '',
         company_name=company_name,
         raw_metadata=raw_metadata,
+        recipient_email=recipient_email,
+        application_preferences=auto_apply.saved_application_preferences(profile, doc_lang),
     )
     return {'subject': subject, 'body': body}
 
@@ -251,10 +254,36 @@ def _tailored_cv_text(session: Session, profile_id: int, job_id: int) -> str:
     return _cv_text(row.body) if row is not None else ''
 
 
+MAX_CONTEXT_DESCRIPTION = 4000
+_CONTEXT_TAIL = 1500
+_CONTEXT_GAP = '\n\n[… posting shortened …]\n\n'
+
+
+def _shorten_posting(description: str) -> str:
+    if len(description) <= MAX_CONTEXT_DESCRIPTION:
+        return description
+    head = description[:MAX_CONTEXT_DESCRIPTION - _CONTEXT_TAIL - len(_CONTEXT_GAP)].rstrip()
+    return f'{head}{_CONTEXT_GAP}{description[-_CONTEXT_TAIL:].lstrip()}'
+
+
+def _application_answers(profile, language: str | None) -> dict:
+    from hiring_scraper.app import auto_apply
+    answers = {key: value for key, value in auto_apply.saved_application_preferences(profile, language).items()
+               if value not in ('', None)}
+    if answers.get('available_from'):
+        start_date = auto_apply.PostingApplicationRequirements(asks_start_date=True)
+        sentence = auto_apply.requested_fact_sentences(start_date, answers, language or 'en').get('start_date')
+        if sentence:
+            answers['start_date_sentence'] = sentence
+    return answers
+
+
 def _context(profile, job: Job, letter: str, *, cv_text: str = '', language: str | None = None) -> dict:
+    from hiring_scraper.app import auto_apply
     preferences = profile.preferences or {}
     details = preferences.get('application_details') or {}
-    facts = profile_data(profile, language=language)
+    facts = {**profile_data(profile, language=language),
+             'application_preferences': _application_answers(profile, language)}
     applicant = {'contact': {key: details[key] for key in _CONTACT_FIELDS if details.get(key)}}
     for key in ('work_history', 'education', 'languages', 'language_levels', 'cv_language_levels',
                 'certifications', 'application_preferences', 'experience_years', 'skills', 'cv_career_facts'):
@@ -265,7 +294,15 @@ def _context(profile, job: Job, letter: str, *, cv_text: str = '', language: str
                       'posting_url': job.url}
     description = (job.description or '').strip()
     if description:
-        job_info['description'] = description[:4000]
+        job_info['description'] = _shorten_posting(description)
+    requirements = auto_apply.extract_posting_requirements(description)
+    contact_person = _contact_person_payload(job, language=language)
+    job_info.update(
+        reference_code=requirements.reference_code,
+        asks_salary=requirements.asks_salary,
+        asks_start_date=requirements.asks_start_date,
+        contact_person=contact_person['name'] if contact_person else None,
+    )
     context: dict = {'job': job_info, 'applicant': applicant}
     if cv_text:
         context['tailored_cv_text'] = cv_text[:6000]
@@ -288,8 +325,8 @@ def apply_details(profile_id: int, job_id: int, session: Session = Depends(get_s
     language = letter_row.language if letter_row is not None else None
     details = (profile.preferences or {}).get('application_details') or {}
     name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
-    defaults = _email_defaults(job, language, letter_body, name)
-    contact_email = auto_apply.fallback_application_email(job, own=auto_apply.own_addresses(session))
+    contact_email = auto_apply.suggest_application_email(job, own=auto_apply.own_addresses(session))
+    defaults = _email_defaults(job, language, letter_body, name, profile=profile, recipient_email=contact_email or '')
     contact_person = _contact_person_payload(job, language=language)
     return {'subject': defaults['subject'], 'email_body': defaults['body'],
             'letter_text': _letter_text(letter_body) if letter_body else '',
@@ -327,8 +364,11 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
     letter, language, document_labels, letter_body = inv['letter'], inv['language'], dict(inv['labels']), inv['letter_body']
     cv_summary = _tailored_cv_text(session, profile_id, job.id)
     context = _context(profile, job, letter, cv_text=cv_summary, language=language)
-    email_defaults = _email_defaults(job, language, letter_body, name)
     own = auto_apply.own_addresses(session)
+    email_defaults = _email_defaults(
+        job, language, letter_body, name, profile=profile,
+        recipient_email=auto_apply.suggest_application_email(job, own=own) or '',
+    )
     factory = _session_factory(session)
     session.rollback()
     created_ref: list[apply_session.ApplySession] = []
@@ -395,7 +435,10 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
         pending_documents = list(inv['pending_keys'])
         filenames = dict(inv['filenames'])
         document_labels = dict(inv['labels'])
-        email_defaults = _email_defaults(job, inv['language'], inv['letter_body'], name)
+        suggested_to = auto_apply.suggest_application_email(job, own=auto_apply.own_addresses(session))
+        email_defaults = _email_defaults(
+            job, inv['language'], inv['letter_body'], name, profile=profile, recipient_email=suggested_to or '',
+        )
         contact_person = _contact_person_payload(job, language=inv['language'])
         profile_fields = apply_session.profile_handoff_fields({
             'applicant': {'contact': {key: details[key] for key in _CONTACT_FIELDS if details.get(key)}},
@@ -403,7 +446,6 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
         })
         if existing is None:
             limit = auto_apply.company_application_limit(session, profile_id, job)
-            suggested_to = auto_apply.fallback_application_email(job, own=auto_apply.own_addresses(session))
             if suggested_to:
                 reason = (
                     f'Found contact {contact_person["name"]} ({suggested_to}) in the posting.'
@@ -464,13 +506,14 @@ def discover_apply_contact(profile_id: int, request: ContactDiscoveryRequest, se
     description = job.description or ''
     title = job.title or ''
     own = auto_apply.own_addresses(session)
-    email_from_job = auto_apply.fallback_application_email(job, own=own)
-    contact_from_job = contact_discovery.extract_contact_person(description, raw_metadata=raw_metadata, language=language)
+    email_from_job = auto_apply.suggest_application_email(job, own=own)
+    contact_from_job = contact_discovery.extract_contact_person(
+        description, raw_metadata=raw_metadata, language=language, recipient_email=email_from_job or '',
+    )
     candidate_urls: list[str] = []
     for raw_url in (raw_metadata.get('apply_url'), job.url):
         if isinstance(raw_url, str) and apply_session.public_url(raw_url) and raw_url not in candidate_urls:
             candidate_urls.append(raw_url)
-    # Release DB connection before any outbound HTTP fetch.
     session.rollback()
 
     found_email = email_from_job
@@ -489,7 +532,7 @@ def discover_apply_contact(profile_id: int, request: ContactDiscoveryRequest, se
                 if found_contact is not None:
                     source = 'fetched'
             if found_email is None and not auto_apply._EMAIL_FORBIDDEN_RE.search(description):
-                found_email = auto_apply._extract_fallback_email_candidates(fetched_texts, own)
+                found_email = auto_apply.suggest_email_candidate(fetched_texts, own)
                 if found_email is not None:
                     source = 'fetched'
             if found_email is not None and found_contact is not None:

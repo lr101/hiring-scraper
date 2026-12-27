@@ -538,7 +538,6 @@ def _apply_board_jobs(session, feed: JobFeed, plans, omitted, company_address, c
     feed.job_count = len(plans)
     feed.status = "parsed" if complete and plans else "complete_empty" if complete else "incomplete"
     feed.last_checked_at = now
-    # A single posting page is an expected partial read, like the feed worker records it.
     feed.last_error = (None if complete or expected_partial else
                        "Discovery returned a partial job list; no jobs were closed.")
     feed.next_scan_at = now + timedelta(hours=FEED_INTERVAL_HOURS)
@@ -752,7 +751,6 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                 active = find_active_feed_by_canonical_key(session, c_key) if c_key else None
                 if board.get("html_page_kind") == "posting" or (
                         active is not None and active.company_id != company_id):
-                    # A retired posting page stays retired.
                     LOG.info("Skipping retired %s feed %s for company %s (%s)",
                              feed.provider, feed.id, company_id, board["feed_url"])
                     continue
@@ -760,7 +758,6 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
                     feed = active
                     feed_by_canonical[c_key] = active
                 else:
-                    # The page now lists jobs: scan it again so new vacancies are found.
                     LOG.info("Re-enabling retired %s feed %s for company %s: the page is now a listing (%s)",
                              feed.provider, feed.id, company_id, board["feed_url"])
                     feed.enabled = True

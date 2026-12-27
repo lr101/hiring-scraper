@@ -1415,7 +1415,7 @@ def list_jobs(latitude: float | None = Query(None, ge=-90, le=90),
     if tracking_profile is not None and items:
         cards = _stored_match_cards(session, tracking_profile.id, [item['id'] for item in items])
         for item in items:
-            if item['id'] in cards:  # unscored rows stay without the key, as before
+            if item['id'] in cards:
                 item['profile_match'] = cards[item['id']]
     if tracking_profile and job_status is None:
         application_counts.update(

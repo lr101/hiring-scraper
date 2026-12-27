@@ -10,14 +10,13 @@ from hiring_scraper.matching import plain_text
 
 _CASE_TRANSLATION = str.maketrans({'İ': 'i', 'ı': 'i', 'ſ': 's'})
 
-# Excluding one member excludes the whole family, so "Praktikant" also hides
-# "Praktikum" and "Internship". Families only expand terms the profile lists.
 EXCLUDED_TERM_FAMILIES: tuple[tuple[str, ...], ...] = (
     ('Praktikant', 'Praktikum', 'Pflichtpraktikum', 'Praxissemester', 'Intern', 'Internship'),
     ('Werkstudent', 'Working Student', 'Studentische Hilfskraft', 'Wissenschaftliche Hilfskraft',
      'Studenten', 'Studierende', 'Studierenden', 'Studentenjob', 'Student Assistant', 'Student Job', 'Student Jobs',
      'Student Internship', 'Student:in'),
-    ('Masterarbeit', 'Bachelorarbeit', 'Abschlussarbeit', 'Thesis', 'Masterthesis', 'Bachelorthesis'),
+    ('Masterarbeit', 'Bachelorarbeit', 'Abschlussarbeit', 'Thesis', 'Masterthesis', 'Bachelorthesis',
+     'Bachelorand', 'Masterand', 'Diplomand'),
     ('Ausbildung', 'Azubi', 'Auszubildende', 'Auszubildender', 'Ausbildungsplatz', 'Ausbildungsstelle',
      'Apprenticeship', 'Apprentice'),
     ('Duales Studium', 'Dualer Student', 'Duale Studentin', 'Dual Study', 'Dual Student'),
@@ -25,11 +24,13 @@ EXCLUDED_TERM_FAMILIES: tuple[tuple[str, ...], ...] = (
     ('Initiativbewerbung', 'Unsolicited Application', 'Speculative Application', 'Open Application'),
     ('Zeitarbeit', 'Arbeitnehmerüberlassung', 'Personalüberlassung', 'Leiharbeit'),
 )
-# A single word this long also matches as the tail of a German compound
-# ("Praktikant" in "Ferienpraktikant", "Vertrieb" in "Innenvertrieb").
 COMPOUND_TAIL_MIN_CHARS = 8
-# Whole words that end in an excluded term but mean something else.
-NOT_COMPOUND_TAILS = frozenset({'teilzeitarbeit', 'vollzeitarbeit'})
+COMPOUND_HEAD_MIN_CHARS = 5
+_COMPOUND_ROLE_TAILS = (
+    r's?(?:manager|director|lead|engineer|consultant|berater|leiter|mitarbeiter|specialist|'
+    r'coordinator|assistant|associate|executive|representative|entwickler|support|ops|operations)'
+)
+NOT_COMPOUND_TAILS = frozenset({'teilzeitarbeit', 'vollzeitarbeit', 'ausbildungsleiter', 'ausbildungsleiterin'})
 
 
 def _fold(text: str) -> str:
@@ -44,8 +45,8 @@ def excluded_term_pattern(term: str) -> re.Pattern[str]:
     words = [re.escape(word) for word in term.split()]
     body = r'[\s-]+'.join(words)
     lead = r'[^\W\d_]*' if len(words) == 1 and len(term) >= COMPOUND_TAIL_MIN_CHARS else ''
-    # Optional German feminine endings: Praktikantin, Werkstudentinnen.
-    return re.compile(rf'(?<![\w+#]){lead}{body}(?:in|innen)?(?![\w+#])', re.IGNORECASE)
+    tail = rf'(?:{_COMPOUND_ROLE_TAILS})?' if len(words) == 1 and len(term) >= COMPOUND_HEAD_MIN_CHARS else ''
+    return re.compile(rf'(?<![\w+#]){lead}{body}{tail}(?:in|innen)?(?![\w+#])', re.IGNORECASE)
 
 
 def excluded_term_variants(terms: Iterable[Any]) -> list[tuple[str, str]]:

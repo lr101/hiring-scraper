@@ -191,18 +191,29 @@ them as `needs_manual` blockers so you can complete them directly. Email verific
 unsupported forms and missing facts also require applicant input. Universal unattended completion on
 arbitrary employer sites is not guaranteed.
 
-Only `submit_application` can activate a recognised final-submit control. It permits one attempt,
-then refuses further mutations. `confirm_submission` requires new visible text explicitly confirming
-application receipt; registration success is not sufficient. Confirmed receipt moves the ledger to
-`sent` and Journey to `automated_application`. An unclear result, browser crash or timeout becomes
-`uncertain`, retains receipts and is never automatically retried. When the web form fails to complete
-*before* any submission attempt (`attempted = false`, e.g., CAPTCHA, account wall, or unsupported form)
-and SMTP + email channel are enabled, Radius checks for an unambiguous, non-forbidden employer email
-address (from the posting or discovered on the employer's page) and falls back to sending the application
-by email using the same verified CV and cover letter PDFs. If no valid fallback email exists, a known
-blocker becomes `needs_manual` and retains its reservation and daily slot: some websites save application
-data on intermediate steps or uploads. Only explicit `confirm_not_sent` resolution releases a
-reservation and its daily slot.
+Only `submit_application` can activate a recognised final-submit control. Before submitting, it
+verifies that an available CV (and any requested cover-letter file input) was uploaded, and that no
+enabled required field is empty or reporting a validation error. It clicks final submit at most once
+without retrying an ambiguous click error, then refuses further mutations. `confirm_submission`
+requires newly visible text explicitly confirming application receipt; registration success is not
+sufficient. Confirmed receipt moves the ledger to `sent` and Journey to `automated_application`. An
+unclear result, browser crash or timeout becomes `uncertain`, retains receipts and is never
+automatically retried. When the web form fails to complete *before* any submission attempt
+(`submit_clicked = false`, e.g., CAPTCHA, account/OTP wall, missing fact, or unavailable form) and
+SMTP + email channel are enabled, Radius checks `form_outcome` and only falls back to email for
+channel blockers (never for `posting_gone`, `posting_unclear`, or `not_eligible` outcomes, and never
+when the posting globally prohibits email applications). Before planning or sending, `posting_readiness`
+rejects explicitly expired postings and holds foreign-country or unusually thin postings for review.
+Fallback email discovery requires an unambiguous, non-forbidden employer email address that either
+carries explicit application intent or is a recruiting mailbox on the employer's domain (never
+addresses extracted from the browser assistant's own prose or questions-only contacts) and sends the
+same verified CV and cover letter PDFs. Before sending by email, Radius also verifies
+recipient-to-salutation consistency, posting-requested salary, start date, and reference codes, and
+email attachment size limits, routing missing or mismatched items to `needs_manual` with a specific
+reason. Changing a row's recipient clears any prior approval. If no valid fallback email exists, a
+known blocker becomes `needs_manual` and retains its reservation and daily slot unless the applicant
+dismisses a never-submitted form in Journey (`not_interested`) or resolves it with explicit
+`confirm_not_sent`.
 
 Existing `form_ready` rows of the current mode are picked up when website automation is enabled
 and live approval is off. With live approval on, use **Re-evaluate all** to route them to approval.

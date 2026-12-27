@@ -1,12 +1,26 @@
 from __future__ import annotations
 
+import math
+
 
 def _text(value) -> str:
     return value.strip() if isinstance(value, str) else ''
 
 
+EXPERIENCE_YEARS_SOURCE = 'profile:experience_years'
+
+
+def _experience_years(profile: dict) -> str:
+    value = profile.get('experience_years')
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        return ''
+    return f'Years of relevant professional experience: {value:g}'
+
+
 def profile_sources(profile: dict, *, compact_skills: bool = False) -> tuple[tuple[str, str], ...]:
     sources: list[tuple[str, str]] = []
+    if tenure := _experience_years(profile):
+        sources.append((EXPERIENCE_YEARS_SOURCE, tenure))
     cv_facts = profile.get('cv_career_facts') or {}
     for kind in ('experiences', 'education'):
         for index, entry in enumerate((cv_facts.get(kind) or [])[:40]):
@@ -30,7 +44,6 @@ def profile_sources(profile: dict, *, compact_skills: bool = False) -> tuple[tup
         if quote:
             reference = _text(entry.get('reference'))
             sources.append((f'duty_evidence[{index}]', f'{reference}: {quote}' if reference else quote))
-    # Multiple skills can share a single reference. Keep unrelated contexts separate.
     grouped: dict[tuple[str, str], list[str]] = {}
     named_notes = set()
     for name, evidence in (profile.get('skill_evidence') or {}).items():

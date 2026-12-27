@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass, replace
 import ipaddress
 import json
 import logging
@@ -42,6 +43,7 @@ _PROFILE_HANDOFF_FIELDS = (
     ('email', 'Email'),
     ('phone', 'Phone'),
     ('street', 'Street'),
+    ('house_number', 'House number'),
     ('postal_code', 'Postal code'),
     ('city', 'City'),
     ('country', 'Country'),
@@ -96,13 +98,14 @@ _CONSENT_WORDS = re.compile(
     r'talent ?pool|talentpool|newsletter|marketing|job ?alert|kontaktier)', re.I)
 
 _CAPTCHA_WORDS = re.compile(
-    r'captcha|recaptcha|hcaptcha|turnstile|altcha|not\s+a\s+robot|kein\s+roboter|'
+    r'captcha|recaptcha|hcaptcha|turnstile|altcha|friendlycaptcha|frc-captcha|not\s+a\s+robot|kein\s+roboter|'
+    r'anti.?roboter(?:-verifizierung)?|sicherheitspr(?:ü|ue)fung|sicherheitsabfrage|'
     r'verify\s+you\s+are\s+human|are\s+you\s+human|human\s+verification|'
-    r'mensch.*bestätig|bot\s+check|anti.?bot|security\s+challenge|datadome',
+    r'best(?:ä|ae)tigen\s+sie,\s+dass\s+sie\s+ein\s+mensch|mensch.*bestätig|bot\s+check|anti.?bot|security\s+challenge|datadome',
     re.I,
 )
 _CAPTCHA_HOSTS = re.compile(
-    r'recaptcha|hcaptcha|challenges\.cloudflare\.com|turnstile|altcha|arkoselabs|funcaptcha|geetest|datadome',
+    r'recaptcha|hcaptcha|challenges\.cloudflare\.com|turnstile|altcha|friendlycaptcha|arkoselabs|funcaptcha|geetest|datadome',
     re.I,
 )
 
@@ -126,6 +129,23 @@ def is_final_submit(control: dict) -> bool:
     if _SUBMIT_WORDS.search(text):
         return True
     return control.get('type') == 'submit' and not text
+
+
+def _page_key(url: str) -> str:
+    page, _, fragment = str(url or '').partition('#')
+    routed = f'#{fragment}' if fragment.startswith(('/', '!')) else ''
+    return page.rstrip('/') + routed
+
+
+@dataclass(frozen=True)
+class SessionUpload:
+    document: str
+    name: str
+    data: bytes
+
+    @property
+    def payload(self) -> dict:
+        return {'name': self.name, 'mimeType': 'application/pdf', 'buffer': self.data}
 
 
 _HOST_CACHE: dict[str, bool] = {}
@@ -292,11 +312,23 @@ _OBSERVE_JS = r"""
       item.value = clean(el.innerText, 300);
     } else {
       item.value = clean(el.value, 300);
+      if (!item.value) {
+        const container = el.closest('[class*="select"], .chosen-container, .select2-container, [role="combobox"]');
+        const display = container && container.querySelector(
+          '[class*="singleValue"], [class*="single-value"], .chosen-single span, .select2-selection__rendered'
+        );
+        if (display && shown(display)) {
+          const rendered = clean(display.innerText || display.textContent, 120);
+          if (rendered && !/^(?:please select|bitte wählen|bitte ausw|select\b|auswählen)/i.test(rendered)) {
+            item.value = rendered;
+          }
+        }
+      }
       if (el.maxLength > 0) item.max_length = el.maxLength;
       if (role === 'combobox' || el.getAttribute('aria-autocomplete') || el.getAttribute('list')) item.autocomplete = true;
     }
     const customMissing = !el.required && item.required &&
-      (typeof item.checked === 'boolean' ? !item.checked : !item.value);
+      (file ? !item.files.length : typeof item.checked === 'boolean' ? !item.checked : !item.value);
     const nativeMsg = clean(el.validationMessage || '', 120);
     if (nativeMsg && !item.disabled) item.native_error = nativeMsg;
     const message = nativeMsg || (el.getAttribute('aria-invalid') === 'true' ? 'Invalid value.' : '') ||
@@ -309,6 +341,37 @@ _OBSERVE_JS = r"""
   links.sort((a, b) => rank(a) - rank(b));
   buttons.sort((a, b) => rank(a) - rank(b));
   return {fields, buttons: buttons.slice(0, 150), links: links.slice(0, 150)};
+}
+"""
+
+_VISIBLE_TEXT_JS = r"""
+() => {
+  if (!document.body) return '';
+  const chunks = [];
+  const skipTag = (tag) => /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|SVG|HEAD)$/.test(tag);
+  const isVisibleEl = (el) => {
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+    const style = getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) return false;
+    if (el !== document.body && el.getClientRects().length === 0) return false;
+    return true;
+  };
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const value = (node.nodeValue || '').replace(/\s+/g, ' ').trim();
+      if (value) chunks.push(value);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE && node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) return;
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      if (skipTag(node.tagName) || !isVisibleEl(node)) return;
+      if (node.shadowRoot) walk(node.shadowRoot);
+    }
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(document.body);
+  return chunks.join('\n');
 }
 """
 
@@ -516,7 +579,9 @@ class ApplySession:
         self._agent_active = False
         self._refs: dict[str, object] = {}
         self._post_allowed_until = 0.0
-        self._last_http_status: int | None = None
+        self._target_http_status: int | None = None
+        self._target_pages: set[str] = {_page_key(url)}
+        self._uploads: dict[str, SessionUpload] = {}
         self._last_agent_message: str = ''
         self.stopped_without_finish: bool = False
         self._folder = Path(tempfile.mkdtemp(prefix='radius-apply-', dir='/tmp' if os.path.isdir('/tmp') else None))
@@ -611,9 +676,6 @@ class ApplySession:
         default_body = (self.email_defaults.get('body') or '').strip()
         body = str(args.get('body') or '').strip()
         if from_agent:
-            # The assistant may not word the application email: Radius's default comes from the
-            # reviewed cover letter. Its own text is a last resort and never volunteers salary or
-            # start date the posting did not ask for.
             posting = str((self.context.get('job') or {}).get('description') or '')
             body = default_body or auto_apply.drop_unrequested_terms(body, posting)
         if not body:
@@ -624,7 +686,7 @@ class ApplySession:
             raise ToolRefused('Email body is too long (maximum 20,000 characters).')
         raw_attachments = args.get('attachments')
         default_keys = self._default_attachment_keys()
-        if raw_attachments is None or (isinstance(raw_attachments, list) and len(raw_attachments) == 0):
+        if raw_attachments is None or (from_agent and raw_attachments == []):
             selected = list(default_keys)
         elif isinstance(raw_attachments, list):
             selected = []
@@ -758,11 +820,11 @@ class ApplySession:
         texts.extend(self.needs_user)
         if self.summary:
             texts.append(self.summary)
-        candidate = auto_apply._extract_fallback_email_candidates(texts, self.own_emails)
+        candidate = auto_apply.suggest_email_candidate(texts, self.own_emails)
         if candidate is None and self._filled_form_fields == 0:
             description = str((self.context.get('job') or {}).get('description') or '')
             if description and not auto_apply._EMAIL_FORBIDDEN_RE.search(description):
-                candidate = auto_apply._extract_fallback_email_candidates([description], self.own_emails)
+                candidate = auto_apply.suggest_email_candidate([description], self.own_emails)
         if candidate is None:
             return
         self.email_draft = {
@@ -893,12 +955,13 @@ class ApplySession:
                 else:
                     page = await self.browser_context.new_page()
                 await self._attach(page)
+                response = None
                 try:
                     response = await page.goto(self.start_url, wait_until='domcontentloaded', timeout=45_000)
-                    self._last_http_status = response.status if response is not None else None
                 except PlaywrightError as error:
                     self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
                 await self._settle()
+                self._record_page_status(self.start_url, response)
                 self.log('system', 'Application page opened.')
                 self.state = 'ready'
                 self.message = 'Page ready.'
@@ -1007,6 +1070,12 @@ class ApplySession:
         except PlaywrightError:
             pass
 
+    def _record_page_status(self, url: str, response) -> None:
+        if _page_key(url) != _page_key(self.start_url) or response is None:
+            return
+        self._target_http_status = response.status
+        self._target_pages.add(_page_key(self.page.url))
+
     def _file_requested(self, chooser):
         if chooser.page is self.page and not self._agent_active:
             self._chooser = (secrets.token_urlsafe(16), chooser)
@@ -1029,6 +1098,7 @@ class ApplySession:
                                        timeout=8000)
         except Exception as error:
             raise SessionError(409, 'Could not attach the PDF. Click the upload button again.') from error
+        self._uploads[document] = SessionUpload(document, filename, data)
         self.log('upload' if document != 'device' else 'system', f'File selected: {filename}')
 
     async def user_input(self, event: dict):
@@ -1098,6 +1168,34 @@ class ApplySession:
         path.write_bytes(data)
         path.chmod(0o600)
         return path
+
+    async def _held_uploads(self, element, document: str) -> list[SessionUpload]:
+        others = [upload for upload in self._uploads.values() if upload.document != document]
+        if not others:
+            return []
+        attached = await element.evaluate(
+            'el => el.multiple ? [...(el.files || [])].map(f => [f.name, f.size]) : []'
+        )
+        return [upload for upload in others if [upload.name, len(upload.data)] in attached]
+
+    async def _attach_upload(self, element, set_files, upload: SessionUpload) -> dict:
+        held = await self._held_uploads(element, upload.document)
+        await set_files([item.payload for item in (*held, upload)], timeout=8000)
+        self._uploads[upload.document] = upload
+        return {'files': [item.name for item in (*held, upload)]} if held else {}
+
+    async def _ab_input_holds_uploads(self, meta: dict, document: str) -> bool:
+        if not self._uploads.keys() - {document}:
+            return False
+        tag_token = f'ab-held-{secrets.token_hex(6)}'
+        frame, _dom = await self._probe_ab_dom(meta['snap'], meta['ab'], tag_token=tag_token)
+        if frame is None:
+            raise ToolRefused('Could not read the files already attached here. Use the f0eN ref of this file input.')
+        element = frame.locator(f'[data-radius-ab-probe="{tag_token}"]').first
+        try:
+            return bool(await self._held_uploads(element, document))
+        finally:
+            await element.evaluate('el => el.removeAttribute("data-radius-ab-probe")', timeout=2000)
 
     async def _page_form_stats(self) -> tuple[bool, int]:
         has_form = False
@@ -1204,7 +1302,6 @@ class ApplySession:
         )))
         is_captcha = is_captcha_text(captcha_haystack, frame_url=frame_url)
         if not is_captcha and snap.iframe_ref and getattr(self, 'page', None) is not None:
-            # Fail closed if any subframe is a known CAPTCHA provider and we couldn't pin the DOM frame.
             if frame is None and any(is_captcha_text('', frame_url=f.url) for f in self.page.frames[1:] if not f.is_detached()):
                 is_captcha = True
 
@@ -1321,7 +1418,6 @@ class ApplySession:
             if updated:
                 return {'value': updated, 'error': ''}
 
-        # Fallback: locate matching <input type="date"> by label in candidate frames.
         date_label = (meta['snap'].date_label or '').strip().lower()
         frames = [f for f in self.page.frames if not f.is_detached()]
         for cand_frame in frames:
@@ -1362,7 +1458,7 @@ class ApplySession:
             return
         except agent_browser.AgentBrowserError as error:
             if error.is_stale_ref:
-                raise ToolRefused(
+                raise ClickNotDelivered(
                     f'Ref {target!r} is no longer valid (a dropdown, modal, or page update changed the active refs). '
                     'Call observe again to get current refs.'
                 ) from None
@@ -1382,7 +1478,7 @@ class ApplySession:
                     await loc.evaluate('el => el.removeAttribute("data-radius-ab-probe")')
                 except PlaywrightError:
                     pass
-        raise ToolRefused(f'Control {target!r} is covered by another element. Dismiss any overlay or try select_option.')
+        raise ClickNotDelivered(f'Control {target!r} is covered by another element. Dismiss any overlay or try select_option.')
 
     async def _ab_guarded_click(self, meta: dict) -> dict | None:
         await self._check_not_captcha_ab(meta)
@@ -1401,7 +1497,7 @@ class ApplySession:
             return {'note': 'Dropdown/menu option selected; call observe to refresh page refs.'}
         return None
 
-    async def _ab_upload_file(self, meta: dict, filename: str, data: bytes) -> dict:
+    async def _ab_upload_file(self, meta: dict, upload: SessionUpload) -> dict:
         await self._check_not_captcha_ab(meta)
         if meta['is_choice'] and is_consent(meta['full_label']):
             raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it.')
@@ -1413,11 +1509,12 @@ class ApplySession:
             raise ToolRefused('This control would submit the application. Radius never submits. '
                               'Make sure everything is filled, then call finish.')
 
-        payload = {'name': filename, 'mimeType': 'application/pdf', 'buffer': data}
-        if meta['is_file_input']:
-            file_path = self._write_upload_file(filename, data)
+        filename = upload.name
+        if meta['is_file_input'] and not await self._ab_input_holds_uploads(meta, upload.document):
+            file_path = self._write_upload_file(filename, upload.data)
             try:
                 await self._ab.run('upload', meta['ref'], str(file_path), timeout=12.0)
+                self._uploads[upload.document] = replace(upload, name=file_path.name)
                 await self._settle(4000)
                 state = await self._ab_field_state(meta['ref'])
                 return {'uploaded': filename, **state}
@@ -1425,13 +1522,12 @@ class ApplySession:
                 if not error.is_not_file_input:
                     raise ToolRefused(f'Could not upload file to {meta["ref"]!r}: {error.message}') from None
 
-        # Resolve hidden <input type="file"> (inside, via label, or unambiguous sibling in dropzone container).
         tag_token = f'ab-up-{secrets.token_hex(6)}'
         frame, _dom = await self._probe_ab_dom(meta['snap'], meta['ab'], tag_token=tag_token)
         if frame is not None:
             loc = frame.locator(f'[data-radius-ab-probe="{tag_token}"]').first
             try:
-                state = await self._upload_to_locator_state(frame, loc, payload)
+                state = await self._upload_to_locator_state(frame, loc, upload)
                 await self._settle(4000)
                 return {'uploaded': filename, **state}
             finally:
@@ -1440,14 +1536,13 @@ class ApplySession:
                 except PlaywrightError:
                     pass
 
-        # Last fallback: intercept file chooser when clicking the agent-browser ref directly.
         try:
             async with self.page.expect_file_chooser(timeout=5000) as fc_info:
                 await self._ab_click_with_covered_fallback(meta)
             chooser = await fc_info.value
-            await chooser.set_files(payload)
+            attached = await self._attach_upload(chooser.element, chooser.set_files, upload)
             await self._settle(4000)
-            return {'uploaded': filename, 'value': filename, 'error': ''}
+            return {'uploaded': filename, 'value': filename, 'error': '', **attached}
         except PlaywrightError as error:
             raise ToolRefused(
                 'This control is not a file input and did not open a file chooser. '
@@ -1561,7 +1656,7 @@ class ApplySession:
             if document not in self.files:
                 raise ToolRefused(f'No {document!r} PDF is available. Available: {sorted(self.files) or "none"}.')
             filename, data = self.files[document]
-            result = await self._ab_upload_file(meta, filename, data)
+            result = await self._ab_upload_file(meta, SessionUpload(document, filename, data))
             self.log('upload', f'{label}: {filename}')
             return result
 
@@ -1599,7 +1694,6 @@ class ApplySession:
             if error.is_stale_ref:
                 raise ToolRefused(f'Ref {target!r} is no longer valid. Call observe again.') from None
             if not error.is_covered:
-                # Try clicking/toggling via DOM when hidden checkbox is styled via label.
                 pass
         tag_token = f'ab-chk-{secrets.token_hex(6)}'
         frame, _dom = await self._probe_ab_dom(meta['snap'], meta['ab'], tag_token=tag_token)
@@ -1722,13 +1816,13 @@ class ApplySession:
             url = str(args.get('url') or '').strip()
             if not public_url(url):
                 raise ToolRefused('Only public http(s) URLs can be opened.')
+            response = None
             try:
                 response = await self.page.goto(url, wait_until='domcontentloaded', timeout=30_000)
-                self._last_http_status = response.status if response is not None else None
             except PlaywrightError as error:
-                self._last_http_status = None
                 self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
             await self._settle(4000)
+            self._record_page_status(url, response)
             self.log('click', f'Opened {_preview(url, 120)}')
             return {'url': self.page.url, 'title': self.page_title}
         if name == 'go_back':
@@ -1853,8 +1947,8 @@ class ApplySession:
             if document not in self.files:
                 raise ToolRefused(f'No {document!r} PDF is available. Available: {sorted(self.files) or "none"}.')
             filename, data = self.files[document]
-            payload = {'name': filename, 'mimeType': 'application/pdf', 'buffer': data}
-            state = await self._upload_to_locator_state(self._refs[ref], locator, payload)
+            state = await self._upload_to_locator_state(
+                self._refs[ref], locator, SessionUpload(document, filename, data))
             self.log('upload', f'{label}: {filename}')
             await self._settle(4000)
             return {'uploaded': filename, **state}
@@ -1874,13 +1968,13 @@ class ApplySession:
             except PlaywrightError:
                 pass
 
-    async def _upload_to_locator_state(self, frame, locator, payload: dict) -> dict:
+    async def _upload_to_locator_state(self, frame, locator, upload: SessionUpload) -> dict:
         is_file_input = await locator.evaluate(
             'el => el.tagName === "INPUT" && (el.type || "").toLowerCase() === "file"'
         )
         if is_file_input:
-            await locator.set_input_files(payload, timeout=8000)
-            return await self._field_state(locator)
+            attached = await self._attach_upload(locator, locator.set_input_files, upload)
+            return {**await self._field_state(locator), **attached}
 
         target_tag = f'radius-upload-{secrets.token_hex(6)}'
         resolved = await locator.evaluate(
@@ -1908,8 +2002,8 @@ class ApplySession:
         if resolved:
             target = frame.locator(f'[data-radius-upload-target="{target_tag}"]').first
             try:
-                await target.set_input_files(payload, timeout=8000)
-                return await self._field_state(target)
+                attached = await self._attach_upload(target, target.set_input_files, upload)
+                return {**await self._field_state(target), **attached}
             finally:
                 try:
                     await target.evaluate('el => el.removeAttribute("data-radius-upload-target")', timeout=2000)
@@ -1932,8 +2026,8 @@ class ApplySession:
                 except PlaywrightError:
                     await locator.evaluate('el => el.click()')
             chooser = await fc_info.value
-            await chooser.set_files(payload)
-            return await self._field_state(locator)
+            attached = await self._attach_upload(chooser.element, chooser.set_files, upload)
+            return {**await self._field_state(locator), **attached}
         except PlaywrightError as error:
             raise ToolRefused(
                 'This control is not a file input and did not open a file chooser. '
@@ -2043,7 +2137,7 @@ class ApplySession:
             if index == 0 or data['fields'] or data['buttons']:
                 frames.append({'frame': index, 'url': frame.url[:200], **data})
             try:
-                ftext = await frame.evaluate('() => document.body ? document.body.innerText : ""')
+                ftext = await frame.evaluate(_VISIBLE_TEXT_JS)
                 if ftext and ftext.strip():
                     text_parts.append(ftext)
             except PlaywrightError:
@@ -2147,6 +2241,10 @@ class ApplySession:
 
 
 class ToolRefused(Exception):
+    pass
+
+
+class ClickNotDelivered(ToolRefused):
     pass
 
 

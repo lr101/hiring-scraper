@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 _CACHE_MAX_SIZE = 256
 _CACHE_TTL_SECONDS = 6 * 3600
-_CACHE: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+_CACHE: OrderedDict[tuple[str, str], tuple[float, str, str | None]] = OrderedDict()
 _CONTACT_CACHE: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
 _CACHE_LOCK = Lock()
 
@@ -156,16 +156,18 @@ def _title_match_score(candidate: str, target: str) -> float:
     t_clean = _clean_text(_GENDER_TAG_RE.sub('', target)).casefold()
     if not c_clean or not t_clean:
         return 0.0
-    if c_clean == t_clean or t_clean in c_clean:
+    if c_clean == t_clean:
         return 1.0
-    if c_clean in t_clean and len(c_clean) >= max(12, int(len(t_clean) * 0.7)):
+    if t_clean in c_clean:
         return 0.95
+    if c_clean in t_clean and len(c_clean) >= max(12, int(len(t_clean) * 0.7)):
+        return 0.9
     c_toks = _norm_title_tokens(candidate)
     t_toks = _norm_title_tokens(target)
     if not c_toks or not t_toks:
         return 0.0
     overlap = len(c_toks & t_toks)
-    return overlap / max(len(t_toks), 1)
+    return min(0.89, overlap / max(len(t_toks), 1))
 
 
 def _in_boilerplate_ancestor(node: _Element) -> bool:
@@ -190,53 +192,43 @@ def _walk_elements(node: _Element):
             yield from _walk_elements(child)
 
 
-def _find_card_detail_url(html_text: str, page_url: str, job_title: str) -> str | None:
-    if not job_title.strip():
-        return None
-    parser = _TreeParser()
-    try:
-        parser.feed(html_text)
-        parser.close()
-    except Exception:
-        return None
-    root = parser.root
-    base_host = website_domain(page_url)
-    page_clean, _ = _normalize_fetch_url(page_url)
+def _is_ancestor(ancestor: _Element, node: _Element) -> bool:
+    cur = node.parent
+    while cur is not None:
+        if cur is ancestor:
+            return True
+        cur = cur.parent
+    return False
 
-    heading_tags = {'h1', 'h2', 'h3', 'h4', 'h5', 'strong', 'a'}
-    best_node: _Element | None = None
-    best_score = 0.0
-    for node in _walk_elements(root):
-        if node.tag not in heading_tags or _in_boilerplate_ancestor(node):
-            continue
-        text = _visible_text(node)
-        if not text or len(text) > 180:
-            continue
-        score = _title_match_score(text, job_title)
-        if score > best_score and score >= 0.65:
-            best_score = score
-            best_node = node
-            if score == 1.0 and node.tag in {'h1', 'h2', 'h3', 'h4'}:
-                break
 
-    if best_node is None:
-        return None
-
-    # If the matched heading itself is an anchor to a detail page, prefer it directly.
-    if best_node.tag == 'a' and best_node.attrs.get('href'):
-        resolved = _resolve_same_site_detail(page_url, page_clean, base_host, best_node.attrs['href'])
+def _card_detail_link(
+    heading_node: _Element,
+    page_url: str,
+    page_clean: str,
+    base_host: str,
+    job_title: str,
+) -> tuple[_Element, str | None]:
+    if heading_node.tag == 'a' and heading_node.attrs.get('href'):
+        resolved = _resolve_same_site_detail(page_url, page_clean, base_host, heading_node.attrs['href'])
         if resolved:
-            return resolved
+            return heading_node, resolved
 
-    # Walk up from the heading to a compact card container (stop before wrapping multiple job headings).
-    card = best_node
-    parent = best_node.parent
+    for descendant in _walk_elements(heading_node):
+        if descendant is heading_node or descendant.tag != 'a':
+            continue
+        href = (descendant.attrs.get('href') or '').strip()
+        resolved = _resolve_same_site_detail(page_url, page_clean, base_host, href)
+        if resolved:
+            return heading_node, resolved
+
+    card = heading_node
+    parent = heading_node.parent
     for _ in range(5):
         if parent is None or parent.tag in {'body', 'html', 'main'}:
             break
         sibling_headings = [
             el for el in _walk_elements(parent)
-            if el is not best_node and el.tag == best_node.tag and len(_visible_text(el)) >= 8
+            if el is not heading_node and el.tag == heading_node.tag and len(_visible_text(el)) >= 8
         ]
         if len(sibling_headings) >= 1:
             break
@@ -245,7 +237,6 @@ def _find_card_detail_url(html_text: str, page_url: str, job_title: str) -> str 
         card = parent
         parent = parent.parent
 
-    # Look for a detail CTA link inside the card first, then any link containing a matching slug.
     title_tokens = _norm_title_tokens(job_title)
     best_link: str | None = None
     best_link_score = 0
@@ -271,7 +262,69 @@ def _find_card_detail_url(html_text: str, page_url: str, job_title: str) -> str 
         if score > best_link_score:
             best_link_score = score
             best_link = resolved
-    return best_link if best_link_score >= 3 else None
+    return card, best_link if best_link_score >= 3 else None
+
+
+def _find_card_detail_url(html_text: str, page_url: str, job_title: str) -> str | None:
+    if not job_title.strip():
+        return None
+    parser = _TreeParser()
+    try:
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        return None
+    root = parser.root
+    base_host = website_domain(page_url)
+    page_clean, _ = _normalize_fetch_url(page_url)
+
+    heading_tags = {'h1', 'h2', 'h3', 'h4', 'h5', 'strong', 'a'}
+    raw_matches: list[tuple[_Element, float]] = []
+    for node in _walk_elements(root):
+        if node.tag not in heading_tags or _in_boilerplate_ancestor(node):
+            continue
+        text = _visible_text(node)
+        if not text or len(text) > 180:
+            continue
+        score = _title_match_score(text, job_title)
+        if score >= 0.65:
+            raw_matches.append((node, score))
+
+    if not raw_matches:
+        return None
+
+    deduped: list[tuple[_Element, float]] = []
+    for node, score in raw_matches:
+        replaced = False
+        skip = False
+        for idx, (existing, existing_score) in enumerate(deduped):
+            if _is_ancestor(existing, node) or _is_ancestor(node, existing):
+                if score > existing_score or (score == existing_score and node.tag == 'a' and existing.tag != 'a'):
+                    deduped[idx] = (node, score)
+                replaced = True
+                skip = True
+                break
+        if not skip and not replaced:
+            deduped.append((node, score))
+
+    best_score = max(score for _, score in deduped)
+    if best_score == 1.0:
+        contenders = [node for node, score in deduped if score == 1.0]
+    else:
+        floor = max(0.65, best_score - 0.1)
+        contenders = [node for node, score in deduped if score >= floor]
+
+    resolved_pairs = [
+        _card_detail_link(node, page_url, page_clean, base_host, job_title)
+        for node in contenders
+    ]
+    distinct_urls = {url for _, url in resolved_pairs if url}
+    if len(distinct_urls) != 1:
+        return None
+    resolved_cards = {id(card) for card, url in resolved_pairs if url}
+    if any(url is None and id(card) not in resolved_cards for card, url in resolved_pairs):
+        return None
+    return next(iter(distinct_urls))
 
 
 def _resolve_same_site_detail(page_url: str, page_clean: str, base_host: str, href: str) -> str | None:
@@ -413,7 +466,6 @@ def _trim_around_posting(text: str, job_title: str) -> str:
         char_count += len(cleaned_line) + 1
         if char_count >= MAX_POSTING_CHARS:
             break
-    # Drop trailing blank lines and dangling short fragment (e.g. truncated heading like "What Yo").
     while trimmed and not trimmed[-1].strip():
         trimmed.pop()
     while len(trimmed) >= 2 and trimmed[-1].strip() and len(trimmed[-1].strip()) <= 16 and not trimmed[-1].strip().endswith(('.', '!', '?')) and not trimmed[-2].strip():
@@ -547,7 +599,6 @@ def extract_full_posting_text(
 
     candidates: list[str] = []
 
-    # 1. Check structured extraction (JSON-LD JobPosting / microdata / detail sections).
     try:
         extracted = extract_html_jobs(body[:MAX_HTML_BYTES], page_url)
     except Exception:
@@ -568,7 +619,6 @@ def extract_full_posting_text(
     if best_structured and not _TRUNCATION_TAIL_RE.search(best_structured):
         candidates.append(_trim_around_posting(best_structured, job_title))
 
-    # 2. Clean main-content extraction with nav/header/footer/cookie boilerplate stripped.
     cleaned_html = _strip_boilerplate_html(html_text)
     cleaned_text = description_text(cleaned_html) or ''
     if cleaned_text:
@@ -576,7 +626,6 @@ def extract_full_posting_text(
         if focused:
             candidates.append(focused)
 
-    # Pick the richest valid candidate that isn't a login wall and relates to the posting.
     title_tokens = _norm_title_tokens(job_title)
     valid = []
     for cand in candidates:
@@ -686,35 +735,43 @@ def fetch_posting_contact_text(
     return extracted or None
 
 
-def fetch_full_posting_description(
+def fetch_posting_detail(
     url: str | None,
     *,
     job_title: str = '',
     existing_description: str = '',
     force: bool = False,
     client_factory: Any = None,
-) -> str | None:
-    """Fetch and extract the full job posting description when the stored description is thin or truncated.
+) -> tuple[str | None, str | None]:
+    """Fetch the full posting description and resolved detail URL when a listing is thin, truncated, or synthetic.
 
-    Must only be called outside DB write transactions. Fails open (returns None) on any network,
-    SSRF, bot-challenge, or parsing error so application preparation degrades gracefully.
+    Returns ``(description, detail_url)`` where ``detail_url`` is populated only when a multi-role
+    listing unambiguously resolves to a single verified detail page matching ``job_title``.
+    Must only be called outside DB write transactions. Fails open on any error.
     """
     if not force and not needs_full_posting_fetch(existing_description, url):
-        return None
+        return None, None
     fetch_url, _ = _normalize_fetch_url(url)
     if not fetch_url:
-        return None
+        return None, None
 
     cache_key = (fetch_url, _clean_text(job_title).casefold())
+    existing_len = len((existing_description or '').strip())
     now = time.monotonic()
     with _CACHE_LOCK:
         cached = _CACHE.get(cache_key)
         if cached is not None and now - cached[0] < _CACHE_TTL_SECONDS:
             _CACHE.move_to_end(cache_key)
-            result = cached[1]
-            return result if result and len(result) >= len(existing_description.strip()) + _MIN_GAIN_CHARS else None
+            cached_desc, cached_detail_url = cached[1], cached[2]
+            desc = (
+                cached_desc
+                if cached_desc and len(cached_desc) >= max(_MIN_ENRICHED_CHARS, existing_len + _MIN_GAIN_CHARS)
+                else None
+            )
+            return desc, cached_detail_url
 
     extracted = ''
+    resolved_detail_url: str | None = None
     try:
         client = (
             client_factory()
@@ -730,13 +787,12 @@ def fetch_full_posting_description(
         record, body = client.get(fetch_url)
         content_type = str(record.get('content_type') or '').casefold()
         if record.get('state') != 'ok' or not body or (content_type and 'html' not in content_type):
-            return None
+            return None, None
         final_url = str(record.get('final_url') or fetch_url)
         html_text = _decode_html(body)
         if challenges.is_bot_challenge(html_text):
-            return None
+            return None, None
 
-        # Check if this is a multi-role listing card pointing to a dedicated detail page.
         detail_url = _find_card_detail_url(html_text, final_url, job_title)
         if detail_url:
             detail_rec, detail_body = client.get(detail_url)
@@ -746,25 +802,57 @@ def fetch_full_posting_description(
                 and detail_body
                 and (not detail_ct or 'html' in detail_ct)
             ):
-                extracted = extract_full_posting_text(
+                detail_final_url = str(detail_rec.get('final_url') or detail_url)
+                detail_extracted = extract_full_posting_text(
                     detail_body,
-                    str(detail_rec.get('final_url') or detail_url),
+                    detail_final_url,
                     job_title=job_title,
                 )
+                if detail_extracted:
+                    extracted = detail_extracted
+                    normalized_detail = _normalize_fetch_url(detail_final_url)[0] or detail_url
+                    normalized_listing = _normalize_fetch_url(final_url)[0] or fetch_url
+                    if normalized_detail != normalized_listing:
+                        resolved_detail_url = normalized_detail
 
         if not extracted:
             extracted = extract_full_posting_text(body, final_url, job_title=job_title)
     except Exception as exc:
         logger.debug('Full posting fetch skipped for %s: %s', fetch_url, exc)
-        return None
+        return None, None
 
     with _CACHE_LOCK:
-        _CACHE[cache_key] = (now, extracted)
+        _CACHE[cache_key] = (now, extracted, resolved_detail_url)
         _CACHE.move_to_end(cache_key)
         while len(_CACHE) > _CACHE_MAX_SIZE:
             _CACHE.popitem(last=False)
 
-    existing_len = len((existing_description or '').strip())
-    if extracted and len(extracted) >= max(_MIN_ENRICHED_CHARS, existing_len + _MIN_GAIN_CHARS):
-        return extracted
-    return None
+    description = (
+        extracted
+        if extracted and len(extracted) >= max(_MIN_ENRICHED_CHARS, existing_len + _MIN_GAIN_CHARS)
+        else None
+    )
+    return description, resolved_detail_url
+
+
+def fetch_full_posting_description(
+    url: str | None,
+    *,
+    job_title: str = '',
+    existing_description: str = '',
+    force: bool = False,
+    client_factory: Any = None,
+) -> str | None:
+    """Fetch and extract the full job posting description when the stored description is thin or truncated.
+
+    Must only be called outside DB write transactions. Fails open (returns None) on any network,
+    SSRF, bot-challenge, or parsing error so application preparation degrades gracefully.
+    """
+    description, _detail_url = fetch_posting_detail(
+        url,
+        job_title=job_title,
+        existing_description=existing_description,
+        force=force,
+        client_factory=client_factory,
+    )
+    return description

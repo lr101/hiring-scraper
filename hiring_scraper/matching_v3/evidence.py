@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 
 from hiring_scraper.job_analysis import VERSION as ANALYSIS_VERSION, clean_text, profile_units
-from hiring_scraper.matching_v3.profile_text import profile_roles
+from hiring_scraper.matching_v3.profile_text import EXPERIENCE_YEARS_SOURCE, profile_roles
 from hiring_scraper.semantic_matching import MODEL_KEY as EMBEDDING_MODEL_KEY
 
 RERANK_MODEL_REPO = 'ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF'
@@ -23,8 +23,6 @@ EVIDENCE_REVISION = 'evidence-v3'
 VERSION = f'{EVIDENCE_REVISION}|{RERANK_MODEL_KEY}|{EMBEDDING_MODEL_KEY}'
 UNITS_VERSION = f'units-v1|{EMBEDDING_MODEL_KEY}'
 
-# Static mode (no reranker): E5 cosine similarity mapped linearly onto support. A narrow span spreads
-# raw scores, so calibration stays shallow and cannot amplify the bounded language/visa deduction.
 SIMILARITY_SUPPORT_FLOOR = 0.84
 SIMILARITY_SUPPORT_CEILING = 0.87
 CANDIDATES_PER_ITEM = 8
@@ -32,6 +30,8 @@ WORK_CANDIDATES = 3
 ROLE_CANDIDATES = 4
 DOMAIN_CANDIDATES = 6
 MAX_SCORED_ITEMS = 28
+WORK_UNIT_SOURCES = ('cv.experiences', 'cv.de.experiences', 'experience', 'summary')
+EDUCATION_UNIT_SOURCES = ('cv.education', 'cv.de.education')
 GATED_KINDS = frozenset({'language', 'authorization'})
 FORMAL_KINDS = frozenset({'education', 'certification'})
 _SOFT_TRAIT = re.compile(
@@ -54,6 +54,7 @@ _TECHNICAL_TERM = re.compile(
     r'|\bkundenengagement\w*|\bmotivational interview\w*',
     re.IGNORECASE,
 )
+_TENURE_CLAIM = re.compile(r'\byears?\b|jahre|jährig', re.IGNORECASE)
 _EXPERIENCE_CLAIM = re.compile(r'erfahrung|experience|jahre|years|kenntnis|knowledge|abschluss|degree|studium', re.IGNORECASE)
 
 
@@ -110,6 +111,19 @@ def scored_items(analysis: dict) -> list[dict[str, Any]]:
         keep_req = [item for item in requirements if item['ref'] in kept]
         items = duties[:MAX_SCORED_ITEMS - len(keep_req)] + keep_req
     return items
+
+
+def is_work_unit(unit: dict[str, Any]) -> bool:
+    return str(unit.get('source') or '').startswith(WORK_UNIT_SOURCES)
+
+
+def _candidate_units(ranked: list[int], work: Sequence[bool], tenure: int | None) -> list[int]:
+    reserved = [tenure] if tenure is not None and tenure not in ranked[:CANDIDATES_PER_ITEM] else []
+    limit = CANDIDATES_PER_ITEM - len(reserved)
+    candidates = ranked[:limit]
+    missing_work = max(0, WORK_CANDIDATES - sum(bool(work[index]) for index in candidates))
+    extra = [index for index in ranked[limit:] if work[index]][:missing_work]
+    return candidates[:limit - len(extra)] + extra + reserved
 
 
 def rerank_query(item: dict[str, Any], context: str) -> str:
@@ -236,13 +250,11 @@ def compute_evidence(
         item_matrix /= np.maximum(np.linalg.norm(item_matrix, axis=1, keepdims=True), 1e-9)
         similarities = item_matrix @ matrix.T
         work = np.array([unit['source'].startswith(('cv.', 'experience', 'duty_evidence')) for unit in units])
+        tenure = next((index for index, unit in enumerate(units) if unit['source'] == EXPERIENCE_YEARS_SOURCE), None)
         for item, row in zip(items, similarities):
-            ranked = [int(index) for index in np.argsort(-row)]
-            candidates = ranked[:CANDIDATES_PER_ITEM]
-            missing_work = WORK_CANDIDATES - sum(bool(work[index]) for index in candidates)
-            if missing_work > 0:
-                extra = [index for index in ranked[CANDIDATES_PER_ITEM:] if work[index]][:missing_work]
-                candidates = candidates[:CANDIDATES_PER_ITEM - len(extra)] + extra
+            ranked = [int(index) for index in np.argsort(-row) if rerank is not None or index != tenure]
+            wants_tenure = rerank is not None and item['type'] == 'requirement' and _TENURE_CLAIM.search(item['text'])
+            candidates = _candidate_units(ranked, work, tenure if wants_tenure else None)
             item_plans.append((item, row, candidates))
             similarity_answers.append([similarity_support(row[index]) for index in candidates])
             requests.append((rerank_query(item, context), [units[index]['text'] for index in candidates]))
@@ -255,7 +267,7 @@ def compute_evidence(
             similarity_answers.append([similarity_support(value) for value in documents @ query])
         requests.append((f'Job title: {context}. Is this the same kind of role as the candidate\'s target or past role?',
                          [roles[index] for index in role_candidates]))
-    work_units = [index for index, unit in enumerate(units) if unit['source'].startswith(('cv.', 'experience', 'summary'))]
+    work_units = [index for index, unit in enumerate(units) if is_work_unit(unit)]
     domain_chosen: list[int] = []
     domain_similarities: list[float] = []
     field = '; '.join(part for part in (analysis.get('occupation'), analysis.get('industry')) if part)

@@ -5,12 +5,12 @@ import json
 import math
 import os
 import re
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from functools import lru_cache
+from functools import cached_property, lru_cache
 
-from sqlalchemy import Integer, and_, case, cast, exists, func, literal, literal_column, not_, or_, select, union_all
+from sqlalchemy import Integer, and_, case, cast, exists, func, inspect as sa_inspect, literal, literal_column, not_, or_, select, union_all
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from hiring_scraper.app.job_location_scope import germany_bounds
@@ -19,7 +19,7 @@ from hiring_scraper.app.models import (
 )
 from hiring_scraper.gates.excluded_title import excluded_term_matches
 from hiring_scraper.job_analysis import VERSION as ANALYSIS_VERSION
-from hiring_scraper.matching_v3.profile_text import profile_roles, profile_sources
+from hiring_scraper.matching_v3.profile_text import EXPERIENCE_YEARS_SOURCE, profile_roles, profile_sources
 from hiring_scraper.matching_v3.score import FEEDBACK_MAX_POINTS
 from hiring_scraper.matching_v3.static_analysis import PROVIDER as STATIC_PROVIDER
 from hiring_scraper.semantic_matching import MODEL_KEY as EMBEDDING_MODEL_KEY
@@ -250,6 +250,14 @@ class FeedbackCentroids:
     def active(self) -> bool:
         return self.positive is not None or self.negative is not None
 
+    @cached_property
+    def fingerprint(self) -> str | None:
+        if not self.active:
+            return None
+        sides = [None if side is None else [round(value, 6) for value in side]
+                 for side in (self.positive, self.negative)]
+        return hashlib.sha256(json.dumps(sides, separators=(',', ':')).encode('utf-8')).hexdigest()[:24]
+
 
 def feedback_centroids(examples: Iterable[tuple[str, Sequence[float]]], *,
                        min_samples: int = FEEDBACK_MIN_SAMPLES) -> FeedbackCentroids:
@@ -294,8 +302,20 @@ def feedback_score_points(adjustment: float) -> float:
     return round(_clamp_feedback(adjustment) / FEEDBACK_MAX_PRERANK * FEEDBACK_MAX_POINTS, 2)
 
 
+def _has_semantic_documents_table(session) -> bool:
+    if session is None:
+        return False
+    get_bind = getattr(session, 'get_bind', None)
+    if get_bind is None:
+        return True
+    bind = get_bind()
+    return bind is not None and sa_inspect(bind).has_table(SemanticSearchDocument.__tablename__)
+
+
 def load_feedback_centroids(session, profile_ids: Iterable[int] | None = None, *,
                             max_examples: int = FEEDBACK_MAX_EXAMPLES) -> dict[int, FeedbackCentroids]:
+    if not _has_semantic_documents_table(session):
+        return {}
     ranked = (
         select(
             JobApplication.profile_id.label('profile_id'),
@@ -320,9 +340,52 @@ def load_feedback_centroids(session, profile_ids: Iterable[int] | None = None, *
     ranked = ranked.subquery()
     examples: dict[int, list[tuple[str, Sequence[float]]]] = {}
     for profile_id, status, embedding in session.execute(
-            select(ranked.c.profile_id, ranked.c.status, ranked.c.embedding).where(ranked.c.rank <= max_examples)):
+            select(ranked.c.profile_id, ranked.c.status, ranked.c.embedding)
+            .where(ranked.c.rank <= max_examples).order_by(ranked.c.profile_id, ranked.c.rank)):
         examples.setdefault(profile_id, []).append((status, embedding))
     return {profile_id: feedback_centroids(rows) for profile_id, rows in examples.items()}
+
+
+@dataclass(frozen=True)
+class PairFeedback:
+    points: float = 0.0
+    fingerprint: str | None = None
+
+
+NO_FEEDBACK = PairFeedback()
+FEEDBACK_VECTOR_BATCH = 800
+
+
+@dataclass(frozen=True)
+class JourneyFeedback:
+    centroids: Mapping[int, FeedbackCentroids] = field(default_factory=dict)
+    vectors: Mapping[int, Sequence[float]] = field(default_factory=dict)
+
+    def for_pair(self, profile_id: int | None, job_id: int | None) -> PairFeedback:
+        centroids = self.centroids.get(profile_id)
+        points = feedback_score_points(feedback_adjustment(self.vectors.get(job_id), centroids))
+        return PairFeedback(points, centroids.fingerprint) if points else NO_FEEDBACK
+
+
+def load_journey_feedback(session, job_ids: Iterable[int | None], profile_ids: Iterable[int | None], *,
+                          centroids: Mapping[int, FeedbackCentroids] | None = None) -> JourneyFeedback:
+    jobs = sorted({job_id for job_id in job_ids if job_id is not None})
+    profiles = sorted({profile_id for profile_id in profile_ids if profile_id is not None})
+    if session is None or not jobs or not profiles or not _has_semantic_documents_table(session):
+        return JourneyFeedback()
+    loaded = load_feedback_centroids(session, profiles) if centroids is None else centroids
+    active = {profile_id: loaded[profile_id] for profile_id in profiles
+              if profile_id in loaded and loaded[profile_id].active}
+    if not active:
+        return JourneyFeedback()
+    vectors: dict[int, Sequence[float]] = {}
+    for start in range(0, len(jobs), FEEDBACK_VECTOR_BATCH):
+        vectors.update((row.entity_id, row.embedding) for row in session.execute(
+            select(SemanticSearchDocument.entity_id, SemanticSearchDocument.embedding).where(
+                SemanticSearchDocument.entity_type == 'job',
+                SemanticSearchDocument.model_revision == EMBEDDING_MODEL_KEY,
+                SemanticSearchDocument.entity_id.in_(jobs[start:start + FEEDBACK_VECTOR_BATCH]))))
+    return JourneyFeedback(active, vectors)
 
 
 def recent_publication_clause(max_days: int | None = None):
@@ -346,7 +409,6 @@ def fresh_job_clause(max_days: int | None = None):
         Job.raw_metadata['detail_state'].as_string() == 'ok',
         changed.between(cutoff, func.to_char(literal_column('current_date'), 'YYYY-MM-DD')),
     )
-    # Only read large JSON payloads for older listings on the relevant feeds.
     regional_feeds = select(JobFeed.id).where(JobFeed.provider == 'arbeitsagentur').correlate(None)
     return case((recent_publication_clause(days), True),
                 (Job.feed_id.in_(regional_feeds), func.coalesce(verified_edit, False)), else_=False)
@@ -488,7 +550,6 @@ def enqueue_priority_if_needed(session, job_id: int, *, is_active: bool) -> bool
     from hiring_scraper.app import remote_matching
     current = [JobAnalysis.job_id == job_id, JobAnalysis.version == ANALYSIS_VERSION, JobAnalysis.status == 'ok']
     if remote_matching.mode() != STATIC_PROVIDER:
-        # A static analysis is only a stand-in once a model is selected again.
         current.append(func.coalesce(JobAnalysis.payload['provider'].as_string(), '') != STATIC_PROVIDER)
     has_current = session.scalar(select(JobAnalysis.job_id).where(*current)) is not None
     if has_current:
@@ -527,7 +588,7 @@ def profile_embedding_text(preferences: dict) -> str:
         parts.append('Summary: ' + _clip(summary, _PROFILE_SUMMARY_CHARS))
     seen = {part.casefold() for part in parts} | {role.casefold() for role in roles[:10]}
     for source_key, snippet in profile_sources(preferences):
-        if source_key in ('summary', 'skills'):
+        if source_key in ('summary', 'skills', EXPERIENCE_YEARS_SOURCE):
             continue
         clean = _clip(snippet, _PROFILE_SNIPPET_CHARS)
         if clean and clean.casefold() not in seen:

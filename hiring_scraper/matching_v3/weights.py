@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-VERSION = 'v3-evidence-7'
+VERSION = 'v3-evidence-8'
 
 COMPONENT_WEIGHTS: dict[str, float] = {
     'duties': 0.32,
@@ -25,7 +25,7 @@ ROLE_SOURCE_FACTORS: dict[str, float] = {
     'past_excluded': 0.4,
 }
 
-SENIORITY_STEP_UP: tuple[float, ...] = (0.0, 0.0, 2.0, 4.0, 5.0, 5.0)
+SENIORITY_STEP_UP: tuple[float, ...] = (0.0, 0.0, 7.0, 4.0, 5.0, 5.0)
 SENIORITY_STEP_DOWN = 3.0
 
 SOFT_PENALTIES: dict[str, float] = {
@@ -35,6 +35,12 @@ SOFT_PENALTIES: dict[str, float] = {
     'language_visa_flag_max': 5.0,
     'total_soft_penalty_cap': 20.0,
 }
+
+MUST_GAP_MIN_REQUIREMENTS = 3
+MUST_GAP_MIN_COVERAGE = 0.5
+MUST_GAP_BASE_PENALTY = 2.0
+MUST_GAP_MAX_PENALTY = 50.0
+MUST_GAP_SCORE_CEILINGS: tuple[float, float] = (45.0, 60.0)
 
 CALIBRATION_KNOTS: tuple[tuple[float, float], ...] = (
     (-8.0, 0.0),
@@ -63,8 +69,6 @@ LUNA_CALIBRATION_KNOTS: tuple[tuple[float, float], ...] = (
     (63.8, 86.45), (70.16, 90.97), (78.64, 96.51), (100.0, 100.0),
 )
 
-# Fitted on the public DEV split from E5-only evidence (python -m tests.eval.fit_v3 --provider static
-# --keep-weights). Kept shallow so the bounded language/visa deduction stays within five points.
 STATIC_CALIBRATION_KNOTS: tuple[tuple[float, float], ...] = (
     (-8.0, 0.0), (-2.0, 4.0), (0.0, 10.0), (1.0, 14.0), (2.0, 17.0), (3.0, 20.0), (5.0, 23.0), (7.5, 27.0),
     (21.25, 29.17), (26.94, 34.52), (38.3, 50.27), (52.55, 63.99), (57.07, 66.02), (71.65, 80.18),

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { SkeletonBlock, SkeletonLine } from '../Skeleton'
+import { missingFormFields, type Profile, type WebFormField } from '../profile'
 import { sheetImportMessage } from '../sheetImport'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
@@ -124,7 +125,38 @@ export function autoApplyStatusMeta(
   return { tone, label }
 }
 
+const webFormFieldLabels: Record<WebFormField, string> = {
+  postal_code: 'Postal code',
+  house_number: 'House number',
+  birth_date: 'Date of birth',
+  notice_period: 'Notice period',
+}
+
+export function WebFormReadiness({ profile }: { profile: Profile | null }) {
+  const missing = profile ? missingFormFields(profile) : []
+  if (!profile || missing.length === 0) return null
+  return (
+    <div className="settings-row">
+      <div className="settings-row-label">
+        <h3>Unlock more web forms</h3>
+        <p>Portals such as Brunel, metafinanz and REWAG ask for details your profile doesn’t have yet.</p>
+      </div>
+      <div className="settings-row-control">
+        <div className="auto-apply-mailbox">
+          {missing.map(field => (
+            <span key={field} className="auto-apply-chip auto-apply-chip-skipped">{webFormFieldLabels[field]}</span>
+          ))}
+        </div>
+        <a className="settings-inline-link" href={`/profile/${profile.id}/edit#profile-details`}>
+          Add in Profile <span aria-hidden="true">→</span>
+        </a>
+      </div>
+    </div>
+  )
+}
+
 type AutoApplyConfigPanelProps = {
+  profile?: Profile | null
   settings: AutoApplySettingsData
   liveStatus: AutoApplyLiveStatus
   saving: boolean
@@ -158,6 +190,7 @@ type AutoApplyConfigPanelProps = {
 }
 
 export function AutoApplyConfigPanel({
+  profile = null,
   settings,
   liveStatus,
   saving,
@@ -309,6 +342,8 @@ export function AutoApplyConfigPanel({
             )}
           </div>
         </div>
+
+        <WebFormReadiness profile={profile} />
 
         <div className="settings-row">
           <div className="settings-row-label">
@@ -552,12 +587,10 @@ export function AutoApplyConfigPanel({
   )
 }
 
-/**
- * Self-contained Auto-apply settings section embedded directly inside SettingsPage.
- */
 export function AutoApplySettingsSection() {
   const [savedSettings, setSavedSettings] = useState<AutoApplySettingsData | null>(null)
   const [liveStatus, setLiveStatus] = useState<AutoApplyLiveStatus | null>(null)
+  const [profile, setProfile] = useState<Profile | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -613,6 +646,20 @@ export function AutoApplySettingsSection() {
     void load(controller.signal)
     return () => controller.abort()
   }, [load])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    fetch(`${API}/api/v1/profiles`, { cache: 'no-store', signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) return
+        const data: { items: Profile[] } = await response.json()
+        setProfile(data.items[0] ?? null)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setProfile(null)
+      })
+    return () => controller.abort()
+  }, [])
 
   const refreshLiveStatus = useCallback(async () => {
     try {
@@ -823,6 +870,7 @@ export function AutoApplySettingsSection() {
           {actionError && <p className="settings-error" role="alert">{actionError}</p>}
 
           <AutoApplyConfigPanel
+            profile={profile}
             settings={savedSettings}
             liveStatus={liveStatus}
             saving={saving}

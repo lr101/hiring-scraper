@@ -300,6 +300,79 @@ def posting_targets(session, job_id) -> dict | None:
     return {key: analysis.payload.get(key) or [] for key in ('duties', 'requirements')}
 
 
+_CONTACT_METADATA_KEYS = (
+    'contact_name',
+    'contact_person',
+    'contact_email',
+    'recruiter_name',
+    'recruiter',
+    'hiring_manager',
+    'contact',
+)
+_CONTACT_METADATA_SUBKEYS = ('name', 'full_name', 'email', 'title', 'salutation')
+
+
+def _whitelisted_contact_metadata(raw_metadata: Any) -> dict[str, Any]:
+    if not isinstance(raw_metadata, dict):
+        return {}
+    filtered: dict[str, Any] = {}
+    for key in _CONTACT_METADATA_KEYS:
+        value = raw_metadata.get(key)
+        if isinstance(value, str):
+            cleaned = ' '.join(value.split())[:200]
+            if cleaned:
+                filtered[key] = cleaned
+        elif isinstance(value, dict):
+            nested: dict[str, str] = {}
+            for subkey in _CONTACT_METADATA_SUBKEYS:
+                subval = value.get(subkey)
+                if isinstance(subval, str):
+                    cleaned = ' '.join(subval.split())[:200]
+                    if cleaned:
+                        nested[subkey] = cleaned
+            if nested:
+                filtered[key] = nested
+    return filtered
+
+
+def _restore_fetched_posting(inputs: Any, saved: Any) -> dict[str, Any] | None:
+    if not isinstance(saved, dict):
+        return None
+    saved_desc = saved.get('description')
+    if not isinstance(saved_desc, str) or not saved_desc.strip():
+        return None
+    current_desc = str(inputs.job.get('description') or '')
+    if len(saved_desc.strip()) > len(current_desc.strip()):
+        inputs.job['description'] = saved_desc
+        saved_company = str(saved.get('company_name') or '').strip()
+        if saved_company and saved_company.casefold() != str(inputs.job.get('company_name') or '').strip().casefold():
+            inputs.job['company_name'] = saved_company
+            inputs.job.pop('company_profile', None)
+            inputs.job.pop('company_website', None)
+        if saved.get('clear_targets'):
+            inputs.targets = None
+        info = saved.get('info')
+        return dict(info) if isinstance(info, dict) else {'attempted': True, 'fetched': True}
+    return None
+
+
+def _restore_revise_job_snapshot(fields: dict[str, Any], body: dict[str, Any]) -> None:
+    review_sources = body.get('review_sources') if isinstance(body, dict) else None
+    saved_job = review_sources.get('job') if isinstance(review_sources, dict) else None
+    if not isinstance(saved_job, str) or not saved_job.strip():
+        return
+    job = fields.get('job')
+    if not isinstance(job, dict):
+        return
+    current_snapshot = '\n'.join(
+        str(job[key]).strip()
+        for key in ('title', 'company_name', 'location', 'company_profile', 'company_research', 'description')
+        if job.get(key)
+    )
+    if len(saved_job.strip()) > len(current_snapshot.strip()) + 100:
+        job['description'] = saved_job.strip()
+
+
 def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple[dict, int]:
     profile = session.get(UserProfile, profile_id)
     job = session.get(Job, job_id)
@@ -315,6 +388,18 @@ def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple
 
     company = job_employer_name(job)
     company_profile, company_website = employer_metadata(job)
+    source_company = job.feed.company if job.feed is not None else None
+    if (
+        job.employer_company is None
+        and source_company is not None
+        and company
+        and company.casefold() != (source_company.name or '').strip().casefold()
+    ):
+        raw_meta = job.raw_metadata if isinstance(job.raw_metadata, dict) else {}
+        org = raw_meta.get('hiring_organization') if isinstance(raw_meta.get('hiring_organization'), dict) else {}
+        org_name = str(org.get('name') or '').strip()
+        if not org_name or org_name.casefold() != company.casefold():
+            company_profile, company_website = '', ''
     job_payload = {
         'title': job.title,
         'company_name': company,
@@ -322,6 +407,9 @@ def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple
         'url': job.url,
         'description': job.description or '',
     }
+    contact_metadata = _whitelisted_contact_metadata(getattr(job, 'raw_metadata', None))
+    if contact_metadata:
+        job_payload['raw_metadata'] = contact_metadata
     if company_profile:
         job_payload['company_profile'] = company_profile
     if company_website:
@@ -456,19 +544,25 @@ def run_prepare(profile_id, request, progress):
         photo = _photo(session, profile_id)
     inputs = _preparation_input(fields)
     digest = pipeline.input_digest(inputs)
+    fetch_checkpoint_key = f'posting_fetch:{digest}'
+    posting_fetch_info: dict[str, Any] = {'attempted': False, 'fetched': False}
+    restored_info = _restore_fetched_posting(inputs, progress.load(fetch_checkpoint_key))
+    if restored_info is not None:
+        posting_fetch_info = restored_info
     if request.get('layout_repair'):
         return _run_layout_repair(profile_id, request, progress, inputs, digest, photo)
     posting_url = str(inputs.job.get('url') or '').strip()
-    posting_fetch_info: dict[str, Any] = {'attempted': False, 'fetched': False}
-    if posting_url and not progress.cancelled():
+    if restored_info is None and posting_url and not progress.cancelled():
         from hiring_scraper.app import contact_discovery
         from hiring_scraper.app.posting_fetch import (
+            _norm_title_tokens,
             fetch_full_posting_description,
             fetch_posting_contact_text,
             needs_full_posting_fetch,
         )
 
         previous_description = str(inputs.job.get('description') or '')
+        had_targets = inputs.targets is not None
         if needs_full_posting_fetch(previous_description, posting_url):
             posting_fetch_info = {
                 'attempted': True,
@@ -480,7 +574,7 @@ def run_prepare(profile_id, request, progress):
                 job_title=str(inputs.job.get('title') or ''),
                 existing_description=previous_description,
             )
-            if fetched_description:
+            if fetched_description and len(fetched_description.strip()) > len(previous_description.strip()):
                 inputs.job['description'] = fetched_description
                 posting_fetch_info['fetched'] = True
                 posting_fetch_info['chars_after'] = len(fetched_description)
@@ -490,18 +584,59 @@ def run_prepare(profile_id, request, progress):
                 if (req_count == 0 or req_count + duty_count < 3) and len(fetched_description) >= len(previous_description) + 400:
                     inputs.targets = None
         current_description = str(inputs.job.get('description') or '')
-        if contact_discovery.extract_contact_person(current_description, language=inputs.language) is None:
+        contact_meta = pipeline._contact_metadata_for_discovery(inputs.job.get('raw_metadata'))
+        if contact_discovery.extract_contact_person(
+            current_description, raw_metadata=contact_meta, language=inputs.language,
+        ) is None:
             contact_text = fetch_posting_contact_text(
                 posting_url,
                 job_title=str(inputs.job.get('title') or ''),
             )
             if contact_text:
+                title_tokens = _norm_title_tokens(str(inputs.job.get('title') or ''))
+                contact_matches_title = (
+                    not title_tokens
+                    or any(tok in contact_text.casefold() for tok in title_tokens)
+                )
+                if (
+                    not posting_fetch_info.get('fetched')
+                    and contact_matches_title
+                    and len(contact_text.strip()) >= max(350, len(current_description.strip()) + 150)
+                ):
+                    inputs.job['description'] = contact_text
+                    current_description = contact_text
+                    posting_fetch_info['attempted'] = True
+                    posting_fetch_info.setdefault('chars_before', len(previous_description))
+                    posting_fetch_info['fetched'] = True
+                    posting_fetch_info['chars_after'] = len(contact_text)
+                    existing_targets = inputs.targets or {}
+                    req_count = len(existing_targets.get('requirements') or [])
+                    duty_count = len(existing_targets.get('duties') or [])
+                    if (req_count == 0 or req_count + duty_count < 3) and len(contact_text) >= len(previous_description) + 400:
+                        inputs.targets = None
                 discovered = contact_discovery.extract_contact_person(contact_text, language=inputs.language)
                 if discovered is not None:
-                    contact_prefix = 'Frau ' if discovered.gender == 'female' else ('Herr ' if discovered.gender == 'male' else '')
-                    contact_line = f'Kontakt: {contact_prefix}{" ".join(filter(None, (discovered.title, discovered.name)))}'
-                    inputs.job['description'] = f'{current_description}\n\n{contact_line}'.strip()
+                    if contact_discovery.extract_contact_person(current_description, language=inputs.language) is None:
+                        contact_prefix = 'Frau ' if discovered.gender == 'female' else ('Herr ' if discovered.gender == 'male' else '')
+                        contact_line = f'Kontakt: {contact_prefix}{" ".join(filter(None, (discovered.title, discovered.name)))}'
+                        inputs.job['description'] = f'{current_description}\n\n{contact_line}'.strip()
                     posting_fetch_info['contact_discovered'] = True
+        if inputs.job['description'] != previous_description:
+            from hiring_scraper.app.search_snapshots import extract_explicit_employer_name
+            from hiring_scraper.documents import editorial
+
+            stated_employer = extract_explicit_employer_name(str(inputs.job.get('description') or ''))
+            current_company = str(inputs.job.get('company_name') or '').strip()
+            if stated_employer and editorial.employer_key(stated_employer, '') != editorial.employer_key(current_company, ''):
+                inputs.job['company_name'] = stated_employer
+                inputs.job.pop('company_profile', None)
+                inputs.job.pop('company_website', None)
+            progress.checkpoint(fetch_checkpoint_key, {
+                'description': inputs.job['description'],
+                'company_name': inputs.job.get('company_name') or '',
+                'clear_targets': had_targets and inputs.targets is None,
+                'info': posting_fetch_info,
+            })
     company_website = str(inputs.job.get('company_website') or '').strip()
     if company_website and not progress.cancelled():
         from hiring_scraper.app.company_research import research_company_brief
@@ -531,7 +666,7 @@ def run_prepare(profile_id, request, progress):
     stage_states = {name: stats.get('state') for name, stats in (result.stages or {}).items()
                     if isinstance(stats, dict)}
     telemetry = dict(result.telemetry or {})
-    if posting_fetch_info.get('attempted'):
+    if posting_fetch_info.get('attempted') or posting_fetch_info.get('fetched') or posting_fetch_info.get('contact_discovered'):
         telemetry['posting_fetch'] = posting_fetch_info
     return {'published': progress.record.get('published') or {}, 'held': sorted(progress.record.get('held') or {}),
             'input_digest': digest, 'telemetry': telemetry, 'stage_states': stage_states}
@@ -551,6 +686,7 @@ def run_revise(profile_id, request, progress):
             raise queue.TaskError('document_missing', 'This document version is no longer stored.')
         body = source.body
         fields, _ = snapshot_inputs(session, profile_id, job_id, source.language)
+    _restore_revise_job_snapshot(fields, body)
     progress('revising')
     generate = pipeline.codex_generate(
         model=request.get('model') or None,

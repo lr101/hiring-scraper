@@ -99,7 +99,6 @@ def _extract_posting_domain_tokens(lines: list[tuple[str, str]]) -> list[str]:
             continue
         for match in _WORD_TOKEN_RE.finditer(line):
             raw_tok = match.group()
-            # Skip German suspension-hyphen fragments like "Einführungs- und Umsetzungsphase".
             tail_after = line[match.end():match.end() + 2]
             if raw_tok.endswith('-') or tail_after.startswith('- '):
                 continue

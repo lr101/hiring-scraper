@@ -3,10 +3,6 @@ import type React from 'react'
 
 export const DISMISS_DISTANCE = 96
 
-/**
- * Mail-style swipe left to dismiss a list row. Returns handlers for the sliding element, the
- * current offset, and whether the row is leaving. Vertical scrolls and clicks pass through.
- */
 export function useSwipeDismiss({ enabled, onDismiss }: { enabled: boolean; onDismiss: () => Promise<boolean> }) {
   const [offset, setOffset] = useState(0)
   const [leaving, setLeaving] = useState(false)

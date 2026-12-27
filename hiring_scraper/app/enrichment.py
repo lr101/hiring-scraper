@@ -119,12 +119,10 @@ def preserve_verified_detail(job: Job, incoming: dict) -> dict:
         if metadata.get('detail_state') == 'summary':
             revision = old.get('detail_revision')
             if revision and revision != current.get('aenderungsdatum'):
-                # Keep the last readable description, but recheck the new revision immediately.
                 return data
             if old.get('detail_attempt_at'):
                 metadata['detail_attempt_at'] = old['detail_attempt_at']
             if revision and old.get('detail_state') == 'ok' and job.description:
-                # Restore detail-only fields from the same revision, keeping new listing evidence.
                 restored = normalize_job({**prior, **current, '_detail_state': 'ok',
                                           'stellenangebotsBeschreibung': job.description})
                 for field in ('salary', 'employment_type', 'is_remote', 'work_arrangement', 'locations'):

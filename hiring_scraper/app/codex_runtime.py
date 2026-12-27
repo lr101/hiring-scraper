@@ -599,7 +599,6 @@ def submit_login_code(code, provider=None):
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline and process.poll() is None:
         time.sleep(0.05)
-    # Wait briefly for monitor thread to persist final login.json
     settle = time.monotonic() + 1.0
     while time.monotonic() < settle:
         current = _read(root).get('state')

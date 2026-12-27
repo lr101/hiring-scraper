@@ -16,6 +16,7 @@ import {
 } from './applicationDocuments'
 import type { DocumentKind, Documents, Language, Mode, Revision, Structure, Task, Version } from './applicationDocuments'
 import { useApplicationDraft } from './useApplicationDraft'
+import { resolveFinishStage, resolvePreparationNextAction } from './applyHandoff'
 import ApplySessionPanel from './ApplySessionPanel'
 import type { ApplyPanelStatus } from './ApplySessionPanel'
 import type { Profile } from './profile'
@@ -118,10 +119,27 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
   </div>
 }
 
-function FinishApplication({ profileId, jobId }: { profileId: number; jobId: number }) {
-  const [stage, setStage] = useState<ApplicationStatus | null>()
-  const [saving, setSaving] = useState(false)
-  const [error, setError] = useState('')
+function FinishApplication({
+  profileId,
+  jobId,
+  emailSent = false,
+  stage: controlledStage,
+  saving: controlledSaving,
+  error: controlledError,
+  onFinish,
+}: {
+  profileId: number
+  jobId: number
+  emailSent?: boolean
+  stage?: ApplicationStatus | null
+  saving?: boolean
+  error?: string
+  onFinish?: () => Promise<void> | void
+}) {
+  const controlled = onFinish !== undefined
+  const [localStage, setLocalStage] = useState<ApplicationStatus | null>()
+  const [localSaving, setLocalSaving] = useState(false)
+  const [localError, setLocalError] = useState('')
   const jobUrl = `${API}/api/v1/jobs/${jobId}?profile_id=${profileId}&include_analysis=false`
 
   const currentStage = useCallback(async (signal?: AbortSignal) => {
@@ -130,34 +148,42 @@ function FinishApplication({ profileId, jobId }: { profileId: number; jobId: num
   }, [jobUrl])
 
   useEffect(() => {
+    if (controlled) return
     const controller = new AbortController()
     const { signal } = controller
-    // Starting manually takes the job out of the auto-apply queue.
     const load = applicationRequest<{ status: ApplicationStatus | null }>(
       `${API}/api/v1/profiles/${profileId}/applications/${jobId}/start`, { method: 'POST', signal },
     ).then(result => result.status)
-    void load.then(status => { if (!signal.aborted) setStage(status) })
-      .catch(() => { if (!signal.aborted) setStage(null) })
+    void load.then(status => { if (!signal.aborted) setLocalStage(status) })
+      .catch(() => { if (!signal.aborted) setLocalStage(null) })
     return () => controller.abort()
-  }, [profileId, jobId])
+  }, [controlled, profileId, jobId])
 
   async function finish() {
-    setSaving(true)
-    setError('')
+    if (onFinish) {
+      await onFinish()
+      return
+    }
+    setLocalSaving(true)
+    setLocalError('')
     try {
-      // The stage may have advanced while the applicant was on the employer's site.
       const latest = await currentStage()
       if (latest && !NOT_YET_APPLIED.has(latest)) {
-        setStage(latest)
+        setLocalStage(latest)
         return
       }
-      setStage((await saveStage(profileId, jobId, 'waiting_for_reply')).status)
+      setLocalStage((await saveStage(profileId, jobId, 'waiting_for_reply')).status)
     } catch (reason) {
-      setError(message(reason))
+      setLocalError(message(reason))
     } finally {
-      setSaving(false)
+      setLocalSaving(false)
     }
   }
+
+  const rawStage = controlled ? controlledStage : localStage
+  const stage = resolveFinishStage(rawStage, emailSent, NOT_YET_APPLIED)
+  const saving = controlled ? Boolean(controlledSaving) : localSaving
+  const error = controlled ? (controlledError ?? '') : localError
 
   if (stage === undefined) return null
   if (stage && !NOT_YET_APPLIED.has(stage)) return <span className="preparation-summary-pill" role="status">{stageLabel(stage)}</span>
@@ -165,7 +191,7 @@ function FinishApplication({ profileId, jobId }: { profileId: number; jobId: num
     {error && <span className="preparation-error" role="alert">{error}</span>}
     <span id="finish-hint">Already applied?</span>
     <button type="button" className="apply-compact-action" aria-describedby="finish-hint"
-      title="Mark as applied in Journey" disabled={saving} onClick={finish}>
+      title="Mark as applied in Journey" disabled={saving} onClick={() => void finish()}>
       {saving ? 'Saving…' : 'Finish'}
     </button>
   </div>
@@ -201,10 +227,15 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
   const [motivation, setMotivation] = useState('')
   const [savedMotivation, setSavedMotivation] = useState<string>()
   const [motivationError, setMotivationError] = useState('')
+  const [motivationOpen, setMotivationOpen] = useState(false)
   useEffect(() => {
     const controller = new AbortController()
     applicationRequest<{ text: string }>(motivationUrl, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) })
-      .then(result => { setMotivation(result.text); setSavedMotivation(result.text) })
+      .then(result => {
+        setMotivation(result.text)
+        setSavedMotivation(result.text)
+        if (result.text.trim()) setMotivationOpen(true)
+      })
       .catch(reason => { if (!controller.signal.aborted) setMotivationError(message(reason)) })
     return () => controller.abort()
   }, [motivationUrl])
@@ -261,6 +292,10 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
   const [panelStatus, setPanelStatus] = useState<ApplyPanelStatus>({
     sessionActive: false, emailDraftReady: false, emailSent: false, recipient: '',
   })
+  const [applicationStage, setApplicationStage] = useState<ApplicationStatus | null | undefined>(undefined)
+  const [markingApplied, setMarkingApplied] = useState(false)
+  const [markAppliedError, setMarkAppliedError] = useState('')
+  const [handedOff, setHandedOff] = useState(false)
   const handleStatusChange = useCallback((next: ApplyPanelStatus) => {
     setPanelStatus(prev => (
       prev.sessionActive === next.sessionActive
@@ -270,6 +305,55 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       && prev.recipient === next.recipient
     ) ? prev : next)
   }, [])
+
+  const jobStatusUrl = `${API}/api/v1/jobs/${job.id}?profile_id=${profile.id}&include_analysis=false`
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    void applicationRequest<{ status: ApplicationStatus | null }>(
+      `${API}/api/v1/profiles/${profile.id}/applications/${job.id}/start`, { method: 'POST', signal },
+    )
+      .then(result => { if (!signal.aborted) setApplicationStage(result.status) })
+      .catch(() => { if (!signal.aborted) setApplicationStage(null) })
+    return () => controller.abort()
+  }, [profile.id, job.id])
+
+  const markApplied = useCallback(async () => {
+    if (markingApplied) return
+    setMarkingApplied(true)
+    setMarkAppliedError('')
+    try {
+      const latestJob = await applicationRequest<{ application?: { status: ApplicationStatus } | null }>(jobStatusUrl)
+      const latest = latestJob.application?.status ?? null
+      if (latest && !NOT_YET_APPLIED.has(latest)) {
+        setApplicationStage(latest)
+        return
+      }
+      setApplicationStage((await saveStage(profile.id!, job.id, 'waiting_for_reply')).status)
+    } catch (reason) {
+      setMarkAppliedError(message(reason))
+    } finally {
+      setMarkingApplied(false)
+    }
+  }, [job.id, jobStatusUrl, markingApplied, profile.id])
+
+  const effectiveStage = resolveFinishStage(applicationStage, panelStatus.emailSent, NOT_YET_APPLIED)
+  const applied = Boolean(effectiveStage && !NOT_YET_APPLIED.has(effectiveStage))
+
+  const flushCv = cv.flush
+  const flushLetter = letter.flush
+  const flushDrafts = useCallback(async (): Promise<string[] | null> => {
+    const [cvResult, letterResult] = await Promise.all([flushCv(), flushLetter()])
+    if (!cvResult.ok || !letterResult.ok) return null
+    const nextPdfUrls: string[] = []
+    if (cvResult.saved) {
+      nextPdfUrls.push(`${documentsUrl}/cv/pdf${query}&version=${cvResult.saved.version}&revision=${cvResult.saved.revision}`)
+    }
+    if (letterResult.saved) {
+      nextPdfUrls.push(`${documentsUrl}/letter/pdf${query}&version=${letterResult.saved.version}&revision=${letterResult.saved.revision}`)
+    }
+    return nextPdfUrls
+  }, [flushCv, flushLetter, documentsUrl, query])
 
   const closed = job.expired || job.is_active === false
   const postingUrl = applicationPostingURL(job.url)
@@ -425,6 +509,10 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
 
   function selectTab(next: WorkspaceTab) {
     setSelectedTab(next)
+    if (next === 'apply' || next === 'email') {
+      void cv.flush()
+      void letter.flush()
+    }
   }
 
   function selectLanguage(next: Language) {
@@ -439,7 +527,73 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
   const languageDisabled = baseSaving || active || busy || !taskLoaded
   const modeDisabled = active || busy || !taskLoaded
 
+  const prepareActionLabel = busy && !active
+    ? 'Starting…'
+    : retryPrepare && retryMatchesControls
+      ? (task?.failed_stage === 'review' ? 'Retry review' : 'Retry preparation')
+      : hasDocuments ? 'Regenerate documents' : 'Generate documents'
+
+  const setupStatusBlock = <>
+    {task && task.kind !== 'revise' && (active || task.state === 'failed' || task.state === 'partial' || task.state === 'cancelled') && <PreparationStatus task={task}>
+      {task.state === 'running' && <button type="button" className="apply-compact-action" disabled={busy} onClick={cancelTask}>Cancel</button>}
+    </PreparationStatus>}
+    {actionError && <p className="preparation-error" role="alert">{actionError}</p>}
+  </>
+
+  const motivationContent = <>
+    <div className="preparation-motivation">
+      <textarea
+        ref={motivationField}
+        rows={3}
+        maxLength={600}
+        aria-labelledby="setup-group-motivation"
+        value={motivation}
+        disabled={savedMotivation === undefined}
+        placeholder="e.g. a personal link to their product or customers, or why this step makes sense for you."
+        onChange={event => setMotivation(event.target.value)}
+        onBlur={() => void saveMotivation()}
+      />
+      <small className="setup-helper">The cover letter builds on this.</small>
+    </div>
+    {suggestions && (
+      <div className="preparation-motivation-suggest">
+        {suggestions.length ? <ul aria-label="Suggested reasons">
+          {suggestions.map(item => <li key={item.text}>
+            <p>{item.text}</p>
+            <button type="button" className="apply-compact-action" onClick={() => applySuggestion(item.text)}>Use &amp; edit</button>
+          </li>)}
+        </ul> : <p className="setup-helper">No honest link found in your profile. Add your own reason, or fill in your personal story and career goals.</p>}
+      </div>
+    )}
+    {motivationError && <p className="preparation-error" role="alert">{motivationError}</p>}
+  </>
+
   const preparationBody = <div className="setup-groups">
+    {!hasDocuments && (
+      <div className="setup-top-cta">
+        <div className="setup-top-cta-row">
+          <div className="setup-top-cta-copy">
+            <strong>Ready to draft your CV &amp; cover letter</strong>
+            <span className="setup-helper">
+              {base?.source === 'imported'
+                ? 'Confirm your imported base CV below before generating.'
+                : `${language === 'de' ? 'Deutsch' : 'English'} · ${mode === 'fast' ? 'Fast' : 'Full review'}`}
+            </span>
+          </div>
+          <div className="setup-top-cta-actions">
+            <button type="button" className="primary-button" disabled={!canPrepare} onClick={() => void prepare()}>
+              {prepareActionLabel}
+            </button>
+            {retryPrepare && !retryMatchesControls && <button type="button" className="apply-ghost-btn" disabled={!task?.preparation || baseDirty || baseSaving}
+              onClick={() => { if (task?.preparation) { setLanguage(task.preparation.language); setMode(task.preparation.mode) } }}>
+              Restore previous settings
+            </button>}
+          </div>
+        </div>
+        {setupStatusBlock}
+      </div>
+    )}
+
     <section className="setup-group" aria-labelledby="setup-group-output">
       <div className="setup-group-head">
         <h3 id="setup-group-output">Generation</h3>
@@ -495,47 +649,52 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       </div>
     </section>
 
-    <section className="setup-group" aria-labelledby="setup-group-motivation">
-      <div className="setup-group-head">
-        <div className="setup-group-title-row">
-          <h3 id="setup-group-motivation">Why this job?</h3>
-          <span className="setup-group-tag">Optional</span>
+    {!hasDocuments ? (
+      <details
+        className="setup-group setup-collapsible"
+        open={motivationOpen || Boolean(suggestions)}
+        onToggle={event => setMotivationOpen(event.currentTarget.open)}
+      >
+        <summary className="setup-collapsible-summary">
+          <span className="setup-group-title-row">
+            <span id="setup-group-motivation" className="setup-collapsible-title">Why this job?</span>
+            <span className="setup-group-tag">Optional</span>
+          </span>
+        </summary>
+        <div className="setup-collapsible-body">
+          <div className="setup-group-head">
+            <span className="setup-helper">Add a personal reason for the cover letter, or let Radius suggest one.</span>
+            <button
+              type="button"
+              className="apply-compact-action"
+              disabled={suggesting || !connected || closed || savedMotivation === undefined}
+              onClick={() => void suggestMotivation()}
+            >
+              {suggesting ? 'Looking for links…' : 'Suggest from profile'}
+            </button>
+          </div>
+          {motivationContent}
         </div>
-        <button
-          type="button"
-          className="apply-compact-action"
-          disabled={suggesting || !connected || closed || savedMotivation === undefined}
-          onClick={() => void suggestMotivation()}
-        >
-          {suggesting ? 'Looking for links…' : 'Suggest from profile'}
-        </button>
-      </div>
-      <div className="preparation-motivation">
-        <textarea
-          ref={motivationField}
-          rows={3}
-          maxLength={600}
-          aria-labelledby="setup-group-motivation"
-          value={motivation}
-          disabled={savedMotivation === undefined}
-          placeholder="e.g. a personal link to their product or customers, or why this step makes sense for you."
-          onChange={event => setMotivation(event.target.value)}
-          onBlur={() => void saveMotivation()}
-        />
-        <small className="setup-helper">The cover letter builds on this.</small>
-      </div>
-      {suggestions && (
-        <div className="preparation-motivation-suggest">
-          {suggestions.length ? <ul aria-label="Suggested reasons">
-            {suggestions.map(item => <li key={item.text}>
-              <p>{item.text}</p>
-              <button type="button" className="apply-compact-action" onClick={() => applySuggestion(item.text)}>Use &amp; edit</button>
-            </li>)}
-          </ul> : <p className="setup-helper">No honest link found in your profile. Add your own reason, or fill in your personal story and career goals.</p>}
+      </details>
+    ) : (
+      <section className="setup-group" aria-labelledby="setup-group-motivation">
+        <div className="setup-group-head">
+          <div className="setup-group-title-row">
+            <h3 id="setup-group-motivation">Why this job?</h3>
+            <span className="setup-group-tag">Optional</span>
+          </div>
+          <button
+            type="button"
+            className="apply-compact-action"
+            disabled={suggesting || !connected || closed || savedMotivation === undefined}
+            onClick={() => void suggestMotivation()}
+          >
+            {suggesting ? 'Looking for links…' : 'Suggest from profile'}
+          </button>
         </div>
-      )}
-      {motivationError && <p className="preparation-error" role="alert">{motivationError}</p>}
-    </section>
+        {motivationContent}
+      </section>
+    )}
 
     <section className="setup-group" aria-labelledby="setup-group-sources">
       <div className="setup-group-head">
@@ -586,21 +745,20 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       </div>}
     </section>
 
-    <div className="setup-submit-bar">
-      <div className="preparation-actions">
-        <button type="button" className="primary-button" disabled={!canPrepare} onClick={prepare}>
-          {busy && !active ? 'Starting…' : retryPrepare && retryMatchesControls ? (task?.failed_stage === 'review' ? 'Retry review' : 'Retry preparation') : hasDocuments ? 'Regenerate documents' : 'Generate documents'}
-        </button>
-        {retryPrepare && !retryMatchesControls && <button type="button" className="apply-ghost-btn" disabled={!task?.preparation || baseDirty || baseSaving}
-          onClick={() => { if (task?.preparation) { setLanguage(task.preparation.language); setMode(task.preparation.mode) } }}>
-          Restore previous settings
-        </button>}
+    {hasDocuments && (
+      <div className="setup-submit-bar">
+        <div className="preparation-actions">
+          <button type="button" className="primary-button" disabled={!canPrepare} onClick={() => void prepare()}>
+            {prepareActionLabel}
+          </button>
+          {retryPrepare && !retryMatchesControls && <button type="button" className="apply-ghost-btn" disabled={!task?.preparation || baseDirty || baseSaving}
+            onClick={() => { if (task?.preparation) { setLanguage(task.preparation.language); setMode(task.preparation.mode) } }}>
+            Restore previous settings
+          </button>}
+        </div>
+        {setupStatusBlock}
       </div>
-      {task && task.kind !== 'revise' && (active || task.state === 'failed' || task.state === 'partial' || task.state === 'cancelled') && <PreparationStatus task={task}>
-        {task.state === 'running' && <button type="button" className="apply-compact-action" disabled={busy} onClick={cancelTask}>Cancel</button>}
-      </PreparationStatus>}
-      {actionError && <p className="preparation-error" role="alert">{actionError}</p>}
-    </div>
+    )}
   </div>
 
   const activeDocKind: DocumentKind = activeTab === 'letter' ? 'letter' : 'cv'
@@ -612,6 +770,45 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
     retryRevision && retryRevision.document === activeDocKind
     && (task?.state === 'failed' || task?.state === 'cancelled'),
   )
+
+  const nextAction = resolvePreparationNextAction({
+    closed,
+    applied,
+    documentsLoaded,
+    hasDocuments,
+    preparing: Boolean(active && task?.kind === 'prepare'),
+    canPrepare,
+    baseNeedsReview: base?.source === 'imported',
+    emailReady: Boolean(panelStatus.emailDraftReady || panelStatus.recipient),
+    recipient: panelStatus.recipient,
+    hasPostingUrl: Boolean(postingUrl),
+    handedOff,
+    activeTab,
+  })
+
+  function runNextAction() {
+    if (!nextAction) return
+    if (nextAction.kind === 'generate') {
+      if (canPrepare) {
+        void prepare()
+      } else {
+        selectTab('setup')
+      }
+      return
+    }
+    if (nextAction.kind === 'review_base') {
+      setBaseOpen(true)
+      selectTab('setup')
+      return
+    }
+    if (nextAction.kind === 'mark_applied') {
+      void markApplied()
+      return
+    }
+    if (nextAction.targetTab) {
+      selectTab(nextAction.targetTab)
+    }
+  }
 
   return <div className="apply-workspace">
     {closed && <p className="preparation-warning">This posting is closed or expired. Check the original posting before applying.</p>}
@@ -653,8 +850,37 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
           </button>
         ))}
       </div>
-      <FinishApplication profileId={profile.id!} jobId={job.id} />
+      <FinishApplication
+        profileId={profile.id!}
+        jobId={job.id}
+        emailSent={panelStatus.emailSent}
+        stage={applicationStage}
+        saving={markingApplied}
+        error={markAppliedError}
+        onFinish={markApplied}
+      />
     </nav>
+
+    {nextAction && (
+      <section className="apply-next-action-bar" aria-label="Next step">
+        <span className="apply-next-action-summary">{nextAction.summary}</span>
+        <button
+          type="button"
+          className="apply-next-action-btn"
+          disabled={
+            (nextAction.kind === 'mark_applied' && markingApplied)
+            || (nextAction.kind === 'generate' && busy)
+          }
+          onClick={runNextAction}
+        >
+          {nextAction.kind === 'mark_applied' && markingApplied
+            ? 'Saving…'
+            : nextAction.kind === 'generate' && busy
+              ? 'Starting…'
+              : nextAction.label}
+        </button>
+      </section>
+    )}
 
     {showCompactPrepBanner && (
       <section className={`apply-compact-prep${activePrepareTask ? ' is-live' : ''}`} aria-labelledby="prepare-documents-heading">
@@ -779,6 +1005,11 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
         view={activeTab === 'email' ? 'email' : 'form'}
         onSwitchView={next => selectTab(next === 'email' ? 'email' : 'apply')}
         onStatusChange={handleStatusChange}
+        applied={applied}
+        markingApplied={markingApplied}
+        onMarkApplied={markApplied}
+        onHandoffOpened={() => setHandedOff(true)}
+        onBeforeSubmit={flushDrafts}
         documentsKey={[
           cv.draft ? `cv:${cv.draft.saved.version}:${cv.draft.saved.revision}` : '',
           letter.draft ? `letter:${letter.draft.saved.version}:${letter.draft.saved.revision}` : '',

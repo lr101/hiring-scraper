@@ -8,9 +8,7 @@ from ``app.feed_deduplication.canonical_feed_key`` so feed identity (and migrati
 from collections.abc import Iterable, Set
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-# Providers whose jobs are read from (or derived from) public HTML pages.
 HTML_PROVIDER_FAMILY = frozenset({"html_jobs", "browser_html", "external_html", "schema_org"})
-# Providers whose worker scan reads one HTML page.
 HTML_PAGE_PROVIDERS = frozenset({"html_jobs", "browser_html", "external_html"})
 
 _TRACKING_QUERY_PARAMS = frozenset({"gh_src", "gclid", "fbclid", "msclkid", "trk"})
@@ -39,7 +37,6 @@ def canonical_page_url(url: str | None) -> str | None:
         if not key.casefold().startswith("utm_") and key.casefold() not in _TRACKING_QUERY_PARAMS
     )
     key = urlunsplit(("https", host, parts.path.rstrip("/") or "/", urlencode(query), ""))
-    # Single-page boards address each vacancy by a fragment route.
     if parts.fragment.startswith(("role-", "/", "!/")):
         key += "#" + parts.fragment
     return key
@@ -67,7 +64,6 @@ def classify_feed_page(
     never decide on their own.
     """
     if len(job_urls) >= 2 or job_count >= 2:
-        # Several jobs (even sharing the page URL, e.g. microdata without urls) = listing.
         return "listing"
     key = canonical_page_url(url)
     if key is not None and (key in job_urls or key in listed_job_urls):

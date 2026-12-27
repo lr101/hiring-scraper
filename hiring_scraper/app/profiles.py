@@ -188,6 +188,7 @@ class ApplicationDetails(BaseModel):
     city: str = Field(default='', max_length=300)
     country: str = Field(default='', max_length=300)
     street: str = Field(default='', max_length=300)
+    house_number: str = Field(default='', max_length=300)
     postal_code: str = Field(default='', max_length=300)
     website: str = Field(default='', max_length=300)
     portfolio: str = Field(default='', max_length=300)
@@ -347,6 +348,8 @@ def _save(profile, request, session):
         }}
     if not data.get('application_details', {}).get('experiences'):
         data.get('application_details', {}).pop('experiences', None)
+    if not data.get('application_details', {}).get('house_number'):
+        data.get('application_details', {}).pop('house_number', None)
     profile.preferences = data
     profile.updated_at = utcnow()
     current_matching = profile.matching_preferences

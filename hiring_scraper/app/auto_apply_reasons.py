@@ -127,6 +127,26 @@ REASON_COPY: dict[str, tuple[str, str]] = {
         'Match score refreshing',
         'Waiting for this job match score to recompute.',
     ),
+    'salutation_recipient_mismatch': (
+        'Greeting and recipient do not match',
+        'The email goes to one person but greets another. Correct the salutation in the cover letter, then re-check.',
+    ),
+    'missing_requested_salary': (
+        'Posting asks for your salary expectation',
+        'Save your salary expectation in Profile or add it to the cover letter, then re-check.',
+    ),
+    'missing_requested_start_date': (
+        'Posting asks for your start date',
+        'Save your earliest start date or notice period in Profile or add it to the cover letter, then re-check.',
+    ),
+    'missing_posting_reference': (
+        'Posting asks for a reference number',
+        'Find the right reference number in the posting and add it to the cover letter subject, then re-check.',
+    ),
+    'attachments_too_large': (
+        'Default documents exceed the email limit',
+        'Shrink a saved document or stop including one by default in Profile, then re-check.',
+    ),
 }
 
 _LANGUAGE_NAMES = {
@@ -176,6 +196,13 @@ def human_reason(reason: str | None) -> str | None:
         name = _LANGUAGE_NAMES.get(lang)
         return f'Posting is in {name}' if name else REASON_COPY['posting_language_unsupported'][0]
     return reason
+
+
+def instruction(reason: str) -> str:
+    if reason not in REASON_COPY:
+        return reason
+    title, action = REASON_COPY[reason]
+    return f'{title}. {action}'
 
 
 def issue_summary(
@@ -306,7 +333,6 @@ def issue_summary(
             'detail': None,
         }
 
-    # needs_manual
     if stale_inputs and not send_attempted:
         return {
             'title': 'Profile changed — documents outdated',

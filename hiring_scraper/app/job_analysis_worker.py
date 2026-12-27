@@ -428,7 +428,6 @@ def with_role_history(source, previous):
     if (previous is None or previous.version != UNITS_VERSION
             or previous.payload.get('units') != source['units']):
         return source
-    # Carry only exact revisions with the same ordered evidence, across successive role edits.
     compatible = [previous.source_hash, *previous.payload.get('role_revisions', [])]
     return {**source, 'role_revisions': list(dict.fromkeys(compatible))[:4]}
 
@@ -636,7 +635,6 @@ def _analyse_fitting(lines: list[str], scopes: list[str], analyse) -> dict:
 
 _REMOTE_PROVIDERS = frozenset({'luna', 'claude', 'antigravity'})
 _STORED_PROVIDERS = _REMOTE_PROVIDERS | {STATIC_PROVIDER}
-# Static mode needs no model server, so each cycle handles a larger batch in one thread.
 STATIC_ANALYSIS_BATCH = max(1, int(os.getenv('JOB_ANALYSIS_STATIC_BATCH', '25')))
 STATIC_EVIDENCE_PAIRS = max(1, int(os.getenv('JOB_ANALYSIS_STATIC_EVIDENCE_PAIRS', '25')))
 
@@ -901,7 +899,6 @@ def _queued_pairs(session, limit: int, job_ids: list[int] | None = None, *, prio
             query = query.where(queue.job_id.in_(job_ids))
         elif profile.id in _EVIDENCE_CURSORS:
             query = query.where(queue.job_id < _EVIDENCE_CURSORS[profile.id])
-        # The cursor only rotates attention. The committed queue remains the source of truth.
         window = query.order_by(queue.job_id.desc()).limit(CANDIDATE_WINDOW).subquery()
         doc, cv = aliased(SemanticSearchDocument), aliased(SemanticSearchDocument)
         similarity = (1 - doc.embedding.cosine_distance(cv.embedding)).label('similarity')

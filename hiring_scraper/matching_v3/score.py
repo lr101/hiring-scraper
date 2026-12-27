@@ -9,7 +9,7 @@ from hiring_scraper.matching import job_city_vote_results, plain_text
 from hiring_scraper.gates import evaluate_gates
 from hiring_scraper.gates.excluded_title import excluded_term_matches
 from hiring_scraper.matching_v3 import weights as W
-from hiring_scraper.matching_v3.evidence import GATED_KINDS, is_soft_requirement
+from hiring_scraper.matching_v3.evidence import EDUCATION_UNIT_SOURCES, GATED_KINDS, is_soft_requirement
 
 _LIGHT_REMOTE_RE = re.compile(r'\b(?:100\s*%\s*remote|fully\s+remote|remote[- ]first|full[- ]remote|vollständig\s+remote)\b', re.I)
 _LIGHT_HYBRID_RE = re.compile(r'\b(?:hybrid|mobiles?\s+arbeiten|home[- ]?office\s+(?:möglich|anteil|tage))\b', re.I)
@@ -181,6 +181,42 @@ def calibrate(raw: float, knots: Sequence[tuple[float, float]] = W.CALIBRATION_K
     return max(0.0, min(100.0, yn))
 
 
+def raw_for_score(score: float, knots: Sequence[tuple[float, float]] = W.CALIBRATION_KNOTS) -> float:
+    if score <= knots[0][1]:
+        return knots[0][0]
+    for (lx, ly), (rx, ry) in zip(knots, knots[1:]):
+        if ly < score <= ry:
+            return lx + (score - ly) / (ry - ly) * (rx - lx)
+    return knots[-1][0]
+
+
+def must_coverage(must_rows: Sequence[Mapping[str, Any]], unchecked: int) -> dict[str, Any]:
+    direct = sum(row['support'] >= W.DIRECT_SUPPORT for row in must_rows)
+    missing = [row for row in must_rows if row['support'] < W.PARTIAL_SUPPORT]
+    checked = len(must_rows)
+    supported = checked - len(missing)
+    top_gap = min(missing, key=lambda row: row['support'], default=None)
+    summary = f'{supported} of {checked} must-haves shown' if checked else ''
+    if unchecked:
+        summary = '; '.join(part for part in (summary, f'{unchecked} not checked') if part)
+    return {
+        'direct': direct, 'partial': supported - direct, 'unsupported': len(missing), 'unchecked': unchecked,
+        'total': checked + unchecked, 'summary': summary, 'top_gap': _short(top_gap['text'], 140) if top_gap else '',
+        'substantial_gaps': (checked >= W.MUST_GAP_MIN_REQUIREMENTS
+                             and supported / checked < W.MUST_GAP_MIN_COVERAGE),
+    }
+
+
+def must_gap_penalty(coverage: Mapping[str, Any], raw: float, knots: Sequence[tuple[float, float]]) -> float:
+    if not coverage['substantial_gaps']:
+        return 0.0
+    supported = coverage['direct'] + coverage['partial']
+    shown = supported / (supported + coverage['unsupported']) / W.MUST_GAP_MIN_COVERAGE
+    low, high = W.MUST_GAP_SCORE_CEILINGS
+    excess = raw - raw_for_score(low + (high - low) * shown, knots)
+    return round(min(W.MUST_GAP_MAX_PENALTY, max(W.MUST_GAP_BASE_PENALTY * (1 - shown), excess)), 2)
+
+
 def _short(text: str, limit: int = 60) -> str:
     text = ' '.join(str(text).split())
     return text if len(text) <= limit else text[:limit - 1].rstrip() + '…'
@@ -285,6 +321,8 @@ def components(analysis: dict, evidence: dict) -> dict[str, Any]:
     nice = [row['support'] for row in scored_req if row.get('need') == 'nice']
     role = evidence.get('role') or None
     domain = evidence.get('domain') or None
+    if domain and str(domain.get('source') or '').startswith(EDUCATION_UNIT_SOURCES):
+        domain = None
     return {
         'values': {
             'duties': _shrunk_mean([row['support'] for row in duties]),
@@ -366,6 +404,7 @@ def _unscorable_result(job: dict, profile: dict, enriched: dict, gate_result: di
 
 FEEDBACK_MAX_POINTS = 6.0
 FEEDBACK_SIGNAL = 'feedback:journey'
+MUST_GAP_SIGNAL = 'penalty:must_requirement_gaps'
 _POST_CALIBRATION_SIGNALS = frozenset({'local_context:afd_vote_share', FEEDBACK_SIGNAL})
 
 
@@ -466,6 +505,17 @@ def match_job_v3(
             explanation.append({'signal': penalty['signal'], 'contribution': -penalty['amount'],
                                 'detail': penalty['detail'], 'job_quote': penalty['job_quote'],
                                 'profile_source': penalty['profile_source'], 'profile_quote': penalty['profile_quote']})
+    unchecked = [row for index, row in enumerate(analysis.get('requirements') or [])
+                 if row.get('kind') not in GATED_KINDS and not is_soft_requirement(row)
+                 and f'r{index}' not in evidence_refs]
+    coverage = must_coverage(must_rows, sum(row.get('need') != 'nice' for row in unchecked))
+    must_penalty = must_gap_penalty(coverage, sum(entry['contribution'] for entry in explanation), knots)
+    if must_penalty:
+        explanation.append({
+            'signal': MUST_GAP_SIGNAL, 'contribution': -must_penalty,
+            'detail': f'Most must-haves are not shown in your CV ({coverage["summary"]}), for example: {coverage["top_gap"]}',
+            'job_quote': coverage['top_gap'], 'profile_source': '', 'profile_quote': '',
+        })
     if local['score_adjustment']:
         explanation.append({
             'signal': 'local_context:afd_vote_share', 'contribution': float(local['score_adjustment']),
@@ -498,15 +548,16 @@ def match_job_v3(
     unknowns = [*(row['detail'] for row in qualification_review), *(flag['detail'] for flag in gate_result['flags'])]
     if not duties and not scored_req:
         unknowns.append('The posting lists no duties or requirements to compare with your CV.')
-    unchecked = [row for index, row in enumerate(analysis.get('requirements') or [])
-                 if row.get('kind') not in GATED_KINDS and not is_soft_requirement(row)
-                 and f'r{index}' not in evidence_refs]
+    if coverage['substantial_gaps']:
+        unknowns.append(f'Most must-haves are not shown in your CV yet ({coverage["summary"]}), '
+                        f'for example: {coverage["top_gap"]}')
     if unchecked:
         unknowns.append(f'{len(unchecked)} further requirement(s) of this long posting were not checked against '
                         f'your CV, for example: {unchecked[0].get("text", "")[:120]}')
     language_review = bool(gate_result['language_review'])
     mandatory_review = bool(gate_result['authorization_review'] or qualification_review)
-    hard_review = bool(language_review or mandatory_review or gate_result['location']['status'] == 'unknown')
+    hard_review = bool(language_review or mandatory_review or coverage['substantial_gaps']
+                       or gate_result['location']['status'] == 'unknown')
     if not eligible or score < W.TIER_POSSIBLE_MIN:
         fit_tier = 'unlikely'
     elif score >= W.TIER_RECOMMENDED_MIN and not hard_review:
@@ -514,7 +565,8 @@ def match_job_v3(
     else:
         fit_tier = 'possible'
     label = ('Preference conflict' if not eligible else 'Strong overlap' if fit_tier == 'recommended'
-             else 'Strong overlap (verify requirements)' if score >= W.TIER_RECOMMENDED_MIN
+             else 'Strong overlap (verify requirements)'
+             if score >= W.TIER_RECOMMENDED_MIN and not coverage['substantial_gaps']
              else 'Some overlap' if score >= W.TIER_POSSIBLE_MIN else 'Little evidence of a match')
 
     def observation(row: dict) -> dict[str, Any]:
@@ -550,6 +602,7 @@ def match_job_v3(
         'unknowns': unknowns,
         'conflicts': conflicts,
         'soft_conflicts': soft_conflicts,
+        'must_coverage': coverage,
         'requirement_gaps': [row['text'][:180] for row in must_rows if row['support'] < W.PARTIAL_SUPPORT],
         'matched_skills': [_short(row['text']) for row in sorted(
             (row for row in scored_req if row['support'] >= W.DIRECT_SUPPORT), key=lambda row: -row['support'])][:4],

@@ -437,7 +437,7 @@ class AgentBrowserEdgeCasesAndGuardsTests(unittest.TestCase):
         pw_res = self.tool('account_password', ref=pw_ref)
         self.assertEqual(pw_res, {'value': '(set)'})
         secret_pw = self.session.call(self.session.page.input_value('#pw'))
-        self.assertGreaterEqual(len(secret_pw), 20)
+        self.assertEqual(len(secret_pw), 16)
         self.assertNotIn(secret_pw, str(self.session.snapshot()))
 
         # Consent: required terms allowed, optional newsletter refused, normal checkbox allowed.

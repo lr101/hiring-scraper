@@ -199,7 +199,6 @@ export default function DirectoryPage() {
     jobSortModes.some(mode => mode.value === requestedJobSort) ? requestedJobSort as JobSort
       : requestedJobSort === 'newest' ? 'posted' : 'match',
   )
-  // Explore is for jobs you have not decided on yet; Journey already shows the rest.
   const [hideTracked, setHideTracked] = useState(params.get('journey') !== 'all')
   const [expandedJob, setExpandedJob] = useState<number | null>(null)
   const [moved, setMoved] = useState<{ title: string; status: ApplicationStatus } | null>(null)
@@ -654,7 +653,6 @@ export default function DirectoryPage() {
     setTrackingError('')
     setMoved(saved.status === 'new' ? null : { title: job.title, status: saved.status })
     if (hideTracked && saved.status !== 'new') {
-      // It is in Journey now; drop it from the list right away instead of waiting for a reload.
       setJobs(current => current.filter(item => item.id !== job.id))
       setJobTotal(total => Math.max(0, total - 1))
       jobSnapshotRef.current = null
@@ -690,7 +688,6 @@ export default function DirectoryPage() {
     (postingStatus !== 'open' ? 1 : 0) +
     (jobLocationScope === 'area' ? 1 : 0)
 
-  // A placeholder keeps the tabs from shifting; it pulses only while that count is loading.
   const countBadge = (ready: boolean, value: number, pending: boolean) => ready
     ? <span className="journey2-count">{value.toLocaleString('en')}</span>
     : <span className={`journey2-count is-placeholder is-wide${pending ? ' is-loading' : ''}`} aria-hidden="true" />

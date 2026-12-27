@@ -199,7 +199,6 @@ def _matching_sections(source, language):
     try:
         doc = import_marked_tex(source, language=language)
     except (ImportError, ValueError):
-        # Older marked CVs can have valid history in an unsupported page layout.
         return ()
     rows = []
     for section in doc.sections:
@@ -229,12 +228,10 @@ def cv_matching_sources(cv):
         if not source:
             continue
         if language == 'de' and variants.get('en'):
-            # Translations are evidence only. Work history and dates stay canonical.
             for kind, entries in career_facts_from_tex(source).items():
                 for index, entry in enumerate(entries):
                     key = f'cv.de.{kind}[{index}]'
                     rows.append((key, '', f"{entry['title']}: {entry['description']}"))
         rows.extend(_matching_sections(source, language))
-    # Keep projects in both languages and translated duties ahead of repeat skill lists.
     rows.sort(key=lambda row: 0 if row[0].startswith('project.') else 1 if row[0].startswith('cv.') else 2)
     return tuple(rows)

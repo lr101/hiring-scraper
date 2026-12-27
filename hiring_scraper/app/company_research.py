@@ -228,7 +228,6 @@ def _page_brief(html_bytes: bytes, base_url: str, *, max_chars: int) -> tuple[st
         return '', {'about': None, 'products': None}
     parser._flush_text()
 
-    # Keep a concrete use case visible even when the SEO description fills the budget.
     title = ' '.join(''.join(parser.title_parts).split())
     headings = list(dict.fromkeys(parser.headings))
     candidates = [
@@ -325,7 +324,6 @@ def research_company_brief(
             home_brief, links = _page_brief(body, final_url, max_chars=_PAGE_BRIEF_CHARS)
             if home_brief:
                 snippets.append(f'Homepage ({final_url}): {home_brief}')
-            # Products first: what the company sells is what a cover letter can engage with.
             seen = {home_brief}
             for key, label in (('products', 'Products page'), ('about', 'About page')):
                 url = links[key]
