@@ -266,7 +266,6 @@ def profile_units(profile: dict) -> list[dict[str, str]]:
     rows.extend(additional)
     for source, label, text in rows:
         cleaned = structured_text(text)
-        # Keep each short skill note with the names it qualifies.
         sentences = ([(cleaned, None)] if additional and source.startswith('skill_evidence.')
                      and len(cleaned) <= MAX_UNIT_CHARS
                      else scoped_sentences(cleaned))
@@ -274,7 +273,6 @@ def profile_units(profile: dict) -> list[dict[str, str]]:
             sentence = _clean(sentence)
             if len(sentence) < 3:
                 continue
-            # Lead with the duty for retrieval, retaining its context for the reranker.
             suffix = f' ({_clean(label)[:128]})' if label else ''
             width = MAX_UNIT_CHARS - len(suffix)
             for start in range(0, len(sentence), width):

@@ -276,7 +276,6 @@ def _fold_posting_jobs(board, page_url, jobs):
         return False
     card, job = cards[0], jobs[0]
     enrichment = {key: value for key, value in job.items() if key not in {'id', 'title', 'url'}}
-    # Identity and provenance stay the card's; the posting page only adds details.
     detail = {key: value for key, value in job['raw_metadata'].items()
               if key not in {'legacy_external_id', 'source_page_url'}}
     enrichment['raw_metadata'] = {**detail, **(card.get('raw_metadata') or {})}

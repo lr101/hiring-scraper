@@ -123,7 +123,6 @@ export default function ApplicationsPage() {
   })
   const page = list.data
   const rows = page?.items ?? []
-  // Counts don't depend on the open tab, so keep the last ones while another tab loads.
   const lastCounts = useRef<{ key: string; counts: JourneyPage['counts'] } | null>(null)
   const countsKey = `${profileKey}|${search}`
   if (page?.counts) lastCounts.current = { key: countsKey, counts: page.counts }
@@ -133,7 +132,6 @@ export default function ApplicationsPage() {
   const selectedRow = rows.find(row => rowKey(row) === selected) ?? null
   const openRow = split ? selectedRow : rows.find(row => rowKey(row) === expanded) ?? null
 
-  // Unread-style marks: rows that changed since you last opened them.
   const [seen, setSeen] = useState<SeenStore>(() => {
     const stored = loadSeen()
     if (stored) return stored
@@ -172,12 +170,10 @@ export default function ApplicationsPage() {
     window.history.replaceState(window.history.state, '', url)
   }, [bucket, sortBy, search, profileChoice, profiles, profileKey])
 
-  // Remember page, selected/open row and scroll for this tab, so coming back lands here.
   const viewRef = useRef({ offset, selected, expanded })
   viewRef.current = { offset, selected, expanded }
   const restoredScroll = useRef(restore === null)
   const persistView = useCallback(() => {
-    // Navigating away scrolls to the top before this page unmounts; never save that position.
     if (!restoredScroll.current || !isJourneyPath(window.location.pathname)) return
     const href = `${window.location.pathname}${window.location.search}`
     saveJourneyView({ href, ...viewRef.current, scrollY: Math.round(window.scrollY), anchor: scrollAnchor(listRef.current, viewRef.current.selected) })
@@ -197,7 +193,6 @@ export default function ApplicationsPage() {
   }, [page, restore])
   useEffect(() => () => stopRestoring.current?.(), [])
   useEffect(() => {
-    // The page restores its own scroll; the browser's guess would fight it.
     const previous = window.history.scrollRestoration
     window.history.scrollRestoration = 'manual'
     return () => { window.history.scrollRestoration = previous }
@@ -210,7 +205,6 @@ export default function ApplicationsPage() {
     return () => window.clearTimeout(timer)
   }, [searchInput, search])
 
-  // Warm the next page so paging is instant too.
   useEffect(() => {
     if (!page || !profileKey || offset + rows.length >= page.total) return
     const next = journeyListUrl(API, profileKey, bucket, sortBy, offset + PAGE_SIZE, search, PAGE_SIZE)
@@ -244,7 +238,6 @@ export default function ApplicationsPage() {
     if (application.status !== row.application.status) setNotice(`${row.title} moved to ${stageLabel(application.status)}.`)
   }, [see])
 
-  // Keyboard: j/k or arrows move, Enter/o opens, Escape closes.
   const keyState = useRef({ rows, selected, split })
   keyState.current = { rows, selected, split }
   useEffect(() => {
@@ -404,7 +397,6 @@ export default function ApplicationsPage() {
 const rowElement = (list: HTMLElement | null, key: string) =>
   list?.querySelector<HTMLElement>(`[data-row="${CSS.escape(key)}"]`) ?? null
 
-/** The selected row when it is on screen, else the first row still visible. */
 function scrollAnchor(list: HTMLElement | null, selected: string | null) {
   if (!list) return null
   const visible = (element: HTMLElement) => {
@@ -418,11 +410,6 @@ function scrollAnchor(list: HTMLElement | null, selected: string | null) {
   return element && row ? { row, top: Math.round(element.getBoundingClientRect().top) } : null
 }
 
-/**
- * Put the anchored row back where it was on screen (falling back to the raw offset), and keep
- * correcting for a moment while late content (notes, expanded details) settles. Any user scroll
- * input stops the correction.
- */
 function restoreScroll(listRef: React.RefObject<HTMLElement | null>, view: JourneyViewState, done: () => void) {
   let frames = 0
   let frame = 0
@@ -456,7 +443,6 @@ const flow = [
   { label: 'Offer', text: 'you got an offer' },
 ]
 
-/** A guide to all stages and the few cases where Radius moves a job on its own. */
 function StageGuide() {
   return <>
     <section id="journey-guide" className="journey2-guide" aria-label="How stages work">

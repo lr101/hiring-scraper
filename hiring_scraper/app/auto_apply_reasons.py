@@ -306,7 +306,6 @@ def issue_summary(
             'detail': None,
         }
 
-    # needs_manual
     if stale_inputs and not send_attempted:
         return {
             'title': 'Profile changed — documents outdated',

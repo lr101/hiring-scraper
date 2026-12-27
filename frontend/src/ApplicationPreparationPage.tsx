@@ -132,7 +132,6 @@ function FinishApplication({ profileId, jobId }: { profileId: number; jobId: num
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
-    // Starting manually takes the job out of the auto-apply queue.
     const load = applicationRequest<{ status: ApplicationStatus | null }>(
       `${API}/api/v1/profiles/${profileId}/applications/${jobId}/start`, { method: 'POST', signal },
     ).then(result => result.status)
@@ -145,7 +144,6 @@ function FinishApplication({ profileId, jobId }: { profileId: number; jobId: num
     setSaving(true)
     setError('')
     try {
-      // The stage may have advanced while the applicant was on the employer's site.
       const latest = await currentStage()
       if (latest && !NOT_YET_APPLIED.has(latest)) {
         setStage(latest)

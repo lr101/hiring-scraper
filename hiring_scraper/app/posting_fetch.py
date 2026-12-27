@@ -222,13 +222,11 @@ def _find_card_detail_url(html_text: str, page_url: str, job_title: str) -> str 
     if best_node is None:
         return None
 
-    # If the matched heading itself is an anchor to a detail page, prefer it directly.
     if best_node.tag == 'a' and best_node.attrs.get('href'):
         resolved = _resolve_same_site_detail(page_url, page_clean, base_host, best_node.attrs['href'])
         if resolved:
             return resolved
 
-    # Walk up from the heading to a compact card container (stop before wrapping multiple job headings).
     card = best_node
     parent = best_node.parent
     for _ in range(5):
@@ -245,7 +243,6 @@ def _find_card_detail_url(html_text: str, page_url: str, job_title: str) -> str 
         card = parent
         parent = parent.parent
 
-    # Look for a detail CTA link inside the card first, then any link containing a matching slug.
     title_tokens = _norm_title_tokens(job_title)
     best_link: str | None = None
     best_link_score = 0
@@ -413,7 +410,6 @@ def _trim_around_posting(text: str, job_title: str) -> str:
         char_count += len(cleaned_line) + 1
         if char_count >= MAX_POSTING_CHARS:
             break
-    # Drop trailing blank lines and dangling short fragment (e.g. truncated heading like "What Yo").
     while trimmed and not trimmed[-1].strip():
         trimmed.pop()
     while len(trimmed) >= 2 and trimmed[-1].strip() and len(trimmed[-1].strip()) <= 16 and not trimmed[-1].strip().endswith(('.', '!', '?')) and not trimmed[-2].strip():
@@ -547,7 +543,6 @@ def extract_full_posting_text(
 
     candidates: list[str] = []
 
-    # 1. Check structured extraction (JSON-LD JobPosting / microdata / detail sections).
     try:
         extracted = extract_html_jobs(body[:MAX_HTML_BYTES], page_url)
     except Exception:
@@ -568,7 +563,6 @@ def extract_full_posting_text(
     if best_structured and not _TRUNCATION_TAIL_RE.search(best_structured):
         candidates.append(_trim_around_posting(best_structured, job_title))
 
-    # 2. Clean main-content extraction with nav/header/footer/cookie boilerplate stripped.
     cleaned_html = _strip_boilerplate_html(html_text)
     cleaned_text = description_text(cleaned_html) or ''
     if cleaned_text:
@@ -576,7 +570,6 @@ def extract_full_posting_text(
         if focused:
             candidates.append(focused)
 
-    # Pick the richest valid candidate that isn't a login wall and relates to the posting.
     title_tokens = _norm_title_tokens(job_title)
     valid = []
     for cand in candidates:
@@ -736,7 +729,6 @@ def fetch_full_posting_description(
         if challenges.is_bot_challenge(html_text):
             return None
 
-        # Check if this is a multi-role listing card pointing to a dedicated detail page.
         detail_url = _find_card_detail_url(html_text, final_url, job_title)
         if detail_url:
             detail_rec, detail_body = client.get(detail_url)

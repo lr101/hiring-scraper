@@ -1,8 +1,5 @@
 import type { Application, ApplicationStatus } from './applications'
 
-// Journey groups the ten stored stages into a few plain buckets. The stored stages stay as they
-// are (the backend, auto-apply and inbox rely on them); only what the list shows is simpler.
-
 export type BucketKey = 'review' | 'to-apply' | 'applied' | 'interview' | 'offer' | 'archive' | 'all'
 
 export const journeyBuckets: ReadonlyArray<{ key: BucketKey; label: string; statuses: ApplicationStatus[] }> = [
@@ -15,7 +12,6 @@ export const journeyBuckets: ReadonlyArray<{ key: BucketKey; label: string; stat
   { key: 'all', label: 'All', statuses: [] },
 ]
 
-/** The stages a person sets by hand. Others (auto-applied, closed) are set by Radius. */
 export const stageChoices: ReadonlyArray<{ value: ApplicationStatus; label: string }> = [
   { value: 'new', label: 'To review' },
   { value: 'open', label: 'To apply' },
@@ -26,7 +22,6 @@ export const stageChoices: ReadonlyArray<{ value: ApplicationStatus; label: stri
   { value: 'not_interested', label: 'Not interested' },
 ]
 
-/** One line per tab: what is in it and how a job gets there or leaves. */
 export const bucketHelp: Record<BucketKey, string> = {
   review: 'Jobs Radius found that match your profile, plus any auto-apply items needing approval or manual intervention. Move the ones you want to apply to into To apply, swipe left on the rest.',
   'to-apply': 'Jobs you want to apply to. Prepare documents, then mark them as applied once you have sent them.',
@@ -37,7 +32,6 @@ export const bucketHelp: Record<BucketKey, string> = {
   all: 'Every job in your Journey, in any stage.',
 }
 
-/** What each stage means, for the stage guide and the stage picker. */
 export const stageHelp: Record<ApplicationStatus, string> = {
   new: 'Radius matched it to your profile; you have not decided yet.',
   open: 'You want to apply.',
@@ -60,7 +54,6 @@ export type StageReason = {
   auto_state?: string
 }
 
-/** Why the job is in its stage, as a short sentence; null when there is nothing to say. */
 export function stageReasonText(reason: StageReason | null | undefined, status: ApplicationStatus) {
   if (!reason) return null
   switch (reason.by) {
@@ -104,7 +97,6 @@ export function bucketOfStatus(status: ApplicationStatus): BucketKey {
   return journeyBuckets.find(bucket => bucket.statuses.includes(status))?.key ?? 'all'
 }
 
-/** Read the bucket from the URL, accepting the older `statuses=`/`status=` links. */
 export function readBucket(params: URLSearchParams): BucketKey {
   const view = params.get('view')
   const direct = bucketFor(view === 'shortlist' ? 'to-apply' : view) // "shortlist" was the old name
@@ -219,7 +211,6 @@ export function mailBadgeMeta(summary: EmailSummary | null | undefined) {
 const shortDate = new Intl.DateTimeFormat('en', { day: 'numeric', month: 'short' })
 const longDate = new Intl.DateTimeFormat('en', { day: 'numeric', month: 'short', year: 'numeric' })
 
-/** "Today", "3d ago", "12 Mar", "12 Mar 2025": short enough for a list column. */
 export function relativeDate(value: string | null | undefined, now = Date.now()) {
   if (!value) return ''
   const date = new Date(value)
@@ -235,7 +226,6 @@ export function rowUpdatedAt(row: Pick<JourneyRow, 'application' | 'last_seen_at
   return row.application?.updated_at ?? row.last_seen_at ?? row.first_seen_at
 }
 
-/** Rows that still change on their own; the list polls faster while any is visible. */
 export function rowIsBusy(row: JourneyRow) {
   return row.documents?.state === 'generating' || row.profile_match?.pending === true
     || row.profile_match?.refreshing === true
@@ -257,7 +247,6 @@ export function jobDetailUrl(api: string, jobId: number, profileId: number | nul
   return `${api}/api/v1/jobs/${jobId}${profileId ? `?profile_id=${profileId}` : ''}`
 }
 
-/** Apply a saved stage to a cached Journey page: update the row, move counts, drop it if it left the filter. */
 export function applyStageToPage(page: JourneyPage, statuses: readonly ApplicationStatus[], application: Application): JourneyPage {
   const index = page.items.findIndex(row => row.id === application.job_id && row.profile_id === application.profile_id)
   if (index < 0) return page
@@ -274,7 +263,6 @@ export function applyStageToPage(page: JourneyPage, statuses: readonly Applicati
   return { ...page, items, counts, total: stays ? page.total : Math.max(0, page.total - 1) }
 }
 
-/** A stage the person just saved themselves. */
 export function ownStageReason(application: Application): StageReason {
   return { by: 'you', at: application.updated_at, from: application.previous_status ?? null }
 }
@@ -282,7 +270,6 @@ export function ownStageReason(application: Application): StageReason {
 const PRE_APPLY_STAGES: ReadonlySet<ApplicationStatus> = new Set(['new', 'open', 'in_gots_hand'])
 const POST_APPLY_STAGES: ReadonlySet<ApplicationStatus> = new Set(['waiting_for_reply', 'automated_application', 'interview'])
 
-/** Quick negative stage action shown on an opened job: Not interested before applying, Rejected after. */
 export function jobNegativeStageAction(
   status: ApplicationStatus | null | undefined,
 ): { status: 'not_interested' | 'rejected'; label: string } | null {
@@ -292,7 +279,6 @@ export function jobNegativeStageAction(
   return null
 }
 
-/** The status filter a cached Journey list URL was requested with (empty means all). */
 export function statusesOfListUrl(url: string): ApplicationStatus[] {
   const value = new URL(url, 'http://localhost').searchParams.get('statuses')
   return !value || value === 'all' ? [] : value.split(',') as ApplicationStatus[]

@@ -470,7 +470,6 @@ def discover_apply_contact(profile_id: int, request: ContactDiscoveryRequest, se
     for raw_url in (raw_metadata.get('apply_url'), job.url):
         if isinstance(raw_url, str) and apply_session.public_url(raw_url) and raw_url not in candidate_urls:
             candidate_urls.append(raw_url)
-    # Release DB connection before any outbound HTTP fetch.
     session.rollback()
 
     found_email = email_from_job

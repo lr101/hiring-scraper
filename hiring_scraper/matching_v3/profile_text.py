@@ -30,7 +30,6 @@ def profile_sources(profile: dict, *, compact_skills: bool = False) -> tuple[tup
         if quote:
             reference = _text(entry.get('reference'))
             sources.append((f'duty_evidence[{index}]', f'{reference}: {quote}' if reference else quote))
-    # Multiple skills can share a single reference. Keep unrelated contexts separate.
     grouped: dict[tuple[str, str], list[str]] = {}
     named_notes = set()
     for name, evidence in (profile.get('skill_evidence') or {}).items():

@@ -69,7 +69,6 @@ def _employer_key_from_name(name: str | None) -> str:
 
 
 def _bounded(rows: Iterable, limit: int = MAX_PAGE_ROWS) -> list:
-    # Ids and pairs dedupe by value; ORM rows and other objects by identity (they need not be hashable).
     rows = list({row if isinstance(row, (int, str, tuple)) else id(row): row for row in rows}.values())
     if len(rows) > limit:
         raise ValueError(f'Journey context accepts at most {limit} rows per call')
@@ -387,11 +386,8 @@ def auto_apply_summary(session: Session, pairs: Iterable[tuple[int, int]], *,
     return result
 
 
-# Why a row sits in its stage. Only stored evidence is used: the email whose effect set the stage,
-# the crawler's close stamp (application updated at the posting's close time), rows Radius created
-# itself (`auto_created`) and auto-apply's sent record. Anything else is the person's own choice.
 EMAIL_EFFECT_STAGE = {'interview': 'interview', 'rejection': 'rejected'}
-SAME_WRITE = 2.0  # seconds; effects stamp the application and their evidence in one transaction
+SAME_WRITE = 2.0
 
 
 def _same_write(left: datetime | None, right: datetime | None) -> bool:
@@ -473,7 +469,6 @@ def stage_reasons(session: Session, applications: Iterable[Any], *, jobs: dict[i
         elif app.auto_created and app.status == 'new':
             reason['by'] = 'match'
         elif app.status == 'automated_application' or (app.auto_created and app.status == 'waiting_for_reply'):
-            # Nobody picks "Auto-applied" by hand; only auto-apply or a sheet import sets it.
             reason['by'] = 'auto_apply' if auto and auto['state'] == 'sent' and auto['mode'] == 'live' else 'import'
         elif app.auto_created:
             reason['by'] = 'import'

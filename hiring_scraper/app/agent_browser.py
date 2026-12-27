@@ -190,7 +190,6 @@ def parse_iso_date(value: str) -> str | None:
         elif order == 'dmy':
             day, month, year = a, b, c
         else:
-            # Slash date: disambiguate DD/MM/YYYY vs MM/DD/YYYY.
             year = c
             if a > 12 and b <= 12:
                 day, month = a, b
@@ -231,7 +230,6 @@ def parse_snapshot_tree(
     raw_refs = raw_refs if isinstance(raw_refs, dict) else {}
     parsed: dict[str, SnapshotRefInfo] = {}
     stack: list[tuple[int, str, str | None, str | None]] = []
-    # stack entries: (indent, line_text, iframe_ref, date_label)
     recent_text: list[tuple[int, str]] = []
     overlay_open = False
 
@@ -263,7 +261,6 @@ def parse_snapshot_tree(
             label_match = re.match(r'^Date\s+"([^"]*)"', stripped)
             date_label = (label_match.group(1) if label_match else '').strip() or 'Date'
 
-        # Capture surrounding context (headings, labels, static text, groups, radiogroups).
         context_snippet = ''
         if not ref_id or stripped.startswith(('heading ', 'StaticText ', 'LabelText', 'group ', 'radiogroup ', 'Date ')):
             text_match = re.search(r'"([^"]+)"', stripped)
@@ -319,7 +316,6 @@ def parse_snapshot_tree(
 
         stack.append((indent, stripped, iframe_ref, date_label))
 
-    # Ensure every ref in raw_refs has an entry even if snapshot text was truncated by CLI.
     for ref_id, meta in raw_refs.items():
         if ref_id not in parsed and isinstance(meta, dict):
             parsed[ref_id] = SnapshotRefInfo(
@@ -508,7 +504,6 @@ class AgentBrowserClient:
             try:
                 payload = json.loads(raw_out)
             except ValueError:
-                # Some errors print a trailing JSON object on the last line.
                 for line in reversed(raw_out.splitlines()):
                     line = line.strip()
                     if line.startswith('{') or line.startswith('['):

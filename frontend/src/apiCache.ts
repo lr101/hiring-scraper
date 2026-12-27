@@ -1,10 +1,5 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react'
 
-// Stale-while-revalidate cache for GET requests. Pages render the last known response at once
-// and refresh it in the background, so moving between Journey, a job and its documents never
-// blanks the screen. Entries live for the tab session; a few are mirrored to sessionStorage so
-// a reload also paints immediately.
-
 export type CacheEntry<T> = { data?: T; error?: Error; at: number; stale: boolean }
 
 const MAX_ENTRIES = 120
@@ -82,7 +77,6 @@ export function writeCache<T>(key: string, data: T, { persist = false }: { persi
   notify()
 }
 
-/** Change every cached response whose key matches; return the same object to leave it alone. */
 export function updateCache<T>(match: (key: string) => boolean, change: (data: T, key: string) => T) {
   let changed = false
   for (const [key, entry] of store) {
@@ -98,7 +92,6 @@ export function updateCache<T>(match: (key: string) => boolean, change: (data: T
   }
 }
 
-/** Keep matching data on screen but refetch it on next use. */
 export function invalidateCache(match: (key: string) => boolean) {
   let changed = false
   for (const [key, entry] of store) {
@@ -126,7 +119,6 @@ export function fetchCached<T>(key: string, load: () => Promise<T>, { persist = 
   return request
 }
 
-/** Load once in the background, ignoring failures; used to warm a page before it is opened. */
 export function prefetch<T>(key: string, load: () => Promise<T>, maxAgeMs = 30_000) {
   const entry = store.get(key)
   if (entry?.data !== undefined && !entry.stale && Date.now() - entry.at < maxAgeMs) return
@@ -155,17 +147,11 @@ function snapshot() {
 export type CachedResource<T> = {
   data: T | undefined
   error: Error | undefined
-  /** No data yet: show a skeleton. */
   loading: boolean
-  /** Data is on screen and a refresh is running. */
   validating: boolean
   refresh: () => Promise<T | undefined>
 }
 
-/**
- * Read `key` from the cache and keep it fresh. Data older than `maxAgeMs` (or invalidated) is
- * refetched in the background; `pollMs` keeps refetching while the component is mounted.
- */
 export function useCached<T>(key: string | null, load: () => Promise<T>, {
   maxAgeMs = 15_000, pollMs, persist = false,
 }: { maxAgeMs?: number; pollMs?: number; persist?: boolean } = {}): CachedResource<T> {

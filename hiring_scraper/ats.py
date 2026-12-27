@@ -946,8 +946,6 @@ def parse_feed(provider, body, board_url):
                 if not explicit_empty:
                     complete = False
             if not complete and single_posting_page(board_url, parsed):
-                # A posting page never lists the employer's inventory; rescan it on the normal
-                # cadence instead of the hourly partial-read retry. It still closes nothing.
                 return {'jobs':parsed['jobs'],'complete':False,'expected_partial':True}
             return {'jobs':parsed['jobs'],'complete':complete}
         if provider == 'personio':

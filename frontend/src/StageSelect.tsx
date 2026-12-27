@@ -11,7 +11,6 @@ const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const LIST_PREFIX = `${API}/api/v1/applications?`
 const isList = (key: string) => key.startsWith(LIST_PREFIX)
 
-/** Save a stage and update every cached view of it, so other pages show it without reloading. */
 export async function saveStage(profileId: number, jobId: number, status: ApplicationStatus): Promise<Application> {
   const saved = await saveApplication(API, profileId, jobId, status)
   updateCache<JourneyPage>(isList, (page, key) => applyStageToPage(page, statusesOfListUrl(key), saved))
@@ -24,7 +23,6 @@ export async function saveStage(profileId: number, jobId: number, status: Applic
 
 const ENDED: ReadonlySet<ApplicationStatus> = new Set(['rejected', 'not_interested'])
 
-/** What the stage means and who put the job there, e.g. "Moved by the email “Invitation…” · 2d ago". */
 export function StageNote({ status, reason }: { status: ApplicationStatus; reason?: StageReason | null }) {
   const why = stageReasonText(reason, status)
   return <p className="stage-note">

@@ -27,3 +27,10 @@ for the concurrency model.
 - Bound external input, query batches and worker concurrency. Test at the limit and beyond it. Use the existing performance baselines for memory and database costs.
 - Distinguish unknown, partial and confirmed negative evidence. Test that partial inventories cannot close jobs, missing evidence cannot invent applicant facts and score penalties do not silently become eligibility gates.
 - Keep defaults in executable configuration. Document decisions, constraints and operating steps in one place. Link to it and verify changed commands against the actual entry points.
+
+# Code comments (pstack)
+
+Follow pstack's `no-comments` (`comment-sicko`) standard across Python, TypeScript, CSS, and shell files:
+
+- Do not add narration comments, section banners, numbered step comments, commented-out code, or workaround explanations. Make behavior obvious through naming, types, and structure.
+- Keep comments only for: legal/license headers, non-obvious behavior forced by an external dependency/platform/vendor/protocol we cannot reshape, public API contract doc comments, issue/RFC links for constraints code cannot express, and necessary lint/compiler directives (`# noqa`, `/// <reference>`, `// prettier-ignore`).

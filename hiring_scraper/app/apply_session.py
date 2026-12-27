@@ -611,9 +611,6 @@ class ApplySession:
         default_body = (self.email_defaults.get('body') or '').strip()
         body = str(args.get('body') or '').strip()
         if from_agent:
-            # The assistant may not word the application email: Radius's default comes from the
-            # reviewed cover letter. Its own text is a last resort and never volunteers salary or
-            # start date the posting did not ask for.
             posting = str((self.context.get('job') or {}).get('description') or '')
             body = default_body or auto_apply.drop_unrequested_terms(body, posting)
         if not body:
@@ -1204,7 +1201,6 @@ class ApplySession:
         )))
         is_captcha = is_captcha_text(captcha_haystack, frame_url=frame_url)
         if not is_captcha and snap.iframe_ref and getattr(self, 'page', None) is not None:
-            # Fail closed if any subframe is a known CAPTCHA provider and we couldn't pin the DOM frame.
             if frame is None and any(is_captcha_text('', frame_url=f.url) for f in self.page.frames[1:] if not f.is_detached()):
                 is_captcha = True
 
@@ -1321,7 +1317,6 @@ class ApplySession:
             if updated:
                 return {'value': updated, 'error': ''}
 
-        # Fallback: locate matching <input type="date"> by label in candidate frames.
         date_label = (meta['snap'].date_label or '').strip().lower()
         frames = [f for f in self.page.frames if not f.is_detached()]
         for cand_frame in frames:
@@ -1425,7 +1420,6 @@ class ApplySession:
                 if not error.is_not_file_input:
                     raise ToolRefused(f'Could not upload file to {meta["ref"]!r}: {error.message}') from None
 
-        # Resolve hidden <input type="file"> (inside, via label, or unambiguous sibling in dropzone container).
         tag_token = f'ab-up-{secrets.token_hex(6)}'
         frame, _dom = await self._probe_ab_dom(meta['snap'], meta['ab'], tag_token=tag_token)
         if frame is not None:
@@ -1440,7 +1434,6 @@ class ApplySession:
                 except PlaywrightError:
                     pass
 
-        # Last fallback: intercept file chooser when clicking the agent-browser ref directly.
         try:
             async with self.page.expect_file_chooser(timeout=5000) as fc_info:
                 await self._ab_click_with_covered_fallback(meta)
@@ -1599,7 +1592,6 @@ class ApplySession:
             if error.is_stale_ref:
                 raise ToolRefused(f'Ref {target!r} is no longer valid. Call observe again.') from None
             if not error.is_covered:
-                # Try clicking/toggling via DOM when hidden checkbox is styled via label.
                 pass
         tag_token = f'ab-chk-{secrets.token_hex(6)}'
         frame, _dom = await self._probe_ab_dom(meta['snap'], meta['ab'], tag_token=tag_token)

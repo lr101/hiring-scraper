@@ -304,7 +304,6 @@ def canonical_application_states(session, profile_ids, *, vacancy_group_ids=None
     fast_rows = session.execute(fast_stmt).all()
     if not fast_rows:
         return []
-    # When every application's job is indexed in job_vacancy_groups, group membership is already exact.
     if all(row[9] is not None for row in fast_rows):
         by_group: dict[tuple[int, int], list[Any]] = {}
         for row in fast_rows:

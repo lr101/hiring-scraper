@@ -45,7 +45,6 @@ def _deduplicate_pending_roles(session: Session, profile_ids, states):
     if not candidates:
         return states
 
-    # Sheet rows and send receipts are shared. Journey decisions belong to one profile.
     shared = set()
     sheet_urls = set()
     for row in session.execute(
@@ -63,7 +62,6 @@ def _deduplicate_pending_roles(session: Session, profile_ids, states):
         if row.url_key:
             sheet_urls.add(row.url_key)
 
-    # A receipt is reserved before submission. Keep unresolved attempts visible for reconciliation.
     receipts = select(AutoApplySendReceipt.job_id, None, None).outerjoin(
         AutoApplication, AutoApplication.id == AutoApplySendReceipt.auto_application_id
     ).where(or_(AutoApplySendReceipt.auto_application_id.is_(None), AutoApplication.state == 'sent'))
@@ -109,8 +107,6 @@ def _deduplicate_pending_roles(session: Session, profile_ids, states):
                 pair in dismissed_copies, not row.auto_created,
                 row.match_rank, row.discovered_rank, -row.id)
 
-    # Read history first, then connect pending cards by title or dedicated URL.
-    # A board posting can link two otherwise unrelated-looking copies.
     roles = roles.order_by(tracked.c.status.in_(pending).nulls_first())
     for row in session.execute(roles.execution_options(yield_per=500)):
         name = resolve_company_name(row.employer, row.source, row.category, row.metadata_name)
@@ -138,8 +134,6 @@ def _deduplicate_pending_roles(session: Session, profile_ids, states):
             if row.status == 'new' and not keys.isdisjoint(dismissed[row.profile_id]):
                 dismissed_copies.add(pair)
             parents[pair] = pair
-            # A generic careers page gives no vacancy identity. Still honor Apply's
-            # history above, but don't join pending listings by title alone.
             if not dedicated:
                 continue
             seen = owners[row.profile_id]
@@ -149,7 +143,6 @@ def _deduplicate_pending_roles(session: Session, profile_ids, states):
             for root in roots:
                 parents[root] = winner
 
-    # Preserve every unresolved send, even if two copies need reconciliation.
     winners = {pair for pair, parent in parents.items() if pair == parent}
     visible = attention | (winners - blocked - dismissed_copies)
     return [row for row in states if (row.profile_id, row.job_id) not in parents

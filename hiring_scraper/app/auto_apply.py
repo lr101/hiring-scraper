@@ -1545,7 +1545,6 @@ def check_eligibility(
         sendable = resolved.channel == 'email' or (resolved.channel == 'form' and settings.form_automation)
         if sendable and sheet_is_stale(settings):
             return Eligibility(False, 'sheet_stale')
-        # Jobs that can only end in manual work use the limit too, so they must also respect it.
         if daily_slots_used(session, profile.id, ignore_ledger_id=own_id)[0] >= settings.daily_limit:
             return Eligibility(False, 'daily_limit_reached')
     if resolved.channel is None:
@@ -2305,7 +2304,6 @@ def _strip_blocked_clauses(sentence: str, blocked: list[re.Pattern[str]], *, pre
     """When a sentence combines attachments with unrequested logistics, preserve the attachment clause."""
     if not _EMAIL_ATTACHMENT_MENTION_RE.search(sentence):
         return None
-    # Split only on clause-separating commas (comma + whitespace + letter), never numeric/date commas ($65,000 / June 1, 2027).
     clauses = [clause.strip(' ,;:') for clause in re.split(r',\s+(?=[A-Za-zÄÖÜäöüß])', sentence) if clause.strip(' ,;:')]
     safe = [clause for clause in clauses if not any(pattern.search(clause) for pattern in blocked)]
     if safe and any(_EMAIL_ATTACHMENT_MENTION_RE.search(clause) for clause in safe):

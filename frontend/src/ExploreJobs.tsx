@@ -13,9 +13,6 @@ import { useSwipeDismiss } from './useSwipeDismiss'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 
-// Explore lists the same rows as Journey, for jobs you have not decided on yet: one click puts a
-// job in "To apply", a swipe left dismisses it, and a click opens the description in place.
-
 export type ExploreJob = {
   id: number
   title: string

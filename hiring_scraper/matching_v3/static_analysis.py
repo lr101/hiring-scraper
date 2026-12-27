@@ -59,7 +59,6 @@ def static_analysis(lines: list[str], scopes: list[str] | None) -> dict[str, Any
         else:
             neutral.append({'line': index, 'text': text})
     if not duties and not requirements:
-        # Postings without recognised headings: every substantive line may describe the work.
         duties = neutral
     return {
         'lines': lines,

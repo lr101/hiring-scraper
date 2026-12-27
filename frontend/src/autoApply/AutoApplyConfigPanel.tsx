@@ -552,9 +552,6 @@ export function AutoApplyConfigPanel({
   )
 }
 
-/**
- * Self-contained Auto-apply settings section embedded directly inside SettingsPage.
- */
 export function AutoApplySettingsSection() {
   const [savedSettings, setSavedSettings] = useState<AutoApplySettingsData | null>(null)
   const [liveStatus, setLiveStatus] = useState<AutoApplyLiveStatus | null>(null)

@@ -1130,7 +1130,6 @@ class AutoApplication(Base):
 
     @validates('state')
     def _record_first_manual(self, _key: str, state: str) -> str:
-        # Only the first time counts, so re-checking an old backlog never uses up a later day's limit.
         if state == 'needs_manual' and self.manual_at is None:
             self.manual_at = utcnow()
         return state

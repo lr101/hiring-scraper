@@ -384,7 +384,6 @@ if [[ "$action" == restart ]]; then
     kill -0 "$state_owner_pid" >/dev/null 2>&1 && die 'the running preview launcher did not hand over within 60 seconds'
     load_state || true
   fi
-  # Whatever the old launcher left behind (it may have crashed) goes now; the database stays.
   terminate_group "$state_worker_pid" worker
   terminate_group "$state_feed_worker_pid" feed_worker
   terminate_group "$state_search_worker_pid" search_worker
@@ -538,7 +537,6 @@ if [[ "$action" == restart ]]; then
   fi
 fi
 if [[ "$reused_database" == yes ]]; then
-  # Owned by this launcher from now on, so a later stop or failure still drops it.
   database_created=yes
 else
   database_url=$(cd "$repo_root" && mise exec -- uv run python scripts/dev/preview_database.py create "$database_path")

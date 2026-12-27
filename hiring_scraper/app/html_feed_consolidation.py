@@ -33,7 +33,6 @@ MAX_BATCH_SIZE = 500
 DEFAULT_MAX_FEEDS = 200
 MAX_FEEDS_LIMIT = 1000
 FEED_READ_CHUNK = 200
-# A covering listing must be reading its page successfully right now.
 HEALTHY_LISTING_STATUSES = frozenset({"parsed", "windowed", "not_modified", "complete_empty", "windowed_empty"})
 REPORT_FIELDS = (
     "companies_scanned", "html_feeds", "postings_self_reference", "postings_linked_from_other_feed",
@@ -59,7 +58,6 @@ class FeedFacts:
 class CompanyFacts:
     career_url: str | None
     feeds: dict[int, FeedFacts] = field(default_factory=dict)
-    # Canonical job URL -> feeds storing a job with it, and the titles used with it.
     url_feeds: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
     url_titles: dict[str, set[str]] = field(default_factory=lambda: defaultdict(set))
 
@@ -144,13 +142,9 @@ def _plan_company(company: CompanyFacts, report: Counter | None) -> list[tuple[i
                 report["skipped_no_enabled_listing"] += 1
             continue
         if feed.active_urls:
-            # Active jobs keep their only refresh and closure path until duplicate rows
-            # can be merged; the posting cadence already stops their hourly rescans.
             if report is not None:
                 report["skipped_active_jobs"] += 1
             continue
-        # Nothing active is lost. Only an active job on another enabled feed linking to
-        # this page proves it is a posting page rather than a quiet listing.
         key = canonical_page_url(feed.url)
         linking = [listing for listing in candidates if key in listing.active_urls]
         if not linking:
@@ -191,7 +185,6 @@ def _apply(session: Session, plans: list[tuple[int, int]], retired: list[int]) -
         feed.enabled = False
         feed.next_scan_at = None
         feed.last_error = f"Single posting page covered by HTML listing feed {target_id}; retired."
-        # An in-flight scan of this feed is discarded as stale.
         feed.source_revision = (feed.source_revision or 1) + 1
         retired.append(source_id)
 
@@ -227,7 +220,6 @@ def consolidate_html_feeds(
         planned = []
         for company_id in window:
             company = companies[company_id]
-            # A window resumed after a full transaction does not report a company twice.
             first_visit = company_id > reported_through
             if first_visit:
                 report["companies_scanned"] += 1
@@ -252,7 +244,6 @@ def consolidate_html_feeds(
         retired, unfinished = retry_transient(retire_window, action="retiring HTML posting feeds")
         report["feeds_to_retire"] += len(retired)
         if unfinished is not None:
-            # Resume at the company whose retirements did not fit this transaction.
             after = unfinished - 1
     report["cross_company_shared_job_url_groups"] = sum(owner == -1 for owner in shared_urls.values())
     return {name: report[name] for name in REPORT_FIELDS}

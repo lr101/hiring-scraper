@@ -383,7 +383,6 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
                 ref = job['external_id']
                 refs.append(ref)
                 if ref not in summaries:
-                    # Underscore fields describe the adapter's own observations.
                     listing = {key: value for key, value in row.items() if not key.startswith('_')}
                     summaries[ref] = {**listing, '_checked_at': record.get('checked_at') or manifest['started_at'],
                                       '_search_url': url, '_search_terms': []}

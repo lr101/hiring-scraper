@@ -346,7 +346,6 @@ def fresh_job_clause(max_days: int | None = None):
         Job.raw_metadata['detail_state'].as_string() == 'ok',
         changed.between(cutoff, func.to_char(literal_column('current_date'), 'YYYY-MM-DD')),
     )
-    # Only read large JSON payloads for older listings on the relevant feeds.
     regional_feeds = select(JobFeed.id).where(JobFeed.provider == 'arbeitsagentur').correlate(None)
     return case((recent_publication_clause(days), True),
                 (Job.feed_id.in_(regional_feeds), func.coalesce(verified_edit, False)), else_=False)
@@ -488,7 +487,6 @@ def enqueue_priority_if_needed(session, job_id: int, *, is_active: bool) -> bool
     from hiring_scraper.app import remote_matching
     current = [JobAnalysis.job_id == job_id, JobAnalysis.version == ANALYSIS_VERSION, JobAnalysis.status == 'ok']
     if remote_matching.mode() != STATIC_PROVIDER:
-        # A static analysis is only a stand-in once a model is selected again.
         current.append(func.coalesce(JobAnalysis.payload['provider'].as_string(), '') != STATIC_PROVIDER)
     has_current = session.scalar(select(JobAnalysis.job_id).where(*current)) is not None
     if has_current:

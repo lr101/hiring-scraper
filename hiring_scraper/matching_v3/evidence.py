@@ -23,8 +23,6 @@ EVIDENCE_REVISION = 'evidence-v3'
 VERSION = f'{EVIDENCE_REVISION}|{RERANK_MODEL_KEY}|{EMBEDDING_MODEL_KEY}'
 UNITS_VERSION = f'units-v1|{EMBEDDING_MODEL_KEY}'
 
-# Static mode (no reranker): E5 cosine similarity mapped linearly onto support. A narrow span spreads
-# raw scores, so calibration stays shallow and cannot amplify the bounded language/visa deduction.
 SIMILARITY_SUPPORT_FLOOR = 0.84
 SIMILARITY_SUPPORT_CEILING = 0.87
 CANDIDATES_PER_ITEM = 8

@@ -1,4 +1,3 @@
-/** The 0–100 match badge used by Journey and Explore rows. */
 export type MatchCard = {
   score: number; fit_tier?: string; matched_skills?: string[]
   pending?: boolean; refreshing?: boolean; unscorable?: boolean

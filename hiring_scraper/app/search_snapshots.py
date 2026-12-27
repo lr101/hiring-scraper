@@ -750,7 +750,6 @@ def _country_results(session, candidate_ids, key, previous_key, args):
                 inserted.add(job.id)
         if results:
             session.execute(JobSearchResult.__table__.insert(), results)
-    # No reader sees provisional winners before the snapshot transaction commits.
     selected, scoped, filtered = winners.result()
     losers = sorted(inserted.difference(job_id for job_id, _ in selected))
     for start in range(0, len(losers), 400):
@@ -889,8 +888,6 @@ def _search_page(session: Session, candidate_ids: list[int], profiles: list[Any]
         'country': employer_country,
         'criteria': criteria,
     }
-    # Age from publication, since a large build can itself outlast a freshness bucket.
-    # Retire superseded rows in the bounded cleanup worker, outside this transaction.
     snapshot.created_at = utcnow()
     session.commit()
     return snapshot
@@ -1199,7 +1196,6 @@ def prewarm_profile_location_snapshots_once() -> int:
             current_key = search_key(generation, current_criteria)
             snapshot = session.get(JobSearchSnapshot, current_key)
             if snapshot is None:
-                # A new ingestion generation alone should not continually rebuild the entire country.
                 if criteria.get('employer_country') == 'DE':
                     recent = latest_stale_snapshot(session, generation, current_criteria)
                     if recent and recent.created_at >= now - timedelta(seconds=SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS):

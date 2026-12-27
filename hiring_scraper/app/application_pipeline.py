@@ -47,7 +47,6 @@ from hiring_scraper.documents.text import unit_full_text
 PIPELINE_VERSION = 'application-documents-v2.46'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
-# Matches the profile form and API limit, so nothing the applicant saved is cut silently.
 MAX_CUSTOM_INSTRUCTIONS = 5000
 _MIN_LETTER_BODY_WORDS = 180
 _MAX_LETTER_BODY_WORDS = 450
@@ -1981,7 +1980,6 @@ def _letter_prose_issues(
                 'Paragraph 1 is too long; keep the opening concise and put project stories in the example paragraphs.',
                 unit_id=first_body.id,
             ))
-        # Catch Paragraph 1 narrating the same former employer already developed in an example paragraph.
         former_companies = {
             editorial.employer_key(entry.locked.company, ''): entry.locked.company
             for src_cv in (base, cv) for section in src_cv.sections for entry in section.entries
@@ -2895,7 +2893,6 @@ def _review(
             if is_email_unit:
                 email_text = docs['letter'].email_body
                 claim = review.claim.strip()
-                # Emit with unit_id=None so DocumentEditor renders email findings as document-level notes.
                 review_findings.append(_finding(
                     'letter', f'review_{review.category}', _plain(review.message, 500),
                     unit_id=None, severity=review.severity, suggestion=review.suggestion,

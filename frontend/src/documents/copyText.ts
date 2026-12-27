@@ -78,9 +78,6 @@ function formatSectionBlock(section: Section, language: CvDocument['language']):
   return title ? `${title}\n${body}` : body
 }
 
-/**
- * Plain-text CV content suitable for pasting into forms or notes, skipping hidden units.
- */
 export function extractCvCopyText(doc: CvDocument): string {
   const blocks: string[] = []
   const headerLines: string[] = []
@@ -104,10 +101,6 @@ export function extractCvCopyText(doc: CvDocument): string {
   return blocks.join('\n\n').trim()
 }
 
-/**
- * Useful cover-letter body starting from the salutation (e.g. "Sehr geehrte ..."),
- * omitting sender letterhead, recipient block, date, and subject line.
- */
 export function extractLetterCopyText(doc: LetterDocument): string {
   const blocks: string[] = []
 
