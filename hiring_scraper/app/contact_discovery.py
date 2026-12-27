@@ -32,7 +32,17 @@ _PARTICLES = frozenset({
     'zum', 'zur', 'da', 'di', 'dos', 'das',
 })
 
-_NON_PERSON_WORDS = frozenset({
+_BOILERPLATE_HEADING_WORDS = frozenset({
+    'scam', 'scams', 'fraud', 'fraudulent', 'phishing', 'awareness', 'alert', 'warning', 'notice', 'notices',
+    'privacy', 'protection', 'gdpr', 'cookie', 'cookies', 'policy', 'policies', 'disclaimer', 'statement',
+    'terms', 'conditions', 'equal', 'equality', 'opportunity', 'opportunities', 'diversity', 'inclusion',
+    'accessibility', 'accommodation', 'accommodations', 'imprint', 'copyright', 'datenschutz',
+    'datenschutzhinweis', 'datenschutzhinweise', 'datenschutzerklärung', 'datenschutzbestimmungen',
+    'nutzungsbedingungen', 'geschäftsbedingungen', 'betrugswarnung', 'warnung', 'warnhinweis', 'impressum',
+    'chancengleichheit', 'gleichstellung', 'gleichbehandlung', 'barrierefreiheit', 'vielfalt',
+})
+
+_NON_PERSON_WORDS = _BOILERPLATE_HEADING_WORDS | frozenset({
     'team', 'karriere', 'bewerbung', 'bewerbungen', 'bewerbungsmanagement',
     'bewerbermanagement', 'bewerbungsunterlagen', 'unterlagen', 'lebenslauf',
     'anschreiben', 'personal', 'personalabteilung', 'personalwesen',
@@ -427,6 +437,10 @@ def _surname_variants(surname: str) -> set[str]:
     return variants - {''}
 
 
+def _is_boilerplate_heading(name: str) -> bool:
+    return not _BOILERPLATE_HEADING_WORDS.isdisjoint(re.findall(r'[^\W\d_]+', str(name or '').casefold()))
+
+
 def personal_mailbox_names(address: str) -> tuple[str, ...]:
     """Return the name parts of a `firstname.lastname@` mailbox, or an empty tuple for shared mailboxes."""
     local, _, domain = _fold_ascii(str(address or '')).rpartition('@')
@@ -468,6 +482,13 @@ def salutation_person(salutation: str) -> str | None:
     return bare if _is_plausible_person_name(bare, allow_single=True) else None
 
 
+def _greets_boilerplate_heading(salutation: str) -> bool:
+    line = next((part.strip() for part in str(salutation or '').splitlines() if part.strip()), '')
+    match = _SALUTATION_RE.match(line)
+    return (match is not None and _is_boilerplate_heading(match.group('name'))
+            and not re.search(r'\bteam\b', match.group('name'), re.I))
+
+
 def _from_metadata(raw_metadata: dict[str, Any] | None) -> ContactPerson | None:
     if not isinstance(raw_metadata, dict):
         return None
@@ -488,7 +509,7 @@ def _match_proposed_in_description(
     language: str,
 ) -> ContactPerson | None:
     bare_name, proposed_gender, proposed_title = _strip_titles_and_honorifics(proposed_name)
-    if (not bare_name or len(bare_name) > 200
+    if (not bare_name or len(bare_name) > 200 or _is_boilerplate_heading(bare_name)
             or not re.fullmatch(rf'{_NAME_WORD}(?: {_NAME_WORD})*', bare_name)
             or bare_name.split()[0].casefold() in {'mr', 'ms', 'mrs', 'miss', 'mx', 'dr', 'prof', 'frau', 'herr', 'herrn'}):
         return None
@@ -840,8 +861,11 @@ def salutation_matches_recipient(
     """Tell whether a salutation can go to a mailbox.
 
     Team salutations and shared mailboxes always match. A personal mailbox, or one belonging to a contact
-    the posting names, must belong to the person the salutation addresses.
+    the posting names, must belong to the person the salutation addresses. A salutation that greets a posting
+    heading such as "Scam Awareness" never matches.
     """
+    if _greets_boilerplate_heading(salutation):
+        return False
     person = salutation_person(salutation)
     if person is None or mailbox_belongs_to(recipient_email, person):
         return True

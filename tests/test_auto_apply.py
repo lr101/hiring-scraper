@@ -20,6 +20,7 @@ from hiring_scraper.app import (
     apply_mcp,
     auto_apply,
     auto_apply_worker,
+    auto_preparation,
     database,
     job_search,
     profiles,
@@ -105,6 +106,25 @@ def _letter_doc(language: str = 'de') -> dict:
         'paragraphs': [{'id': 'p1', 'text': 'Mit großem Interesse bewerbe ich mich auf die Stelle.'}],
         'closing': {'id': 'closing', 'text': 'Mit freundlichen Grüßen'}, 'signature': 'Ada Example',
     }
+
+
+POSTING_BODY = {
+    'de': ('Du planst neue Funktionen gemeinsam mit Entwicklung und Design, sprichst regelmäßig mit unseren Kundinnen und '
+           'Kunden und entscheidest, was als Nächstes gebaut wird. Du hast mehrere Jahre Erfahrung in der Arbeit an '
+           'digitalen Produkten, schreibst klare Anforderungen und wertest Daten sicher aus. Wir arbeiten in kleinen '
+           'Gruppen, legen Wert auf ruhige Planung und bieten flexible Arbeitszeiten, dreißig Tage Urlaub und ein '
+           'eigenes Budget für Weiterbildung.'),
+    'en': ('You plan new features together with engineering and design, talk to our customers every week and decide what '
+           'gets built next. You have several years of experience with digital products, write clear specifications '
+           'and are comfortable working with data. We work in small groups, value calm planning and offer flexible '
+           'working hours, thirty days of holiday and a personal budget for training and conferences every year.'),
+}
+
+
+def _full_posting(description: str) -> str:
+    language, _detail = auto_preparation.posting_language_with_detail(Job(title='', description=description))
+    body = POSTING_BODY.get(language)
+    return f'{description}\n{body}' if body else description
 
 
 def _job(description: str, *, url: str = 'https://kestrel-werke.de/jobs/1', meta: dict | None = None) -> Job:
@@ -1296,11 +1316,13 @@ class AutoApplyPostgresTestCase(unittest.TestCase):
 
     def _add_job(self, slug: str, *, company: str | None = None, score: int | None = 75, email_to: str | None = None,
                  url: str | None = None, title: str = 'Produktmanager', profile_id: int | None = None,
-                 description: str | None = None) -> int:
+                 description: str | None = None, full_posting: bool = True) -> int:
         if description is None:
             description = 'Wir suchen dich für unser Team.'
             if email_to:
                 description += f' Bitte senden Sie Ihre Bewerbung an {email_to}.'
+        if full_posting:
+            description = _full_posting(description)
         with self.factory.begin() as session:
             company_row = Company(source='test', source_id=slug, name=company or f'{slug.title()} Werke')
             session.add(company_row)
@@ -2547,6 +2569,70 @@ class JourneyQueueSyncTests(AutoApplyPostgresTestCase):
         self.assertEqual(states[attempted], ('needs_manual', 'bounced'), 'possibly sent rows are never retired')
         self.assertEqual(states[uncertain][0], 'uncertain')
         self.assertEqual(auto_apply.retire_superseded_once(session_factory=self.factory), 0, 'sweep is idempotent')
+
+    def _blocked_form(self, slug: str, submit_clicked, **values) -> tuple[int, int]:
+        job_id = self._add_job(slug)
+        with self.factory.begin() as session:
+            now = utcnow()
+            row = AutoApplication(**{
+                'profile_id': self.profile_id, 'job_id': job_id, 'vacancy_key': f'job:{job_id}', 'channel': 'form',
+                'target': f'https://careers.kestrel-werke.de/{slug}', 'mode': 'live', 'state': 'needs_manual',
+                'reason': 'CAPTCHA required', 'send_attempted': True, 'sending_started_at': now,
+                'documents': {} if submit_clicked is None else {
+                    'form_outcome': {'kind': 'captcha', 'submit_clicked': submit_clicked, 'evidence': '', 'url': ''}},
+                **values,
+            })
+            session.add(row)
+            session.flush()
+            session.add(AutoApplySendReceipt(job_id=job_id, auto_application_id=row.id, created_at=now))
+            return row.id, job_id
+
+    def _move_in_journey(self, job_id: int, status: str) -> None:
+        response = self._client().put(f'/api/v1/profiles/{self.profile_id}/applications/{job_id}', json={'status': status})
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_dismissing_a_form_that_was_never_submitted_clears_it_and_its_reservation(self):
+        dismissed, dismissed_job = self._blocked_form('dismissed', False)
+        waiting, waiting_job = self._blocked_form('waiting', False)
+        self._move_in_journey(dismissed_job, 'not_interested')
+        row = self._row(dismissed)
+        self.assertEqual((row.state, row.reason, row.send_attempted), ('skipped', 'already_tracked', False))
+        self.assertEqual(self._row(waiting).state, 'needs_manual')
+        self.assertEqual({receipt.job_id for receipt in self._receipts()}, {waiting_job})
+        with self.factory() as session:
+            self.assertEqual(auto_apply.daily_slots_used(session, self.profile_id)[0], 2, 'the attempt still used a slot')
+        self.assertEqual(auto_apply.retire_superseded_once(session_factory=self.factory), 0, 'sweep is idempotent')
+
+    def test_applied_or_rejected_blocked_forms_leave_the_queue_but_keep_their_receipt(self):
+        for status in ('waiting_for_reply', 'rejected'):
+            with self.subTest(status=status):
+                ledger_id, job_id = self._blocked_form(status.replace('_', ''), False)
+                self._move_in_journey(job_id, status)
+                self.assertEqual((self._row(ledger_id).state, self._row(ledger_id).reason), ('skipped', 'already_tracked'))
+                self.assertIn(job_id, {receipt.job_id for receipt in self._receipts()})
+
+    def test_dismissal_never_releases_a_form_that_may_have_been_submitted(self):
+        cases = {
+            'clicked': self._blocked_form('clicked', True),
+            'uncertain': self._blocked_form('uncertainclick', 'uncertain'),
+            'legacy': self._blocked_form('legacyform', None),
+            'crashed': self._blocked_form('crashedform', False, state='uncertain'),
+            'running': self._blocked_form('runningform', False, claim_token='6f6f7d0a-9a39-4bb0-8f8f-2b1f3f0f8a11'),
+            'bounced': self._blocked_form('bouncedmail', False, channel='email', reason='bounced'),
+        }
+        for name, (ledger_id, job_id) in cases.items():
+            with self.subTest(name=name):
+                before = self._row(ledger_id).state
+                self._move_in_journey(job_id, 'not_interested')
+                self.assertEqual((self._row(ledger_id).state, self._row(ledger_id).send_attempted), (before, True))
+                self.assertIn(job_id, {receipt.job_id for receipt in self._receipts()})
+
+    def test_blocked_form_stays_while_the_applicant_is_still_working_on_it(self):
+        ledger_id, job_id = self._blocked_form('inprogress', False)
+        self._move_in_journey(job_id, 'open')
+        self.assertEqual(self._row(ledger_id).state, 'needs_manual')
+        self._move_in_journey(job_id, 'not_interested')
+        self.assertEqual(self._row(ledger_id).state, 'skipped')
 
     def test_moving_a_job_in_journey_removes_it_from_the_queue_at_once(self):
         moved, moved_job = self._queued('moved', 'awaiting_approval', mode='live')

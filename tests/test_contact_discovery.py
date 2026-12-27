@@ -86,6 +86,42 @@ class ContactPersonDiscoveryTests(unittest.TestCase):
                 else:
                     self.assertEqual(actual, expected)
 
+    HEADINGS = ('Scam Awareness', 'Privacy Notice', 'Data Protection', 'Cookie Policy', 'Legal Notice',
+                'Equal Opportunity', 'Fraud Alert')
+
+    def test_policy_headings_are_never_greeted_as_people(self):
+        for heading in self.HEADINGS:
+            for description in (
+                f'Contact: {heading}', f'Contact person\n{heading}\nWe never ask for money.',
+                f'Questions? Contact us.\n{heading}\nWrite to info@orbit-werke.com',
+            ):
+                for proposed, metadata in (('', None), (heading, None), ('', {'contact_name': heading})):
+                    with self.subTest(description=description, proposed=proposed, metadata=metadata):
+                        self.assertEqual(
+                            contact_discovery.discover_salutation(
+                                description, company='Orbit Werke', proposed_name=proposed, raw_metadata=metadata,
+                                language='en'),
+                            'Dear Orbit Werke Hiring Team,',
+                        )
+
+    def test_real_contact_next_to_a_policy_heading_is_still_greeted(self):
+        for heading in self.HEADINGS:
+            for proposed in ('', heading, 'Sarah Jenkins'):
+                with self.subTest(heading=heading, proposed=proposed):
+                    self.assertEqual(
+                        contact_discovery.discover_salutation(
+                            f'Contact: Sarah Jenkins\n{heading}\nWe never ask for money.', company='Orbit Werke',
+                            proposed_name=proposed, language='en'),
+                        'Dear Sarah Jenkins,',
+                    )
+
+    def test_a_letter_that_already_greets_a_policy_heading_is_held(self):
+        for recipient in ('jobs@orbit-werke.com', 'sarah.jenkins@orbit-werke.com'):
+            self.assertFalse(contact_discovery.salutation_matches_recipient(recipient, 'Dear Scam Awareness,'))
+        for salutation in ('Dear Sarah Jenkins,', 'Dear Privacy Team,', 'Dear Orbit Hiring Team,'):
+            with self.subTest(salutation=salutation):
+                self.assertTrue(contact_discovery.salutation_matches_recipient('jobs@orbit-werke.com', salutation))
+
     def test_compose_application_email_uses_discovered_contact_when_letter_salutation_absent(self):
         _, body = auto_apply.compose_application_email_content(
             job_title='Projektmanager (m/w/d)',

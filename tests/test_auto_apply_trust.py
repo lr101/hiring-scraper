@@ -12,8 +12,10 @@ from unittest.mock import patch
 from fastapi import HTTPException
 
 from hiring_scraper.app import apply_session, apply_sessions, auto_apply, auto_apply_browser, contact_discovery
-from hiring_scraper.app.models import AutoApplication, Job, ProfileAttachment, UserProfile
-from tests.test_auto_apply import APPLY_FROM, AutoApplyPostgresTestCase, FakeSmtp, LIVE_ENV, SMTP_ENV, _letter_doc
+from hiring_scraper.app.models import AutoApplication, Company, Job, JobLocation, ProfileAttachment, UserProfile
+from tests.test_auto_apply import (
+    APPLY_FROM, AutoApplyPostgresTestCase, FakeSmtp, LIVE_ENV, POSTING_BODY, SMTP_ENV, _letter_doc,
+)
 
 PDF = b'%PDF-1.4\n%%EOF\n'
 
@@ -74,6 +76,102 @@ class RecipientVerificationTests(unittest.TestCase):
         self.assertIsNone(auto_apply.fallback_application_email(hosted))
         self.assertFalse(auto_apply.employer_identity(hosted).owns('jobs@greenhouse.io'))
         self.assertTrue(auto_apply.employer_identity(hosted).owns('jobs@orbit-werke.de'))
+
+
+class EmailProhibitionTests(unittest.TestCase):
+    def test_a_general_email_ban_wins_over_a_listed_application_address(self):
+        for ban in (
+            'Applications sent by e-mail or post cannot be considered.',
+            'We do not accept applications by post or email.',
+            'Bewerbungen per E-Mail oder Post können nicht berücksichtigt werden.',
+            'Bewerbungen, die per E-Mail eingehen, werden nicht berücksichtigt.',
+            'Wir akzeptieren keine Bewerbungen per E-Mail.',
+            'Bitte bewerben Sie sich nicht per E-Mail.',
+        ):
+            with self.subTest(ban=ban):
+                job = _job(f'Bewerbungen bitte an jobs@orbit-werke.de senden. {ban}')
+                self.assertEqual(auto_apply.application_emails(job), [])
+                self.assertIsNone(auto_apply.fallback_application_email(
+                    job, browser_texts=['Send your application to hr@orbit-werke.de']))
+                self.assertIsNone(auto_apply.suggest_application_email(job))
+                resolved = auto_apply._resolve_channel_for_allowed(job, {'email', 'form'}, True)
+                self.assertEqual((resolved.channel, resolved.target), ('form', job.url))
+                self.assertFalse(auto_apply.extract_posting_requirements(job.description).email_allowed)
+
+    def test_email_stays_allowed_when_only_something_else_is_ruled_out(self):
+        for note in (
+            'Fragen per E-Mail beantworten wir gerne.',
+            'Bewerbungen per Post können nicht berücksichtigt werden.',
+            'Keine Bewerbungen per Post, sondern per E-Mail.',
+            'Bitte bewerben Sie sich per E-Mail, da Bewerbungen per Post nicht bearbeitet werden.',
+            'Applications sent by email after the deadline will not be considered.',
+            'Please do not send original documents with your application.',
+        ):
+            with self.subTest(note=note):
+                job = _job(f'Bewerbungen bitte an jobs@orbit-werke.de senden. {note}')
+                self.assertEqual(auto_apply.application_emails(job), ['jobs@orbit-werke.de'])
+                self.assertEqual(auto_apply.fallback_application_email(job), 'jobs@orbit-werke.de')
+                self.assertTrue(auto_apply.extract_posting_requirements(job.description).email_allowed)
+
+
+class PostingReadinessTests(unittest.TestCase):
+    def _posting(self, place: str | None = 'Berlin', *, code: str | None = None, coordinates=(None, None),
+                 description: str = POSTING_BODY['en'], employer: str | None = None, **values) -> Job:
+        job = _job(description)
+        job.location_text = place
+        if place:
+            job.locations = [JobLocation(label=place, country_code=code, latitude=coordinates[0], longitude=coordinates[1])]
+        if employer:
+            job.employer_company = Company(name='Orbit', country_code=employer)
+        for key, value in values.items():
+            setattr(job, key, value)
+        return job
+
+    def test_expired_postings_are_rejected_and_open_ones_are_not(self):
+        for text in ('This vacancy has now expired.', 'Diese Stelle ist leider nicht mehr verfügbar.'):
+            with self.subTest(text=text):
+                job = self._posting(description=f'{text}\n{POSTING_BODY["en"]}')
+                self.assertEqual(auto_apply.posting_readiness(job), ('reject', 'posting_unavailable'))
+        job = self._posting(description=f'We accept applications until the position is filled.\n{POSTING_BODY["en"]}')
+        self.assertEqual(auto_apply.posting_readiness(job), ('ready', None))
+
+    def test_confirmed_foreign_workplaces_are_held_for_review(self):
+        for job in (
+            self._posting('Milano', code='IT', coordinates=(45.46, 9.19)),
+            self._posting('Milan, Italy'),
+            self._posting('New York, NY, USA'),
+            self._posting('Amsterdam, Netherlands'),
+            self._posting('Salzburg', code='AT', coordinates=(47.8, 13.04), employer='AT'),
+            self._posting('Remote', is_remote=True, raw_metadata={'remote_country_codes': ['US']}),
+        ):
+            with self.subTest(place=job.location_text):
+                self.assertEqual(auto_apply.posting_readiness(job), ('review', auto_apply.POSTING_ABROAD))
+
+    def test_german_towns_and_unknown_places_are_not_treated_as_foreign(self):
+        for job in (
+            self._posting('Gilching'),
+            self._posting('Gilching', code='IN', coordinates=(20.0, 77.0)),
+            self._posting('Lorch', code='AT', coordinates=(48.2, 14.4)),
+            self._posting('Lorch', coordinates=(48.2, 14.4)),
+            self._posting('Salzhausen', code='US', coordinates=(40.0, -80.0)),
+            self._posting('Amsterdam, Netherlands; Berlin'),
+            self._posting(None),
+        ):
+            with self.subTest(place=job.location_text):
+                self.assertEqual(auto_apply.posting_readiness(job), ('ready', None))
+
+    def test_authorised_country_widens_but_never_narrows_the_search_country(self):
+        italian = self._posting('Milan, Italy')
+        self.assertEqual(auto_apply.posting_readiness(italian, authorized_country='Italy'), ('ready', None))
+        self.assertEqual(auto_apply.posting_readiness(self._posting('Berlin'), authorized_country='Italy'), ('ready', None))
+
+    def test_length_limit_counts_visible_text_only(self):
+        limit = auto_apply.MIN_POSTING_CHARS
+        self.assertEqual(auto_apply.posting_readiness(self._posting(description='x' * limit)), ('ready', None))
+        for description in ('x' * (limit - 1), f'<div class="{"x" * limit}">Kurz</div>', '', None):
+            with self.subTest(length=len(description or '')):
+                self.assertEqual(auto_apply.posting_readiness(self._posting(description=description)),
+                                 ('review', auto_apply.POSTING_TOO_SHORT))
 
 
 class ContactRankingTests(unittest.TestCase):
@@ -416,8 +514,9 @@ class LivePassRegressionTests(unittest.TestCase):
 
 
 class TrustedSendingTests(AutoApplyPostgresTestCase):
-    def _prepare(self, slug: str, description: str, *, letter: dict | None = None, **settings) -> int:
-        job_id = self._add_job(slug, company='Solstice GmbH', description=description)
+    def _prepare(self, slug: str, description: str, *, letter: dict | None = None, company: str = 'Solstice GmbH',
+                 full_posting: bool = True, **settings) -> int:
+        job_id = self._add_job(slug, company=company, description=description, full_posting=full_posting)
         with patch('tests.test_auto_apply._letter_doc', return_value=letter or _letter()):
             self._add_ready_docs(job_id)
         self._settings(enabled=True, mode='live', **settings)
@@ -469,6 +568,105 @@ class TrustedSendingTests(AutoApplyPostgresTestCase):
         ), 'sent')
         self.assertEqual(smtp.recipients, ['l.vogt@solstice-werke.de'])
         self.assertEqual(self._rows(job_id)[0].channel, 'email')
+
+    def _form_attempt(self, slug: str, **result) -> tuple[str | None, AutoApplication, FakeSmtp]:
+        job_id = self._prepare(slug, f'Wir suchen dich für unser Team. Kontakt: karriere@{slug}-werke.de', company=f'{slug.title()} Werke GmbH',
+                               form_automation=True)
+        smtp = FakeSmtp()
+        outcome = self._run_form(smtp, **result)
+        return outcome, self._rows(job_id)[0], smtp
+
+    def test_only_blockers_on_the_right_job_fall_back_to_email(self):
+        for kind in ('captcha', 'form_unavailable', 'account_or_otp', 'missing_fact'):
+            with self.subTest(kind=kind):
+                slug = kind.replace('_', '')
+                outcome, row, smtp = self._form_attempt(slug, form_outcome={'kind': kind, 'submit_clicked': False})
+                self.assertEqual((outcome, row.state, row.channel), ('sent', 'sent', 'email'))
+                self.assertEqual(smtp.recipients, [f'karriere@{slug}-werke.de'])
+
+    def test_wrong_job_outcomes_never_email_and_suggest_no_contact(self):
+        for kind in ('posting_unclear', 'not_eligible', 'completed'):
+            with self.subTest(kind=kind):
+                slug = kind.replace('_', '')
+                outcome, row, smtp = self._form_attempt(
+                    slug, reason='Only another role is listed.', fallback_email=f'karriere@{slug}-werke.de',
+                    form_outcome={'kind': kind, 'submit_clicked': False, 'evidence': 'Other role',
+                                  'url': 'https://example.org/jobs'})
+                self.assertEqual((outcome, row.state, row.channel, smtp.messages), ('needs_manual', 'needs_manual', 'form', []))
+                self.assertEqual(row.reason, 'Only another role is listed.')
+                self.assertEqual(row.documents['form_outcome'], {
+                    'kind': kind, 'submit_clicked': False, 'evidence': 'Other role', 'url': 'https://example.org/jobs'})
+
+    def test_gone_posting_is_skipped_without_an_email(self):
+        outcome, row, smtp = self._form_attempt(
+            'gone', posting_unavailable=True, unavailable_evidence='HTTP 404',
+            form_outcome={'kind': 'posting_gone', 'submit_clicked': False, 'evidence': 'HTTP 404', 'url': ''})
+        self.assertEqual((outcome, row.reason, smtp.messages), ('skipped', 'posting_unavailable', []))
+        self.assertEqual(row.documents['form_outcome']['kind'], 'posting_gone')
+
+    def test_untyped_results_fall_back_only_without_a_wrong_job_signal(self):
+        for slug, reason, expected in (
+            ('noform', 'No usable form.', 'sent'),
+            ('notice', 'Kündigungsfrist der aktuellen Stelle fehlt.', 'sent'),
+            ('activeurl', 'Please provide the active job posting URL.', 'needs_manual'),
+            ('otherjob', 'The page shows a different job.', 'needs_manual'),
+            ('closedjob', 'This position is no longer available.', 'needs_manual'),
+        ):
+            with self.subTest(reason=reason):
+                outcome, row, smtp = self._form_attempt(slug, reason=reason)
+                self.assertEqual((outcome, len(smtp.messages)), (expected, int(expected == 'sent')))
+                self.assertEqual((row.documents['form_outcome']['kind'], row.documents['form_outcome']['submit_clicked']),
+                                 (None, False))
+
+    def test_ambiguous_submission_keeps_receipts_and_never_emails(self):
+        outcome, row, smtp = self._form_attempt(
+            'unsure', attempted=True, reason='Outcome unknown.', fallback_email='karriere@unsure-werke.de',
+            form_outcome={'kind': 'captcha', 'submit_clicked': 'uncertain', 'evidence': '', 'url': ''})
+        self.assertEqual((outcome, row.state, smtp.messages), ('uncertain', 'uncertain', []))
+        self.assertEqual(row.documents['form_outcome']['submit_clicked'], 'uncertain')
+        self.assertEqual({receipt.job_id for receipt in self._receipts()}, {row.job_id})
+
+    def test_email_ban_sends_the_application_through_the_website_instead(self):
+        job_id = self._prepare(
+            'ban', 'Bewerbung an jobs@solstice-werke.de. Applications sent by e-mail or post cannot be considered.',
+            form_automation=True)
+        row = self._rows(job_id)[0]
+        self.assertEqual((row.state, row.channel), ('ready', 'form'))
+        smtp = FakeSmtp()
+        self.assertEqual(self._run_form(smtp, form_outcome={'kind': 'captcha', 'submit_clicked': False}), 'needs_manual')
+        self.assertEqual(smtp.messages, [])
+
+    def test_thin_posting_waits_for_the_applicant_unless_they_approve_every_application(self):
+        thin = 'Wir suchen dich für unser Team. Bitte senden Sie Ihre Bewerbung an jobs@solstice-werke.de.'
+        held = self._rows(self._prepare('thin', thin, full_posting=False))[0]
+        self.assertEqual((held.state, held.reason),
+                         ('needs_manual', f'{auto_apply.POSTING_TOO_SHORT} {auto_apply.REVIEW_POSTING}'))
+        self.assertIsNone(self._send(FakeSmtp()))
+
+        job_id = self._prepare('thinapproved', thin, full_posting=False, company='Vesper GmbH', require_approval=True)
+        row = self._rows(job_id)[0]
+        self.assertEqual((row.state, row.reason),
+                         ('awaiting_approval', f'Review before approving: {auto_apply.POSTING_TOO_SHORT}'))
+        with patch.dict(os.environ, {**LIVE_ENV, **SMTP_ENV}), self.factory.begin() as session:
+            auto_apply.approve_auto_application(session, row.id)
+        self.assertEqual(self._send(FakeSmtp()), 'sent')
+
+    def test_posting_is_checked_again_right_before_sending(self):
+        full = 'Bitte senden Sie Ihre Bewerbung an jobs@solstice-werke.de.'
+        for slug, change, expected in (
+            ('moved', {'location_text': 'Milan, Italy'}, ('needs_manual', f'{auto_apply.POSTING_ABROAD} {auto_apply.REVIEW_POSTING}')),
+            ('closed', {'description': f'This vacancy has now expired. {full}\n{POSTING_BODY["de"]}'}, ('skipped', 'posting_unavailable')),
+        ):
+            with self.subTest(slug=slug):
+                job_id = self._prepare(slug, full, company=f'{slug.title()} GmbH')
+                self.assertEqual(self._rows(job_id)[0].state, 'ready')
+                with self.factory.begin() as session:
+                    for key, value in change.items():
+                        setattr(session.get(Job, job_id), key, value)
+                smtp = FakeSmtp()
+                self._send(smtp)
+                row = self._rows(job_id)[0]
+                self.assertEqual((row.state, row.reason, smtp.messages), (*expected, []))
 
     def test_changed_recipient_needs_a_new_approval(self):
         job_id = self._prepare('approved', 'Kontakt: karriere@solstice-werke.de', form_automation=True, require_approval=True)

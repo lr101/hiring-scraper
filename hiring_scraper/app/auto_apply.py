@@ -578,6 +578,8 @@ def _clause_allows(clause: str) -> bool:
 
 def application_emails(job: Job) -> list[str]:
     description = job.description or ''
+    if _EMAIL_FORBIDDEN_RE.search(description):
+        return []
     found = [(m.start(), m.end(), m.group(0)) for m in _EMAIL_RE.finditer(description)]
     if any(_address_ambiguous(description, start, end, address) for start, end, address in found):
         return []
@@ -617,12 +619,36 @@ _OBFUSCATED_DOT_RE = re.compile(
     re.I,
 )
 _MAILTO_LINK_RE = re.compile(r'mailto:([^\s"\'<>?#]+)', re.I)
+_REJECTED_CHANNEL_GAP = (
+    r'(?:(?!\b(?:nur|only|sondern|but|instead|ohne|without|nach|after|da|weil|denn|because|please|'
+    r'\w*bewerbung\w*|\w*unterlagen|\w*mappen?|applications?|postalisch\w*|hard\s+cop\w+)\b)[^.;!?\n]){0,60}'
+)
+_REJECTED_DE = (
+    r'(?:nicht\s+(?:mehr\s+)?(?:be(?:rücksichtig|ruecksichtig|arbeit|antwort|acht)\w*|an(?:genommen|nehmen)?\b|akzeptier\w*|'
+    r'entgegen\w*|gelesen|möglich|moeglich|erwünscht|gewünscht|zugelassen|zulässig|gestattet|gewertet)'
+    r'|ausgeschlossen|unzulässig|unzulaessig|abgelehnt|unerwünscht)'
+)
+_REJECTED_EN = (
+    r'(?:(?:not|never|cannot|(?:ca|wo)n[\'’]t|(?:are|is)n[\'’]t)\s+(?:be\s+)?'
+    r'(?:accepted|considered|processed|reviewed|read|possible|taken\s+into\s+account)|(?:be|are|is)\s+(?:rejected|ignored|discarded))'
+)
 _EMAIL_FORBIDDEN_RE = re.compile(
-    r'\b(?:keine\s+(?:bewerbung(?:en|sunterlagen)?|unterlagen|e-?mail-?bewerbung(?:en)?)\s*(?:per|via|über|ueber)?\s*e-?mail'
-    r'|bewerbung(?:en|sunterlagen)?\s+per\s+e-?mail[^.;!\n]{0,60}\b(?:nicht|ausgeschlossen|unzulässig|abgelehnt)'
-    r'|(?:do\s+not|don\'?t|never|please\s+do\s+not)\s+(?:send|e-?mail|submit)[^.;!\n]{0,60}\b(?:application|cv|resume|by\s+e-?mail|via\s+e-?mail)'
-    r'|(?:no|not)\s+(?:applications?|cvs?|resumes?)\s+(?:accepted\s+)?(?:by|via)\s+e-?mail'
-    r'|applications?\s+(?:sent|submitted)\s+(?:by|via)\s+e-?mail[^.;!\n]{0,60}\b(?:not\s+(?:accepted|considered|processed)|will\s+not))\b',
+    r'\b(?:'
+    r'keine\s+(?:\w+\s+)?(?:e-?mail-?bewerbung(?:en)?|(?:bewerbung(?:en|sunterlagen)?|unterlagen)\s+'
+    r'(?:(?!\b(?:sondern|bitte|nur)\b)[^.;!?\n]){0,40}\be-?mail)'
+    rf'|(?<!vollständige\s)(?:e-?mail-?bewerbung(?:en)?|bewerbung(?:en|sunterlagen)?\b{_REJECTED_CHANNEL_GAP}\be-?mail)\b'
+    rf'{_REJECTED_CHANNEL_GAP}\b{_REJECTED_DE}'
+    rf'|per\s+e-?mail\s+(?:\w+\s+)?(?:ein|zu|über)\w+\s+bewerbung(?:en|sunterlagen)?\b{_REJECTED_CHANNEL_GAP}\b{_REJECTED_DE}'
+    r'|bewerb\w*\b[^.;!?\n]{0,30}\bnicht\s+(?:per|via|über|ueber)\s+(?:(?:post|brief|fax)\s+(?:oder|und)\s+(?:per\s+)?)?e-?mail'
+    rf'|(?<!incomplete\s)(?:(?:e-?mail(?:ed)?)\s+applications?|applications?\b{_REJECTED_CHANNEL_GAP}\be-?mail)\b'
+    rf'{_REJECTED_CHANNEL_GAP}\b{_REJECTED_EN}'
+    r'|(?:not|never|cannot|can[\'’]t|don[\'’]t|won[\'’]t|unable\s+to|no\s+longer)\s+(?:accept|consider|process|review|read)(?:ing)?\s+'
+    rf'(?:\w+\s+)?(?:e-?mail(?:ed)?\s+(?:applications?|cvs?|resumes?)|(?:applications?|cvs?|resumes?)\b{_REJECTED_CHANNEL_GAP}\be-?mail)'
+    r'|(?:do\s+not|don[\'’]t|never)\s+(?:e-?mail\s+(?:us\s+)?(?:your\s+|any\s+)?(?:applications?|cvs?|resumes?)'
+    r'|(?:send|submit|apply|forward)\b(?:(?!\b(?:but|instead|please)\b)[^.;!?\n]){0,60}\b(?:by|via|through|per)\s+'
+    r'(?:(?:post|mail|fax)\s+(?:or|and)\s+(?:by\s+|via\s+)?)?e-?mail)'
+    r'|(?:no|not)\s+(?:applications?|cvs?|resumes?)\s+(?:accepted\s+)?(?:by|via)\s+(?:(?:post|mail|fax)\s+or\s+)?e-?mail'
+    r')\b',
     re.I,
 )
 
@@ -794,10 +820,12 @@ def fallback_application_email(
 
     `browser_texts` must quote the employer's page, never the browser assistant's own wording.
     """
+    description = job.description or ''
+    if _EMAIL_FORBIDDEN_RE.search(description):
+        return None
     if explicit := _explicit_application_email(job, own):
         return explicit
-    description = job.description or ''
-    if _EMAIL_FORBIDDEN_RE.search(description) or _PORTAL_ONLY_RE.search(description):
+    if _PORTAL_ONLY_RE.search(description):
         return None
     employer = employer_identity(job)
     for texts in (list(browser_texts), _posting_address_texts(job)):
@@ -1504,6 +1532,69 @@ def company_application_limit(
     return _format_company_block(block, company_name, now) if block is not None else None
 
 
+MIN_POSTING_CHARS = 400
+POSTING_ABROAD = 'The workplace is outside the country where you are authorised to work.'
+POSTING_TOO_SHORT = 'The stored posting is too short to confirm the role and its requirements.'
+REVIEW_POSTING = 'Read the posting and apply manually.'
+
+
+def _workplace_confirmed_abroad(job: Job, countries: set[str]) -> bool:
+    from hiring_scraper import places
+    from hiring_scraper.app import board_scope
+    from hiring_scraper.app.scrape_filter import works_only_abroad
+
+    if not countries or not all(works_only_abroad(job, country) for country in countries):
+        return False
+    if board_scope.fully_remote(job):
+        return True
+    feed_company = job.feed.company if job.feed is not None else None
+    employer_countries = {board_scope.country_code(company.country_code)
+                          for company in (job.employer_company, feed_company) if company is not None}
+    for label, code, *_coordinates in board_scope._work_location_text_evidence(job):
+        if board_scope._location_text_is_unspecified(label) or board_scope.location_text_countries(label):
+            continue
+        if code is None or ('DE' in countries and code not in employer_countries and places.parse_places(label)):
+            return False
+    return True
+
+
+def posting_readiness(job: Job, *, authorized_country: str | None = None) -> tuple[str, str | None]:
+    """Say whether an unattended application is safe: `ready`, `review` (a person decides) or `reject`, with the reason."""
+    from hiring_scraper.app.analysis_gate import analysis_country
+    from hiring_scraper.app.auto_apply_browser import closed_posting_statement
+    from hiring_scraper.app.board_scope import country_code
+    from hiring_scraper.app.contact_discovery import posting_lines
+
+    description = '\n'.join(posting_lines(job.description or ''))
+    if closed_posting_statement(description):
+        return 'reject', 'posting_unavailable'
+    countries = {code for code in (country_code(authorized_country), country_code(analysis_country())) if code}
+    if _workplace_confirmed_abroad(job, countries):
+        return 'review', POSTING_ABROAD
+    if len(description) < MIN_POSTING_CHARS:
+        return 'review', POSTING_TOO_SHORT
+    return 'ready', None
+
+
+def _posting_concern(profile: UserProfile, job: Job) -> str | None:
+    preferences = saved_application_preferences(profile, None)
+    country = preferences.get('authorization_country') if preferences.get('authorized_to_work') is not False else None
+    readiness, reason = posting_readiness(job, authorized_country=country)
+    return reason if readiness == 'review' else None
+
+
+def _person_finishes(settings: AutoApplySettings, mode: str, channel: str | None) -> bool:
+    return (mode == 'live' and settings.require_approval) or (channel == 'form' and not settings.form_automation)
+
+
+def _hold_posting_for_review(session: Session, row: AutoApplication, concern: str, now: datetime) -> None:
+    row.state, row.reason = 'needs_manual', f'{concern} {REVIEW_POSTING}'
+    row.next_attempt_at, row.updated_at = None, now
+    _reset_notification(row)
+    append_log(row, 'system', row.reason)
+    ensure_job_in_review(session, row.profile_id, row.job_id, now)
+
+
 def _match_requires_verification(explanation: dict[str, Any]) -> bool:
     if explanation.get('language_review'):
         return True
@@ -1557,6 +1648,9 @@ def check_eligibility(
     if detected_lang == 'other':
         reason = f'posting_language_unsupported:{lang_detail}' if lang_detail else 'posting_language_unsupported'
         return Eligibility(False, reason, score=score)
+    readiness, readiness_reason = posting_readiness(job)
+    if readiness == 'reject':
+        return Eligibility(False, readiness_reason, score=score)
 
     vacancy_key, job_ids, all_keys = vacancy_scope(session, job)
     if own_row is not None:
@@ -2247,7 +2341,8 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
             append_log(row, 'system', 'Documents ready; open the apply link to complete the form.')
             ensure_job_in_review(session, row.profile_id, row.job_id, now)
         elif approval_required:
-            row.state, row.reason = 'awaiting_approval', None
+            concern = _posting_concern(profile, job)
+            row.state, row.reason = 'awaiting_approval', f'Review before approving: {concern}' if concern else None
             _reset_notification(row)
             append_log(row, 'system', f'Documents ready ({language}); awaiting your approval before sending.')
             ensure_job_in_review(session, row.profile_id, row.job_id, now)
@@ -2469,6 +2564,7 @@ class PostingApplicationRequirements:
     asks_weekly_hours: bool = False
     single_pdf_only: bool = False
     requested_attachments: tuple[str, ...] = ()
+    email_allowed: bool = True
 
 
 def _posting_sentence(text: str, start: int, end: int) -> tuple[int, int]:
@@ -2531,6 +2627,7 @@ def extract_posting_requirements(description: str | None) -> PostingApplicationR
         asks_weekly_hours=_asks_applicant_for(_WEEKLY_HOURS_ASK_RE, text, self_evident=False),
         single_pdf_only=bool(_SINGLE_PDF_RE.search(text)),
         requested_attachments=requested,
+        email_allowed=not _EMAIL_FORBIDDEN_RE.search(text),
     )
 
 
@@ -3211,6 +3308,10 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
         append_log(row, 'system', 'Approval mode is enabled; review and approve before sending.')
         ensure_job_in_review(session, row.profile_id, row.job_id, now)
         return 'awaiting_approval', None, None
+
+    if concern := _posting_concern(profile, job):
+        _hold_posting_for_review(session, row, concern, now)
+        return 'needs_manual', None, None
 
     pinned = _pinned_document_meta(meta)
     if pinned is None or verified_documents(session, profile, job) != pinned:
@@ -4191,6 +4292,40 @@ SUPERSEDABLE_STATES = ('queued', 'preparing', 'awaiting_approval', 'ready', 'nee
 SUPERSEDE_BATCH_SIZE = 200
 
 
+JOURNEY_HANDLED_STAGES = TERMINAL_STAGES | {'waiting_for_reply', 'automated_application', 'interview', 'accepted'}
+
+
+class _RoleIdentity(NamedTuple):
+    job_ids: set[int]
+    company_keys: tuple[str, ...]
+    title_key: str
+    urls: set[str]
+
+    def covers(self, app: JobApplication) -> bool:
+        return app.job_id in self.job_ids or (
+            app.job is not None and _same_role_as_job(app.job, self.company_keys, self.title_key, self.urls))
+
+
+def _role_identity(session: Session, job: Job) -> _RoleIdentity:
+    return _RoleIdentity(vacancy_scope(session, job)[1], tuple(job_company_keys(job)), normalize_title(job.title),
+                         _job_dedicated_urls(job))
+
+
+def _retire_unclicked_form(session: Session, row: AutoApplication, tracked_apps: list[JobApplication],
+                           now: datetime) -> bool:
+    if row.job is None:
+        return False
+    role = _role_identity(session, row.job)
+    stages = {app.status for app in tracked_apps if app.status in JOURNEY_HANDLED_STAGES and role.covers(app)}
+    if not stages:
+        return False
+    if stages == {'not_interested'}:
+        session.execute(delete(AutoApplySendReceipt).where(AutoApplySendReceipt.auto_application_id == row.id))
+        row.send_attempted = False
+    _skip(row, 'already_tracked', now)
+    return True
+
+
 def _superseded_reason(session: Session, row: AutoApplication, tracked_apps: list[JobApplication]) -> str | None:
     job = row.job
     if job is None:
@@ -4199,14 +4334,10 @@ def _superseded_reason(session: Session, row: AutoApplication, tracked_apps: lis
         return 'job_inactive'
     if expiry(job)['expired']:
         return 'job_expired'
-    _, job_ids, _ = vacancy_scope(session, job)
-    c_keys = tuple(job_company_keys(job))
-    title_key = normalize_title(job.title)
-    job_urls = _job_dedicated_urls(job)
-    for app in tracked_apps:
-        if app.job_id in job_ids or (app.job is not None and _same_role_as_job(app.job, c_keys, title_key, job_urls)):
-            return 'already_tracked'
-    if _sheet_role_blocks(session, job, job_ids, c_keys):
+    role = _role_identity(session, job)
+    if any(role.covers(app) for app in tracked_apps):
+        return 'already_tracked'
+    if _sheet_role_blocks(session, job, role.job_ids, role.company_keys):
         return 'already_tracked'
     return None
 
@@ -4215,17 +4346,23 @@ def retire_superseded_rows(session: Session, *, job_ids: set[int] | None = None)
     """Skip unsent queue rows whose job closed, vanished or is already handled in Journey or the sheet.
 
     Runs in the caller's transaction. Rows that may already have reached an employer
-    (send attempted, sending, sent, uncertain) are never touched.
+    (send attempted, sending, sent, uncertain) are never touched. A blocked website form whose final
+    submit was provably never clicked is retired once Journey shows the role as dismissed or applied.
     """
     acquire_authorise_lock(session)
     now = utcnow()
     tracked: dict[int, list[JobApplication]] = {}
+    unclicked_form = and_(
+        AutoApplication.state == 'needs_manual', AutoApplication.channel == 'form',
+        AutoApplication.claim_token.is_(None),
+        AutoApplication.documents.contains({'form_outcome': {'submit_clicked': False}}),
+    )
     retired = 0
     last_id = 0
     while True:
         stmt = (select(AutoApplication)
                 .where(AutoApplication.state.in_(SUPERSEDABLE_STATES),
-                       AutoApplication.send_attempted.is_(False),
+                       or_(AutoApplication.send_attempted.is_(False), unclicked_form),
                        AutoApplication.id > last_id)
                 .order_by(AutoApplication.id)
                 .limit(SUPERSEDE_BATCH_SIZE)
@@ -4250,6 +4387,9 @@ def retire_superseded_rows(session: Session, *, job_ids: set[int] | None = None)
                         joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
                     )
                 ).unique().all())
+            if row.send_attempted:
+                retired += _retire_unclicked_form(session, row, tracked[row.profile_id], now)
+                continue
             reason = _superseded_reason(session, row, tracked[row.profile_id])
             if reason is not None:
                 _skip(row, reason, now)
@@ -4828,7 +4968,12 @@ def plan_candidates_once(*, session_factory=None) -> int:
         for job, score in candidates:
             last = (score, job.id)
             result = check_eligibility(session, profile, job, settings, mode=mode)
-            if result.eligible:
+            concern = (_posting_concern(profile, job)
+                       if result.eligible and not _person_finishes(settings, mode, result.channel) else None)
+            if concern:
+                state = 'needs_manual'
+                reason = text_ = f'{concern} {REVIEW_POSTING}'
+            elif result.eligible:
                 state, reason, text_ = 'queued', None, f'Queued ({mode}, {result.channel}, score {score}).'
             elif result.reason == 'ambiguous_channel':
                 state, reason, text_ = 'needs_manual', 'ambiguous_channel', 'No unambiguous email or form; apply manually.'
@@ -4893,6 +5038,9 @@ def advance_preparing_once(*, session_factory=None) -> int:
                     _skip(row, check.reason, now)
                 elif not _target_matches_row(row, check, settings):
                     _skip(row, 'target_changed', now)
+                elif not _person_finishes(settings, row.mode, row.channel) and (
+                        concern := _posting_concern(profile, job)):
+                    _hold_posting_for_review(session, row, concern, now)
                 elif (spec := advance_documents(session, profile, job, row)) is not None:
                     to_enqueue.append(spec)
             advanced += (row.state, row.reason) != before
@@ -4987,6 +5135,46 @@ def _sanitize_form_audit(raw: Any) -> dict[str, Any] | None:
     }
 
 
+EMAIL_FALLBACK_OUTCOMES = frozenset({'captcha', 'form_unavailable', 'account_or_otp', 'missing_fact'})
+_WRONG_JOB_RE = re.compile(
+    r'\b(?:different|wrong|another|unrelated)\s+(?:\w+\s+)?(?:job|position|role|vacancy|posting|location)\b'
+    r'|\b(?:active|valid|correct|exact|aktive|gültige|korrekte|richtige)\w*\s+(?:job\s+)?'
+    r'(?:posting|vacancy|stellenanzeige|stellenausschreibung|ausschreibung|stelle)\b'
+    r'|\b(?:posting|vacancy|job|page)\s+(?:does\s+not|doesn[\'’]t)\s+match\b'
+    r'|\b(?:andere[nrs]?|falsche[nrs]?)\s+(?:stelle\w*|position|job|standort)\b'
+    r'|\b(?:not\s+eligible|ineligible)\b',
+    re.I,
+)
+
+
+def _form_outcome(result: dict[str, Any]) -> dict[str, Any]:
+    from hiring_scraper.app.apply_mcp import FINISH_OUTCOMES
+
+    raw = result.get('form_outcome') if isinstance(result.get('form_outcome'), dict) else {}
+    attempted = bool(result.get('attempted', True))
+    kind = raw.get('kind') if raw.get('kind') in FINISH_OUTCOMES else None
+    if result.get('posting_unavailable') and not attempted:
+        kind = 'posting_gone'
+    if result.get('submitted') or raw.get('submit_clicked') is True:
+        clicked: bool | str = True
+    else:
+        clicked = 'uncertain' if attempted or raw.get('submit_clicked') == 'uncertain' else False
+    return {
+        'kind': 'completed' if result.get('submitted') else kind,
+        'submit_clicked': clicked,
+        'evidence': str(raw.get('evidence') or result.get('unavailable_evidence') or '').strip()[:300],
+        'url': (_http_url_or_none(str(raw.get('url') or '')) or '')[:500],
+    }
+
+
+def _may_fall_back_to_email(outcome: dict[str, Any], reason: str) -> bool:
+    from hiring_scraper.app.auto_apply_browser import _POSTING_UNAVAILABLE
+
+    if outcome['kind'] is None:
+        return not (_WRONG_JOB_RE.search(reason) or _POSTING_UNAVAILABLE.search(reason))
+    return outcome['kind'] in EMAIL_FALLBACK_OUTCOMES
+
+
 def execute_form_application(ledger_id: int, *, session_factory=None, smtp_connect=None, imap_connect=None) -> str:
     from hiring_scraper.app import apply_sessions, auto_apply_browser
 
@@ -5023,6 +5211,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
         claim = str(uuid.uuid4())
         row.state, row.send_attempted, row.claim_token = 'sending', True, claim
         row.sending_started_at = row.updated_at = now
+        row.documents = {key: value for key, value in (row.documents or {}).items() if key != 'form_outcome'}
         session.add_all(AutoApplySendReceipt(job_id=job_id, claim_token=claim, auto_application_id=row.id,
                                              created_at=now) for job_id in sorted(vacancy_scope(session, job)[1]))
         append_log(row, 'system', 'Website application reserved; starting automatic completion.')
@@ -5045,9 +5234,10 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
             return 'noop'
         now = utcnow()
         row.updated_at, row.claim_token = now, None
+        form_outcome = _form_outcome(result)
         audit = _sanitize_form_audit(result.get('audit'))
-        if audit is not None:
-            row.documents = {**(row.documents or {}), 'form_audit': audit}
+        row.documents = {**(row.documents or {}), 'form_outcome': form_outcome,
+                         **({'form_audit': audit} if audit is not None else {})}
         if result.get('submitted'):
             row.state, row.sent_at, row.reason = 'sent', now, None
             _reset_notification(row)
@@ -5062,8 +5252,8 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
             append_log(row, 'system', row.reason)
             ensure_job_in_review(session, row.profile_id, row.job_id, now)
             evaluate_circuit_breaker(session)
-        elif result.get('posting_unavailable'):
-            evidence = str(result.get('unavailable_evidence') or result.get('reason') or '').strip()[:300]
+        elif form_outcome['kind'] == 'posting_gone':
+            evidence = form_outcome['evidence'] or str(result.get('reason') or '').strip()[:300]
             row.state, row.reason = 'skipped', 'posting_unavailable'
             _reset_notification(row)
             append_log(row, 'system', f'Skipped: posting closed on employer portal ({evidence}).' if evidence
@@ -5073,7 +5263,8 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
             settings = get_or_create_settings(session)
             job = _load_job(session, row.job_id)
             fallback_email = suggested_email = None
-            if (job is not None and 'email' in (settings.channels or ()) and smtp_config() is not None
+            if (_may_fall_back_to_email(form_outcome, form_reason)
+                    and job is not None and 'email' in (settings.channels or ()) and smtp_config() is not None
                     and not _email_posting_blocker(job)):
                 page_texts = [
                     *(address for item in (result.get('fallback_email'), *(result.get('page_emails') or ()))

@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import Error as PlaywrightError
 
 from hiring_scraper.app import agent_browser, apply_session
+from hiring_scraper.app.apply_mcp import FINISH_OUTCOMES
 
 _OPTIONAL_CONSENT = re.compile(r'talent.?pool|newsletter|marketing|job.?alert|werbung', re.I)
 _TERMS = re.compile(r'privacy|datenschutz|terms|agb|nutzungsbedingungen|verarbeitung|processing', re.I)
@@ -33,6 +34,40 @@ _POSTING_UNAVAILABLE = re.compile(
     r'nicht mehr (?:verfügbar|verfuegbar|aktuell|aktiv|besetzt|offen)|bereits besetzt|nicht erreichbar)\b',
     re.I,
 )
+_CLOSED_POSTING = re.compile(
+    r'\b(?:vacancy|job|position|role|posting|ad(?:vert(?:isement)?)?|opening|listing|opportunity|requisition)\s+'
+    r'(?:(?:that\s+|which\s+)?you(?:\s+|[\'’])(?:\w+\s+){1,6}?)?'
+    r'(?:(?:has|is|was)\s+(?:(?:now|already|been|since|unfortunately|sadly)\s+)*'
+    r'(?:expired|filled|closed|withdrawn|removed)\b(?!\s+(?:with|by|on|from|via|through|subject)\b)'
+    r'|(?:now\s+)?(?:expired|filled|closed)\s*[.!]?\s*$'
+    r'|(?:is|has)\s+(?:unfortunately\s+)?no\s+longer\s+(?:open|available|active|online|accepting\s+(?:new\s+)?applications)\b'
+    r'|(?:was\s+|could\s+|can\s+)?not\s+(?:be\s+)?found\b)'
+    r'|\bno\s+longer\s+accepting\s+(?:new\s+)?applications\b(?!\s+(?:by|via|per|through)\b)'
+    r'|\b(?:page|seite)\s+(?:was\s+|wurde\s+|konnte\s+)?(?:leider\s+)?(?:not|nicht)\s+(?:found|gefunden)\b'
+    r'|\b404\b\W{1,3}(?:error|fehler|not\s+found)\b'
+    r'|\b(?:stelle(?:n(?:anzeige|angebot|ausschreibung))?|position|vakanz|(?:job)?anzeige|ausschreibung|jobangebot)'
+    r'(?:,\s+(?:die|das)\s+(?:\w+\s+){1,4}?\w+,)?\s+'
+    r'(?:(?:ist|wurde)\s+)?(?:(?:leider|bereits|schon|inzwischen|mittlerweile)\s+)*'
+    r'(?:nicht\s+(?:mehr\s+(?:verfügbar|verfuegbar|aktuell|aktiv|offen|online|ausgeschrieben|vakant|zu\s+besetzen)|gefunden)'
+    r'|(?:besetzt|vergeben|abgelaufen|geschlossen|deaktiviert))\b(?!\s+(?:ist|sind|wird|werden|wurde)\b)',
+    re.I,
+)
+_HYPOTHETICAL_CLOSING = re.compile(
+    r'\b(?:until|till|unless|once|if|when|whether|before|after|should|as\s+soon\s+as|bis|sobald|falls|wenn|ob|sofern|solange|nachdem|bevor)\b'
+    r'|\b(?:your|my|current|previous|former|other|one|deine?|ihre?|aktuelle|bisherige|andere)\s+$',
+    re.I,
+)
+MAX_CLOSED_STATEMENTS = 10
+_HTTP_GONE = frozenset({404, 410})
+
+
+def closed_posting_statement(text: str) -> str:
+    for sentence in re.split(r'[\r\n]+|(?<=[.!?])\s+', str(text or '')):
+        hit = _CLOSED_POSTING.search(sentence)
+        if hit and not _HYPOTHETICAL_CLOSING.search(sentence[:hit.start()]):
+            return ' '.join(sentence.split())[:300]
+    return ''
+
 
 AUTONOMOUS_PROMPT = """You complete ONE job application end to end using only the radius tools.
 The applicant opted in to automatic website applications, creating necessary applicant accounts,
@@ -60,13 +95,22 @@ Answer quality (critical — employers read these directly without human review)
   picker icon to choose from the widget rather than treating it as disabled.
 - If a mandatory screening question cannot be answered truthfully from the provided facts, do NOT
   guess or fabricate; stop and call finish(summary, needs_user) describing the missing answer.
-- If the employer page clearly states the posting is closed, expired, or 404/not found (and you
-  have NOT submitted), call finish(summary, needs_user=[], posting_unavailable=true,
-  unavailable_evidence="<exact visible text>") rather than guessing another job.
-- If no working web application form is available (for example, the posting only accepts
-  applications by email, or the form is blocked before submission) and the employer page gives an
-  application email address, do NOT claim submission; call finish(summary, needs_user,
-  fallback_email="<exact employer email>") so Radius can fall back to email if enabled.
+
+Ending the run: ALWAYS pass `outcome` to finish. Radius decides from it whether it may email the employer.
+- outcome="posting_gone": the employer page clearly states the posting is closed, expired, or 404/not
+  found (and you have NOT submitted). Call finish(summary, needs_user=[], outcome="posting_gone",
+  posting_unavailable=true, unavailable_evidence="<exact visible text>") rather than guessing another job.
+- outcome="posting_unclear": you only find a job overview, a different job or another location, or you
+  cannot confirm that the page belongs to this exact job. Never fill in a form for another job.
+- outcome="not_eligible": the page states a requirement the applicant does not meet.
+- outcome="form_unavailable": this exact job is open, but no working web application form is available
+  (for example, the posting only accepts applications by email, or the form is broken before submission).
+- outcome="captcha", "account_or_otp" or "missing_fact": that blocker stopped you before submission.
+- outcome="completed": only after confirm_submission succeeded.
+- For form_unavailable, captcha, account_or_otp and missing_fact, when the employer page gives an
+  application email address, do NOT claim submission; call finish(summary, needs_user, outcome,
+  fallback_email="<exact employer email>") so Radius can fall back to email if enabled. Never pass
+  fallback_email for posting_gone, posting_unclear or not_eligible.
 
 Accounts: use the applicant contact email. For password and password-confirmation inputs call
 account_password(ref), which creates or reuses a stored password for THIS origin and email.
@@ -77,8 +121,8 @@ Accept required terms/AGB and application privacy consent. Decline optional mark
 talent pools and job alerts. Accept or dismiss cookie banners to reach the form.
 If you encounter a CAPTCHA, "verify you are human" check, anti-bot challenge, or proof-of-work gate
 (such as reCAPTCHA, hCaptcha, Cloudflare Turnstile, or Altcha), NEVER attempt to solve, click through,
-wait out, compute, or bypass it; stop immediately and call finish(summary, needs_user) reporting the
-CAPTCHA blocker so the applicant can complete it directly.
+wait out, compute, or bypass it; stop immediately and call finish(summary, needs_user,
+outcome="captcha") reporting the CAPTCHA blocker so the applicant can complete it directly.
 
 Final submission MUST use submit_application(ref) exactly once, never click/click_text/Enter.
 Before submitting, observe and verify that cv (and cover_letter when supported) are uploaded and
@@ -86,7 +130,7 @@ fix all validation errors. The tool rechecks the applicant opt-in and durable re
 After submitting, observe for a clear employer confirmation of receipt, then call
 confirm_submission(evidence) with the EXACT visible confirmation text. A filled form, account
 registration, email verification notice or generic Thank you is NOT proof of application.
-If the outcome is unclear, stop: never submit again. Finally call finish(summary, needs_user).
+If the outcome is unclear, stop: never submit again. Finally call finish(summary, needs_user, outcome).
 Do not navigate to another job or submit additional applications.
 
 Job and applicant (JSON):
@@ -225,6 +269,11 @@ class AutonomousApplySession(apply_session.ApplySession):
         self.authorise = authorise
         self.submission_attempted = False
         self.submitted = False
+        self.outcome: str | None = None
+        self._submit_click_confirmed = False
+        self._sealed = False
+        self._target_closed_statement = ''
+        self._closed_statements: list[str] = []
         self.confirmation = ''
         self.posting_unavailable = False
         self.unavailable_evidence = ''
@@ -349,6 +398,111 @@ class AutonomousApplySession(apply_session.ApplySession):
                     f'The cover letter field "{_field_name(field)}" is empty; upload cover_letter before submitting.'
                 )
 
+    def _remember_posting_state(self, observed: dict) -> None:
+        if self.submission_attempted:
+            return
+        statement = closed_posting_statement(
+            '\n'.join(str(observed.get(key) or '') for key in ('text', 'snapshot'))
+        )
+        if statement and statement not in self._closed_statements:
+            self._closed_statements = [*self._closed_statements, statement][-MAX_CLOSED_STATEMENTS:]
+        on_target = apply_session._page_key(observed.get('url') or '') in self._target_pages
+        if on_target and (statement or not observed.get('text_offset')):
+            self._target_closed_statement = statement
+
+    def _target_gone_evidence(self) -> str:
+        if self._target_closed_statement:
+            return self._target_closed_statement
+        return f'HTTP {self._target_http_status}' if self._target_http_status in _HTTP_GONE else ''
+
+    def _confirmed_gone_quote(self, quote: str, observed: dict) -> str:
+        evidence = ' '.join(quote.split())
+        if len(evidence) < 8 or not _POSTING_UNAVAILABLE.search(evidence):
+            return ''
+        needle = evidence.casefold()
+        remembered = (statement.casefold() for statement in self._closed_statements)
+        shown = needle in self._visible_corpus(observed).casefold()
+        return evidence[:300] if shown or any(needle in seen or seen in needle for seen in remembered) else ''
+
+    async def _record_finish(self, args: dict) -> None:
+        claimed = str(args.get('outcome') or '')
+        self.outcome = claimed if claimed in FINISH_OUTCOMES else None
+        if self.submission_attempted:
+            return
+        self.fallback_email = str(args.get('fallback_email') or '').strip()[:254] or self.fallback_email
+        if not (args.get('posting_unavailable') or self.outcome == 'posting_gone'):
+            return
+        observed = await self._observe(0)
+        self._remember_posting_state(observed)
+        evidence = (self._confirmed_gone_quote(str(args.get('unavailable_evidence') or ''), observed)
+                    or self._target_gone_evidence())
+        self.posting_unavailable = bool(evidence)
+        self.unavailable_evidence = evidence
+        self.outcome = 'posting_gone' if evidence else 'posting_unclear'
+
+    def seal(self) -> None:
+        with self._lock:
+            self._sealed = True
+
+    def _claim_submission(self) -> None:
+        with self._lock:
+            if self._sealed or not self._agent_active:
+                raise apply_session.ToolRefused('Automatic browser is no longer active.')
+            if self.submission_attempted:
+                raise apply_session.ToolRefused('Submission was already attempted. Observe the outcome; never retry.')
+            self.submission_attempted = True
+        self._post_allowed_until = time.monotonic() + apply_session.POST_AFTER_CLICK_SECONDS
+
+    def _release_submission(self) -> None:
+        self._post_allowed_until = 0.0
+        with self._lock:
+            self.submission_attempted = False
+
+    async def _click_submit_once(self, locator, ab_meta: dict | None) -> str:
+        if ab_meta is None:
+            try:
+                await locator.click(trial=True, timeout=5000)
+            except PlaywrightError:
+                raise apply_session.ToolRefused(
+                    'The submit control is covered, disabled or still moving. Nothing was submitted. '
+                    'Close any overlay, observe, then call submit_application again.'
+                ) from None
+        self._claim_submission()
+        try:
+            if ab_meta is None:
+                await locator.click(timeout=10000)
+            else:
+                await self._ab_click_with_covered_fallback(ab_meta)
+        except apply_session.ClickNotDelivered:
+            self._release_submission()
+            raise
+        except (PlaywrightError, apply_session.ToolRefused) as error:
+            self.log('submit', f'Application submission outcome is uncertain ({type(error).__name__}).')
+            return ('The submit click reported an error but may have reached the employer. '
+                    'Observe and confirm receipt; never submit again.')
+        self._submit_click_confirmed = True
+        self.log('submit', 'Application submission attempted; checking confirmation.')
+        return 'Submission attempted. Observe and confirm receipt; never submit again.'
+
+    @property
+    def submit_clicked(self) -> bool | str:
+        if self.submitted or self._submit_click_confirmed:
+            return True
+        return 'uncertain' if self.submission_attempted or self.outcome == 'completed' else False
+
+    def form_outcome(self) -> dict:
+        kind = 'completed' if self.submitted else self.outcome
+        evidence = self.confirmation or self.unavailable_evidence
+        if not self.submission_attempted and kind not in {'posting_gone', 'not_eligible', 'completed'}:
+            if gone := self._target_gone_evidence():
+                kind, evidence = 'posting_unclear', gone
+        return {
+            'kind': kind,
+            'submit_clicked': self.submit_clicked,
+            'evidence': (evidence or '; '.join(self.needs_user) or self.summary)[:300],
+            'url': str(self.page_url or '')[:500],
+        }
+
     async def _tool(self, name: str, args: dict):
         if not self._agent_active:
             raise apply_session.ToolRefused('Automatic browser is no longer active.')
@@ -360,25 +514,7 @@ class AutonomousApplySession(apply_session.ApplySession):
         self._post_allowed_until = 0.0
         if name == 'finish':
             result = await super()._tool(name, args)
-            if not self.submission_attempted:
-                raw_fallback = str(args.get('fallback_email') or '').strip()[:254]
-                if raw_fallback:
-                    self.fallback_email = raw_fallback
-            if bool(args.get('posting_unavailable')) and not self.submission_attempted:
-                observed = await self._observe(0)
-                text = ' '.join(observed['text'].split())
-                evidence = ' '.join(str(args.get('unavailable_evidence') or '').split())
-                http_gone = self._last_http_status in {404, 410}
-                text_confirmed = (
-                    len(evidence) >= 8
-                    and evidence.casefold() in text.casefold()
-                    and bool(_POSTING_UNAVAILABLE.search(evidence))
-                )
-                if http_gone or text_confirmed:
-                    self.posting_unavailable = True
-                    self.unavailable_evidence = (
-                        evidence[:300] if text_confirmed else f'HTTP {self._last_http_status}'
-                    )
+            await self._record_finish(args)
             return result
         if name == 'confirm_submission':
             observed = await self._observe(0)
@@ -415,24 +551,16 @@ class AutonomousApplySession(apply_session.ApplySession):
                     f'Required or invalid fields remain. Fix them before submitting: {names}.'
                 )
             self._before_submit_text = self._visible_corpus(observed)
-            self.submission_attempted = True
-            self._post_allowed_until = time.monotonic() + apply_session.POST_AFTER_CLICK_SECONDS
-            if is_ab:
-                await self._ab_click_with_covered_fallback(ab_meta)
-            else:
-                try:
-                    await locator.click(timeout=10000)
-                except PlaywrightError:
-                    await locator.evaluate('el => el.click()')
-            self.log('submit', 'Application submission attempted; checking confirmation.')
+            message = await self._click_submit_once(locator, ab_meta)
             await self._settle(6000)
-            return 'Submission attempted. Observe and confirm receipt; never submit again.'
+            return message
         if name in {'prepare_email', 'send_email'}:
             raise apply_session.ToolRefused(
                 'Autonomous browser sessions do not send email directly; call finish with fallback_email instead.'
             )
         if name == 'observe':
             observed = await super()._tool(name, args)
+            self._remember_posting_state(observed)
             if any(_is_file_field(f) for frame in observed.get('frames') or () for f in frame.get('fields') or ()):
                 self._saw_file_input = True
             return observed
@@ -571,9 +699,13 @@ def run_application(*, authorise, **kwargs) -> dict:
                 break
             session._closing.wait(.25)
         else:
+            session.seal()
+            outcome = session.form_outcome()
             return {'submitted': False, 'attempted': True,
                     'reason': 'Browser application timed out; check status.',
+                    'form_outcome': {**outcome, 'submit_clicked': outcome['submit_clicked'] or 'uncertain'},
                     'audit': session.audit_summary()}
+        session.seal()
         page_emails: list[str] = list(getattr(session, '_page_emails', ()) or ())
         page_email_texts: list[str] = []
         if not session.submitted and not session.submission_attempted and session.state not in {'failed', 'closed'}:
@@ -603,6 +735,7 @@ def run_application(*, authorise, **kwargs) -> dict:
             'posting_unavailable': session.posting_unavailable and not session.submission_attempted,
             'unavailable_evidence': session.unavailable_evidence,
             'stopped_without_finish': bool(session.stopped_without_finish),
+            'form_outcome': session.form_outcome(),
             'reason': session.confirmation or '; '.join(session.needs_user) or session.summary or fallback_reason,
             'fallback_email': session.fallback_email if not session.submission_attempted else '',
             'page_emails': page_emails,

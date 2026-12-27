@@ -4,6 +4,11 @@ import json
 import socket
 import sys
 
+FINISH_OUTCOMES = (
+    'captcha', 'form_unavailable', 'account_or_otp', 'missing_fact',
+    'posting_gone', 'posting_unclear', 'not_eligible', 'completed',
+)
+
 _REF = {'type': 'string', 'description': 'Element ref from the latest observe result, e.g. "@e12" (from snapshot) or "f0e12" (from frames).'}
 
 TOOLS = [
@@ -119,6 +124,20 @@ AUTONOMOUS_TOOLS = [
                     'type': 'array',
                     'items': {'type': 'string'},
                     'description': 'Each question, consent or blocker the applicant must handle.',
+                },
+                'outcome': {
+                    'type': 'string',
+                    'enum': list(FINISH_OUTCOMES),
+                    'description': (
+                        'Why you stopped. captcha: a CAPTCHA or anti-bot gate blocks the form. '
+                        'form_unavailable: this exact job is open but has no working web form. '
+                        'account_or_otp: login, email verification or a one-time code is required. '
+                        'missing_fact: a mandatory answer is not in the applicant facts. '
+                        'posting_gone: the posting is closed, expired or not found. '
+                        'posting_unclear: you could not confirm that the page belongs to this exact job. '
+                        'not_eligible: the page states a requirement the applicant does not meet. '
+                        'completed: the application was submitted.'
+                    ),
                 },
                 'fallback_email': {
                     'type': 'string',

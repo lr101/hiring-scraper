@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass, replace
 import ipaddress
 import json
 import logging
@@ -127,6 +128,23 @@ def is_final_submit(control: dict) -> bool:
     if _SUBMIT_WORDS.search(text):
         return True
     return control.get('type') == 'submit' and not text
+
+
+def _page_key(url: str) -> str:
+    page, _, fragment = str(url or '').partition('#')
+    routed = f'#{fragment}' if fragment.startswith(('/', '!')) else ''
+    return page.rstrip('/') + routed
+
+
+@dataclass(frozen=True)
+class SessionUpload:
+    document: str
+    name: str
+    data: bytes
+
+    @property
+    def payload(self) -> dict:
+        return {'name': self.name, 'mimeType': 'application/pdf', 'buffer': self.data}
 
 
 _HOST_CACHE: dict[str, bool] = {}
@@ -560,7 +578,9 @@ class ApplySession:
         self._agent_active = False
         self._refs: dict[str, object] = {}
         self._post_allowed_until = 0.0
-        self._last_http_status: int | None = None
+        self._target_http_status: int | None = None
+        self._target_pages: set[str] = {_page_key(url)}
+        self._uploads: dict[str, SessionUpload] = {}
         self._last_agent_message: str = ''
         self.stopped_without_finish: bool = False
         self._folder = Path(tempfile.mkdtemp(prefix='radius-apply-', dir='/tmp' if os.path.isdir('/tmp') else None))
@@ -934,12 +954,13 @@ class ApplySession:
                 else:
                     page = await self.browser_context.new_page()
                 await self._attach(page)
+                response = None
                 try:
                     response = await page.goto(self.start_url, wait_until='domcontentloaded', timeout=45_000)
-                    self._last_http_status = response.status if response is not None else None
                 except PlaywrightError as error:
                     self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
                 await self._settle()
+                self._record_page_status(self.start_url, response)
                 self.log('system', 'Application page opened.')
                 self.state = 'ready'
                 self.message = 'Page ready.'
@@ -1048,6 +1069,12 @@ class ApplySession:
         except PlaywrightError:
             pass
 
+    def _record_page_status(self, url: str, response) -> None:
+        if _page_key(url) != _page_key(self.start_url) or response is None:
+            return
+        self._target_http_status = response.status
+        self._target_pages.add(_page_key(self.page.url))
+
     def _file_requested(self, chooser):
         if chooser.page is self.page and not self._agent_active:
             self._chooser = (secrets.token_urlsafe(16), chooser)
@@ -1070,6 +1097,7 @@ class ApplySession:
                                        timeout=8000)
         except Exception as error:
             raise SessionError(409, 'Could not attach the PDF. Click the upload button again.') from error
+        self._uploads[document] = SessionUpload(document, filename, data)
         self.log('upload' if document != 'device' else 'system', f'File selected: {filename}')
 
     async def user_input(self, event: dict):
@@ -1139,6 +1167,34 @@ class ApplySession:
         path.write_bytes(data)
         path.chmod(0o600)
         return path
+
+    async def _held_uploads(self, element, document: str) -> list[SessionUpload]:
+        others = [upload for upload in self._uploads.values() if upload.document != document]
+        if not others:
+            return []
+        attached = await element.evaluate(
+            'el => el.multiple ? [...(el.files || [])].map(f => [f.name, f.size]) : []'
+        )
+        return [upload for upload in others if [upload.name, len(upload.data)] in attached]
+
+    async def _attach_upload(self, element, set_files, upload: SessionUpload) -> dict:
+        held = await self._held_uploads(element, upload.document)
+        await set_files([item.payload for item in (*held, upload)], timeout=8000)
+        self._uploads[upload.document] = upload
+        return {'files': [item.name for item in (*held, upload)]} if held else {}
+
+    async def _ab_input_holds_uploads(self, meta: dict, document: str) -> bool:
+        if not self._uploads.keys() - {document}:
+            return False
+        tag_token = f'ab-held-{secrets.token_hex(6)}'
+        frame, _dom = await self._probe_ab_dom(meta['snap'], meta['ab'], tag_token=tag_token)
+        if frame is None:
+            raise ToolRefused('Could not read the files already attached here. Use the f0eN ref of this file input.')
+        element = frame.locator(f'[data-radius-ab-probe="{tag_token}"]').first
+        try:
+            return bool(await self._held_uploads(element, document))
+        finally:
+            await element.evaluate('el => el.removeAttribute("data-radius-ab-probe")', timeout=2000)
 
     async def _page_form_stats(self) -> tuple[bool, int]:
         has_form = False
@@ -1401,7 +1457,7 @@ class ApplySession:
             return
         except agent_browser.AgentBrowserError as error:
             if error.is_stale_ref:
-                raise ToolRefused(
+                raise ClickNotDelivered(
                     f'Ref {target!r} is no longer valid (a dropdown, modal, or page update changed the active refs). '
                     'Call observe again to get current refs.'
                 ) from None
@@ -1421,7 +1477,7 @@ class ApplySession:
                     await loc.evaluate('el => el.removeAttribute("data-radius-ab-probe")')
                 except PlaywrightError:
                     pass
-        raise ToolRefused(f'Control {target!r} is covered by another element. Dismiss any overlay or try select_option.')
+        raise ClickNotDelivered(f'Control {target!r} is covered by another element. Dismiss any overlay or try select_option.')
 
     async def _ab_guarded_click(self, meta: dict) -> dict | None:
         await self._check_not_captcha_ab(meta)
@@ -1440,7 +1496,7 @@ class ApplySession:
             return {'note': 'Dropdown/menu option selected; call observe to refresh page refs.'}
         return None
 
-    async def _ab_upload_file(self, meta: dict, filename: str, data: bytes) -> dict:
+    async def _ab_upload_file(self, meta: dict, upload: SessionUpload) -> dict:
         await self._check_not_captcha_ab(meta)
         if meta['is_choice'] and is_consent(meta['full_label']):
             raise ToolRefused('This is a consent / talent-pool / marketing choice. Only the applicant decides it.')
@@ -1452,11 +1508,12 @@ class ApplySession:
             raise ToolRefused('This control would submit the application. Radius never submits. '
                               'Make sure everything is filled, then call finish.')
 
-        payload = {'name': filename, 'mimeType': 'application/pdf', 'buffer': data}
-        if meta['is_file_input']:
-            file_path = self._write_upload_file(filename, data)
+        filename = upload.name
+        if meta['is_file_input'] and not await self._ab_input_holds_uploads(meta, upload.document):
+            file_path = self._write_upload_file(filename, upload.data)
             try:
                 await self._ab.run('upload', meta['ref'], str(file_path), timeout=12.0)
+                self._uploads[upload.document] = replace(upload, name=file_path.name)
                 await self._settle(4000)
                 state = await self._ab_field_state(meta['ref'])
                 return {'uploaded': filename, **state}
@@ -1469,7 +1526,7 @@ class ApplySession:
         if frame is not None:
             loc = frame.locator(f'[data-radius-ab-probe="{tag_token}"]').first
             try:
-                state = await self._upload_to_locator_state(frame, loc, payload)
+                state = await self._upload_to_locator_state(frame, loc, upload)
                 await self._settle(4000)
                 return {'uploaded': filename, **state}
             finally:
@@ -1482,9 +1539,9 @@ class ApplySession:
             async with self.page.expect_file_chooser(timeout=5000) as fc_info:
                 await self._ab_click_with_covered_fallback(meta)
             chooser = await fc_info.value
-            await chooser.set_files(payload)
+            attached = await self._attach_upload(chooser.element, chooser.set_files, upload)
             await self._settle(4000)
-            return {'uploaded': filename, 'value': filename, 'error': ''}
+            return {'uploaded': filename, 'value': filename, 'error': '', **attached}
         except PlaywrightError as error:
             raise ToolRefused(
                 'This control is not a file input and did not open a file chooser. '
@@ -1598,7 +1655,7 @@ class ApplySession:
             if document not in self.files:
                 raise ToolRefused(f'No {document!r} PDF is available. Available: {sorted(self.files) or "none"}.')
             filename, data = self.files[document]
-            result = await self._ab_upload_file(meta, filename, data)
+            result = await self._ab_upload_file(meta, SessionUpload(document, filename, data))
             self.log('upload', f'{label}: {filename}')
             return result
 
@@ -1758,13 +1815,13 @@ class ApplySession:
             url = str(args.get('url') or '').strip()
             if not public_url(url):
                 raise ToolRefused('Only public http(s) URLs can be opened.')
+            response = None
             try:
                 response = await self.page.goto(url, wait_until='domcontentloaded', timeout=30_000)
-                self._last_http_status = response.status if response is not None else None
             except PlaywrightError as error:
-                self._last_http_status = None
                 self.log('system', f'The page loaded slowly or partially ({type(error).__name__}).')
             await self._settle(4000)
+            self._record_page_status(url, response)
             self.log('click', f'Opened {_preview(url, 120)}')
             return {'url': self.page.url, 'title': self.page_title}
         if name == 'go_back':
@@ -1889,8 +1946,8 @@ class ApplySession:
             if document not in self.files:
                 raise ToolRefused(f'No {document!r} PDF is available. Available: {sorted(self.files) or "none"}.')
             filename, data = self.files[document]
-            payload = {'name': filename, 'mimeType': 'application/pdf', 'buffer': data}
-            state = await self._upload_to_locator_state(self._refs[ref], locator, payload)
+            state = await self._upload_to_locator_state(
+                self._refs[ref], locator, SessionUpload(document, filename, data))
             self.log('upload', f'{label}: {filename}')
             await self._settle(4000)
             return {'uploaded': filename, **state}
@@ -1910,13 +1967,13 @@ class ApplySession:
             except PlaywrightError:
                 pass
 
-    async def _upload_to_locator_state(self, frame, locator, payload: dict) -> dict:
+    async def _upload_to_locator_state(self, frame, locator, upload: SessionUpload) -> dict:
         is_file_input = await locator.evaluate(
             'el => el.tagName === "INPUT" && (el.type || "").toLowerCase() === "file"'
         )
         if is_file_input:
-            await locator.set_input_files(payload, timeout=8000)
-            return await self._field_state(locator)
+            attached = await self._attach_upload(locator, locator.set_input_files, upload)
+            return {**await self._field_state(locator), **attached}
 
         target_tag = f'radius-upload-{secrets.token_hex(6)}'
         resolved = await locator.evaluate(
@@ -1944,8 +2001,8 @@ class ApplySession:
         if resolved:
             target = frame.locator(f'[data-radius-upload-target="{target_tag}"]').first
             try:
-                await target.set_input_files(payload, timeout=8000)
-                return await self._field_state(target)
+                attached = await self._attach_upload(target, target.set_input_files, upload)
+                return {**await self._field_state(target), **attached}
             finally:
                 try:
                     await target.evaluate('el => el.removeAttribute("data-radius-upload-target")', timeout=2000)
@@ -1968,8 +2025,8 @@ class ApplySession:
                 except PlaywrightError:
                     await locator.evaluate('el => el.click()')
             chooser = await fc_info.value
-            await chooser.set_files(payload)
-            return await self._field_state(locator)
+            attached = await self._attach_upload(chooser.element, chooser.set_files, upload)
+            return {**await self._field_state(locator), **attached}
         except PlaywrightError as error:
             raise ToolRefused(
                 'This control is not a file input and did not open a file chooser. '
@@ -2183,6 +2240,10 @@ class ApplySession:
 
 
 class ToolRefused(Exception):
+    pass
+
+
+class ClickNotDelivered(ToolRefused):
     pass
 
 
