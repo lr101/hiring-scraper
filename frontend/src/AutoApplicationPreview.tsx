@@ -140,6 +140,8 @@ export type AutoApplicationDetail = AutoApplicationSummary & {
   uploaded_documents?: unknown
   completeness_warnings?: unknown
   missing_asks?: unknown
+  attachments?: Array<{ key?: string; filename?: string } | string> | Record<string, string> | null
+  skipped_attachments?: string[] | null
   approval?: { approved_at: string | null; allow_user_origin: boolean } | null
   documents: AutoApplicationDocumentInfo[]
   replies: AutoApplicationReply[]

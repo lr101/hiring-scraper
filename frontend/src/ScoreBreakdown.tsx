@@ -16,6 +16,9 @@ const ADJUSTMENT_LABELS: Record<string, string> = {
   'penalty:employment_type': 'Employment type',
   'penalty:formal_prerequisite': 'Formal qualification unverified',
   'penalty:language_visa_flag': 'Language or work permit to verify',
+  'penalty:must_requirement_gaps': 'Missing must-haves',
+  'penalty:seniority': 'Seniority gap',
+  'feedback:journey': 'Your Journey feedback',
   'local_context:afd_vote_share': 'Local preference',
 }
 const COMPONENT_HINTS: Record<string, string> = {

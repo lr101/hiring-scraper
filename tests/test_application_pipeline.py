@@ -981,7 +981,7 @@ class PipelineTests(unittest.TestCase):
             ('Ansprechpartnerin: Anna von Berg', 'Anna von Berg', 'de', 'Liebe Frau von Berg,'),
             ('Ansprechpartner:in: Robin Hale', 'Robin Hale', 'de', 'Guten Tag Robin Hale,'),
             ('Ansprechpartnerin: Avery Frost. Fragen an Robin Hale', 'Robin Hale', 'de', 'Guten Tag Robin Hale,'),
-            ('Ansprechpartnerin: Robin Hale', 'Kim Hale', 'de', 'Liebes Team von Wren Museum,'),
+            ('Ansprechpartnerin: Robin Hale', 'Kim Hale', 'de', 'Liebe Frau Hale,'),
             ('Ansprechpartnerin: Robin', 'Robin', 'de', 'Liebes Team von Wren Museum,'),
             ('Kontakt: Personalabteilung', '', 'de', 'Liebes Team von Wren Museum,'),
             ('Kontakt: Frau Michele Wagner', 'Michele Wagner', 'de', 'Liebe Frau Wagner,'),

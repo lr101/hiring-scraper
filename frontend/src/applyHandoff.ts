@@ -207,19 +207,30 @@ export function resolvePreparationNextAction(input: {
 }
 
 export function extractEmailAttachments(detail: {
+  attachments?: Array<{ key?: string; filename?: string } | string> | Record<string, string> | null
   email?: { attachments?: Record<string, string> | string[] | null } | null
   email_snapshot?: { attachments?: Record<string, string> | string[] | null } | null
 }): AuditAttachmentItem[] {
-  const raw = detail.email_snapshot?.attachments ?? detail.email?.attachments
+  const raw = detail.email_snapshot?.attachments ?? detail.attachments ?? detail.email?.attachments
   if (!raw) return []
   const items: AuditAttachmentItem[] = []
   const seen = new Set<string>()
   if (Array.isArray(raw)) {
     raw.forEach((entry, index) => {
-      const filename = typeof entry === 'string' ? entry.trim() : ''
-      if (!filename || seen.has(filename.toLowerCase())) return
-      seen.add(filename.toLowerCase())
-      items.push({ key: `attachment_${index}`, filename })
+      if (typeof entry === 'string') {
+        const filename = entry.trim()
+        if (!filename || seen.has(filename.toLowerCase())) return
+        seen.add(filename.toLowerCase())
+        items.push({ key: `attachment_${index}`, filename })
+        return
+      }
+      if (entry && typeof entry === 'object') {
+        const filename = typeof entry.filename === 'string' ? entry.filename.trim() : ''
+        const key = typeof entry.key === 'string' && entry.key.trim() ? entry.key.trim() : `attachment_${index}`
+        if (!filename || seen.has(filename.toLowerCase())) return
+        seen.add(filename.toLowerCase())
+        items.push({ key, filename })
+      }
     })
     return items
   }
@@ -298,6 +309,7 @@ export function extractUploadedDocuments(detail: {
 export function extractCompletenessWarnings(detail: {
   completeness_warnings?: unknown
   missing_asks?: unknown
+  skipped_attachments?: unknown
   form_audit?: { completeness_warnings?: unknown; missing_asks?: unknown } | null
   email?: { completeness_warnings?: unknown; missing_asks?: unknown } | null
 }): string[] {
@@ -323,6 +335,16 @@ export function extractCompletenessWarnings(detail: {
         text = typeof primary === 'string' ? primary.trim() : ''
       }
       if (!text || seen.has(text.toLowerCase())) continue
+      seen.add(text.toLowerCase())
+      items.push(text)
+    }
+  }
+  if (Array.isArray(detail.skipped_attachments)) {
+    for (const entry of detail.skipped_attachments) {
+      const filename = typeof entry === 'string' ? entry.trim() : ''
+      if (!filename) continue
+      const text = `Attachment exceeds email size limit: ${filename}`
+      if (seen.has(text.toLowerCase())) continue
       seen.add(text.toLowerCase())
       items.push(text)
     }

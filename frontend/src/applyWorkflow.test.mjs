@@ -440,6 +440,24 @@ describe('Goal 4: Auto-Apply audit preview extraction', () => {
       ],
     )
 
+    assert.deepEqual(
+      extractEmailAttachments({
+        attachments: [
+          { key: 'cv', filename: 'Ada_CV.pdf' },
+          { key: 'attachment_7', filename: 'Zeugnis.pdf' },
+        ],
+      }),
+      [
+        { key: 'cv', filename: 'Ada_CV.pdf' },
+        { key: 'attachment_7', filename: 'Zeugnis.pdf' },
+      ],
+    )
+
+    assert.deepEqual(
+      extractCompletenessWarnings({ skipped_attachments: ['Huge_Portfolio.pdf'] }),
+      ['Attachment exceeds email size limit: Huge_Portfolio.pdf'],
+    )
+
     assert.equal(
       extractAddressedTo({ email_snapshot: { contact_name: 'Anna Müller', salutation: 'Liebe Frau Müller,' } }),
       'Anna Müller',

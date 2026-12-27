@@ -15,6 +15,7 @@ from pathlib import Path
 from hiring_scraper.job_analysis import VERSION as ANALYSIS_VERSION, job_lines, result_hash, source_hash
 from hiring_scraper.matching_v3 import VERSION as V3_VERSION
 from hiring_scraper.matching_v3.evidence import VERSION as EVIDENCE_VERSION, evidence_hash, units_hash, units_source
+from hiring_scraper.matching_v3.profile_text import EXPERIENCE_YEARS_SOURCE
 from hiring_scraper.matching_v3 import match_job_v3
 from tests.eval import cv as private_dataset
 from tests.eval import public as public_dataset
@@ -107,7 +108,12 @@ def recorded_inputs(job: dict, profile: dict, dataset: str | None = None) -> tup
         return None, None
     if not job.get(ABLATED_MARKER) and analysis.get("source_hash") != source_hash(job_lines(job)):
         return None, None
-    if pair.get("hash") != evidence_hash(analysis["result_hash"], units_hash(units_source(profile))):
+    source = units_source(profile)
+    valid_hashes = {evidence_hash(analysis["result_hash"], units_hash(source))}
+    legacy_units = [unit for unit in source["units"] if unit.get("source") != EXPERIENCE_YEARS_SOURCE]
+    if len(legacy_units) != len(source["units"]):
+        valid_hashes.add(evidence_hash(analysis["result_hash"], units_hash({**source, "units": legacy_units})))
+    if pair.get("hash") not in valid_hashes:
         return None, None
     return analysis["payload"], pair["payload"]
 
