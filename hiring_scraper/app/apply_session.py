@@ -43,6 +43,7 @@ _PROFILE_HANDOFF_FIELDS = (
     ('email', 'Email'),
     ('phone', 'Phone'),
     ('street', 'Street'),
+    ('house_number', 'House number'),
     ('postal_code', 'Postal code'),
     ('city', 'City'),
     ('country', 'Country'),
