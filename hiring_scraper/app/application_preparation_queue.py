@@ -571,3 +571,10 @@ def process_render_once(render):
     else:
         retry_transient(lambda: _finish_render(key, token, result), action='storing a rendered PDF')
     return True
+
+
+def __getattr__(name: str):
+    if name == 'HTTPException':
+        from fastapi import HTTPException
+        return HTTPException
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

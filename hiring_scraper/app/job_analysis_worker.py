@@ -326,31 +326,23 @@ def queue_evidence(session, *, job_ids=None, profile_id: int | None = None) -> N
         pg_insert(MatchEvidenceQueue).from_select(['profile_id', 'job_id', 'queued_at'], pairs)))
 
 
-def _stale_queue_row_clause():
-    current = exists(select(1).where(
-        JobAnalysis.job_id == Job.id,
-        JobAnalysis.version == ANALYSIS_VERSION,
-        JobAnalysis.status == 'ok',
-    ))
-    return or_(
-        Job.is_active.is_(False),
-        current,
-        and_(
-            JobAnalysisQueue.priority.is_(False),
-            ~user_intent_job_exists(Job.id),
-            ~fresh_job_clause(),
-        ),
-        and_(JobAnalysisQueue.priority.is_(False), ~scrape_filter.visible_clause(Job.id)),
-    )
-
-
-def expired_queue_row_exists():
-    return exists(select(1).where(Job.id == JobAnalysisQueue.job_id, _stale_queue_row_clause()))
-
-
 def prune_expired_queue_rows(*, batch_size: int = 5000, session=None, job_ids=None) -> int:
     def _run(active_session) -> int:
-        stale_row = _stale_queue_row_clause()
+        current = exists(select(1).where(
+            JobAnalysis.job_id == Job.id,
+            JobAnalysis.version == ANALYSIS_VERSION,
+            JobAnalysis.status == 'ok',
+        ))
+        stale_row = or_(
+            Job.is_active.is_(False),
+            current,
+            and_(
+                JobAnalysisQueue.priority.is_(False),
+                ~user_intent_job_exists(Job.id),
+                ~fresh_job_clause(),
+            ),
+            and_(JobAnalysisQueue.priority.is_(False), ~scrape_filter.visible_clause(Job.id)),
+        )
         victims = (
             select(JobAnalysisQueue.job_id)
             .join(Job, Job.id == JobAnalysisQueue.job_id)
