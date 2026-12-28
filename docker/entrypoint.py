@@ -252,9 +252,9 @@ WORKER_MODULES = (
     "application_preparation_worker",
     "auto_apply_worker",
 )
-WORKER_POOL = {"HIRING_DB_POOL_SIZE": "3", "HIRING_DB_MAX_OVERFLOW": "2"}
-PREPARATION_POOL = {"HIRING_DB_POOL_SIZE": "3", "HIRING_DB_MAX_OVERFLOW": "0"}
-API_POOL = {"HIRING_DB_POOL_SIZE": "30", "HIRING_DB_MAX_OVERFLOW": "10"}
+WORKER_POOL = {"HIRING_DB_POOL_SIZE": "2", "HIRING_DB_MAX_OVERFLOW": "1"}
+PREPARATION_POOL = {"HIRING_DB_POOL_SIZE": "2", "HIRING_DB_MAX_OVERFLOW": "1"}
+API_POOL = {"HIRING_DB_POOL_SIZE": "10", "HIRING_DB_MAX_OVERFLOW": "10"}
 API_COMMAND = ["uvicorn", "hiring_scraper.app.api:app", "--host", "0.0.0.0", "--port", "8000"]
 
 

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import and_, case, select, or_, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as DatabasePoolTimeout
-from sqlalchemy.orm import selectinload, undefer
+from sqlalchemy.orm import lazyload, selectinload, undefer
 
 from hiring_scraper.app.enrichment import refresh_enrichment, preserve_verified_detail, enrich_sparse_feed
 from hiring_scraper.app.database import (
@@ -777,7 +777,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             _requeue_search_scope(feed, run, _backoff(1, incomplete=True))
         current = {job.external_id: job for job in session.scalars(
             select(Job).where(Job.feed_id == feed.id).options(
-                selectinload(Job.locations), undefer(Job.source_content_hash),
+                selectinload(Job.locations), lazyload(Job.vacancy_group), undefer(Job.source_content_hash),
             )).all()}
         from hiring_scraper.html_jobs import adopt_legacy_external_ids
         moved = adopt_legacy_external_ids(current, incoming)

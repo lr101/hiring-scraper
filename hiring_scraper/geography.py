@@ -140,19 +140,28 @@ def resolve_nominatim_city(results, requested_name):
 def _point_in_ring(longitude, latitude, ring):
     if not isinstance(ring, list) or len(ring) < 4:
         return False
+    first = ring[0]
+    if not isinstance(first, (list, tuple)) or len(first) < 2:
+        return False
     inside = False
-    for current, following in zip(ring, ring[1:] + ring[:1]):
-        if not isinstance(current, (list, tuple)) or not isinstance(following, (list, tuple)) or len(current) < 2 or len(following) < 2:
-            return False
-        x1, y1 = float(current[0]), float(current[1])
-        x2, y2 = float(following[0]), float(following[1])
-        cross = (longitude - x1) * (y2 - y1) - (latitude - y1) * (x2 - x1)
-        if abs(cross) < 1e-12 and min(x1, x2) <= longitude <= max(x1, x2) and min(y1, y2) <= latitude <= max(y1, y2):
-            return True
+    x1, y1 = float(first[0]), float(first[1])
+    x0, y0 = x1, y1
+    for index in range(1, len(ring) + 1):
+        point = ring[index] if index < len(ring) else None
+        if point is None:
+            x2, y2 = x0, y0
+        else:
+            if not isinstance(point, (list, tuple)) or len(point) < 2:
+                return False
+            x2, y2 = float(point[0]), float(point[1])
+        if (y1 <= latitude <= y2 or y2 <= latitude <= y1) and (x1 <= longitude <= x2 or x2 <= longitude <= x1):
+            cross = (longitude - x1) * (y2 - y1) - (latitude - y1) * (x2 - x1)
+            if abs(cross) < 1e-12:
+                return True
         if (y1 > latitude) != (y2 > latitude):
-            intersection = (x2 - x1) * (latitude - y1) / (y2 - y1) + x1
-            if longitude < intersection:
+            if longitude < (x2 - x1) * (latitude - y1) / (y2 - y1) + x1:
                 inside = not inside
+        x1, y1 = x2, y2
     return inside
 
 

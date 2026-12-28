@@ -27,12 +27,25 @@ _WORK_STYLE = re.compile(r"\b(?:hybrid|remote|homeoffice|home[- ]office|mobiles 
                          r"und|oder|bzw\.?|or|and|deutschlandweit|bundesweit|germany[- ]wide)\b", re.I)
 _DECORATION = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200d]|<<|>>|\*{2,}")
 _SEPARATORS = re.compile(r"\s*(?:[|•·;/]|\s[-–—]\s)\s*")
+_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+_EINSCHL_PARENS = re.compile(r"\s*\(einschl\.[^)]*\)")
+_ANY_PARENS = re.compile(r"\s*\([^)]*\)")
+_TRAILING_PARENS = re.compile(r"\s*\([^)]*\)\s*$")
+_GERMANY_PARENS = re.compile(r"\((?:deutschland|germany|de)\)", re.I)
+_DIGIT = re.compile(r"\d")
+_HYPHEN_SUFFIX = re.compile(r"[A-ZÄÖÜ][\w]+(?:\s[A-ZÄÖÜ][\w]+)?")
+_GROUP_SPLIT = re.compile(r"\s*[;|•·]\s*|\s+/\s+")
+_COMMA_SPLIT = re.compile(r"\s*,\s*")
+_POSTAL_ONLY = re.compile(r"\d{4,6}")
+_NON_PLACE_CHARS = re.compile(r"\d|[@:/]")
 
 
 def normalize(value: str) -> str:
+    if value.isascii():
+        return " ".join(_NON_ALNUM.sub(" ", value.lower()).split())
     value = unicodedata.normalize("NFKD", value).replace("ß", "ss")
     value = "".join(char for char in value if not unicodedata.combining(char)).casefold()
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", value).split())
+    return " ".join(_NON_ALNUM.sub(" ", value).split())
 
 
 @lru_cache(maxsize=1)
@@ -42,8 +55,8 @@ def _municipalities() -> frozenset[str]:
     with resource.open("r", encoding="utf-8", newline="") as source:
         for row in csv.DictReader(source):
             name = row["name"].split(",", 1)[0].strip()
-            name = re.sub(r"\s*\(einschl\.[^)]*\)", "", name)
-            variants = {name, re.sub(r"\s*\([^)]*\)", "", name)}
+            name = _EINSCHL_PARENS.sub("", name)
+            variants = {name, _ANY_PARENS.sub("", name)}
             base = _BASE_NAME.match(name)
             if base:
                 variants.add(base.group(1))
@@ -70,48 +83,53 @@ def _country(value: str, *, codes: bool) -> str | None:
 
 def _city(part: str) -> str | None:
     text = _POSTAL_CODE.sub(" ", part)
-    text = re.sub(r"\((?:deutschland|germany|de)\)", " ", text, flags=re.I)
+    text = _GERMANY_PARENS.sub(" ", text)
     text = " ".join(text.split()).strip(" ,.:-–")
-    if not text or len(text) > 60 or re.search(r"\d", text):
+    if not text or len(text) > 60 or _DIGIT.search(text):
         return None
     if is_municipality(text):
         return text
     head, _, rest = text.partition("-")
-    if (rest and len(head) > 3 and re.fullmatch(r"[A-ZÄÖÜ][\w]+(?:\s[A-ZÄÖÜ][\w]+)?", rest) and
+    if (rest and len(head) > 3 and _HYPHEN_SUFFIX.fullmatch(rest) and
             is_municipality(head) and not is_municipality(rest) and normalize(head) not in _COMMON_WORDS):
         return text
-    bare = re.sub(r"\s*\([^)]*\)\s*$", "", text)
+    bare = _TRAILING_PARENS.sub("", text)
     if bare != text and is_municipality(bare):
         return text
     return None
 
 
-def parse_places(line: str, *, labeled: bool = False) -> list[str]:
+@lru_cache(maxsize=4096)
+def _parse_places_cached(line: str, labeled: bool) -> tuple[str, ...]:
     line = " ".join(_DECORATION.sub(" ", line.replace("\u00a0", " ")).split()).strip(" ,.;:|·•-–—")
     if not line or len(line) > 160:
-        return []
-    groups = [group for group in re.split(r"\s*[;|•·]\s*|\s+/\s+", line) if group.strip(" ,.-–")]
+        return ()
+    groups = [group for group in _GROUP_SPLIT.split(line) if group.strip(" ,.-–")]
     if len(groups) > 1:
         found: list[str] = []
         for group in groups:
             places = _parse_group(group, labeled=labeled)
             if not places:
-                return []
+                return ()
             found.extend(place for place in places if place not in found)
-        return found
+        return tuple(found)
     whole = _parse_group(line, labeled=labeled)
     if not whole and "/" in line:
         parts = [_parse_group(group, labeled=False) for group in line.split("/")]
         if len(parts) > 1 and all(parts):
-            return [place for found in parts for place in found]
-    return whole
+            return tuple(place for found in parts for place in found)
+    return tuple(whole)
+
+
+def parse_places(line: str, *, labeled: bool = False) -> list[str]:
+    return list(_parse_places_cached(line, bool(labeled)))
 
 
 def _parse_group(line: str, *, labeled: bool) -> list[str]:
     line = line.strip(" ,.;:|·•-–—")
     original = line
     line = _WORK_STYLE.sub(",", line)
-    parts = [part.strip() for part in re.split(r"\s*,\s*", line) if part.strip(" ()-–")]
+    parts = [part.strip() for part in _COMMA_SPLIT.split(line) if part.strip(" ()-–")]
     parts = [part[:-1] if part.endswith(")") and "(" not in part else part for part in parts]
     cities: list[str] = []
     foreign = german = False
@@ -127,7 +145,7 @@ def _parse_group(line: str, *, labeled: bool) -> list[str]:
             german = True
         elif _STREET.search(part) and index < len(parts) - 1:
             continue
-        elif re.fullmatch(r"\d{4,6}", part.strip()):
+        elif _POSTAL_ONLY.fullmatch(part.strip()):
             continue
         else:
             unknown.append(part)
@@ -151,7 +169,7 @@ def _parse_group(line: str, *, labeled: bool) -> list[str]:
 
 def _looks_like_place(value: str) -> bool:
     words = value.split()
-    return (0 < len(words) <= 4 and value[:1].isupper() and not re.search(r"\d|[@:/]", value)
+    return (0 < len(words) <= 4 and value[:1].isupper() and not _NON_PLACE_CHARS.search(value)
             and normalize(value) not in {"plz", "ort", "standort", "location", "stadt", "region"}
             and all(word[:1].isupper() or word.casefold() in {"am", "im", "an", "der", "a.", "d.", "ob", "bei", "-"}
                     for word in words))

@@ -10,7 +10,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fastapi import HTTPException
+from hiring_scraper.app.http_errors import http_exception
 from sqlalchemy import Text, and_, any_, case, delete, func, literal, or_, select, text, true, union, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload, undefer
@@ -460,7 +460,7 @@ def canonical_state(state: str | None) -> str | None:
     try:
         return normalize_german_state(state)
     except ValueError as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+        raise http_exception(status_code=422, detail=str(error)) from error
 
 
 def profile_match(job, profile, scope, semantic_documents=None, feedback: JourneyFeedback | None = None):

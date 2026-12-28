@@ -6,23 +6,23 @@ import logging
 import os
 import threading
 
-from sqlalchemy import Integer, Text, bindparam, column, delete, or_, select, text, tuple_, update
+from sqlalchemy import Integer, Text, and_, bindparam, column, delete, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from hiring_scraper.app import (
-    application_documents_v2,
     application_preparation_queue,
     job_analysis_worker,
     source_changes,
     worker as feed_worker,
 )
+from hiring_scraper.app.document_filenames import DOCUMENT_KEEP_VERSIONS_MAX
 from hiring_scraper.app.analysis_gate import FEEDBACK_STATUSES
 from hiring_scraper.app.application_deduplication import reserve_vacancy_identity_writer
 from hiring_scraper.app.database import SessionLocal, is_transient_database_error, log_worker_failure
 from hiring_scraper.app.models import (
-    ApplicationDocument, ApplicationDocumentRender, ApplicationEmail, ApplicationPreparationTask, DiscoveryJobCompany,
-    DiscoveryRun, Job, JobAnalysisQueue, JobApplication, JobLocationScopeDirty, JobSearchResult, JobSearchSnapshot,
-    MatchDirtyJob, MatchEvidenceQueue, ProfileJobMatch, ScanRun, utcnow,
+    ApplicationDocument, ApplicationDocumentRender, ApplicationEmail, ApplicationPreparationTask, DiscoveryJob,
+    DiscoveryJobCompany, DiscoveryRun, Job, JobAnalysisQueue, JobApplication, JobLocationScopeDirty, JobSearchResult,
+    JobSearchSnapshot, MatchDirtyJob, MatchEvidenceQueue, ProfileJobMatch, ScanRun, utcnow,
 )
 from hiring_scraper.app.search_snapshots import SEARCH_SNAPSHOT_FRESHNESS_BUCKET_SECONDS, SEARCH_SNAPSHOT_FALLBACK
 
@@ -135,7 +135,7 @@ def document_keep_versions() -> int:
         'CLEANUP_DOCUMENT_KEEP_VERSIONS',
         DEFAULT_DOCUMENT_KEEP_VERSIONS,
         minimum=1,
-        maximum=application_documents_v2.KEEP_VERSIONS,
+        maximum=DOCUMENT_KEEP_VERSIONS_MAX,
     )
 
 
@@ -494,7 +494,17 @@ def _cleanup_scan_runs(now: datetime, limit: int) -> int | None:
 
 def _cleanup_discovery_job_companies(now: datetime, limit: int) -> int | None:
     cutoff = now - timedelta(days=discovery_campaign_days())
-    return _run_page('discovery_job_companies', (DiscoveryJobCompany.id,), (), limit,
+    eligible = select(1).where(
+        DiscoveryJob.id == DiscoveryJobCompany.discovery_job_id,
+        DiscoveryJob.status.in_(('completed', 'partial', 'failed', 'cancelled')),
+        DiscoveryJob.finished_at < cutoff,
+        ~and_(
+            DiscoveryJob.status == 'failed',
+            DiscoveryJob.search_scope == 'country',
+            DiscoveryJob.stage == 'company_homepage_discovery',
+        ),
+    ).exists()
+    return _run_page('discovery_job_companies', (DiscoveryJobCompany.id,), (eligible,), limit,
                      lambda session, page: session.execute(_DELETE_DISCOVERY_JOB_COMPANIES_SQL, {
                          'ids': [row.id for row in page], 'cutoff': cutoff,
                      }).rowcount)
@@ -599,20 +609,22 @@ def _cleanup_search_snapshots(
 def _cleanup_orphan_scope_dirty(limit: int) -> int | None:
     table = JobLocationScopeDirty.__table__
     key = (table.c.job_id, table.c.change_xid)
+    orphan = ~select(1).where(Job.id == table.c.job_id).exists()
 
     def prune(session, page):
         victims = select(*key).where(
             tuple_(*key).in_(page),
-            ~select(1).where(Job.id == table.c.job_id).exists(),
+            orphan,
         ).with_for_update(skip_locked=True)
         return session.execute(delete(table).where(tuple_(*key).in_(victims))).rowcount
 
-    return _run_page('job_location_scope_dirty', key, (), limit, prune)
+    return _run_page('job_location_scope_dirty', key, (orphan,), limit, prune)
 
 
 def _cleanup_inactive_queue(model, limit, *protections):
     table = model.__table__
     key = tuple(table.primary_key.columns)
+    inactive = select(1).where(Job.id == table.c.job_id, Job.is_active.is_(False)).exists()
 
     def prune(session, page):
         locked = list(session.scalars(select(Job.id).where(
@@ -625,7 +637,7 @@ def _cleanup_inactive_queue(model, limit, *protections):
         ).with_for_update(skip_locked=True)
         return session.execute(delete(table).where(tuple_(*key).in_(victims))).rowcount
 
-    return _run_page(table.name, key, (), limit, prune)
+    return _run_page(table.name, key, (inactive,), limit, prune)
 
 
 def _cleanup_inactive_match_dirty(limit: int) -> int | None:
@@ -640,7 +652,8 @@ def _cleanup_inactive_match_dirty(limit: int) -> int | None:
 
 
 def _cleanup_job_analysis_queue(limit: int) -> int | None:
-    return _run_page('job_analysis_queue', (JobAnalysisQueue.job_id,), (), limit,
+    return _run_page('job_analysis_queue', (JobAnalysisQueue.job_id,),
+                     (job_analysis_worker.expired_queue_row_exists(),), limit,
                      lambda session, page: job_analysis_worker.prune_expired_queue_rows(
                          batch_size=limit, session=session, job_ids=[row.job_id for row in page],
                      ))

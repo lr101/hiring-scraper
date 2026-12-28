@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from hiring_scraper.app.application_documents_v2 import router as application_documents_v2_router
@@ -518,6 +519,7 @@ app = FastAPI(title="Hiring Discovery API", version="0.3.0",
               description="Company discovery, jobs and profile matching for German locations")
 default_origins = "http://localhost:5173,http://127.0.0.1:5173"
 cors_origins = [origin.strip() for origin in os.getenv("CORS_ORIGINS", default_origins).split(",") if origin.strip()]
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 app.add_middleware(CORSMiddleware, allow_origins=cors_origins,
                    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"], allow_headers=["*"])
 

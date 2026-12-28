@@ -14,19 +14,19 @@
       "unit": "KiB"
     },
     "memory.discover.one_company.peak_kib": {
-      "value": 6718.3,
+      "value": 5458.3,
       "unit": "KiB"
     },
     "memory.extract_html_jobs.broken_markup_1_5mb.peak_kib": {
-      "value": 16441.4,
+      "value": 6154.2,
       "unit": "KiB"
     },
     "memory.extract_html_jobs.listing_300_cards.peak_kib": {
-      "value": 2387.6,
+      "value": 2206.1,
       "unit": "KiB"
     },
     "memory.extract_html_jobs.wide_page_300k_elements.peak_kib": {
-      "value": 28917.3,
+      "value": 14120.5,
       "unit": "KiB"
     },
     "postgres.discovery_claim.claim_batch.3000_companies.buffers": {

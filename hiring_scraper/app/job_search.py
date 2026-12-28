@@ -8,7 +8,7 @@ from tempfile import SpooledTemporaryFile
 from typing import Callable
 
 from sqlalchemy import Text, and_, case, cast, delete, func, or_, select, text, tuple_
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, joinedload, lazyload, selectinload
 
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import dialect_insert, SessionLocal
@@ -64,7 +64,9 @@ def job_search_signature(job: Job) -> str:
         location.label, location.latitude, location.longitude,
         location.precision, location.country_code,
     ) for location in job.locations]
-    fields["locations"] = sorted(locations, key=lambda row: json.dumps(row, default=str))
+    if len(locations) > 1:
+        locations.sort(key=lambda row: json.dumps(row, default=str))
+    fields["locations"] = locations
     return json.dumps(fields, sort_keys=True, ensure_ascii=False,
                       separators=(",", ":"), default=str)
 
@@ -131,7 +133,11 @@ def refresh_profile_match_indexes_once() -> bool:
     with SessionLocal() as session:
         if not _match_worker_owner(session):
             return False
-        profiles = session.scalars(select(UserProfile).order_by(UserProfile.id)).all()
+        profiles = session.scalars(
+            select(UserProfile)
+            .options(lazyload(UserProfile.cv), lazyload(UserProfile.attachments))
+            .order_by(UserProfile.id)
+        ).all()
         progress = {row.profile_id: row for row in session.scalars(select(ProfileMatchProgress))}
         stale = [p for p in profiles if profile_match_index_stale(p)]
         pending = [p for p in profiles if p.presentation_refresh_pending and not profile_match_index_stale(p)]
@@ -471,6 +477,7 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
                     joinedload(Job.feed).joinedload(JobFeed.company),
                     joinedload(Job.employer_company),
                     selectinload(Job.locations),
+                    lazyload(Job.vacancy_group),
                 )
             ).unique().all()
             match_documents = load_match_documents(session, jobs, stale_profiles)

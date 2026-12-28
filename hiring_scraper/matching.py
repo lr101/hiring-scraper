@@ -329,8 +329,97 @@ def _canonical_language(name) -> str:
     return next((canonical for canonical, pattern in LANGUAGE_PATTERNS.items() if pattern.fullmatch(text)), text)
 
 
+@lru_cache(maxsize=2048)
 def _pattern(term: str):
     return re.compile(r'(?<![\w+#])' + re.escape(term) + r'(?![\w+#])', re.I)
+
+
+_SKILL_ORDER = tuple(SKILLS.keys())
+_UNIQUE_SKILL_ALIASES = sorted({alias.casefold() for aliases in SKILLS.values() for alias in aliases},
+                               key=len, reverse=True)
+_ANY_SKILL_RE = re.compile(
+    r'(?<![\w+#])(?:' + '|'.join(re.escape(alias) for alias in _UNIQUE_SKILL_ALIASES) + r')(?![\w+#])',
+    re.I,
+)
+_ALIAS_TO_CANDIDATE_SKILLS: dict[str, tuple[str, ...]] = {}
+for _alias in _UNIQUE_SKILL_ALIASES:
+    _words = _alias.split()
+    _matched_skills: list[str] = []
+    for _skill_name, _skill_aliases in SKILLS.items():
+        for _other in _skill_aliases:
+            _other_fold = _other.casefold()
+            if _other_fold in _alias:
+                _matched_skills.append(_skill_name)
+                break
+            _other_words = _other_fold.split()
+            if any(_words[-k:] == _other_words[:k] for k in range(1, min(len(_words), len(_other_words)))):
+                _matched_skills.append(_skill_name)
+                break
+    _ALIAS_TO_CANDIDATE_SKILLS[_alias] = tuple(_matched_skills)
+
+_ANY_LANGUAGE_RE = re.compile(
+    '|'.join(f'(?:{pattern.pattern})' for pattern in LANGUAGE_PATTERNS.values()),
+    re.I,
+)
+
+
+def _find_languages(text: str) -> list[tuple[str, re.Match[str]]]:
+    if not _ANY_LANGUAGE_RE.search(text):
+        return []
+    hits = [(name, hit) for name, pattern in LANGUAGE_PATTERNS.items() if (hit := pattern.search(text))]
+    if len(hits) > 1:
+        hits.sort(key=lambda pair: pair[1].start())
+    return hits
+
+
+_COMMA_SPLIT_RE = re.compile(r',\s*')
+_WRITTEN_SPOKEN_RE = re.compile(
+    r'(?:(?:both)\s+)?(?:written|spoken|oral|verbal|schriftlich|mündlich|in\s+wort\s+und\s+schrift)\b', re.I
+)
+_CEFR_PREFIX_RE = re.compile(r'(?:A1|A2|B1|B2|C1|C2)\b', re.I)
+_CEFR_WORD_RE = re.compile(r'\b(?:A1|A2|B1|B2|C1|C2)\b', re.I)
+_SPRACHNIVEAU_C_RE = re.compile(r'\bSprachniveau\s+C[12]\b', re.I)
+_LIST_CONJUNCTION_RE = re.compile(r',|\b(?:and|und|or|oder)\b', re.I)
+_LEADING_LANG_REQ_RE = re.compile(r'\b(?:require(?:s|d)?|need(?:s|ed)?|must(?:\s+have)?)\b', re.I)
+_BOTH_CEFR_RE = re.compile(r'\(\s*(?:both|beides)\s+[ABC][12]\b', re.I)
+_BARRIER_SPLIT_RE = re.compile(
+    r'\b(?:but|aber|jedoch)\b|\s+[-–]\s+(?=(?:gute|good|fluent|fließende)\s+(?:englisch|english|deutsch|german))',
+    re.I,
+)
+_AND_UND_SPLIT_RE = re.compile(r'\b(?:and|und)\b', re.I)
+_DUTIES_REQUIREMENT_RE = re.compile(
+    r'\b(?:gather(?:ing)?|collect(?:ing)?|analy[sz](?:e|ing)|document(?:ing)?|'
+    r'manag(?:e|ing)|defin(?:e|ing)|erheben|erfassen|sammeln|analysieren|dokumentieren)\s+'
+    r'(?:(?:business|technical|customer|functional|user|software|fachliche|technische)\s+){0,3}'
+    r'(?:requirements?|anforderungen)\b|'
+    r'\b(?:requirements?|anforderungen)\s+(?:gathering|collection|analysis|management|'
+    r'erheben|erfassen|sammeln|analysieren|dokumentieren)\b',
+    re.I,
+)
+_ENROLMENT_CERT_RE = re.compile(
+    r'\b(?:aktuelle\w*|current)\s+(?:Immatrikulationsbescheinigung|enrolment certificate|enrollment certificate)\b',
+    re.I,
+)
+_OR_ODER_RE = re.compile(r'\b(?:or|oder)\b', re.I)
+_PARENS_RE = re.compile(r'\([^()]*\)')
+_CONJUNCTION_RE = re.compile(r'\b(?:and|und|or|oder)\b', re.I)
+_TRAILING_CEFR_RE = re.compile(r'\b(?:A1|A2|B1|B2|C1|C2)\b\s*$', re.I)
+_TRAILING_NATIVE_RE = re.compile(
+    r'\b(?:native(?:\s+speaker)?|mother tongue|first language|muttersprache\w*|muttersprachlich\w*)\s*(?:of|in)?\s*$',
+    re.I,
+)
+_CEFR_FULL_RE = re.compile(r'A1|A2|B1|B2|C1|C2')
+_LANG_CONNECTOR_OR_RE = re.compile(r'\s*-?\s*(?:and|und|or|oder|,)\s*', re.I)
+_LANG_CONNECTOR_AND_RE = re.compile(r'\s*(?:and|und|,)\s*', re.I)
+
+
+def _candidate_skills(text: str) -> set[str]:
+    found: set[str] = set()
+    for match in _ANY_SKILL_RE.finditer(text):
+        candidates = _ALIAS_TO_CANDIDATE_SKILLS.get(match.group(0).casefold())
+        if candidates:
+            found.update(candidates)
+    return found
 
 
 def _evidence(value, text, match, source):
@@ -342,18 +431,29 @@ def _evidence(value, text, match, source):
     return {'value': value, 'source': source, 'evidence': text[start:end]}
 
 
-def _mention_kind(text: str, match, source: str) -> str:
-    if source == 'title':
-        return 'title'
+def _precompute_scoped_spans(text: str, source: str) -> list[tuple[int, int, str, str]]:
+    spans: list[tuple[int, int, str, str]] = []
     cursor = 0
-    sentence = text
-    section = 'neutral'
     for clause, scope in scoped_sentences(text, initial_scope=structured_source_scope(source)):
         position = text.find(clause, cursor)
         if position < 0:
             continue
-        cursor = position + len(clause)
-        if position <= match.start() < cursor:
+        end = position + len(clause)
+        spans.append((position, end, clause, scope))
+        cursor = end
+    return spans
+
+
+def _mention_kind(text: str, match, source: str,
+                  scoped_spans: list[tuple[int, int, str, str]] | None = None) -> str:
+    if source == 'title':
+        return 'title'
+    sentence = text
+    section = 'neutral'
+    pos = match.start()
+    spans = scoped_spans if scoped_spans is not None else _precompute_scoped_spans(text, source)
+    for start, end, clause, scope in spans:
+        if start <= pos < end:
             sentence, section = clause, scope
             break
     if section == 'benefits' or other_actor(sentence):
@@ -369,7 +469,11 @@ def _mention_kind(text: str, match, source: str) -> str:
 
 def extract_profile_skills(text: str) -> list[str]:
     text = plain_text(text)
-    return [name for name, aliases in SKILLS.items() if any(_pattern(alias).search(text) for alias in aliases)]
+    candidates = _candidate_skills(text)
+    if not candidates:
+        return []
+    return [name for name in _SKILL_ORDER
+            if name in candidates and any(_pattern(alias).search(text) for alias in SKILLS[name])]
 
 
 def normalize_skills(skills: list[str]) -> list[str]:
@@ -384,7 +488,7 @@ def normalize_skills(skills: list[str]) -> list[str]:
 
 def _quantified_scripting_lists(text: str):
     return [match for match in QUANTIFIED_SCRIPTING_LIST.finditer(text)
-            if re.search(r',|\b(?:and|und|or|oder)\b', match.group(1), re.I)]
+            if _LIST_CONJUNCTION_RE.search(match.group(1))]
 
 
 def _requirement_clauses(sentence: str) -> list[str]:
@@ -398,15 +502,15 @@ def _requirement_clauses(sentence: str) -> list[str]:
         protected[marker] = match.group()
         sentence = sentence[:match.start()] + marker + sentence[match.end():]
 
-    def split_scoped(text: str, separator: str | None) -> list[str]:
+    def split_scoped(text: str, separator: re.Pattern[str] | None) -> list[str]:
         if separator is None:
             parts = []
             cursor = 0
-            for match in re.finditer(r',\s*', text):
+            for match in _COMMA_SPLIT_RE.finditer(text):
                 following = text[match.end():]
-                if re.match(r'(?:(?:both)\s+)?(?:written|spoken|oral|verbal|schriftlich|mündlich|in\s+wort\s+und\s+schrift)\b', following, re.I):
+                if _WRITTEN_SPOKEN_RE.match(following):
                     continue
-                level = re.match(r'(?:A1|A2|B1|B2|C1|C2)\b', following, re.I)
+                level = _CEFR_PREFIX_RE.match(following)
                 if level and not any(pattern.match(following[level.end():].lstrip())
                                      for pattern in LANGUAGE_PATTERNS.values()):
                     continue
@@ -415,41 +519,46 @@ def _requirement_clauses(sentence: str) -> list[str]:
             parts.append(text[cursor:].strip())
             parts = [part for part in parts if part]
         else:
-            parts = [part.strip() for part in re.split(separator, text, flags=re.I) if part.strip()]
+            parts = [part.strip() for part in separator.split(text) if part.strip()]
         if not parts:
             return []
+        has_any_language = bool(_ANY_LANGUAGE_RE.search(text))
 
         def language_scoped(part: str) -> bool:
-            return (any(pattern.search(part) for pattern in LANGUAGE_PATTERNS.values()) and
-                    bool(LANGUAGE_LEVEL.search(part) or LANGUAGE_FLUENCY.search(part) or
-                         LANGUAGE_APPLICANT_CUE.search(part) or
-                         LANGUAGE_WRITTEN.search(part) or LANGUAGE_SPOKEN.search(part)))
+            return (has_any_language and bool(_find_languages(part))
+                    and bool(LANGUAGE_LEVEL.search(part) or LANGUAGE_FLUENCY.search(part) or
+                             LANGUAGE_APPLICANT_CUE.search(part) or
+                             LANGUAGE_WRITTEN.search(part) or LANGUAGE_SPOKEN.search(part)))
 
         def has_language_requirement(part: str) -> bool:
-            hits = sorted((match for pattern in LANGUAGE_PATTERNS.values()
-                           if (match := pattern.search(part))), key=lambda match: match.start())
-            return bool(hits and _direct_language_requirement(part[:hits[0].start()], part[hits[-1].end():]))
+            if not has_any_language:
+                return False
+            hits = _find_languages(part)
+            return bool(hits and _direct_language_requirement(part[:hits[0][1].start()], part[hits[-1][1].end():]))
 
-        for index in range(len(parts) - 2, -1, -1):
-            member = re.sub(r'\b(?:A1|A2|B1|B2|C1|C2)\b', '', parts[index], flags=re.I).strip()
-            following = parts[index + 1]
-            following_scoped = OPTIONAL.search(following) or REQUIREMENT.search(following) or NON_REQUIREMENT.search(following)
-            if (any(pattern.fullmatch(member) for pattern in LANGUAGE_PATTERNS.values()) and
-                    following_scoped and any(pattern.search(following) for pattern in LANGUAGE_PATTERNS.values())):
-                parts[index:index + 2] = [parts[index] + ' and ' + following]
-        if (has_language_requirement(parts[-1]) and
-                not (OPTIONAL.search(parts[-1]) or NON_REQUIREMENT.search(parts[-1]))):
-            chain_start = len(parts) - 1
-            while chain_start > 0:
-                previous = parts[chain_start - 1]
-                current = parts[chain_start]
-                if (not language_scoped(previous) or not language_scoped(current) or
-                        OPTIONAL.search(previous) or NON_REQUIREMENT.search(previous) or
-                        OPTIONAL.search(current) or NON_REQUIREMENT.search(current)):
-                    break
-                chain_start -= 1
-            if chain_start < len(parts) - 1:
-                parts[chain_start:] = [' and '.join(parts[chain_start:])]
+        if has_any_language:
+            for index in range(len(parts) - 2, -1, -1):
+                member = _CEFR_WORD_RE.sub('', parts[index]).strip()
+                following = parts[index + 1]
+                following_scoped = OPTIONAL.search(following) or REQUIREMENT.search(following) or NON_REQUIREMENT.search(following)
+                if (following_scoped
+                        and _ANY_LANGUAGE_RE.search(member)
+                        and _find_languages(following)
+                        and any(pattern.fullmatch(member) for pattern in LANGUAGE_PATTERNS.values())):
+                    parts[index:index + 2] = [parts[index] + ' and ' + following]
+            if (has_language_requirement(parts[-1]) and
+                    not (OPTIONAL.search(parts[-1]) or NON_REQUIREMENT.search(parts[-1]))):
+                chain_start = len(parts) - 1
+                while chain_start > 0:
+                    previous = parts[chain_start - 1]
+                    current = parts[chain_start]
+                    if (not language_scoped(previous) or not language_scoped(current) or
+                            OPTIONAL.search(previous) or NON_REQUIREMENT.search(previous) or
+                            OPTIONAL.search(current) or NON_REQUIREMENT.search(current)):
+                        break
+                    chain_start -= 1
+                if chain_start < len(parts) - 1:
+                    parts[chain_start:] = [' and '.join(parts[chain_start:])]
 
         clauses = []
         current = parts[0]
@@ -458,13 +567,11 @@ def _requirement_clauses(sentence: str) -> list[str]:
             part_scoped = OPTIONAL.search(part) or REQUIREMENT.search(part) or NON_REQUIREMENT.search(part)
             current_language_scoped = language_scoped(current)
             part_language_scoped = language_scoped(part)
-            current_language_match = min(
-                (match for pattern in LANGUAGE_PATTERNS.values()
-                 if (match := pattern.search(current))),
-                key=lambda match: match.start(), default=None)
-            leading_language_requirement = bool(current_language_match and re.search(
-                r'\b(?:require(?:s|d)?|need(?:s|ed)?|must(?:\s+have)?)\b',
-                current[:current_language_match.start()], re.I))
+            current_langs = _find_languages(current) if has_any_language else ()
+            current_language_match = current_langs[0][1] if current_langs else None
+            leading_language_requirement = bool(
+                current_language_match and _LEADING_LANG_REQ_RE.search(current[:current_language_match.start()])
+            )
             separately_scoped = ((current_scoped and part_scoped) or
                                  (current_language_scoped and part_language_scoped) or
                                  (leading_language_requirement and
@@ -473,7 +580,7 @@ def _requirement_clauses(sentence: str) -> list[str]:
                                               current_language_scoped and part_language_scoped and
                                               not (OPTIONAL.search(part) or NON_REQUIREMENT.search(part)))
             preserve_shared_language_requirement = (current_language_scoped and part_language_scoped and
-                                                    (has_language_requirement(part) or re.search(r'\(\s*(?:both|beides)\s+[ABC][12]\b', part, re.I)) and
+                                                    (has_language_requirement(part) or _BOTH_CEFR_RE.search(part)) and
                                                     not (OPTIONAL.search(current) or NON_REQUIREMENT.search(current)) and
                                                     not (OPTIONAL.search(part) or NON_REQUIREMENT.search(part)))
             if separately_scoped and not (preserve_leading_language_list or
@@ -485,9 +592,9 @@ def _requirement_clauses(sentence: str) -> list[str]:
         clauses.append(current)
         return clauses
 
-    barriers = re.split(r'\b(?:but|aber|jedoch)\b|\s+[-–]\s+(?=(?:gute|good|fluent|fließende)\s+(?:englisch|english|deutsch|german))', sentence, flags=re.I)
+    barriers = _BARRIER_SPLIT_RE.split(sentence)
     clauses = [clause for barrier in barriers for clause in split_scoped(barrier, None)]
-    parts = [part for clause in clauses for part in split_scoped(clause, r'\b(?:and|und)\b')]
+    parts = [part for clause in clauses for part in split_scoped(clause, _AND_UND_SPLIT_RE)]
     for marker, original in protected.items():
         parts = [part.replace(marker, original) for part in parts]
     return parts
@@ -500,14 +607,8 @@ def _required_context(sentence: str, *, explicit: bool = False, duties: bool = F
     if (polarity is None and OPTIONAL.search(sentence)) or NON_REQUIREMENT.search(sentence):
         return False
     if duties:
-        sentence = re.sub(
-            r'\b(?:gather(?:ing)?|collect(?:ing)?|analy[sz](?:e|ing)|document(?:ing)?|'
-            r'manag(?:e|ing)|defin(?:e|ing)|erheben|erfassen|sammeln|analysieren|dokumentieren)\s+'
-            r'(?:(?:business|technical|customer|functional|user|software|fachliche|technische)\s+){0,3}'
-            r'(?:requirements?|anforderungen)\b|'
-            r'\b(?:requirements?|anforderungen)\s+(?:gathering|collection|analysis|management|'
-            r'erheben|erfassen|sammeln|analysieren|dokumentieren)\b', '', sentence, flags=re.I)
-    enrollment_request = bool(re.search(r'\b(?:aktuelle\w*|current)\s+(?:Immatrikulationsbescheinigung|enrolment certificate|enrollment certificate)\b', sentence, re.I))
+        sentence = _DUTIES_REQUIREMENT_RE.sub('', sentence)
+    enrollment_request = bool(_ENROLMENT_CERT_RE.search(sentence))
     return explicit or bool(REQUIREMENT.search(sentence)) or enrollment_request
 
 
@@ -562,7 +663,7 @@ def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[d
                                       if _is_experience_match(exp)]
                 options = []
                 for exp in experience_matches:
-                    if options and re.search(r'\b(?:or|oder)\b', clause[options[-1][-1].end():exp.start()], re.I):
+                    if options and _OR_ODER_RE.search(clause[options[-1][-1].end():exp.start()]):
                         options[-1].append(exp)
                     else:
                         options.append([exp])
@@ -571,7 +672,7 @@ def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[d
                     minimum = bool(exp.group('range_max') or exp.group('marker') or
                                    exp.group('reverse_marker') or exp.group('plus'))
                     experience_clause = clause
-                    for parenthesis in re.finditer(r'\([^()]*\)', clause):
+                    for parenthesis in _PARENS_RE.finditer(clause):
                         if parenthesis.start() >= exp.end() and OPTIONAL.search(parenthesis.group()):
                             experience_clause = clause[:parenthesis.start()].rstrip()
                             break
@@ -580,8 +681,7 @@ def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[d
                         if years is not None and (experience is None or years > experience['value']):
                             experience = {**_evidence(years, experience_clause, exp, source),
                                           'clause_key': clause_key(clause)}
-                language_hits = sorted(((name, hit) for name, pattern in LANGUAGE_PATTERNS.items()
-                                        if (hit := pattern.search(clause))), key=lambda pair: pair[1].start())
+                language_hits = _find_languages(clause)
                 level_info = []
                 non_language_tail_info = []
                 for index, (language, found) in enumerate(language_hits):
@@ -595,15 +695,15 @@ def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[d
                     modifier_before, modifier_after = _language_modifier_segments(
                         before, after, has_next_language=index + 1 < len(language_hits))
                     level = None if non_language_tail else LANGUAGE_LEVEL.search(after[:40])
-                    if level and re.search(r'\b(?:and|und|or|oder)\b', after[:level.start()], re.I):
+                    if level and _CONJUNCTION_RE.search(after[:level.start()]):
                         level = None
                     if not level and not non_language_tail:
-                        level = re.search(r'\b(?:A1|A2|B1|B2|C1|C2)\b\s*$', before[-15:], re.I)
+                        level = _TRAILING_CEFR_RE.search(before[-15:])
                     if not level and not non_language_tail:
-                        level = re.search(r'\b(?:native(?:\s+speaker)?|mother tongue|first language|muttersprache\w*|muttersprachlich\w*)\s*(?:of|in)?\s*$', before[-40:], re.I)
+                        level = _TRAILING_NATIVE_RE.search(before[-40:])
                     level_value = level.group().strip().upper() if level else None
                     level_value = ('NATIVE' if level_value and level_value != 'NATIVE' and
-                                   not re.fullmatch(r'A1|A2|B1|B2|C1|C2', level_value) else level_value)
+                                   not _CEFR_FULL_RE.fullmatch(level_value) else level_value)
                     info = {'level': level_value, 'inferred': False, 'range': None} if level_value else None
                     if not info:
                         nearby = f'{modifier_before} {modifier_after}'
@@ -622,17 +722,17 @@ def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[d
                         modifier_before + clause[found.start():found.end()] + modifier_after))
                 for index in range(len(language_hits) - 2, -1, -1):
                     connector = clause[language_hits[index][1].end():language_hits[index + 1][1].start()]
-                    if (not level_info[index] or level_info[index]['inferred']) and level_info[index + 1] and not level_info[index + 1]['inferred'] and re.fullmatch(r'\s*-?\s*(?:and|und|or|oder|,)\s*', connector, re.I):
+                    if (not level_info[index] or level_info[index]['inferred']) and level_info[index + 1] and not level_info[index + 1]['inferred'] and _LANG_CONNECTOR_OR_RE.fullmatch(connector):
                         level_info[index] = dict(level_info[index + 1])
                 for index in range(len(language_hits) - 1):
                     connector = clause[language_hits[index][1].end():language_hits[index + 1][1].start()]
-                    if level_info[index] and not level_info[index + 1] and re.fullmatch(r'\s*(?:and|und|,)\s*', connector, re.I):
+                    if level_info[index] and not level_info[index + 1] and _LANG_CONNECTOR_AND_RE.fullmatch(connector):
                         level_info[index + 1] = dict(level_info[index])
-                    if modality_info[index] and not modality_info[index + 1] and re.fullmatch(r'\s*(?:and|und|,)\s*', connector, re.I):
+                    if modality_info[index] and not modality_info[index + 1] and _LANG_CONNECTOR_AND_RE.fullmatch(connector):
                         modality_info[index + 1] = modality_info[index]
                 for index in range(len(language_hits) - 2, -1, -1):
                     connector = clause[language_hits[index][1].end():language_hits[index + 1][1].start()]
-                    if modality_info[index + 1] and not modality_info[index] and re.fullmatch(r'\s*(?:and|und|,)\s*', connector, re.I):
+                    if modality_info[index + 1] and not modality_info[index] and _LANG_CONNECTOR_AND_RE.fullmatch(connector):
                         modality_info[index] = modality_info[index + 1]
                 alternative_groups = {}
                 for index in range(len(language_hits) - 1):
@@ -704,7 +804,7 @@ def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[d
                     if group:
                         row['alternative_group'] = group
                     languages.append(row)
-                if _required_context(clause, explicit=requirement_section or (scope == 'neutral' and bool(APPLICANT_CUE.search(clause))) or bool(re.search(r'\bSprachniveau\s+C[12]\b', clause, re.I)), duties=scope == 'duties'):
+                if _required_context(clause, explicit=requirement_section or (scope == 'neutral' and bool(APPLICANT_CUE.search(clause))) or bool(_SPRACHNIVEAU_C_RE.search(clause)), duties=scope == 'duties'):
                     rows = qualification_rows(clause, source)
                     professional = bool(TENURE.search(clause))
                     alternative_lists = _quantified_scripting_lists(clause)
@@ -714,14 +814,19 @@ def _job_requirements(texts: list[tuple[str, str]]) -> tuple[dict | None, list[d
                                 row['value'].casefold() == match.group(1).casefold() for row in deferred):
                             deferred.append({**_evidence(match.group(1), clause, match, source),
                                              'kind': 'scripting_alternative', 'clause_key': clause_key(clause)})
-                    for name, aliases in SKILLS.items():
-                        found = next((hit for alias in aliases for hit in _pattern(alias).finditer(clause)
-                                      if not any(start <= hit.start() and hit.end() <= end
-                                                 for start, end in alternative_spans)), None)
-                        if found and (professional or not experience_matches):
-                            rows.append({**_evidence(name, clause, found, source),
-                                         'kind': 'professional_experience' if professional else 'skill',
-                                         'clause_key': clause_key(clause)})
+                    clause_candidates = _candidate_skills(clause)
+                    if clause_candidates:
+                        for name in _SKILL_ORDER:
+                            if name not in clause_candidates:
+                                continue
+                            aliases = SKILLS[name]
+                            found = next((hit for alias in aliases for hit in _pattern(alias).finditer(clause)
+                                          if not any(start <= hit.start() and hit.end() <= end
+                                                     for start, end in alternative_spans)), None)
+                            if found and (professional or not experience_matches):
+                                rows.append({**_evidence(name, clause, found, source),
+                                             'kind': 'professional_experience' if professional else 'skill',
+                                             'clause_key': clause_key(clause)})
                     for row in rows:
                         key = json.dumps({name: (str(value).casefold() if name == 'value' else value)
                                           for name, value in row.items() if name not in {'source', 'evidence', 'clause_key'}},
@@ -743,13 +848,29 @@ def enrich_job(job: dict) -> dict:
             if value:
                 texts.extend(structured_requirement_texts({field: value}, prefix))
     skills = []
-    for name, aliases in SKILLS.items():
+    text_candidates = [(source, text, _candidate_skills(text)) for source, text in texts]
+    present_skills: set[str] = set()
+    for _, _, candidates in text_candidates:
+        present_skills.update(candidates)
+    scoped_spans_by_index: dict[int, list[tuple[int, int, str, str]]] = {}
+    for name in _SKILL_ORDER:
+        if name not in present_skills:
+            continue
+        aliases = SKILLS[name]
         evidence = None
         best_rank = -1
-        for source, text in texts:
+        for text_index, (source, text, candidates) in enumerate(text_candidates):
+            if name not in candidates:
+                continue
+            spans = None
+            if source != 'title':
+                spans = scoped_spans_by_index.get(text_index)
+                if spans is None:
+                    spans = _precompute_scoped_spans(text, source)
+                    scoped_spans_by_index[text_index] = spans
             for alias in aliases:
                 for match in _pattern(alias).finditer(text):
-                    kind = _mention_kind(text, match, source)
+                    kind = _mention_kind(text, match, source, scoped_spans=spans)
                     rank = {'incidental': 0, 'title': 1, 'optional': 2, 'mentioned': 3}[kind]
                     if rank > best_rank:
                         evidence = {**_evidence(name, text, match, source), 'name': name, 'kind': kind}

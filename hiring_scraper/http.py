@@ -4,7 +4,10 @@ import json
 import re
 import http.client
 import socket
+import ssl
 import time
+import zlib
+from collections import OrderedDict
 from threading import Lock
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -14,6 +17,77 @@ from urllib.request import HTTPRedirectHandler
 from hiring_scraper.challenges import is_bot_challenge
 
 UA = 'HiringDiscoveryResearch/0.2 (career discovery feasibility study)'
+
+_SSL_CONTEXT_LOCK = Lock()
+_SSL_CONTEXT: ssl.SSLContext | None = None
+_DECOMPRESS_CHUNK_BYTES = 32_768
+_DNS_CACHE_TTL_SECONDS = 60.0
+_DNS_CACHE_MAX_ENTRIES = 256
+_KEEPALIVE_POOL_MAX = 4
+
+_FEED_TOKEN = r'[A-Za-z0-9][A-Za-z0-9_.-]*'
+_GREENHOUSE_PATH_RE = re.compile(r'/v1/boards/' + _FEED_TOKEN + r'/jobs')
+_LEVER_PATH_RE = re.compile(r'/v0/postings/' + _FEED_TOKEN)
+_ASHBY_PATH_RE = re.compile(r'/posting-api/job-board/' + _FEED_TOKEN)
+_PERSONIO_HOST_RE = re.compile(r'[\w-]+\.jobs\.personio\.(?:de|com)')
+_SMARTRECRUITERS_PATH_RE = re.compile(r'/v1/companies/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/postings')
+_SMARTRECRUITERS_OFFSET_RE = re.compile(r'0|[1-9][0-9]{0,7}')
+
+
+def _shared_ssl_context() -> ssl.SSLContext:
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+def _read_bounded_body(response: http.client.HTTPResponse, content_encoding: str, body_limit: int) -> tuple[bytes, bool]:
+    encoding = (content_encoding or '').split(',', 1)[0].strip().lower()
+    if encoding not in {'gzip', 'x-gzip', 'deflate'}:
+        body = response.read(body_limit + 1)
+        return body, len(body) <= body_limit
+
+    limit_plus_one = body_limit + 1
+    wbits = (16 + zlib.MAX_WBITS) if encoding in {'gzip', 'x-gzip'} else zlib.MAX_WBITS
+    decompressor = zlib.decompressobj(wbits)
+    out = bytearray()
+    compressed_read = 0
+    first_chunk = True
+    while True:
+        remaining_wire = limit_plus_one - compressed_read
+        if remaining_wire <= 0:
+            return bytes(out) if len(out) > body_limit else b'x' * limit_plus_one, False
+        chunk = response.read(min(_DECOMPRESS_CHUNK_BYTES, remaining_wire))
+        if not chunk:
+            break
+        compressed_read += len(chunk)
+        remaining_out = limit_plus_one - len(out)
+        try:
+            piece = decompressor.decompress(chunk, remaining_out)
+        except zlib.error:
+            if first_chunk and encoding == 'deflate':
+                decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                try:
+                    piece = decompressor.decompress(chunk, remaining_out)
+                except zlib.error as error:
+                    raise ValueError('Invalid compressed HTTP response') from error
+            else:
+                raise ValueError('Invalid compressed HTTP response')
+        first_chunk = False
+        out.extend(piece)
+        if len(out) > body_limit or decompressor.unconsumed_tail:
+            return bytes(out[:limit_plus_one]), False
+    remaining_out = limit_plus_one - len(out)
+    try:
+        tail = decompressor.flush(remaining_out)
+    except zlib.error as error:
+        raise ValueError('Invalid compressed HTTP response') from error
+    out.extend(tail)
+    if len(out) > body_limit:
+        return bytes(out[:limit_plus_one]), False
+    return bytes(out), True
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -91,7 +165,7 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, host, port, addresses, timeout):
-        super().__init__(host, port=port, timeout=timeout)
+        super().__init__(host, port=port, timeout=timeout, context=_shared_ssl_context())
         self._addresses = addresses
 
     def connect(self):
@@ -210,6 +284,8 @@ class Client:
         self.used = set()
         self._fetched: dict[str, int] = {}
         self._fetched_bytes = 0
+        self._dns_cache: OrderedDict[tuple[str, int], tuple[float, list]] = OrderedDict()
+        self._connections: OrderedDict[tuple, http.client.HTTPConnection] = OrderedDict()
         if cache_from:
             for path in Path(cache_from).glob('*.json'):
                 record = json.loads(path.read_text())
@@ -222,30 +298,95 @@ class Client:
     MAX_CACHE_BYTES = 8_000_000
     FEED_MAX_BODY_BYTES = 15_000_000
 
+    def close(self) -> None:
+        while self._connections:
+            _, connection = self._connections.popitem(last=False)
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _resolve_addresses(self, host: str, port: int) -> list[tuple[int, int, int, tuple, str]]:
+        key = (host.lower(), port)
+        now = time.monotonic()
+        cached = self._dns_cache.get(key)
+        if cached is not None and now - cached[0] < _DNS_CACHE_TTL_SECONDS:
+            self._dns_cache.move_to_end(key)
+            return cached[1]
+        addresses = _resolve_public_addresses(host, port)
+        self._dns_cache[key] = (now, addresses)
+        self._dns_cache.move_to_end(key)
+        while len(self._dns_cache) > _DNS_CACHE_MAX_ENTRIES:
+            self._dns_cache.popitem(last=False)
+        return addresses
+
     def _open_pinned_response(self, url, addresses, request_headers=None, max_bytes=None):
         body_limit = self.DEFAULT_MAX_BODY_BYTES if max_bytes is None else max(1, int(max_bytes))
         parts = urlsplit(url)
         port = parts.port or (443 if parts.scheme == 'https' else 80)
         connection_type = _PinnedHTTPSConnection if parts.scheme == 'https' else _PinnedHTTPConnection
-        connection = connection_type(parts.hostname, port, addresses, self.timeout)
         path = parts.path or '/'
         if parts.query:
             path += '?' + parts.query
-        headers = {'Host': parts.netloc, 'User-Agent': self.user_agent, 'Connection': 'close'}
+        headers = {
+            'Host': parts.netloc,
+            'User-Agent': self.user_agent,
+            'Accept-Encoding': 'gzip, deflate',
+            'Connection': 'keep-alive',
+        }
         headers.update(request_headers or {})
         headers['Host'] = parts.netloc
-        try:
-            connection.request('GET', path, headers=headers)
-            response = connection.getresponse()
-            body = response.read(body_limit + 1)
-            response_headers = {}
-            for name, value in response.getheaders():
-                key = name.casefold()
-                if key in _CAPTURED_RESPONSE_HEADERS:
-                    response_headers[key] = value
-            return response.status, response_headers, body
-        finally:
-            connection.close()
+        pool_key = (parts.scheme, parts.hostname, port, tuple(addresses))
+
+        for attempt in range(2):
+            reused = False
+            connection = self._connections.pop(pool_key, None)
+            if connection is not None and connection.sock is not None:
+                reused = True
+            else:
+                if connection is not None:
+                    connection.close()
+                connection = connection_type(parts.hostname, port, addresses, self.timeout)
+            keep_alive = False
+            try:
+                connection.request('GET', path, headers=headers)
+                response = connection.getresponse()
+                response_headers = {}
+                for name, value in response.getheaders():
+                    key = name.casefold()
+                    if key in _CAPTURED_RESPONSE_HEADERS:
+                        response_headers[key] = value
+                body, fully_read = _read_bounded_body(
+                    response, response_headers.get('content-encoding', ''), body_limit,
+                )
+                keep_alive = fully_read and not response.will_close and connection.sock is not None
+                return response.status, response_headers, body
+            except (OSError, http.client.HTTPException):
+                connection.close()
+                if reused and attempt == 0:
+                    continue
+                raise
+            finally:
+                if keep_alive:
+                    self._connections[pool_key] = connection
+                    self._connections.move_to_end(pool_key)
+                    while len(self._connections) > _KEEPALIVE_POOL_MAX:
+                        _, evicted = self._connections.popitem(last=False)
+                        try:
+                            evicted.close()
+                        except OSError:
+                            pass
+                else:
+                    try:
+                        connection.close()
+                    except OSError:
+                        pass
 
     def _raw(self, url, request_headers=None, *, max_bytes=None):
         body_limit = self.DEFAULT_MAX_BODY_BYTES if max_bytes is None else max(1, int(max_bytes))
@@ -277,7 +418,7 @@ class Client:
                 raise ValueError('Only public HTTP(S) URLs without credentials are accepted')
             if self.request_budget is not None and not self.request_budget.claim():
                 return {'url':url,'state':'request_budget_exhausted'}, body
-            addresses = _resolve_public_addresses(p.hostname, p.port or (443 if p.scheme=='https' else 80))
+            addresses = self._resolve_addresses(p.hostname, p.port or (443 if p.scheme=='https' else 80))
             origin = (p.scheme,p.netloc.lower())
             if self.origin_pacer is not None:
                 remaining = self.origin_pacer.wait(origin,self.delay)
@@ -346,11 +487,10 @@ class Client:
     def get_feed(self, url, conditional_headers=None):
         p = urlsplit(url)
         host = p.hostname or ''
-        token = r'[A-Za-z0-9][A-Za-z0-9_.-]*'
         from .ats import _recruitee_host
         smartrecruiters_public = False
         smartrecruiters_route = (host == 'api.smartrecruiters.com'
-                                 and re.fullmatch(r'/v1/companies/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/postings', p.path)
+                                 and _SMARTRECRUITERS_PATH_RE.fullmatch(p.path)
                                  and not p.fragment)
         if smartrecruiters_route:
             try:
@@ -359,15 +499,15 @@ class Client:
                 smartrecruiters_public = (
                     len(query) == len(pairs) and set(query) == {'limit', 'offset', 'destination'}
                     and query.get('limit') == '100' and query.get('destination') == 'PUBLIC'
-                    and re.fullmatch(r'0|[1-9][0-9]{0,7}', query.get('offset', '')) is not None
+                    and _SMARTRECRUITERS_OFFSET_RE.fullmatch(query.get('offset', '')) is not None
                 )
             except ValueError:
                 smartrecruiters_public = False
         allowed = (
-            host == 'boards-api.greenhouse.io' and re.fullmatch(r'/v1/boards/'+token+r'/jobs',p.path) or
-            host in {'api.lever.co','api.eu.lever.co'} and re.fullmatch(r'/v0/postings/'+token,p.path) or
-            host == 'api.ashbyhq.com' and re.fullmatch(r'/posting-api/job-board/'+token,p.path) or
-            re.fullmatch(r'[\w-]+\.jobs\.personio\.(de|com)',host) and p.path == '/xml' or
+            host == 'boards-api.greenhouse.io' and _GREENHOUSE_PATH_RE.fullmatch(p.path) or
+            host in {'api.lever.co','api.eu.lever.co'} and _LEVER_PATH_RE.fullmatch(p.path) or
+            host == 'api.ashbyhq.com' and _ASHBY_PATH_RE.fullmatch(p.path) or
+            _PERSONIO_HOST_RE.fullmatch(host) and p.path == '/xml' or
             _recruitee_host(host) and p.path == '/api/feeds/offers.xml' and not p.query and not p.fragment or
             smartrecruiters_public
         )

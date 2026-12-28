@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from fastapi import HTTPException
+from hiring_scraper.app.http_errors import http_exception_types
 
 from hiring_scraper.app import codex_runtime
 from hiring_scraper.job_analysis import clean_text, prompt_messages
@@ -132,7 +132,7 @@ def _generate(prompt: str, schema: dict) -> dict:
         kwargs['usage_limit_percent'] = limit
     try:
         return codex_runtime.generate(prompt, schema, **kwargs)
-    except HTTPException as error:
+    except http_exception_types() as error:
         detail = str(error.detail)
         if 'context limit' in detail:
             raise LunaContextLimit(detail) from None

@@ -204,6 +204,15 @@ def trusted_html_source(seed, source_page, pages):
     return _source_relationship(seed, source_page, pages) in {'first_party', 'branded_external'}
 
 
+_HTML_TAG_STRIP = re.compile(r'<[^>]+>')
+_EMPLOYEE_COUNT_RE = re.compile(
+    r'(?<![\d.,])([1-9]\d{0,2}(?:[., ]\d{3})+|[1-9]\d*)\s*\+?\s*(?:Mitarbeit(?:er(?:innen)?|ende(?:n)?)|Beschäftigte(?:n)?|employees)\b',
+    re.I,
+)
+_THIRD_PARTY_SIZE_RE = re.compile(r'\b(?:Kunden?|customers?|clients?|Partner(?:n)?|participants?|Teilnehmer)\b', re.I)
+_PARKED_DOMAIN_RE = re.compile(
+    r'\b(?:domain (?:is )?for sale|buy this domain|domain steht zum verkauf|domain[- ]?parking)\b', re.I
+)
 _DOCUMENT_TYPE = re.compile(r'^(?:image|audio|video|font)/|^application/(?:pdf|zip|gzip|x-(?:7z|rar|tar|gzip)'
                             r'-?\w*|msword|vnd\.(?:ms-|openxmlformats|oasis))', re.I)
 _DOCUMENT_MAGIC = (b'%PDF-', b'PK\x03\x04', b'\x1f\x8b', b'\x89PNG', b'\xff\xd8\xff', b'GIF8', b'Rar!', b'7z\xbc\xaf')
@@ -361,15 +370,22 @@ def discover(seed, client, max_pages=24, max_depth=5):
         if meta['state'] != 'ok':
             if depth == 0: break
             continue
-        if _same_first_party_site(final, _first_party_hosts(seed, result['pages'])):
+        first_party = _same_first_party_site(final, _first_party_hosts(seed, result['pages']))
+        decoded_text: str | None = None
+        stripped_text: str | None = None
+        if first_party and _is_markup(meta.get('content_type', ''), body):
             from .app.crawl_ranking import parse_employee_count
-            text = re.sub(r'<[^>]+>', ' ', html.unescape(body.decode('utf-8', errors='replace')))
-            size_match = re.search(r'(?<![\d.,])([1-9]\d{0,2}(?:[., ]\d{3})+|[1-9]\d*)\s*\+?\s*(?:Mitarbeit(?:er(?:innen)?|ende(?:n)?)|Beschäftigte(?:n)?|employees)\b', text, re.I)
-            size_context = text[max(0, size_match.start()-160):size_match.start()] if size_match else ''
-            third_party_size = bool(re.search(r'\b(?:Kunden?|customers?|clients?|Partner(?:n)?|participants?|Teilnehmer)\b', size_context, re.I))
+            decoded_text = body.decode('utf-8', errors='replace')
+            stripped = _HTML_TAG_STRIP.sub(' ', html.unescape(decoded_text))
+            size_match = _EMPLOYEE_COUNT_RE.search(stripped)
+            size_context = stripped[max(0, size_match.start()-160):size_match.start()] if size_match else ''
+            third_party_size = bool(_THIRD_PARTY_SIZE_RE.search(size_context))
             if size_match and not third_party_size and (employees := parse_employee_count(size_match[1])):
                 result['company_size'] = {'employee_count':employees, 'source':'employer_website',
                                           'source_url':final, 'text':size_match[0]}
+            if depth == 0:
+                stripped_text = stripped
+            del stripped
         if 'json' in meta.get('content_type','').lower() or urlsplit(final).path.lower().endswith('.json'):
             try:
                 parsed = parse_feed('schema_org',body,final)
@@ -395,20 +411,22 @@ def discover(seed, client, max_pages=24, max_depth=5):
                 not _is_markup(meta.get('content_type', ''), body)):
             page['classification'] = 'document'
             continue
-        if depth == 0 and _same_first_party_site(final, _first_party_hosts(seed, result['pages'])):
-            root_text = body.decode('utf-8', errors='replace')
-            root_info = inspect_page(final, root_text, preferred_locations=seed.get('preferred_locations'))
-            visible = re.sub(r'<[^>]+>', ' ', html.unescape(root_text))
-            parked = re.search(r'\b(?:domain (?:is )?for sale|buy this domain|domain steht zum verkauf|domain[- ]?parking)\b', visible, re.I)
-            if (parked and not root_info.get('candidates') and not root_info.get('ats') and
-                    not root_info.get('jobposting_count') and root_info.get('classification') not in {'career_content','jobposting'}):
-                page.update(root_info)
+        text = decoded_text if decoded_text is not None else body.decode('utf-8', errors='replace')
+        decoded_text = None
+        info = inspect_page(final, text, preferred_locations=seed.get('preferred_locations'))
+        if depth == 0 and first_party:
+            visible = stripped_text if stripped_text is not None else _HTML_TAG_STRIP.sub(' ', html.unescape(text))
+            stripped_text = None
+            parked = _PARKED_DOMAIN_RE.search(visible)
+            del visible
+            if (parked and not info.get('candidates') and not info.get('ats') and
+                    not info.get('jobposting_count') and info.get('classification') not in {'career_content','jobposting'}):
+                page.update(info)
                 page['irrelevant_evidence'] = parked[0]
                 result.update(irrelevant=True, complete=True, irrelevant_reason='Explicitly parked domain')
                 queue.clear()
                 break
-        text = body.decode('utf-8',errors='replace')
-        info = inspect_page(final,text,preferred_locations=seed.get('preferred_locations'))
+        stripped_text = None
         page.update(info)
         if not fallbacks_added:
             if not any(provider.get('feed_url') for provider in info.get('ats', [])):
@@ -436,7 +454,7 @@ def discover(seed, client, max_pages=24, max_depth=5):
                            JOB_LISTING_PATH.search(urlsplit(final).path)))
         extraction = None
         if is_career_page:
-            extraction = extract_html_jobs(body, final)
+            extraction = extract_html_jobs(text, final)
             remaining_requests = (getattr(client, 'max_requests', 0) -
                                   len(getattr(client, 'records', [])))
             if (_needs_browser_render(final, info, body, extraction) and

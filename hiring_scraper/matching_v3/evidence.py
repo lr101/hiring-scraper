@@ -7,9 +7,10 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np
 
 from hiring_scraper.job_analysis import VERSION as ANALYSIS_VERSION, clean_text, profile_units
 from hiring_scraper.matching_v3.profile_text import EXPERIENCE_YEARS_SOURCE, profile_roles
@@ -137,12 +138,14 @@ def rerank_query(item: dict[str, Any], context: str) -> str:
 def pack_unit_vectors(vectors: Sequence[Sequence[float]]) -> bytes:
     if not vectors:
         return b''
+    import numpy as np
     values = np.asarray(vectors, dtype='<f4')
     norms = np.linalg.norm(values, axis=1, keepdims=True)
     return (values / np.maximum(norms, 1e-9)).astype('<f4').tobytes()
 
 
 def unpack_unit_vectors(blob: bytes, count: int) -> np.ndarray:
+    import numpy as np
     if not blob or not count:
         return np.zeros((0, 384), dtype='<f4')
     return np.frombuffer(blob, dtype='<f4').reshape(count, -1)
@@ -159,6 +162,7 @@ def embed_units(source: dict[str, Any], embed: Embed) -> bytes:
 def _closest(query: str, texts: list[str], embed: Embed, limit: int) -> list[int]:
     if len(texts) <= limit:
         return list(range(len(texts)))
+    import numpy as np
     vectors = np.asarray(embed([query] + texts, 'query'), dtype='<f4')
     vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
     return [int(index) for index in np.argsort(-(vectors[1:] @ vectors[0]))[:limit]]
@@ -176,6 +180,7 @@ def _role_vectors(roles: list[str], embed: Embed) -> np.ndarray:
         if cached is not None:
             _ROLE_VECTORS.move_to_end(key)
             return cached
+    import numpy as np
     vectors = np.asarray(embed(list(roles), 'query'), dtype='<f4')
     vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
     with _ROLE_VECTORS_LOCK:
@@ -188,6 +193,7 @@ def _role_vectors(roles: list[str], embed: Embed) -> np.ndarray:
 def _closest_roles(query: str, roles: list[str], embed: Embed, limit: int) -> list[int]:
     if len(roles) <= limit:
         return list(range(len(roles)))
+    import numpy as np
     matrix = _role_vectors(roles, embed)
     vector = np.asarray(embed([query], 'query')[0], dtype='<f4')
     vector /= max(float(np.linalg.norm(vector)), 1e-9)
@@ -200,6 +206,7 @@ def similarity_support(similarity: float) -> float:
 
 
 def _unit_rows(vectors: Sequence[Sequence[float]]) -> np.ndarray:
+    import numpy as np
     matrix = np.asarray(vectors, dtype='<f4')
     return matrix / np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-9)
 
@@ -232,6 +239,7 @@ def compute_evidence(
     rerank_workers: int = 1,
 ) -> dict[str, Any]:
     """Score each job item against the CV; without a reranker, E5 similarity gives the support."""
+    import numpy as np
     units = source['units']
     roles = source['roles']
     context = _job_context(analysis, clean_text(title))

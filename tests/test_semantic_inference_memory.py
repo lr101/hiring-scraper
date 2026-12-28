@@ -60,3 +60,23 @@ class InferenceMemoryTests(unittest.TestCase):
             results = [one.result(timeout=5), two.result(timeout=5)]
         np.testing.assert_allclose(results, [[2 / np.sqrt(5), 1 / np.sqrt(5)],
                                              [3 / np.sqrt(10), 1 / np.sqrt(10)]], rtol=1e-6)
+
+    def test_length_bucketing_avoids_padding_short_texts_to_long_outliers(self):
+        observed_widths = []
+        orig_run = self.model.session.run
+
+        def record_run(outputs, inputs):
+            observed_widths.append(inputs['input_ids'].shape[1])
+            return orig_run(outputs, inputs)
+
+        short = 'one'
+        long = ' '.join(['two'] * 40)
+        texts = [long, short, short, short, long, short, long, long]
+        with patch.object(self.model.session, 'run', side_effect=record_run):
+            vectors = self.model.encode(texts)
+        self.assertEqual(len(vectors), 8)
+        self.assertEqual(sorted(observed_widths), [1, 40])
+        np.testing.assert_allclose(vectors[0], [3 / np.sqrt(10), 1 / np.sqrt(10)], rtol=1e-6)
+        np.testing.assert_allclose(vectors[1], [2 / np.sqrt(5), 1 / np.sqrt(5)], rtol=1e-6)
+        np.testing.assert_allclose(vectors[5], [2 / np.sqrt(5), 1 / np.sqrt(5)], rtol=1e-6)
+        np.testing.assert_allclose(vectors[7], [3 / np.sqrt(10), 1 / np.sqrt(10)], rtol=1e-6)

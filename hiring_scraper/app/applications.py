@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, case, func, select, update
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 
@@ -410,14 +409,15 @@ def reopen_job_applications(session, reopened_closed_at, now):
         ).execution_options(synchronize_session=False))
 
 
-class ApplicationRequest(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    status: ApplicationStatus
-    action: Literal['stage', 'undo'] = 'stage'
-
-
 def application_json(application):
     return {'profile_id': application.profile_id, 'job_id': application.job_id,
             'status': application.status, 'previous_status': application.previous_status,
             'created_at': application.created_at.isoformat(),
             'updated_at': application.updated_at.isoformat()}
+
+
+def __getattr__(name: str):
+    if name == 'ApplicationRequest':
+        from hiring_scraper.app.journey import ApplicationRequest
+        return ApplicationRequest
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

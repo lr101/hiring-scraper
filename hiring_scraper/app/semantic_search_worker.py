@@ -58,11 +58,12 @@ class LocalE5:
         self.tokenizer = Tokenizer.from_file(str(self._model_file("tokenizer.json")))
         self._inference_lock = threading.Lock()
         self.tokenizer.enable_truncation(max_length=512)
-        self.tokenizer.enable_padding(pad_id=1, pad_token="<pad>")
+        self.tokenizer.no_padding()
         options = ort.SessionOptions()
         options.intra_op_num_threads = max(1, int(os.getenv("SEMANTIC_EMBEDDING_THREADS", "2")))
         options.inter_op_num_threads = 1
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         self.session = ort.InferenceSession(
             str(self._model_file("onnx/model_O4.onnx")), sess_options=options,
             providers=["CPUExecutionProvider"],
@@ -80,16 +81,29 @@ class LocalE5:
         ))
 
     def encode(self, texts: list[str]) -> list[list[float]]:
-        vectors = []
-        for start in range(0, len(texts), INFERENCE_BATCH_SIZE):
+        if not texts:
+            return []
+        encodings = self.tokenizer.encode_batch(texts, add_special_tokens=True)
+        if len(encodings) <= INFERENCE_BATCH_SIZE:
             with self._inference_lock:
-                vectors.extend(self._encode_batch(texts[start:start + INFERENCE_BATCH_SIZE]))
-        return vectors
+                return self._encode_encodings(encodings)
+        order = sorted(range(len(encodings)), key=lambda index: len(encodings[index].ids))
+        results: list[list[float]] = [[] for _ in range(len(encodings))]
+        for start in range(0, len(order), INFERENCE_BATCH_SIZE):
+            chunk_indices = order[start:start + INFERENCE_BATCH_SIZE]
+            chunk_encodings = [encodings[index] for index in chunk_indices]
+            with self._inference_lock:
+                chunk_vectors = self._encode_encodings(chunk_encodings)
+            for index, vector in zip(chunk_indices, chunk_vectors):
+                results[index] = vector
+        return results
 
     def _encode_batch(self, texts: list[str]) -> list[list[float]]:
-        encodings = self.tokenizer.encode_batch(texts, add_special_tokens=True)
+        return self._encode_encodings(self.tokenizer.encode_batch(texts, add_special_tokens=True))
+
+    def _encode_encodings(self, encodings) -> list[list[float]]:
         width = max(len(item.ids) for item in encodings)
-        token_ids = np.zeros((len(encodings), width), dtype=np.int64)
+        token_ids = np.full((len(encodings), width), 1, dtype=np.int64)
         masks = np.zeros((len(encodings), width), dtype=np.int64)
         for index, item in enumerate(encodings):
             length = len(item.ids)
@@ -325,15 +339,29 @@ def _source_payloads(
     session, rows: list[tuple[str, int]], *, lock: bool = False,
 ) -> dict[tuple[str, int], tuple[str, str]]:
     result: dict[tuple[str, int], tuple[str, str]] = {}
-    for kind, model, passage in (("company", Company, _company_text), ("job", Job, _job_text)):
-        ids = [entity_id for entity_type, entity_id in rows if entity_type == kind]
-        if ids:
-            statement = select(model).where(model.id.in_(ids))
-            if lock:
-                statement = statement.order_by(model.id).with_for_update(read=True, of=model)
-            for entity in session.scalars(statement):
-                value = passage(entity)
-                result[(kind, entity.id)] = value, _content_hash(value)
+    company_ids = [entity_id for entity_type, entity_id in rows if entity_type == "company"]
+    if company_ids:
+        statement = select(
+            Company.id, Company.name, Company.category, Company.domain,
+            Company.location_label, Company.state,
+        ).where(Company.id.in_(company_ids))
+        if lock:
+            statement = statement.order_by(Company.id).with_for_update(read=True, of=Company)
+        for row in session.execute(statement):
+            value = _company_text(row)
+            result[("company", row.id)] = value, _content_hash(value)
+    job_ids = [entity_id for entity_type, entity_id in rows if entity_type == "job"]
+    if job_ids:
+        statement = select(
+            Job.id, Job.title, Job.description, Job.location_text,
+            Job.employment_type, Job.schedule, Job.work_arrangement,
+            Job.department, Job.seniority,
+        ).where(Job.id.in_(job_ids))
+        if lock:
+            statement = statement.order_by(Job.id).with_for_update(read=True, of=Job)
+        for row in session.execute(statement):
+            value = _job_text(row)
+            result[("job", row.id)] = value, _content_hash(value)
     return result
 
 
@@ -393,6 +421,9 @@ def process_index_batch() -> bool:
             return any(not finished for _cursor, finished in progress.values())
     with SessionLocal() as session:
         payloads = _source_payloads(session, rows)
+        candidates = [(entity_type, entity_id) for entity_type, entity_id in rows
+                      if (entity_type, entity_id) in payloads]
+        existing = _existing_document_versions(session, candidates) if candidates else {}
     if not payloads:
         if progress:
             _commit_backfill_progress(rows, progress)
@@ -400,10 +431,6 @@ def process_index_batch() -> bool:
             with SessionLocal.begin() as session:
                 _delete_refreshes(session, rows, token)
         return True
-    candidates = [(entity_type, entity_id) for entity_type, entity_id in rows
-                  if (entity_type, entity_id) in payloads]
-    with SessionLocal() as session:
-        existing = _existing_document_versions(session, candidates)
     unchanged = [
         key for key in candidates
         if existing.get(key) == (payloads[key][1], MODEL_KEY)
