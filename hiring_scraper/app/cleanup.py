@@ -10,12 +10,12 @@ from sqlalchemy import Integer, Text, bindparam, column, delete, or_, select, te
 from sqlalchemy.dialects.postgresql import ARRAY
 
 from hiring_scraper.app import (
-    application_documents_v2,
     application_preparation_queue,
     job_analysis_worker,
     source_changes,
     worker as feed_worker,
 )
+from hiring_scraper.app.document_filenames import DOCUMENT_KEEP_VERSIONS_MAX
 from hiring_scraper.app.analysis_gate import FEEDBACK_STATUSES
 from hiring_scraper.app.application_deduplication import reserve_vacancy_identity_writer
 from hiring_scraper.app.database import SessionLocal, is_transient_database_error, log_worker_failure
@@ -135,7 +135,7 @@ def document_keep_versions() -> int:
         'CLEANUP_DOCUMENT_KEEP_VERSIONS',
         DEFAULT_DOCUMENT_KEEP_VERSIONS,
         minimum=1,
-        maximum=application_documents_v2.KEEP_VERSIONS,
+        maximum=DOCUMENT_KEEP_VERSIONS_MAX,
     )
 
 

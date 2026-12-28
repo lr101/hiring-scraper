@@ -6,11 +6,10 @@ import os
 import re
 import time
 
-from fastapi import HTTPException
+from hiring_scraper.app.http_errors import http_exception_types
 from sqlalchemy import select
 
 from hiring_scraper.app import (
-    application_documents_v2 as documents,
     application_preparation_queue, codex_runtime,
 )
 from hiring_scraper.app.applications import canonical_application_states
@@ -292,6 +291,7 @@ def _queue_structured(session, profile, job, language, current):
         return False
     from hiring_scraper.app.application_pipeline import PreparationInput, input_digest
 
+    from hiring_scraper.app import application_documents_v2 as documents
     fields, _ = documents.snapshot_inputs(session, profile.id, job.id, language)
     digest = input_digest(PreparationInput(**fields))
     latest = {kind: documents.latest(session, profile.id, job.id, kind) for kind in documents.KINDS}
@@ -357,7 +357,7 @@ def prepare_once():
                     try:
                         if _queue_structured(session, profile, job, language, current):
                             return True
-                    except (HTTPException, application_preparation_queue.TaskError) as error:
+                    except (*http_exception_types(), application_preparation_queue.TaskError) as error:
                         LOG.info('Automatic preparation skipped profile=%s job=%s (%s)',
                                  profile.id, row.job_id, type(error).__name__)
         return False

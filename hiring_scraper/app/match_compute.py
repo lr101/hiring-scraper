@@ -215,13 +215,12 @@ def match_input_hash(
     resolved_job_rev = job_revision(job, source=source) if job_rev is None else job_rev
     feed_company = getattr(getattr(job, 'feed', None), 'company', None)
     employer_company = getattr(job, 'employer_company', None)
-    locations = sorted(
-        [
-            [loc.label, loc.latitude, loc.longitude, loc.precision, loc.country_code]
-            for loc in (getattr(job, 'locations', None) or ())
-        ],
-        key=lambda row: json.dumps(row, ensure_ascii=False, separators=(',', ':'), default=str),
-    )
+    locations = [
+        [loc.label, loc.latitude, loc.longitude, loc.precision, loc.country_code]
+        for loc in (getattr(job, 'locations', None) or ())
+    ]
+    if len(locations) > 1:
+        locations.sort(key=lambda row: json.dumps(row, ensure_ascii=False, separators=(',', ':'), default=str))
     defaults = (profile.matching_preferences or {}).get('matching_defaults') or {}
     try:
         min_score = int(defaults.get('min_match_score', 0))

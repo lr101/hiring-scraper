@@ -6,7 +6,7 @@ import sys
 import time
 from uuid import uuid4
 
-from fastapi import HTTPException
+from hiring_scraper.app.http_errors import http_exception, http_exception_types
 from sqlalchemy import case, delete, func, or_, select, text
 
 from hiring_scraper.app.database import SessionLocal, is_transient_database_error, retry_transient
@@ -117,7 +117,7 @@ def _check_capacity(session, *, batch: bool = False):
     active = int(session.scalar(stmt) or 0)
     limit = MAX_BATCH_ACTIVE if batch else MAX_ACTIVE
     if active >= limit:
-        raise HTTPException(429, 'Too many applications are being prepared. Please try again shortly.')
+        raise http_exception(429, 'Too many applications are being prepared. Please try again shortly.')
 
 
 def enqueue_task(profile_id, job_id, kind, request, *, extra=None, automatic=False, batch=False):
@@ -131,7 +131,7 @@ def enqueue_task(profile_id, job_id, kind, request, *, extra=None, automatic=Fal
         if row and row.state in ACTIVE:
             if batch or same:
                 return previous
-            raise HTTPException(409, 'Another preparation or revision is already running for this job.')
+            raise http_exception(409, 'Another preparation or revision is already running for this job.')
         _check_capacity(session, batch=batch)
         row = _reset_row(session, row, profile_id, job_id)
         old_request = previous.get('request') or {}
@@ -210,7 +210,7 @@ def enqueue_repair(session, profile_id, job_id, request, revisions, previous_id)
     row = session.get(Task, (profile_id, job_id), with_for_update=True, populate_existing=True)
     previous = row.record if row else {}
     if previous.get('id') != previous_id or previous.get('held') or (row and row.state in ACTIVE):
-        raise HTTPException(409, 'Document preparation changed.')
+        raise http_exception(409, 'Document preparation changed.')
     _check_capacity(session)
     row = _reset_row(session, row, profile_id, job_id)
     _store(row, id=uuid4().hex, kind='prepare', state='running', stage='queued',
@@ -226,7 +226,7 @@ def status(session, profile_id, job_id):
 def cancel(session, profile_id, job_id, expected_id):
     row = session.get(Task, (profile_id, job_id), with_for_update=True, populate_existing=True)
     if row is None or row.record['id'] != expected_id:
-        raise HTTPException(409, 'This preparation changed. Reload to see its current state.')
+        raise http_exception(409, 'This preparation changed. Reload to see its current state.')
     if row.state == 'running':
         state = 'cancelling' if row.lease_token else 'cancelled'
         row.next_attempt_at = None
@@ -333,12 +333,12 @@ class Progress:
     def __call__(self, stage):
         self.stages[stage] = time.time()
         if not self._update(stage=stage, stages=self.stages):
-            raise HTTPException(409, 'Preparation cancelled.')
+            raise http_exception(409, 'Preparation cancelled.')
 
     def checkpoint(self, name, value):
         self.checkpoints[name] = value
         if not self._update(checkpoints=self.checkpoints):
-            raise HTTPException(409, 'Preparation cancelled.')
+            raise http_exception(409, 'Preparation cancelled.')
 
     def load(self, name):
         return self.checkpoints.get(name)
@@ -365,7 +365,7 @@ def process_once(run):
         if not v2:
             raise TaskError('obsolete_preparation', 'Start a new preparation to use the current document editor.')
         result = run(key[0], record['request'], progress)
-    except HTTPException as error:
+    except http_exception_types() as error:
         detail = error.detail if isinstance(error.detail, str) else 'Could not prepare this application.'
         code = 'cancelled' if error.status_code == 409 and detail == 'Preparation cancelled.' else f'http_{error.status_code}'
         progress._update(finish=True, state='failed', stage='failed', error=detail, error_code=code)
@@ -571,3 +571,10 @@ def process_render_once(render):
     else:
         retry_transient(lambda: _finish_render(key, token, result), action='storing a rendered PDF')
     return True
+
+
+def __getattr__(name: str):
+    if name == 'HTTPException':
+        from fastapi import HTTPException
+        return HTTPException
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

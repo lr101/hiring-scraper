@@ -19,9 +19,22 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from playwright.async_api import Error as PlaywrightError
-
 from hiring_scraper.app import agent_browser
+
+
+class _PlaywrightUnavailableError(Exception):
+    pass
+
+
+PlaywrightError: type[Exception] = _PlaywrightUnavailableError
+
+
+def _ensure_playwright_error() -> None:
+    global PlaywrightError
+    if PlaywrightError is _PlaywrightUnavailableError:
+        pw_async = sys.modules.get('playwright.async_api')
+        if pw_async is not None:
+            PlaywrightError = pw_async.Error
 
 LOG = logging.getLogger(__name__)
 
@@ -909,7 +922,9 @@ class ApplySession:
             shutil.rmtree(self._folder, ignore_errors=True)
 
     async def _main(self):
-        from playwright.async_api import async_playwright
+        global PlaywrightError
+        from playwright.async_api import Error as _PlaywrightError, async_playwright
+        PlaywrightError = _PlaywrightError
         sandbox = os.environ.get('RADIUS_APPLY_CHROMIUM_SANDBOX', '1') != '0'
         backend = self.backend or agent_browser.selected_backend()
         self.backend = backend

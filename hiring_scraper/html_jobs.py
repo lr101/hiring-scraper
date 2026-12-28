@@ -74,6 +74,44 @@ _CITY_NAMES = (
     "Walldorf", "Kaiserslautern",
 )
 _CITY_PATTERN = re.compile(r"\b(" + "|".join(re.escape(city) for city in sorted(_CITY_NAMES, key=len, reverse=True)) + r")\b", re.I)
+_CITY_BY_FOLD = {city.casefold(): city for city in _CITY_NAMES}
+_CITY_ALTERNATION = "|".join(re.escape(city) for city in _CITY_NAMES)
+_CITY_IN_TITLE_RE = re.compile(r"\b(?:in|am standort|standort)\s+(" + _CITY_ALTERNATION + r")\b", re.I)
+_CITY_PREFIX_TITLE_RE = re.compile(r"^(" + _CITY_ALTERNATION + r")\b\s*(?:[·|,–—-]|details\b|→)", re.I)
+_CITY_LEADING_RE = re.compile(r"^(" + _CITY_ALTERNATION + r")\s*(?:\||·|•|–|—|-)", re.I)
+_TITLE_TRAILING_ACTION_RE = re.compile(r"\s+(?:details|mehr erfahren|apply)$", re.I)
+_TITLE_TRAILING_CTA_RE = re.compile(r"\s+(?:details|mehr erfahren|apply|jetzt bewerben)$", re.I)
+_NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
+_CITY_SLUGS: dict[str, str] = {}
+for _city in _CITY_NAMES:
+    _slug = _city.casefold().replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
+    _slug = unicodedata.normalize("NFKD", _slug)
+    _slug = "".join(char for char in _slug if not unicodedata.combining(char))
+    _slug = _NON_SLUG_RE.sub("-", _slug).strip("-")
+    _CITY_SLUGS.setdefault(_slug, _city)
+_CITY_URL_RE = re.compile(
+    r"(?:^|[-/])(?:in-)?(" + "|".join(re.escape(slug) for slug in _CITY_SLUGS) + r")(?:[-/]|$)"
+)
+_FAQ_TITLE_RE = re.compile(r"^(?:spezialfragen|faq|häufige fragen|frequently asked questions?)\b", re.I)
+_LISTING_HEADING_RE = re.compile(r"^(?:stellenangebote|aktuelle stellenangebote|jobs|vacancies|open positions)\s+(?:für|for|in|at)\b", re.I)
+_GENERIC_SCOPE_TITLE_RE = re.compile(r"(?:internal|all|current|other|more|interne|alle|weitere)\s+(?:vacancies|jobs|positions|openings|stellen(?:angebote)?)", re.I)
+_EMAIL_RE = re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", re.I)
+_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_SOFTGARDEN_HOST_RE = re.compile(r"[a-z0-9-]+\.softgarden\.(?:io|de)", re.I)
+_SOFTGARDEN_PATH_RE = re.compile(r"/job/([0-9]+)/[^/]+/?")
+_SOFTGARDEN_ONLY_ROUTE_RE = re.compile(r"^/job/[^/]+/[^/]+/?$", re.I)
+_TAG_LIKE_RE = re.compile(
+    r"(?:^|[\s_-])(?:tags?|badges?|chips?|pills?|labels?|categor(?:y|ies)|kategorien?)(?:$|[\s_-])", re.I
+)
+_MARKED_TITLE_SUFFIX_RE = re.compile(r"\s+(?:mehr erfahren|details|zur stelle|jetzt bewerben|weiterlesen|→|»)$", re.I)
+_MARKED_TITLE_PREFIX_RE = re.compile(r"^(?:wanted|neu|new|top|stellenangebot|stellenanzeige|job)\s*[:!]\s*", re.I)
+_MARKED_TITLE_SPLIT_RE = re.compile(r"\s+[–—-]\s+(?=(?:du|sie|wir|dein|deine|ihr|ihre)\b)", re.I)
+_SCHEMA_JOBPOSTING_RE = re.compile(r"https?://schema\.org/JobPosting/?")
+_NEXT_PAGE_PREFIX_RE = re.compile(r"^(?:next|weiter|nächste|ältere)", re.I)
+_NO_OPEN_POSITIONS_RE = re.compile(r"no (?:current |open )?positions|keine (?:offenen )?stellen", re.I)
+_NO_OPEN_POSITIONS_EXT_RE = re.compile(r"no (?:current |open )?positions|keine (?:offenen )?stellen|currently have no open positions", re.I)
+_OPEN_VACANCY_SIGNAL_RE = re.compile(r"open position|offene stellen|aktuelle jobs|current opportunities|job posting", re.I)
+_HTML_TAG_RE = re.compile(r"<[^>]*>")
 _INACTIVE_CARD_STATE = re.compile(r"closed|inactive|archiv|expired|filled|template|draft|disabled", re.I)
 _INACTIVE_STATE_WORDS = frozenset({"closed", "inactive", "archive", "archived", "expired", "filled", "template",
                                    "draft", "disabled"})
@@ -91,7 +129,7 @@ _TRUE_DATA_FLAG_VALUES = frozenset({"true", "1", "yes"})
 def _plain(value) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
-    return _clean_text(re.sub(r"<[^>]*>", " ", value)) or None
+    return _clean_text(_HTML_TAG_RE.sub(" ", value)) or None
 
 
 def _types(value) -> set[str]:
@@ -474,9 +512,9 @@ def main_reading(jobs: list[dict]) -> list[dict]:
 def _main_candidate_title(value: str) -> bool:
     clean = _clean_text(value).strip(" ·|–—-:")
     return bool(clean and len(clean) <= 150 and clean.casefold() not in _GENERIC_HEADINGS
-                and not re.match(r"^(?:spezialfragen|faq|häufige fragen|frequently asked questions?)\b", clean, re.I)
-                and not re.match(r"^(?:stellenangebote|aktuelle stellenangebote|jobs|vacancies|open positions)\s+(?:für|for|in|at)\b", clean, re.I)
-                and not re.fullmatch(r"(?:internal|all|current|other|more|interne|alle|weitere)\s+(?:vacancies|jobs|positions|openings|stellen(?:angebote)?)", clean, re.I)
+                and not _FAQ_TITLE_RE.match(clean)
+                and not _LISTING_HEADING_RE.match(clean)
+                and not _GENERIC_SCOPE_TITLE_RE.fullmatch(clean)
                 and _ROLE_WORDS.search(clean))
 
 
@@ -484,14 +522,14 @@ def _candidate_title(value: str) -> bool:
     clean = _clean_text(value).strip(" ·|–—-:")
     return bool(clean and len(clean) <= 150 and clean.casefold() not in _GENERIC_HEADINGS
                 and not _audience_list(clean) and not _NEVER_A_ROLE.search(clean)
-                and not re.match(r"^(?:spezialfragen|faq|häufige fragen|frequently asked questions?)\b", clean, re.I)
-                and not re.match(r"^(?:stellenangebote|aktuelle stellenangebote|jobs|vacancies|open positions)\s+(?:für|for|in|at)\b", clean, re.I)
-                and not re.fullmatch(r"(?:internal|all|current|other|more|interne|alle|weitere)\s+(?:vacancies|jobs|positions|openings|stellen(?:angebote)?)", clean, re.I)
+                and not _FAQ_TITLE_RE.match(clean)
+                and not _LISTING_HEADING_RE.match(clean)
+                and not _GENERIC_SCOPE_TITLE_RE.fullmatch(clean)
                 and _ROLE_WORDS.search(clean))
 
 
 def _application_email(text: str) -> str | None:
-    match = re.search(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", text, re.I)
+    match = _EMAIL_RE.search(text)
     return match.group(0) if match else None
 
 
@@ -584,40 +622,32 @@ def _next_sibling(node: _Element) -> _Element | None:
 
 def _location_from_title(title: str) -> tuple[str | None, str]:
     clean = _clean_text(title).strip()
-    for city in _CITY_NAMES:
-        match = re.search(r"\b(?:in|am standort|standort)\s+" + re.escape(city) + r"\b", clean, re.I)
-        if match:
-            title_without_location = clean[:match.start()].strip(" ·|,–—-")
-            title_without_location = re.sub(r"\s+(?:details|mehr erfahren|apply)$", "", title_without_location, flags=re.I)
-            return city, title_without_location or clean
-    for city in _CITY_NAMES:
-        match = re.match(r"^" + re.escape(city) + r"\b\s*(?:[·|,–—-]|details\b|→)", clean, re.I)
-        if match:
-            title_without_location = clean[match.end():].strip(" ·|,–—-")
-            return city, title_without_location or clean
-    title_without_suffix = re.sub(r"\s+(?:details|mehr erfahren|apply|jetzt bewerben)$", "", clean, flags=re.I).strip()
+    match = _CITY_IN_TITLE_RE.search(clean)
+    if match:
+        city = _CITY_BY_FOLD[match.group(1).casefold()]
+        title_without_location = clean[:match.start()].strip(" ·|,–—-")
+        title_without_location = _TITLE_TRAILING_ACTION_RE.sub("", title_without_location)
+        return city, title_without_location or clean
+    match = _CITY_PREFIX_TITLE_RE.match(clean)
+    if match:
+        city = _CITY_BY_FOLD[match.group(1).casefold()]
+        title_without_location = clean[match.end():].strip(" ·|,–—-")
+        return city, title_without_location or clean
+    title_without_suffix = _TITLE_TRAILING_CTA_RE.sub("", clean).strip()
     return None, title_without_suffix
 
 
 def _location_from_url(url: str) -> str | None:
     path = unicodedata.normalize("NFKD", urlsplit(url).path.casefold())
     path = "".join(char for char in path if not unicodedata.combining(char))
-    for city in _CITY_NAMES:
-        slug = city.casefold().replace("ä", "ae").replace("ö", "oe").replace("ü", "ue")
-        slug = unicodedata.normalize("NFKD", slug)
-        slug = "".join(char for char in slug if not unicodedata.combining(char))
-        slug = re.sub(r"[^a-z0-9]+", "-", slug).strip("-")
-        if re.search(r"(?:^|[-/])(?:in-)?" + re.escape(slug) + r"(?:[-/]|$)", path):
-            return city
-    return None
+    match = _CITY_URL_RE.search(path)
+    return _CITY_SLUGS[match.group(1)] if match else None
 
 
 def _leading_location(text: str | None) -> str | None:
     clean = _clean_text(text or "")
-    for city in _CITY_NAMES:
-        if re.match(r"^" + re.escape(city) + r"\s*(?:\||·|•|–|—|-)", clean, re.I):
-            return city
-    return None
+    match = _CITY_LEADING_RE.match(clean)
+    return _CITY_BY_FOLD[match.group(1).casefold()] if match else None
 
 
 def _job_link_title(anchor: _Element) -> str:
@@ -646,9 +676,9 @@ def _true_data_flag(attrs: dict[str, str], name: str) -> bool:
 
 def _softgarden_job_id(url: str) -> str | None:
     parts = urlsplit(url)
-    if not re.fullmatch(r'[a-z0-9-]+\.softgarden\.(io|de)', parts.hostname or '', re.I):
+    if not _SOFTGARDEN_HOST_RE.fullmatch(parts.hostname or ''):
         return None
-    match = re.fullmatch(r'/job/([0-9]+)/[^/]+/?', parts.path)
+    match = _SOFTGARDEN_PATH_RE.fullmatch(parts.path)
     return match[1] if match else None
 
 
@@ -921,18 +951,70 @@ _OVER_CAP = "\u2026" * (_TEXT_CAP + 1)
 
 
 def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, detail_page: bool,
-                       vacancy_page: bool = False) -> list[dict]:
+                       vacancy_page: bool = False, nodes: list[_Element] | None = None) -> list[dict]:
+    if nodes is None:
+        nodes = list(root.walk())
     texts: dict[int, str] = {}
-
-    def text_of(node: _Element) -> str:
-        if id(node) not in texts:
-            if node.hidden or node.tag in _FORM_CONTROLS:
-                texts[id(node)] = ""
+    for node in reversed(nodes):
+        if node.hidden or node.tag in _FORM_CONTROLS:
+            texts[id(node)] = ""
+            continue
+        children = node.children
+        if not children:
+            texts[id(node)] = ""
+            continue
+        if len(children) == 1:
+            child = children[0]
+            if isinstance(child, _Element):
+                texts[id(node)] = texts.get(id(child), "")
             else:
-                parts = [text_of(child) if isinstance(child, _Element) else child for child in node.children]
-                text = _clean_text(" ".join(part for part in parts if part and part.strip()))
+                text = _clean_text(child)
                 texts[id(node)] = text if len(text) <= _TEXT_CAP else _OVER_CAP
-        return texts[id(node)]
+            continue
+        parts: list[str] = []
+        raw_len = 0
+        overflow = False
+        for child in children:
+            part = texts.get(id(child), "") if isinstance(child, _Element) else child
+            if part is _OVER_CAP:
+                overflow = True
+                break
+            if part and not part.isspace():
+                parts.append(part)
+                raw_len += len(part) + 1
+                if raw_len > _TEXT_CAP * 4:
+                    cleaned = _clean_text(" ".join(parts))
+                    if len(cleaned) > _TEXT_CAP:
+                        overflow = True
+                        break
+                    parts = [cleaned]
+                    raw_len = len(cleaned)
+        if overflow:
+            texts[id(node)] = _OVER_CAP
+        elif not parts:
+            texts[id(node)] = ""
+        else:
+            text = _clean_text(" ".join(parts))
+            texts[id(node)] = text if len(text) <= _TEXT_CAP else _OVER_CAP
+
+    def title_line(node: _Element) -> str | None:
+        text = texts.get(id(node), "")
+        if not text or len(text) > 400 or not _TITLE_MARKER.search(text):
+            return None
+        lines = _lines(node)
+        for index, line in enumerate(lines):
+            if not _TITLE_MARKER.search(line):
+                continue
+            if index and not _TITLE_MARKER.sub("", line).strip(" ()|/-"):
+                line = f"{lines[index - 1]} {line}"
+            if _marked_title(line):
+                return line
+        return None
+
+    titled = {id(node): line for node in nodes
+              if not node.hidden and node.tag in _TITLE_TAGS and (line := title_line(node))}
+    if not titled:
+        return []
 
     page = _destination_key(page_url)
     unlocated = lambda job: ("#role-" in (job.get("url") or "") or _destination_key(job.get("url") or page_url) == page or
@@ -987,55 +1069,59 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
     replaced: set[int] = set()
     candidates: list[tuple] = []
     jobs: list[dict] = []
-    text_of(root)
 
-    def title_line(node: _Element) -> str | None:
-        text = texts.get(id(node), "")
-        if not text or len(text) > 400 or not _TITLE_MARKER.search(text):
-            return None
-        lines = _lines(node)
-        for index, line in enumerate(lines):
-            if not _TITLE_MARKER.search(line):
-                continue
-            if index and not re.sub(_TITLE_MARKER, "", line).strip(" ()|/-"):
-                line = f"{lines[index - 1]} {line}"
-            if _marked_title(line):
-                return line
-        return None
-
-    titled = {id(node): line for node in root.walk()
-              if not node.hidden and node.tag in _TITLE_TAGS and (line := title_line(node))}
-    nodes_by_id = {id(node): node for node in root.walk()}
-    leaves = {id(node) for node in root.walk()
-              if id(node) in titled and not any(id(child) in titled for child in node.walk() if child is not node)}
+    nodes_by_id = {id(node): node for node in nodes}
+    has_titled_descendant: set[int] = set()
+    for node_id in titled:
+        parent = nodes_by_id[node_id].parent
+        while parent is not None:
+            pid = id(parent)
+            if pid in has_titled_descendant:
+                break
+            has_titled_descendant.add(pid)
+            parent = parent.parent
+    leaves = {node_id for node_id in titled if node_id not in has_titled_descendant}
 
     def heading_like(node: _Element) -> bool:
+        if node.tag in _HEADING_TAGS:
+            return True
         marker = " ".join((node.attrs.get("class", ""), node.attrs.get("itemprop", ""))).casefold()
-        return bool(re.fullmatch(r"h[1-6]", node.tag) or "title" in marker or "titel" in marker)
+        return "title" in marker or "titel" in marker
 
     headings = {leaf for leaf in leaves if heading_like(nodes_by_id[leaf])}
-    marked_h1 = next((node for node in root.walk() if node.tag == "h1" and id(node) in titled), None)
+    marked_h1 = next((node for node in nodes if node.tag == "h1" and id(node) in titled), None)
     if marked_h1 is not None:
         main_heading = next((node for node in marked_h1.walk() if id(node) in leaves), marked_h1)
     else:
-        main_heading = next((node for node in root.walk() if id(node) in headings and re.fullmatch(r"h[1-6]", node.tag)),
+        main_heading = next((node for node in nodes if id(node) in headings and node.tag in _HEADING_TAGS),
                             None)
     tag = object()
 
     def in_link(node: _Element) -> bool:
-        return node.tag == "a" or any(parent.tag == "a" for parent in list(_ancestors(node))[:4])
+        if node.tag == "a":
+            return True
+        parent = node.parent
+        for _ in range(4):
+            if parent is None:
+                return False
+            if parent.tag == "a":
+                return True
+            parent = parent.parent
+        return False
 
     def tag_like(index: int) -> bool:
         node = nodes_by_id[index]
         if index in headings or in_link(node):
             return False
         marker = " ".join(element.attrs.get("class", "") for element in (node, node.parent) if element is not None)
-        return bool(re.search(r"(?:^|[\s_-])(?:tags?|badges?|chips?|pills?|labels?|categor(?:y|ies)|kategorien?)"
-                              r"(?:$|[\s_-])", marker, re.I))
+        return bool(_TAG_LIKE_RE.search(marker))
 
     def own_card(node: _Element, title: str):
         card = None
-        for parent in list(_ancestors(node))[:8]:
+        parent = node.parent
+        for _ in range(8):
+            if parent is None:
+                break
             text = texts.get(id(parent), "")
             if len(text) > 2200:
                 break
@@ -1048,18 +1134,19 @@ def _marked_title_jobs(root: _Element, page_url: str, existing: list[dict], *, d
                 break
             if len(text) > len(title) + 2:
                 card = parent
+            parent = parent.parent
         return card
 
-    for node in root.walk():
+    for node in nodes:
         if id(node) not in leaves:
             continue
         title = titled[id(node)]
         if any(parent.tag in {"title", "option", "select", "label", "form", "script", "textarea"}
                for parent in _ancestors(node)):
             continue
-        title = re.sub(r"\s+(?:mehr erfahren|details|zur stelle|jetzt bewerben|weiterlesen|→|»)$", "", title, flags=re.I)
-        title = re.sub(r"^(?:wanted|neu|new|top|stellenangebot|stellenanzeige|job)\s*[:!]\s*", "", title, flags=re.I)
-        title = re.split(r"\s+[–—-]\s+(?=(?:du|sie|wir|dein|deine|ihr|ihre)\b)", title, maxsplit=1, flags=re.I)[0]
+        title = _MARKED_TITLE_SUFFIX_RE.sub("", title)
+        title = _MARKED_TITLE_PREFIX_RE.sub("", title)
+        title = _MARKED_TITLE_SPLIT_RE.split(title, maxsplit=1)[0]
         title = title.strip(" ·|–—-:.")
         if not _marked_title(title):
             continue
@@ -1315,7 +1402,7 @@ def _microdata_jobs(nodes, page_url):
         return {key: values[0] if len(values) == 1 else values for key, values in result.items()}
 
     scopes = [node for node in nodes if 'itemscope' in node.attrs and any(
-        re.fullmatch(r'https?://schema\.org/JobPosting/?', item)
+        _SCHEMA_JOBPOSTING_RE.fullmatch(item)
         for item in node.attrs.get('itemtype', '').split())]
     jobs = []
     for scope in scopes:
@@ -1371,12 +1458,13 @@ _MORE_POSTINGS = re.compile(
 
 
 def _next_page_link(node: _Element) -> bool:
-    if "next" in node.attrs.get("rel", "").casefold().split():
+    rel = node.attrs.get("rel")
+    if rel and "next" in rel.casefold().split():
         return True
     if node.tag != "a":
         return False
     text = node.text(limit=200)
-    if re.search(r"^(?:next|weiter|nächste|ältere)", text, re.I):
+    if _NEXT_PAGE_PREFIX_RE.search(text):
         return True
     labels = (_clean_text(text), node.attrs.get("aria-label", "").strip(), node.attrs.get("title", "").strip())
     return any(_PAGE_WORDING.search(label) for label in labels) or bool(_MORE_POSTINGS.match(labels[0]))
@@ -1476,13 +1564,14 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
 
     try:
         anchors = [node for node in nodes if node.tag == "a" and node.attrs.get("href")]
+        page_hostname = urlsplit(page_url).hostname
         for anchor in anchors:
             target = _absolute_http(anchor.attrs["href"], page_url)
-            if not target or urlsplit(target).hostname != urlsplit(page_url).hostname:
+            if not target or urlsplit(target).hostname != page_hostname:
                 continue
             path = urlsplit(target).path
             softgarden_id = _softgarden_job_id(target)
-            softgarden_only_route = bool(re.match(r'^/job/[^/]+/[^/]+/?$', path, re.I))
+            softgarden_only_route = bool(_SOFTGARDEN_ONLY_ROUTE_RE.match(path))
             if softgarden_only_route and not softgarden_id:
                 continue
             if not _JOB_LINK.search(path) and not softgarden_id:
@@ -1629,7 +1718,7 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
         detail_page = any((job.get("raw_metadata") or {}).get("extraction_method") in _DETAIL_METHODS | _STRUCTURED_METHODS and
                           (job.get("url") or "").rstrip("/") == page_url.rstrip("/") for job in jobs)
         jobs.extend(_marked_title_jobs(parser.root, page_url, jobs, detail_page=detail_page or vacancy_page,
-                                       vacancy_page=vacancy_page))
+                                       vacancy_page=vacancy_page, nodes=nodes))
     except Exception as error:
         failures.append("marked_titles: " + type(error).__name__)
 
@@ -1646,8 +1735,8 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
                 job["location"] = "; ".join(item["label"] for item in page_locations)
                 job.setdefault("raw_metadata", {})["location_evidence"] = "career_page_context"
     has_next = any(_next_page_link(node) for node in nodes)
-    softgarden_partial = bool(re.fullmatch(r'[a-z0-9-]+\.softgarden\.(io|de)', urlsplit(page_url).hostname or '', re.I))
+    softgarden_partial = bool(_SOFTGARDEN_HOST_RE.fullmatch(urlsplit(page_url).hostname or ''))
     return {"jobs": jobs, "role_candidates": role_candidates, "strategy_errors": failures,
             "complete": not failures and not has_next and not parser.truncated and not vacancy_page and not phenom_partial and not softgarden_partial and not microdata_partial and not bool(_DETAIL_ROUTE.search(urlsplit(page_url).path)),
             "jobposting_count": jobposting_count,
-            "page_title": title, "has_open_vacancy_signal": bool(re.search(r"open position|offene stellen|aktuelle jobs|current opportunities|job posting", lower_text))}
+            "page_title": title, "has_open_vacancy_signal": bool(_OPEN_VACANCY_SIGNAL_RE.search(lower_text))}

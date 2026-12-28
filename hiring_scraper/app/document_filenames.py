@@ -7,6 +7,8 @@ from urllib.parse import quote
 
 from hiring_scraper.documents.editorial import LEGAL_SUFFIX
 
+DOCUMENT_KEEP_VERSIONS_MAX = 20
+
 _LABELS = {
     ('cv', 'de'): 'Lebenslauf',
     ('cv', 'en'): 'CV',

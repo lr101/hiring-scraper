@@ -63,7 +63,9 @@ def _normalized_locations(locations: list[dict]) -> list[list[Any]]:
         ]
         for loc in locations
     ]
-    return sorted(rows, key=lambda row: json.dumps(row, ensure_ascii=False, separators=(",", ":"), default=str))
+    if len(rows) > 1:
+        rows.sort(key=lambda row: json.dumps(row, ensure_ascii=False, separators=(",", ":"), default=str))
+    return rows
 
 
 def job_source_content_hash(

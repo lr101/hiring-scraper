@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 
-from fastapi import HTTPException
+from hiring_scraper.app.http_errors import http_exception, http_exception_types
 
 from .codex_usage import evaluate, UsageUnavailable
 
@@ -93,7 +93,7 @@ def _resolve_provider(provider=None):
         return selected_provider()
     normalized = str(provider).strip().lower()
     if normalized not in _PROVIDER_META:
-        raise HTTPException(422, 'Choose a supported AI provider: codex, claude, or antigravity.')
+        raise http_exception(422, 'Choose a supported AI provider: codex, claude, or antigravity.')
     return normalized
 
 
@@ -107,7 +107,7 @@ def _provider_root(provider='codex'):
 
 def _prepare(root):
     if root.is_symlink() or (root / 'home').is_symlink():
-        raise HTTPException(503, 'Use a private directory for the Radius AI connection.')
+        raise http_exception(503, 'Use a private directory for the Radius AI connection.')
     root.mkdir(mode=0o700, parents=True, exist_ok=True); root.chmod(0o700)
     home = root / 'home'
     home.mkdir(mode=0o700, exist_ok=True); home.chmod(0o700)
@@ -118,7 +118,7 @@ def _binary(provider='codex'):
     meta = _PROVIDER_META[_resolve_provider(provider)]
     binary = shutil.which(os.environ.get(meta['binary_env'], meta['default_binary']))
     if not binary:
-        raise HTTPException(
+        raise http_exception(
             503,
             f'The {meta["label"]} runtime is unavailable. Use the Radius release image or install its pinned runtime.',
         )
@@ -175,7 +175,7 @@ def _lock(root, *, shared=False, provider='codex'):
         try:
             fcntl.flock(descriptor, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise HTTPException(409, f'The {label} connection is busy signing in or preparing documents. Try again shortly.') from None
+            raise http_exception(409, f'The {label} connection is busy signing in or preparing documents. Try again shortly.') from None
         yield descriptor
     finally:
         os.close(descriptor)
@@ -211,7 +211,7 @@ def _generation_lease(root, *, provider='codex'):
                 return
             finally:
                 os.close(descriptor)
-        raise HTTPException(409, f'All {label} inference slots are busy. Try again shortly.')
+        raise http_exception(409, f'All {label} inference slots are busy. Try again shortly.')
 
 
 def _write(root, data):
@@ -395,7 +395,7 @@ def selected_model(provider=None):
 def set_model(model, provider=None):
     resolved = _resolve_provider(provider)
     if model is not None and (not isinstance(model, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', model)):
-        raise HTTPException(422, 'Enter a valid model ID.')
+        raise http_exception(422, 'Enter a valid model ID.')
     root = _provider_root(resolved)
     _prepare(root)
     descriptor, name = tempfile.mkstemp(prefix='model-', dir=root)
@@ -463,7 +463,7 @@ def _provider_status(provider):
             try:
                 with _lock(root, provider=resolved):
                     pass
-            except HTTPException as error:
+            except http_exception_types() as error:
                 if error.status_code != 409:
                     raise
                 data['login_state'] = 'starting'
@@ -520,7 +520,7 @@ def start_login(provider=None):
     except Exception:
         _write(root, {'state': 'error'})
         lease.__exit__(None, None, None)
-        raise HTTPException(503, f'Could not start {meta["label"]} sign-in. Check the runtime.') from None
+        raise http_exception(503, f'Could not start {meta["label"]} sign-in. Check the runtime.') from None
 
     login_key = (str(root), resolved)
     if meta['login_flow'] == 'code_paste':
@@ -578,24 +578,24 @@ def submit_login_code(code, provider=None):
     resolved = _resolve_provider(provider)
     meta = _PROVIDER_META[resolved]
     if meta['login_flow'] != 'code_paste':
-        raise HTTPException(422, f'{meta["label"]} uses device code approval in your browser, not pasted codes.')
+        raise http_exception(422, f'{meta["label"]} uses device code approval in your browser, not pasted codes.')
     if not isinstance(code, str):
-        raise HTTPException(422, 'Paste the authorization code from your browser.')
+        raise http_exception(422, 'Paste the authorization code from your browser.')
     cleaned = code.strip()
     if not cleaned or len(cleaned) > 2048 or any(ch in cleaned for ch in ('\r', '\n', '\x00')):
-        raise HTTPException(422, 'Paste a valid single-line authorization code or callback URL.')
+        raise http_exception(422, 'Paste a valid single-line authorization code or callback URL.')
     root = _provider_root(resolved)
     login_key = (str(root), resolved)
     with _ACTIVE_LOGINS_LOCK:
         process = _ACTIVE_LOGINS.get(login_key)
     if process is None or process.poll() is not None or process.stdin is None:
-        raise HTTPException(409, f'No active {meta["label"]} sign-in is waiting for a code. Start sign-in again.')
+        raise http_exception(409, f'No active {meta["label"]} sign-in is waiting for a code. Start sign-in again.')
     try:
         process.stdin.write(cleaned + '\n')
         process.stdin.flush()
         process.stdin.close()
     except OSError:
-        raise HTTPException(409, f'The {meta["label"]} sign-in session ended. Start sign-in again.') from None
+        raise http_exception(409, f'The {meta["label"]} sign-in session ended. Start sign-in again.') from None
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline and process.poll() is None:
         time.sleep(0.05)
@@ -625,7 +625,7 @@ def logout(provider=None):
             if result.returncode:
                 raise OSError()
         except (OSError, subprocess.TimeoutExpired):
-            raise HTTPException(503, f'Could not disconnect {meta["label"]}. Try again from this Radius instance.') from None
+            raise http_exception(503, f'Could not disconnect {meta["label"]}. Try again from this Radius instance.') from None
         _invalidate_connected_cache(root)
         _write(root, {'state': 'disconnected'})
     return status(resolved)
@@ -683,7 +683,7 @@ def subscription_usage(provider=None, *, limit_percent=100):
         try:
             with _lock(root, shared=True, provider='codex'):
                 return _subscription_usage(root, limit_percent=limit_percent)
-        except HTTPException:
+        except http_exception_types():
             return evaluate(None, limit_percent=limit_percent)
     try:
         with _lock(root, shared=True, provider=resolved):
@@ -701,10 +701,10 @@ def subscription_usage(provider=None, *, limit_percent=100):
                     parsed = _parse_antigravity_usage(json.loads(result.stdout), limit_percent=limit_percent)
                     if parsed is not None:
                         return parsed
-            except (OSError, ValueError, HTTPException, subprocess.TimeoutExpired):
+            except (OSError, ValueError, *http_exception_types(), subprocess.TimeoutExpired):
                 pass
             return _unmetered_usage('antigravity', connected=True, limit_percent=limit_percent)
-    except HTTPException:
+    except http_exception_types():
         return evaluate(None, limit_percent=limit_percent)
 
 
@@ -763,7 +763,7 @@ def _subscription_usage(root, *, limit_percent=100):
                     account['account'].get('type') != 'chatgpt'):
                 return {**unavailable, 'reason': 'disconnected'}
             return evaluate(request(3, 'account/rateLimits/read'), limit_percent=limit_percent)
-    except (OSError, ValueError, RecursionError, HTTPException):
+    except (OSError, ValueError, RecursionError, *http_exception_types()):
         return unavailable
     finally:
         if process is not None:
@@ -851,14 +851,14 @@ def _wait_process_with_stdin(process, payload, *, timeout, cancelled, label, aut
     while True:
         if cancelled and cancelled():
             _stop(process)
-            raise HTTPException(409, 'Preparation cancelled.')
+            raise http_exception(409, 'Preparation cancelled.')
         if auth_prompt_check and auth_prompt_check():
             _stop(process)
-            raise HTTPException(502, f'{label} authentication failed or expired. Sign in again in Radius settings.')
+            raise http_exception(502, f'{label} authentication failed or expired. Sign in again in Radius settings.')
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             _stop(process)
-            raise HTTPException(504, f'{label} preparation timed out. Your current documents are unchanged.')
+            raise http_exception(504, f'{label} preparation timed out. Your current documents are unchanged.')
         step_timeout = min(remaining, 0.5) if (cancelled or auth_prompt_check) else remaining
         try:
             process.communicate(payload if first else None, timeout=step_timeout)
@@ -882,7 +882,7 @@ def _raise_generation_failure(diagnostic, returncode, prompt, root, *, label):
     provider_error = _provider_error_detail(diagnostic, prompt)
     if provider_error:
         detail += ' Provider error: ' + provider_error
-    raise HTTPException(502, detail)
+    raise http_exception(502, detail)
 
 
 def generate(prompt, schema, *, timeout=GENERATION_SECONDS, cancelled=None, model=None,
@@ -894,12 +894,12 @@ def generate(prompt, schema, *, timeout=GENERATION_SECONDS, cancelled=None, mode
     binary = _binary(resolved)
     with _generation_lease(root, provider=resolved) as descriptors:
         if not _connected(root, provider=resolved):
-            raise HTTPException(401, f'Continue with {label} to use your subscription before preparing documents.')
+            raise http_exception(401, f'Continue with {label} to use your subscription before preparing documents.')
         if usage_limit_percent is not None and resolved == 'codex':
             usage = _subscription_usage(root)
             if (not usage['available'] or not usage['allowed'] or
                     usage['used_percent'] is None or usage['used_percent'] >= usage_limit_percent):
-                raise HTTPException(429, f'{label} scoring paused: ' + usage['reason'] + '.')
+                raise http_exception(429, f'{label} scoring paused: ' + usage['reason'] + '.')
         if model is None:
             model = selected_model(resolved)
         if resolved == 'codex':
@@ -943,12 +943,12 @@ def _generate_codex(root, prompt, schema, descriptors, *, timeout, cancelled, mo
                 _raise_generation_failure(diagnostic, process.returncode, prompt, root, label='ChatGPT')
             if not output_path.exists():
                 LOG.warning('ChatGPT preparation failed: runtime produced no output file')
-                raise HTTPException(502, 'ChatGPT runtime produced no output file. Try again.')
+                raise http_exception(502, 'ChatGPT runtime produced no output file. Try again.')
             if output_path.stat().st_size > 1024 * 1024:
                 raise ValueError()
             return _parse_json_object(output_path.read_text())
         except (OSError, ValueError):
-            raise HTTPException(502, 'ChatGPT returned an incomplete application. Your current documents are unchanged.') from None
+            raise http_exception(502, 'ChatGPT returned an incomplete application. Your current documents are unchanged.') from None
 
 
 def _generate_claude(root, binary, prompt, schema, descriptors, *, timeout, cancelled, model, reasoning_effort):
@@ -980,7 +980,7 @@ def _generate_claude(root, binary, prompt, schema, descriptors, *, timeout, canc
                 raise ValueError()
             raw = stdout_file.read_text(encoding='utf-8', errors='replace').strip()
             if not raw:
-                raise HTTPException(502, 'Claude runtime produced no output. Try again.')
+                raise http_exception(502, 'Claude runtime produced no output. Try again.')
             envelope = json.loads(raw)
             if not isinstance(envelope, dict):
                 raise ValueError()
@@ -992,10 +992,10 @@ def _generate_claude(root, binary, prompt, schema, descriptors, *, timeout, canc
             if 'result' in envelope:
                 return _parse_json_object(envelope['result'])
             return envelope
-        except HTTPException:
+        except http_exception_types():
             raise
         except (OSError, ValueError):
-            raise HTTPException(502, 'Claude returned an incomplete application. Your current documents are unchanged.') from None
+            raise http_exception(502, 'Claude returned an incomplete application. Your current documents are unchanged.') from None
 
 
 def _generate_antigravity(root, binary, prompt, schema, descriptors, *, timeout, cancelled, model, reasoning_effort):
@@ -1036,7 +1036,7 @@ def _generate_antigravity(root, binary, prompt, schema, descriptors, *, timeout,
             try:
                 _wait_process_with_stdin(process, payload, timeout=timeout, cancelled=cancelled,
                                          label='Google Antigravity', auth_prompt_check=auth_prompted)
-            except HTTPException as exc:
+            except http_exception_types() as exc:
                 if exc.status_code == 502 and 'authentication failed or expired' in str(exc.detail).lower():
                     _invalidate_connected_cache(root)
                 raise
@@ -1060,7 +1060,7 @@ def _generate_antigravity(root, binary, prompt, schema, descriptors, *, timeout,
                 elif isinstance(event, dict) and 'status' in event and ('structured_output' in event or 'response' in event):
                     result_payload = event
             if result_payload is None:
-                raise HTTPException(502, 'Google Antigravity runtime produced no result. Try again.')
+                raise http_exception(502, 'Google Antigravity runtime produced no result. Try again.')
             if result_payload.get('status') not in (None, 'SUCCESS'):
                 err_msg = str(result_payload.get('error') or '')
                 diag = _tail_text(diagnostic_file) + '\n' + json.dumps({'error': err_msg})
@@ -1070,10 +1070,10 @@ def _generate_antigravity(root, binary, prompt, schema, descriptors, *, timeout,
             if 'response' in result_payload:
                 return _parse_json_object(result_payload['response'])
             raise ValueError()
-        except HTTPException:
+        except http_exception_types():
             raise
         except (OSError, ValueError):
-            raise HTTPException(502, 'Google Antigravity returned an incomplete application. Your current documents are unchanged.') from None
+            raise http_exception(502, 'Google Antigravity returned an incomplete application. Your current documents are unchanged.') from None
 
 
 TOOL_AGENT_MAX_EVENT_BYTES = 1024 * 1024
@@ -1088,7 +1088,7 @@ def run_tool_agent(prompt, *, mcp_command, on_event, timeout=900, cancelled=None
     binary = _binary(resolved)
     with _generation_lease(root, provider=resolved) as descriptors:
         if not _connected(root, provider=resolved):
-            raise HTTPException(401, f'Continue with {label} in Radius settings first.')
+            raise http_exception(401, f'Continue with {label} in Radius settings first.')
         model = model or selected_model(resolved)
         if resolved == 'codex':
             return _run_tool_agent_codex(root, prompt, descriptors, mcp_command=mcp_command, on_event=on_event,
@@ -1112,10 +1112,10 @@ def _stream_ndjson_agent(process, diagnostic_file, *, timeout, cancelled, label,
         while True:
             if cancelled and cancelled():
                 _stop(process)
-                raise HTTPException(409, 'Stopped.')
+                raise http_exception(409, 'Stopped.')
             if time.monotonic() > deadline:
                 _stop(process)
-                raise HTTPException(504, f'{label} ran out of time.')
+                raise http_exception(504, f'{label} ran out of time.')
             if not selector.select(0.5):
                 if process.poll() is not None:
                     break
@@ -1141,12 +1141,12 @@ def _stream_ndjson_agent(process, diagnostic_file, *, timeout, cancelled, label,
     process.stdout.close()
     process.wait(timeout=10)
     if process.returncode < 0:
-        raise HTTPException(409, 'Stopped.')
+        raise http_exception(409, 'Stopped.')
     if process.returncode or failed_turn:
         stderr = diagnostic_file.read_bytes()[-65536:].decode('utf-8', errors='replace')
         detail = _generation_failure(stderr + '\n' + failed_turn, process.returncode, label=label)
         LOG.warning('Apply agent failed: %s', detail)
-        raise HTTPException(502, detail)
+        raise http_exception(502, detail)
 
 
 def _run_tool_agent_codex(root, prompt, descriptors, *, mcp_command, on_event, timeout, cancelled, started,

@@ -265,3 +265,111 @@ class PublicCrawlTests(unittest.TestCase):
                         self.assertEqual(b.result(timeout=1)[0]['state'],'origin_backoff')
                     finally:
                         release_network.set();release_queue.set()
+
+
+class HttpEfficiencyTests(unittest.TestCase):
+    def test_gzip_and_deflate_responses_are_decompressed_and_zip_bombs_are_bounded(self):
+        import gzip
+        import io
+        import zlib
+        from hiring_scraper.http import _read_bounded_body
+
+        class FakeResponse:
+            def __init__(self, payload: bytes):
+                self._buf = io.BytesIO(payload)
+            def read(self, n=-1):
+                return self._buf.read(n)
+
+        plain = b'<html><body>' + b'Software Engineer (m/w/d) Karlsruhe ' * 500 + b'</body></html>'
+        gz = gzip.compress(plain)
+        self.assertLess(len(gz) * 10, len(plain))
+        body, ok = _read_bounded_body(FakeResponse(gz), 'gzip', 100_000)
+        self.assertTrue(ok)
+        self.assertEqual(body, plain)
+
+        deflated = zlib.compress(plain)
+        body, ok = _read_bounded_body(FakeResponse(deflated), 'deflate', 100_000)
+        self.assertTrue(ok)
+        self.assertEqual(body, plain)
+
+        raw_deflated = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        raw_payload = raw_deflated.compress(plain) + raw_deflated.flush()
+        body, ok = _read_bounded_body(FakeResponse(raw_payload), 'deflate', 100_000)
+        self.assertTrue(ok)
+        self.assertEqual(body, plain)
+
+        bomb = gzip.compress(b'A' * 500_000)
+        self.assertLess(len(bomb), 5_000)
+        body, ok = _read_bounded_body(FakeResponse(bomb), 'gzip', 4096)
+        self.assertFalse(ok)
+        self.assertEqual(len(body), 4097)
+
+    def test_https_connections_share_ssl_context_and_client_caches_dns_per_instance(self):
+        from hiring_scraper.http import _PinnedHTTPSConnection, _shared_ssl_context
+
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, ('8.8.8.8', 443), '8.8.8.8')]
+        first_conn = _PinnedHTTPSConnection('jobs.example', 443, addresses, 5)
+        second_conn = _PinnedHTTPSConnection('jobs.example', 443, addresses, 5)
+        self.assertIs(first_conn._context, _shared_ssl_context())
+        self.assertIs(first_conn._context, second_conn._context)
+
+        with tempfile.TemporaryDirectory() as folder:
+            client = Client(folder, delay=0, persist_captures=False)
+            with patch('hiring_scraper.http.socket.getaddrinfo',
+                       return_value=[(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+                                      '', ('1.1.1.1', 443))]) as resolve, \
+                    patch.object(client, '_open_pinned_response',
+                                 return_value=(200, {'content-type': 'text/html'}, b'ok')):
+                client.get('https://jobs.example/one')
+                client.get('https://jobs.example/two')
+            resolve.assert_called_once()
+
+    def test_keepalive_connection_is_reused_and_stale_socket_retries_once(self):
+        import http.client
+
+        class FakeResponse:
+            def __init__(self, payload: bytes, *, will_close: bool = False):
+                self._payload = payload
+                self.status = 200
+                self.will_close = will_close
+            def getheaders(self):
+                return [('Content-Type', 'text/html')]
+            def read(self, n=-1):
+                return self._payload[:n] if n >= 0 else self._payload
+
+        created = []
+
+        class FakeConn:
+            def __init__(self, host, port, addresses, timeout):
+                self.sock = object()
+                self.requests = 0
+                self.closed = False
+                self.fail_next = False
+                created.append(self)
+            def request(self, method, path, headers=None):
+                self.requests += 1
+                if self.fail_next:
+                    self.fail_next = False
+                    raise http.client.RemoteDisconnected('stale keep-alive')
+            def getresponse(self):
+                return FakeResponse(b'ok')
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, ('8.8.8.8', 443), '8.8.8.8')]
+        with tempfile.TemporaryDirectory() as folder:
+            client = Client(folder, delay=0, persist_captures=False)
+            with patch('hiring_scraper.http._PinnedHTTPSConnection', FakeConn):
+                status1, _, body1 = client._open_pinned_response('https://jobs.example/a', addresses)
+                status2, _, body2 = client._open_pinned_response('https://jobs.example/b', addresses)
+                self.assertEqual((status1, body1, status2, body2), (200, b'ok', 200, b'ok'))
+                self.assertEqual(len(created), 1)
+                self.assertEqual(created[0].requests, 2)
+                created[0].fail_next = True
+                status3, _, body3 = client._open_pinned_response('https://jobs.example/c', addresses)
+                self.assertEqual((status3, body3), (200, b'ok'))
+                self.assertEqual(len(created), 2)
+                self.assertTrue(created[0].closed)
+            client.close()
+            self.assertTrue(created[1].closed)

@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from hiring_scraper.app import application_preparation_queue as queue, source_changes
 from hiring_scraper.app.database import SessionLocal, dialect_insert, get_session, retry_transient
-from hiring_scraper.app.document_filenames import content_disposition, job_document_filename
+from hiring_scraper.app.document_filenames import DOCUMENT_KEEP_VERSIONS_MAX, content_disposition, job_document_filename
 from hiring_scraper.app.models import (
     ApplicationDocument, ApplicationDocumentRender, ApplicationMotivation, Job, ProfileCV,
     ProfileIndexChanged, ProfilePhoto, UserProfile, hold_profiles, utcnow,
@@ -50,7 +50,7 @@ class NoStoreRoute(APIRoute):
 
 router = APIRouter(prefix='/api/v1/profiles', tags=['application-documents-v2'], route_class=NoStoreRoute)
 KINDS = ('cv', 'letter')
-KEEP_VERSIONS = 20
+KEEP_VERSIONS = DOCUMENT_KEEP_VERSIONS_MAX
 MODELS = {'cv': CvDocument, 'letter': LetterDocument}
 Kind = Literal['cv', 'letter']
 Language = Literal['en', 'de']

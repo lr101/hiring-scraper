@@ -11,8 +11,6 @@ import re
 import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from publicsuffixlist import PublicSuffixList
-
 from hiring_scraper import http
 
 SHEET_MAX_BYTES = 2_000_000
@@ -167,11 +165,12 @@ def canonicalize_host(host: str | None) -> str:
 
 
 @lru_cache(maxsize=1)
-def _public_suffix_list() -> PublicSuffixList:
+def _public_suffix_list():
+    from publicsuffixlist import PublicSuffixList
     return PublicSuffixList(only_icann=False)
 
 
-def public_suffix_list() -> PublicSuffixList:
+def public_suffix_list():
     return _public_suffix_list()
 
 

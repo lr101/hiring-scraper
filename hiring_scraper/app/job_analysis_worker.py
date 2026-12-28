@@ -97,7 +97,11 @@ _PROFILE_CACHE: dict[int, tuple[tuple, dict]] = {}
 
 
 def _profiles(session) -> list[UserProfile]:
-    return session.scalars(select(UserProfile).options(lazyload(UserProfile.cv)).order_by(UserProfile.id)).all()
+    return session.scalars(
+        select(UserProfile)
+        .options(lazyload(UserProfile.cv), lazyload(UserProfile.attachments))
+        .order_by(UserProfile.id)
+    ).all()
 
 
 def _profile_inputs(profile) -> dict:

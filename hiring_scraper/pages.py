@@ -75,6 +75,13 @@ def clean_url(base, href):
     return urlunsplit((p.scheme, p.netloc.lower(), p.path or '/', query, ''))
 
 
+_ONCLICK_LOCATION = re.compile(r"(?:window\.)?location(?:\.href)?\s*=\s*['\"]([^'\"]+)['\"]")
+_CSP_PERSONIO = re.compile(r"[A-Za-z0-9_-]+\.jobs\.personio\.(?:de|com)")
+_ASSET_EXT = re.compile(r"\.(?:pdf|jpg|png|zip|svg)(?:\?|$)", re.I)
+_GH_JID_QUERY = re.compile(r"(?:^|[?&])gh_jid=\d+(?:&|$)", re.I)
+_DATA_LINK_ATTRS = ("data-href", "data-url", "data-link", "data-redirect-url")
+
+
 class Document(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -93,54 +100,75 @@ class Document(HTMLParser):
         self.hidden = 0
 
     def handle_starttag(self, tag, attrs):
-        a = dict(attrs)
-        if tag == 'a':
-            self.anchor = [a.get('href',''), a.get('aria-label') or '']
-        label = a.get('aria-label') or a.get('title') or ''
-        for key in ('data-href', 'data-url', 'data-link', 'data-redirect-url'):
-            if a.get(key):
-                self.links.append([a[key], label])
-        if tag == 'form' and a.get('action'):
-            self.links.append([a['action'], label])
-        onclick = a.get('onclick', '')
-        for target in re.findall(r"(?:window\.)?location(?:\.href)?\s*=\s*['\"]([^'\"]+)['\"]", onclick):
-            self.links.append([target, label])
-        if tag in {'iframe','script'} and a.get('src'):
-            self.embeds.append((a['src'], tag))
-        for key, value in attrs:
-            if key.startswith('data-') and value and ('http' in value):
-                self.embeds.append((value, 'data_attribute'))
-        if tag == 'meta' and a.get('http-equiv','').lower() == 'content-security-policy':
-            for tenant_host in re.findall(r'[A-Za-z0-9_-]+\.jobs\.personio\.(?:de|com)', a.get('content','')):
-                self.embeds.append(('https://'+tenant_host, 'csp_hint'))
-        if tag == 'script':
-            self.script = [a.get('type',''), '']
-        if tag in {'script','style','svg'}:
+        if attrs:
+            a = dict(attrs)
+            label = a.get('aria-label') or a.get('title') or ''
+            if tag == 'a':
+                self.anchor = [a.get('href', ''), a.get('aria-label') or '']
+            for key in _DATA_LINK_ATTRS:
+                val = a.get(key)
+                if val:
+                    self.links.append([val, label])
+            if tag == 'form' and a.get('action'):
+                self.links.append([a['action'], label])
+            onclick = a.get('onclick')
+            if onclick and 'location' in onclick:
+                for target in _ONCLICK_LOCATION.findall(onclick):
+                    self.links.append([target, label])
+            if tag in {'iframe', 'script'} and a.get('src'):
+                self.embeds.append((a['src'], tag))
+            for key, value in attrs:
+                if key.startswith('data-') and value and 'http' in value:
+                    self.embeds.append((value, 'data_attribute'))
+            if tag == 'meta' and a.get('http-equiv', '').lower() == 'content-security-policy':
+                content = a.get('content', '')
+                if 'personio' in content:
+                    for tenant_host in _CSP_PERSONIO.findall(content):
+                        self.embeds.append(('https://' + tenant_host, 'csp_hint'))
+            if tag == 'script':
+                self.script = [a.get('type', ''), []]
+        elif tag == 'a':
+            self.anchor = ['', '']
+        elif tag == 'script':
+            self.script = ['', []]
+        if tag in {'script', 'style', 'svg'}:
             self.hidden += 1
-        if tag == 'title': self.in_title = True
-        if tag in {'h1','h2'}: self.in_heading = True
-        if tag == 'h1': self.in_h1 = True
+        elif tag == 'title':
+            self.in_title = True
+        elif tag in {'h1', 'h2'}:
+            self.in_heading = True
+            if tag == 'h1':
+                self.in_h1 = True
 
     def handle_data(self, data):
-        if self.script is not None: self.script[1] += data
+        if self.script is not None:
+            self.script[1].append(data)
         if not self.hidden:
             self.text.append(data)
-            if self.anchor is not None: self.anchor[1] += data
-            if self.in_title: self.title.append(data)
-            if self.in_heading: self.headings.append(data)
-            if self.in_h1: self.h1.append(data)
+            if self.anchor is not None:
+                self.anchor[1] += data
+            if self.in_title:
+                self.title.append(data)
+            if self.in_heading:
+                self.headings.append(data)
+            if self.in_h1:
+                self.h1.append(data)
 
     def handle_endtag(self, tag):
         if tag == 'a' and self.anchor is not None:
             self.links.append(self.anchor)
             self.anchor = None
-        if tag == 'script' and self.script is not None:
-            self.scripts.append(self.script)
+        elif tag == 'script' and self.script is not None:
+            self.scripts.append([self.script[0], ''.join(self.script[1])])
             self.script = None
-        if tag in {'script','style','svg'}: self.hidden = max(0, self.hidden-1)
-        if tag == 'title': self.in_title = False
-        if tag in {'h1','h2'}: self.in_heading = False
-        if tag == 'h1': self.in_h1 = False
+        if tag in {'script', 'style', 'svg'}:
+            self.hidden = max(0, self.hidden - 1)
+        elif tag == 'title':
+            self.in_title = False
+        elif tag in {'h1', 'h2'}:
+            self.in_heading = False
+            if tag == 'h1':
+                self.in_h1 = False
 
 
 def count_postings(value):
@@ -170,22 +198,25 @@ def inspect_page(url, source, preferred_locations=None):
             ats.setdefault(key, {**provider, 'evidence_url':target, 'evidence_kind':kind})
         return provider
 
+    self_url = clean_url(url, url)
+    career_url = bool(CAREER.search(url))
     for href, label in doc.links:
         target = clean_url(url, href)
-        if not target or target == clean_url(url, url): continue
-        host = urlsplit(target).hostname
+        if not target or target == self_url: continue
+        parsed_target = urlsplit(target)
+        host = parsed_target.hostname
         if any(host == d or host.endswith('.'+d) for d in SOCIAL): continue
-        if re.search(r'\.(pdf|jpg|png|zip|svg)(?:\?|$)',target,re.I): continue
+        if _ASSET_EXT.search(target): continue
         provider = remember(target, 'link')
-        target_path = urlsplit(target).path
+        target_path = parsed_target.path
         path_label = target_path+' '+label
         non_job_section = bool(NON_JOB_SECTION_PATH.search(target_path))
         job_detail = bool(not non_job_section and JOB_DETAIL_PATH.search(target_path))
         application_route = bool(APPLICATION_PATH.search(target_path)) or bool(
-            re.search(r'(?:^|[?&])gh_jid=\d+(?:&|$)', urlsplit(target).query, re.I))
+            _GH_JID_QUERY.search(parsed_target.query))
         strong_job_link = bool(STRONG_JOB_LINK.search(path_label))
         job_listing = bool(not non_job_section and JOB_LISTING_PATH.search(target_path) and
-                           (CAREER.search(path_label) or CAREER.search(url) or strong_job_link))
+                           (CAREER.search(path_label) or career_url or strong_job_link))
         score = (100 if provider else 92 if job_detail or application_route else 96 if job_listing else
                  86 if strong_job_link else
                  70 if CAREER.search(path_label) else 20 if ABOUT.search(path_label) else 0)

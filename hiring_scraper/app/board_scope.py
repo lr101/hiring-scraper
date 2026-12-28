@@ -147,6 +147,26 @@ def _cached_location_word_variants(value):
     return frozenset((_location_words(source), _location_words(transliterated)))
 
 
+_GERMAN_STATE_BOUNDS: dict[str, tuple[float, float, float, float]] = {
+    'Baden-Württemberg': (7.5119, 47.5324, 10.4957, 49.7915),
+    'Bayern': (8.9759, 47.2701, 13.8396, 50.5642),
+    'Berlin': (13.0883, 52.3382, 13.7605, 52.6754),
+    'Brandenburg': (11.2657, 51.359, 14.7657, 53.5587),
+    'Bremen': (8.4817, 53.011, 8.9909, 53.6101),
+    'Hamburg': (8.4199, 53.3951, 10.326, 53.9644),
+    'Hessen': (7.7725, 49.3954, 10.236, 51.6575),
+    'Mecklenburg-Vorpommern': (10.5937, 53.1103, 14.4124, 54.685),
+    'Niedersachsen': (6.6393, 51.2952, 11.5981, 53.8923),
+    'Nordrhein-Westfalen': (5.8663, 50.323, 9.4615, 52.5314),
+    'Rheinland-Pfalz': (6.1124, 48.9666, 8.5084, 50.9423),
+    'Saarland': (6.3569, 49.1119, 7.4038, 49.6394),
+    'Sachsen': (11.8715, 50.1715, 15.0418, 51.685),
+    'Sachsen-Anhalt': (10.5612, 50.938, 13.1871, 53.0418),
+    'Schleswig-Holstein': (7.8691, 53.3598, 11.3129, 55.0588),
+    'Thüringen': (9.877, 50.2048, 12.6541, 51.649),
+}
+
+
 @lru_cache(maxsize=1)
 def _german_state_features():
     try:
@@ -156,23 +176,8 @@ def _german_state_features():
         return ()
 
 
-@lru_cache(maxsize=1)
 def german_state_bounds():
-    bounds = {}
-    for feature in _german_state_features():
-        properties = feature.get('properties', {})
-        try:
-            state = next(name for name in GERMAN_STATES if name == properties.get('gen'))
-            west, south, east, north = feature['bbox']
-        except (AttributeError, KeyError, TypeError, ValueError, StopIteration):
-            continue
-        if state in bounds:
-            old_west, old_south, old_east, old_north = bounds[state]
-            bounds[state] = (min(old_west, west), min(old_south, south),
-                             max(old_east, east), max(old_north, north))
-        else:
-            bounds[state] = (west, south, east, north)
-    return bounds
+    return dict(_GERMAN_STATE_BOUNDS)
 
 
 def _location_state(location_country, latitude, longitude):

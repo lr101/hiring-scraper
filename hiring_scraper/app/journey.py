@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import and_, case, func, or_, select, text, true
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, aliased, joinedload, lazyload, selectinload
@@ -13,7 +14,7 @@ from sqlalchemy.orm import Session, aliased, joinedload, lazyload, selectinload
 from hiring_scraper.app import matching_budget, search_snapshots
 from hiring_scraper.app.application_deduplication import index_vacancy_identities
 from hiring_scraper.app.applications import (
-    APPLIED_STATUSES, APPLICATION_STATUSES, ApplicationRequest, ApplicationStatus, application_json,
+    APPLIED_STATUSES, APPLICATION_STATUSES, ApplicationStatus, application_json,
     canonical_application_states, canonical_application_states_for_jobs,
 )
 from hiring_scraper.app.database import dialect_insert, get_session
@@ -28,6 +29,12 @@ from hiring_scraper.app.profiles import require_profile
 
 router = APIRouter()
 LOG = logging.getLogger(__name__)
+
+
+class ApplicationRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    status: ApplicationStatus
+    action: Literal['stage', 'undo'] = 'stage'
 APPLICATION_WEEKLY_GOAL = max(1, int(os.getenv("APPLICATION_WEEKLY_GOAL", "10")))
 JOURNEY_SEARCH_MAX_LENGTH = 200
 JOURNEY_SEARCH_MAX_TERMS = 8
