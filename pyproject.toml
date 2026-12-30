@@ -18,7 +18,7 @@ dependencies = [
   "pypdf>=6.21,<8",
   "pypdfium2==5.15.2",
   "sqlalchemy>=2.0,<3",
-  "tokenizers>=0.21,<1",
+  "tokenizers>=0.21,<2",
   "uvicorn[standard]>=0.40,<1",
 ]
 
