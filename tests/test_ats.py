@@ -70,9 +70,9 @@ class ProviderTests(unittest.TestCase):
             with self.subTest(url=url): self.assertIsNone(identify(url))
 
     def test_detection_only_provider_has_no_invented_feed(self):
-        result=identify('https://acme.wd3.myworkdayjobs.com/en-US/External')
+        result=identify('https://acme.softgarden.io/job/1')
         self.assertIsNotNone(result)
-        self.assertEqual(result['provider'],'workday')
+        self.assertEqual(result['provider'],'softgarden')
         self.assertIsNone(result['feed_url'])
 
     def test_greenhouse_jobs_normalize_id_title_and_location(self):

@@ -19,6 +19,7 @@ from hiring_scraper.app.models import Job, UserProfile
 
 LOG = logging.getLogger(__name__)
 RETRY_SECONDS = 3600
+MAX_ACTIVE_TOP_MATCHES = 2
 
 
 _EXPLICIT_DOC_NOUNS = (
@@ -307,7 +308,7 @@ def _queue_structured(session, profile, job, language, current):
         {'job_id': job_id, 'language': language, 'mode': 'full',
          'model': codex_runtime.selected_model() or '',
          'provider': codex_runtime.selected_provider()},
-        automatic=True, extra={'base_revisions': revisions},
+        automatic=True, extra={'base_revisions': revisions, 'top_match': True},
     )
     return True
 
@@ -327,7 +328,7 @@ def prepare_once():
         if not quota.get('allowed'):
             return False
         with SessionLocal() as session:
-            if application_preparation_queue.has_active(session):
+            if application_preparation_queue.active_top_matches(session) >= MAX_ACTIVE_TOP_MATCHES:
                 return False
 
             def status(profile_id, job_id):

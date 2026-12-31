@@ -30,7 +30,7 @@ from hiring_scraper.app.feed_deduplication import (
     RETIRED_FEED_STATUSES, canonical_feed_key, canonical_feed_key_for_feed,
     find_active_feed_by_canonical_key,
 )
-from hiring_scraper.app.crawl_ranking import refresh_company_rank, next_company_due, next_feed_due
+from hiring_scraper.app.crawl_ranking import refresh_company_rank, next_company_due, next_productive_feed_due
 from hiring_scraper.app.national_discovery import advance_map_cursor
 from hiring_scraper.app.discovery_jobs import (
     advance_location_schedule, canonical_company_ids, canonical_company_map,
@@ -46,7 +46,7 @@ from hiring_scraper.app.job_search import (
 )
 from hiring_scraper.app.employers import EmployerUpsertDeferred
 from hiring_scraper.discovery import discover, trusted_html_jobs, trusted_html_source
-from hiring_scraper.feed_pages import HTML_PROVIDER_FAMILY, page_keys, page_owns_job
+from hiring_scraper.feed_pages import HTML_PROVIDER_FAMILY, PAGINATED_KEY, page_keys, page_owns_job
 from hiring_scraper.http import Client
 from hiring_scraper.crawl_policy import ORIGIN_PACER
 from hiring_scraper.app.worker_lifecycle import Backoff, LeaseHeartbeat, install_stop_handlers
@@ -477,6 +477,7 @@ def _prepare_board_jobs(session, feed: JobFeed, rows: list[dict], complete: bool
 
     omitted = [job for external_id, job in existing.items()
                if complete and external_id not in seen and job.is_active
+               and (job.raw_metadata or {}).get(PAGINATED_KEY) is not True
                and (feed.provider not in HTML_PROVIDER_FAMILY or page_owns_job(job.raw_metadata, scan_keys))]
     return plans, omitted, company_address
 
@@ -926,7 +927,7 @@ def _persist_discovery(company_id: int, run_id: int, result: dict,
         for feed in session.scalars(select(JobFeed).where(JobFeed.company_id == company.id)).all():
             if feed.attempt_count or feed.lease_until is not None:
                 continue
-            due = next_feed_due(company, feed, now)
+            due = next_productive_feed_due(session, company, feed, now)
             old_due = feed.next_scan_at
             if old_due is not None and old_due.tzinfo is None:
                 old_due = old_due.replace(tzinfo=timezone.utc)

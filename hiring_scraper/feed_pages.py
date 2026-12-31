@@ -5,12 +5,20 @@ from ``app.feed_deduplication.canonical_feed_key`` so feed identity (and migrati
 0061) cannot drift when page evidence rules change.
 """
 
+import re
 from collections.abc import Iterable, Set
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 HTML_PROVIDER_FAMILY = frozenset({"html_jobs", "browser_html", "external_html", "schema_org"})
 HTML_PAGE_PROVIDERS = frozenset({"html_jobs", "browser_html", "external_html"})
 
+PAGINATED_KEY = "paginated_listing"
+_PAGE_PARAM = re.compile(r"(?:.*\[)?(?:(?:current|cur)?_?(?:page|seite)(?:_?(?:number|num|nr|no|index))?|paged?|pg|p|"
+                         r"offset|start|from|skip)\]?", re.I)
+_PAGE_PATH = re.compile(r"/(?:page|seite)[/-]?(\d{1,5})/?$", re.I)
+_FILTER_PARAM = re.compile(
+    r"(?:.*\[)?(?:category|kategorie|filter|bereich|q|query|search|suche|s|type|typ|location|standort|ort|city|"
+    r"department|abteilung|sort|order|jobtype|jobprofile|profession)\]?(?:\[\d*\])?", re.I)
 _TRACKING_QUERY_PARAMS = frozenset({"gh_src", "gclid", "fbclid", "msclkid", "trk"})
 
 
@@ -40,6 +48,45 @@ def canonical_page_url(url: str | None) -> str | None:
     if parts.fragment.startswith(("role-", "/", "!/")):
         key += "#" + parts.fragment
     return key
+
+
+def split_page_number(url: str | None) -> tuple[str | None, int | None]:
+    """Return a listing URL's key without its page number, and that number if it has one."""
+    key = canonical_page_url(url)
+    if key is None:
+        return None, None
+    parts = urlsplit(key)
+    number, path = None, parts.path
+    if match := _PAGE_PATH.search(path):
+        number, path = int(match[1]), path[:match.start()] or "/"
+    query = []
+    for name, value in parse_qsl(parts.query, keep_blank_values=True):
+        if name.casefold() == "chash":
+            continue
+        if _PAGE_PARAM.fullmatch(name) and re.fullmatch(r"\d{1,6}", value):
+            number = int(value)
+        else:
+            query.append((name, value))
+    return urlunsplit((parts.scheme, parts.netloc, path, urlencode(query), "")), number
+
+
+def is_continuation(url: str | None, listing_url: str | None) -> bool:
+    """Whether ``url`` is another numbered page of the listing at ``listing_url``."""
+    base, number = split_page_number(url)
+    listing_base, listing_number = split_page_number(listing_url)
+    return base is not None and base == listing_base and number is not None and number != listing_number
+
+
+def is_filtered_view(url: str | None, listing_url: str | None) -> bool:
+    """Whether ``url`` is the listing at ``listing_url`` with only search filters added."""
+    key, listing_key = canonical_page_url(url), canonical_page_url(listing_url)
+    if key is None or listing_key is None:
+        return False
+    parts, listing = urlsplit(key), urlsplit(listing_key)
+    if (parts.netloc, parts.path, parts.fragment) != (listing.netloc, listing.path, listing.fragment):
+        return False
+    query, listing_query = (set(parse_qsl(item.query, keep_blank_values=True)) for item in (parts, listing))
+    return listing_query < query and all(_FILTER_PARAM.fullmatch(name) for name, _ in query - listing_query)
 
 
 def page_keys(*urls: str | None) -> frozenset[str]:

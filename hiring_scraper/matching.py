@@ -992,6 +992,9 @@ def _identity_url(url: str) -> str:
     return urlunsplit((value.scheme.lower(), value.netloc.lower(), value.path.rstrip('/'), value.query, value.fragment))
 
 
+VERIFIED_DETAIL_METHODS = frozenset({'verified_detail_jsonld', 'verified_detail_html', 'verified_detail_json'})
+
+
 def detail_updates(job: dict, body: bytes | str, page_url: str) -> dict:
     doc = Document()
     doc.feed(body.decode('utf-8', errors='replace') if isinstance(body, bytes) else body)
@@ -1024,7 +1027,7 @@ def detail_updates(job: dict, body: bytes | str, page_url: str) -> dict:
         return {}
     posting = candidates[0]
     description = structured_text(posting.get('description'))
-    verified = (job.get('raw_metadata') or {}).get('description_method') in {'verified_detail_jsonld','verified_detail_html'}
+    verified = (job.get('raw_metadata') or {}).get('description_method') in VERIFIED_DETAIL_METHODS
     if not description or (not verified and len(description) <= len(plain_text(job.get('description')))):
         return {}
     raw = dict(job.get('raw_metadata') or {})
@@ -1071,7 +1074,7 @@ def _html_detail_updates(job: dict, body: bytes | str, page_url: str) -> dict:
         )
         if len(text) < 350 or not (conventional_sections or paired_applicant_sections):
             continue
-        verified = (job.get('raw_metadata') or {}).get('description_method') in {'verified_detail_jsonld','verified_detail_html'}
+        verified = (job.get('raw_metadata') or {}).get('description_method') in VERIFIED_DETAIL_METHODS
         if not verified and len(text) <= len(plain_text(job.get('description'))):
             continue
         raw = dict(job.get('raw_metadata') or {})

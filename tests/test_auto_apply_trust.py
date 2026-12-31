@@ -529,7 +529,8 @@ class TrustedSendingTests(AutoApplyPostgresTestCase):
             return auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp)
 
     def _run_form(self, smtp: FakeSmtp, **result) -> str | None:
-        outcome = {'submitted': False, 'attempted': False, 'reason': 'No usable form.', **result}
+        outcome = {'submitted': False, 'attempted': False, 'reason': 'No usable form.',
+                   'form_outcome': {'kind': 'form_unavailable', 'submit_clicked': False}, **result}
         with patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
                 patch('hiring_scraper.app.auto_apply_browser.run_application', return_value=outcome):
             return self._send(smtp)
@@ -576,13 +577,17 @@ class TrustedSendingTests(AutoApplyPostgresTestCase):
         outcome = self._run_form(smtp, **result)
         return outcome, self._rows(job_id)[0], smtp
 
-    def test_only_blockers_on_the_right_job_fall_back_to_email(self):
-        for kind in ('captcha', 'form_unavailable', 'account_or_otp', 'missing_fact'):
+    def test_only_a_missing_form_falls_back_to_email(self):
+        outcome, row, smtp = self._form_attempt('noform')
+        self.assertEqual((outcome, row.state, row.channel), ('sent', 'sent', 'email'))
+        self.assertEqual(smtp.recipients, ['karriere@noform-werke.de'])
+        for kind in ('captcha', 'account_or_otp', 'missing_fact', None):
             with self.subTest(kind=kind):
-                slug = kind.replace('_', '')
+                slug = (kind or 'untyped').replace('_', '')
                 outcome, row, smtp = self._form_attempt(slug, form_outcome={'kind': kind, 'submit_clicked': False})
-                self.assertEqual((outcome, row.state, row.channel), ('sent', 'sent', 'email'))
-                self.assertEqual(smtp.recipients, [f'karriere@{slug}-werke.de'])
+                self.assertEqual((outcome, row.state, row.channel, smtp.messages),
+                                 ('needs_manual', 'needs_manual', 'form', []))
+                self.assertIsNone(row.sent_at)
 
     def test_wrong_job_outcomes_never_email_and_suggest_no_contact(self):
         for kind in ('posting_unclear', 'not_eligible', 'completed'):
@@ -603,20 +608,6 @@ class TrustedSendingTests(AutoApplyPostgresTestCase):
             form_outcome={'kind': 'posting_gone', 'submit_clicked': False, 'evidence': 'HTTP 404', 'url': ''})
         self.assertEqual((outcome, row.reason, smtp.messages), ('skipped', 'posting_unavailable', []))
         self.assertEqual(row.documents['form_outcome']['kind'], 'posting_gone')
-
-    def test_untyped_results_fall_back_only_without_a_wrong_job_signal(self):
-        for slug, reason, expected in (
-            ('noform', 'No usable form.', 'sent'),
-            ('notice', 'Kündigungsfrist der aktuellen Stelle fehlt.', 'sent'),
-            ('activeurl', 'Please provide the active job posting URL.', 'needs_manual'),
-            ('otherjob', 'The page shows a different job.', 'needs_manual'),
-            ('closedjob', 'This position is no longer available.', 'needs_manual'),
-        ):
-            with self.subTest(reason=reason):
-                outcome, row, smtp = self._form_attempt(slug, reason=reason)
-                self.assertEqual((outcome, len(smtp.messages)), (expected, int(expected == 'sent')))
-                self.assertEqual((row.documents['form_outcome']['kind'], row.documents['form_outcome']['submit_clicked']),
-                                 (None, False))
 
     def test_ambiguous_submission_keeps_receipts_and_never_emails(self):
         outcome, row, smtp = self._form_attempt(
@@ -678,6 +669,30 @@ class TrustedSendingTests(AutoApplyPostgresTestCase):
         row = self._rows(job_id)[0]
         self.assertEqual((row.target, row.state, smtp.messages), ('karriere@solstice-werke.de', 'awaiting_approval', []))
         self.assertNotIn('approval', row.documents)
+
+    def test_email_only_job_is_sent_after_approval_without_reopening_the_website(self):
+        for change in (None, 'preparing'):
+            with self.subTest(change=change):
+                slug = change or 'direct'
+                job_id = self._prepare(slug, f'Bitte senden Sie Ihre Bewerbung an jobs@{slug}-werke.de.',
+                                       company=f'{slug.title()} Werke GmbH', form_automation=True, require_approval=True)
+                ledger_id, env = self._rows(job_id)[0].id, {**LIVE_ENV, **SMTP_ENV}
+                smtp = FakeSmtp()
+                with patch.dict(os.environ, env), self.factory.begin() as session:
+                    auto_apply.approve_auto_application(session, ledger_id)
+                self.assertEqual(self._run_form(smtp), 'awaiting_approval')
+                if change:
+                    with self.factory.begin() as session:
+                        session.get(AutoApplication, ledger_id).state = change
+                    with patch.dict(os.environ, env):
+                        auto_apply.advance_preparing_once(session_factory=self.factory)
+                with patch.dict(os.environ, env), self.factory.begin() as session:
+                    row = auto_apply.approve_auto_application(session, ledger_id)
+                    self.assertEqual((row.state, row.channel), ('ready', 'email'))
+                with patch('hiring_scraper.app.auto_apply_browser.run_application',
+                           side_effect=AssertionError('browser opened')):
+                    self.assertEqual(self._send(smtp), 'sent')
+                self.assertEqual(smtp.recipients, [f'jobs@{slug}-werke.de'])
 
     def test_greeting_someone_else_holds_the_email(self):
         posting = 'Bitte senden Sie Ihre Bewerbung an Herrn Klein, peter.klein@solstice-werke.de.'

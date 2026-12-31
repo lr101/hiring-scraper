@@ -7,7 +7,7 @@ import time
 from uuid import uuid4
 
 from hiring_scraper.app.http_errors import http_exception, http_exception_types
-from sqlalchemy import case, delete, func, or_, select, text
+from sqlalchemy import and_, case, delete, func, or_, select, text
 
 from hiring_scraper.app.database import SessionLocal, is_transient_database_error, retry_transient
 from hiring_scraper.app.models import (
@@ -26,6 +26,8 @@ MAX_ATTEMPTS = len(BACKOFF) + 1
 MAX_ACTIVE = 8
 MAX_BATCH_ACTIVE = 50
 _IS_BATCH_SQL = text("COALESCE((record::jsonb->>'batch')::boolean, false)")
+_IS_TOP_MATCH_SQL = text("COALESCE((record::jsonb->>'top_match')::boolean, false)")
+_IS_AUTOMATIC_SQL = text("COALESCE((record::jsonb->>'automatic')::boolean, false)")
 _NOT_BATCH_SQL = text("NOT COALESCE((record::jsonb->>'batch')::boolean, false)")
 
 RENDER_LEASE = timedelta(minutes=2)
@@ -242,17 +244,31 @@ def clear(session, profile_id, job_id=None):
     session.execute(statement)
 
 
-def has_active(session):
-    return session.scalar(select(Task.profile_id).where(Task.state.in_(ACTIVE)).limit(1)) is not None
+def active_top_matches(session) -> int:
+    return int(session.scalar(select(func.count()).select_from(Task).where(
+        Task.state.in_(ACTIVE), _IS_TOP_MATCH_SQL)) or 0)
+
+
+def _claimable(now):
+    return (Task.state.in_(ACTIVE), or_(Task.lease_until.is_(None), Task.lease_until <= now),
+            or_(Task.next_attempt_at.is_(None), Task.next_attempt_at <= now))
+
+
+def has_parallel_work() -> bool:
+    """Whether one preparation is running while another is waiting."""
+    now = utcnow()
+    with SessionLocal() as session:
+        return bool(session.scalar(select(and_(
+            select(Task.job_id).where(Task.state.in_(ACTIVE), Task.lease_until > now).exists(),
+            select(Task.job_id).where(*_claimable(now)).exists(),
+        ))))
 
 
 def _claim():
     now = utcnow()
     with SessionLocal.begin() as session:
-        candidate = session.scalars(select(Task).where(
-            Task.state.in_(ACTIVE), or_(Task.lease_until.is_(None), Task.lease_until <= now),
-            or_(Task.next_attempt_at.is_(None), Task.next_attempt_at <= now),
-        ).order_by(case((_IS_BATCH_SQL, 1), else_=0), Task.updated_at).limit(1).with_for_update(skip_locked=True)).first()
+        candidate = session.scalars(select(Task).where(*_claimable(now)).order_by(
+            case((_IS_BATCH_SQL, 3), (_IS_TOP_MATCH_SQL, 1), (_IS_AUTOMATIC_SQL, 2), else_=0), Task.updated_at).limit(1).with_for_update(skip_locked=True)).first()
         if candidate is None:
             return None
         if candidate.state == 'cancelling':

@@ -22,7 +22,8 @@ from hiring_scraper.app.database import SessionLocal, retry_transient
 from hiring_scraper.app.models import Job, JobFeed, UserProfile, utcnow
 from hiring_scraper.http import Client
 from hiring_scraper.crawl_policy import ORIGIN_PACER
-from hiring_scraper.matching import VERSION, detail_updates, enrich_job
+from hiring_scraper.workday import DETAIL_METHOD as WORKDAY_DETAIL_METHOD
+from hiring_scraper.matching import VERIFIED_DETAIL_METHODS, VERSION, detail_updates, enrich_job
 
 SOURCE_FIELDS = ('title','url','description','raw_metadata','seniority','employment_type','schedule',
                  'work_arrangement','is_remote','salary','location_text')
@@ -135,13 +136,22 @@ def preserve_verified_detail(job: Job, incoming: dict) -> dict:
     same_summary = ('detail_listing_description' in old and description == old['detail_listing_description'])
     if old.get('detail_enrichment_attempt') and (same_summary or description == job.description):
         metadata['detail_enrichment_attempt'] = old['detail_enrichment_attempt']
-    verified = old.get('description_method') in {'verified_detail_jsonld','verified_detail_html'}
+    verified = old.get('description_method') in VERIFIED_DETAIL_METHODS
     if verified and (not description or same_summary):
         data['description'] = job.description
         for key in ('detail_requirements', 'detail_listing_description', 'description_method',
                     'description_evidence_url', 'detail_enrichment_attempt'):
             if key in old:
                 metadata[key] = old[key]
+        if old.get('description_method') == WORKDAY_DETAIL_METHOD:
+            data.update({field: getattr(job, field) for field in (
+                'date_posted', 'employment_type', 'work_arrangement', 'is_remote')})
+            if 'requisition_id' in old:
+                metadata['requisition_id'] = old['requisition_id']
+            if job.locations:
+                data['location'] = job.location_text
+                data['locations'] = [{name: getattr(row, name) for name in (
+                    'label', 'latitude', 'longitude', 'precision', 'country_code')} for row in job.locations]
     data['raw_metadata'] = metadata
     return data
 
@@ -161,7 +171,7 @@ def backfill(limit: int = 200, *, fetch_details: bool = False, client=None) -> d
                 counts['updated'] += 1
                 changed_job_ids.add(job.id)
             counts['checked'] += 1
-            detail_source = (job.raw_metadata or {}).get('description_method') in {'verified_detail_jsonld','verified_detail_html'}
+            detail_source = (job.raw_metadata or {}).get('description_method') in VERIFIED_DETAIL_METHODS
             if not fetch_details or len(candidates) >= limit or signals['quality'] != 'limited' and not detail_source:
                 continue
             attempt = (job.raw_metadata or {}).get('detail_enrichment_attempt') or {}

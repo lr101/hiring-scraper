@@ -56,6 +56,14 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
 
 - Bound browser slots per process and parser work per page. Treat truncated input as partial. On shutdown, stop claiming work and let expired leases recover unfinished tasks. Interactive Apply Prep and autonomous website Auto-apply share the bounded `agent-browser` CDP backend and per-session daemon teardown documented in [auto-apply](auto-apply.md#browser-automation-backend-agent-browser-over-cdp).
 
+## Workday feeds
+
+`hiring_scraper/workday.py` reads a Workday board's public search, limited to Germany when the
+board offers that filter, up to `WORKDAY_PAGE_LIMIT` pages (default 25) of 20 jobs. Each scan loads
+full descriptions for a bounded number of jobs. All `*.myworkdayjobs.com` hosts share one pace and one
+`Retry-After`. Filtered reads are `windowed`; a job missing from one closes only after Workday
+reports it gone in two scans. Only a full unfiltered read can close jobs by omission.
+
 ## HTML posting feeds
 
 Many HTML feeds are a single vacancy's detail page rather than a listing.
@@ -79,25 +87,33 @@ Two or more distinct job URLs always make a **listing**; URL routes never decide
   partial one: the feed stays `incomplete`, closes nothing and is rescanned on the
   normal schedule instead of the hourly partial-read retry, including after a 304 reply.
 
-`hiring_scraper.app.html_feed_consolidation` retires existing posting feeds that have no
-active jobs left and that a healthy listing feed of the same company still links to.
-It is a dry run by default and prints a JSON report (companies, HTML feeds, postings by
-evidence, feeds to retire, skips without a healthy listing, with active jobs, or without
-a linking listing, and the number of job URLs shared by active HTML jobs of different
-companies, reported only):
+- **Result pages.** `html_jobs` and `external_html` feeds follow the listing's own numbered or
+  "next" links on the same path, up to `HTML_LISTING_PAGE_LIMIT` pages (default 10). A read that
+  followed pages is always `windowed`. Its jobs are marked `paginated_listing` and never close
+  because a scan missed them. They close after their own page answers 404 or 410 in two scans.
+  "Load more" buttons and `browser_html` pages are not followed and stay incomplete.
+- **Result pages and filtered searches as feeds.** Discovery folds a numbered page into its
+  listing, and a filtered search only if the listing already shows all of its jobs.
+
+`hiring_scraper.app.html_feed_consolidation` retires existing HTML feeds that only repeat a
+healthy listing feed of the same company: single postings, numbered result pages and filtered
+searches. It is a dry run by default and prints a JSON report, including
+`duplicate_jobs_to_delete` and the reasons for skipped feeds:
 
 ```bash
 mise exec -- uv run python -m hiring_scraper.app.html_feed_consolidation
 mise exec -- uv run python -m hiring_scraper.app.html_feed_consolidation --apply --batch-size 100
 ```
 
-A feed is retired (`source_replaced`, disabled, unscheduled, `last_error` names the
-listing feed) only if stored jobs prove it is a posting, it has no active jobs, and the
-same company has an enabled, unfiltered listing feed on the same host, in a healthy
-state (`parsed`, `windowed`, `not_modified`, `complete_empty`, `windowed_empty`), with an
-active job linking to the posting's URL. Posting feeds with active jobs are left alone:
-retiring them would stop the only scan that refreshes and closes those rows until
-duplicate rows can be merged. The company's career page feed is never retired. Each
+A feed is retired (`source_replaced`, disabled, unscheduled, `last_error` names the listing
+feed) only if the same company has an enabled, unfiltered listing feed in a healthy state
+(`parsed`, `windowed`, `not_modified`, `complete_empty`, `windowed_empty`) that covers it. A
+posting needs an active job on a same-host listing that links to it. If the feed has active jobs,
+each one also needs exactly one active twin on the listing with the same URL and title. The
+twins are then deleted, and the listing's rows keep the earliest first-seen date. Rows never move
+between feeds. A feed stays if any of its jobs is referenced by an application or other protected
+record. The career page feed is never retired. Feeds with active jobs, result pages and filtered
+searches are also kept if you added the company yourself or the feed is filtered. Each
 window of `--batch-size` companies (at most 500) commits in one transaction of at most
 `--max-feeds-per-transaction` retirements (default 200); rerun the command to resume
 after an interruption, since retired feeds drop out and a finished run is a no-op.

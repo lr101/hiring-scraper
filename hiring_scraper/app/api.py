@@ -73,7 +73,7 @@ from hiring_scraper.app.board_scope import deduplicate_jobs
 KARLSRUHE = {"label": "Karlsruhe, Baden-Württemberg, Deutschland", "city": "Karlsruhe",
              "state": "Baden-Württemberg", "latitude": 49.0068705, "longitude": 8.4034195,
              "precision": "city_centroid", "country_code": "de", "type": "city"}
-ATS_FEED_PROVIDERS = {"greenhouse", "lever", "personio", "ashby", "recruitee", "smartrecruiters"}
+ATS_FEED_PROVIDERS = {"greenhouse", "lever", "personio", "ashby", "recruitee", "smartrecruiters", "workday"}
 MANAGED_FEED_PROVIDERS = {"external_html", "browser_html", "rss", "arbeitsagentur", *ATS_FEED_PROVIDERS}
 _NOMINATIM_LOCK = threading.Lock()
 _LAST_NOMINATIM_REQUEST = 0.0

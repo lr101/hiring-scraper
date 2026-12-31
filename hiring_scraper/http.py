@@ -177,6 +177,13 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+def pacing_origin(url: str) -> tuple[str, str]:
+    """The origin whose pace and Retry-After a request shares; all Workday employers share one service."""
+    parts = urlsplit(url)
+    host = parts.netloc.lower()
+    return parts.scheme, 'myworkdayjobs.com' if host.endswith('.myworkdayjobs.com') else host
+
+
 class OriginPacer:
     PRUNE_EVERY = 1024
     PRUNE_IDLE_SECONDS = 600.0
@@ -326,7 +333,7 @@ class Client:
             self._dns_cache.popitem(last=False)
         return addresses
 
-    def _open_pinned_response(self, url, addresses, request_headers=None, max_bytes=None):
+    def _open_pinned_response(self, url, addresses, request_headers=None, max_bytes=None, payload=None):
         body_limit = self.DEFAULT_MAX_BODY_BYTES if max_bytes is None else max(1, int(max_bytes))
         parts = urlsplit(url)
         port = parts.port or (443 if parts.scheme == 'https' else 80)
@@ -355,7 +362,10 @@ class Client:
                 connection = connection_type(parts.hostname, port, addresses, self.timeout)
             keep_alive = False
             try:
-                connection.request('GET', path, headers=headers)
+                if payload is None:
+                    connection.request('GET', path, headers=headers)
+                else:
+                    connection.request('POST', path, body=payload, headers=headers)
                 response = connection.getresponse()
                 response_headers = {}
                 for name, value in response.getheaders():
@@ -388,12 +398,13 @@ class Client:
                     except OSError:
                         pass
 
-    def _raw(self, url, request_headers=None, *, max_bytes=None):
+    def _raw(self, url, request_headers=None, *, max_bytes=None, payload: bytes | None = None):
         body_limit = self.DEFAULT_MAX_BODY_BYTES if max_bytes is None else max(1, int(max_bytes))
-        if url in self.cache:
-            record, body = self.cache[url]
-            if url not in self.used:
-                self.used.add(url)
+        cache_key = url if payload is None else f'{url}#{hashlib.sha256(payload).hexdigest()}'
+        if cache_key in self.cache:
+            record, body = self.cache[cache_key]
+            if cache_key not in self.used:
+                self.used.add(cache_key)
                 self.records.append(record)
                 key = record['capture']
                 if self.persist_captures:
@@ -402,8 +413,7 @@ class Client:
             return record, body
         if self.offline_only:
             return {'url': url, 'state': 'cache_miss'}, b''
-        parts = urlsplit(url)
-        origin = (parts.scheme, parts.netloc.lower())
+        origin = pacing_origin(url)
         remaining = self.origin_pacer.backoff_remaining(origin) if self.origin_pacer is not None else None
         if remaining is not None:
             return {'url':url, 'state':'origin_backoff', 'retry_after_seconds':remaining}, b''
@@ -419,7 +429,7 @@ class Client:
             if self.request_budget is not None and not self.request_budget.claim():
                 return {'url':url,'state':'request_budget_exhausted'}, body
             addresses = self._resolve_addresses(p.hostname, p.port or (443 if p.scheme=='https' else 80))
-            origin = (p.scheme,p.netloc.lower())
+            origin = pacing_origin(url)
             if self.origin_pacer is not None:
                 remaining = self.origin_pacer.wait(origin,self.delay)
                 if remaining is not None:
@@ -427,10 +437,12 @@ class Client:
             else:
                 time.sleep(max(0, self.last.get(origin,0)+self.delay-time.monotonic()))
             headers = dict(request_headers or {})
-            if max_bytes is None:
-                status, response_headers, body = self._open_pinned_response(url, addresses, headers)
-            else:
-                status, response_headers, body = self._open_pinned_response(url, addresses, headers, max_bytes=body_limit)
+            options = {}
+            if max_bytes is not None:
+                options['max_bytes'] = body_limit
+            if payload is not None:
+                options['payload'] = payload
+            status, response_headers, body = self._open_pinned_response(url, addresses, headers, **options)
             record.update(status=status, content_type=response_headers.get('content-type',''),
                           etag=response_headers.get('etag'), last_modified=response_headers.get('last-modified'),
                           cf_mitigated=response_headers.get('cf-mitigated'),
@@ -449,15 +461,15 @@ class Client:
         if record.get('state') == 'body_too_large':
             body = b''
         record.update(elapsed_seconds=round(time.monotonic()-start,3), sha256=hashlib.sha256(body).hexdigest())
-        key = hashlib.sha256(url.encode()).hexdigest()[:20]
+        key = hashlib.sha256(cache_key.encode()).hexdigest()[:20]
         record['capture'] = key
         if self.persist_captures:
             (self.out/(key+'.body')).write_bytes(body)
             (self.out/(key+'.json')).write_text(json.dumps(record,indent=2)+'\n')
         self.records.append(record)
-        self.used.add(url)
-        self.cache[url] = (record,body)
-        self._remember_fetched(url, len(body))
+        self.used.add(cache_key)
+        self.cache[cache_key] = (record,body)
+        self._remember_fetched(cache_key, len(body))
         return record,body
 
     def _remember_fetched(self, url: str, size: int) -> None:
@@ -488,6 +500,7 @@ class Client:
         p = urlsplit(url)
         host = p.hostname or ''
         from .ats import _recruitee_host
+        from .workday import is_detail_url
         smartrecruiters_public = False
         smartrecruiters_route = (host == 'api.smartrecruiters.com'
                                  and _SMARTRECRUITERS_PATH_RE.fullmatch(p.path)
@@ -509,6 +522,7 @@ class Client:
             host == 'api.ashbyhq.com' and _ASHBY_PATH_RE.fullmatch(p.path) or
             _PERSONIO_HOST_RE.fullmatch(host) and p.path == '/xml' or
             _recruitee_host(host) and p.path == '/api/feeds/offers.xml' and not p.query and not p.fragment or
+            is_detail_url(url) or
             smartrecruiters_public
         )
         if p.scheme != 'https' or p.username or p.password or p.port not in (None,443) or not allowed:
@@ -519,3 +533,15 @@ class Client:
                     'error': 'The source returned a bot or CAPTCHA challenge.',
                     'final_url': url}, body
         return {**record,'final_url':url,'access_mode':'documented_public_feed'}, body
+
+    def post_feed(self, url, payload):
+        from .workday import board_from_feed, is_search_payload
+
+        if board_from_feed(url) is None or not is_search_payload(payload):
+            return {'url': url, 'state': 'unsupported_api'}, b''
+        record, body = self._raw(url, {'Accept': 'application/json', 'Content-Type': 'application/json'},
+                                 max_bytes=self.FEED_MAX_BODY_BYTES, payload=json.dumps(payload).encode())
+        if is_bot_challenge(body, record.get('cf_mitigated')):
+            return {**record, 'state': 'bot_challenge',
+                    'error': 'The source returned a bot or CAPTCHA challenge.', 'final_url': url}, body
+        return {**record, 'final_url': url, 'access_mode': 'public_job_search'}, body
