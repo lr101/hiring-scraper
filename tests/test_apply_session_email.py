@@ -623,6 +623,7 @@ class InteractiveEmailDbTests(AutoApplyPostgresTestCase):
                 patch('hiring_scraper.app.auto_apply_browser.run_application', return_value={
                     'submitted': False,
                     'attempted': False,
+                    'form_outcome': {'kind': 'form_unavailable', 'submit_clicked': False},
                     'reason': 'No web application form exists on this employer site.',
                     'fallback_email': 'bewerbung@floth-auto.de',
                     'page_emails': [],
