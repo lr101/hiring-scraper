@@ -1,8 +1,10 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
+from uuid import uuid4
+from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
-from hiring_scraper.app.models import Base, Company, Job, JobFeed, ScanRun
+from hiring_scraper.app.models import Base, Company, Job, JobFeed, ProfileJobMatch, ScanRun, UserProfile
 from hiring_scraper.app import worker
 from tests import pg
 
@@ -31,7 +33,7 @@ class CrawlRankingTests(unittest.TestCase):
         return self.company.crawl_interval_days
 
     def job(self, posted=None, first_seen=None, raw=None, active=True):
-        self.session.add(Job(feed_id=self.feed.id, external_id=str(len(self.session.new)), title='Engineer', url='https://example.org/job', date_posted=posted, first_seen_at=first_seen or NOW, last_seen_at=NOW, raw_metadata=raw or {}, is_active=active))
+        self.session.add(Job(feed_id=self.feed.id, external_id=uuid4().hex, title='Engineer', url='https://example.org/job', date_posted=posted, first_seen_at=first_seen or NOW, last_seen_at=NOW, raw_metadata=raw or {}, is_active=active))
         self.session.flush()
 
     def test_employee_tag_parser_requires_unambiguous_counts(self):
@@ -106,6 +108,62 @@ class CrawlRankingTests(unittest.TestCase):
         self.company.crawl_paused = True
         self.assertIsNone(next_company_due(self.company, NOW))
         self.assertIsNone(next_feed_due(self.company, self.feed, NOW))
+
+    def _match(self, score, tier='likely'):
+        profile = UserProfile(name='Ada')
+        self.session.add(profile)
+        self.session.flush()
+        job = self.session.scalars(select(Job).where(Job.feed_id == self.feed.id).order_by(Job.first_seen_at.desc())).first()
+        self.session.add(ProfileJobMatch(profile_id=profile.id, job_id=job.id, match_score=score, match_tier=tier,
+                                         match_uncertain=False, score_version='test'))
+        self.session.flush()
+
+    def _hours_until_due(self):
+        from hiring_scraper.app.crawl_ranking import next_productive_feed_due
+        self.rank()
+        return (next_productive_feed_due(self.session, self.company, self.feed, NOW) - NOW) / timedelta(hours=1)
+
+    def test_feeds_that_keep_adding_jobs_are_scanned_every_few_hours(self):
+        self.job(first_seen=NOW - timedelta(days=20))
+        self.assertGreater(self._hours_until_due(), 19)
+        self.job(first_seen=NOW - timedelta(days=2))
+        self.assertLessEqual(self._hours_until_due(), 6)
+        self._match(40)
+        self.assertGreater(self._hours_until_due(), 4)
+
+    def test_feed_with_a_recent_match_is_scanned_most_often(self):
+        self.job(first_seen=NOW - timedelta(days=20))
+        self.job(first_seen=NOW - timedelta(days=10))
+        self.assertGreater(self._hours_until_due(), 19)
+        self._match(80)
+        self.assertLessEqual(self._hours_until_due(), 2)
+
+    def test_first_import_does_not_make_a_feed_productive(self):
+        self.job(first_seen=NOW - timedelta(hours=3))
+        self.job(first_seen=NOW)
+        self._match(95)
+        self.assertGreater(self._hours_until_due(), 19)
+
+    def test_scan_backlog_keeps_growing_feeds_on_the_daily_schedule(self):
+        self.job(first_seen=NOW - timedelta(days=20))
+        self.job(first_seen=NOW - timedelta(days=2))
+        waiting = Company(source='test', source_id='late', name='Late', crawl_paused=True)
+        self.session.add(waiting)
+        self.session.flush()
+        self.session.add(JobFeed(company_id=waiting.id, provider='rss', feed_url='https://late/jobs', status='parsed',
+                                 next_scan_at=NOW - timedelta(hours=3)))
+        self.session.flush()
+        self.assertLessEqual(self._hours_until_due(), 6)
+        waiting.crawl_paused = False
+        self.session.flush()
+        self.assertGreater(self._hours_until_due(), 19)
+
+    def test_paused_company_never_gets_a_productive_schedule(self):
+        from hiring_scraper.app.crawl_ranking import next_productive_feed_due
+        self.job(first_seen=NOW - timedelta(days=20))
+        self.job(first_seen=NOW - timedelta(days=2))
+        self.company.crawl_paused = True
+        self.assertIsNone(next_productive_feed_due(self.session, self.company, self.feed, NOW))
 
     def test_claim_skips_paused_and_old_due_work_precedes_priority(self):
         self.company.crawl_paused = True

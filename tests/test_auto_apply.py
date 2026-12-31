@@ -267,6 +267,26 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(auto_apply.resolve_channel(_job(email_text), settings, smtp_configured=False).reason,
                          'smtp_not_configured')
 
+    def test_email_is_only_used_when_no_website_form_is_known(self):
+        email_text = 'Bitte senden Sie Ihre Bewerbung an jobs@kestrel-werke.de.'
+        page = 'https://kestrel-werke.de/jobs/1'
+        form = 'https://kestrel.recruitee.com/o/pm/c/new'
+        greenhouse = 'https://boards.greenhouse.io/kestrel/jobs/1'
+        board = 'https://www.arbeitsagentur.de/jobsuche/jobdetail/1'
+        for name, url, meta, channels, automation, expected in (
+            ('automation checks the site first', page, None, ['email', 'form'], True, ('form', page)),
+            ('separate form', page, {'apply_url': form}, ['email', 'form'], False, ('form', form)),
+            ('applicant tracking system', greenhouse, None, ['email', 'form'], False, ('form', greenhouse)),
+            ('job board', board, None, ['email', 'form'], False, ('email', 'jobs@kestrel-werke.de')),
+            ('no known form', page, None, ['email', 'form'], False, ('email', 'jobs@kestrel-werke.de')),
+            ('website channel off', page, {'apply_url': form}, ['email'], True, ('email', 'jobs@kestrel-werke.de')),
+        ):
+            with self.subTest(name):
+                resolved = auto_apply.resolve_channel(
+                    _job(email_text, url=url, meta=meta),
+                    AutoApplySettings(channels=channels, form_automation=automation), smtp_configured=True)
+                self.assertEqual((resolved.channel, resolved.target), expected)
+
     def test_dedicated_vacancy_url_ignores_generic_hubs_and_normalizes_tracking(self):
         self.assertIsNone(auto_apply._dedicated_vacancy_url('https://kestrel-werke.de/apply'))
         self.assertIsNone(auto_apply._dedicated_vacancy_url('https://kestrel-werke.de/careers'))
@@ -1785,6 +1805,33 @@ class ManualRecoveryTests(AutoApplyPostgresTestCase):
         self.assertEqual([r.auto_application_id for r in self._receipts()], [reserved])
         self.assertEqual(self._row(eligible[-1]).state, 'queued')
 
+    def _ledger(self, prefix, state, count):
+        ids = [self._add_job(f'{prefix}{index}', company=f'{prefix.title()} {index} Werke') for index in range(count)]
+        with self.factory.begin() as session:
+            session.add_all([AutoApplication(profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}',
+                                             company_keys=[f'{prefix} {job_id}'], state=state, channel='form',
+                                             target=f'https://careers.kestrel-werke.de/{prefix}/{job_id}', mode='dry_run')
+                             for job_id in ids])
+
+    def test_unreviewed_applications_do_not_stop_planning(self):
+        self._settings(enabled=True, daily_limit=5)
+        self._ledger('waiting', 'awaiting_approval', auto_apply.MAX_IN_FLIGHT)
+        for index in range(auto_apply.MAX_IN_FLIGHT + 2):
+            self._add_job(f'fresh{index}', company=f'Fresh {index} Betrieb')
+        self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), auto_apply.MAX_IN_FLIGHT)
+        self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 0)
+
+    def test_waiting_applications_have_their_own_limit(self):
+        self._settings(enabled=True, daily_limit=5)
+        self._ledger('waiting', 'awaiting_approval', auto_apply.MIN_WAITING_LIMIT - 3)
+        self._ledger('ready', 'ready', 1)
+        for index in range(4):
+            self._add_job(f'fresh{index}', company=f'Fresh {index} Betrieb')
+        self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 2)
+        self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 0)
+        self._settings(daily_limit=auto_apply.MIN_WAITING_LIMIT + 1)
+        self.assertEqual(auto_apply.plan_candidates_once(session_factory=self.factory), 1)
+
     def test_expired_fallback_history_and_changed_destinations_are_not_released(self):
         self._settings(enabled=True)
         fallback = self._manual('fallback', 'Prepared documents need manual review: '
@@ -2138,6 +2185,11 @@ class SendWindowTests(AutoApplyPostgresTestCase):
                 patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
                 patch('hiring_scraper.app.auto_apply_browser.run_application', side_effect=AssertionError('browser opened')):
             self._plan_and_prepare()
+            with self.factory.begin() as session:
+                fallback = session.scalar(select(AutoApplication).where(AutoApplication.job_id == email_job))
+                fallback.documents = {**fallback.documents, 'email_fallback': {
+                    'target': 'jobs@night-werke.de', 'from_target': fallback.target}}
+                fallback.channel, fallback.target = 'email', 'jobs@night-werke.de'
             email_row = self._rows(email_job)[0]
             form_row = self._rows(form_job)[0]
             self.assertEqual((email_row.state, form_row.state), ('ready', 'ready'))
@@ -2601,7 +2653,7 @@ class JourneyQueueSyncTests(AutoApplyPostgresTestCase):
         self.assertEqual(self._row(waiting).state, 'needs_manual')
         self.assertEqual({receipt.job_id for receipt in self._receipts()}, {waiting_job})
         with self.factory() as session:
-            self.assertEqual(auto_apply.daily_slots_used(session, self.profile_id)[0], 2, 'the attempt still used a slot')
+            self.assertEqual(auto_apply.live_sends_today(session, self.profile_id), 0, 'nothing was sent')
         self.assertEqual(auto_apply.retire_superseded_once(session_factory=self.factory), 0, 'sweep is idempotent')
 
     def test_applied_or_rejected_blocked_forms_leave_the_queue_but_keep_their_receipt(self):
@@ -2754,6 +2806,53 @@ class ReminderTests(AutoApplyPostgresTestCase):
         self.assertEqual(self._notify(FakeSmtp()), 1)
         self.assertEqual(auto_apply.notification_status(self._row(ledger_id), True), 'sent')
 
+    def _alert(self, smtp, env=None):
+        with patch.dict(os.environ, env or self.NOTIFY_ENV):
+            return auto_apply.send_top_match_alert_once(session_factory=self.factory, smtp_connect=smtp)
+
+    def test_top_match_alert_waits_for_documents_and_is_sent_once(self):
+        self._settings(enabled=True, manual_score=85, digest_last_sent_at=utcnow())
+        ready = self._add_job('topready', title='Principal Engineer', score=92)
+        self._add_job('topunready', title='Data Engineer', score=95)
+        weaker = self._add_job('weaker', title='Platform Engineer', score=80)
+        self._add_ready_docs(weaker)
+        smtp = FakeSmtp()
+        self.assertEqual(self._alert(smtp), 0)
+        self.assertEqual(smtp.calls, [])
+        self._add_ready_docs(ready)
+        self.assertEqual(self._alert(smtp), 1)
+        self.assertEqual(smtp.recipients, [APPLY_FROM])
+        alert = email.message_from_bytes(smtp.messages[0], policy=policy.default)
+        self.assertIn('1 top match ready to apply', alert['Subject'])
+        text = alert.get_body(preferencelist=('plain',)).get_content()
+        self.assertIn(f'https://radius.example.org/jobs/{ready}', text)
+        self.assertNotIn('Data Engineer', text)
+        again = FakeSmtp()
+        self.assertEqual(self._alert(again), 0)
+        self.assertEqual(again.calls, [])
+        with self.factory() as session:
+            self.assertEqual(session.scalars(select(AutoApplyNotifiedJob.job_id)).all(), [ready])
+
+    def test_failed_top_match_alert_backs_off_and_is_sent_later(self):
+        self._settings(enabled=True, manual_score=85)
+        self._add_ready_docs(self._add_job('topfail', score=92))
+        self.assertEqual(self._alert(FakeSmtp(fail={'data': smtplib.SMTPServerDisconnected()})), 0)
+        waiting = FakeSmtp()
+        self.assertEqual(self._alert(waiting), 0)
+        self.assertEqual(waiting.calls, [])
+        self._settings(digest_last_attempt_at=utcnow() - auto_apply.DIGEST_FAILURE_BACKOFF)
+        self.assertEqual(self._alert(waiting), 1)
+
+    def test_top_match_alert_needs_auto_apply_and_an_owned_recipient(self):
+        self._settings(enabled=False, manual_score=85)
+        self._add_ready_docs(self._add_job('topgate', score=92))
+        smtp = FakeSmtp()
+        self.assertEqual(self._alert(smtp), 0)
+        self._settings(enabled=True)
+        self.assertEqual(self._alert(smtp, {**self.NOTIFY_ENV, 'RADIUS_AUTO_APPLY_NOTIFY_TO': 'boss@kestrel-werke.de'}), 0)
+        self.assertEqual(smtp.calls, [])
+        self.assertEqual(self._alert(smtp), 1)
+
     def test_batched_digest_groups_applied_failed_attention_and_high_matches(self):
         self._settings(enabled=True, manual_score=85, digest_interval_hours=12)
         sent_job = self._add_job('appliedjob', company='Alpha GmbH', title='Backend Engineer', score=76)
@@ -2811,7 +2910,7 @@ class ReminderTests(AutoApplyPostgresTestCase):
                              ('Inbox replies (24h)', '2 · 1 interview · 1 acknowledgement')):
             self.assertIn(f'{label}: {value}', plain)
             self.assertRegex(rich, rf'<th[^>]*>{re.escape(label)}</th><td[^>]*>{re.escape(value)}</td>')
-        self.assertIn('Daily limit used (UTC): 1/25', plain)
+        self.assertIn('Sent today (UTC): 1/25', plain)
         self.assertIn(now.strftime('sent %Y-%m-%d %H:%M UTC'), plain)
         self.assertIn('Berlin & <Remote>', plain)
         self.assertIn('Berlin &amp; &lt;Remote&gt;', rich)
@@ -3159,7 +3258,7 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
         with self.factory.begin() as session:
             session.add(AutoApplication(profile_id=self.profile_id, job_id=other, vacancy_key=f'job:{other}',
                                         company_keys=[], mode='live', channel='form', target='https://kestrel-werke.de',
-                                        state='uncertain', send_attempted=True, sending_started_at=utcnow()))
+                                        state='sending', send_attempted=True, sending_started_at=utcnow()))
         with patch.dict(os.environ, LIVE_ENV):
             self.assertEqual(self._check(candidate).reason, 'daily_limit_reached')
 
@@ -3172,51 +3271,73 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
             session.flush()
             return row.id
 
-    def test_unsent_manual_applications_use_the_daily_limit_once(self):
-        candidate = self._add_job('manualcandidate', email_to='jobs@kestrel-werke.de')
-        ambiguous = self._add_job('manualambiguous', company='Vesper Logistics GmbH')
-        blocked = self._add_job('manualblocked', company='Fixture Werke GmbH')
+    def _used_today(self) -> int:
+        return self._client().get('/api/v1/auto-apply').json()['counts']['used_today']
+
+    def test_only_sent_applications_use_the_daily_limit(self):
+        candidate = self._add_job('limitcandidate', email_to='jobs@kestrel-werke.de')
+        other = self._add_job('limitother', company='Fixture Werke GmbH')
         self._settings(enabled=True, mode='live', daily_limit=1)
-        yesterday = utcnow() - timedelta(days=1)
+        now, yesterday = utcnow(), utcnow() - timedelta(days=1)
+        row_id = self._add_manual_row(other)
+        cases = (
+            ('needs review', dict(state='needs_manual'), 0),
+            ('blocked website', dict(state='needs_manual', send_attempted=True, sending_started_at=now), 0),
+            ('unclear outcome', dict(state='uncertain', send_attempted=True, sending_started_at=now), 0),
+            ('completed by hand', dict(state='sent', sent_at=now), 0),
+            ('sent yesterday', dict(state='sent', send_attempted=True, sending_started_at=yesterday, sent_at=yesterday), 0),
+            ('dry run', dict(state='sent', mode='dry_run', send_attempted=True, sending_started_at=now, sent_at=now), 0),
+            ('in flight', dict(state='sending', send_attempted=True, sending_started_at=now), 1),
+            ('sent', dict(state='sent', send_attempted=True, sending_started_at=now, sent_at=now), 1),
+            ('bounced', dict(state='needs_manual', reason='bounced', send_attempted=True,
+                             sending_started_at=now, sent_at=now), 1),
+        )
         with patch.dict(os.environ, LIVE_ENV):
-            self._add_manual_row(blocked, mode='dry_run')
-            self.assertTrue(self._check(candidate).eligible)
+            for name, values, used in cases:
+                with self.subTest(name), self.factory.begin() as session:
+                    row = session.get(AutoApplication, row_id)
+                    defaults = dict(mode='live', reason=None, send_attempted=False, sending_started_at=None, sent_at=None)
+                    for key, value in {**defaults, **values}.items():
+                        setattr(row, key, value)
+                with self.subTest(name):
+                    self.assertEqual(self._used_today(), used)
+                    self.assertEqual(self._check(candidate).reason, 'daily_limit_reached' if used else None)
 
-            row_id = self._add_manual_row(blocked, manual_at=yesterday)
-            with self.factory.begin() as session:
-                row = session.get(AutoApplication, row_id)
-                row.state = 'queued'
-                row.state = 'needs_manual'
-            self.assertTrue(self._check(candidate).eligible)
-
-            with self.factory.begin() as session:
-                session.get(AutoApplication, row_id).manual_at = utcnow()
-            self.assertEqual(self._check(candidate).reason, 'daily_limit_reached')
-            with patch.object(auto_apply, 'resolve_channel',
-                              return_value=auto_apply.ChannelResolution(None, None, 'ambiguous_channel')):
-                self.assertEqual(self._check(ambiguous).reason, 'daily_limit_reached')
-                self._settings(daily_limit=2)
-                self.assertEqual(self._check(ambiguous).reason, 'ambiguous_channel')
-            self.assertTrue(self._check(candidate).eligible)
-            counts = self._client().get('/api/v1/auto-apply').json()['counts']
-            self.assertEqual((counts['used_today'], counts['manual_today']), (1, 1))
-
-            with self.factory.begin() as session:
-                auto_apply.resolve_auto_application(session, row_id, resolution='skipped')
-            counts = self._client().get('/api/v1/auto-apply').json()['counts']
-            self.assertEqual((counts['used_today'], counts['manual_today']), (1, 0))
-
-    def test_manual_rows_in_one_batch_stop_at_the_limit(self):
+    def test_jobs_that_need_the_applicant_ignore_the_limit(self):
         for name, company in (('batchone', 'Kestrel Werke GmbH'), ('batchtwo', 'Vesper Logistics GmbH')):
             job_id = self._add_job(name, company=company)
             self._add_ready_docs(job_id)
         self._settings(enabled=True, mode='live', daily_limit=1)
         with patch.dict(os.environ, LIVE_ENV):
             self._plan_and_prepare()
-        with self.factory() as session:
-            rows = session.scalars(select(AutoApplication).order_by(AutoApplication.state)).all()
-        self.assertEqual([(row.state, row.reason) for row in rows],
-                         [('needs_manual', 'form_ready'), ('preparing', 'daily_limit_reached')])
+        self.assertEqual([(row.state, row.reason) for row in self._rows()], [('needs_manual', 'form_ready')] * 2)
+        self.assertEqual(self._used_today(), 0)
+
+    def test_queued_email_moves_to_the_website_once_automation_is_on(self):
+        ledger_id, job_id = self._ready_live_row()
+        self._settings(form_automation=True)
+        smtp = FakeSmtp()
+        self.assertEqual(self._send(ledger_id, smtp), 'preparing')
+        self.assertEqual(smtp.messages, [])
+        with patch.dict(os.environ, LIVE_ENV):
+            auto_apply.advance_preparing_once(session_factory=self.factory)
+        row = self._row(ledger_id)
+        self.assertEqual((row.state, row.channel, row.target),
+                         ('ready', 'form', 'https://careers.kestrel-werke.de/kestrel'))
+        self.assertEqual(self._receipts(), [])
+
+    def test_approving_an_email_after_the_route_changed_prepares_the_website_instead(self):
+        ledger_id, _ = self._ready_live_row()
+        self._settings(form_automation=True, require_approval=True)
+        with self.factory.begin() as session:
+            session.get(AutoApplication, ledger_id).state = 'awaiting_approval'
+        with patch.dict(os.environ, LIVE_ENV):
+            response = self._client().post(f'/api/v1/auto-apply/applications/{ledger_id}/approve')
+            self.assertEqual((response.status_code, response.json()['state']), (200, 'preparing'))
+            auto_apply.advance_preparing_once(session_factory=self.factory)
+        row = self._row(ledger_id)
+        self.assertEqual((row.state, row.channel), ('awaiting_approval', 'form'))
+        self.assertNotIn('approval', row.documents)
 
     def test_website_dry_run_never_opens_browser(self):
         job_id = self._add_job('drybrowser')
@@ -3304,7 +3425,8 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
         with patch.dict(os.environ, {**LIVE_ENV, **SMTP_ENV}), \
                 patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \
                 patch('hiring_scraper.app.auto_apply_browser.run_application', return_value={
-                    'submitted': False, 'attempted': False, 'reason': 'CAPTCHA required on form'}):
+                    'submitted': False, 'attempted': False, 'reason': 'No form on the page',
+                    'form_outcome': {'kind': 'form_unavailable', 'submit_clicked': False}}):
             self._plan_and_prepare()
             self.assertEqual(self._rows(job_id)[0].channel, 'form')
             outcome = auto_apply.send_next_ready_once(session_factory=self.factory, smtp_connect=smtp)
@@ -3374,7 +3496,8 @@ class ApiAndWorkerTests(AutoApplyPostgresTestCase):
         with self.factory.begin() as session:
             session.add_all(AutoApplication(profile_id=self.profile_id, vacancy_key=f'budget:{i}', company_keys=[],
                                             mode='live', channel='email' if i % 2 else 'form', target='fixture',
-                                            state='uncertain', send_attempted=True, sending_started_at=utcnow())
+                                            state='sent', send_attempted=True, sending_started_at=utcnow(),
+                                            sent_at=utcnow())
                             for i in range(24))
         with patch.dict(os.environ, {**LIVE_ENV, **SMTP_ENV}), \
                 patch('hiring_scraper.app.codex_runtime.status', return_value={'enabled': True}), \

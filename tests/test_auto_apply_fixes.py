@@ -12,9 +12,9 @@ class AutoApplyErrorReductionUnitTests(unittest.TestCase):
             description='Join our engineering team.',
             raw_metadata={},
         )
-        email_only_settings = SimpleNamespace(channels=['email'])
-        both_settings = SimpleNamespace(channels=['email', 'form'])
-        form_only_settings = SimpleNamespace(channels=['form'])
+        email_only_settings = SimpleNamespace(channels=['email'], form_automation=False)
+        both_settings = SimpleNamespace(channels=['email', 'form'], form_automation=False)
+        form_only_settings = SimpleNamespace(channels=['form'], form_automation=False)
 
         self.assertEqual(
             auto_apply.resolve_channel(web_job, email_only_settings, smtp_configured=True).reason,

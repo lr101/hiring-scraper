@@ -6,8 +6,9 @@ import re
 import unicodedata
 import xml.etree.ElementTree as ET
 from urllib.parse import urljoin, urlsplit, urlunsplit
-from .ats import fetch_feed, identify, parse_feed
-from .feed_pages import canonical_page_url, classify_feed_page, job_url_keys, same_site
+from .ats import SITE_FEED_PROVIDERS, SOFTGARDEN_FEED_PATH, fetch_feed, identify, parse_feed
+from .feed_pages import (PAGINATED_KEY, canonical_page_url, classify_feed_page, is_continuation, is_filtered_view,
+                         job_url_keys, same_site)
 from .html_jobs import extract_html_jobs, html_job_key, main_reading
 from .pages import (CAREER, JOB_DETAIL_PATH, JOB_LISTING_PATH, NON_JOB_SECTION_PATH,
                     clean_url, inspect_page)
@@ -15,6 +16,9 @@ from .pages import (CAREER, JOB_DETAIL_PATH, JOB_LISTING_PATH, NON_JOB_SECTION_P
 MAX_BROWSER_RENDER_PAGES = 4
 BROWSER_RENDER_REQUEST_LIMIT = 16
 MAX_PERSONIO_POSTING_SCOPES = 24
+PAGED_BOARD_DISCOVERY_PAGES = 5
+PAGED_BOARD_PROVIDERS = frozenset({'workday', 'onlyfy'})
+SERVER_RENDERED_BOARD_PROVIDERS = frozenset({'softgarden', 'successfactors', 'onlyfy'})
 _GENERIC_COMPANY_WORDS = {
     'ag', 'ev', 'gmbh', 'kg', 'mbh', 'company', 'group', 'holding', 'jobs', 'career',
     'karriere', 'catering', 'service', 'services', 'solutions', 'consulting', 'systems',
@@ -254,6 +258,78 @@ def _html_page_kinds(items, pages_by_url):
     own = {url: classify_feed_page(url, **values) for url, values in evidence.items()}
     listed = frozenset().union(*(evidence[url]['job_urls'] for url, kind in own.items() if kind == 'listing'))
     return {url: classify_feed_page(url, listed_job_urls=listed, **values) for url, values in evidence.items()}
+
+
+def _fold_result_pages(items, page_kinds, pages_by_url):
+    """Fold numbered pages and filtered searches into the listing page they belong to.
+
+    A numbered page folds only if the listing links onward, so its scan reads that page too.
+    A filtered search is dropped only if the listing itself shows every job it found.
+    """
+    listings = [item for item in items if page_kinds[item['url']] == 'listing' and main_reading(item['jobs'])]
+    for item in listings:
+        if item.get('next_url') and item.get('provider') != 'browser_html':
+            for job in item['jobs']:
+                job['raw_metadata'] = {**(job.get('raw_metadata') or {}), PAGINATED_KEY: True}
+    folded = {}
+    for item in listings:
+        url = item['url']
+        for listing in listings:
+            if listing is item or listing['url'] in folded:
+                continue
+            covered = is_filtered_view(url, listing['url']) and (
+                job_url_keys(item['jobs']) <= job_url_keys(listing['jobs']))
+            continued = (listing.get('next_url') and listing.get('provider') != 'browser_html'
+                         and is_continuation(url, listing['url']) and not is_continuation(listing['url'], url))
+            if not covered and not continued:
+                continue
+            if continued:
+                listing['jobs'].extend({**job, 'raw_metadata': {
+                    **(job.get('raw_metadata') or {}), PAGINATED_KEY: True, 'source_page_url': listing['url'],
+                }} for job in main_reading(item['jobs']))
+            folded[url] = listing['url']
+            pages_by_url.get(url, {})['html_folded_into'] = listing['url']
+            break
+    return [item for item in items if item['url'] not in folded]
+
+
+def _merge_moved_boards(boards):
+    """Name a career site by the host that finally served its feed, and keep each site once.
+
+    softgarden feeds are stored as ``schema_org``, as they are when a page links to them.
+    """
+    kept, seen = [], set()
+    for board in boards:
+        moved_to = board.pop('moved_to', None)
+        if board['provider'] in SITE_FEED_PROVIDERS and board['feed_state'] == 'parsed' and moved_to:
+            parts = urlsplit(moved_to)
+            board.update(feed_url=moved_to, board_url=f'{parts.scheme}://{parts.netloc}')
+            if board['provider'] == 'softgarden':
+                board['provider'] = 'schema_org'
+        key = (board['provider'], board['feed_url'])
+        if board['provider'] in SITE_FEED_PROVIDERS | {'schema_org'} and board['feed_state'] == 'parsed':
+            if key in seen:
+                continue
+            seen.add(key)
+        kept.append(board)
+    return kept
+
+
+def _without_native_board_pages(items, boards):
+    """Drop pages of a career site whose jobs its own feed already supplied."""
+    native = {}
+    for board in boards:
+        site_feed = (board['provider'] in SERVER_RENDERED_BOARD_PROVIDERS
+                     or urlsplit(board['feed_url'] or '').path == SOFTGARDEN_FEED_PATH)
+        if site_feed and board['feed_state'] == 'parsed':
+            complete, urls = native.get(_normalized_host(board['board_url']), (False, frozenset()))
+            native[_normalized_host(board['board_url'])] = (complete or board['complete'], urls | job_url_keys(board['jobs']))
+
+    def covered(item):
+        complete, urls = native.get(_normalized_host(item['url']), (False, frozenset()))
+        return complete or bool(urls) and job_url_keys(item['jobs']) <= urls
+
+    return [item for item in items if not covered(item)]
 
 
 def _listing_board_ancestor(url, pages_by_url, html_boards):
@@ -549,9 +625,12 @@ def discover(seed, client, max_pages=24, max_depth=5):
             if provider['feed_url']:
                 cached_response = feed_responses.get(source_key)
                 if cached_response is None:
-                    cached_response = fetch_feed(client,provider['provider'],provider['feed_url'],provider['board_url'])
+                    cached_response = fetch_feed(
+                        client,provider['provider'],provider['feed_url'],provider['board_url'],
+                        page_limit=PAGED_BOARD_DISCOVERY_PAGES if provider['provider'] in PAGED_BOARD_PROVIDERS else None)
                     feed_responses[source_key] = cached_response
                 fm,fb = cached_response
+                board['moved_to'] = fm.get('final_url')
                 board.update(feed_state=fm['state'],feed_http_status=fm.get('status'),capture=fm.get('capture'))
                 if fm.get('pagination'):
                     board['pagination'] = fm['pagination']
@@ -579,6 +658,8 @@ def discover(seed, client, max_pages=24, max_depth=5):
                                          complete=parsed['complete'],feed_state='parsed')
                     except ValueError as error:
                         board.update(feed_state='schema_error',error=str(error))
+                if provider['provider'] in SERVER_RENDERED_BOARD_PROVIDERS and board['feed_state'] != 'parsed':
+                    enqueue(provider.get('evidence_url') or provider['board_url'],95,depth+1,final,'ats_evidence')
             else:
                 evidence_url = provider.get('evidence_url') or provider['board_url']
                 enqueue(evidence_url,95,depth+1,final,'ats_evidence')
@@ -617,7 +698,10 @@ def discover(seed, client, max_pages=24, max_depth=5):
             {'url': item['url'], 'job_count': item.get('rejected_job_count', len(item['jobs'])),
              'reason': 'unverified_external_source'}
             for item in unverified_html_pages]
+    result['boards'] = _merge_moved_boards(result['boards'])
+    trusted_html_pages = _without_native_board_pages(trusted_html_pages, result['boards'])
     page_kinds = _html_page_kinds(trusted_html_pages, pages_by_url)
+    trusted_html_pages = _fold_result_pages(trusted_html_pages, page_kinds, pages_by_url)
     seen_html_jobs = {}
     for item in trusted_html_pages:
         unique_jobs = []

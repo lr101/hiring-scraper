@@ -5,7 +5,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
 from unittest.mock import patch
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper.app import discovery_worker, html_feed_consolidation as cleanup, worker
@@ -369,13 +369,78 @@ class CleanupTests(DatabaseCase):
             self.assertEqual(session.scalar(select(JobApplication.status)), "interview")
         self.assertEqual(self.run_cleanup(dry_run=False)["feeds_to_retire"], 0)
 
-    def test_postings_with_active_jobs_are_kept(self):
-        # Retiring them would stop the only scan that refreshes and closes their rows.
+    def test_postings_repeated_by_the_listing_are_merged_unless_you_used_them(self):
         with self.factory.begin() as session:
-            _, _, live = self.accurat(session, count=2, active_detail=True)
+            _, target, live = self.accurat(session, count=3, active_detail=True)
+            session.add(profile := UserProfile(name="Applicant", preferences={}))
+            session.flush()
+            jobs = {job.external_id: job for job in session.scalars(select(Job))}
+            session.add(JobApplication(job_id=jobs["detail-0"].id, profile_id=profile.id, status="interview"))
+            session.add(JobApplication(job_id=jobs["detail-1"].id, profile_id=profile.id, status="new",
+                                       auto_created=True))
+            jobs["detail-1"].first_seen_at = seen = utcnow() - timedelta(days=9)
+            listing_url = target.feed_url
+        before = self.jobs_snapshot(), self.feeds_snapshot()
+        expected = {"feeds_to_retire": 2, "duplicate_jobs_to_delete": 2, "skipped_protected_jobs": 1}
+        report = self.run_cleanup()
+        self.assertEqual({key: report[key] for key in expected}, expected)
+        self.assertEqual(before, (self.jobs_snapshot(), self.feeds_snapshot()))
         report = self.run_cleanup(dry_run=False)
-        self.assertEqual((report["feeds_to_retire"], report["skipped_active_jobs"]), (0, 2))
-        self.assertEqual(self.enabled(*live), [True, True])
+        self.assertEqual({key: report[key] for key in expected}, expected)
+        self.assertEqual(self.enabled(*live), [True, False, False])
+        with self.factory() as session:
+            jobs = {job.external_id: job for job in session.scalars(select(Job))}
+            self.assertEqual(set(jobs), {"card-0", "card-1", "card-2", "detail-0"})
+            self.assertTrue(all(job.is_active for job in jobs.values()))
+            self.assertEqual(jobs["card-1"].first_seen_at, seen)
+            self.assertEqual(jobs["card-1"].feed.feed_url, listing_url)
+            self.assertEqual(session.scalars(select(JobApplication.status).where(
+                JobApplication.job_id == jobs["detail-0"].id)).all(), ["interview"])
+        self.assertEqual(self.run_cleanup(dry_run=False)["feeds_to_retire"], 0)
+
+    def result_pages(self, session, *, source="test"):
+        company = self.company(session, "Accurat", self.career)
+        company.source = source
+        target = self.feed(session, company, self.career, status="windowed")
+        for index in range(4):
+            self.job(session, target, HOST + f"/job/{index}", f"card-{index}", title=TITLES[index])
+        feeds = []
+        for query, rows in (("?seite=2", (2, 3)), ("?ort=mainz", (0, 1)), ("?ort=berlin", (0, 9))):
+            feed = self.feed(session, company, self.career + query)
+            for index in rows:
+                self.job(session, feed, HOST + f"/job/{index}", f"{query}-{index}", title=(*TITLES, *TITLES)[index])
+            feeds.append(feed.id)
+        return feeds
+
+    def test_result_pages_and_filtered_searches_are_retired_once_the_listing_shows_every_job(self):
+        with self.factory.begin() as session:
+            page, covered, uncovered = self.result_pages(session)
+            unrelated = self.feed(session, session.scalar(select(Company)), self.career + "?mandant=2").id
+        report = self.run_cleanup(dry_run=False)
+        self.assertEqual((report["result_pages"], report["filtered_searches"]), (1, 2))
+        self.assertEqual((report["feeds_to_retire"], report["duplicate_jobs_to_delete"]), (2, 4))
+        self.assertEqual(self.enabled(page, covered, uncovered, unrelated), [False, False, True, True])
+        with self.factory() as session:
+            self.assertEqual(session.scalar(select(func.count()).select_from(Job)), 6)
+
+    def test_feeds_you_added_yourself_are_never_treated_as_result_pages(self):
+        with self.factory.begin() as session:
+            feeds = self.result_pages(session, source="managed_feed")
+        self.assertEqual(self.run_cleanup(dry_run=False)["feeds_to_retire"], 0)
+        self.assertEqual(self.enabled(*feeds), [True] * 3)
+
+    def test_twin_that_changes_before_the_lock_is_kept(self):
+        with self.factory.begin() as session:
+            page, covered, _ = self.result_pages(session)
+        original = cleanup.reserve_job_source_rows
+
+        def close_card(session, ids):
+            original(session, ids)
+            session.execute(update(Job).where(Job.external_id == "card-0").values(is_active=False))
+
+        with patch.object(cleanup, "reserve_job_source_rows", close_card):
+            self.assertEqual(self.run_cleanup(dry_run=False)["feeds_to_retire"], 1)
+        self.assertEqual(self.enabled(page, covered), [False, True])
 
     def test_uncovered_shared_and_unlisted_postings_are_kept(self):
         with self.factory.begin() as session:

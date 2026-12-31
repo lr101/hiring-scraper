@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from datetime import datetime, time, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from hiring_scraper.app.models import Job, JobFeed
+from hiring_scraper.app.models import AutoApplySettings, Company, Job, JobFeed, ProfileJobMatch
+
+GROWING_FEED_WINDOW = timedelta(days=7)
+MATCHING_FEED_WINDOW = timedelta(days=14)
+FIRST_IMPORT_SPAN = timedelta(days=1)
+SCAN_BACKLOG_LIMIT = timedelta(hours=1)
+DEFAULT_MATCHING_FEED_HOURS = 2
+DEFAULT_GROWING_FEED_HOURS = 6
 
 
 def parse_employee_count(value):
@@ -136,17 +144,69 @@ def refresh_company_rank(session, company, now, discovery_result=None, *, fresh_
     company.ranking_updated_at = now
 
 
+def _staggered(key, interval):
+    fraction = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], 'big') / (2 ** 64 - 1)
+    return interval * (0.8 + 0.2 * fraction)
+
+
 def _next_due(company, key, now):
     if company.crawl_paused:
         return None
-    interval = max(1, company.crawl_interval_days or 7)
-    fraction = int.from_bytes(hashlib.sha256(key.encode()).digest()[:8], 'big') / (2 ** 64 - 1)
-    return _aware(now) + timedelta(days=interval * (0.8 + 0.2 * fraction))
+    return _aware(now) + _staggered(key, timedelta(days=max(1, company.crawl_interval_days or 7)))
 
 
 def next_company_due(company, now):
     return _next_due(company, f'company:{company.id}:{company.source}:{company.source_id}', now)
 
 
+def _feed_key(company, feed):
+    return f'feed:{company.id}:{feed.id}:{feed.feed_url}'
+
+
 def next_feed_due(company, feed, now):
-    return _next_due(company, f'feed:{company.id}:{feed.id}:{feed.feed_url}', now)
+    return _next_due(company, _feed_key(company, feed), now)
+
+
+def _interval_hours(name, default):
+    try:
+        return max(1, int(os.getenv(name) or default))
+    except ValueError:
+        return default
+
+
+def _scan_backlog(session, now):
+    return session.scalar(select(JobFeed.id).join(Company).where(
+        JobFeed.next_scan_at < now - SCAN_BACKLOG_LIMIT, JobFeed.enabled.is_(True),
+        Company.crawl_paused.is_(False)).limit(1)) is not None
+
+
+def _productive_interval(session, feed, now):
+    first, latest = session.execute(select(func.min(Job.first_seen_at), func.max(Job.first_seen_at)).where(
+        Job.feed_id == feed.id)).one()
+    if latest is None:
+        return None
+    first, latest = _aware(first), _aware(latest)
+    if latest - first < FIRST_IMPORT_SPAN or latest < now - MATCHING_FEED_WINDOW:
+        return None
+    min_score = session.scalar(select(AutoApplySettings.min_score).where(AutoApplySettings.id == 1))
+    if min_score is None:
+        min_score = AutoApplySettings.__table__.c.min_score.default.arg
+    matched = session.scalar(select(ProfileJobMatch.job_id).join(Job, Job.id == ProfileJobMatch.job_id).where(
+        Job.feed_id == feed.id, Job.first_seen_at >= now - MATCHING_FEED_WINDOW,
+        ProfileJobMatch.match_score >= min_score,
+        ProfileJobMatch.match_tier.notin_(('pending', 'unscorable', 'unlikely'))).limit(1))
+    if matched is not None:
+        return timedelta(hours=_interval_hours('MATCHING_FEED_SCAN_INTERVAL_HOURS', DEFAULT_MATCHING_FEED_HOURS))
+    if latest >= now - GROWING_FEED_WINDOW and not _scan_backlog(session, now):
+        return timedelta(hours=_interval_hours('FEED_SCAN_INTERVAL_HOURS', DEFAULT_GROWING_FEED_HOURS))
+    return None
+
+
+def next_productive_feed_due(session, company, feed, now):
+    """Return the next scan time, sooner for feeds that keep adding jobs or recently added a match."""
+    due = next_feed_due(company, feed, now)
+    if due is None or feed.provider == 'arbeitsagentur':
+        return due
+    now = _aware(now)
+    interval = _productive_interval(session, feed, now)
+    return due if interval is None else min(due, now + _staggered(_feed_key(company, feed), interval))

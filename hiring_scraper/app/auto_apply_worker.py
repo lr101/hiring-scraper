@@ -17,6 +17,7 @@ LOG = logging.getLogger(__name__)
 POLL_SECONDS = max(2, int(os.getenv('AUTO_APPLY_POLL_SECONDS', '10')))
 SEND_PAUSE_SECONDS = max(0, int(os.getenv('AUTO_APPLY_SEND_PAUSE_SECONDS', '30')))
 SUPERSEDE_SWEEP_SECONDS = max(30, int(os.getenv('AUTO_APPLY_SUPERSEDE_SWEEP_SECONDS', '300')))
+TOP_MATCH_ALERT_SECONDS = 60
 STOP = threading.Event()
 
 
@@ -157,6 +158,11 @@ def run_cycle(state: dict, *, session_factory=None, fetch_fn=None, smtp_connect=
             if outcome in ('sent', 'dry_run_done', 'uncertain', 'needs_manual'):
                 pause = SEND_PAUSE_SECONDS if send_pause_seconds is None else send_pause_seconds
                 state['next_send_at'] = time.monotonic() + pause
+        if time.monotonic() >= state.get('next_alert_at', 0.0):
+            state['next_alert_at'] = time.monotonic() + TOP_MATCH_ALERT_SECONDS
+            step('top match alert', lambda: auto_apply.send_top_match_alert_once(
+                session_factory=factory, smtp_connect=smtp_connect,
+            ))
         step('digest', lambda: auto_apply.send_form_ready_notifications_once(
             session_factory=factory, smtp_connect=smtp_connect, respect_interval=True,
         ))

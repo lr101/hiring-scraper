@@ -166,7 +166,7 @@ def canonical_feed_descriptor(
     if not normalized_url:
         return None
 
-    if provider in HTML_PROVIDER_FAMILY:
+    if provider in HTML_PROVIDER_FAMILY or provider == "softgarden":
         base = f"html|{normalized_url}"
     elif provider == "personio":
         parts = urlsplit(normalized_url)

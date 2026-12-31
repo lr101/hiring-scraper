@@ -5,12 +5,14 @@ from sqlalchemy.orm import Session
 
 from hiring_scraper.app.models import Company
 
-_SHARED_HOSTS = {
+_APPLICATION_SYSTEM_HOSTS = {
     'greenhouse.io', 'lever.co', 'personio.de', 'personio.com', 'ashbyhq.com',
     'recruitee.com', 'smartrecruiters.com', 'myworkdayjobs.com', 'softgarden.io',
     'softgarden.de', 'onlyfy.jobs', 'successfactors.eu', 'successfactors.com',
-    'workable.com', 'teamtailor.com', 'breezy.hr', 'join.com', 'helixjobs.com',
-    'linkedin.com', 'indeed.com', 'stepstone.de', 'xing.com', 'arbeitsagentur.de',
+    'workable.com', 'teamtailor.com', 'breezy.hr', 'join.com',
+}
+_JOB_BOARD_HOSTS = {
+    'helixjobs.com', 'linkedin.com', 'indeed.com', 'stepstone.de', 'xing.com', 'arbeitsagentur.de',
 }
 _CAREER_SUBDOMAINS = {'careers', 'career', 'jobs', 'job', 'karriere', 'recruiting', 'recruitment'}
 
@@ -27,9 +29,17 @@ def company_domain(url: str) -> str:
     return domain
 
 
-def is_hosted_job_site(url: str) -> bool:
+def _is_hosted_on(url: str, hosts: set[str]) -> bool:
     domain = website_domain(url)
-    return any(domain == shared or domain.endswith('.' + shared) for shared in _SHARED_HOSTS)
+    return any(domain == host or domain.endswith('.' + host) for host in hosts)
+
+
+def is_hosted_job_site(url: str) -> bool:
+    return _is_hosted_on(url, _APPLICATION_SYSTEM_HOSTS | _JOB_BOARD_HOSTS)
+
+
+def is_application_system(url: str) -> bool:
+    return _is_hosted_on(url, _APPLICATION_SYSTEM_HOSTS)
 
 
 def find_company_by_website(session: Session, url: str) -> Company | None:

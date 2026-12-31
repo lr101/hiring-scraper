@@ -296,7 +296,7 @@ export default function AutoApplicationPreview({
   async function runAction(
     key: string,
     path: string,
-    { body, notice }: { body?: Record<string, unknown>; notice: string },
+    { body, notice }: { body?: Record<string, unknown>; notice: string | ((data: { state?: string } | null) => string) },
   ) {
     setBusyAction(key)
     setActionError('')
@@ -312,7 +312,7 @@ export default function AutoApplicationPreview({
         throw new Error(typeof data?.detail === 'string' ? data.detail : 'Could not update this application.')
       }
       setConfirmNotSent(false)
-      setActionNotice(notice)
+      setActionNotice(typeof notice === 'string' ? notice : notice(data))
       invalidateCache(cacheKey =>
         cacheKey.startsWith(`${API}/api/v1/applications?`)
         || (detail?.job_id != null && cacheKey.startsWith(`${API}/api/v1/jobs/${detail.job_id}`)),
@@ -477,7 +477,11 @@ export default function AutoApplicationPreview({
                 onClick={() => void runAction(
                   'approve',
                   `/api/v1/auto-apply/applications/${detail.id}/approve`,
-                  { notice: 'Approved for sending.' },
+                  {
+                    notice: data => data?.state === 'ready'
+                      ? 'Approved for sending.'
+                      : 'Not sent yet. The application route changed, so Radius is preparing it again.',
+                  },
                 )}
               >
                 {busyAction === 'approve'

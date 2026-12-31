@@ -9,10 +9,17 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from .description import description_text
-from .feed_pages import single_posting_page
+from .onlyfy import board_from_page as onlyfy_board_from_page
+from .successfactors import FEED_PATH as SUCCESSFACTORS_FEED_PATH
+from .feed_pages import PAGINATED_KEY, canonical_page_url, is_continuation, single_posting_page
 
 SMARTRECRUITERS_PAGE_LIMIT = 25
 LEVER_PAGE_LIMIT = 25
+HTML_LISTING_PAGE_LIMIT = 10
+WORKDAY_PAGE_LIMIT = 25
+ONLYFY_PAGE_LIMIT = 25
+SITE_FEED_PROVIDERS = frozenset({'softgarden', 'successfactors'})
+SOFTGARDEN_FEED_PATH = '/jobs.feed.json'
 
 
 def _env_page_limit(name: str, default: int) -> int:
@@ -33,8 +40,22 @@ def lever_page_limit() -> int:
     return _env_page_limit('LEVER_PAGE_LIMIT', LEVER_PAGE_LIMIT)
 
 
+def html_listing_page_limit() -> int:
+    return _env_page_limit('HTML_LISTING_PAGE_LIMIT', HTML_LISTING_PAGE_LIMIT)
+
+
+def workday_page_limit() -> int:
+    return _env_page_limit('WORKDAY_PAGE_LIMIT', WORKDAY_PAGE_LIMIT)
+
+
+def onlyfy_page_limit() -> int:
+    return _env_page_limit('ONLYFY_PAGE_LIMIT', ONLYFY_PAGE_LIMIT)
+
+
+_SOFTGARDEN_SITE = re.compile(r'([a-z0-9-]+)\.career\.softgarden\.de', re.I)
 _SOFTGARDEN_HOST = re.compile(r'[a-z0-9-]+\.softgarden\.(?:io|de)', re.I)
 _SINGLE_REQUEST_HTML_PROVIDERS = frozenset({'schema_org', 'html_jobs', 'external_html', 'rss', 'telekom'})
+PAGINATED_HTML_PROVIDERS = frozenset({'html_jobs', 'external_html'})
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
@@ -167,7 +188,96 @@ def _fetch_smartrecruiters_pages(client, feed_url, board_url, first_metadata, fi
     return metadata, first_body
 
 
+def _html_feed_result(extraction, body, board_url):
+    from .html_jobs import main_reading
+
+    complete = extraction['complete']
+    if not main_reading(extraction['jobs']):
+        text = body.decode('utf-8', 'replace') if isinstance(body, bytes) else str(body)
+        if not re.search(r'no (?:current |open )?(?:job|position|vacanc)|keine (?:offenen? )?stellen|keine jobs',
+                         text, re.I):
+            complete = False
+    if not complete and single_posting_page(board_url, extraction):
+        return {'jobs': extraction['jobs'], 'complete': False, 'expected_partial': True}
+    return {'jobs': extraction['jobs'], 'complete': complete}
+
+
+def _follow_html_listing(metadata, body, board_url, request, *, page_limit):
+    """Read a listing's following pages. A paginated read is ``windowed``: it never closes jobs by omission."""
+    from .html_jobs import extract_html_jobs, main_reading
+
+    try:
+        extraction = extract_html_jobs(body, board_url)
+    except (ValueError, TypeError):
+        return metadata
+    metadata = {**metadata, 'parsed_feed': _html_feed_result(extraction, body, board_url)}
+    next_url = extraction.get('next_url')
+    if not next_url or metadata['parsed_feed'].get('expected_partial') or not main_reading(extraction['jobs']):
+        return metadata
+    jobs = {str(job['id']): job for job in extraction['jobs']}
+    urls = {canonical_page_url(job.get('url')) for job in extraction['jobs']}
+    pagination = {'complete': False, 'page_limit': page_limit, 'pages': [], 'error': None}
+    metadata['pagination'] = pagination
+    visited = {canonical_page_url(url) for url in (board_url, metadata.get('final_url')) if url}
+    windowed = True
+    for _ in range(page_limit - 1):
+        if canonical_page_url(next_url) in visited:
+            pagination['error'] = 'The listing linked back to a page that was already read'
+            break
+        visited.add(canonical_page_url(next_url))
+        try:
+            page_metadata, page_body = request(next_url)
+        except (OSError, ValueError, TypeError) as error:
+            page_metadata, page_body = {'state': 'network_error', 'error': str(error)}, b''
+        final_url = page_metadata.get('final_url') or next_url
+        pagination['pages'].append({'url': final_url, 'state': page_metadata.get('state'),
+                                    'status': page_metadata.get('status')})
+        if page_metadata.get('state') != 'ok':
+            pagination['error'] = 'Listing continuation failed: ' + str(
+                page_metadata.get('error') or page_metadata.get('status') or page_metadata.get('state'))
+            windowed = False
+            break
+        if not is_continuation(final_url, board_url):
+            pagination['error'] = 'The next page redirected away from the listing'
+            break
+        try:
+            extraction = extract_html_jobs(page_body, final_url)
+        except (ValueError, TypeError) as error:
+            pagination['error'] = 'Listing continuation could not be read: ' + str(error)
+            windowed = False
+            break
+        added = 0
+        for job in main_reading(extraction['jobs']):
+            url = canonical_page_url(job.get('url'))
+            if url is None or url in urls or url in visited or str(job['id']) in jobs:
+                continue
+            urls.add(url)
+            jobs[str(job['id'])] = job
+            added += 1
+        if not added:
+            pagination['error'] = 'The next page repeated the same jobs'
+            break
+        next_url = extraction.get('next_url')
+        if not next_url:
+            pagination['complete'] = True
+            break
+    else:
+        pagination['error'] = 'Listing page cap reached'
+    for job in jobs.values():
+        job['raw_metadata'] = {**(job.get('raw_metadata') or {}), PAGINATED_KEY: True}
+    metadata['parsed_feed'] = {'jobs': list(jobs.values()), 'complete': False, 'windowed': windowed}
+    return metadata
+
+
 def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=None, pace=None, page_limit=None):
+    if provider == 'workday':
+        from .workday import fetch_board
+        return fetch_board(client, feed_url, board_url, pace=pace,
+                           page_limit=workday_page_limit() if page_limit is None else max(1, int(page_limit)))
+    if provider == 'onlyfy':
+        from .onlyfy import fetch_board
+        return fetch_board(client, feed_url, pace=pace,
+                           page_limit=onlyfy_page_limit() if page_limit is None else max(1, int(page_limit)))
     query = None
     partial = False
     smartrecruiters_parts = smartrecruiters_query = None
@@ -209,11 +319,29 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
         if provider == 'browser_html':
             from .browser import render_public_page
             return render_public_page(client, url)
+        if provider in SITE_FEED_PROVIDERS or (
+                provider == 'schema_org' and urlsplit(url).path == SOFTGARDEN_FEED_PATH
+                and urlsplit(url).scheme == 'https'):
+            return client.get_site_feed(url, headers)
         if provider in _SINGLE_REQUEST_HTML_PROVIDERS:
             return _get_conditional(client, url, headers)
         return client.get_feed(url, headers) if headers else client.get_feed(url)
 
     metadata, body = request(feed_url, conditional_headers)
+    if provider in PAGINATED_HTML_PROVIDERS:
+        if metadata.get('state') != 'ok' or metadata.get('status') == 304:
+            return metadata, body
+        limit = html_listing_page_limit() if page_limit is None else max(1, int(page_limit))
+        return _follow_html_listing(metadata, body, board_url, request, page_limit=limit), body
+    if provider == 'successfactors':
+        if metadata.get('state') != 'ok' or metadata.get('status') == 304:
+            return metadata, body
+        from .successfactors import confirm_inventory
+        try:
+            parsed = parse_feed(provider, body, metadata.get('final_url') or board_url)
+        except ValueError as error:
+            return {**metadata, 'schema_error': str(error)}, body
+        return {**metadata, 'parsed_feed': confirm_inventory(client, parsed, board_url, pace=pace)}, body
     if provider == 'smartrecruiters':
         if metadata.get('state') != 'ok' or metadata.get('status') == 304:
             return metadata, body
@@ -727,6 +855,21 @@ def identify(url):
         provider = 'ashby'
         board = f'https://{host}/{tenant}'
         feed = f'https://api.ashbyhq.com/posting-api/job-board/{tenant}'
+    elif host.endswith('.myworkdayjobs.com'):
+        from .workday import board_from_page
+        workday = board_from_page(url)
+        if workday is None:
+            return None
+        provider, tenant, board, feed = 'workday', workday.tenant, workday.board_url, workday.feed_url
+    elif onlyfy_board_from_page(url) is not None:
+        onlyfy = onlyfy_board_from_page(url)
+        provider, tenant, board, feed = 'onlyfy', onlyfy.tenant, onlyfy.board_url, onlyfy.feed_url
+    elif softgarden_site := _SOFTGARDEN_SITE.fullmatch(host):
+        provider, tenant, board = 'softgarden', softgarden_site[1], f'https://{host}'
+        feed = board + SOFTGARDEN_FEED_PATH
+    elif p.path == SUCCESSFACTORS_FEED_PATH and p.scheme == 'https' and not p.query and p.netloc.casefold() == host:
+        provider, tenant, board = 'successfactors', host, f'https://{host}'
+        feed = board + p.path
     elif host.endswith('.recruitee.com'):
         try:
             port = p.port
@@ -740,16 +883,15 @@ def identify(url):
         provider, tenant, board = 'recruitee', host.split('.')[0], f'https://{host}'
         feed = board + '/api/feeds/offers.xml'
     else:
-        suffixes = {'myworkdayjobs.com':'workday', 'softgarden.io':'softgarden',
+        suffixes = {'softgarden.io':'softgarden',
                     'softgarden.de':'softgarden',
-                    'helixjobs.com':'helix', 'onlyfy.jobs':'onlyfy',
+                    'helixjobs.com':'helix',
                     'successfactors.eu':'successfactors', 'successfactors.com':'successfactors'}
         for suffix, name in suffixes.items():
             if host.endswith('.' + suffix):
                 if host.split('.')[0] in {'api','app','static','cdn','www','assets'}: continue
                 if name == 'softgarden' and host in {'jhfiles.s3.softgarden.de', 'jobdb.softgarden.de'}: continue
                 if name == 'softgarden' and (host.split('.')[0] == 'certificate' or re.search(r'/(?:imprint|impressum|data-security|privacy|datenschutz|agb|terms?|sign-in|sign-up|login|register)(?:/|$)',p.path,re.I)): continue
-                if name == 'workday' and (not re.fullmatch(r'[\w-]+\.wd[0-9]+\.myworkdayjobs\.com', host) or p.path.startswith('/wday/') or not p.path.strip('/')): continue
                 if name == 'successfactors':
                     tenant = parse_qs(p.query).get('company', [''])[0]
                     if not tenant or not re.search(r'career',p.path,re.I): continue
@@ -931,23 +1073,14 @@ def parse_feed(provider, body, board_url):
                         job[field] = row[key].strip()
                 jobs.append(job)
             return {'jobs':jobs, 'complete':False, 'expected_partial':True}
+        if provider == 'successfactors':
+            from .successfactors import parse_feed as parse_successfactors
+            return parse_successfactors(body, board_url)
         if provider == 'recruitee':
             return _parse_recruitee(body, board_url)
         if provider in {'html_jobs', 'external_html', 'browser_html'}:
             from .html_jobs import extract_html_jobs
-            from .html_jobs import main_reading
-            parsed = extract_html_jobs(body, board_url)
-            complete = parsed['complete']
-            if not main_reading(parsed['jobs']):
-                rendered_text = body.decode('utf-8', 'replace') if isinstance(body, bytes) else str(body)
-                explicit_empty = re.search(
-                    r'no (?:current |open )?(?:job|position|vacanc)|keine (?:offenen? )?stellen|keine jobs',
-                    rendered_text, re.I)
-                if not explicit_empty:
-                    complete = False
-            if not complete and single_posting_page(board_url, parsed):
-                return {'jobs':parsed['jobs'],'complete':False,'expected_partial':True}
-            return {'jobs':parsed['jobs'],'complete':complete}
+            return _html_feed_result(extract_html_jobs(body, board_url), body, board_url)
         if provider == 'personio':
             root = ET.fromstring(body)
             if root.tag != 'workzag-jobs':
@@ -990,7 +1123,7 @@ def parse_feed(provider, body, board_url):
                 return {'jobs':jobs,'complete':False,'expected_partial':True}
         else:
             data = json.loads(body)
-            if provider == 'schema_org':
+            if provider in {'schema_org', 'softgarden'}:
                 if data.get('@type') != 'DataFeed' or not isinstance(data.get('dataFeedElement'), (list, dict)):
                     raise ValueError('Expected schema.org DataFeed with dataFeedElement')
                 rows = data['dataFeedElement']

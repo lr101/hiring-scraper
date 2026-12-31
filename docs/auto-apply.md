@@ -39,13 +39,26 @@ re-checks call it. A job must be active, unexpired, not on LinkedIn, freshly sco
 (current `score_version`, no pending rematch), eligible (never `match_tier = 'unlikely'`,
 `eligible = false`, or unverified language/work-authorization gates) and inside the score band.
 It must also pass the duplicate and activity rules above. Live email and
-autonomous websites also need a fresh sheet. Every live job also needs room under the daily limit.
+autonomous websites also need a fresh sheet. Both also need room under the daily limit.
 
 The daily limit is editable in Settings from 1 to 100 (default 25) and resets at midnight UTC. Both
-channels share it. A live application uses one slot when it is sent or attempted, or when it could
-not be sent and first moves to `needs_manual` (`manual_at`), including `form_ready` and
-`ambiguous_channel` rows. Re-checking a row does not use another slot unless it is then sent on a
-later day. Dismissing it does not free the slot. Dry runs never count.
+channels share it. Only live applications Radius actually sent count, including ones that bounced
+later. An attempt holds a slot while it is in flight (`sending`) and frees it if it ends as
+`needs_manual` or `uncertain`. Confirming an `uncertain` attempt as sent counts it on the day it was
+attempted. Rows that need review, applications you complete yourself and dry runs never count.
+
+### Website first, email last
+
+`resolve_channel()` picks the website whenever Radius can use it. An application goes out by email only when:
+
+* **website automation is on** and the browser reports `form_unavailable`: the exact job is open but has no
+  working application form; or
+* **website automation is off**, the posting names one application address, and no application form is
+  known (no separate `apply_url`, and the posting is not hosted on an applicant tracking system); or
+* the **Website applications** channel is off, so email is the only channel you allow.
+
+Unsent rows follow this rule when it changes their route. They return to `preparing`, and any earlier
+approval is cleared.
 
 ### Approval queue and circuit breaker
 
@@ -89,8 +102,9 @@ reason skips it.
 
 ### Planning and preparation
 
-The planner walks the score band (highest first) with a rotating cursor and keeps at most five
-rows in flight per mode. Each planned row records its channel, target, vacancy key and company
+The planner walks the score band (highest first) with a rotating cursor. Per mode, at most five
+rows are being worked on at once. Rows waiting for you have their own limit: the daily limit, but
+at least 25. Each planned row records its channel, target, vacancy key and company
 keys. Preparation queues the normal AI document preparation (`cv` → `letter` → `review`) in the job's
 unambiguous language, waits for `review` completion and both PDFs to pass strict readability, page-limit,
 and layout checks (with zero high-severity grounding findings or fallback drafts), then moves email and
@@ -100,6 +114,11 @@ instructions, fallback drafts, or strict PDF/finding failures route to `needs_ma
 documents route to `needs_manual` unless `require_approval` is enabled (in which case they wait in
 `awaiting_approval` for explicit human sign-off). When ChatGPT is unavailable the row waits without using
 up an attempt.
+
+Documents you request yourself are prepared first, then jobs at or above the manual score, then
+other automatic work. A second set is prepared in parallel only while the AI provider reports usage
+below `RADIUS_PARALLEL_PREPARATION_QUOTA_PERCENT` (default 70). Providers that report no usage,
+such as Claude, prepare one at a time. `RADIUS_PREPARATION_LANES=1` turns the second one off.
 
 ### Recovering applications in Needs manual
 
@@ -198,11 +217,10 @@ without retrying an ambiguous click error, then refuses further mutations. `conf
 requires newly visible text explicitly confirming application receipt; registration success is not
 sufficient. Confirmed receipt moves the ledger to `sent` and Journey to `automated_application`. An
 unclear result, browser crash or timeout becomes `uncertain`, retains receipts and is never
-automatically retried. When the web form fails to complete *before* any submission attempt
-(`submit_clicked = false`, e.g., CAPTCHA, account/OTP wall, missing fact, or unavailable form) and
-SMTP + email channel are enabled, Radius checks `form_outcome` and only falls back to email for
-channel blockers (never for `posting_gone`, `posting_unclear`, or `not_eligible` outcomes, and never
-when the posting globally prohibits email applications). Before planning or sending, `posting_readiness`
+automatically retried. When the browser reports `form_unavailable` *before* any submission attempt
+(`submit_clicked = false`) and SMTP + email channel are enabled, Radius falls back to email, unless the
+posting prohibits email applications. A CAPTCHA, login, missing fact or untyped failure means a form
+may exist, so the row becomes `needs_manual` instead. Before planning or sending, `posting_readiness`
 rejects explicitly expired postings and holds foreign-country or unusually thin postings for review.
 Fallback email discovery requires an unambiguous, non-forbidden employer email address that either
 carries explicit application intent or is a recruiting mailbox on the employer's domain (never
@@ -211,7 +229,7 @@ same verified CV and cover letter PDFs. Before sending by email, Radius also ver
 recipient-to-salutation consistency, posting-requested salary, start date, and reference codes, and
 email attachment size limits, routing missing or mismatched items to `needs_manual` with a specific
 reason. Changing a row's recipient clears any prior approval. If no valid fallback email exists, a
-known blocker becomes `needs_manual` and retains its reservation and daily slot unless the applicant
+known blocker becomes `needs_manual` and retains its reservation unless the applicant
 dismisses a never-submitted form in Journey (`not_interested`) or resolves it with explicit
 `confirm_not_sent`.
 
@@ -241,6 +259,12 @@ Each digest is one table (status, role, company, score, note) followed by a shor
 hours" table. Every role links to its job page in Radius (`RADIUS_PUBLIC_URL/jobs/<id>`), not to
 the employer's site, so its data and Journey status stay one click away. Without a public
 `RADIUS_PUBLIC_URL` the roles are listed without links.
+
+### Top-match alerts
+
+Jobs at or above the manual score are emailed as soon as their documents are ready, checked every
+minute, under the same recipient rules as digests. Each job is announced once, so the next digest
+leaves it out.
 
 ## Google Sheet of manual applications
 

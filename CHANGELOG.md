@@ -15,11 +15,17 @@
 - Review tailored CVs and letters, export PDFs, attach supporting files and fill website forms for manual submission.
 - Opt into dry-run application planning, email or website delivery, digest reminders, read-only sheet imports and employer reply tracking.
 - Filter paused applications by reason and mode, then re-evaluate the backlog after fixing a blocker. Radius can also shorten AI drafts to fix PDF layout problems.
+- Read Workday, softgarden, SuccessFactors and onlyfy job boards directly, with full job descriptions. SuccessFactors works for career sites on the employer's own domain.
+- Get an email as soon as the documents for a top match are ready.
 - Review missing job keywords that match your CV or profile, and allow grounded updates to the CV skills section during tailoring. Radius checks the wording again after AI edits and flags omissions for review.
 
 ### Changed
 
-- The daily auto-apply limit can be set up to 100. It now also counts live applications that could not be sent and need manual work.
+- The daily auto-apply limit can be set up to 100. It counts only applications Radius actually sent, not those that need review.
+- Auto-apply uses the employer's website first and emails an application only when there is no working application form. CAPTCHAs, logins and missing facts now wait in To review instead of switching to email.
+- Applications waiting for your review no longer block auto-apply planning. They have their own limit of at least 25.
+- Feeds that recently added a match are scanned every 2 hours. Documents for top matches are prepared first, and two sets run at once while enough AI quota is left.
+- HTML job lists are read across their result pages. The feed cleanup command also retires result pages, filtered searches and duplicate postings.
 - Application preparation now highlights one context-sensitive next action, opens ready jobs directly on their recommended submission tab, flushes unsaved draft edits before sending, defaults the mobile browser handoff sheet open on narrow screens with pre-warmed PDFs, and restores one-tap Mark as applied in Journey rows.
 - Matching v3 surfaces mandatory-skill coverage counts with a bounded score penalty and `possible` tier cap when most must-haves are unverified (keeping jobs eligible), excludes education from professional work-domain scoring, factors in years of experience and larger junior-to-senior gaps, and applies live Journey dismissal/progress feedback.
 - Profiles support an optional `house_number` field across the UI and form filler, and Auto-apply settings highlights empty ATS-critical profile fields (`postal_code`, `house_number`, `birth_date`, `notice_period`).

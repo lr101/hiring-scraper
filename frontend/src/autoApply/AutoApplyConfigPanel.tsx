@@ -227,7 +227,6 @@ export function AutoApplyConfigPanel({
   const notifyConfigured = Boolean(notify?.configured)
   const dryRunDoneCount = counts.dry_run_done ?? 0
   const usedToday = counts.used_today ?? 0
-  const manualToday = counts.manual_today ?? 0
   const dailyCap = Math.max(1, counts.daily_limit ?? settings.daily_limit)
   const thresholdsDirty =
     Number(minScore) !== settings.min_score ||
@@ -250,7 +249,7 @@ export function AutoApplyConfigPanel({
         <div className="settings-row">
           <div className="settings-row-label">
             <h3 id={modeHeadingId}>Mode &amp; channels</h3>
-            <p>Dry run prepares documents and previews applications without contacting employers. Live mode submits by email or website between 07:00 and 22:00 within the shared daily cap. Sent applications appear under <strong>Applied</strong> in Journey; anything needing manual intervention appears in <strong>To review</strong>.</p>
+            <p>Dry run prepares documents and previews applications without contacting employers. Live mode submits between 07:00 and 22:00 within the shared daily cap. It uses the employer's website and emails only when there is no application form. Sent applications appear under <strong>Applied</strong> in Journey; anything needing manual intervention appears in <strong>To review</strong>.</p>
           </div>
           <div className="settings-row-control">
             <div className="settings-segmented" role="radiogroup" aria-labelledby={modeHeadingId}>
@@ -280,8 +279,7 @@ export function AutoApplyConfigPanel({
               </p>
             )}
             <p className="settings-note">
-              Today: <strong>{usedToday}/{dailyCap}</strong> live applications
-              {manualToday > 0 && ` (${manualToday} ${manualToday === 1 ? 'needs' : 'need'} you)`}
+              Today: <strong>{usedToday}/{dailyCap}</strong> applications sent
               {sendWindow && (
                 <>
                   {' · '}
@@ -372,7 +370,7 @@ export function AutoApplyConfigPanel({
         <div className="settings-row">
           <div className="settings-row-label">
             <h3>Score band &amp; daily limit</h3>
-            <p>Auto-apply targets eligible matches between the minimum score and manual threshold. Very fitting matches at or above the manual threshold stay for you. The daily limit counts sent applications and those that could not be sent and need you. It resets at midnight UTC.</p>
+            <p>Auto-apply targets eligible matches between the minimum score and manual threshold. Very fitting matches at or above the manual threshold stay for you. The daily limit counts only applications Radius actually sent. It resets at midnight UTC.</p>
           </div>
           <div className="settings-row-control">
             <form

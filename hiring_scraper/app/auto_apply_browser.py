@@ -108,10 +108,9 @@ Ending the run: ALWAYS pass `outcome` to finish. Radius decides from it whether 
   (for example, the posting only accepts applications by email, or the form is broken before submission).
 - outcome="captcha", "account_or_otp" or "missing_fact": that blocker stopped you before submission.
 - outcome="completed": only after confirm_submission succeeded.
-- For form_unavailable, captcha, account_or_otp and missing_fact, when the employer page gives an
-  application email address, do NOT claim submission; call finish(summary, needs_user, outcome,
-  fallback_email="<exact employer email>") so Radius can fall back to email if enabled. Never pass
-  fallback_email for posting_gone, posting_unclear or not_eligible.
+- For form_unavailable, when the employer page gives an application email address, do NOT claim
+  submission; call finish(summary, needs_user, outcome, fallback_email="<exact employer email>") so
+  Radius can fall back to email if enabled. Never pass fallback_email for any other outcome.
 
 Accounts: use the applicant contact email. For password and password-confirmation inputs call
 account_password(ref), which creates or reuses a stored password for THIS origin and email.

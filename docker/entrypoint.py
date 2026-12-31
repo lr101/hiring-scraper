@@ -253,7 +253,8 @@ WORKER_MODULES = (
     "auto_apply_worker",
 )
 WORKER_POOL = {"HIRING_DB_POOL_SIZE": "2", "HIRING_DB_MAX_OVERFLOW": "1"}
-PREPARATION_POOL = {"HIRING_DB_POOL_SIZE": "2", "HIRING_DB_MAX_OVERFLOW": "1"}
+SMALL_POOL = {"HIRING_DB_POOL_SIZE": "2", "HIRING_DB_MAX_OVERFLOW": "1"}
+PREPARATION_POOL = {"HIRING_DB_POOL_SIZE": "3", "HIRING_DB_MAX_OVERFLOW": "2"}
 API_POOL = {"HIRING_DB_POOL_SIZE": "10", "HIRING_DB_MAX_OVERFLOW": "10"}
 API_COMMAND = ["uvicorn", "hiring_scraper.app.api:app", "--host", "0.0.0.0", "--port", "8000"]
 
@@ -280,9 +281,10 @@ def _discovery_pool() -> dict[str, str]:
 
 
 def _worker_pool(module: str) -> dict[str, str]:
-    small = {"application_preparation_worker", "job_analysis_worker", "auto_apply_worker"}
-    if module in small:
+    if module == "application_preparation_worker":
         return PREPARATION_POOL
+    if module in {"job_analysis_worker", "auto_apply_worker"}:
+        return SMALL_POOL
     if module == "discovery_worker":
         return _discovery_pool()
     return WORKER_POOL

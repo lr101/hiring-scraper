@@ -4,7 +4,7 @@ import { FeedRowsSkeleton, SkeletonPill } from './Skeleton'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const apiUrl = (path: string) => `${API_BASE_URL}${path}`
-const ATS_PROVIDERS = ['greenhouse', 'lever', 'personio', 'ashby', 'recruitee', 'smartrecruiters']
+const ATS_PROVIDERS = ['greenhouse', 'lever', 'personio', 'ashby', 'recruitee', 'smartrecruiters', 'workday', 'softgarden', 'successfactors', 'onlyfy']
 const MANAGED_PROVIDERS = ['external_html', 'browser_html', 'rss', 'arbeitsagentur', ...ATS_PROVIDERS]
 
 type LocationFilter = {
@@ -341,7 +341,7 @@ export default function FeedSourcesPage() {
         </form>
         <details className="info-disclosure">
           <summary>Supported adapters and scanning rules</summary>
-          <p className="feed-browser-note">ATS auto-detect supports public Greenhouse, Lever, Personio, Ashby, Recruitee, and SmartRecruiters pages. The Agentur für Arbeit adapter follows each scheduled discovery area and runs with regular feed scans. If a source returns a bot or CAPTCHA challenge, its scheduled scan stops and records that reason.</p>
+          <p className="feed-browser-note">ATS auto-detect supports public Greenhouse, Lever, Personio, Ashby, Recruitee, SmartRecruiters, and Workday pages. The Agentur für Arbeit adapter follows each scheduled discovery area and runs with regular feed scans. If a source returns a bot or CAPTCHA challenge, its scheduled scan stops and records that reason.</p>
         </details>
       </section>}
 

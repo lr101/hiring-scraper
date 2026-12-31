@@ -9,6 +9,7 @@ from datetime import date, datetime
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 from .description import description_text
+from .feed_pages import is_continuation, split_page_number
 from .places import parse_places, title_place
 from .html_tree import (  # noqa: F401
     _Element,
@@ -1470,6 +1471,29 @@ def _next_page_link(node: _Element) -> bool:
     return any(_PAGE_WORDING.search(label) for label in labels) or bool(_MORE_POSTINGS.match(labels[0]))
 
 
+_PAGE_LABEL = re.compile(r"(?:(?:seite|page)\s*)?\d{1,4}|[›»>→]|>>", re.I)
+
+
+def _next_listing_url(nodes: list[_Element], page_url: str) -> str | None:
+    """The next page of this listing, only if its URL differs from this page's by the page number."""
+    current = split_page_number(page_url)[1]
+    numbered = []
+    for node in nodes:
+        href = node.attrs.get("href")
+        if node.tag not in {"a", "link"} or not href or not re.search(r"\d", href):
+            continue
+        target = _absolute_http(href, page_url)
+        if target is None or not is_continuation(target, page_url):
+            continue
+        if _next_page_link(node):
+            return target
+        number, label = split_page_number(target)[1], node.text(limit=20).strip()
+        if (node.tag == "a" and number > (current or 0) and _PAGE_LABEL.fullmatch(label)
+                and not (current is None and label == "1")):
+            numbered.append((number, target))
+    return min(numbered)[1] if numbered else None
+
+
 def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
     if _ARTICLE_ROUTE.search(urlsplit(page_url).path):
         return {"jobs": [], "role_candidates": [], "complete": True,
@@ -1734,9 +1758,10 @@ def extract_html_jobs(body: bytes | str, page_url: str) -> dict:
                 job["locations"] = page_locations
                 job["location"] = "; ".join(item["label"] for item in page_locations)
                 job.setdefault("raw_metadata", {})["location_evidence"] = "career_page_context"
-    has_next = any(_next_page_link(node) for node in nodes)
+    next_url = _next_listing_url(nodes, page_url)
+    has_next = next_url is not None or any(_next_page_link(node) for node in nodes)
     softgarden_partial = bool(_SOFTGARDEN_HOST_RE.fullmatch(urlsplit(page_url).hostname or ''))
     return {"jobs": jobs, "role_candidates": role_candidates, "strategy_errors": failures,
             "complete": not failures and not has_next and not parser.truncated and not vacancy_page and not phenom_partial and not softgarden_partial and not microdata_partial and not bool(_DETAIL_ROUTE.search(urlsplit(page_url).path)),
-            "jobposting_count": jobposting_count,
+            "jobposting_count": jobposting_count, "next_url": next_url,
             "page_title": title, "has_open_vacancy_signal": bool(_OPEN_VACANCY_SIGNAL_RE.search(lower_text))}

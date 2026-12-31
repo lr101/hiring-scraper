@@ -110,6 +110,7 @@ MAX_LOG_ENTRIES = 60
 MAX_AUDIT_FIELDS = 100
 PLAN_BATCH_LIMIT = 25
 MAX_IN_FLIGHT = 5
+MIN_WAITING_LIMIT = 25
 CIRCUIT_BREAKER_THRESHOLD = 3
 COMPANY_COOLDOWN_DAYS = 15
 COMPANY_COOLDOWN = timedelta(days=COMPANY_COOLDOWN_DAYS)
@@ -122,7 +123,9 @@ APPLIED_COOLDOWN_RADIUS_STATUSES = ('waiting_for_reply', 'automated_application'
 ACTIVE_RADIUS_STATUSES = (*ACTIVE_ENGAGEMENT_RADIUS_STATUSES, 'waiting_for_reply', 'automated_application')
 ACTIVE_ENGAGEMENT_SHEET_STATUSES = ('planned', 'interview', 'accepted')
 ACTIVE_SHEET_STATUSES = (*ACTIVE_ENGAGEMENT_SHEET_STATUSES, 'applied')
-IN_FLIGHT_STATES = ('queued', 'preparing', 'awaiting_approval', 'ready', 'sending')
+WORKING_STATES = ('queued', 'preparing', 'sending')
+WAITING_STATES = ('awaiting_approval', 'ready')
+IN_FLIGHT_STATES = (*WORKING_STATES, *WAITING_STATES)
 ALL_LEDGER_STATES = ('queued', 'preparing', 'awaiting_approval', 'ready', 'sending', 'sent',
                      'dry_run_done', 'needs_manual', 'failed', 'skipped', 'uncertain')
 TERMINAL_STAGES = frozenset({'rejected', 'closed', 'not_interested'})
@@ -445,24 +448,20 @@ def sheet_is_stale(settings: AutoApplySettings, now: datetime | None = None) -> 
     return (now or utcnow()) - imported > max_age
 
 
-def daily_slots_used(session: Session, profile_id: int, *, ignore_ledger_id: int | None = None) -> tuple[int, int]:
-    """Live applications that used today's limit, and how many of them still need manual work."""
+def live_sends_today(session: Session, profile_id: int, *, ignore_ledger_id: int | None = None) -> int:
+    """Live applications Radius sent today, plus attempts still in flight so they cannot overshoot the limit."""
     session.flush()
     day_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-    used_at = case(
-        (AutoApplication.send_attempted.is_(True),
-         func.coalesce(AutoApplication.sent_at, AutoApplication.sending_started_at)),
-        else_=AutoApplication.manual_at,
-    )
-    stmt = select(func.count(), func.count().filter(AutoApplication.state == 'needs_manual')).where(
+    stmt = select(func.count()).select_from(AutoApplication).where(
         AutoApplication.profile_id == profile_id,
         AutoApplication.mode == 'live',
-        used_at >= day_start,
+        AutoApplication.send_attempted.is_(True),
+        or_(AutoApplication.state == 'sending', AutoApplication.sent_at.is_not(None)),
+        func.coalesce(AutoApplication.sending_started_at, AutoApplication.sent_at) >= day_start,
     )
     if ignore_ledger_id is not None:
         stmt = stmt.where(AutoApplication.id != ignore_ledger_id)
-    used, manual = session.execute(stmt).one()
-    return int(used), int(manual)
+    return int(session.scalar(stmt) or 0)
 
 
 def ledger_counts(session: Session, profile_id: int | None, settings: AutoApplySettings | None) -> dict[str, int]:
@@ -476,8 +475,7 @@ def ledger_counts(session: Session, profile_id: int | None, settings: AutoApplyS
             counts[state] += int(count)
             if state == 'needs_manual':
                 counts[f'manual_{mode}'] = int(count)
-    counts['used_today'], counts['manual_today'] = (
-        daily_slots_used(session, profile_id) if profile_id is not None else (0, 0))
+    counts['used_today'] = live_sends_today(session, profile_id) if profile_id is not None else 0
     counts['daily_limit'] = settings_json(settings)['daily_limit']
     stale = stale_summary(session, profile_id)
     counts['stale_live'] = stale['live']['count']
@@ -852,11 +850,15 @@ def suggest_application_email(
     return suggest_email_candidate(list(browser_texts), own) or suggest_email_candidate([description], own)
 
 
+def _email_fallback_meta(row: AutoApplication) -> dict[str, Any]:
+    fallback = (row.documents or {}).get('email_fallback')
+    return {'email_fallback': fallback} if isinstance(fallback, dict) else {}
+
+
 def _target_matches_row(row: AutoApplication, check: Eligibility, settings: AutoApplySettings) -> bool:
     if (check.channel, check.target) == (row.channel, row.target):
         return True
-    meta = row.documents if isinstance(row.documents, dict) else {}
-    fallback = meta.get('email_fallback') if isinstance(meta.get('email_fallback'), dict) else None
+    fallback = _email_fallback_meta(row).get('email_fallback')
     return bool(
         fallback is not None
         and row.channel == 'email'
@@ -867,22 +869,53 @@ def _target_matches_row(row: AutoApplication, check: Eligibility, settings: Auto
     )
 
 
+def _follow_resolved_channel(row: AutoApplication, check: Eligibility, settings: AutoApplySettings) -> bool:
+    """Move an unsent row between email and website when the preferred route changed."""
+    if (row.send_attempted or check.channel is None or check.channel == row.channel
+            or _target_matches_row(row, check, settings)):
+        return False
+    row.channel, row.target = check.channel, check.target
+    row.documents = {key: value for key, value in (row.documents or {}).items()
+                     if key not in ('approval', 'email_fallback')}
+    append_log(row, 'system', f'Application route changed to {"website" if row.channel == "form" else "email"}.')
+    return True
+
+
+def _prepare_for_new_channel(row: AutoApplication, now: datetime) -> None:
+    row.state, row.reason, row.next_attempt_at, row.updated_at = 'preparing', None, None, now
+    _reset_notification(row)
+
+
 class ChannelResolution(NamedTuple):
     channel: str | None
     target: str | None
     reason: str | None = None
 
 
-def _resolve_channel_for_allowed(job: Job, allowed: set[str], smtp_configured: bool) -> ChannelResolution:
+def _has_known_application_form(job: Job) -> bool:
+    from hiring_scraper.app.company_identity import is_application_system
+
+    apply_url = (job.raw_metadata or {}).get('apply_url')
+    if isinstance(apply_url, str) and apply_session.public_url(apply_url):
+        return True
+    return bool(apply_session.public_url(job.url or '')) and is_application_system(job.url)
+
+
+def _resolve_channel_for_allowed(job: Job, allowed: set[str], smtp_configured: bool, *,
+                                 form_automation: bool = False) -> ChannelResolution:
+    """Prefer the website. Email is direct only when no form is known and Radius cannot check the site itself."""
     apply_url = (job.raw_metadata or {}).get('apply_url') or job.url
     if is_linkedin_url(job.url) or is_linkedin_url(apply_url):
         return ChannelResolution(None, None, 'linkedin_excluded')
+    website = 'form' in allowed and isinstance(apply_url, str) and apply_session.public_url(apply_url)
+    if website and (form_automation or _has_known_application_form(job)):
+        return ChannelResolution('form', apply_url)
     emails = application_emails(job)
     single_email = 'email' in allowed and len(emails) == 1
     if single_email and smtp_configured:
         return ChannelResolution('email', emails[0])
-    if 'form' in allowed and isinstance(apply_url, str) and apply_session.public_url(apply_url):
-        if len(emails) > 1 and not (job.raw_metadata or {}).get('apply_url'):
+    if website:
+        if len(emails) > 1:
             return ChannelResolution(None, None, 'ambiguous_channel')
         return ChannelResolution('form', apply_url)
     if single_email:
@@ -892,7 +925,8 @@ def _resolve_channel_for_allowed(job: Job, allowed: set[str], smtp_configured: b
 
 def resolve_channel(job: Job, settings: AutoApplySettings, smtp_configured: bool) -> ChannelResolution:
     allowed = set(settings.channels or ())
-    resolved = _resolve_channel_for_allowed(job, allowed, smtp_configured)
+    resolved = _resolve_channel_for_allowed(job, allowed, smtp_configured,
+                                            form_automation=bool(settings.form_automation))
     if resolved.channel is not None or resolved.reason in ('linkedin_excluded', 'smtp_not_configured'):
         return resolved
     if allowed != {'email', 'form'}:
@@ -1746,16 +1780,13 @@ def check_eligibility(
         return Eligibility(False, reason)
 
     resolved = resolve_channel(job, settings, smtp_configured=mode != 'live' or smtp_config() is not None)
-    if resolved.channel is None and resolved.reason != 'ambiguous_channel':
-        return Eligibility(False, resolved.reason, vacancy_key=vacancy_key, company_keys=c_keys, score=score)
-    if mode == 'live':
-        sendable = resolved.channel == 'email' or (resolved.channel == 'form' and settings.form_automation)
-        if sendable and sheet_is_stale(settings):
-            return Eligibility(False, 'sheet_stale')
-        if daily_slots_used(session, profile.id, ignore_ledger_id=own_id)[0] >= settings.daily_limit:
-            return Eligibility(False, 'daily_limit_reached')
     if resolved.channel is None:
         return Eligibility(False, resolved.reason, vacancy_key=vacancy_key, company_keys=c_keys, score=score)
+    if mode == 'live' and (resolved.channel == 'email' or settings.form_automation):
+        if sheet_is_stale(settings):
+            return Eligibility(False, 'sheet_stale')
+        if live_sends_today(session, profile.id, ignore_ledger_id=own_id) >= settings.daily_limit:
+            return Eligibility(False, 'daily_limit_reached')
     return Eligibility(True, None, resolved.channel, resolved.target, vacancy_key, c_keys, score)
 
 
@@ -2306,7 +2337,7 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
         failed_id = task.get('id')
         if task.get('state') in ('failed', 'partial') and failed_id and (row.documents or {}).get('failed_task') != failed_id:
             row.state, row.updated_at = 'preparing', now
-            row.documents = {'failed_task': failed_id}
+            row.documents = {**_email_fallback_meta(row), 'failed_task': failed_id}
             label = ('Document preparation incomplete (review failed)' if task.get('state') == 'partial'
                      else 'Document preparation failed')
             record_transient_failure(row, label, fallback_state='preparing')
@@ -2321,13 +2352,13 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
     )
     if meta is not None:
         if row.channel == 'email' and (email_blocker := _email_posting_blocker(job)):
-            row.documents = meta
+            row.documents = {**_email_fallback_meta(row), **meta}
             row.state, row.reason, row.next_attempt_at, row.updated_at = 'needs_manual', email_blocker, None, now
             _reset_notification(row)
             append_log(row, 'system', email_blocker)
             ensure_job_in_review(session, row.profile_id, row.job_id, now)
             return None
-        row.documents = meta
+        row.documents = {**_email_fallback_meta(row), **meta}
         if row.channel == 'email' and (issues := application_email_issues(
             profile, job, recipient_email=row.target or '', language=language,
             letter_body=latest['letter'].body if latest['letter'] is not None else None,
@@ -2395,6 +2426,7 @@ def advance_documents(session: Session, profile: UserProfile, job: Job, row: Aut
                             'revisions': {kind: doc.revision for kind, doc in latest.items()}}
                 if approval_required:
                     row.documents = {
+                        **_email_fallback_meta(row),
                         'language': language,
                         'input_digest': digest,
                         **{kind: {'version': latest[kind].version, 'revision': latest[kind].revision,
@@ -3268,6 +3300,9 @@ def _recheck_ready_row(session: Session, row: AutoApplication, settings: AutoApp
             _defer(row, check.reason, now)
             return 'deferred', None, None
         return _skip(row, check.reason, now), None, None
+    if _follow_resolved_channel(row, check, settings):
+        _prepare_for_new_channel(row, now)
+        return 'preparing', None, None
     if not _target_matches_row(row, check, settings) or sorted(check.company_keys) != sorted(row.company_keys or []):
         return _skip(row, 'target_changed', now), None, None
     if row.channel == 'email' and (email_blocker := _email_posting_blocker(job)):
@@ -3893,8 +3928,7 @@ def _digest_overview(session: Session, profile_id: int, settings: AutoApplySetti
                                f'{high_new} ≥ {settings.manual_score}'),
         ('Checked (24h)', f'{companies_checked} companies · {feeds_scanned} feeds'),
         ('Auto-sent (24h)', f'{sum(sends.values())} · {sends.get("email", 0)} email · {sends.get("form", 0)} website'),
-        ('Daily limit used (UTC)', f'{counts["used_today"]}/{counts["daily_limit"]} · '
-                                   f'{counts["manual_today"]} need manual work'),
+        ('Sent today (UTC)', f'{counts["used_today"]}/{counts["daily_limit"]}'),
         (f'Queue ({settings.mode.replace("_", " ")})', queue),
     ]
     if inbox_counts:
@@ -3914,8 +3948,12 @@ def build_update_digest_email(
     high_matches: list[dict[str, Any]],
     message_id: str,
     overview: list[tuple[str, str]] | None = None,
+    ready_matches: list[dict[str, Any]] | None = None,
 ) -> EmailMessage:
+    ready_matches = ready_matches or []
     parts = []
+    if ready_matches:
+        parts.append(f'{len(ready_matches)} top match{"" if len(ready_matches) == 1 else "es"} ready to apply')
     if applied:
         parts.append(f'{len(applied)} applied')
     if failed:
@@ -3935,6 +3973,7 @@ def build_update_digest_email(
     msg['Auto-Submitted'] = 'auto-generated'
 
     rows: list[tuple[str, dict[str, Any]]] = [
+        *(('Ready to apply', item) for item in ready_matches),
         *(('Applied', item) for item in applied),
         *((item.get('status_label') or 'Failed', item) for item in failed),
         *(('Needs attention', item) for item in needs_attention),
@@ -4009,6 +4048,7 @@ def _high_match_digest_candidates(
     *,
     exclude_job_ids: set[int],
     exclude_role_keys: set[str] | None = None,
+    documents_ready_for: UserProfile | None = None,
 ) -> tuple[list[dict[str, Any]], set[int], datetime | None]:
     notified = select(AutoApplyNotifiedJob.job_id).where(AutoApplyNotifiedJob.job_id == ProfileJobMatch.job_id).exists()
     tracked = select(JobApplication.id).where(
@@ -4034,6 +4074,14 @@ def _high_match_digest_candidates(
         .order_by(ProfileJobMatch.match_score.desc(), ProfileJobMatch.job_id.desc())
         .limit(DIGEST_HIGH_MATCH_LIMIT * 2)
     )
+    if documents_ready_for is not None:
+        stmt = stmt.where(*(
+            select(ApplicationDocumentRender.job_id).where(
+                ApplicationDocumentRender.profile_id == profile_id,
+                ApplicationDocumentRender.job_id == ProfileJobMatch.job_id,
+                ApplicationDocumentRender.kind == kind,
+            ).exists() for kind in ('cv', 'letter')
+        ))
     items: list[dict[str, Any]] = []
     seen_jobs: set[int] = set(exclude_job_ids)
     seen_roles: set[str] = set(exclude_role_keys or ())
@@ -4053,6 +4101,9 @@ def _high_match_digest_candidates(
                 or session.scalar(select(AutoApplyNotifiedJob.job_id).where(
                     AutoApplyNotifiedJob.job_id.in_(sorted(job_ids))).limit(1)) is not None):
             continue
+        if documents_ready_for is not None and verified_documents(
+                session, documents_ready_for, job, allow_user_origin=True, allow_editorial_findings=True) is None:
+            continue
         seen_jobs |= job_ids
         seen_roles |= role_keys
         notified_ids |= job_ids
@@ -4067,6 +4118,74 @@ def _high_match_digest_candidates(
             'url': radius_job_url(job.id, profile_id),
         })
     return items, notified_ids, oldest_at
+
+
+def _deliver_notification(cfg, to_address: str, message: EmailMessage, smtp_connect=None) -> Exception | None:
+    server = None
+    try:
+        server = (smtp_connect or _smtp_connect)(cfg)
+        _smtp_envelope(server, cfg.from_address, to_address)
+        code, response = server.data(message.as_bytes(policy=email_policy.SMTP))
+        if code != 250:
+            raise smtplib.SMTPDataError(code, response)
+        return None
+    except Exception as error:
+        return error
+    finally:
+        _smtp_close(server)
+
+
+def _record_notified_jobs(session: Session, job_ids: set[int], now: datetime) -> None:
+    if job_ids:
+        session.execute(dialect_insert(session)(AutoApplyNotifiedJob).values(
+            [{'job_id': job_id, 'notified_at': now} for job_id in sorted(job_ids)]
+        ).on_conflict_do_nothing())
+
+
+def _notification_backing_off(settings: AutoApplySettings, now: datetime) -> bool:
+    attempt, sent = settings.digest_last_attempt_at, settings.digest_last_sent_at
+    return (attempt is not None and now - attempt < DIGEST_FAILURE_BACKOFF
+            and (sent is None or attempt > sent))
+
+
+def send_top_match_alert_once(*, session_factory=None, smtp_connect=None) -> int:
+    """Email new top matches whose CV and cover letter are ready, without waiting for the digest."""
+    cfg = smtp_config()
+    if cfg is None:
+        return 0
+    factory = session_factory or SessionLocal
+    now = utcnow()
+    with factory.begin() as session:
+        acquire_authorise_lock(session)
+        settings = session.get(AutoApplySettings, 1)
+        to_address = notify_to_address(session, log=True) if settings is not None and settings.enabled else None
+        if to_address is None or _notification_backing_off(settings, now):
+            return 0
+        profile = session.scalars(select(UserProfile).order_by(UserProfile.id).limit(1)).first()
+        if profile is None:
+            return 0
+        matches, job_ids, _ = _high_match_digest_candidates(
+            session, profile.id, settings, now, exclude_job_ids=set(), documents_ready_for=profile)
+        if not matches:
+            return 0
+        message_id = f'<radius-notify.{uuid.uuid4()}@{cfg.from_address.rsplit("@", 1)[1]}>'
+        session.add(AutoApplyNotification(message_id=message_id, sent_at=now))
+        message = build_update_digest_email(
+            from_address=cfg.from_address, to_address=to_address, applied=[], failed=[], needs_attention=[],
+            high_matches=[], ready_matches=matches, message_id=message_id,
+        )
+
+    error = _deliver_notification(cfg, to_address, message, smtp_connect)
+    with factory.begin() as session:
+        acquire_authorise_lock(session)
+        if error is None:
+            _record_notified_jobs(session, job_ids, utcnow())
+        elif (settings := session.get(AutoApplySettings, 1)) is not None:
+            settings.digest_last_attempt_at = utcnow()
+    if error is not None:
+        LOG.warning('top_match_alert_failed (%s)', format_smtp_error(error))
+        return 0
+    return len(matches)
 
 
 def send_update_digest_once(
@@ -4200,18 +4319,7 @@ def send_update_digest_once(
             overview=_digest_overview(session, profile.id, settings, claimed_at) if profile else None,
         )
 
-    server = None
-    try:
-        server = (smtp_connect or _smtp_connect)(cfg)
-        _smtp_envelope(server, cfg.from_address, to_address)
-        code, response = server.data(message.as_bytes(policy=email_policy.SMTP))
-        if code != 250:
-            raise smtplib.SMTPDataError(code, response)
-        error = None
-    except Exception as exc:
-        error = exc
-    finally:
-        _smtp_close(server)
+    error = _deliver_notification(cfg, to_address, message, smtp_connect)
 
     with factory.begin() as session:
         acquire_authorise_lock(session)
@@ -4235,10 +4343,8 @@ def send_update_digest_once(
                     row.notify_next_attempt_at = now + NOTIFY_RETRY_BACKOFF[
                         min(row.notify_attempts, len(NOTIFY_RETRY_BACKOFF)) - 1
                     ]
-        if error is None and notified_job_ids:
-            session.execute(dialect_insert(session)(AutoApplyNotifiedJob).values(
-                [{'job_id': job_id, 'notified_at': now} for job_id in sorted(notified_job_ids)]
-            ).on_conflict_do_nothing())
+        if error is None:
+            _record_notified_jobs(session, notified_job_ids, now)
     if error is not None:
         LOG.warning('update_digest_failed (%s)', format_smtp_error(error))
         return empty
@@ -4538,7 +4644,8 @@ def _recheck_one(
         return 'transient' if check.reason in TRANSIENT_REASONS else 'skipped'
     if sorted(row.company_keys or []) != sorted(check.company_keys):
         return 'skipped'
-    if blocker != 'channel' and not _target_matches_row(row, check, settings):
+    route_changed = check.channel != row.channel
+    if blocker != 'channel' and not route_changed and not _target_matches_row(row, check, settings):
         return 'skipped'
     if check.channel == 'email' and _email_posting_blocker(job):
         return 'skipped'
@@ -4555,6 +4662,8 @@ def _recheck_one(
         return 'skipped'
     if blocker == 'channel':
         row.channel, row.target = check.channel, check.target
+    else:
+        _follow_resolved_channel(row, check, settings)
     row.state, row.reason, row.next_attempt_at, row.updated_at = 'queued', None, None, utcnow()
     _reset_notification(row)
     append_log(row, 'user', 'Re-evaluated and queued for fresh document and eligibility checks.')
@@ -4724,7 +4833,7 @@ def _queue_row_for_regeneration(row: AutoApplication, now: datetime) -> None:
     row.reason = None
     row.next_attempt_at = None
     row.layout_repair_digest = None
-    row.documents = {}
+    row.documents = _email_fallback_meta(row)
     row.updated_at = now
     _reset_notification(row)
     append_log(row, 'user', 'Queued to regenerate documents after profile changes.')
@@ -4934,6 +5043,20 @@ def _recheck_manual_batch(session, settings, profile, mode, budget):
     return queued
 
 
+def waiting_limit(settings: AutoApplySettings) -> int:
+    """How many finished applications may wait for approval or a send slot before planning stops."""
+    return max(MIN_WAITING_LIMIT, int(settings.daily_limit or 0))
+
+
+def _planning_budget(session, settings, profile_id, mode) -> int:
+    counts = dict(session.execute(select(AutoApplication.state, func.count()).where(
+        AutoApplication.profile_id == profile_id, AutoApplication.mode == mode,
+        AutoApplication.state.in_(IN_FLIGHT_STATES)).group_by(AutoApplication.state)).all())
+    working = sum(counts.get(state, 0) for state in WORKING_STATES)
+    waiting = sum(counts.get(state, 0) for state in WAITING_STATES)
+    return min(MAX_IN_FLIGHT - working, waiting_limit(settings) - waiting - working)
+
+
 def plan_candidates_once(*, session_factory=None) -> int:
     factory = session_factory or SessionLocal
     planned = 0
@@ -4946,9 +5069,7 @@ def plan_candidates_once(*, session_factory=None) -> int:
         if profile is None or profile_match_index_stale(profile):
             return 0
         mode = effective_mode(settings.mode)
-        budget = MAX_IN_FLIGHT - int(session.scalar(select(func.count()).select_from(AutoApplication).where(
-            AutoApplication.profile_id == profile.id, AutoApplication.mode == mode,
-            AutoApplication.state.in_(IN_FLIGHT_STATES))) or 0)
+        budget = _planning_budget(session, settings, profile.id, mode)
         if budget <= 0:
             return 0
         planned = _recheck_manual_batch(session, settings, profile, mode, budget)
@@ -5036,7 +5157,7 @@ def advance_preparing_once(*, session_factory=None) -> int:
                     _defer(row, check.reason, now)
                 elif not check.eligible:
                     _skip(row, check.reason, now)
-                elif not _target_matches_row(row, check, settings):
+                elif not (_follow_resolved_channel(row, check, settings) or _target_matches_row(row, check, settings)):
                     _skip(row, 'target_changed', now)
                 elif not _person_finishes(settings, row.mode, row.channel) and (
                         concern := _posting_concern(profile, job)):
@@ -5135,18 +5256,6 @@ def _sanitize_form_audit(raw: Any) -> dict[str, Any] | None:
     }
 
 
-EMAIL_FALLBACK_OUTCOMES = frozenset({'captcha', 'form_unavailable', 'account_or_otp', 'missing_fact'})
-_WRONG_JOB_RE = re.compile(
-    r'\b(?:different|wrong|another|unrelated)\s+(?:\w+\s+)?(?:job|position|role|vacancy|posting|location)\b'
-    r'|\b(?:active|valid|correct|exact|aktive|gültige|korrekte|richtige)\w*\s+(?:job\s+)?'
-    r'(?:posting|vacancy|stellenanzeige|stellenausschreibung|ausschreibung|stelle)\b'
-    r'|\b(?:posting|vacancy|job|page)\s+(?:does\s+not|doesn[\'’]t)\s+match\b'
-    r'|\b(?:andere[nrs]?|falsche[nrs]?)\s+(?:stelle\w*|position|job|standort)\b'
-    r'|\b(?:not\s+eligible|ineligible)\b',
-    re.I,
-)
-
-
 def _form_outcome(result: dict[str, Any]) -> dict[str, Any]:
     from hiring_scraper.app.apply_mcp import FINISH_OUTCOMES
 
@@ -5165,14 +5274,6 @@ def _form_outcome(result: dict[str, Any]) -> dict[str, Any]:
         'evidence': str(raw.get('evidence') or result.get('unavailable_evidence') or '').strip()[:300],
         'url': (_http_url_or_none(str(raw.get('url') or '')) or '')[:500],
     }
-
-
-def _may_fall_back_to_email(outcome: dict[str, Any], reason: str) -> bool:
-    from hiring_scraper.app.auto_apply_browser import _POSTING_UNAVAILABLE
-
-    if outcome['kind'] is None:
-        return not (_WRONG_JOB_RE.search(reason) or _POSTING_UNAVAILABLE.search(reason))
-    return outcome['kind'] in EMAIL_FALLBACK_OUTCOMES
 
 
 def execute_form_application(ledger_id: int, *, session_factory=None, smtp_connect=None, imap_connect=None) -> str:
@@ -5263,7 +5364,7 @@ def execute_form_application(ledger_id: int, *, session_factory=None, smtp_conne
             settings = get_or_create_settings(session)
             job = _load_job(session, row.job_id)
             fallback_email = suggested_email = None
-            if (_may_fall_back_to_email(form_outcome, form_reason)
+            if (form_outcome['kind'] == 'form_unavailable'
                     and job is not None and 'email' in (settings.channels or ()) and smtp_config() is not None
                     and not _email_posting_blocker(job)):
                 page_texts = [
@@ -5465,6 +5566,9 @@ def approve_auto_application(session: Session, ledger_id: int) -> AutoApplicatio
     check = check_eligibility(session, profile, job, settings, mode='live', own_row=row)
     if not check.eligible and check.reason not in TRANSIENT_REASONS:
         raise HTTPException(409, f'This application is no longer eligible ({check.reason}).')
+    if check.eligible and _follow_resolved_channel(row, check, settings):
+        _prepare_for_new_channel(row, utcnow())
+        return row
     if check.eligible and not _target_matches_row(row, check, settings):
         raise HTTPException(409, 'The application target changed; re-check this posting before sending.')
     if row.channel == 'email' and (email_blocker := _email_posting_blocker(job)):
@@ -5483,6 +5587,7 @@ def approve_auto_application(session: Session, ledger_id: int) -> AutoApplicatio
     allow_user_origin = any(doc is not None and doc.origin != 'ai' for doc in latest.values())
     now = utcnow()
     row.documents = {
+        **_email_fallback_meta(row),
         **approved_meta,
         'approval': {
             'approved_at': now.isoformat(),

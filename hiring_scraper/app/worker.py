@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import logging
 import json
 import os
@@ -14,7 +15,7 @@ import threading
 from threading import Lock
 from urllib.parse import urlsplit
 
-from sqlalchemy import and_, case, select, or_, update
+from sqlalchemy import and_, case, func, select, or_, update
 from sqlalchemy.exc import DBAPIError, TimeoutError as DatabasePoolTimeout
 from sqlalchemy.orm import lazyload, selectinload, undefer
 
@@ -22,7 +23,7 @@ from hiring_scraper.app.enrichment import refresh_enrichment, preserve_verified_
 from hiring_scraper.app.database import (
     SessionLocal, is_transient_database_error, log_worker_failure, retry_transient,
 )
-from hiring_scraper.app.crawl_ranking import refresh_company_rank, next_company_due, next_feed_due
+from hiring_scraper.app.crawl_ranking import refresh_company_rank, next_company_due, next_productive_feed_due
 from hiring_scraper.app.models import (Company, ConfiguredLocation, Job, JobFeed, JobLocation,
                                       ScanRun, UserProfile, utcnow)
 from hiring_scraper.app.applications import (
@@ -39,14 +40,16 @@ from hiring_scraper.geography import haversine_m
 from hiring_scraper.app.employers import EmployerUpsertDeferred, upsert_job_employer
 from hiring_scraper.app.default_job_feeds import ensure_default_job_feeds
 from hiring_scraper.ats import (
-    expected_partial_feed, fetch_feed, lever_page_limit, parse_feed, smartrecruiters_page_limit,
+    PAGINATED_HTML_PROVIDERS, expected_partial_feed, fetch_feed, html_listing_page_limit, lever_page_limit, onlyfy_page_limit,
+    parse_feed, smartrecruiters_page_limit, workday_page_limit,
 )
 from hiring_scraper.app.html_feed_rules import feed_company_address, with_company_address
+from hiring_scraper import onlyfy, workday
 from hiring_scraper.browser import BROWSER_CLIENT_REQUEST_BUDGET
 from hiring_scraper.feed_pages import (
-    HTML_PAGE_PROVIDERS, HTML_PROVIDER_FAMILY, page_keys, page_owns_job, stamp_source_page,
+    HTML_PAGE_PROVIDERS, HTML_PROVIDER_FAMILY, PAGINATED_KEY, canonical_page_url, page_keys, page_owns_job, stamp_source_page,
 )
-from hiring_scraper.http import Client
+from hiring_scraper.http import Client, pacing_origin
 from hiring_scraper.crawl_policy import ORIGIN_PACER
 from hiring_scraper.app.worker_lifecycle import Backoff, LeaseHeartbeat, install_stop_handlers
 
@@ -54,8 +57,10 @@ from hiring_scraper.app.worker_lifecycle import Backoff, LeaseHeartbeat, install
 LOG = logging.getLogger("hiring_scraper.worker")
 POLL_SECONDS = max(3, int(os.getenv("SCAN_POLL_SECONDS", "3")))
 IDLE_POLL_MAX_SECONDS = max(POLL_SECONDS, int(os.getenv("SCAN_IDLE_POLL_MAX_SECONDS", "30")))
-SCAN_INTERVAL_HOURS = max(1, int(os.getenv("FEED_SCAN_INTERVAL_HOURS", "6")))
 NEW_HTML_FEED_PRIORITY_SECONDS = 300
+DETAILS_PER_SCAN = 15
+DETAIL_READERS = {"workday": workday, "onlyfy": onlyfy}
+GONE_CHECKS_PER_SCAN = 10
 OVERDUE_FEED_PRIORITY_SECONDS = 900
 REQUEST_DELAY_SECONDS = max(1.0, float(os.getenv("CRAWL_DELAY_SECONDS", "1")))
 LEASE_MINUTES = max(2, int(os.getenv("FEED_SCAN_LEASE_MINUTES", "5")))
@@ -140,8 +145,7 @@ def _claim_due_feed() -> tuple[int, int, int, dict | None] | None:
 
 
 def _pace_origin(url: str) -> None:
-    parts = urlsplit(url)
-    origin = f"{parts.scheme}://{parts.netloc.lower()}"
+    origin = "://".join(pacing_origin(url))
     with _ORIGIN_LOCK:
         now = time.monotonic()
         slot = max(now, _LAST_ORIGIN_REQUEST.get(origin, float("-inf")) + REQUEST_DELAY_SECONDS)
@@ -179,18 +183,29 @@ def _request(feed: JobFeed, search_scope: dict | None = None,
              *, run_id: int | None = None) -> tuple[dict, bytes]:
     if feed.provider == "arbeitsagentur":
         return _request_arbeitsagentur(feed, search_scope, run_id=run_id)
+    paginated_html = feed.provider in PAGINATED_HTML_PROVIDERS
     max_requests = (BROWSER_CLIENT_REQUEST_BUDGET if feed.provider == "browser_html" else
                     max(10, lever_page_limit()) if feed.provider == "lever" else
-                    max(8, smartrecruiters_page_limit()) if feed.provider == "smartrecruiters" else 8)
+                    max(8, smartrecruiters_page_limit()) if feed.provider == "smartrecruiters" else
+                    workday_page_limit() + 1 + DETAILS_PER_SCAN + GONE_CHECKS_PER_SCAN
+                    if feed.provider == "workday" else
+                    2 * (onlyfy_page_limit() + DETAILS_PER_SCAN) if feed.provider == "onlyfy" else
+                    8 + 2 * (html_listing_page_limit() + GONE_CHECKS_PER_SCAN) if paginated_html else 8)
     client = Client(CAPTURE_DIR, persist_captures=False, timeout=20, delay=REQUEST_DELAY_SECONDS, origin_pacer=ORIGIN_PACER,
                     max_requests=max_requests, user_agent=USER_AGENT)
     headers = {}
-    if feed.etag and feed.provider not in {"lever", "smartrecruiters"}:
+    conditional = (feed.provider not in {"lever", "smartrecruiters"}
+                   and not (paginated_html and getattr(feed, "status", None) == "windowed"))
+    if feed.etag and conditional:
         headers["If-None-Match"] = feed.etag
-    if feed.last_modified and feed.provider not in {"lever", "smartrecruiters"}:
+    if feed.last_modified and conditional:
         headers["If-Modified-Since"] = feed.last_modified
     metadata, body = fetch_feed(client, feed.provider, feed.feed_url, feed.board_url or feed.feed_url,
                                 conditional_headers=headers, pace=_pace_origin)
+    if feed.provider in DETAIL_READERS and metadata.get("parsed_feed"):
+        _add_posting_details(client, feed, metadata["parsed_feed"])
+    if paginated_html and (parsed := metadata.get("parsed_feed")) and (parsed["complete"] or parsed.get("windowed")):
+        _find_gone_html_jobs(client, feed, parsed)
     if (feed.provider == "rss" and feed.company.source == "default_job_feed" and
             metadata.get("state") == "ok" and metadata.get("status") != 304):
         try:
@@ -200,6 +215,83 @@ def _request(feed: JobFeed, search_scope: dict | None = None,
         _enrich_default_rss_jobs(client, feed, parsed.get("jobs", []))
         metadata = {**metadata, "parsed_feed": parsed}
     return metadata, body
+
+
+def _source_refused(metadata: dict) -> bool:
+    return (metadata.get("status") in {401, 403, 429, 503}
+            or metadata.get("state") in {"bot_challenge", "origin_backoff", "request_budget_exhausted"})
+
+
+def _find_gone_html_jobs(client: Client, feed: JobFeed, parsed: dict) -> None:
+    """Ask the posting pages themselves about unlisted jobs of a paginated listing."""
+    listed = {str(job["id"]) for job in parsed["jobs"]}
+    with SessionLocal() as session:
+        rows = session.execute(select(Job.external_id, Job.url).where(
+            Job.feed_id == feed.id, Job.is_active.is_(True),
+            Job.raw_metadata[PAGINATED_KEY].as_boolean().is_(True),
+        ).order_by(Job.missing_complete_scans.desc(), Job.last_seen_at, Job.id)).all()
+    own = page_keys(feed.feed_url, feed.board_url)
+    missing = [row for row in rows if row.external_id not in listed and canonical_page_url(row.url) not in own]
+    gone = parsed["gone_ids"] = []
+    for row in missing[:GONE_CHECKS_PER_SCAN]:
+        _pace_origin(row.url)
+        metadata, _ = client.get(row.url)
+        if _source_refused(metadata):
+            return
+        if metadata.get("status") in GONE_HTTP_STATUSES:
+            gone.append(row.external_id)
+
+
+def _add_posting_details(client: Client, feed: JobFeed, parsed: dict) -> None:
+    """Read a few postings that lack a description and confirm a few missing ones with the board itself."""
+    from hiring_scraper.app.job_ingestion import _normalized_fields
+    from hiring_scraper.app.scrape_filter import drop_new_posting
+
+    reader = DETAIL_READERS[feed.provider]
+    board = reader.board_from_feed(feed.feed_url)
+    if board is None:
+        return
+    with SessionLocal() as session:
+        stored = {row.external_id: row for row in session.execute(select(
+            Job.external_id, Job.title, Job.url, Job.is_active, Job.missing_complete_scans, Job.last_seen_at,
+            func.length(func.coalesce(Job.description, "")).label("described"),
+        ).where(Job.feed_id == feed.id))}
+
+    def fetch(job_url: str):
+        detail_url = board.detail_url(job_url)
+        if detail_url is None:
+            return None, {}, b""
+        _pace_origin(detail_url)
+        return detail_url, *reader.fetch_detail(client, detail_url)
+
+    def needs_detail(job: dict) -> bool:
+        old = stored.get(job["id"])
+        if old is not None and old.described and old.title == job["title"] and old.url == job["url"]:
+            return False
+        return not drop_new_posting(_normalized_fields(job), _location_rows(job, []))
+
+    day = utcnow().date().isoformat()
+    sparse = sorted((job for job in parsed["jobs"] if needs_detail(job)),
+                    key=lambda job: hashlib.sha256(f"{day}:{job['id']}".encode()).digest())
+    for job in sparse[:DETAILS_PER_SCAN]:
+        detail_url, metadata, body = fetch(job["url"])
+        if _source_refused(metadata):
+            return
+        if metadata.get("state") == "ok" and (detail := reader.parse_detail(body)):
+            reader.add_detail(job, detail, detail_url)
+
+    if feed.provider != "workday" or parsed["complete"] or not parsed["windowed"]:
+        return
+    listed = {job["id"] for job in parsed["jobs"]}
+    missing = sorted((row for row in stored.values() if row.is_active and row.external_id not in listed),
+                     key=lambda row: (-row.missing_complete_scans, _aware_utc(row.last_seen_at), row.external_id))
+    gone = parsed["gone_ids"] = []
+    for row in missing[:GONE_CHECKS_PER_SCAN]:
+        _, metadata, body = fetch(row.url)
+        if _source_refused(metadata):
+            return
+        if workday.is_posting_gone(metadata, body):
+            gone.append(row.external_id)
 
 
 def _heartbeat_adapter_feed(feed: JobFeed, run_id: int | None) -> None:
@@ -697,7 +789,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             expected_partial = (expected_partial_feed(feed.provider, feed.board_url or feed.feed_url)
                                 or _recorded_posting_feed(feed))
             due = (_backoff(1, incomplete=True) if feed.status == "incomplete" and not expected_partial else
-                   next_feed_due(feed.company, feed, now))
+                   next_productive_feed_due(session, feed.company, feed, now))
             feed.next_scan_at = _next_scan_after_success(session, feed, due, now, run.search_scope)
             _schedule_career_revisit(feed.company, now)
             if not feed.enabled:
@@ -794,7 +886,11 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
         page_url = metadata.get("final_url") or feed.feed_url
         scan_keys = page_keys(feed.feed_url, page_url)
 
+        gone_ids = frozenset(parsed.get("gone_ids") or ())
+
         def counts_missing(job: Job) -> bool:
+            if not complete or (job.raw_metadata or {}).get(PAGINATED_KEY) is True:
+                return job.external_id in gone_ids
             return not html_family or page_owns_job(job.raw_metadata, scan_keys)
 
         company_address = feed_company_address(session, feed, incoming)
@@ -839,7 +935,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             for plan in plans
             if plan.existing_job is not None and plan.action != "skip"
         }
-        if complete:
+        if complete or gone_ids:
             lock_job_ids.update(
                 job.id
                 for external_id, job in current.items()
@@ -877,7 +973,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             if touched:
                 touched_jobs.add(job)
 
-        if complete:
+        if complete or gone_ids:
             for external_id, job in current.items():
                 if external_id in seen or not job.is_active or not counts_missing(job):
                     continue
@@ -906,7 +1002,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
         }
         refresh_company_rank(session, feed.company, now,
                              {'complete': True, 'status': 'complete_empty'} if complete and not incoming else None)
-        due = (next_feed_due(feed.company, feed, now) if successful or expected_partial else
+        due = (next_productive_feed_due(session, feed.company, feed, now) if successful or expected_partial else
                _backoff(1, incomplete=True))
         if successful or expected_partial:
             feed.next_scan_at = _next_scan_after_success(session, feed, due, now, run.search_scope)
@@ -1063,7 +1159,7 @@ def run_forever(stop: threading.Event | None = None) -> None:
             if not initialized:
                 added_defaults = ensure_default_job_feeds()
                 LOG.info("loaded default public job feeds added=%s", added_defaults)
-                LOG.info("feed worker started poll_seconds=%s interval_hours=%s", POLL_SECONDS, SCAN_INTERVAL_HOURS)
+                LOG.info("feed worker started poll_seconds=%s", POLL_SECONDS)
                 initialized = True
             worked = scan_once()
         except (DBAPIError, DatabasePoolTimeout) as error:

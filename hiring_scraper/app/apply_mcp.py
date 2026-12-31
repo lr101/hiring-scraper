@@ -142,7 +142,7 @@ AUTONOMOUS_TOOLS = [
                 'fallback_email': {
                     'type': 'string',
                     'description': (
-                        'If no web application form is available (or the form is blocked before submission) '
+                        'If no working web application form is available '
                         'and the employer page provides an application email address, put that exact email address here.'
                     ),
                 },
