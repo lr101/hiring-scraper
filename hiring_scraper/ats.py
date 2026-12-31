@@ -9,12 +9,17 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from .description import description_text
+from .onlyfy import board_from_page as onlyfy_board_from_page
+from .successfactors import FEED_PATH as SUCCESSFACTORS_FEED_PATH
 from .feed_pages import PAGINATED_KEY, canonical_page_url, is_continuation, single_posting_page
 
 SMARTRECRUITERS_PAGE_LIMIT = 25
 LEVER_PAGE_LIMIT = 25
 HTML_LISTING_PAGE_LIMIT = 10
 WORKDAY_PAGE_LIMIT = 25
+ONLYFY_PAGE_LIMIT = 25
+SITE_FEED_PROVIDERS = frozenset({'softgarden', 'successfactors'})
+SOFTGARDEN_FEED_PATH = '/jobs.feed.json'
 
 
 def _env_page_limit(name: str, default: int) -> int:
@@ -43,6 +48,11 @@ def workday_page_limit() -> int:
     return _env_page_limit('WORKDAY_PAGE_LIMIT', WORKDAY_PAGE_LIMIT)
 
 
+def onlyfy_page_limit() -> int:
+    return _env_page_limit('ONLYFY_PAGE_LIMIT', ONLYFY_PAGE_LIMIT)
+
+
+_SOFTGARDEN_SITE = re.compile(r'([a-z0-9-]+)\.career\.softgarden\.de', re.I)
 _SOFTGARDEN_HOST = re.compile(r'[a-z0-9-]+\.softgarden\.(?:io|de)', re.I)
 _SINGLE_REQUEST_HTML_PROVIDERS = frozenset({'schema_org', 'html_jobs', 'external_html', 'rss', 'telekom'})
 PAGINATED_HTML_PROVIDERS = frozenset({'html_jobs', 'external_html'})
@@ -264,6 +274,10 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
         from .workday import fetch_board
         return fetch_board(client, feed_url, board_url, pace=pace,
                            page_limit=workday_page_limit() if page_limit is None else max(1, int(page_limit)))
+    if provider == 'onlyfy':
+        from .onlyfy import fetch_board
+        return fetch_board(client, feed_url, pace=pace,
+                           page_limit=onlyfy_page_limit() if page_limit is None else max(1, int(page_limit)))
     query = None
     partial = False
     smartrecruiters_parts = smartrecruiters_query = None
@@ -305,6 +319,10 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
         if provider == 'browser_html':
             from .browser import render_public_page
             return render_public_page(client, url)
+        if provider in SITE_FEED_PROVIDERS or (
+                provider == 'schema_org' and urlsplit(url).path == SOFTGARDEN_FEED_PATH
+                and urlsplit(url).scheme == 'https'):
+            return client.get_site_feed(url, headers)
         if provider in _SINGLE_REQUEST_HTML_PROVIDERS:
             return _get_conditional(client, url, headers)
         return client.get_feed(url, headers) if headers else client.get_feed(url)
@@ -315,6 +333,15 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
             return metadata, body
         limit = html_listing_page_limit() if page_limit is None else max(1, int(page_limit))
         return _follow_html_listing(metadata, body, board_url, request, page_limit=limit), body
+    if provider == 'successfactors':
+        if metadata.get('state') != 'ok' or metadata.get('status') == 304:
+            return metadata, body
+        from .successfactors import confirm_inventory
+        try:
+            parsed = parse_feed(provider, body, metadata.get('final_url') or board_url)
+        except ValueError as error:
+            return {**metadata, 'schema_error': str(error)}, body
+        return {**metadata, 'parsed_feed': confirm_inventory(client, parsed, board_url, pace=pace)}, body
     if provider == 'smartrecruiters':
         if metadata.get('state') != 'ok' or metadata.get('status') == 304:
             return metadata, body
@@ -834,6 +861,15 @@ def identify(url):
         if workday is None:
             return None
         provider, tenant, board, feed = 'workday', workday.tenant, workday.board_url, workday.feed_url
+    elif onlyfy_board_from_page(url) is not None:
+        onlyfy = onlyfy_board_from_page(url)
+        provider, tenant, board, feed = 'onlyfy', onlyfy.tenant, onlyfy.board_url, onlyfy.feed_url
+    elif softgarden_site := _SOFTGARDEN_SITE.fullmatch(host):
+        provider, tenant, board = 'softgarden', softgarden_site[1], f'https://{host}'
+        feed = board + SOFTGARDEN_FEED_PATH
+    elif p.path == SUCCESSFACTORS_FEED_PATH and p.scheme == 'https' and not p.query and p.netloc.casefold() == host:
+        provider, tenant, board = 'successfactors', host, f'https://{host}'
+        feed = board + p.path
     elif host.endswith('.recruitee.com'):
         try:
             port = p.port
@@ -849,7 +885,7 @@ def identify(url):
     else:
         suffixes = {'softgarden.io':'softgarden',
                     'softgarden.de':'softgarden',
-                    'helixjobs.com':'helix', 'onlyfy.jobs':'onlyfy',
+                    'helixjobs.com':'helix',
                     'successfactors.eu':'successfactors', 'successfactors.com':'successfactors'}
         for suffix, name in suffixes.items():
             if host.endswith('.' + suffix):
@@ -1037,6 +1073,9 @@ def parse_feed(provider, body, board_url):
                         job[field] = row[key].strip()
                 jobs.append(job)
             return {'jobs':jobs, 'complete':False, 'expected_partial':True}
+        if provider == 'successfactors':
+            from .successfactors import parse_feed as parse_successfactors
+            return parse_successfactors(body, board_url)
         if provider == 'recruitee':
             return _parse_recruitee(body, board_url)
         if provider in {'html_jobs', 'external_html', 'browser_html'}:
@@ -1084,7 +1123,7 @@ def parse_feed(provider, body, board_url):
                 return {'jobs':jobs,'complete':False,'expected_partial':True}
         else:
             data = json.loads(body)
-            if provider == 'schema_org':
+            if provider in {'schema_org', 'softgarden'}:
                 if data.get('@type') != 'DataFeed' or not isinstance(data.get('dataFeedElement'), (list, dict)):
                     raise ValueError('Expected schema.org DataFeed with dataFeedElement')
                 rows = data['dataFeedElement']

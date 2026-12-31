@@ -5,6 +5,7 @@ import unicodedata
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from .ats import identify
+from .successfactors import site_feed_url as successfactors_feed_url
 
 CAREER = re.compile(r'karriere|careers?|\bjobs?\b|jobangebote?|stellenangebote?|stellenmarkt|arbeitgeber|employer|vacanc|open.positions|offene.stellen|arbeiten.bei|join.us|jobboerse|traumjobs?|werde.teil|we.re.hiring|join.our.team|work\s+at|apply.now|open.roles|ausbildung|duales?.{0,8}studium|studierende|werkstudent|working.students?|student.jobs?|internships?|school.students?|praktik(?:um|ant)|trainee|graduate|apprentice|berufseinstieg|berufseinsteiger|berufserfahren|professional|\bleads?\b|full[- ]?time|part[- ]?time|vollzeit|teilzeit', re.I)
 ABOUT = re.compile(r'unternehmen|über.uns|ueber.uns|about|company|\bteam\b', re.I)
@@ -226,6 +227,8 @@ def inspect_page(url, source, preferred_locations=None):
     for raw,kind in doc.embeds:
         target = clean_url(url,raw)
         if target: remember(target,kind)
+    if site_feed := successfactors_feed_url(url, source):
+        remember(site_feed, 'hosted_career_site')
     postings = 0
     for kind, script in doc.scripts:
         if kind == 'application/ld+json':

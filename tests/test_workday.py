@@ -235,9 +235,9 @@ class WorkdayScanTests(unittest.TestCase):
                          (job.description, job.date_posted, job.employment_type, job.source_content_hash))
 
     def test_details_are_bounded_per_scan_and_resume(self):
-        rows = [posting(n) for n in range(worker.WORKDAY_DETAILS_PER_SCAN + 3)]
+        rows = [posting(n) for n in range(worker.DETAILS_PER_SCAN + 3)]
         self._scan(first := FakeClient(rows))
-        self.assertEqual(len(first.detail_requests), worker.WORKDAY_DETAILS_PER_SCAN)
+        self.assertEqual(len(first.detail_requests), worker.DETAILS_PER_SCAN)
         self.assertEqual(len(self._jobs()), len(rows))
         self._scan(second := FakeClient(rows))
         self.assertEqual(len(second.detail_requests), 3)

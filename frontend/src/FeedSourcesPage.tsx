@@ -4,7 +4,7 @@ import { FeedRowsSkeleton, SkeletonPill } from './Skeleton'
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const apiUrl = (path: string) => `${API_BASE_URL}${path}`
-const ATS_PROVIDERS = ['greenhouse', 'lever', 'personio', 'ashby', 'recruitee', 'smartrecruiters', 'workday']
+const ATS_PROVIDERS = ['greenhouse', 'lever', 'personio', 'ashby', 'recruitee', 'smartrecruiters', 'workday', 'softgarden', 'successfactors', 'onlyfy']
 const MANAGED_PROVIDERS = ['external_html', 'browser_html', 'rss', 'arbeitsagentur', ...ATS_PROVIDERS]
 
 type LocationFilter = {

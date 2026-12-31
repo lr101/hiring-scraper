@@ -282,6 +282,10 @@ def fetch_board(client, feed_url: str, board_url: str, *, page_limit: int, pace=
     return result(list(jobs.values()), complete=exhaustive, windowed=not exhaustive)
 
 
+def fetch_detail(client, url: str):
+    return client.get_feed(url)
+
+
 def parse_detail(body) -> dict | None:
     """The description, places and dates from one posting's public detail response."""
     from .ats import _arrangement, _iso_date

@@ -64,6 +64,23 @@ full descriptions for a bounded number of jobs. All `*.myworkdayjobs.com` hosts 
 `Retry-After`. Filtered reads are `windowed`; a job missing from one closes only after Workday
 reports it gone in two scans. Only a full unfiltered read can close jobs by omission.
 
+## softgarden, SuccessFactors and onlyfy feeds
+
+- **softgarden:** career sites publish all jobs with descriptions at `/jobs.feed.json`. The read is
+  complete when the feed holds as many jobs as it states. Older `*.softgarden.io` pages have no such
+  feed and stay HTML feeds. Discovery stores these feeds as `schema_org`, the same identity as a
+  feed found through a link on the page.
+- **SuccessFactors** (`hiring_scraper/successfactors.py`): only career sites on the employer's own
+  domain are read, from `/sitemal.xml`. The feed states no total, so above 500 jobs the site's search
+  page must report no more jobs than the feed; otherwise the read is `windowed`. Its expiry dates
+  are a rolling 30 days and are ignored. Pages on `career*.successfactors.*` are not read as a feed because
+  their `robots.txt` disallows it.
+- **onlyfy** (`hiring_scraper/onlyfy.py`): jobs are read from the data in each career page, up to
+  `ONLYFY_PAGE_LIMIT` pages (default 25). The read is complete when it found as many postings as
+  onlyfy reports. Full descriptions are loaded for a bounded number of jobs per scan.
+
+Discovery recognises these sites on employer domains too, and drops the HTML pages their feed covers.
+
 ## HTML posting feeds
 
 Many HTML feeds are a single vacancy's detail page rather than a listing.

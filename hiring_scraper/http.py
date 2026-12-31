@@ -31,6 +31,8 @@ _LEVER_PATH_RE = re.compile(r'/v0/postings/' + _FEED_TOKEN)
 _ASHBY_PATH_RE = re.compile(r'/posting-api/job-board/' + _FEED_TOKEN)
 _PERSONIO_HOST_RE = re.compile(r'[\w-]+\.jobs\.personio\.(?:de|com)')
 _SMARTRECRUITERS_PATH_RE = re.compile(r'/v1/companies/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/postings')
+_SHARED_SERVICES = ('myworkdayjobs.com', 'onlyfy.jobs', 'career.softgarden.de')
+SITE_FEED_PATHS = frozenset({'/jobs.feed.json', '/sitemal.xml'})
 _SMARTRECRUITERS_OFFSET_RE = re.compile(r'0|[1-9][0-9]{0,7}')
 
 
@@ -178,10 +180,10 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 
 def pacing_origin(url: str) -> tuple[str, str]:
-    """The origin whose pace and Retry-After a request shares; all Workday employers share one service."""
+    """The origin whose pace and Retry-After a request shares; hosted boards of one vendor share one service."""
     parts = urlsplit(url)
     host = parts.netloc.lower()
-    return parts.scheme, 'myworkdayjobs.com' if host.endswith('.myworkdayjobs.com') else host
+    return parts.scheme, next((suffix for suffix in _SHARED_SERVICES if host.endswith('.' + suffix)), host)
 
 
 class OriginPacer:
@@ -533,6 +535,26 @@ class Client:
                     'error': 'The source returned a bot or CAPTCHA challenge.',
                     'final_url': url}, body
         return {**record,'final_url':url,'access_mode':'documented_public_feed'}, body
+
+    def get_site_feed(self, url, conditional_headers=None):
+        """Read the public feed a career site serves at a well-known path, following moves to another host."""
+        chain, path = [], urlsplit(url).path
+        for _ in range(4):
+            p = urlsplit(url)
+            if (path not in SITE_FEED_PATHS or p.path != path or p.scheme != 'https' or p.query or p.fragment
+                    or p.username or p.password or p.port not in (None, 443)):
+                return {'url': url, 'state': 'unsupported_api', 'redirect_chain': chain}, b''
+            record, body = self._raw(url, conditional_headers, max_bytes=self.FEED_MAX_BODY_BYTES)
+            chain.append(url)
+            if is_bot_challenge(body, record.get('cf_mitigated')):
+                return {**record, 'state': 'bot_challenge',
+                        'error': 'The source returned a bot or CAPTCHA challenge.',
+                        'final_url': url, 'redirect_chain': chain}, body
+            if record.get('status') in {301, 302, 303, 307, 308} and record.get('location'):
+                url = urljoin(url, record['location'])
+                continue
+            return {**record, 'final_url': url, 'redirect_chain': chain, 'access_mode': 'public_site_feed'}, body
+        return {'url': url, 'state': 'redirect_limit', 'redirect_chain': chain}, b''
 
     def post_feed(self, url, payload):
         from .workday import board_from_feed, is_search_payload

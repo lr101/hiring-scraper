@@ -241,7 +241,8 @@ function CompanyPage({ company, profileId, onApplicationSaved }: {
   }
   const providerLabels: Record<string, string> = {
     greenhouse: 'Company hiring page', lever: 'Company hiring page', personio: 'Company hiring page', ashby: 'Company hiring page',
-    workday: 'Company hiring page',
+    workday: 'Company hiring page', softgarden: 'Company hiring page', successfactors: 'Company hiring page',
+    onlyfy: 'Company hiring page',
     schema_org: 'Company job page', html_jobs: 'Company job page', external_html: 'Public job page',
     browser_html: 'JavaScript job page', rss: 'RSS / Atom job feed',
     arbeitsagentur: 'Bundesagentur für Arbeit job listing',

@@ -40,10 +40,11 @@ from hiring_scraper.geography import haversine_m
 from hiring_scraper.app.employers import EmployerUpsertDeferred, upsert_job_employer
 from hiring_scraper.app.default_job_feeds import ensure_default_job_feeds
 from hiring_scraper.ats import (
-    PAGINATED_HTML_PROVIDERS, expected_partial_feed, fetch_feed, html_listing_page_limit, lever_page_limit,
+    PAGINATED_HTML_PROVIDERS, expected_partial_feed, fetch_feed, html_listing_page_limit, lever_page_limit, onlyfy_page_limit,
     parse_feed, smartrecruiters_page_limit, workday_page_limit,
 )
 from hiring_scraper.app.html_feed_rules import feed_company_address, with_company_address
+from hiring_scraper import onlyfy, workday
 from hiring_scraper.browser import BROWSER_CLIENT_REQUEST_BUDGET
 from hiring_scraper.feed_pages import (
     HTML_PAGE_PROVIDERS, HTML_PROVIDER_FAMILY, PAGINATED_KEY, canonical_page_url, page_keys, page_owns_job, stamp_source_page,
@@ -57,7 +58,8 @@ LOG = logging.getLogger("hiring_scraper.worker")
 POLL_SECONDS = max(3, int(os.getenv("SCAN_POLL_SECONDS", "3")))
 IDLE_POLL_MAX_SECONDS = max(POLL_SECONDS, int(os.getenv("SCAN_IDLE_POLL_MAX_SECONDS", "30")))
 NEW_HTML_FEED_PRIORITY_SECONDS = 300
-WORKDAY_DETAILS_PER_SCAN = 15
+DETAILS_PER_SCAN = 15
+DETAIL_READERS = {"workday": workday, "onlyfy": onlyfy}
 GONE_CHECKS_PER_SCAN = 10
 OVERDUE_FEED_PRIORITY_SECONDS = 900
 REQUEST_DELAY_SECONDS = max(1.0, float(os.getenv("CRAWL_DELAY_SECONDS", "1")))
@@ -185,8 +187,9 @@ def _request(feed: JobFeed, search_scope: dict | None = None,
     max_requests = (BROWSER_CLIENT_REQUEST_BUDGET if feed.provider == "browser_html" else
                     max(10, lever_page_limit()) if feed.provider == "lever" else
                     max(8, smartrecruiters_page_limit()) if feed.provider == "smartrecruiters" else
-                    workday_page_limit() + 1 + WORKDAY_DETAILS_PER_SCAN + GONE_CHECKS_PER_SCAN
+                    workday_page_limit() + 1 + DETAILS_PER_SCAN + GONE_CHECKS_PER_SCAN
                     if feed.provider == "workday" else
+                    2 * (onlyfy_page_limit() + DETAILS_PER_SCAN) if feed.provider == "onlyfy" else
                     8 + 2 * (html_listing_page_limit() + GONE_CHECKS_PER_SCAN) if paginated_html else 8)
     client = Client(CAPTURE_DIR, persist_captures=False, timeout=20, delay=REQUEST_DELAY_SECONDS, origin_pacer=ORIGIN_PACER,
                     max_requests=max_requests, user_agent=USER_AGENT)
@@ -199,8 +202,8 @@ def _request(feed: JobFeed, search_scope: dict | None = None,
         headers["If-Modified-Since"] = feed.last_modified
     metadata, body = fetch_feed(client, feed.provider, feed.feed_url, feed.board_url or feed.feed_url,
                                 conditional_headers=headers, pace=_pace_origin)
-    if feed.provider == "workday" and metadata.get("parsed_feed"):
-        _add_workday_details(client, feed, metadata["parsed_feed"])
+    if feed.provider in DETAIL_READERS and metadata.get("parsed_feed"):
+        _add_posting_details(client, feed, metadata["parsed_feed"])
     if paginated_html and (parsed := metadata.get("parsed_feed")) and (parsed["complete"] or parsed.get("windowed")):
         _find_gone_html_jobs(client, feed, parsed)
     if (feed.provider == "rss" and feed.company.source == "default_job_feed" and
@@ -239,13 +242,13 @@ def _find_gone_html_jobs(client: Client, feed: JobFeed, parsed: dict) -> None:
             gone.append(row.external_id)
 
 
-def _add_workday_details(client: Client, feed: JobFeed, parsed: dict) -> None:
-    """Read a few postings that lack a description and confirm a few missing ones with Workday itself."""
-    from hiring_scraper import workday
+def _add_posting_details(client: Client, feed: JobFeed, parsed: dict) -> None:
+    """Read a few postings that lack a description and confirm a few missing ones with the board itself."""
     from hiring_scraper.app.job_ingestion import _normalized_fields
     from hiring_scraper.app.scrape_filter import drop_new_posting
 
-    board = workday.board_from_feed(feed.feed_url)
+    reader = DETAIL_READERS[feed.provider]
+    board = reader.board_from_feed(feed.feed_url)
     if board is None:
         return
     with SessionLocal() as session:
@@ -259,7 +262,7 @@ def _add_workday_details(client: Client, feed: JobFeed, parsed: dict) -> None:
         if detail_url is None:
             return None, {}, b""
         _pace_origin(detail_url)
-        return detail_url, *client.get_feed(detail_url)
+        return detail_url, *reader.fetch_detail(client, detail_url)
 
     def needs_detail(job: dict) -> bool:
         old = stored.get(job["id"])
@@ -270,14 +273,14 @@ def _add_workday_details(client: Client, feed: JobFeed, parsed: dict) -> None:
     day = utcnow().date().isoformat()
     sparse = sorted((job for job in parsed["jobs"] if needs_detail(job)),
                     key=lambda job: hashlib.sha256(f"{day}:{job['id']}".encode()).digest())
-    for job in sparse[:WORKDAY_DETAILS_PER_SCAN]:
+    for job in sparse[:DETAILS_PER_SCAN]:
         detail_url, metadata, body = fetch(job["url"])
         if _source_refused(metadata):
             return
-        if metadata.get("state") == "ok" and (detail := workday.parse_detail(body)):
-            workday.add_detail(job, detail, detail_url)
+        if metadata.get("state") == "ok" and (detail := reader.parse_detail(body)):
+            reader.add_detail(job, detail, detail_url)
 
-    if parsed["complete"] or not parsed["windowed"]:
+    if feed.provider != "workday" or parsed["complete"] or not parsed["windowed"]:
         return
     listed = {job["id"] for job in parsed["jobs"]}
     missing = sorted((row for row in stored.values() if row.is_active and row.external_id not in listed),
