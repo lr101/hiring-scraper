@@ -1,23 +1,23 @@
-FROM mirror.gcr.io/library/node:26-alpine@sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94 AS codex-build
+FROM mirror.gcr.io/library/node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS codex-build
 WORKDIR /codex-build
 COPY runtime/codex/package.json runtime/codex/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
 COPY runtime/codex/export-runtime.mjs ./
 RUN node export-runtime.mjs /codex-runtime
 
-FROM mirror.gcr.io/library/node:26-bookworm-slim@sha256:bc0a2afd3b74ce12222fc8bab99271e66257f021078f5f4a5d687a77d280c1d9 AS claude-build
+FROM mirror.gcr.io/library/node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS claude-build
 WORKDIR /claude-build
 COPY runtime/claude/package.json runtime/claude/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
 COPY runtime/claude/export-runtime.mjs ./
 RUN node export-runtime.mjs /claude-runtime
 
-FROM mirror.gcr.io/library/node:26-bookworm-slim@sha256:bc0a2afd3b74ce12222fc8bab99271e66257f021078f5f4a5d687a77d280c1d9 AS antigravity-build
+FROM mirror.gcr.io/library/node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS antigravity-build
 WORKDIR /antigravity-build
 COPY runtime/antigravity/manifest.json runtime/antigravity/export-runtime.mjs ./
 RUN node export-runtime.mjs /antigravity-runtime
 
-FROM mirror.gcr.io/library/node:26-bookworm-slim@sha256:bc0a2afd3b74ce12222fc8bab99271e66257f021078f5f4a5d687a77d280c1d9 AS agent-browser-build
+FROM mirror.gcr.io/library/node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214 AS agent-browser-build
 WORKDIR /agent-browser-build
 COPY runtime/agent-browser/package.json runtime/agent-browser/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
@@ -29,7 +29,7 @@ WORKDIR /semantic-model-build
 COPY runtime/semantic-model/manifest.json runtime/semantic-model/fetch.py ./
 RUN python fetch.py /opt/models/multilingual-e5-small
 
-FROM mirror.gcr.io/library/node:26-alpine@sha256:c6ad9e9c1d80f6eb607c26b4b0a132ff7a2344fad1c78ea3baa2a7d4c8de6d94 AS frontend-build
+FROM mirror.gcr.io/library/node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS frontend-build
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
