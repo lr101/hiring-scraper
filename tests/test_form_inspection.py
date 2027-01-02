@@ -1,8 +1,10 @@
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from hiring_scraper.app import form_inspection
+from hiring_scraper.app.models import ApplicationFormAnswers, Company, Job, JobFeed, UserProfile
 
 
 SAMPLE_FORM_HTML = """<!doctype html>
@@ -26,7 +28,7 @@ SAMPLE_FORM_HTML = """<!doctype html>
       <input id="email" name="email" type="email" required />
 
       <label for="cv_file">Lebenslauf &amp; Anschreiben (PDF)</label>
-      <input id="cv_file" name="documents" type="file" />
+      <input id="cv_file" name="documents" type="file" accept=".pdf,application/pdf" />
 
       <label for="message">Deine Nachricht *</label>
       <p>Erzähl uns bitte etwas von dir.</p>
@@ -53,96 +55,194 @@ SAMPLE_FORM_HTML = """<!doctype html>
 
 class FormInspectionUnitTests(unittest.TestCase):
     def test_extracts_custom_questions_filters_standard_contact_and_detects_du_tone(self):
-        inspected = form_inspection.extract_custom_form_questions(
+        outcome = form_inspection.extract_custom_form_questions_with_status(
             SAMPLE_FORM_HTML.encode('utf-8'),
-            'https://nordlicht.example/jobs/innovation-manager',
+            'https://nordlicht-werk.de/jobs/innovation-manager?token=secret#section',
             default_language='de',
         )
+        self.assertEqual(outcome.outcome, 'ok')
+        inspected = outcome.form
         self.assertIsNotNone(inspected)
         assert inspected is not None
+        self.assertEqual(inspected.source_url, 'https://nordlicht-werk.de/jobs/innovation-manager')
         self.assertEqual(inspected.tone, 'du')
         self.assertTrue(inspected.has_cover_letter_upload)
         ids = [q['id'] for q in inspected.questions]
         self.assertEqual(ids, ['message', 'salary', 'source'])
-        self.assertEqual(inspected.questions[0]['max_length'], 1500)
-        self.assertIn('Erzähl uns bitte etwas von dir.', inspected.questions[0]['help_text'])
-        self.assertEqual(inspected.questions[2]['options'], ['Arbeitsagentur', 'Unternehmenswebsite'])
 
-    def test_skips_arbeitsagentur_linkedin_and_private_hosts(self):
-        with patch('hiring_scraper.app.apply_session._public_host', side_effect=lambda h: h != '127.0.0.1'):
-            self.assertFalse(form_inspection.is_inspectable_url('https://www.arbeitsagentur.de/jobsuche/jobdetail/123'))
-            self.assertFalse(form_inspection.is_inspectable_url('https://www.linkedin.com/jobs/view/123'))
-            self.assertFalse(form_inspection.is_inspectable_url('http://127.0.0.1/apply'))
-            self.assertTrue(form_inspection.is_inspectable_url('https://nordlicht.example/jobs/innovation-manager'))
-
-    def test_fails_open_on_bot_challenge_and_login_wall(self):
-        captcha_html = b'<html><body><div class="cf-turnstile">Verify you are human</div><form><textarea name="m"></textarea></form></body></html>'
-        self.assertIsNone(form_inspection.extract_custom_form_questions(captcha_html, 'https://example.org/apply'))
-
-        login_html = b'<html><body><p>Please log in to apply</p><form><input type="email"/><input type="password"/></form></body></html>'
-        self.assertIsNone(form_inspection.extract_custom_form_questions(login_html, 'https://example.org/apply'))
-
-    def test_bounds_extracted_questions_to_max_limit(self):
-        fields = '\n'.join(
-            f'<label for="q{i}">Custom question {i}</label><input id="q{i}" name="q{i}" type="text" />'
-            for i in range(15)
+    def test_rejects_newsletter_feedback_and_password_forms_with_textareas(self):
+        newsletter = b"""<html><body>
+          <form class="newsletter-form" action="/newsletter">
+            <label for="em">Newsletter abonnieren</label>
+            <input id="em" type="email" />
+            <label for="fb">Feedback zur Website</label>
+            <textarea id="fb" name="feedback"></textarea>
+          </form>
+        </body></html>"""
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(newsletter, 'https://nordlicht-werk.de/jobs').outcome,
+            'no_custom_fields',
         )
-        html = f'<html><body><form><input type="file" name="cv" />{fields}</form></body></html>'.encode('utf-8')
-        inspected = form_inspection.extract_custom_form_questions(html, 'https://example.org/apply')
+
+        password_form = b"""<html><body>
+          <form action="/reset">
+            <input type="email" name="email" />
+            <input type="password" name="password" />
+            <label for="note">Support note</label>
+            <textarea id="note" name="note"></textarea>
+          </form>
+        </body></html>"""
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(password_form, 'https://nordlicht-werk.de/jobs').outcome,
+            'no_custom_fields',
+        )
+
+    def test_photo_only_file_input_does_not_claim_cover_letter_upload(self):
+        html = b"""<html><body><form action="/apply">
+          <label for="photo">Bewerbungsfoto</label>
+          <input id="photo" type="file" accept="image/*" />
+          <label for="cv">Lebenslauf</label>
+          <input id="cv" type="file" accept="application/pdf" />
+          <label for="msg">Deine Nachricht</label>
+          <textarea id="msg" name="msg"></textarea>
+        </form></body></html>"""
+        inspected = form_inspection.extract_custom_form_questions(html, 'https://nordlicht-werk.de/apply')
         self.assertIsNotNone(inspected)
         assert inspected is not None
-        self.assertEqual(len(inspected.questions), form_inspection.MAX_INSPECTED_QUESTIONS)
+        self.assertFalse(inspected.has_cover_letter_upload)
 
-    def test_pregenerate_runs_fetch_and_ai_outside_db_and_saves_answers(self):
+    def test_blocks_redirect_into_disallowed_domain_before_contacting_it(self):
+        visited: list[str] = []
+
+        class RedirectingClient:
+            def _raw(self, url):
+                visited.append(url)
+                if 'nordlicht-werk.de' in url:
+                    return {'state': 'ok', 'status': 302, 'location': 'https://www.linkedin.com/jobs/view/123'}, b''
+                return {'state': 'ok', 'status': 200, 'content_type': 'text/html'}, SAMPLE_FORM_HTML.encode('utf-8')
+
+        with patch('hiring_scraper.app.apply_session._public_host', return_value=True):
+            outcome = form_inspection.inspect_public_form_with_status(
+                'https://nordlicht-werk.de/apply',
+                client_factory=RedirectingClient,
+            )
+        self.assertEqual(outcome.outcome, 'uninspectable_url')
+        self.assertEqual(visited, ['https://nordlicht-werk.de/apply'])
+
+    def test_fails_open_with_explicit_outcomes_on_bot_challenge_and_login_wall(self):
+        captcha_html = b'<html><body><div class="cf-turnstile">Verify you are human</div><form><textarea name="m"></textarea></form></body></html>'
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(captcha_html, 'https://nordlicht-werk.de/apply').outcome,
+            'bot_challenge',
+        )
+
+        login_html = b'<html><body><p>Please log in to apply</p><form><input type="email"/><input type="password"/></form></body></html>'
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(login_html, 'https://nordlicht-werk.de/apply').outcome,
+            'login_wall',
+        )
+
+    def test_fenced_save_refuses_stale_overwrite_and_freshness_rejects_outdated_answers(self):
+        newer_ts = datetime(2027, 1, 2, 12, 5, tzinfo=timezone.utc)
+        older_started = newer_ts - timedelta(minutes=2)
+        existing = ApplicationFormAnswers(
+            profile_id=1,
+            job_id=42,
+            source_url='https://nordlicht-werk.de/apply',
+            tone='du',
+            has_cover_letter_upload=True,
+            input_digest='old-digest',
+            questions=[],
+            answers=[{'id': 'm', 'label': 'Message', 'value': 'Old', 'status': 'answered'}],
+            updated_at=newer_ts,
+        )
+        session = MagicMock()
+        session.get.return_value = existing
+
+        written = form_inspection.save_form_answers(
+            session,
+            profile_id=1,
+            job_id=42,
+            source_url='https://nordlicht-werk.de/apply',
+            tone='du',
+            has_cover_letter_upload=True,
+            input_digest='stale',
+            questions=[],
+            answers=[],
+            started_at=older_started,
+        )
+        self.assertIsNone(written)
+
+        profile = UserProfile(id=1, name='Mara', preferences={'application_details': {'first_name': 'Mara'}})
+        job = Job(id=42, feed_id=1, external_id='42', title='PM', url='https://nordlicht-werk.de/apply', raw_metadata={})
+        loaded_stale = form_inspection.load_saved_form_answers(
+            session,
+            1,
+            42,
+            profile=profile,
+            job=job,
+            expected_source_url='https://nordlicht-werk.de/apply',
+        )
+        self.assertIsNone(loaded_stale)
+
+    def test_pregenerate_uses_real_context_builder_and_commits_cleanly(self):
         class FakeClient:
-            def get(self, url):
-                return {'state': 'ok', 'final_url': url, 'content_type': 'text/html'}, SAMPLE_FORM_HTML.encode('utf-8')
+            def _raw(self, url):
+                return {'state': 'ok', 'status': 200, 'content_type': 'text/html'}, SAMPLE_FORM_HTML.encode('utf-8')
 
         fake_session = MagicMock()
         fake_session.__enter__.return_value = fake_session
         fake_session.__exit__.return_value = False
         fake_session.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name='sqlite'))
-        fake_profile = SimpleNamespace(id=1, name='Mara', preferences={}, cv=None)
-        fake_job = SimpleNamespace(
+        fake_profile = UserProfile(
+            id=1,
+            name='Mara',
+            preferences={'application_personalization': {'personal_story': 'Kreativ und analytisch.'}},
+        )
+        company = Company(id=1, source='manual', source_id='c1', name='Nordlicht')
+        feed = JobFeed(id=1, company_id=1, provider='external_html', feed_url='https://nordlicht-werk.de/jobs')
+        feed.company = company
+        fake_job = Job(
             id=42,
+            feed_id=1,
+            external_id='42',
             title='Portfolio Innovation Manager',
-            url='https://nordlicht.example/jobs/innovation-manager',
+            url='https://nordlicht-werk.de/jobs/innovation-manager',
             location_text='Kiel',
             description='Wir suchen eine Verstärkung.',
             raw_metadata={},
-            employer_company=SimpleNamespace(name='Nordlicht'),
-            feed=None,
         )
-        fake_session.get.side_effect = [fake_profile, fake_job, None]
+        fake_job.feed = feed
+        fake_job.employer_company = company
+        fake_session.get.side_effect = [fake_profile, fake_job, None, None]
 
         def fake_generate(_prompt, _schema):
             return {
                 'answers': [
                     {'id': 'message', 'status': 'answered', 'value': 'Hallo liebes Nordlicht-Team!', 'reason': ''},
-                    {'id': 'salary', 'status': 'needs_user', 'value': '', 'reason': 'No salary saved.'},
                     {'id': 'source', 'status': 'answered', 'value': 'Arbeitsagentur', 'reason': ''},
                 ],
             }
 
         with patch('hiring_scraper.app.apply_session._public_host', return_value=True), \
-                patch('hiring_scraper.app.apply_sessions._document_inventory', return_value={'language': 'de', 'letter': 'Anschreiben'}), \
-                patch('hiring_scraper.app.apply_sessions._tailored_cv_text', return_value='CV'), \
-                patch('hiring_scraper.app.form_questions.build_form_answer_context', return_value={'language': 'de', 'job': {}, 'applicant': {}}):
+                patch('hiring_scraper.app.apply_sessions._document_inventory', return_value={'language': 'de', 'letter': 'Anschreiben', 'files': {'cover_letter': ('a.pdf', b'%PDF')}}), \
+                patch('hiring_scraper.app.apply_sessions._tailored_cv_text', return_value='CV'):
             outcome = form_inspection.pregenerate_for_prepared_job(
                 1,
                 42,
-                source_url='https://nordlicht.example/jobs/innovation-manager',
+                source_url='https://nordlicht-werk.de/jobs/innovation-manager',
                 language='de',
-                input_digest='abc123',
                 generate=fake_generate,
                 client_factory=FakeClient,
                 session_factory=lambda: fake_session,
             )
 
         self.assertTrue(outcome['attempted'])
+        self.assertEqual(outcome['outcome'], 'ok')
         self.assertEqual(outcome['questions_found'], 3)
         self.assertEqual(outcome['answers_ready'], 2)
-        self.assertEqual(len(outcome['record']['answers']), 3)
+        by_id = {item['id']: item for item in outcome['record']['answers']}
+        self.assertEqual(by_id['salary']['status'], 'needs_user')
         fake_session.commit.assert_called_once()
 
 

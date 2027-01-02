@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path
 import re
 from typing import Any, Callable, Iterable, Literal
 
 from sqlalchemy.orm import Session
 
-from hiring_scraper.app import apply_session
+from hiring_scraper.app import apply_session, apply_urls
 from hiring_scraper.app.models import ApplicationMotivation, Job, UserProfile
 from hiring_scraper.app.profile_facts import profile_data
 
@@ -32,22 +33,28 @@ ALLOWED_TONES = frozenset({'du', 'sie', 'en'})
 _RESTRICTED_QUESTION_RE = re.compile(
     r'\b(?:password|passwort|kennwort|passphrase|pin|otp|tan|token|secret|captcha|iban|bic|'
     r'bank\w*|kontonummer|credit.?card|kreditkarte\w*|steuernummer|steuer-?id|sozialversicherung\w*|'
-    r'social\s+security|ausweisnummer|passport\s+number)\b',
+    r'social\s+security|ausweisnummer|passport\s+number|data\s+retention|datenaufbewahrung|'
+    r'speicherung\s+(?:meiner|ihrer)\s+daten)\b',
     re.I,
 )
 _GERMAN_DU_RE = re.compile(
-    r'\b(?:erz[äa]hl\s+uns|dein(?:e[mnrs]?)?|dir|dich|du|euch|euer|eure[mnrs]?|bewirb\s+dich|schreib\s+uns)\b',
+    r'\b(?:erz[äa]hl\s+uns|dein(?:e[mnrs]?)?|dir|dich|du|euch|euer|eure[mnrs]?|bewirb\s+dich|schreib\s+uns|'
+    r'm[öo]chtest\s+du|willst\s+du|hast\s+du|bist\s+du|kannst\s+du)\b',
     re.I,
 )
 _GERMAN_SIE_RE = re.compile(
-    r'\b(?:erz[äa]hlen\s+sie|ihr(?:e[mnrs]?)?\s+(?:nachricht|anschreiben|bewerbung|lebenslauf|gehaltsvorstellung|'
-    r'verf[üu]gbarkeit|eintrittstermin|k[üu]ndigungsfrist|motivation|vorname|nachname|telefon|e-?mail)|'
-    r'bewerben\s+sie\s+sich|teilen\s+sie\s+uns|senden\s+sie|haben\s+sie|sind\s+sie|k[öo]nnen\s+sie|w[üu]rden\s+sie)\b',
+    r'\b(?:erz[äa]hlen\s+sie|m[öo]chten\s+sie|wollen\s+sie|w[üu]rden\s+sie|bringen\s+sie|haben\s+sie|'
+    r'sind\s+sie|k[öo]nnen\s+sie|waren\s+sie|arbeiten\s+sie|suchen\s+sie|warum\s+sie|was\s+sie|wie\s+sie|'
+    r'wann\s+sie|bewerben\s+sie\s+sich|teilen\s+sie\s+uns|senden\s+sie|nennen\s+sie|beschreiben\s+sie|'
+    r'ihnen|ihr(?:e[mnrs]?)?\s+(?:nachricht|anschreiben|bewerbung|lebenslauf|gehaltsvorstellung|'
+    r'verf[üu]gbarkeit|eintrittstermin|k[üu]ndigungsfrist|motivation|vorname|nachname|telefon|e-?mail|'
+    r'erfahrung|st[äa]rken|profil|gehalt|wunschgehalt))\b',
     re.I,
 )
 _GERMAN_CUE_RE = re.compile(
     r'\b(?:bewerbung|lebenslauf|anschreiben|nachricht|gehaltsvorstellung|eintrittstermin|k[üu]ndigungsfrist|'
-    r'stellenanzeige|arbeitserlaubnis|umzug|erz[äa]hl|warum|wann|wie|bitte|uns|über\s+dich|über\s+sie)\b',
+    r'stellenanzeige|arbeitserlaubnis|umzug|erz[äa]hl|warum|wann|wie|bitte|uns|[üu]ber\s+dich|[üu]ber\s+sie|'
+    r'arbeiten|unternehmen|team)\b',
     re.I,
 )
 _ENGLISH_CUE_RE = re.compile(
@@ -55,6 +62,20 @@ _ENGLISH_CUE_RE = re.compile(
     r'start\s+date|work\s+authorization|why\s+do\s+you|please\s+share|how\s+did\s+you\s+hear)\b',
     re.I,
 )
+
+_SALARY_Q_RE = re.compile(r'\b(?:gehaltsvorstellung|wunschgehalt|gehalt|bruttojahresgehalt|salary|compensation|pay\s+expectation)\b', re.I)
+_NOTICE_Q_RE = re.compile(r'\b(?:k[üu]ndigungsfrist|notice\s+period)\b', re.I)
+_START_DATE_Q_RE = re.compile(r'\b(?:eintrittstermin|eintrittsdatum|fr[üu]hest\w*\s+eintritt|verf[üu]gbar\s+ab|starttermin|startdatum|available\s+from|earliest\s+start|start\s+date)\b', re.I)
+_WORK_AUTH_Q_RE = re.compile(r'\b(?:arbeitserlaubnis|aufenthaltstitel|work\s+authori[sz]ation|work\s+permit|authori[sz]ed\s+to\s+work|legally\s+authori[sz]ed|berechtigt.*zu\s+arbeiten)\b', re.I)
+_SPONSORSHIP_Q_RE = re.compile(r'\b(?:sponsorship|visa\s+sponsor|visum.*unterst[üu]tz|require\s+sponsor)\b', re.I)
+_RELOCATE_Q_RE = re.compile(r'\b(?:umzugsbereit|umzug|willing\s+to\s+relocate|relocation)\b', re.I)
+_ONSITE_Q_RE = re.compile(r'\b(?:vor\s+ort|pr[äa]senz|on-?site|willing\s+to\s+work\s+on-?site)\b', re.I)
+
+_ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_DE_DATE_RE = re.compile(r'^\d{2}\.\d{2}\.\d{4}$')
+_PERIOD_YEAR_RE = re.compile(r'\b(?:jahr|jahres|annual|yearly|per\s+year|p\.?\s*a\.?|bruttojahres)\b', re.I)
+_PERIOD_MONTH_RE = re.compile(r'\b(?:monat|monatlich|monthly|per\s+month)\b', re.I)
+_PERIOD_HOUR_RE = re.compile(r'\b(?:stunde|stundenlohn|hourly|per\s+hour)\b', re.I)
 
 FORM_ANSWERS_SCHEMA: dict[str, Any] = {
     'type': 'object',
@@ -158,12 +179,13 @@ def sanitize_questions(raw_questions: Iterable[dict[str, Any]]) -> list[FormQues
 
 
 def is_restricted_question(question: FormQuestion) -> bool:
-    haystack = ' '.join(part for part in (question.label, question.placeholder, question.help_text) if part)
+    parts = [question.id, question.label, question.placeholder, question.help_text, *question.options]
+    haystack = ' '.join(part for part in parts if part)
     if apply_session.is_consent(haystack):
         return True
     if _RESTRICTED_QUESTION_RE.search(haystack):
         return True
-    return question.field_type == 'checkbox' and not question.options and apply_session.is_consent(haystack)
+    return False
 
 
 def detect_form_tone(
@@ -179,13 +201,12 @@ def detect_form_tone(
     form_text = '\n'.join(text for text in texts if isinstance(text, str) and text.strip())
     du_hits = len(_GERMAN_DU_RE.findall(form_text))
     sie_hits = len(_GERMAN_SIE_RE.findall(form_text))
-    de_hits = len(_GERMAN_CUE_RE.findall(form_text)) + du_hits + sie_hits
+    if sie_hits > 0 and sie_hits >= du_hits:
+        return 'sie'
+    if du_hits > 0 and du_hits > sie_hits:
+        return 'du'
+    de_hits = len(_GERMAN_CUE_RE.findall(form_text))
     en_hits = len(_ENGLISH_CUE_RE.findall(form_text))
-    if de_hits > 0 and de_hits >= en_hits:
-        if du_hits > sie_hits:
-            return 'du'
-        if sie_hits > 0:
-            return 'sie'
     if en_hits > de_hits:
         return 'en'
     job_du = len(_GERMAN_DU_RE.findall(job_description or ''))
@@ -210,7 +231,7 @@ def build_form_answer_context(
 ) -> dict[str, Any]:
     """Assemble grounded applicant and job context inside a read-only session before AI generation."""
     from hiring_scraper.app import auto_apply
-    from hiring_scraper.app.profiles import localized_preferences
+    from hiring_scraper.app.application_documents_v2 import localized_preferences
 
     doc_lang = language if language in ('de', 'en') else (
         'de' if any(
@@ -248,7 +269,7 @@ def build_form_answer_context(
         for key in ('personal_story', 'career_evidence', 'career_goals', 'work_preferences', 'voice_notes'):
             if personalization.get(key):
                 applicant[key] = personalization[key]
-    motivation = session.get(ApplicationMotivation, (profile.id, job.id))
+    motivation = session.get(ApplicationMotivation, (profile.id, job.id)) if hasattr(session, 'get') else None
     if motivation is not None and motivation.text.strip():
         applicant['job_motivation'] = motivation.text.strip()
     if cv_text:
@@ -285,6 +306,181 @@ def _match_option(value: str, options: tuple[str, ...]) -> str | None:
     return None
 
 
+def _match_boolean_option(flag: bool, options: tuple[str, ...]) -> str | None:
+    yes_tokens = {'ja', 'yes', 'true', 'ja, gerne', 'yes, willing'}
+    no_tokens = {'nein', 'no', 'false'}
+    targets = yes_tokens if flag else no_tokens
+    matches = []
+    for opt in options:
+        norm = ' '.join(opt.casefold().split()).rstrip('.!')
+        if norm in targets or any(norm.startswith(tok + ',') or norm.startswith(tok + ' ') for tok in ('ja', 'yes') if flag) or any(norm.startswith(tok + ',') or norm.startswith(tok + ' ') for tok in ('nein', 'no') if not flag):
+            matches.append(opt)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _format_date_value(raw: str, *, field_type: str, tone: str) -> str | None:
+    text = raw.strip()
+    if _ISO_DATE_RE.fullmatch(text):
+        if field_type == 'date':
+            return text
+        if tone in ('du', 'sie'):
+            y, m, d = text.split('-')
+            return f'{d}.{m}.{y}'
+        return text
+    if _DE_DATE_RE.fullmatch(text):
+        if field_type == 'date':
+            d, m, y = text.split('.')
+            return f'{y}-{m}-{d}'
+        return text
+    return None if field_type == 'date' else text
+
+
+def _question_salary_period(text: str) -> str | None:
+    if _PERIOD_HOUR_RE.search(text):
+        return 'hour'
+    if _PERIOD_MONTH_RE.search(text):
+        return 'month'
+    if _PERIOD_YEAR_RE.search(text):
+        return 'year'
+    return None
+
+
+def _normalize_saved_period(raw: Any) -> str | None:
+    text = str(raw or '').strip().casefold()
+    if not text:
+        return None
+    if any(tok in text for tok in ('hour', 'stund')):
+        return 'hour'
+    if any(tok in text for tok in ('month', 'monat')):
+        return 'month'
+    if any(tok in text for tok in ('year', 'annual', 'jahr')):
+        return 'year'
+    return None
+
+
+def _deterministic_fact_answer(
+    question: FormQuestion,
+    applicant: dict[str, Any],
+    *,
+    tone: Literal['du', 'sie', 'en'],
+) -> dict[str, Any] | None:
+    """Resolve structured applicant logistics directly so missing facts can never be invented."""
+    haystack = ' '.join(filter(None, (question.label, question.placeholder, question.help_text)))
+    prefs = applicant.get('application_preferences') if isinstance(applicant.get('application_preferences'), dict) else {}
+
+    def _result(value: str | None, missing_reason: str) -> dict[str, Any]:
+        if value is None or not value.strip():
+            return {
+                'id': question.id,
+                'label': question.label,
+                'value': '',
+                'status': 'needs_user',
+                'reason': missing_reason,
+                'tone': tone,
+            }
+        chosen = value.strip()
+        if question.options:
+            matched = _match_option(chosen, question.options)
+            if matched is None:
+                return {
+                    'id': question.id,
+                    'label': question.label,
+                    'value': '',
+                    'status': 'needs_user',
+                    'reason': 'None of the listed options clearly matches your saved preference.',
+                    'tone': tone,
+                }
+            chosen = matched
+        if question.max_length and len(chosen) > question.max_length:
+            return {
+                'id': question.id,
+                'label': question.label,
+                'value': '',
+                'status': 'needs_user',
+                'reason': 'Saved answer exceeds this field character limit.',
+                'tone': tone,
+            }
+        return {
+            'id': question.id,
+            'label': question.label,
+            'value': chosen,
+            'status': 'answered',
+            'reason': '',
+            'tone': tone,
+        }
+
+    if _SALARY_Q_RE.search(haystack):
+        amount = prefs.get('salary_amount')
+        currency = str(prefs.get('salary_currency') or '').strip()
+        saved_period = _normalize_saved_period(prefs.get('salary_period'))
+        if amount in ('', None) or not currency or not saved_period:
+            return _result(None, 'No complete salary expectation (amount, currency, and period) is saved in your profile.')
+        asked_period = _question_salary_period(haystack)
+        if asked_period is not None and asked_period != saved_period:
+            return _result(None, f'Saved salary is per {saved_period}, while this field asks per {asked_period}.')
+        amount_str = str(amount).strip()
+        if question.field_type == 'number':
+            return _result(amount_str if _is_valid_number(amount_str) else None, 'Saved salary cannot be formatted as a plain number for this field.')
+        period_labels = {
+            'de': {'year': 'pro Jahr', 'month': 'pro Monat', 'hour': 'pro Stunde'},
+            'en': {'year': 'per year', 'month': 'per month', 'hour': 'per hour'},
+        }
+        lang_key = 'de' if tone in ('du', 'sie') else 'en'
+        formatted = f'{amount_str} {currency} {period_labels[lang_key][saved_period]}'
+        return _result(formatted, '')
+
+    if _NOTICE_Q_RE.search(haystack):
+        notice = str(prefs.get('notice_period') or '').strip()
+        return _result(notice or None, 'No notice period is saved in your profile.')
+
+    if _START_DATE_Q_RE.search(haystack):
+        avail = str(prefs.get('available_from') or '').strip()
+        if not avail:
+            return _result(None, 'No start date / availability is saved in your profile.')
+        formatted = _format_date_value(avail, field_type=question.field_type, tone=tone)
+        return _result(formatted, 'Saved start date does not match the required date format.')
+
+    for regex, pref_key, missing_label in (
+        (_SPONSORSHIP_Q_RE, 'sponsorship_required', 'visa sponsorship requirement'),
+        (_WORK_AUTH_Q_RE, 'authorized_to_work', 'work authorization status'),
+        (_RELOCATE_Q_RE, 'willing_to_relocate', 'relocation preference'),
+        (_ONSITE_Q_RE, 'willing_to_work_onsite', 'on-site work preference'),
+    ):
+        if regex.search(haystack):
+            val = prefs.get(pref_key)
+            if not isinstance(val, bool):
+                return _result(None, f'No {missing_label} is saved in your profile.')
+            if question.options:
+                matched = _match_boolean_option(val, question.options)
+                return _result(matched, f'Confirm your {missing_label} choice directly.')
+            if tone in ('du', 'sie'):
+                return _result('Ja' if val else 'Nein', '')
+            return _result('Yes' if val else 'No', '')
+
+    return None
+
+
+def _is_valid_number(text: str) -> bool:
+    cleaned = text.strip().replace(',', '.')
+    if not cleaned:
+        return False
+    try:
+        value = float(cleaned)
+    except ValueError:
+        return False
+    return math.isfinite(value)
+
+
+def _trim_textarea_cleanly(text: str, limit: int) -> str | None:
+    if len(text) <= limit:
+        return text
+    candidate = text[:limit].rstrip()
+    last_end = max(candidate.rfind('.'), candidate.rfind('!'), candidate.rfind('?'))
+    if last_end >= int(limit * 0.6):
+        return candidate[:last_end + 1].strip()
+    return None
+
+
 def _prompt_instructions() -> str:
     return (PROMPTS_DIR / 'form_answers.txt').read_text(encoding='utf-8').strip()
 
@@ -297,10 +493,11 @@ def _build_prompt(
     page_url: str | None,
     has_cover_letter_upload: bool,
 ) -> str:
+    safe_url = apply_urls.sanitize_url_for_storage(page_url) if page_url and apply_urls.is_safe_http_url(page_url) else ''
     payload = {
         'TONE': tone,
         'has_cover_letter_upload': bool(has_cover_letter_upload),
-        'page_url': page_url or '',
+        'page_url': safe_url,
         'JOB': context.get('job') or {},
         'APPLICANT': context.get('applicant') or {},
         'QUESTIONS': [
@@ -338,6 +535,7 @@ def answer_form_questions(
         default_language=str(context.get('language') or 'de'),
         explicit_tone=None if page_tone in (None, '', 'auto') else page_tone,
     )
+    applicant = context.get('applicant') if isinstance(context.get('applicant'), dict) else {}
     resolved: dict[str, dict[str, Any]] = {}
     to_generate: list[FormQuestion] = []
     for q in questions:
@@ -350,37 +548,34 @@ def answer_form_questions(
                 'reason': 'Requires your direct confirmation or sensitive personal input.',
                 'tone': tone,
             }
-        else:
-            to_generate.append(q)
+            continue
+        deterministic = _deterministic_fact_answer(q, applicant, tone=tone)
+        if deterministic is not None:
+            resolved[q.id] = deterministic
+            continue
+        to_generate.append(q)
 
     provider = None
     model = None
     if to_generate:
+        prompt = _build_prompt(
+            context,
+            to_generate,
+            tone=tone,
+            page_url=page_url,
+            has_cover_letter_upload=has_cover_letter_upload,
+        )
         if generate is None:
             from hiring_scraper.app import codex_runtime
             status = codex_runtime.status()
             provider = status.get('provider')
             model = status.get('model')
-            prompt = _build_prompt(
-                context,
-                to_generate,
-                tone=tone,
-                page_url=page_url,
-                has_cover_letter_upload=has_cover_letter_upload,
-            )
             raw_result = codex_runtime.generate(
                 prompt,
                 FORM_ANSWERS_SCHEMA,
                 timeout=GENERATION_TIMEOUT_SECONDS,
             )
         else:
-            prompt = _build_prompt(
-                context,
-                to_generate,
-                tone=tone,
-                page_url=page_url,
-                has_cover_letter_upload=has_cover_letter_upload,
-            )
             raw_result = generate(prompt, FORM_ANSWERS_SCHEMA)
         returned_items = raw_result.get('answers') if isinstance(raw_result, dict) else []
         by_id: dict[str, dict[str, Any]] = {}
@@ -401,9 +596,10 @@ def answer_form_questions(
                 }
                 continue
             status_val = entry.get('status') if entry.get('status') in ('answered', 'needs_user') else 'needs_user'
-            max_chars = min(q.max_length, MAX_ANSWER_CHARS) if q.max_length else MAX_ANSWER_CHARS
-            value = _clean_multiline(entry.get('value'), max_chars) if q.field_type == 'textarea' else _clean_text(entry.get('value'), max_chars)
+            raw_value = _clean_multiline(entry.get('value'), MAX_ANSWER_CHARS) if q.field_type == 'textarea' else _clean_text(entry.get('value'), MAX_ANSWER_CHARS)
             reason = _clean_text(entry.get('reason'), MAX_REASON_CHARS)
+            value = raw_value
+
             if status_val == 'answered' and q.options:
                 matched = _match_option(value, q.options)
                 if matched is None:
@@ -412,6 +608,35 @@ def answer_form_questions(
                     reason = reason or 'None of the listed options clearly matches your saved profile.'
                 else:
                     value = matched
+
+            if status_val == 'answered' and q.field_type == 'number' and not _is_valid_number(value):
+                status_val = 'needs_user'
+                value = ''
+                reason = reason or 'Generated value is not a valid number.'
+
+            if status_val == 'answered' and q.field_type == 'date':
+                formatted_date = _format_date_value(value, field_type='date', tone=tone)
+                if not formatted_date:
+                    status_val = 'needs_user'
+                    value = ''
+                    reason = reason or 'Generated value is not a valid date.'
+                else:
+                    value = formatted_date
+
+            if status_val == 'answered' and q.max_length and len(value) > q.max_length:
+                if q.field_type == 'textarea':
+                    trimmed = _trim_textarea_cleanly(value, q.max_length)
+                    if trimmed:
+                        value = trimmed
+                    else:
+                        status_val = 'needs_user'
+                        value = ''
+                        reason = reason or 'Drafted answer exceeds this field character limit.'
+                else:
+                    status_val = 'needs_user'
+                    value = ''
+                    reason = reason or 'Answer exceeds this field character limit.'
+
             if status_val == 'answered' and not value:
                 status_val = 'needs_user'
                 reason = reason or 'Not enough saved profile evidence to answer this field.'

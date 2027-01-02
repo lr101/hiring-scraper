@@ -53,15 +53,15 @@ class ApplyUrlSaveRequest(BaseModel):
 
 
 class FormQuestionItem(BaseModel):
-    id: str | None = Field(default=None, max_length=80)
-    label: str = Field(default='', max_length=300)
+    id: str | None = Field(default=None, max_length=200)
+    label: str = Field(default='', max_length=600)
     field_type: str = Field(default='textarea', max_length=30)
-    placeholder: str = Field(default='', max_length=240)
-    help_text: str = Field(default='', max_length=500)
-    options: list[str] = Field(default_factory=list, max_length=40)
-    max_length: int | None = Field(default=None, ge=1, le=4000)
+    placeholder: str = Field(default='', max_length=400)
+    help_text: str = Field(default='', max_length=800)
+    options: list[str] = Field(default_factory=list, max_length=form_questions.MAX_OPTIONS)
+    max_length: int | None = Field(default=None, ge=1)
     required: bool = False
-    hint: str = Field(default='', max_length=500)
+    hint: str = Field(default='', max_length=600)
 
 
 class FormAnswersRequest(BaseModel):
@@ -454,7 +454,14 @@ def current_session(profile_id: int, job_id: int, response: Response, session: S
     if job is not None and isinstance(session, Session):
         profile = require_profile(profile_id, session)
         resolved_apply_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
-        pregenerated_form = form_inspection.load_saved_form_answers(session, profile_id, job_id)
+        pregenerated_form = form_inspection.load_saved_form_answers(
+            session,
+            profile_id,
+            job_id,
+            profile=profile,
+            job=job,
+            expected_source_url=resolved_apply_url,
+        )
         details = (profile.preferences or {}).get('application_details') or {}
         name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
         inv = _document_inventory(session, profile, job)
@@ -524,14 +531,19 @@ def current_session(profile_id: int, job_id: int, response: Response, session: S
 def inspect_and_pregenerate_form(
     profile_id: int,
     job_id: int,
+    response: Response,
     session: Session = Depends(get_session),
 ):
     from hiring_scraper.app import auto_apply, codex_runtime
+    from hiring_scraper.app.board_scope import expiry
 
+    response.headers['Cache-Control'] = 'no-store'
     profile = require_profile(profile_id, session)
     job = auto_apply._load_job(session, job_id)
     if job is None:
         raise HTTPException(404, 'Job not found')
+    if not getattr(job, 'is_active', True) or getattr(job, 'closed_at', None) is not None or expiry(job).get('expired'):
+        raise HTTPException(409, 'This job posting is closed or expired.')
     state = codex_runtime.status()
     if not state['enabled']:
         label = state.get('label') or 'your AI provider'
@@ -553,6 +565,7 @@ def inspect_and_pregenerate_form(
     record = outcome.get('record')
     return {
         'job_id': job.id,
+        'outcome': outcome.get('outcome', 'ok'),
         'source_url': (record or {}).get('source_url') or resolved_url,
         'questions_found': outcome.get('questions_found', 0),
         'answers_ready': outcome.get('answers_ready', 0),
@@ -587,25 +600,24 @@ def generate_form_answers(
     profile_id: int,
     job_id: int,
     request: FormAnswersRequest,
+    response: Response,
     session: Session = Depends(get_session),
 ):
     from hiring_scraper.app import auto_apply, codex_runtime
+    from hiring_scraper.app.board_scope import expiry
 
+    response.headers['Cache-Control'] = 'no-store'
     profile = require_profile(profile_id, session)
     job = auto_apply._load_job(session, job_id)
     if job is None:
         raise HTTPException(404, 'Job not found')
+    if not getattr(job, 'is_active', True) or getattr(job, 'closed_at', None) is not None or expiry(job).get('expired'):
+        raise HTTPException(409, 'This job posting is closed or expired.')
     raw_questions = [item.model_dump() for item in request.questions]
     try:
         sanitized = form_questions.sanitize_questions(raw_questions)
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
-    needs_ai = any(not form_questions.is_restricted_question(q) for q in sanitized)
-    if needs_ai:
-        state = codex_runtime.status()
-        if not state['enabled']:
-            label = state.get('label') or 'your AI provider'
-            raise HTTPException(503, f'Connect {label} in Radius settings before drafting form answers.')
     inv = _document_inventory(session, profile, job)
     cv_summary = _tailored_cv_text(session, profile_id, job.id)
     context = form_questions.build_form_answer_context(
@@ -616,14 +628,33 @@ def generate_form_answers(
         cv_text=cv_summary,
         letter_text=inv['letter'],
     )
-    resolved_url = request.page_url or apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
+    applicant = context.get('applicant') if isinstance(context.get('applicant'), dict) else {}
+    tone_preview = form_questions.detect_form_tone(
+        [part for q in sanitized for part in (q.label, q.placeholder, q.help_text, q.hint)],
+        job_description=str((context.get('job') or {}).get('description') or ''),
+        default_language=str(context.get('language') or 'de'),
+        explicit_tone=None if request.page_tone in (None, '', 'auto') else request.page_tone,
+    )
+    needs_ai = any(
+        not form_questions.is_restricted_question(q)
+        and form_questions._deterministic_fact_answer(q, applicant, tone=tone_preview) is None
+        for q in sanitized
+    )
+    if needs_ai:
+        state = codex_runtime.status()
+        if not state['enabled']:
+            label = state.get('label') or 'your AI provider'
+            raise HTTPException(503, f'Connect {label} in Radius settings before drafting form answers.')
+    raw_url = request.page_url or apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
+    resolved_url = apply_urls.sanitize_url_for_storage(raw_url) if raw_url and apply_urls.is_safe_http_url(raw_url) else None
+    has_verified_letter = bool(request.has_cover_letter_upload and 'cover_letter' in inv.get('files', {}))
     session.rollback()
     result = form_questions.answer_form_questions(
         context,
         raw_questions,
         page_url=resolved_url,
         page_tone=request.page_tone,
-        has_cover_letter_upload=request.has_cover_letter_upload,
+        has_cover_letter_upload=has_verified_letter,
     )
     return {'job_id': job.id, **result}
 

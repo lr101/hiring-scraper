@@ -766,12 +766,13 @@ export default function ApplySessionPanel({
   }
 
   async function inspectEmployerForm() {
-    if (inspectingForm || !connected) return
+    if (inspectingForm || !connected || closed) return
     setInspectingForm(true)
     setInspectHint('')
     setDraftAnswerError('')
     try {
       const result = await applicationRequest<{
+        outcome?: string
         questions_found: number
         answers_ready: number
         answers: DraftedFormAnswer[]
@@ -783,7 +784,13 @@ export default function ApplySessionPanel({
         setPregeneratedAnswers(result.answers)
         setInspectHint(`Found ${result.questions_found} extra ${result.questions_found === 1 ? 'field' : 'fields'}.`)
       } else {
-        setInspectHint('No extra custom fields were readable on this public page.')
+        setPregeneratedAnswers([])
+        const outcomeMessage = result.outcome === 'bot_challenge'
+          ? 'This page showed a verification check; open it in your browser and use the question box or Chrome companion.'
+          : result.outcome === 'login_wall'
+            ? 'This application form requires a login before its questions are visible.'
+            : 'No extra custom fields were readable on this public page.'
+        setInspectHint(outcomeMessage)
       }
     } catch (reason) {
       setDraftAnswerError(message(reason))
@@ -795,7 +802,7 @@ export default function ApplySessionPanel({
   async function draftCustomQuestion(event: React.FormEvent) {
     event.preventDefault()
     const label = customQuestion.trim()
-    if (!label || draftingAnswer) return
+    if (!label || draftingAnswer || closed) return
     setDraftAnswerError('')
     setDraftingAnswer(true)
     try {
@@ -809,7 +816,7 @@ export default function ApplySessionPanel({
             hint: customHint.trim(),
           }],
           page_url: handoffUrl,
-          has_cover_letter_upload: availableDocuments.includes('cover_letter') || pendingHandoffDocuments.includes('cover_letter'),
+          has_cover_letter_upload: availableDocuments.includes('cover_letter'),
         }),
       )
       if (result.answers?.length) {
