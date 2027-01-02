@@ -4,13 +4,20 @@ import hashlib
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel, Field
 from sqlalchemy import desc, select
 from sqlalchemy.orm import Session, joinedload
 
 from hiring_scraper.app import apply_sessions, apply_urls, auto_apply, codex_runtime, form_inspection
+from hiring_scraper.app.board_scope import canonical_vacancy_url, expiry
+from hiring_scraper.app.companion_archive import (
+    EXTENSION_ARCHIVE_NAME,
+    EXTENSION_RUNTIME_FILES,
+    EXTENSION_SOURCE,
+    build_extension_archive_bytes,
+)
 from hiring_scraper.app.database import get_session
 from hiring_scraper.app.models import Job, JobApplication, JobFeed, UserProfile
 from hiring_scraper.app.profiles import require_profile
@@ -18,64 +25,41 @@ from hiring_scraper.app.profiles import require_profile
 router = APIRouter(tags=['Browser companion'])
 
 MAX_RECENT_JOBS = 40
-_TRACKING_PARAMS = frozenset({'gclid', 'fbclid', 'msclkid', 'trk', 'gh_src', 'ref', 'source'})
 _ACTIVE_STAGES = ('open', 'in_gots_hand', 'new', 'waiting_for_reply', 'interview')
 
-_EXTENSION_SOURCE = Path(__file__).resolve().parents[2] / 'extensions' / 'application-companion'
-_EXTENSION_FILES = (
-    'manifest.json',
-    'autofill.js',
-    'radius-client.js',
-    'popup.html',
-    'popup.css',
-    'popup.js',
-    'icons/radius.svg',
-    'icons/16.png',
-    'icons/32.png',
-    'icons/48.png',
-    'icons/128.png',
-)
+
+class CompanionContextRequest(BaseModel):
+    url: str | None = Field(default=None, max_length=2000)
+    job_id: int | None = Field(default=None, ge=1)
 
 
-def normalize_match_url(url: str | None) -> tuple[str, str]:
-    """Return (full_normalized_url, host_and_path) stripped of tracking query parameters."""
+def normalize_match_url(url: str | None) -> str:
+    """Canonicalize a vacancy URL while preserving ports, ref/identity query params, and routed fragments."""
     if not isinstance(url, str) or not url.strip():
-        return '', ''
-    try:
-        parts = urlsplit(url.strip())
-    except ValueError:
-        return '', ''
-    if parts.scheme not in {'http', 'https'} or not parts.hostname:
-        return '', ''
-    host = parts.hostname.casefold().removeprefix('www.')
-    path = parts.path.rstrip('/') or '/'
-    kept_query = sorted(
-        (k, v)
-        for k, v in parse_qsl(parts.query, keep_blank_values=False)
-        if not k.casefold().startswith('utm_') and k.casefold() not in _TRACKING_PARAMS
-    )
-    query_str = urlencode(kept_query)
-    full = urlunsplit(('https', host, path, query_str, ''))
-    host_path = f'{host}{path}'
-    return full, host_path
+        return ''
+    if not apply_urls.is_safe_http_url(url):
+        return ''
+    sanitized = apply_urls.sanitize_url_for_storage(url)
+    canon = canonical_vacancy_url(sanitized)
+    if not canon:
+        return ''
+    return canon.replace('://www.', '://', 1)
 
 
 def _match_job_for_url(tab_url: str | None, candidates: list[tuple[Job, str | None]]) -> Job | None:
-    target_full, target_hp = normalize_match_url(tab_url)
-    if not target_full:
+    target = normalize_match_url(tab_url)
+    if not target:
         return None
+    matched: list[Job] = []
+    seen_ids: set[int] = set()
     for job, resolved in candidates:
         for candidate_url in (resolved, job.url):
-            cand_full, _ = normalize_match_url(candidate_url)
-            if cand_full and cand_full == target_full:
-                return job
-    if target_hp and not target_hp.endswith('/'):
-        for job, resolved in candidates:
-            for candidate_url in (resolved, job.url):
-                _, cand_hp = normalize_match_url(candidate_url)
-                if cand_hp and cand_hp == target_hp:
-                    return job
-    return None
+            cand = normalize_match_url(candidate_url)
+            if cand and cand == target and job.id not in seen_ids:
+                seen_ids.add(job.id)
+                matched.append(job)
+                break
+    return matched[0] if len(matched) == 1 else None
 
 
 def _profile_facts_payload(profile: UserProfile, language: str | None) -> dict[str, Any]:
@@ -100,22 +84,30 @@ def _job_bundle(
     profile: UserProfile,
     job: Job,
     *,
+    resolved_url: str | None,
     stage: str | None,
     ai_connected: bool,
 ) -> dict[str, Any]:
-    resolved_url = apply_urls.resolve_apply_url(job, session)
     inv = apply_sessions._document_inventory(session, profile, job)
     documents = []
-    for key in inv['default_keys']:
+    for key in inv['all_keys']:
         if key not in inv['files']:
             continue
         documents.append({
             'key': key,
             'label': inv['labels'].get(key) or ('CV' if key == 'cv' else 'Cover letter' if key == 'cover_letter' else key),
             'filename': inv['filenames'].get(key) or f'{key}.pdf',
+            'default_attach': key in ('cv', 'cover_letter'),
             'download_path': f'/api/v1/profiles/{profile.id}/apply-documents/{key}?job_id={job.id}',
         })
-    pregenerated = form_inspection.load_saved_form_answers(session, profile.id, job.id)
+    pregenerated = form_inspection.load_saved_form_answers(
+        session,
+        profile.id,
+        job.id,
+        profile=profile,
+        job=job,
+        expected_source_url=resolved_url,
+    )
     return {
         'job_id': job.id,
         'title': job.title,
@@ -133,14 +125,15 @@ def _job_bundle(
     }
 
 
-@router.get('/api/v1/profiles/{profile_id}/companion/context')
+@router.post('/api/v1/profiles/{profile_id}/companion/context')
 def companion_context(
     profile_id: int,
-    url: str | None = Query(default=None, max_length=2000),
-    job_id: int | None = Query(default=None, ge=1),
+    request: CompanionContextRequest,
+    response: Response,
     session: Session = Depends(get_session),
 ) -> dict[str, Any]:
     """Return active tracked jobs, profile autofill facts, and matched job bundle for the browser companion."""
+    response.headers['Cache-Control'] = 'no-store'
     profile = require_profile(profile_id, session)
     ai_connected = bool(codex_runtime.status().get('enabled'))
 
@@ -158,13 +151,17 @@ def companion_context(
         .limit(MAX_RECENT_JOBS),
     ).all()
 
+    active_rows = [(app_row, job) for app_row, job in rows if not expiry(job).get('expired')]
+    recent_jobs_list = [job for _, job in active_rows]
+    batch_urls = apply_urls.resolve_apply_urls_batch(session, recent_jobs_list, profile_id=profile_id)
+
     recent_entries: list[dict[str, Any]] = []
     candidates: list[tuple[Job, str | None]] = []
     stage_by_job_id: dict[int, str] = {}
     job_by_id: dict[int, Job] = {}
 
-    for app_row, job in rows:
-        resolved = apply_urls.resolve_apply_url(job, session)
+    for app_row, job in active_rows:
+        resolved = batch_urls.get(job.id, (job.url, 'job_url'))[0]
         stage_by_job_id[job.id] = app_row.status
         job_by_id[job.id] = job
         candidates.append((job, resolved))
@@ -177,11 +174,20 @@ def companion_context(
             'apply_url': resolved,
         })
 
-    matched_job = _match_job_for_url(url, candidates)
+    matched_job = _match_job_for_url(request.url, candidates)
     selected_job: Job | None = None
-    if job_id is not None:
-        selected_job = job_by_id.get(job_id) or auto_apply._load_job(session, job_id)
-        if selected_job is not None and selected_job.id not in stage_by_job_id:
+    selected_resolved_url: str | None = None
+    if request.job_id is not None:
+        selected_job = job_by_id.get(request.job_id) or auto_apply._load_job(session, request.job_id)
+        if selected_job is None:
+            raise HTTPException(404, 'Job not found')
+        if not getattr(selected_job, 'is_active', True) or getattr(selected_job, 'closed_at', None) is not None or expiry(selected_job).get('expired'):
+            raise HTTPException(409, 'This job posting is closed or expired.')
+        if selected_job.id in batch_urls:
+            selected_resolved_url = batch_urls[selected_job.id][0]
+        else:
+            selected_resolved_url = apply_urls.resolve_apply_url(selected_job, session, profile_id=profile_id)
+        if selected_job.id not in stage_by_job_id:
             existing_app = session.scalar(
                 select(JobApplication.status).where(
                     JobApplication.profile_id == profile_id,
@@ -192,6 +198,7 @@ def companion_context(
                 stage_by_job_id[selected_job.id] = existing_app
     elif matched_job is not None:
         selected_job = matched_job
+        selected_resolved_url = batch_urls.get(matched_job.id, (matched_job.url, 'job_url'))[0]
 
     selected_bundle = None
     selected_language = None
@@ -200,6 +207,7 @@ def companion_context(
             session,
             profile,
             selected_job,
+            resolved_url=selected_resolved_url,
             stage=stage_by_job_id.get(selected_job.id),
             ai_connected=ai_connected,
         )
@@ -221,47 +229,42 @@ def _extension_archive_bytes() -> bytes:
         'HIRING_FRONTEND_DIR',
         Path(__file__).resolve().parents[2] / 'frontend' / 'dist',
     ))
-    prebuilt = frontend_dir / 'downloads' / 'radius-application-companion.zip'
+    prebuilt = frontend_dir / 'downloads' / EXTENSION_ARCHIVE_NAME
     if prebuilt.is_file():
         return prebuilt.read_bytes()
-    if not (_EXTENSION_SOURCE / 'manifest.json').is_file():
-        raise HTTPException(404, 'Browser companion package is not available.')
-    import io
-    from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
-
-    entries = {f'extension/{name}': _EXTENSION_SOURCE / name for name in _EXTENSION_FILES}
-    readme = _EXTENSION_SOURCE / 'README.md'
-    if readme.is_file():
-        entries['INSTALL.md'] = readme
-    buf = io.BytesIO()
-    with ZipFile(buf, 'w', compression=ZIP_DEFLATED, compresslevel=9) as archive:
-        for name, path in sorted(entries.items()):
-            info = ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
-            info.compress_type = ZIP_DEFLATED
-            info.create_system = 3
-            info.external_attr = 0o100644 << 16
-            archive.writestr(info, path.read_bytes(), compresslevel=9)
-    return buf.getvalue()
+    try:
+        return build_extension_archive_bytes()
+    except FileNotFoundError as error:
+        raise HTTPException(404, 'Browser companion package is not available.') from error
 
 
-@router.get('/downloads/radius-application-companion.zip', include_in_schema=False)
-def download_extension_zip() -> Response:
-    data = _extension_archive_bytes()
+def _zip_response() -> Response:
     return Response(
-        content=data,
+        content=_extension_archive_bytes(),
         media_type='application/zip',
         headers={
-            'Content-Disposition': 'attachment; filename="radius-application-companion.zip"',
+            'Content-Disposition': f'attachment; filename="{EXTENSION_ARCHIVE_NAME}"',
             'Cache-Control': 'no-store',
         },
     )
 
 
-@router.get('/downloads/radius-application-companion.zip.sha256', include_in_schema=False)
-def download_extension_sha256() -> Response:
+def _sha_response() -> Response:
     digest = hashlib.sha256(_extension_archive_bytes()).hexdigest()
     return Response(
-        content=f'{digest}  radius-application-companion.zip\n',
+        content=f'{digest}  {EXTENSION_ARCHIVE_NAME}\n',
         media_type='text/plain; charset=utf-8',
         headers={'Cache-Control': 'no-store'},
     )
+
+
+@router.get('/api/v1/companion/download', include_in_schema=False)
+@router.get('/downloads/radius-application-companion.zip', include_in_schema=False)
+def download_extension_zip() -> Response:
+    return _zip_response()
+
+
+@router.get('/api/v1/companion/download.sha256', include_in_schema=False)
+@router.get('/downloads/radius-application-companion.zip.sha256', include_in_schema=False)
+def download_extension_sha256() -> Response:
+    return _sha_response()

@@ -180,7 +180,7 @@ public form on demand (**Scan employer form**) or paste any extra question into
 **Answer an extra form question** inside the browser handoff panel.
 
 On desktop Chrome, you can download the thin **Chrome companion** from **Settings
-→ AI & Models → Chrome companion** (`/downloads/radius-application-companion.zip`)
+→ AI & Models → Chrome companion** (`/api/v1/companion/download`)
 or package it locally with `python scripts/build_extension.py`. The extension runs
 directly in your normal browser tab (with your own logins and cookies), fills
 standard profile fields and pre-drafted answers in one click, attaches verified

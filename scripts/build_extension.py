@@ -3,43 +3,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'extensions' / 'application-companion'
-ARCHIVE_NAME = 'radius-application-companion.zip'
-RUNTIME_FILES = (
-    'manifest.json',
-    'autofill.js',
-    'radius-client.js',
-    'popup.html',
-    'popup.css',
-    'popup.js',
-    'icons/radius.svg',
-    'icons/16.png',
-    'icons/32.png',
-    'icons/48.png',
-    'icons/128.png',
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from hiring_scraper.app.companion_archive import (
+    EXTENSION_ARCHIVE_NAME as ARCHIVE_NAME,
+    EXTENSION_RUNTIME_FILES as RUNTIME_FILES,
+    EXTENSION_SOURCE as SOURCE,
+    build_extension_archive_bytes as build_archive_bytes,
 )
-
-
-def build_archive_bytes(source: Path = SOURCE) -> bytes:
-    """Build the reproducible extension ZIP in memory from the allowlisted files."""
-    entries = {f'extension/{name}': source / name for name in RUNTIME_FILES}
-    readme = source / 'README.md'
-    if readme.is_file():
-        entries['INSTALL.md'] = readme
-    buffer = io.BytesIO()
-    with ZipFile(buffer, 'w', compression=ZIP_DEFLATED, compresslevel=9) as archive:
-        for name, path in sorted(entries.items()):
-            info = ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
-            info.compress_type = ZIP_DEFLATED
-            info.create_system = 3
-            info.external_attr = 0o100644 << 16
-            archive.writestr(info, path.read_bytes(), compresslevel=9)
-    return buffer.getvalue()
 
 
 def build(output: Path, source: Path = SOURCE) -> Path:

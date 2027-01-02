@@ -1,4 +1,11 @@
 (() => {
+  const SENSITIVE_PARAMS = new Set([
+    "token", "access_token", "id_token", "refresh_token", "auth", "auth_token",
+    "key", "api_key", "apikey", "secret", "password", "pass", "pwd", "code",
+    "session", "session_id", "sessionid", "sid", "sig", "signature", "jwt",
+    "gclid", "fbclid", "msclkid", "trk", "gh_src",
+  ]);
+
   function normalizeRadiusOrigin(raw) {
     const text = String(raw || "").trim();
     if (!text) throw new Error("Enter your Radius address (e.g. https://radius.example.com).");
@@ -14,6 +21,41 @@
       throw new Error("Use https:// for remote Radius servers (http:// is allowed only for localhost).");
     }
     return parsed.origin;
+  }
+
+  function stripSensitiveParams(rawQuery) {
+    const kept = new URLSearchParams();
+    for (const [k, v] of new URLSearchParams(rawQuery).entries()) {
+      const lower = k.toLowerCase();
+      if (lower.startsWith("utm_") || SENSITIVE_PARAMS.has(lower)) continue;
+      kept.append(k, v);
+    }
+    return kept.toString();
+  }
+
+  function sanitizeTabUrl(raw, radiusOrigin = "") {
+    if (!raw || typeof raw !== "string") return "";
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return "";
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (radiusOrigin && parsed.origin === radiusOrigin) return "";
+    const query = stripSensitiveParams(parsed.search);
+    let hash = "";
+    if (parsed.hash && (parsed.hash.startsWith("#/") || parsed.hash.startsWith("#!"))) {
+      const qIdx = parsed.hash.indexOf("?");
+      if (qIdx >= 0) {
+        const hashPath = parsed.hash.slice(0, qIdx);
+        const cleanHashQuery = stripSensitiveParams(parsed.hash.slice(qIdx + 1));
+        hash = cleanHashQuery ? `${hashPath}?${cleanHashQuery}` : hashPath;
+      } else {
+        hash = parsed.hash;
+      }
+    }
+    return `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ""}${hash}`.slice(0, 2000);
   }
 
   async function requestJson(origin, path, options = {}) {
@@ -43,7 +85,15 @@
   async function fetchPdfBase64(origin, path) {
     const response = await fetch(`${origin}${path}`, { credentials: "include" });
     if (!response.ok) throw new Error(`Could not download PDF (HTTP ${response.status}).`);
+    const contentType = (response.headers?.get?.("content-type") || "").toLowerCase();
+    if (contentType && !contentType.includes("application/pdf")) {
+      throw new Error("Radius returned a non-PDF response; check your Radius sign-in.");
+    }
     const bytes = new Uint8Array(await response.arrayBuffer());
+    const header = String.fromCharCode(...bytes.subarray(0, 5));
+    if (bytes.length < 5 || header !== "%PDF-") {
+      throw new Error("Downloaded file is not a valid PDF document.");
+    }
     let binary = "";
     const chunk = 0x8000;
     for (let i = 0; i < bytes.length; i += chunk) {
@@ -58,20 +108,29 @@
       origin,
       listProfiles: () => requestJson(origin, "/api/v1/profiles"),
       getContext: (profileId, { url = "", jobId = null } = {}) => {
-        const params = new URLSearchParams();
-        if (url) params.set("url", url);
-        if (jobId) params.set("job_id", String(jobId));
-        return requestJson(origin, `/api/v1/profiles/${profileId}/companion/context?${params.toString()}`);
-      },
-      saveApplyUrl: (profileId, jobId, url) =>
-        requestJson(origin, `/api/v1/profiles/${profileId}/jobs/${jobId}/apply-url`, {
+        const cleanUrl = sanitizeTabUrl(url, origin);
+        return requestJson(origin, `/api/v1/profiles/${profileId}/companion/context`, {
           method: "POST",
-          body: JSON.stringify({ url }),
-        }),
+          body: JSON.stringify({
+            ...(cleanUrl ? { url: cleanUrl } : {}),
+            ...(jobId ? { job_id: jobId } : {}),
+          }),
+        });
+      },
+      saveApplyUrl: (profileId, jobId, url) => {
+        const cleanUrl = sanitizeTabUrl(url, origin);
+        return requestJson(origin, `/api/v1/profiles/${profileId}/jobs/${jobId}/apply-url`, {
+          method: "POST",
+          body: JSON.stringify({ url: cleanUrl }),
+        });
+      },
       draftFormAnswers: (profileId, jobId, payload) =>
         requestJson(origin, `/api/v1/profiles/${profileId}/jobs/${jobId}/form-answers`, {
           method: "POST",
-          body: JSON.stringify(payload),
+          body: JSON.stringify({
+            ...payload,
+            page_url: sanitizeTabUrl(payload.page_url || "", origin) || undefined,
+          }),
         }),
       markApplied: (profileId, jobId) =>
         requestJson(origin, `/api/v1/profiles/${profileId}/applications/${jobId}`, {
@@ -82,7 +141,7 @@
     };
   }
 
-  const api = { normalizeRadiusOrigin, createClient };
+  const api = { normalizeRadiusOrigin, sanitizeTabUrl, createClient };
   globalThis.radiusClient = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

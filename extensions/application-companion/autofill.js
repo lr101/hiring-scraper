@@ -1,14 +1,37 @@
 (() => {
   const MAX_QUESTIONS = 20;
   const MAX_OPTIONS = 40;
-  const CONSENT_RE = /(datenschutz|privacy|consent|einwillig|zustimm|stimme .* zu|agree|terms|agb|nutzungsbedingungen|talent ?pool|newsletter|marketing|job ?alert|kontaktier)/i;
+  const MAX_ANSWER_CHARS = 4000;
+  const CONSENT_RE = /(datenschutz|privacy|consent|einwillig|zustimm|stimme .* zu|agree|terms|agb|nutzungsbedingungen|talent ?pool|bewerberpool|newsletter|marketing|job ?alert|kontaktier|data\s+retention|datenaufbewahrung|datenspeicherung|speicherung\s+(?:meiner|ihrer)\s+daten)/i;
   const RESTRICTED_RE = /\b(password|passwort|kennwort|passphrase|pin|otp|tan|token|secret|captcha|iban|bic|bank\w*|kontonummer|credit.?card|kreditkarte\w*|steuernummer|sozialversicherung\w*|social\s+security)\b/i;
   const IGNORED_TYPES = new Set(["hidden", "submit", "button", "reset", "image", "password", "search", "file"]);
   const DU_RE = /\b(erz[aä]hl\s+uns|dein(?:e[mnrs]?)?|dir|dich|du|euch|euer|eure[mnrs]?|bewirb\s+dich|schreib\s+uns)\b/i;
-  const SIE_RE = /\b(erz[aä]hlen\s+sie|ihr(?:e[mnrs]?)?\s+(?:nachricht|anschreiben|bewerbung|lebenslauf|gehaltsvorstellung|eintrittstermin|k[uü]ndigungsfrist|vorname|nachname)|bewerben\s+sie\s+sich|teilen\s+sie\s+uns|haben\s+sie|sind\s+sie)\b/i;
+  const SIE_RE = /\b(erz[aä]hlen\s+sie|m[oö]chten\s+sie|wollen\s+sie|w[uü]rden\s+sie|ihr(?:e[mnrs]?)?\s+(?:nachricht|anschreiben|bewerbung|lebenslauf|gehaltsvorstellung|eintrittstermin|k[uü]ndigungsfrist|vorname|nachname)|bewerben\s+sie\s+sich|teilen\s+sie\s+uns|haben\s+sie|sind\s+sie|ihnen)\b/i;
   const COVER_LETTER_FILE_RE = /(anschreiben|motivationsschreiben|cover\s*letter|motivation)/i;
   const CV_FILE_RE = /(lebenslauf|\bcv\b|resume|r[eé]sum[eé]|curriculum)/i;
-  const GENERIC_FILE_RE = /(unterlagen|dokumente|bewerbungsunterlagen|documents?|attachments?|anh[aä]nge|files?|datei|upload|hochladen)/i;
+  const GENERIC_APP_FILE_RE = /(bewerbungsunterlagen|unterlagen|dokumente|documents?|attachments?|anh[aä]nge)/i;
+  const IMAGE_ONLY_FILE_RE = /\b(foto|photo|bild|picture|avatar|portrait|profilbild|image)\b/i;
+  const APP_FORM_CUE_RE = /\b(bewerb|apply|application|lebenslauf|cv|resume|anschreiben|cover\s*letter|karriere|career|gehaltsvorstellung|eintrittstermin)\b/i;
+  const PERIOD_YEAR_RE = /(?:jahres|bruttojahres|\bjahr\b|\bannual\b|\byearly\b|\bper\s+year\b|\bp\.?\s*a\.?)/i;
+  const PERIOD_MONTH_RE = /(?:monats|monatlich|\bmonat\b|\bmonthly\b|\bper\s+month\b)/i;
+  const PERIOD_HOUR_RE = /(?:stundenlohn|stundensatz|\bstunden?\b|\bhourly\b|\bper\s+hour\b)/i;
+
+  const AUTOCOMPLETE_MAP = {
+    "given-name": "first_name",
+    "family-name": "last_name",
+    "honorific-prefix": "salutation",
+    name: "full_name",
+    email: "email",
+    tel: "phone",
+    "tel-national": "phone",
+    "street-address": "street_with_number",
+    "address-line1": "street_with_number",
+    "postal-code": "postal_code",
+    "address-level2": "city",
+    country: "country",
+    "country-name": "country",
+    bday: "birth_date",
+  };
 
   function normalizeText(value) {
     return String(value || "")
@@ -108,42 +131,43 @@
     return filtered.join(" ").slice(0, 400);
   }
 
+  function isConsentText(text) {
+    return CONSENT_RE.test(String(text || ""));
+  }
+
   function isConsentField(meta) {
-    const combined = `${meta.label || ""} ${meta.helpText || ""} ${meta.name || ""} ${meta.id || ""}`;
-    return CONSENT_RE.test(combined);
+    const combined = `${meta.label || ""} ${meta.helpText || ""} ${meta.name || ""} ${meta.id || ""} ${(meta.options || []).join(" ")}`;
+    return isConsentText(combined);
   }
 
   function isRestrictedField(meta) {
     if (meta.inputType === "password") return true;
-    const combined = `${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""} ${meta.name || ""} ${meta.id || ""}`;
+    const combined = `${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""} ${meta.name || ""} ${meta.id || ""} ${(meta.options || []).join(" ")}`;
     return RESTRICTED_RE.test(combined);
+  }
+
+  function parseAutocompleteKey(rawAutocomplete, { hasHouseNumberSibling = false } = {}) {
+    const tokens = String(rawAutocomplete || "")
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    for (let i = tokens.length - 1; i >= 0; i--) {
+      const mapped = AUTOCOMPLETE_MAP[tokens[i]];
+      if (mapped) {
+        if (mapped === "street_with_number" && hasHouseNumberSibling) return "street";
+        return mapped;
+      }
+    }
+    return null;
   }
 
   function matchProfileKey(meta, { hasFirstNameSibling = false, hasHouseNumberSibling = false } = {}) {
     if (meta.tag === "textarea") return null;
     if (isConsentField(meta) || isRestrictedField(meta)) return null;
 
-    const ac = normalizeText(meta.autocomplete || "").split(" ").pop() || "";
-    const acMap = {
-      "given name": "first_name",
-      "family name": "last_name",
-      "honorific prefix": "salutation",
-      name: "full_name",
-      email: "email",
-      tel: "phone",
-      "tel national": "phone",
-      "street address": "street_with_number",
-      "address line1": "street_with_number",
-      "postal code": "postal_code",
-      "address level2": "city",
-      country: "country",
-      "country name": "country",
-      bday: "birth_date",
-    };
-    if (acMap[ac]) {
-      if (acMap[ac] === "street_with_number" && hasHouseNumberSibling) return "street";
-      return acMap[ac];
-    }
+    const acKey = parseAutocompleteKey(meta.autocomplete, { hasHouseNumberSibling });
+    if (acKey) return acKey;
 
     const labelNorm = normalizeText(stripRequiredMarkers(meta.label || ""));
     const attrNorm = normalizeText(`${meta.name || ""} ${meta.id || ""} ${meta.placeholder || ""}`);
@@ -174,11 +198,28 @@
     if (/\b(website|webseite|homepage|personal site)\b/.test(full)) return "website";
     if (/\b(eintrittstermin|eintrittsdatum|starttermin|startdatum|verfugbar ab|available from|start date|earliest start)\b/.test(full)) return "available_from";
     if (/\b(kundigungsfrist|notice period)\b/.test(full)) return "notice_period";
-    if (/\b(gehaltsvorstellung|gehalt|wunschgehalt|salary|compensation)\b/.test(full)) return "salary";
+    if (/(?:\b(?:salary|compensation|stundenlohn|stundensatz)\b|gehalt)/.test(full)) return "salary";
     return null;
   }
 
-  function resolveProfileValue(key, profileFacts) {
+  function normalizeSalaryPeriod(raw) {
+    const text = String(raw || "").toLowerCase();
+    if (!text) return null;
+    if (text.includes("hour") || text.includes("stund")) return "hour";
+    if (text.includes("month") || text.includes("monat")) return "month";
+    if (text.includes("year") || text.includes("annual") || text.includes("jahr")) return "year";
+    return null;
+  }
+
+  function detectAskedSalaryPeriod(meta) {
+    const text = `${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""}`;
+    if (PERIOD_HOUR_RE.test(text)) return "hour";
+    if (PERIOD_MONTH_RE.test(text)) return "month";
+    if (PERIOD_YEAR_RE.test(text)) return "year";
+    return null;
+  }
+
+  function resolveProfileValue(key, profileFacts, meta = {}) {
     const contact = profileFacts?.contact || {};
     const prefs = profileFacts?.preferences || {};
     switch (key) {
@@ -193,10 +234,17 @@
       case "notice_period":
         return String(prefs.notice_period || "").trim();
       case "salary": {
-        if (prefs.salary_amount == null || prefs.salary_amount === "") return "";
-        const amount = String(prefs.salary_amount).trim();
-        const currency = String(prefs.salary_currency || "EUR").trim();
-        return currency ? `${amount} ${currency}` : amount;
+        const amount = prefs.salary_amount == null ? "" : String(prefs.salary_amount).trim();
+        const currency = String(prefs.salary_currency || "").trim();
+        const savedPeriod = normalizeSalaryPeriod(prefs.salary_period);
+        if (!amount || !currency || !savedPeriod) return "";
+        const askedPeriod = detectAskedSalaryPeriod(meta);
+        if (askedPeriod && askedPeriod !== savedPeriod) return "";
+        if (meta.inputType === "number") {
+          return /^\d+(?:[.,]\d+)?$/.test(amount) ? amount.replace(",", ".") : "";
+        }
+        const periodLabel = savedPeriod === "year" ? "p.a." : savedPeriod === "month" ? "/ month" : "/ hour";
+        return `${amount} ${currency} ${periodLabel}`;
       }
       default:
         return String(contact[key] || "").trim();
@@ -252,6 +300,9 @@
     } else {
       nextValue = formatDateForInput(el, nextValue);
       if (!nextValue) return { ok: false, reason: "invalid_format" };
+      if (el.type === "number" && !Number.isFinite(Number(nextValue.replace(",", ".")))) {
+        return { ok: false, reason: "invalid_number" };
+      }
       if (typeof el.maxLength === "number" && el.maxLength > 0 && nextValue.length > el.maxLength) {
         return { ok: false, reason: "too_long" };
       }
@@ -270,16 +321,41 @@
   }
 
   function detectPageTone(doc) {
-    const bodyText = ((doc?.body?.textContent || "").slice(0, 4000));
+    const bodyText = (doc?.body?.textContent || "").slice(0, 4000);
     const du = (bodyText.match(new RegExp(DU_RE.source, "gi")) || []).length;
     const sie = (bodyText.match(new RegExp(SIE_RE.source, "gi")) || []).length;
-    if (du > sie && du >= 1) return "du";
     if (sie > du && sie >= 1) return "sie";
+    if (du > sie && du >= 1) return "du";
     return "auto";
   }
 
-  function controlId(el, index) {
-    return el.dataset?.radiusFieldId || el.id || el.name || `radius_f_${index}`;
+  function isPdfCompatibleFileInput(el, doc) {
+    if (!el || el.disabled) return false;
+    const accept = String(el.accept || el.getAttribute?.("accept") || "").toLowerCase().trim();
+    if (accept) {
+      const tokens = accept.split(",").map((s) => s.trim()).filter(Boolean);
+      const allowsPdf = tokens.some((tok) => tok === "application/pdf" || tok === ".pdf" || tok === "*/*" || tok === "application/*");
+      if (!allowsPdf) return false;
+    }
+    const text = `${getLabelText(el, doc)} ${getHelpText(el, "")} ${el.name || ""} ${el.id || ""} ${el.getAttribute?.("aria-label") || ""}`;
+    if (IMAGE_ONLY_FILE_RE.test(text) && !CV_FILE_RE.test(text) && !COVER_LETTER_FILE_RE.test(text)) {
+      return false;
+    }
+    return true;
+  }
+
+  function classifyFileInput(el, doc) {
+    if (!isPdfCompatibleFileInput(el, doc)) return "incompatible";
+    const text = `${getLabelText(el, doc)} ${getHelpText(el, "")} ${el.name || ""} ${el.id || ""} ${el.getAttribute?.("aria-label") || ""}`;
+    const isCv = CV_FILE_RE.test(text);
+    const isCover = COVER_LETTER_FILE_RE.test(text);
+    if (isCv && !isCover) return "cv";
+    if (isCover && !isCv) return "cover_letter";
+    if ((el.multiple && (isCv || isCover || GENERIC_APP_FILE_RE.test(text))) || (isCv && isCover)) return "multi";
+    if (GENERIC_APP_FILE_RE.test(text)) return "application_doc";
+    const formText = el.form ? String(el.form.textContent || "").slice(0, 1200) : "";
+    if (formText && APP_FORM_CUE_RE.test(formText) && el.multiple) return "multi";
+    return "unclassified";
   }
 
   function findPregeneratedMatch(meta, pregeneratedAnswers) {
@@ -298,13 +374,20 @@
     return null;
   }
 
+  function radioGroupKey(el, formList) {
+    const formIndex = el.form ? formList.indexOf(el.form) : -1;
+    return `${formIndex}:${el.name || ""}`;
+  }
+
   function scanAndFill(doc, profileFacts, pregeneratedAnswers = [], { fill = true } = {}) {
     const allControls = [...doc.querySelectorAll("input,textarea,select")];
+    const forms = [...new Set(allControls.map((el) => el.form).filter(Boolean))];
     const fileInputs = allControls.filter((el) => (el.type || "").toLowerCase() === "file" && !el.disabled);
-    const hasCoverLetterUpload = fileInputs.some((el) => {
-      const text = `${getLabelText(el, doc)} ${el.name || ""} ${el.id || ""} ${el.accept || ""}`;
-      return COVER_LETTER_FILE_RE.test(text) || GENERIC_FILE_RE.test(text);
-    }) || fileInputs.length > 0;
+    const classifiedFiles = fileInputs.map((el) => ({ el, kind: classifyFileInput(el, doc) }));
+    const eligibleFileSlots = classifiedFiles.filter((item) => item.kind !== "incompatible" && item.kind !== "unclassified");
+    const hasCoverLetterUpload = eligibleFileSlots.some((item) =>
+      item.kind === "cover_letter" || item.kind === "multi" || item.kind === "application_doc"
+    );
 
     const editable = allControls.filter((el) => {
       const tag = (el.tagName || "").toLowerCase();
@@ -318,12 +401,12 @@
       const inputType = tag === "input" ? (el.type || "text").toLowerCase() : tag;
       const label = getLabelText(el, doc);
       const helpText = getHelpText(el, label);
-      const rid = controlId(el, index);
-      if (el.dataset) el.dataset.radiusFieldId = rid;
+      const qid = `q_${index + 1}`;
+      if (el.dataset) el.dataset.radiusFieldId = qid;
       return {
         el,
         index,
-        rid,
+        qid,
         tag,
         inputType,
         id: el.id || "",
@@ -333,7 +416,7 @@
         placeholder: el.placeholder || "",
         autocomplete: (el.getAttribute && el.getAttribute("autocomplete")) || "",
         required: Boolean(el.required || /\*/.test(label)),
-        maxLength: typeof el.maxLength === "number" && el.maxLength > 0 ? el.maxLength : null,
+        maxLength: typeof el.maxLength === "number" && el.maxLength > 0 ? Math.min(el.maxLength, MAX_ANSWER_CHARS) : null,
       };
     });
 
@@ -349,39 +432,57 @@
     for (const meta of metas) {
       if (meta.inputType === "radio") {
         if (!meta.name) continue;
-        let group = radioGroups.get(meta.name);
+        const gKey = radioGroupKey(meta.el, forms);
+        let group = radioGroups.get(gKey);
         if (!group) {
           const fieldset = meta.el.closest && meta.el.closest("fieldset");
           const legend = fieldset?.querySelector?.("legend")?.textContent?.replace(/\s+/g, " ").trim() || "";
-          group = { name: meta.name, label: legend || meta.helpText || meta.name, options: [], checked: false, required: meta.required };
-          radioGroups.set(meta.name, group);
+          group = {
+            gid: `rg_${radioGroups.size + 1}`,
+            name: meta.name,
+            form: meta.el.form || null,
+            label: legend || meta.helpText || meta.name,
+            options: [],
+            elements: [],
+            checked: false,
+            required: meta.required,
+            restricted: false,
+          };
+          radioGroups.set(gKey, group);
         }
+        if (meta.el.dataset) meta.el.dataset.radiusRadioGroup = group.gid;
         if (meta.el.checked) group.checked = true;
         const optLabel = meta.label || meta.el.value || "";
+        if (isConsentField(meta) || isRestrictedField(meta) || isConsentText(optLabel)) {
+          group.restricted = true;
+        }
+        group.elements.push(meta.el);
         if (optLabel && !group.options.includes(optLabel)) group.options.push(optLabel);
         continue;
       }
 
       if (isConsentField(meta) || isRestrictedField(meta)) {
-        skipped.push({ id: meta.rid, label: meta.label || meta.name, reason: "restricted" });
+        skipped.push({ id: meta.qid, label: meta.label || meta.name, reason: "restricted" });
         continue;
       }
 
       const key = matchProfileKey(meta, { hasFirstNameSibling, hasHouseNumberSibling });
       if (key) {
-        const value = resolveProfileValue(key, profileFacts);
-        if (value && fill) {
-          const res = setControlValue(meta.el, value);
-          if (res.ok) {
-            filled.push({ id: meta.rid, label: meta.label || key, key });
-            continue;
+        const value = resolveProfileValue(key, profileFacts, meta);
+        if (value) {
+          if (fill) {
+            const res = setControlValue(meta.el, value);
+            if (res.ok) {
+              filled.push({ id: meta.qid, label: meta.label || key, key });
+              continue;
+            }
+            skipped.push({ id: meta.qid, label: meta.label || key, reason: res.reason });
           }
-          skipped.push({ id: meta.rid, label: meta.label || key, reason: res.reason });
           continue;
         }
         if (String(meta.el.value || "").trim()) continue;
-        if (!value && key !== "salary" && key !== "available_from" && key !== "notice_period") {
-          skipped.push({ id: meta.rid, label: meta.label || key, reason: "missing_profile_fact" });
+        if (key !== "salary" && key !== "available_from" && key !== "notice_period") {
+          if (fill) skipped.push({ id: meta.qid, label: meta.label || key, reason: "missing_profile_fact" });
           continue;
         }
       }
@@ -392,7 +493,7 @@
       if (pre && fill) {
         const res = setControlValue(meta.el, pre.value);
         if (res.ok) {
-          prefilled.push({ id: meta.rid, label: meta.label || pre.label });
+          prefilled.push({ id: meta.qid, label: meta.label || pre.label });
           continue;
         }
       }
@@ -404,13 +505,17 @@
         options = [...meta.el.options]
           .filter((opt) => !opt.disabled && (opt.textContent || "").trim())
           .filter((opt) => opt.value || !/^(bitte w[aä]hlen|ausw[aä]hlen|select|please select|--)/i.test((opt.textContent || "").trim()))
-          .map((opt) => (opt.textContent || "").replace(/\s+/g, " ").trim())
+          .map((opt) => (opt.textContent || "").replace(/\s+/g, " ").trim().slice(0, 160))
           .slice(0, MAX_OPTIONS);
         if (options.length < 2) continue;
+        if (options.some((opt) => isConsentText(opt))) {
+          skipped.push({ id: meta.qid, label: questionLabel, reason: "restricted" });
+          continue;
+        }
       }
       if (remainingQuestions.length < MAX_QUESTIONS) {
         remainingQuestions.push({
-          id: meta.rid,
+          id: meta.qid,
           label: questionLabel.slice(0, 300),
           field_type: meta.tag === "textarea" ? "textarea" : meta.tag === "select" ? "select" : meta.inputType,
           placeholder: meta.placeholder.slice(0, 240),
@@ -424,10 +529,13 @@
 
     for (const group of radioGroups.values()) {
       if (group.checked || group.options.length < 2) continue;
-      if (CONSENT_RE.test(group.label) || RESTRICTED_RE.test(group.label)) continue;
+      if (group.restricted || isConsentText(group.label) || RESTRICTED_RE.test(group.label) || group.options.some((opt) => isConsentText(opt) || RESTRICTED_RE.test(opt))) {
+        skipped.push({ id: group.gid, label: group.label, reason: "restricted" });
+        continue;
+      }
       if (remainingQuestions.length < MAX_QUESTIONS) {
         remainingQuestions.push({
-          id: `radio:${group.name}`,
+          id: group.gid,
           label: group.label.slice(0, 300),
           field_type: "radio",
           options: group.options.slice(0, MAX_OPTIONS),
@@ -441,7 +549,7 @@
       prefilled,
       skipped,
       remainingQuestions,
-      fileSlotCount: fileInputs.length,
+      fileSlotCount: eligibleFileSlots.length,
       hasCoverLetterUpload,
       tone: detectPageTone(doc),
     };
@@ -459,38 +567,66 @@
         needsUser.push({ id: answer.id, label: answer.label, reason: answer.reason || "Needs your direct input." });
         continue;
       }
-      if (String(answer.id || "").startsWith("radio:")) {
-        const radioName = String(answer.id).slice(6);
-        const radios = controls.filter((el) => (el.type || "").toLowerCase() === "radio" && el.name === radioName && !el.disabled);
+      if (String(answer.id || "").startsWith("rg_")) {
+        const radios = controls.filter(
+          (el) => (el.type || "").toLowerCase() === "radio" && el.dataset?.radiusRadioGroup === answer.id && !el.disabled
+        );
+        if (!radios.length) {
+          skipped.push({ id: answer.id, label: answer.label, reason: "control_not_found" });
+          continue;
+        }
+        if (radios.some((el) => el.checked)) {
+          skipped.push({ id: answer.id, label: answer.label, reason: "preserved" });
+          continue;
+        }
+        const anyConsent = isConsentText(answer.label) || isConsentText(answer.value) || radios.some((el) => {
+          const legend = el.closest?.("fieldset")?.querySelector?.("legend")?.textContent || "";
+          const optMeta = { label: `${legend} ${getLabelText(el, doc)}`.trim(), helpText: getHelpText(el, ""), name: el.name || "", id: el.id || "", options: [el.value || ""] };
+          return isConsentField(optMeta) || isRestrictedField(optMeta);
+        });
+        if (anyConsent) {
+          needsUser.push({ id: answer.id, label: answer.label, reason: "Requires your direct confirmation." });
+          continue;
+        }
         const targetNorm = normalizeText(answer.value);
         const chosen = radios.find((el) => normalizeText(getLabelText(el, doc) || el.value) === targetNorm);
-        if (chosen) {
-          chosen.checked = true;
+        if (!chosen) {
+          skipped.push({ id: answer.id, label: answer.label, reason: "no_matching_radio" });
+          continue;
+        }
+        if (typeof chosen.click === "function") {
+          chosen.click();
+        }
+        if (!chosen.checked) {
+          const setter = typeof HTMLInputElement !== "undefined"
+            ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "checked")?.set
+            : null;
+          if (setter) setter.call(chosen, true);
+          else chosen.checked = true;
           if (typeof Event === "function" && typeof chosen.dispatchEvent === "function") {
+            chosen.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
             chosen.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
           }
-          applied.push({ id: answer.id, label: answer.label });
-        } else {
-          skipped.push({ id: answer.id, label: answer.label, reason: "no_matching_radio" });
         }
+        if (chosen.checked) applied.push({ id: answer.id, label: answer.label });
+        else skipped.push({ id: answer.id, label: answer.label, reason: "rejected" });
         continue;
       }
-      const target = controls.find((el) =>
-        el.dataset?.radiusFieldId === answer.id || el.id === answer.id || el.name === answer.id
-      );
+
+      const target = controls.find((el) => el.dataset?.radiusFieldId === answer.id);
       if (!target) {
         skipped.push({ id: answer.id, label: answer.label, reason: "control_not_found" });
         continue;
       }
       const meta = {
         label: getLabelText(target, doc),
-        helpText: "",
+        helpText: getHelpText(target, ""),
         placeholder: target.placeholder || "",
         name: target.name || "",
         id: target.id || "",
         inputType: (target.type || "").toLowerCase(),
       };
-      if (isConsentField(meta) || isRestrictedField(meta)) {
+      if (isConsentField(meta) || isRestrictedField(meta) || isConsentText(answer.label)) {
         needsUser.push({ id: answer.id, label: answer.label, reason: "Requires your direct confirmation." });
         continue;
       }
@@ -501,23 +637,20 @@
     return { applied, needsUser, skipped };
   }
 
-  function classifyFileInput(el, doc) {
-    const text = `${getLabelText(el, doc)} ${getHelpText(el, "")} ${el.name || ""} ${el.id || ""} ${el.getAttribute?.("aria-label") || ""}`;
-    const isCv = CV_FILE_RE.test(text);
-    const isCover = COVER_LETTER_FILE_RE.test(text);
-    if (isCv && !isCover) return "cv";
-    if (isCover && !isCv) return "cover_letter";
-    if (el.multiple || (isCv && isCover) || GENERIC_FILE_RE.test(text)) return "multi";
-    return "generic";
-  }
-
   function attachPdfs(doc, files) {
     if (!Array.isArray(files) || !files.length) return { attached: [], skipped: [] };
     const inputs = [...doc.querySelectorAll('input[type="file"]')].filter((el) => !el.disabled);
-    if (!inputs.length) return { attached: [], skipped: files.map((f) => ({ key: f.key, reason: "no_file_input" })) };
+    const classified = inputs
+      .map((el) => ({ el, kind: classifyFileInput(el, doc) }))
+      .filter((item) => item.kind !== "incompatible" && item.kind !== "unclassified");
+
+    if (!classified.length) {
+      return { attached: [], skipped: files.map((f) => ({ key: f.key, filename: f.filename, reason: "no_eligible_pdf_slot" })) };
+    }
 
     const byKey = new Map(files.map((item) => [item.key, item]));
     const assignedKeys = new Set();
+    const dispatchedInputs = new Set();
     const attached = [];
     const skipped = [];
 
@@ -529,57 +662,57 @@
     };
 
     const assignToInput = (input, items) => {
-      if (!items.length || (input.files && input.files.length > 0)) return [];
+      if (!items.length || dispatchedInputs.has(input) || (input.files && input.files.length > 0)) return [];
       const dt = new DataTransfer();
       const accepted = input.multiple ? items : items.slice(0, 1);
       for (const item of accepted) dt.items.add(toFileObj(item));
+      dispatchedInputs.add(input);
       input.files = dt.files;
       input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
       input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-      const retained = input.files ? input.files.length : 0;
-      if (retained < accepted.length) return [];
       for (const item of accepted) assignedKeys.add(item.key);
       return accepted.map((item) => ({ key: item.key, filename: item.filename }));
     };
 
-    for (const input of inputs) {
-      const kind = classifyFileInput(input, doc);
+    for (const { el, kind } of classified) {
       if (kind === "cv" && byKey.has("cv") && !assignedKeys.has("cv")) {
-        attached.push(...assignToInput(input, [byKey.get("cv")]));
+        attached.push(...assignToInput(el, [byKey.get("cv")]));
       } else if (kind === "cover_letter" && byKey.has("cover_letter") && !assignedKeys.has("cover_letter")) {
-        attached.push(...assignToInput(input, [byKey.get("cover_letter")]));
+        attached.push(...assignToInput(el, [byKey.get("cover_letter")]));
       }
     }
 
     const remaining = files.filter((item) => !assignedKeys.has(item.key));
     if (remaining.length) {
-      const emptyInputs = inputs.filter((el) => !el.files || el.files.length === 0);
-      const multiInput = emptyInputs.find((el) => el.multiple);
-      if (multiInput) {
-        attached.push(...assignToInput(multiInput, remaining));
-      } else if (emptyInputs.length === 1 && remaining.length) {
-        attached.push(...assignToInput(emptyInputs[0], [remaining[0]]));
+      const freeMulti = classified.find(
+        ({ el, kind }) => (kind === "multi" || kind === "application_doc") && el.multiple && !dispatchedInputs.has(el) && (!el.files || el.files.length === 0)
+      );
+      if (freeMulti) {
+        attached.push(...assignToInput(freeMulti.el, remaining));
       } else {
-        for (const item of remaining) {
-          const slot = inputs.find((el) => !el.files || el.files.length === 0);
-          if (!slot) break;
-          attached.push(...assignToInput(slot, [item]));
+        const freeDocSlots = classified.filter(
+          ({ el, kind }) => (kind === "multi" || kind === "application_doc") && !dispatchedInputs.has(el) && (!el.files || el.files.length === 0)
+        );
+        if (freeDocSlots.length === 1 && remaining.length === 1) {
+          attached.push(...assignToInput(freeDocSlots[0].el, [remaining[0]]));
         }
       }
     }
 
     for (const item of files) {
-      if (!assignedKeys.has(item.key)) skipped.push({ key: item.key, filename: item.filename, reason: "no_free_slot" });
+      if (!assignedKeys.has(item.key)) skipped.push({ key: item.key, filename: item.filename, reason: "ambiguous_or_no_slot" });
     }
     return { attached, skipped };
   }
 
   const api = {
     normalizeText,
+    parseAutocompleteKey,
     matchProfileKey,
     resolveProfileValue,
     isConsentField,
     isRestrictedField,
+    isPdfCompatibleFileInput,
     scanAndFill,
     applyFormAnswers,
     attachPdfs,

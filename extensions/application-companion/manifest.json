@@ -4,7 +4,7 @@
   "version": "2.0.0",
   "minimum_chrome_version": "120",
   "description": "Fill employer application forms from Radius, attach tailored PDFs, draft answers for extra form fields, and mark jobs applied.",
-  "permissions": ["activeTab", "scripting", "storage", "tabs"],
+  "permissions": ["activeTab", "scripting", "storage"],
   "optional_host_permissions": [
     "https://*/*",
     "http://localhost/*",

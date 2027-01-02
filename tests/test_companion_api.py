@@ -3,6 +3,7 @@ import io
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -15,13 +16,14 @@ from scripts import build_extension
 
 
 class CompanionPackagingAndUrlMatchTests(unittest.TestCase):
-    def test_build_extension_creates_reproducible_archive_and_sha256(self):
+    def test_build_extension_creates_reproducible_archive_matching_runtime_builder(self):
         with tempfile.TemporaryDirectory() as first_dir, tempfile.TemporaryDirectory() as second_dir:
             first_zip = build_extension.build(Path(first_dir))
             second_zip = build_extension.build(Path(second_dir))
             first_bytes = first_zip.read_bytes()
             second_bytes = second_zip.read_bytes()
             self.assertEqual(first_bytes, second_bytes)
+            self.assertEqual(first_bytes, companion.build_extension_archive_bytes())
             digest = hashlib.sha256(first_bytes).hexdigest()
             sha_text = first_zip.with_suffix('.zip.sha256').read_text(encoding='utf-8').strip()
             self.assertEqual(sha_text, f'{digest}  radius-application-companion.zip')
@@ -35,28 +37,64 @@ class CompanionPackagingAndUrlMatchTests(unittest.TestCase):
                 manifest = json.loads(archive.read('extension/manifest.json').decode('utf-8'))
                 self.assertEqual(manifest['manifest_version'], 3)
                 self.assertNotIn('externally_connectable', manifest)
+                self.assertNotIn('tabs', manifest['permissions'])
 
-    def test_normalize_match_url_strips_tracking_parameters(self):
-        full_a, hp_a = companion.normalize_match_url(
-            'https://www.nordlicht.example/jobs/innovation-manager/?utm_source=ba&utm_medium=cpc&lang=de',
+    def test_normalize_match_url_preserves_identity_params_and_strips_tracking_or_secrets(self):
+        a = companion.normalize_match_url(
+            'https://www.nordlicht-werk.de/jobs/apply?jobID=1&utm_source=ba&token=secret123#section',
         )
-        full_b, hp_b = companion.normalize_match_url(
-            'https://nordlicht.example/jobs/innovation-manager?lang=de',
+        b = companion.normalize_match_url(
+            'https://nordlicht-werk.de/jobs/apply/?jobID=1',
         )
-        self.assertEqual(full_a, full_b)
-        self.assertEqual(hp_a, hp_b)
+        c = companion.normalize_match_url(
+            'https://nordlicht-werk.de/jobs/apply?jobID=2',
+        )
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+        self.assertNotIn('token=', a)
+        self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/jobs'), '')
+        routed = companion.normalize_match_url('https://nordlicht-werk.de/portal/#/apply/42?utm_medium=cpc')
+        self.assertIn('#/apply/42', routed)
+
+    def test_match_job_for_url_rejects_query_mismatch_and_ambiguous_duplicates(self):
+        job_a = SimpleNamespace(id=1, url='https://nordlicht-werk.de/jobs/apply?jobID=1')
+        job_b = SimpleNamespace(id=2, url='https://nordlicht-werk.de/jobs/apply?jobID=2')
+        matched = companion._match_job_for_url(
+            'https://nordlicht-werk.de/jobs/apply?jobID=1&utm_source=ba',
+            [(job_a, job_a.url), (job_b, job_b.url)],
+        )
+        self.assertIs(matched, job_a)
+
+        unmatched = companion._match_job_for_url(
+            'https://nordlicht-werk.de/jobs/apply?jobID=3',
+            [(job_a, job_a.url), (job_b, job_b.url)],
+        )
+        self.assertIsNone(unmatched)
+
+        dup_a = SimpleNamespace(id=10, url='https://nordlicht-werk.de/jobs/innovation')
+        dup_b = SimpleNamespace(id=11, url='https://nordlicht-werk.de/jobs/innovation')
+        ambiguous = companion._match_job_for_url(
+            'https://nordlicht-werk.de/jobs/innovation',
+            [(dup_a, dup_a.url), (dup_b, dup_b.url)],
+        )
+        self.assertIsNone(ambiguous)
 
     def test_download_endpoints_serve_zip_and_matching_checksum(self):
         client = TestClient(api.app)
-        zip_res = client.get('/downloads/radius-application-companion.zip')
-        self.assertEqual(zip_res.status_code, 200)
-        self.assertEqual(zip_res.headers['content-type'], 'application/zip')
-        sha_res = client.get('/downloads/radius-application-companion.zip.sha256')
-        self.assertEqual(sha_res.status_code, 200)
-        expected = hashlib.sha256(zip_res.content).hexdigest()
-        self.assertIn(expected, sha_res.text)
+        for zip_path, sha_path in (
+            ('/api/v1/companion/download', '/api/v1/companion/download.sha256'),
+            ('/downloads/radius-application-companion.zip', '/downloads/radius-application-companion.zip.sha256'),
+        ):
+            zip_res = client.get(zip_path)
+            self.assertEqual(zip_res.status_code, 200)
+            self.assertEqual(zip_res.headers['content-type'], 'application/zip')
+            self.assertEqual(zip_res.headers.get('cache-control'), 'no-store')
+            sha_res = client.get(sha_path)
+            self.assertEqual(sha_res.status_code, 200)
+            expected = hashlib.sha256(zip_res.content).hexdigest()
+            self.assertIn(expected, sha_res.text)
 
-    def test_companion_context_matches_resolved_apply_url_and_returns_pregenerated_answers(self):
+    def test_companion_context_post_batches_urls_marks_default_attach_and_sets_no_store(self):
         fake_session = MagicMock()
         fake_profile = SimpleNamespace(
             id=1,
@@ -78,8 +116,11 @@ class CompanionPackagingAndUrlMatchTests(unittest.TestCase):
             id=99,
             title='Portfolio Innovation Manager',
             url='https://www.arbeitsagentur.de/jobsuche/jobdetail/10000-99-S',
-            raw_metadata={'apply_url': 'https://nordlicht.example/jobs/innovation-manager'},
+            raw_metadata={'apply_url': 'https://nordlicht-werk.de/jobs/innovation-manager'},
             description='Wir suchen Verstärkung.',
+            is_active=True,
+            closed_at=None,
+            expires_at=None,
             employer_company=SimpleNamespace(name='Nordlicht GmbH'),
             feed=None,
         )
@@ -94,12 +135,20 @@ class CompanionPackagingAndUrlMatchTests(unittest.TestCase):
         client = TestClient(api.app)
 
         fake_inv = {
-            'files': {'cv': ('Lebenslauf_Nordlicht_Mara.pdf', b'%PDF-1.4'), 'cover_letter': ('Anschreiben_Nordlicht_Mara.pdf', b'%PDF-1.4')},
-            'filenames': {'cv': 'Lebenslauf_Nordlicht_Mara.pdf', 'cover_letter': 'Anschreiben_Nordlicht_Mara.pdf'},
-            'labels': {},
+            'files': {
+                'cv': ('Lebenslauf_Nordlicht_Mara.pdf', b'%PDF-1.4'),
+                'cover_letter': ('Anschreiben_Nordlicht_Mara.pdf', b'%PDF-1.4'),
+                'attachment_1': ('Zeugnis_Mara.pdf', b'%PDF-1.4'),
+            },
+            'filenames': {
+                'cv': 'Lebenslauf_Nordlicht_Mara.pdf',
+                'cover_letter': 'Anschreiben_Nordlicht_Mara.pdf',
+                'attachment_1': 'Zeugnis_Mara.pdf',
+            },
+            'labels': {'attachment_1': 'Zeugnis'},
             'default_keys': ['cv', 'cover_letter'],
-            'optional_keys': [],
-            'all_keys': ['cv', 'cover_letter'],
+            'optional_keys': ['attachment_1'],
+            'all_keys': ['cv', 'cover_letter', 'attachment_1'],
             'pending_keys': [],
             'letter': 'Sehr geehrtes Team...',
             'language': 'de',
@@ -111,20 +160,91 @@ class CompanionPackagingAndUrlMatchTests(unittest.TestCase):
 
         with patch('hiring_scraper.app.companion.require_profile', return_value=fake_profile), \
                 patch('hiring_scraper.app.companion.codex_runtime.status', return_value={'enabled': True}), \
-                patch('hiring_scraper.app.companion.apply_urls.resolve_apply_url', return_value='https://nordlicht.example/jobs/innovation-manager'), \
+                patch(
+                    'hiring_scraper.app.companion.apply_urls.resolve_apply_urls_batch',
+                    return_value={99: ('https://nordlicht-werk.de/jobs/innovation-manager', 'apply_url')},
+                ) as batch_mock, \
+                patch('hiring_scraper.app.companion.apply_urls.resolve_apply_url') as single_mock, \
                 patch('hiring_scraper.app.companion.apply_sessions._document_inventory', return_value=fake_inv), \
                 patch('hiring_scraper.app.companion.form_inspection.load_saved_form_answers', return_value=fake_pre):
-            res = client.get(
+            res = client.post(
                 '/api/v1/profiles/1/companion/context',
-                params={'url': 'https://nordlicht.example/jobs/innovation-manager?utm_source=test'},
+                json={'url': 'https://nordlicht-werk.de/jobs/innovation-manager?utm_source=test'},
             )
         self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.headers.get('cache-control'), 'no-store')
+        batch_mock.assert_called_once()
+        single_mock.assert_not_called()
         body = res.json()
         self.assertEqual(body['matched_job_id'], 99)
         self.assertEqual(body['selected_job']['job_id'], 99)
-        self.assertEqual(len(body['selected_job']['documents']), 2)
+        docs = {doc['key']: doc for doc in body['selected_job']['documents']}
+        self.assertTrue(docs['cv']['default_attach'])
+        self.assertTrue(docs['cover_letter']['default_attach'])
+        self.assertFalse(docs['attachment_1']['default_attach'])
         self.assertEqual(body['selected_job']['pregenerated_answers'][0]['value'], 'Hallo Nordlicht!')
         self.assertEqual(body['profile_facts']['contact']['house_number'], '12')
+
+    def test_companion_context_rejects_closed_explicit_job_with_409_and_allows_active(self):
+        fake_session = MagicMock()
+        fake_session.execute.return_value.all.return_value = []
+        fake_session.scalar.return_value = None
+        fake_profile = SimpleNamespace(id=1, name='Mara', preferences={})
+        closed_job = SimpleNamespace(
+            id=55,
+            title='Closed Role',
+            url='https://nordlicht-werk.de/jobs/closed',
+            raw_metadata={},
+            description='Geschlossen.',
+            is_active=False,
+            closed_at=datetime.now(timezone.utc),
+            expires_at=None,
+            employer_company=None,
+            feed=None,
+        )
+        active_job = SimpleNamespace(
+            id=56,
+            title='Active Role',
+            url='https://nordlicht-werk.de/jobs/active',
+            raw_metadata={},
+            description='Offen.',
+            is_active=True,
+            closed_at=None,
+            expires_at=None,
+            employer_company=None,
+            feed=None,
+        )
+
+        def override_session():
+            yield fake_session
+
+        api.app.dependency_overrides[database.get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+        client = TestClient(api.app)
+
+        fake_inv = {
+            'files': {}, 'filenames': {}, 'labels': {}, 'default_keys': [],
+            'optional_keys': [], 'all_keys': [], 'pending_keys': [],
+            'letter': None, 'language': 'de', 'letter_body': None,
+        }
+
+        with patch('hiring_scraper.app.companion.require_profile', return_value=fake_profile), \
+                patch('hiring_scraper.app.companion.codex_runtime.status', return_value={'enabled': True}), \
+                patch('hiring_scraper.app.companion.apply_urls.resolve_apply_urls_batch', return_value={}), \
+                patch('hiring_scraper.app.companion.auto_apply._load_job', return_value=closed_job):
+            closed_res = client.post('/api/v1/profiles/1/companion/context', json={'job_id': 55})
+        self.assertEqual(closed_res.status_code, 409)
+
+        with patch('hiring_scraper.app.companion.require_profile', return_value=fake_profile), \
+                patch('hiring_scraper.app.companion.codex_runtime.status', return_value={'enabled': True}), \
+                patch('hiring_scraper.app.companion.apply_urls.resolve_apply_urls_batch', return_value={}), \
+                patch('hiring_scraper.app.companion.auto_apply._load_job', return_value=active_job), \
+                patch('hiring_scraper.app.companion.apply_urls.resolve_apply_url', return_value=active_job.url), \
+                patch('hiring_scraper.app.companion.apply_sessions._document_inventory', return_value=fake_inv), \
+                patch('hiring_scraper.app.companion.form_inspection.load_saved_form_answers', return_value=None):
+            active_res = client.post('/api/v1/profiles/1/companion/context', json={'job_id': 56})
+        self.assertEqual(active_res.status_code, 200)
+        self.assertEqual(active_res.json()['selected_job']['job_id'], 56)
 
 
 if __name__ == '__main__':

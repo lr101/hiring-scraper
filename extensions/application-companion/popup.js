@@ -1,10 +1,12 @@
 (() => {
-  const { normalizeRadiusOrigin, createClient } = globalThis.radiusClient;
+  const { normalizeRadiusOrigin, sanitizeTabUrl, createClient } = globalThis.radiusClient;
 
   const els = {
     toggleConnect: document.getElementById("toggle-connect"),
     connectCard: document.getElementById("connect-card"),
     radiusUrl: document.getElementById("radius-url"),
+    profilePickerWrap: document.getElementById("profile-picker-wrap"),
+    profileSelect: document.getElementById("profile-select"),
     connectBtn: document.getElementById("connect-btn"),
     disconnectBtn: document.getElementById("disconnect-btn"),
     statusBanner: document.getElementById("status-banner"),
@@ -17,6 +19,8 @@
     urlActions: document.getElementById("url-actions"),
     openEmployerBtn: document.getElementById("open-employer-btn"),
     linkUrlBtn: document.getElementById("link-url-btn"),
+    extraAttachmentsWrap: document.getElementById("extra-attachments-wrap"),
+    extraAttachmentsList: document.getElementById("extra-attachments-list"),
     fillBtn: document.getElementById("fill-btn"),
     answerHint: document.getElementById("answer-hint"),
     answerBtn: document.getElementById("answer-btn"),
@@ -27,13 +31,17 @@
     reportList: document.getElementById("report-list"),
   };
 
+  let requestSeq = 0;
   let state = {
     origin: "",
     profileId: null,
+    availableProfiles: [],
     tabId: null,
     tabUrl: "",
     context: null,
     lastScan: null,
+    loadingContext: false,
+    extraAttachmentSelection: {},
   };
 
   function setStatus(text = "") {
@@ -98,6 +106,34 @@
     return results?.[0]?.result ?? null;
   }
 
+  async function assertTabUnchanged(expectedTabId, expectedUrl) {
+    const tab = await activeTab();
+    if (!tab || tab.id !== expectedTabId || (tab.url || "") !== expectedUrl) {
+      throw new Error("The active page changed while working. Open the popup again to verify the target form.");
+    }
+  }
+
+  function renderExtraAttachments(selected) {
+    els.extraAttachmentsList.textContent = "";
+    const extras = (selected?.documents || []).filter((doc) => !doc.default_attach);
+    els.extraAttachmentsWrap.hidden = extras.length === 0;
+    for (const doc of extras) {
+      const label = document.createElement("label");
+      label.className = "attachment-check";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = Boolean(state.extraAttachmentSelection[doc.key]);
+      box.addEventListener("change", () => {
+        state.extraAttachmentSelection[doc.key] = box.checked;
+      });
+      const text = document.createElement("span");
+      text.textContent = doc.filename;
+      label.appendChild(box);
+      label.appendChild(text);
+      els.extraAttachmentsList.appendChild(label);
+    }
+  }
+
   function renderJobUI() {
     const ctx = state.context;
     if (!ctx) {
@@ -136,42 +172,38 @@
     els.jobMeta.hidden = !selected;
     if (selected) {
       els.jobTitle.textContent = selected.title;
-      const docCount = selected.documents?.length || 0;
+      const defaultDocs = (selected.documents || []).filter((doc) => doc.default_attach).length;
       const preCount = (selected.pregenerated_answers || []).filter((a) => a.status === "answered").length;
-      const parts = [selected.company_name || "Employer", `${docCount} PDF${docCount === 1 ? "" : "s"}`];
+      const parts = [selected.company_name || "Employer", `${defaultDocs} PDF${defaultDocs === 1 ? "" : "s"}`];
       if (preCount > 0) parts.push(`${preCount} pre-drafted`);
       els.jobCompany.textContent = parts.join(" · ");
     }
+    renderExtraAttachments(selected);
 
+    const sanitizedTabUrl = sanitizeTabUrl(state.tabUrl, state.origin);
     const canOpenEmployer = Boolean(
       selected?.apply_url &&
       !isArbeitsagenturUrl(selected.apply_url) &&
       isArbeitsagenturUrl(state.tabUrl)
     );
-    const sameOriginAsRadius = (() => {
-      try {
-        return new URL(state.tabUrl).origin === state.origin;
-      } catch {
-        return false;
-      }
-    })();
     const canLinkPage = Boolean(
       selected &&
-      isHttpUrl(state.tabUrl) &&
-      !isArbeitsagenturUrl(state.tabUrl) &&
-      !sameOriginAsRadius &&
-      selected.apply_url !== state.tabUrl
+      sanitizedTabUrl &&
+      !isArbeitsagenturUrl(sanitizedTabUrl) &&
+      selected.apply_url !== sanitizedTabUrl
     );
     els.openEmployerBtn.hidden = !canOpenEmployer;
     els.linkUrlBtn.hidden = !canLinkPage;
     els.urlActions.hidden = !canOpenEmployer && !canLinkPage;
 
+    const busy = state.loadingContext;
+    const usablePage = Boolean(sanitizedTabUrl);
     const alreadyApplied = selected && ["waiting_for_reply", "automated_application", "interview", "accepted"].includes(selected.stage);
-    els.appliedBtn.disabled = !selected || alreadyApplied;
+    els.appliedBtn.disabled = busy || !selected || alreadyApplied;
     els.appliedBtn.textContent = alreadyApplied ? "Applied ✓" : "Mark as applied";
-    els.openRadiusBtn.disabled = !selected;
-    els.fillBtn.disabled = !isHttpUrl(state.tabUrl) || sameOriginAsRadius;
-    els.answerBtn.disabled = !selected || !ctx.ai_connected || !isHttpUrl(state.tabUrl) || sameOriginAsRadius;
+    els.openRadiusBtn.disabled = busy || !selected;
+    els.fillBtn.disabled = busy || !usablePage;
+    els.answerBtn.disabled = busy || !selected || !ctx.ai_connected || !usablePage;
     if (state.lastScan) {
       const n = state.lastScan.remainingQuestions.length;
       els.answerBtn.textContent = n > 0 ? `Answer extra questions (${n})` : "Scan & answer extra questions";
@@ -181,28 +213,69 @@
   }
 
   async function refreshContext(explicitJobId = null) {
+    const seq = ++requestSeq;
     setError("");
     if (!state.origin || !state.profileId) {
       els.connectCard.hidden = false;
       els.workspace.hidden = true;
       return;
     }
+    state.loadingContext = true;
+    state.lastScan = null;
+    if (state.context) {
+      state.context = { ...state.context, selected_job: null };
+      renderJobUI();
+    }
     const tab = await activeTab();
+    if (seq !== requestSeq) return;
     state.tabId = tab?.id ?? null;
     state.tabUrl = tab?.url || "";
     try {
       const client = createClient(state.origin);
-      state.context = await client.getContext(state.profileId, {
+      const nextContext = await client.getContext(state.profileId, {
         url: state.tabUrl,
         jobId: explicitJobId,
       });
+      if (seq !== requestSeq) return;
+      state.context = nextContext;
+      state.extraAttachmentSelection = {};
       els.connectCard.hidden = true;
       els.disconnectBtn.hidden = false;
-      renderJobUI();
     } catch (reason) {
+      if (seq !== requestSeq) return;
       setError(reason instanceof Error ? reason.message : "Could not reach Radius.");
       els.connectCard.hidden = false;
+    } finally {
+      if (seq === requestSeq) {
+        state.loadingContext = false;
+        renderJobUI();
+      }
     }
+  }
+
+  function showProfilePicker(items) {
+    state.availableProfiles = items;
+    els.profileSelect.textContent = "";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "Choose your profile…";
+    els.profileSelect.appendChild(placeholder);
+    for (const item of items) {
+      const opt = document.createElement("option");
+      opt.value = String(item.id);
+      opt.textContent = item.name || `Profile ${item.id}`;
+      els.profileSelect.appendChild(opt);
+    }
+    els.profilePickerWrap.hidden = false;
+  }
+
+  async function finalizeProfileConnection(origin, profile) {
+    state.origin = origin;
+    state.profileId = profile.id;
+    els.profilePickerWrap.hidden = true;
+    await chrome.storage.local.set({ radiusOrigin: origin, radiusProfileId: profile.id });
+    setStatus(`Connected to ${new URL(origin).host} as ${profile.name}.`);
+    await refreshContext();
   }
 
   async function connect() {
@@ -215,7 +288,13 @@
       setError(reason.message);
       return;
     }
-    const granted = await chrome.permissions.request({ origins: [`${origin}/*`] });
+    let granted = false;
+    try {
+      granted = await chrome.permissions.request({ origins: [`${origin}/*`] });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not request host permission.");
+      return;
+    }
     if (!granted) {
       setError("Permission to reach your Radius server was declined.");
       return;
@@ -224,13 +303,20 @@
     try {
       const client = createClient(origin);
       const data = await client.listProfiles();
-      const first = data?.items?.[0];
-      if (!first?.id) throw new Error("No Radius profile found. Create your profile in Radius first.");
-      state.origin = origin;
-      state.profileId = first.id;
-      await chrome.storage.local.set({ radiusOrigin: origin, radiusProfileId: first.id });
-      setStatus(`Connected to ${new URL(origin).host} as ${first.name}.`);
-      await refreshContext();
+      const items = data?.items || [];
+      if (!items.length) throw new Error("No Radius profile found. Create your profile in Radius first.");
+      if (items.length === 1) {
+        await finalizeProfileConnection(origin, items[0]);
+      } else {
+        const chosenId = Number(els.profileSelect.value);
+        const chosen = items.find((item) => item.id === chosenId);
+        if (chosen) {
+          await finalizeProfileConnection(origin, chosen);
+        } else {
+          showProfilePicker(items);
+          setStatus("Select your profile, then click Connect again.");
+        }
+      }
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not connect to Radius.");
     } finally {
@@ -239,8 +325,27 @@
   }
 
   async function disconnect() {
+    const previousOrigin = state.origin;
+    requestSeq++;
     await chrome.storage.local.remove(["radiusOrigin", "radiusProfileId"]);
-    state = { origin: "", profileId: null, tabId: state.tabId, tabUrl: state.tabUrl, context: null, lastScan: null };
+    if (previousOrigin && chrome.permissions?.remove) {
+      try {
+        await chrome.permissions.remove({ origins: [`${previousOrigin}/*`] });
+      } catch {
+      }
+    }
+    state = {
+      origin: "",
+      profileId: null,
+      availableProfiles: [],
+      tabId: state.tabId,
+      tabUrl: state.tabUrl,
+      context: null,
+      lastScan: null,
+      loadingContext: false,
+      extraAttachmentSelection: {},
+    };
+    els.profilePickerWrap.hidden = true;
     els.disconnectBtn.hidden = true;
     els.connectCard.hidden = false;
     els.workspace.hidden = true;
@@ -250,17 +355,27 @@
   }
 
   async function fillAndAttach() {
-    if (!state.tabId || !state.context) return;
+    if (!state.tabId || !state.context || state.loadingContext) return;
+    const snap = {
+      origin: state.origin,
+      tabId: state.tabId,
+      tabUrl: state.tabUrl,
+      profileFacts: structuredClone(state.context.profile_facts || {}),
+      pregenerated: structuredClone(state.context.selected_job?.pregenerated_answers || []),
+      docs: (state.context.selected_job?.documents || []).filter(
+        (doc) => doc.default_attach || Boolean(state.extraAttachmentSelection[doc.key])
+      ),
+    };
     setError("");
     setStatus("Filling known fields…");
     els.fillBtn.disabled = true;
+    els.answerBtn.disabled = true;
     try {
-      const profileFacts = state.context.profile_facts || {};
-      const pregenerated = state.context.selected_job?.pregenerated_answers || [];
+      await assertTabUnchanged(snap.tabId, snap.tabUrl);
       const scan = await runInTab(
-        state.tabId,
+        snap.tabId,
         (facts, pre) => globalThis.radiusAutofill.scanAndFill(document, facts, pre, { fill: true }),
-        [profileFacts, pregenerated],
+        [snap.profileFacts, snap.pregenerated],
       );
       state.lastScan = scan;
       const reportItems = [];
@@ -271,17 +386,17 @@
         reportItems.push({ text: `Filled ${scan.prefilled.length} pre-drafted answer${scan.prefilled.length === 1 ? "" : "s"}.` });
       }
 
-      const docs = state.context.selected_job?.documents || [];
-      if (docs.length && scan?.fileSlotCount > 0) {
+      if (snap.docs.length && scan?.fileSlotCount > 0) {
         setStatus("Attaching tailored PDFs…");
-        const client = createClient(state.origin);
+        const client = createClient(snap.origin);
         const downloaded = [];
-        for (const doc of docs) {
+        for (const doc of snap.docs) {
           const base64 = await client.fetchPdfBase64(doc.download_path);
           downloaded.push({ key: doc.key, filename: doc.filename, base64 });
         }
+        await assertTabUnchanged(snap.tabId, snap.tabUrl);
         const uploadRes = await runInTab(
-          state.tabId,
+          snap.tabId,
           (items) => globalThis.radiusAutofill.attachPdfs(document, items),
           [downloaded],
         );
@@ -306,46 +421,56 @@
       }
       setReport("Filled for your review", reportItems);
       setStatus("Done. Review every field before submitting.");
-      renderJobUI();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not fill this page.");
       setStatus("");
     } finally {
-      els.fillBtn.disabled = false;
+      renderJobUI();
     }
   }
 
   async function answerExtraQuestions() {
     const selected = state.context?.selected_job;
-    if (!state.tabId || !selected) return;
+    if (!state.tabId || !selected || state.loadingContext) return;
+    const snap = {
+      origin: state.origin,
+      profileId: state.profileId,
+      jobId: selected.job_id,
+      tabId: state.tabId,
+      tabUrl: state.tabUrl,
+      profileFacts: structuredClone(state.context.profile_facts || {}),
+      hasVerifiedCoverLetter: (selected.documents || []).some((doc) => doc.key === "cover_letter"),
+      hint: els.answerHint.value.trim(),
+    };
     setError("");
     setStatus("Reading remaining form questions…");
+    els.fillBtn.disabled = true;
     els.answerBtn.disabled = true;
     try {
+      await assertTabUnchanged(snap.tabId, snap.tabUrl);
       const scan = await runInTab(
-        state.tabId,
+        snap.tabId,
         (facts, pre) => globalThis.radiusAutofill.scanAndFill(document, facts, pre, { fill: false }),
-        [state.context.profile_facts || {}, []],
+        [snap.profileFacts, []],
       );
       state.lastScan = scan;
       const questions = scan?.remainingQuestions || [];
       if (!questions.length) {
         setStatus("No unanswered custom questions found on this page.");
-        renderJobUI();
         return;
       }
-      const hint = els.answerHint.value.trim();
-      const payloadQuestions = hint ? questions.map((q) => ({ ...q, hint })) : questions;
+      const payloadQuestions = snap.hint ? questions.map((q) => ({ ...q, hint: snap.hint })) : questions;
       setStatus(`Drafting grounded answers for ${questions.length} field${questions.length === 1 ? "" : "s"}…`);
-      const client = createClient(state.origin);
-      const response = await client.draftFormAnswers(state.profileId, selected.job_id, {
+      const client = createClient(snap.origin);
+      const response = await client.draftFormAnswers(snap.profileId, snap.jobId, {
         questions: payloadQuestions,
-        page_url: state.tabUrl,
+        page_url: snap.tabUrl,
         page_tone: scan.tone || "auto",
-        has_cover_letter_upload: Boolean(scan.hasCoverLetterUpload),
+        has_cover_letter_upload: Boolean(scan.hasCoverLetterUpload && snap.hasVerifiedCoverLetter),
       });
+      await assertTabUnchanged(snap.tabId, snap.tabUrl);
       const applyRes = await runInTab(
-        state.tabId,
+        snap.tabId,
         (answers) => globalThis.radiusAutofill.applyFormAnswers(document, answers),
         [response.answers || []],
       );
@@ -361,18 +486,17 @@
       }
       setReport("Extra questions", items);
       setStatus("Review drafted answers carefully before submitting.");
-      renderJobUI();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not draft answers.");
       setStatus("");
     } finally {
-      els.answerBtn.disabled = false;
+      renderJobUI();
     }
   }
 
   async function linkCurrentUrl() {
     const selected = state.context?.selected_job;
-    if (!selected || !state.tabUrl) return;
+    if (!selected || !state.tabUrl || state.loadingContext) return;
     setError("");
     els.linkUrlBtn.disabled = true;
     try {
@@ -382,14 +506,13 @@
       await refreshContext(selected.job_id);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not save this URL.");
-    } finally {
       els.linkUrlBtn.disabled = false;
     }
   }
 
   async function markApplied() {
     const selected = state.context?.selected_job;
-    if (!selected) return;
+    if (!selected || state.loadingContext) return;
     setError("");
     els.appliedBtn.disabled = true;
     try {
@@ -406,16 +529,28 @@
   els.toggleConnect.addEventListener("click", () => {
     els.connectCard.hidden = !els.connectCard.hidden;
   });
+  els.radiusUrl.addEventListener("input", () => {
+    els.profilePickerWrap.hidden = true;
+    els.profileSelect.textContent = "";
+  });
   els.connectBtn.addEventListener("click", () => void connect());
   els.disconnectBtn.addEventListener("click", () => void disconnect());
   els.jobSelect.addEventListener("change", () => {
     const id = Number(els.jobSelect.value);
     state.lastScan = null;
-    if (id > 0) void refreshContext(id);
+    if (id > 0) {
+      void refreshContext(id);
+    } else if (state.context) {
+      requestSeq++;
+      state.loadingContext = false;
+      state.context = { ...state.context, selected_job: null };
+      state.extraAttachmentSelection = {};
+      renderJobUI();
+    }
   });
   els.openEmployerBtn.addEventListener("click", () => {
     const url = state.context?.selected_job?.apply_url;
-    if (url) void chrome.tabs.create({ url });
+    if (url && isHttpUrl(url)) void chrome.tabs.create({ url });
   });
   els.linkUrlBtn.addEventListener("click", () => void linkCurrentUrl());
   els.fillBtn.addEventListener("click", () => void fillAndAttach());

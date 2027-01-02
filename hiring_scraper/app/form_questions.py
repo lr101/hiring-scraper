@@ -63,7 +63,7 @@ _ENGLISH_CUE_RE = re.compile(
     re.I,
 )
 
-_SALARY_Q_RE = re.compile(r'\b(?:gehaltsvorstellung|wunschgehalt|gehalt|bruttojahresgehalt|salary|compensation|pay\s+expectation)\b', re.I)
+_SALARY_Q_RE = re.compile(r'(?:gehalt|\b(?:salary|compensation|pay\s+expectation|stundenlohn|stundensatz)\b)', re.I)
 _NOTICE_Q_RE = re.compile(r'\b(?:k[üu]ndigungsfrist|notice\s+period)\b', re.I)
 _START_DATE_Q_RE = re.compile(r'\b(?:eintrittstermin|eintrittsdatum|fr[üu]hest\w*\s+eintritt|verf[üu]gbar\s+ab|starttermin|startdatum|available\s+from|earliest\s+start|start\s+date)\b', re.I)
 _WORK_AUTH_Q_RE = re.compile(r'\b(?:arbeitserlaubnis|aufenthaltstitel|work\s+authori[sz]ation|work\s+permit|authori[sz]ed\s+to\s+work|legally\s+authori[sz]ed|berechtigt.*zu\s+arbeiten)\b', re.I)
@@ -73,9 +73,9 @@ _ONSITE_Q_RE = re.compile(r'\b(?:vor\s+ort|pr[äa]senz|on-?site|willing\s+to\s+w
 
 _ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 _DE_DATE_RE = re.compile(r'^\d{2}\.\d{2}\.\d{4}$')
-_PERIOD_YEAR_RE = re.compile(r'\b(?:jahr|jahres|annual|yearly|per\s+year|p\.?\s*a\.?|bruttojahres)\b', re.I)
-_PERIOD_MONTH_RE = re.compile(r'\b(?:monat|monatlich|monthly|per\s+month)\b', re.I)
-_PERIOD_HOUR_RE = re.compile(r'\b(?:stunde|stundenlohn|hourly|per\s+hour)\b', re.I)
+_PERIOD_YEAR_RE = re.compile(r'(?:jahres|bruttojahres|\bjahr\b|\bannual\b|\byearly\b|\bper\s+year\b|\bp\.?\s*a\.?)', re.I)
+_PERIOD_MONTH_RE = re.compile(r'(?:monats|monatlich|\bmonat\b|\bmonthly\b|\bper\s+month\b)', re.I)
+_PERIOD_HOUR_RE = re.compile(r'(?:stundenlohn|stundensatz|\bstunden?\b|\bhourly\b|\bper\s+hour\b)', re.I)
 
 FORM_ANSWERS_SCHEMA: dict[str, Any] = {
     'type': 'object',

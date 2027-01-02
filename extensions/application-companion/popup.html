@@ -20,6 +20,10 @@
       <span>Radius URL</span>
       <input id="radius-url" type="url" placeholder="https://radius.example.com" autocomplete="url" />
     </label>
+    <label id="profile-picker-wrap" class="field" hidden>
+      <span>Profile</span>
+      <select id="profile-select"></select>
+    </label>
     <div class="row">
       <button id="connect-btn" type="button" class="primary-btn">Connect</button>
       <button id="disconnect-btn" type="button" class="ghost-btn" hidden>Disconnect</button>
@@ -49,6 +53,10 @@
     </section>
 
     <section class="card actions-card">
+      <div id="extra-attachments-wrap" class="field" hidden>
+        <span>Additional PDFs (opt-in)</span>
+        <div id="extra-attachments-list" class="attachments-list"></div>
+      </div>
       <button id="fill-btn" type="button" class="primary-btn full">Fill form &amp; attach PDFs</button>
       <div class="field">
         <label for="answer-hint">Optional style note for extra questions</label>

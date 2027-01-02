@@ -101,16 +101,28 @@ def is_public_employer_url(url: Any, *, allow_dns_lookup: bool = True) -> bool:
     return True
 
 
+def _strip_sensitive_query(query: str) -> str:
+    kept = [
+        (k, v)
+        for k, v in parse_qsl(query, keep_blank_values=True)
+        if not k.casefold().startswith('utm_') and k.casefold() not in _SENSITIVE_QUERY_KEYS
+    ]
+    return urlencode(kept)
+
+
 def sanitize_url_for_storage(url: str) -> str:
     """Strip non-routed fragments and sensitive or tracking query parameters."""
     parts = urlsplit(url.strip())
-    kept = [
-        (k, v)
-        for k, v in parse_qsl(parts.query, keep_blank_values=True)
-        if not k.casefold().startswith('utm_') and k.casefold() not in _SENSITIVE_QUERY_KEYS
-    ]
-    fragment = parts.fragment if parts.fragment.startswith(('/', '!')) else ''
-    return urlunsplit((parts.scheme, parts.netloc, parts.path or '/', urlencode(kept), fragment))[:MAX_APPLY_URL_LENGTH]
+    clean_query = _strip_sensitive_query(parts.query)
+    fragment = ''
+    if parts.fragment.startswith(('/', '!')):
+        if '?' in parts.fragment:
+            frag_path, frag_query = parts.fragment.split('?', 1)
+            clean_frag_query = _strip_sensitive_query(frag_query)
+            fragment = f'{frag_path}?{clean_frag_query}' if clean_frag_query else frag_path
+        else:
+            fragment = parts.fragment
+    return urlunsplit((parts.scheme, parts.netloc, parts.path or '/', clean_query, fragment))[:MAX_APPLY_URL_LENGTH]
 
 
 def _clean_external_url(value: Any) -> str | None:
