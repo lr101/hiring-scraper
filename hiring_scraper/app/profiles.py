@@ -78,7 +78,7 @@ class MatchingDefaults(BaseModel):
     low_afd_vote_share_weight: int = Field(default=0, ge=0, le=20)
 
 
-NEW_PREFERENCES = {'duty_evidence', 'language_levels', 'skill_evidence', 'summary', 'custom_instructions', 'search_area',
+NEW_PREFERENCES = {'duty_evidence', 'language_levels', 'boosted_languages', 'skill_evidence', 'summary', 'custom_instructions', 'search_area',
                    'secondary_roles', 'education', 'certifications', 'matching_defaults', 'application_details',
                    'application_personalization', 'localized_content'}
 
@@ -254,6 +254,7 @@ class ProfileRequest(BaseModel):
     seniority_levels: list[Literal['student','junior','senior','lead']] = Field(default_factory=list, max_length=4)
     experience_years: float | None = Field(default=None, ge=0, le=60)
     languages: list[Term] = Field(default_factory=list, max_length=20)
+    boosted_languages: list[Term] = Field(default_factory=list, max_length=20)
     excluded_terms: list[Term] = Field(default_factory=list, max_length=30)
     language_levels: dict[Term, Literal['A1','A2','B1','B2','C1','C2','native']] = Field(default_factory=dict, max_length=20)
     skill_evidence: dict[Term, Evidence] = Field(default_factory=dict, max_length=100)
@@ -350,6 +351,8 @@ def _save(profile, request, session):
         data.get('application_details', {}).pop('experiences', None)
     if not data.get('application_details', {}).get('house_number'):
         data.get('application_details', {}).pop('house_number', None)
+    if not data.get('boosted_languages'):
+        data.pop('boosted_languages', None)
     profile.preferences = data
     profile.updated_at = utcnow()
     current_matching = profile.matching_preferences

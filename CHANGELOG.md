@@ -17,6 +17,7 @@
 - Filter paused applications by reason and mode, then re-evaluate the backlog after fixing a blocker. Radius can also shorten AI drafts to fix PDF layout problems.
 - Read Workday, softgarden, SuccessFactors and onlyfy job boards directly, with full job descriptions. SuccessFactors works for career sites on the employer's own domain.
 - Journey has a **Needs you** tab with every job auto-apply is waiting on you for.
+- Boost a language in your profile. Jobs that require or welcome it score 80 or more and are analysed first. Auto-apply still checks the score without the boost against its minimum.
 - Find the websites and job feeds of employers that are known only from job postings, such as those on Arbeitsagentur. Radius reads company emails and links in the posting and checks the site's imprint before using it.
 - Read German tech jobs from GermanTechJobs and Arbeitnow by default, and look for the websites and job feeds of the employers they name.
 - Get an email as soon as the documents for a top match are ready.

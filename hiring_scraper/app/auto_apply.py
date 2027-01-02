@@ -1676,7 +1676,7 @@ def check_eligibility(
         return Eligibility(False, 'match_requires_verification', score=score)
     if score >= settings.manual_score:
         return Eligibility(False, 'very_fitting_manual', score=score)
-    if score < settings.min_score:
+    if min(score, int(explanation.get('fit_score', score))) < settings.min_score:
         return Eligibility(False, 'score_below_min', score=score)
     detected_lang, lang_detail = auto_preparation.posting_language_with_detail(job)
     if detected_lang == 'other':

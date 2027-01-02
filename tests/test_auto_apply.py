@@ -1436,6 +1436,15 @@ class AutoApplyPostgresTestCase(unittest.TestCase):
 
 
 class EligibilityTests(AutoApplyPostgresTestCase):
+    def test_language_boost_cannot_lift_a_weak_fit_into_the_auto_apply_band(self):
+        self._settings(enabled=True, min_score=60, manual_score=85)
+        weak, fitting = (self._add_job(slug, score=82, email_to=f'jobs@{slug}.de') for slug in ('weak', 'fitting'))
+        with self.factory.begin() as session:
+            for job_id, fit in ((weak, 10), (fitting, 70)):
+                session.get(ProfileJobMatch, (self.profile_id, job_id)).explanation = {'score': 82, 'fit_score': fit}
+        self.assertEqual(self._check(weak).reason, 'score_below_min')
+        self.assertNotEqual(self._check(fitting).reason, 'score_below_min')
+
     def test_score_band_leaves_very_fitting_roles_to_the_applicant(self):
         jobs = {score: self._add_job(f'band{score}', email_to=f'jobs@band{score}-werke.de', score=score)
                 for score in (59, 60, 84, 85, 97)}
