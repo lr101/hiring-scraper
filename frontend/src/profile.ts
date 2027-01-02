@@ -72,7 +72,7 @@ export type Profile = {
   } | null
   id?: number; name: string; summary: string; custom_instructions: string; skills: string[]; desired_roles: string[]; secondary_roles: string[]
   work_styles: string[]; employment_types: string[]; seniority_levels: string[]; experience_years: number | null
-  languages: string[]; language_levels: Record<string, string>; excluded_terms: string[]
+  languages: string[]; language_levels: Record<string, string>; boosted_languages?: string[]; excluded_terms: string[]
   skill_evidence: Record<string, { context: string; note: string }>; search_area: SearchArea | null
   education: { level: 'vocational' | 'bachelor' | 'master' | 'doctorate'; field: string; note: string }[]
   certifications: string[]; matching_defaults: {
@@ -147,6 +147,17 @@ export function selectedLanguageLevels(languages: string[], levels: Record<strin
     if (key) selected[language] = levels[key]
   }
   return selected
+}
+
+export function selectedBoostedLanguages(languages: string[], boosted: string[] = []) {
+  const wanted = new Set(boosted.map(name => name.trim().toLocaleLowerCase()))
+  const selected = new Map<string, string>()
+  for (const text of languages) {
+    const language = text.trim()
+    const identity = language.toLocaleLowerCase()
+    if (wanted.has(identity) && !selected.has(identity)) selected.set(identity, language)
+  }
+  return [...selected.values()]
 }
 
 export function skillEvidenceKey(skill: string, evidence: Profile['skill_evidence']) {

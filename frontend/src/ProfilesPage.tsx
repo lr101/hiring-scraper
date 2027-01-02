@@ -9,7 +9,7 @@ import { navigateTo } from './router'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 import type { AttachmentCategory, DutyEvidence, SearchArea, Profile, ProfileAttachment, ProfileSetupStep, StyleExemplar } from './profile'
-import { formatProfileSkills, parseProfileSkills, profileBoardLink, profileDraftFingerprint, profileSetupSections, selectedLanguageLevels, skillEvidenceKey, updateProfileLanguage } from './profile'
+import { formatProfileSkills, parseProfileSkills, profileBoardLink, profileDraftFingerprint, profileSetupSections, selectedBoostedLanguages, selectedLanguageLevels, skillEvidenceKey, updateProfileLanguage } from './profile'
 const empty = (): Profile => ({ duty_evidence: [], localized_content: {}, application_personalization: {}, application_details: { preferences: {} }, cv: null, photo: null, attachments: [], name: '', summary: '', custom_instructions: '', skills: [], desired_roles: [], secondary_roles: [], work_styles: [], employment_types: [],
   seniority_levels: [], experience_years: null, languages: [], language_levels: {}, excluded_terms: [], skill_evidence: {}, search_area: null,
   education: [], certifications: [], matching_defaults: { min_match_score: 0, include_unknown: true, low_afd_vote_share_weight: 0 } })
@@ -180,7 +180,7 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
   const requestedReturn = new URLSearchParams(window.location.search).get('return_to') ?? ''
   const returnTo = /^\/jobs\/\d+\/apply(?:\?profile_id=\d+)?$/.test(requestedReturn) ? requestedReturn : ''
 
-  const currentProfile = updateProfileLanguage(storedForm, { ...form, skills: parseProfileSkills(skillsText), desired_roles: terms(rolesText), secondary_roles: terms(secondaryText), certifications: terms(certificationsText), languages: terms(languageText), language_levels: selectedLanguageLevels(terms(languageText), form.language_levels), excluded_terms: terms(excludedText) }, contentLanguage)
+  const currentProfile = updateProfileLanguage(storedForm, { ...form, skills: parseProfileSkills(skillsText), desired_roles: terms(rolesText), secondary_roles: terms(secondaryText), certifications: terms(certificationsText), languages: terms(languageText), language_levels: selectedLanguageLevels(terms(languageText), form.language_levels), boosted_languages: selectedBoostedLanguages(terms(languageText), form.boosted_languages), excluded_terms: terms(excludedText) }, contentLanguage)
   const snapshot = profileDraftFingerprint(currentProfile)
   const dirty = Boolean(baseline && snapshot !== baseline) || Object.keys(pendingCVs).length > 0 || Boolean(pendingPhoto) || removePhoto || Boolean(cv.trim())
   useEffect(() => { if (!baseline && !loading) setBaseline(snapshot) }, [baseline, loading, snapshot])
@@ -228,7 +228,7 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
   async function save(event: React.FormEvent) {
     event.preventDefault(); if (!validate()) return; setBusy(true); setError(''); setNotice('')
     try {
-      const edited = { ...form, skills: parseProfileSkills(skillsText), desired_roles: terms(rolesText), excluded_terms: terms(excludedText), secondary_roles: terms(secondaryText), languages: terms(languageText), language_levels: selectedLanguageLevels(terms(languageText), form.language_levels), certifications: terms(certificationsText) }
+      const edited = { ...form, skills: parseProfileSkills(skillsText), desired_roles: terms(rolesText), excluded_terms: terms(excludedText), secondary_roles: terms(secondaryText), languages: terms(languageText), language_levels: selectedLanguageLevels(terms(languageText), form.language_levels), boosted_languages: selectedBoostedLanguages(terms(languageText), form.boosted_languages), certifications: terms(certificationsText) }
       const payload = updateProfileLanguage(storedForm, edited, contentLanguage)
       if (payload.duty_evidence) payload.duty_evidence = payload.duty_evidence.filter(row => row.quote.trim())
       const id = payload.id
@@ -588,9 +588,15 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
         </fieldset>
         <fieldset className="profile-section"><legend>Languages and proficiency</legend>
           <label>Languages <small>Separate with commas; leave a level blank if unknown</small><input value={languageText} onChange={event => setLanguageText(event.target.value)} placeholder="Spanish, English, German, French" /></label>
-          <div className="profile-language-grid">{terms(languageText).map(language => <label key={language}>{language}<select aria-label={`${language} proficiency`} value={selectedLanguageLevels(terms(languageText), form.language_levels)[language] ?? ''} onChange={event => { const next = selectedLanguageLevels(terms(languageText), form.language_levels); if (event.target.value) next[language] = event.target.value; else delete next[language]; setForm({ ...form, language_levels: next }) }}>
+          <div className="profile-language-grid">{terms(languageText).map(language => <div key={language} className="profile-language-entry"><label>{language}<select aria-label={`${language} proficiency`} value={selectedLanguageLevels(terms(languageText), form.language_levels)[language] ?? ''} onChange={event => { const next = selectedLanguageLevels(terms(languageText), form.language_levels); if (event.target.value) next[language] = event.target.value; else delete next[language]; setForm({ ...form, language_levels: next }) }}>
             <option value="">Unknown</option>{['A1','A2','B1','B2','C1','C2','native'].map(level => <option key={level} value={level}>{level === 'native' ? 'Native' : level}</option>)}
-          </select></label>)}</div>
+          </select></label>
+            <label className="unknown-filter"><input type="checkbox" aria-label={`Boost jobs asking for ${language}`} aria-describedby="language-boost-help" checked={selectedBoostedLanguages([language], form.boosted_languages).length > 0} onChange={event => {
+              const others = selectedBoostedLanguages(terms(languageText), form.boosted_languages).filter(name => name.toLocaleLowerCase() !== language.toLocaleLowerCase())
+              setForm({ ...form, boosted_languages: event.target.checked ? [...others, language] : others })
+            }} />Boost jobs asking for it</label>
+          </div>)}</div>
+          <p className="muted" id="language-boost-help">A boosted language lifts every analysed job that requires or welcomes it to a score of 80 or more. Better fits still rank higher. Works best for a language few postings mention.</p>
         </fieldset>
         </section>
         <section className="profile-step" data-profile-step="details" hidden={step !== 'details'} aria-labelledby="heading-details">

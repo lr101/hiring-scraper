@@ -49,6 +49,7 @@ from hiring_scraper.app.models import (
     Job, JobAnalysis, JobAnalysisQueue, JobApplication, JobLocation, MatchEvidence, MatchEvidenceQueue,
     ProfileEvidenceUnits, SemanticSearchDocument, UserProfile, utcnow,
 )
+from hiring_scraper.gates.language_boost import boosted_language_request
 from hiring_scraper.job_analysis import (
     VERSION as ANALYSIS_VERSION, analysis_payload, job_line_entries, job_lines, prompt_lines, result_hash, source_hash,
 )
@@ -596,6 +597,8 @@ def _store_prerank_scores(session, rows, scores: dict[int, float], profile_hash:
 def _prerank_scores(session, similarities: dict[int, float]) -> dict[int, float]:
     profiles = _profiles(session)
     roles = [_profile_inputs(profile)['title_roles'] for profile in profiles]
+    boosted = [language for profile in profiles
+               for language in _profile_inputs(profile)['preferences'].get('boosted_languages') or []]
     jobs = session.scalars(select(Job).where(Job.id.in_(list(similarities)))
                            .options(selectinload(Job.locations))).all()
     threshold = min_similarity()
@@ -606,7 +609,8 @@ def _prerank_scores(session, similarities: dict[int, float]) -> dict[int, float]
     for job in jobs:
         delta = max((feedback_adjustment(vectors.get(job.id), centroids) for centroids in feedback.values()),
                     default=0.0)
-        score = prerank_score(similarities[job.id], job.title or '', roles, delta)
+        asks_boosted = bool(boosted) and boosted_language_request(_job_source(job), boosted) is not None
+        score = prerank_score(similarities[job.id], job.title or '', roles, delta, language_boosted=asks_boosted)
         if score >= threshold and (reason := analysis_rule_out(job, profiles)):
             score = RULED_OUT_SIMILARITY
             reasons[reason] = reasons.get(reason, 0) + 1

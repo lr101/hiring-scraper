@@ -385,7 +385,7 @@ class UserProfile(Base):
         matching_fields = {
             'skills', 'desired_roles', 'secondary_roles', 'work_styles',
             'employment_types', 'seniority_levels', 'experience_years',
-            'languages', 'language_levels', 'excluded_terms', 'skill_evidence',
+            'languages', 'language_levels', 'boosted_languages', 'excluded_terms', 'skill_evidence',
             'search_area', 'education', 'certifications', 'matching_defaults', 'duty_evidence',
         }
         preferences = {key: value for key, value in (self.preferences or {}).items()

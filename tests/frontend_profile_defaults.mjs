@@ -70,3 +70,7 @@ assert.equal(helpers.profileBoardDefaults(
   { search_area: { latitude: 49, longitude: 8, radius_km: 15 }, matching_defaults: {} },
   new URLSearchParams('country=DE'),
 ).location, null)
+
+assert.deepEqual(helpers.selectedBoostedLanguages(['German', ' spanish '], ['Spanish', 'French']), ['spanish'])
+assert.deepEqual(helpers.selectedBoostedLanguages(['German'], undefined), [])
+console.log('Boosted languages follow the saved language list')

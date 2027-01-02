@@ -19,8 +19,10 @@ const ADJUSTMENT_LABELS: Record<string, string> = {
   'penalty:must_requirement_gaps': 'Missing must-haves',
   'penalty:seniority': 'Seniority gap',
   'feedback:journey': 'Your Journey feedback',
+  'bonus:language_boost': 'Boosted language',
   'local_context:afd_vote_share': 'Local preference',
 }
+const LANGUAGE_BOOST = 'bonus:language_boost'
 const COMPONENT_HINTS: Record<string, string> = {
   role: 'Job title against your desired and past roles',
   domain: 'Your background in this field and industry',
@@ -165,9 +167,9 @@ export default function ScoreBreakdown({ match, checklists = true }: { match: Pr
   const adjustments = ledger.filter(row => !isComponent(row) && row.contribution !== 0)
   const earned = parts.reduce((total, row) => total + Math.max(0, row.contribution), 0)
   const deducted = adjustments.reduce((total, row) => total + Math.min(0, row.contribution), 0)
-  const bonus = adjustments.reduce((total, row) => total + Math.max(0, row.contribution), 0)
+  const bonus = adjustments.filter(row => row.signal !== LANGUAGE_BOOST).reduce((total, row) => total + Math.max(0, row.contribution), 0)
   const raw = match.calibration?.raw ?? earned + bonus + deducted
-  const scale = Math.max(1, ...parts.map(row => row.max_points ?? row.contribution), ...adjustments.map(row => Math.abs(row.contribution)))
+  const scale = Math.max(1, ...parts.map(row => row.max_points ?? row.contribution), ...adjustments.filter(row => row.signal !== LANGUAGE_BOOST).map(row => Math.abs(row.contribution)))
   const duties = dutyItems(match)
   const must = requirementItems(match, 'must')
   const nice = requirementItems(match, 'nice')

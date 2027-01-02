@@ -75,5 +75,7 @@ STATIC_CALIBRATION_KNOTS: tuple[tuple[float, float], ...] = (
     (74.42, 82.81), (80.91, 87.82), (91.09, 96.99), (100.0, 100.0),
 )
 
+LANGUAGE_BOOST_FLOOR = 80
+
 TIER_RECOMMENDED_MIN = 65
 TIER_POSSIBLE_MIN = 30

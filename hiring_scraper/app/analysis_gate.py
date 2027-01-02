@@ -64,6 +64,7 @@ def rule_out_posting_text_inputs(description: str | None, metadata: dict | None)
 
 
 TITLE_BOOST = 0.06
+LANGUAGE_BOOST = 0.10
 AGE_PENALTY_PER_DAY = 0.003
 DEFAULT_EXPLORE_EVERY = 4
 TITLE_ROLE_FACTORS = {'desired': 1.0, 'secondary': 0.85, 'past': 0.7, 'past_excluded': 0.0}
@@ -203,9 +204,9 @@ def prerank_order(*, explore: bool = False):
 
 
 def prerank_score(similarity: float, title: str, roles_by_profile: list[list[tuple[str, float]]],
-                  feedback: float = 0.0) -> float:
+                  feedback: float = 0.0, *, language_boosted: bool = False) -> float:
     fit = max((title_role_fit(title, roles) for roles in roles_by_profile), default=0.0)
-    return float(similarity) + TITLE_BOOST * fit + _clamp_feedback(feedback)
+    return float(similarity) + TITLE_BOOST * fit + _clamp_feedback(feedback) + LANGUAGE_BOOST * language_boosted
 
 
 POSITIVE_FEEDBACK_WEIGHTS = {
@@ -625,6 +626,7 @@ def profile_prerank_inputs(profile: UserProfile) -> dict:
             for key in _PRERANK_APP_PREF_KEYS
             if app_prefs.get(key) not in ('', None)
         },
+        **({'boosted_languages': boosted} if (boosted := list(prefs.get('boosted_languages') or [])) else {}),
     }
 
 
