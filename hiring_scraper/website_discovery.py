@@ -128,7 +128,7 @@ class OwnerDocument(Document):
         super().__init__()
         self.excluded = []
         self.line_parts = [[]]
-        self.branding_lines = set()
+        self.heading_lines = set()
 
     @property
     def lines(self) -> list[str]:
@@ -142,15 +142,14 @@ class OwnerDocument(Document):
                 lines.append(line)
         return lines
 
-    def operator_lines(self) -> list[str]:
-        """Lines before credits and disclaimers, with headings that only repeat the page title last."""
-        lines = []
+    def operator_lines(self) -> tuple[list[str], list[str]]:
+        """Text and heading lines before credits and disclaimers."""
+        text, headings = [], []
         for line in self.lines:
             if IMPRINT_CREDITS.match(line):
                 break
-            lines.append(line)
-        titles = {' '.join(title.split()) for title in self.title}
-        return sorted(lines, key=lambda line: line in titles and line in self.branding_lines)
+            (headings if line in self.heading_lines else text).append(line)
+        return text, headings
 
     def _break_line(self, tag):
         if tag not in INLINE_TAGS and self.line_parts[-1]:
@@ -161,7 +160,7 @@ class OwnerDocument(Document):
         if not self.hidden and not self.in_title:
             self.line_parts[-1].append(data)
             if self.in_heading:
-                self.branding_lines.add(' '.join(data.split()))
+                self.heading_lines.add(' '.join(data.split()))
 
     def handle_starttag(self, tag, attrs):
         self._break_line(tag)
@@ -228,11 +227,11 @@ def _legal_match(candidate: dict, text: str) -> bool:
 
 
 def _entity_words(value: str) -> list[str]:
-    return [word for word in phrase(value).split() if word != 'und']
+    return [word for word in phrase(re.sub(r'\bu\.?\s+(?=co\b)', '', value, flags=re.I)).split() if word != 'und']
 
 
 def _imprint_names_employer(candidate: dict, doc: OwnerDocument, url: str) -> bool | None:
-    """Whether the first legal entity an imprint names, its operator, is exactly this employer.
+    """Whether the first legal entity in the imprint's text, and in its headings, is exactly this employer.
 
     None means the imprint does not settle it, so other evidence may.
     """
@@ -243,7 +242,12 @@ def _imprint_names_employer(candidate: dict, doc: OwnerDocument, url: str) -> bo
             PARKED.search(text) or DIRECTORY.search(text)):
         return None
     name = name[:forms[-1] + 1]
-    for line in doc.operator_lines():
+    verdicts = {_first_entity_is(name, lines) for lines in doc.operator_lines()}
+    return False if False in verdicts else True if True in verdicts else None
+
+
+def _first_entity_is(name: list[str], lines: list[str]) -> bool | None:
+    for line in lines:
         words = _entity_words(line)
         if not set(words) & OPERATOR_FORMS:
             continue
@@ -384,13 +388,13 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
             pending.append((2, home, False))
     legal = bool(set(phrase(_primary_name(candidate)).split()) & LEGAL_FORMS)
     imprints = [entry for entry in documents if entry[3]]
-    if method in POSTING_METHODS:
+    if method in POSTING_METHODS or candidate.get('posting_leads'):
         operators = {final_url: _imprint_names_employer(candidate, owner, final_url)
                      for final_url, doc, owner, _ in imprints if not DIRECTORY.search(' '.join(doc.text))}
         if False in operators.values():
             return {**result, 'reason': 'owner_not_verified'}
         for final_url, named in operators.items():
-            if named:
+            if named and method in POSTING_METHODS:
                 return {**result, 'accepted': True, 'reason': 'verified_identity',
                         'website_url': root(final_url), 'evidence_url': final_url}
     if legal and imprint_linked:

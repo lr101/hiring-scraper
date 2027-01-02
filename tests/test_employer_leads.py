@@ -105,7 +105,8 @@ class PostingLeadVerificationTests(unittest.TestCase):
 
     def test_inline_markup_and_line_breaks_do_not_shorten_the_operator(self):
         for imprint in ('<strong>Acme Pumpen GmbH</strong> &amp; Co. KG', '<b>Acme Pumpen GmbH</b><br>&amp; Co. KG',
-                        '<span>Acme</span> <span>Pumpen GmbH</span><br>und Co. KG'):
+                        '<span>Acme</span> <span>Pumpen GmbH</span><br>und Co. KG', 'Acme Pumpen GmbH u. Co. KG',
+                        'Acme Pumpen GmbH<br>u. Co. KG'):
             with self.subTest(imprint=imprint):
                 self.assertFalse(self.verify('Acme Pumpen GmbH', 'acme.de', imprint)['accepted'])
                 self.assertTrue(self.verify('Acme Pumpen GmbH & Co. KG', 'acme.de', imprint)['accepted'])
@@ -131,10 +132,20 @@ class PostingLeadVerificationTests(unittest.TestCase):
             with self.subTest(domain=domain, imprint=imprint):
                 self.assertFalse(self.verify(name, domain, imprint)['accepted'])
 
+    def test_a_rejected_operator_is_not_accepted_through_a_map_email_or_search(self):
+        pages = company_site('acme.de', 'Acme Pumpen GmbH & Co. KG, Hafenweg 1, 77694 Kehl', title='Acme Pumpen GmbH')
+        candidate = {'source_id': '1', 'name': 'Acme Pumpen GmbH',
+                     'tags': {'addr:city': 'Kehl', 'addr:postcode': '77694', 'email': 'info@acme.de'},
+                     'posting_leads': (('posting_link', 'https://acme.de/'),)}
+        for method in ('posting_link', 'email', 'search'):
+            with self.subTest(method=method):
+                self.assertFalse(verify_lead(candidate, 'https://acme.de/', Site(pages), method)['accepted'])
+
     def test_an_operator_that_equals_the_page_title_still_counts(self):
         for body, accepted in (('<h1>Impressum</h1><p>Acme Pumpen GmbH</p>', True),
                                ('<h1>Acme Pumpen GmbH</h1><p>Hafenweg 1</p>', True),
-                               ('<h1>Acme Pumpen GmbH</h1><p>Acme Holding AG</p>', False)):
+                               ('<h1>Acme Pumpen GmbH</h1><p>Betreiber: Acme Holding AG</p>', False),
+                               ('<h1>Acme Holding AG</h1><p>Acme Pumpen GmbH</p>', False)):
             pages = company_site('acme.de', '')
             pages['https://acme.de/impressum'] = f'<title>Acme Pumpen GmbH</title>{body}'
             with self.subTest(body=body):
