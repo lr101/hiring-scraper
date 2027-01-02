@@ -248,6 +248,12 @@ class FormQuestionsUnitTests(unittest.TestCase):
         self.assertEqual(events, ['rollback', 'answer'])
         self.assertEqual(response.json()['answers'][0]['value'], 'Hallo liebes Nordlicht-Team!')
 
+        oversized_option = client.post(
+            '/api/v1/profiles/1/jobs/43/form-answers',
+            json={'questions': [{'id': 'q1', 'label': 'Quelle', 'options': ['x' * 300]}]},
+        )
+        self.assertEqual(oversized_option.status_code, 422)
+
 
 if __name__ == '__main__':
     unittest.main()

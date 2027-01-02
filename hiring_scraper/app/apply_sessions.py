@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -58,7 +59,7 @@ class FormQuestionItem(BaseModel):
     field_type: str = Field(default='textarea', max_length=30)
     placeholder: str = Field(default='', max_length=400)
     help_text: str = Field(default='', max_length=800)
-    options: list[str] = Field(default_factory=list, max_length=form_questions.MAX_OPTIONS)
+    options: list[Annotated[str, Field(max_length=240)]] = Field(default_factory=list, max_length=form_questions.MAX_OPTIONS)
     max_length: int | None = Field(default=None, ge=1)
     required: bool = False
     hint: str = Field(default='', max_length=600)
