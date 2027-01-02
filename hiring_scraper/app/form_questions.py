@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import re
 from typing import Any, Callable, Iterable, Literal
+import unicodedata
 
 from sqlalchemy.orm import Session
 
@@ -41,12 +42,20 @@ _RESTRICTED_QUESTION_RE = re.compile(
     r'consent\w*|opt[\s-]?in|permission|background\s+check|criminal|convict\w*|felony|'
     r'disabilit\w*|disabled|accommodat\w*|handicap\w*|medical|health|veteran|ethnicity|'
     r'gender\s+identity|sexual\s+orientation|religion|marital\s+status|behindert\w*|'
-    r'schwerbehinder\w*|gesundheit\w*|strafregister|f[üu]hrungszeugnis|versichere|'
+    r'schwerbehinder\w*|gesundheit\w*|strafregister|f[üu]hrungszeugnis|'
+    r'security\s+clearance|sicherheits[üu]berpr[üu]fung|versichere|'
     r'best[äa]tige\w*|referenzen\s+einholen)\b|'
     r'(?:store|keep|retain|process|save)\s+(?:your|my)\s+(?:personal\s+)?(?:data|information|cv|resume|application)|'
-    r'\b(?:authori[sz]e\s+(?:the\s+)?(?:company|employer|us|you|recruiter|third|them)|'
-    r'(?:check|verify)\s+(?:your|my)\s+(?:work|employment|background|identity|references?|eligibility|status)|'
-    r'declare\s+that|d[üu]rfen\s+wir|[üu]berpr[üu]fung\s+(?:meiner|ihrer))\b|'
+    r'\b(?:authori[sz](?:e|ing)\s+(?!to\s+work\b)[a-z0-9]|'
+    r'(?:check|verify|verifying|validate|validating|investigate|screen|screening)\s+(?:your|my|the\s+applicant\'?s?)\b|'
+    r'to\s+(?:check|verify|validate|confirm|investigate|screen)\s+(?:your|my|the\s+applicant\'?s?)\b|'
+    r'confirm\s+(?:that\s+)?(?:i|you|my|your)\b|please\s+confirm\b|kindly\s+confirm\b|'
+    r'by\s+(?:submitting|checking|selecting|applying)\b|'
+    r'declare\s+that|d[üu]rfen\s+wir|[üu]berpr[üu]fung\s+(?:meiner|ihrer)|'
+    r'ich\s+erkl[äa]re\s+mich|hiermit\s+(?:best[äa]tige|versichere|erkl[äa]re|willige))\b|'
+    r'(?:^|[\s:;,.("\'])(?:i|ich)\s+(?:hereby\s+)?(?:confirm|certify|attest|declare|affirm|agree|'
+    r'consent|acknowledge|verify|validate|understand|represent|warrant|state|swear|accept|grant|'
+    r'permit|allow|best[äa]tige|versichere|erkl[äa]re|stimme|willige|akzeptiere|erkenne)\b|'
     r'\bpersonal\s+data\b|\bpersonenbezogene\w*\s+daten\b|'
     r'\bfuture\s+(?:vacancies|roles|opportunities|positions)\b|\bzuk[üu]nftige\w*\s+(?:stellen|vakanzen|positionen)\b|'
     r'(?:speicherung|verarbeitung|aufbewahrung)\s+(?:meiner|ihrer)\s+daten)',
@@ -86,10 +95,38 @@ _CURRENT_SALARY_RE = re.compile(
 _NOTICE_Q_RE = re.compile(r'\b(?:k[üu]ndigungsfrist|notice\s+period)\b', re.I)
 _START_DATE_Q_RE = re.compile(r'\b(?:eintrittstermin|eintrittsdatum|fr[üu]hest\w*\s+eintritt|verf[üu]gbar\s+ab|starttermin|startdatum|available\s+from|earliest\s+start|start\s+date)\b', re.I)
 _WORK_AUTH_Q_RE = re.compile(r'\b(?:arbeitserlaubnis|aufenthaltstitel|work\s+authori[sz]ation|work\s+permit|authori[sz]ed\s+to\s+work|legally\s+authori[sz]ed|eligible\s+to\s+work|berechtigt.*zu\s+arbeiten)\b', re.I)
+_WORK_AUTH_QUALIFIER_RE = re.compile(
+    r'\b(?:permanent\w*|unrestricted|unlimited|indefinite|unbefristet\w*|dauerhaft\w*|'
+    r'citizen\w*|staatsb[üu]rger\w*|staatsangeh[öo]rigkeit|nationality|national|'
+    r'blue\s+card|blaue\s+karte|green\s+card|settlement\s+permit|niederlassungserlaubnis|'
+    r'dual\s+citizen\w*|passport|reisepass|residen(?:t|cy)|wohnsitz|'
+    r'security\s+clearance|sicherheits[üu]berpr[üu]fung|visa\s+type|aufenthaltsstatus)\b',
+    re.I,
+)
+_DECLARATION_STATEMENT_RE = re.compile(
+    r'(?:^\s*(?:i|ich)\b|\b(?:i|ich)\s+(?:hereby\s+)?(?:am|have|hold|confirm|certify|declare|attest|agree|consent|affirm|verify|validate|will|bin|habe|besitze)\b)',
+    re.I,
+)
+_WH_QUESTION_RE = re.compile(
+    r'\b(?:what|which|who|where|when|why|how\s+(?:long|often|many|much)|welch\w*|was\s+f[üu]r|wie\s+(?:lange|oft|viele)|bis\s+wann)\b',
+    re.I,
+)
 _NEED_PERMIT_RE = re.compile(r'\b(?:need|require|ben[öo]tig\w*|brauch\w*)\b[^?.!]{0,50}\b(?:work\s+permit|arbeitserlaubnis|aufenthaltstitel|visa|visum)\b', re.I)
 _SPONSORSHIP_Q_RE = re.compile(r'\b(?:sponsorship|visa\s+sponsor\w*|visum\w*.*unterst[üu]tz\w*|require\s+sponsor\w*)\b', re.I)
+_SPONSORSHIP_REQUIRE_RE = re.compile(
+    r'(?:\b(?:require|need|ben[öo]tig\w*|brauch\w*)\b[^?.!]{0,60}\b(?:sponsorship|visa\s+sponsor\w*|visum\w*-?unterst[üu]tz\w*)\b|'
+    r'\b(?:sponsorship|visa\s+sponsor\w*)\b[^?.!]{0,40}\b(?:required|needed|erforderlich|notwendig)\b)',
+    re.I,
+)
 _WITHOUT_SPONSORSHIP_RE = re.compile(r'\b(?:without\s+(?:visa\s+)?sponsorship|no\s+(?:visa\s+)?sponsorship|ohne\s+(?:visum\w*-?)?unterst[üu]tz\w*)\b', re.I)
-_NEGATION_RE = re.compile(r"\b(?:not|n't|cannot|can't|no\s+longer|never|nicht|kein\w*|ohne)\b", re.I)
+_WORK_WITHOUT_SPONSORSHIP_RE = re.compile(
+    r'\b(?:(?:can|may|able)\b[^?.!]{0,30}\bwork|work\s+without|arbeiten\s+ohne|k[öo]nnen\s+sie[^?.!]{0,30}\barbeiten)\b',
+    re.I,
+)
+_NEGATION_RE = re.compile(r"\b(?:not|n't|cannot|can't|no\s+longer|never|without|nicht|kein\w*|ohne)\b", re.I)
+_DRIVING_LICENCE_Q_RE = re.compile(r"\b(?:f[üu]hrerschein\w*|driv(?:ing|er'?s?)\s+licen[cs]e\w*|fahrerlaubnis)\b", re.I)
+_NATIONALITY_Q_RE = re.compile(r'\b(?:staatsangeh[öo]rigkeit|staatsb[üu]rger\w*|nationality|citizen\w*)\b', re.I)
+_BIRTH_DATE_Q_RE = re.compile(r'\b(?:geburtsdatum|date\s+of\s+birth|birth\s+date|birthday)\b', re.I)
 _RELOCATE_Q_RE = re.compile(r'\b(?:umzugsbereit\w*|umzug|relocat\w*)\b', re.I)
 _RELOCATE_WILLING_RE = re.compile(r'\b(?:willing\s+to\s+relocate|open\s+to\s+relocat\w*|able\s+to\s+relocate|umzugsbereit\w*|bereit\b[^?.!]{0,30}\bumzuziehen)\b', re.I)
 _RELOCATE_ASSISTANCE_RE = re.compile(
@@ -122,15 +159,24 @@ _NON_CURRENCY_LOWER_3 = frozenset({
 })
 _CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('EUR', re.compile(r'(?:\bEUR\b|\beuros?\b|€)', re.I)),
-    ('USD', re.compile(r'(?:\bUSD\b|\bUS\$|\bdollars?\b|\$)', re.I)),
+    ('AUD', re.compile(r'(?:\bAUD\b|\bA\$)', re.I)),
+    ('CAD', re.compile(r'(?:\bCAD\b|\bC\$)', re.I)),
+    ('NZD', re.compile(r'(?:\bNZD\b|\bNZ\$)', re.I)),
+    ('HKD', re.compile(r'(?:\bHKD\b|\bHK\$)', re.I)),
+    ('SGD', re.compile(r'(?:\bSGD\b|\bS\$)', re.I)),
+    ('BRL', re.compile(r'(?:\bBRL\b|\bR\$)', re.I)),
+    ('USD', re.compile(r'(?:\bUSD\b|\bUS\$|\bdollars?\b|(?<![ACSRHZK])\$)', re.I)),
     ('CHF', re.compile(r'(?:\bCHF\b|\bfranken\b|\bswiss\s+francs?\b)', re.I)),
     ('GBP', re.compile(r'(?:\bGBP\b|\bpounds?\b|£)', re.I)),
-    ('INR', re.compile(r'(?:\bINR\b|\brupees?\b|₹)', re.I)),
+    ('INR', re.compile(r'(?:\bINR\b|\brupees?\b|\bRs\.?(?!\w)|₹)', re.I)),
     ('JPY', re.compile(r'(?:\bJPY\b|\byen\b|¥)', re.I)),
     ('CNY', re.compile(r'(?:\bCNY\b|\bRMB\b|\byuan\b)', re.I)),
     ('KRW', re.compile(r'(?:\bKRW\b|\bwon\b|₩)', re.I)),
-    ('BRL', re.compile(r'(?:\bBRL\b|\bR\$)', re.I)),
-    ('PLN', re.compile(r'(?:\bPLN\b|\bz[łl]oty\b)', re.I)),
+    ('PLN', re.compile(r'(?:\bPLN\b|\bz[łl]ot(?:y|ych|e)\b|zł)', re.I)),
+    ('NGN', re.compile(r'(?:\bNGN\b|\bnaira\b|₦)', re.I)),
+    ('BDT', re.compile(r'(?:\bBDT\b|\btakas?\b|৳)', re.I)),
+    ('CZK', re.compile(r'(?:\bCZK\b|Kč)', re.I)),
+    ('HUF', re.compile(r'(?:\bHUF\b|\bforint\b|\bFt\b)', re.I)),
     ('TRY', re.compile(r'(?:\bTRY\b|₺)', re.I)),
     ('ILS', re.compile(r'(?:\bILS\b|₪)', re.I)),
     ('PHP', re.compile(r'(?:\bPHP\b|₱)', re.I)),
@@ -138,15 +184,17 @@ _CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('VND', re.compile(r'(?:\bVND\b|₫)', re.I)),
     ('UAH', re.compile(r'(?:\bUAH\b|₴)', re.I)),
     ('RUB', re.compile(r'(?:\bRUB\b|₽)', re.I)),
-    ('__OTHER__', re.compile(r'\b(?:shillings?|takas?|dinars?|dirhams?|riyals?|pesos?|kronor|kroner|rand|ringgit)\b', re.I)),
+    ('__OTHER__', re.compile(r'\b(?:shillings?|dinars?|dirhams?|riyals?|pesos?|kronor|kroner|rand|ringgit|cedis?|tenge|lari|manat|dram|ksh|ush|tsh|rm|rp|kr)\b', re.I)),
 )
+_KNOWN_CURRENCY_SYMBOLS = frozenset({'€', '$', '£', '₹', '¥', '₩', '₦', '৳', '₺', '₪', '₱', '฿', '₫', '₴', '₽'})
 _UPPER_3_RE = re.compile(r'\b([A-Z]{3})\b')
 _IN_3_RE = re.compile(r'\bin\s+([a-z]{3})\b', re.I)
 _NON_COUNTRY_2LETTER = frozenset({
-    'IN', 'ON', 'TO', 'OF', 'OR', 'AN', 'AS', 'IS', 'IF', 'BY', 'DO', 'GO', 'NO', 'SO',
-    'UP', 'WE', 'HE', 'ME', 'MY', 'BE', 'AM', 'IM', 'ZU', 'UM', 'AB', 'OB', 'JA', 'HR',
-    'CV', 'AI', 'PM', 'QA', 'UX', 'UI', 'PR', 'OK', 'TV', 'ID', 'IP', 'IT',
+    'ON', 'TO', 'OF', 'OR', 'AN', 'AS', 'IF', 'BY', 'GO', 'SO',
+    'UP', 'WE', 'HE', 'ME', 'MY', 'IM', 'ZU', 'UM', 'AB', 'OB', 'JA',
+    'HR', 'CV', 'AI', 'PM', 'QA', 'UX', 'UI', 'PR', 'OK', 'TV', 'IP',
 })
+_PAREN_2_RE = re.compile(r'[\(\[/]\s*([A-Z]{2})\s*[\)\]/]')
 _NON_PLACE_AFTER_IN = frozenset({
     'the', 'this', 'that', 'our', 'your', 'my', 'any', 'all', 'full', 'part', 'time',
     'person', 'office', 'advance', 'writing', 'order', 'case', 'future', 'total', 'detail',
@@ -167,9 +215,11 @@ _COUNTRY_NAME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _ISO_DATE_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})$')
 _DE_DATE_RE = re.compile(r'^(\d{2})\.(\d{2})\.(\d{4})$')
-_PERIOD_YEAR_RE = re.compile(r'(?:jahres|bruttojahres|\bjahr\b|\bannual\b|\byearly\b|\bper\s+year\b|\bp\.?\s*a\.?)', re.I)
-_PERIOD_MONTH_RE = re.compile(r'(?:monats|monatlich|\bmonat\b|\bmonthly\b|\bper\s+month\b)', re.I)
-_PERIOD_HOUR_RE = re.compile(r'(?:stundenlohn|stundensatz|\bstunden?\b|\bhourly\b|\bper\s+hour\b)', re.I)
+_PERIOD_YEAR_RE = re.compile(r'(?:jahres|bruttojahres|\bjahr\b|\bannual\b|\byearly\b|\bper\s+year\b|\bp\.?\s*a\.?|/\s*(?:year|yr|jahr)\b)', re.I)
+_PERIOD_MONTH_RE = re.compile(r'(?:monats|monatlich|\bmonat\b|\bmonthly\b|\bper\s+month\b|\bpro\s+monat\b|/\s*(?:month|mo|monat)\b)', re.I)
+_PERIOD_WEEK_RE = re.compile(r'(?:wochengehalt|wochenlohn|w[öo]chentlich|\bweekly\b|\bper\s+week\b|\bpro\s+woche\b|(?<!\d[hH])(?<!hrs)(?<!hour)(?<!hours)(?<!std)(?<!stunde)(?<!stunden)\s*/\s*(?:week|wk|woche)\b)', re.I)
+_PERIOD_DAY_RE = re.compile(r'(?:tagessatz|tagesgehalt|tageslohn|t[äa]glich|\bdaily\b|\bper\s+day\b|\bpro\s+tag\b|(?<!\d[hH])(?<!hrs)(?<!hour)(?<!hours)(?<!std)\s*/\s*(?:day|tag)\b)', re.I)
+_PERIOD_HOUR_RE = re.compile(r'(?:stundenlohn|stundensatz|\bstunden?\b|\bhourly\b|\bper\s+hour\b|\bpro\s+stunde\b|/\s*(?:hour|hr|stunde|std)\b)', re.I)
 
 FORM_ANSWERS_SCHEMA: dict[str, Any] = {
     'type': 'object',
@@ -448,15 +498,25 @@ def _normalize_country_code(raw: Any) -> str | None:
     return _COUNTRIES.get(text.casefold())
 
 
+def _split_identifier_text(text: str) -> str:
+    split = re.sub(r'([a-z0-9])([A-Z])', r'\1 \2', text or '')
+    split = re.sub(r'([A-Z]+)([A-Z][a-z])', r'\1 \2', split)
+    return re.sub(r'[_\-\[\].]+', ' ', split)
+
+
 def _extract_mentioned_countries(text: str) -> set[str]:
     found: set[str] = set()
     for code, pattern in _COUNTRY_NAME_PATTERNS:
         if pattern.search(text):
             found.add(code)
-    for match in _UPPER_2_RE.finditer(text):
+    for match in _PAREN_2_RE.finditer(text):
         code = match.group(1)
-        if code not in _NON_COUNTRY_2LETTER:
-            found.add('GB' if code == 'UK' else code)
+        found.add('GB' if code == 'UK' else code)
+    if any(ch.islower() for ch in text):
+        for match in _UPPER_2_RE.finditer(text):
+            code = match.group(1)
+            if code not in _NON_COUNTRY_2LETTER:
+                found.add('GB' if code == 'UK' else code)
     for match in _IN_PLACE_RE.finditer(text):
         token = match.group(1).strip('.')
         lowered = token.casefold()
@@ -472,6 +532,8 @@ def _extract_mentioned_countries(text: str) -> set[str]:
 
 def _extract_asked_currencies(text: str) -> set[str]:
     found = {code for code, pattern in _CURRENCY_PATTERNS if pattern.search(text)}
+    if any(unicodedata.category(ch) == 'Sc' and ch not in _KNOWN_CURRENCY_SYMBOLS for ch in text):
+        found.add('__OTHER__')
     for match in _UPPER_3_RE.finditer(text):
         code = match.group(1)
         if code not in _NON_CURRENCY_ACRONYMS:
@@ -486,6 +548,10 @@ def _extract_asked_currencies(text: str) -> set[str]:
 def _question_salary_period(text: str) -> str | None:
     if _PERIOD_HOUR_RE.search(text):
         return 'hour'
+    if _PERIOD_DAY_RE.search(text):
+        return 'day'
+    if _PERIOD_WEEK_RE.search(text):
+        return 'week'
     if _PERIOD_MONTH_RE.search(text):
         return 'month'
     if _PERIOD_YEAR_RE.search(text):
@@ -513,8 +579,11 @@ def _deterministic_fact_answer(
     tone: Literal['du', 'sie', 'en'],
 ) -> dict[str, Any] | None:
     """Resolve structured applicant logistics directly so missing facts can never be invented."""
-    haystack = ' '.join(filter(None, (question.label, question.placeholder, question.help_text)))
+    raw_haystack = ' '.join(filter(None, (question.label, question.placeholder, question.help_text)))
+    haystack = raw_haystack
+    id_haystack = _split_identifier_text(' '.join(filter(None, (question.id, raw_haystack))))
     prefs = applicant.get('application_preferences') if isinstance(applicant.get('application_preferences'), dict) else {}
+    contact = applicant.get('contact') if isinstance(applicant.get('contact'), dict) else {}
 
     def _result(value: str | None, missing_reason: str) -> dict[str, Any]:
         if value is None or not value.strip():
@@ -586,18 +655,18 @@ def _deterministic_fact_answer(
             return _result(matched, f'Confirm your {missing_label} choice directly.')
         return _result(('Ja' if flag else 'Nein') if tone in ('du', 'sie') else ('Yes' if flag else 'No'), '')
 
-    if _SALARY_Q_RE.search(haystack):
-        if _CURRENT_SALARY_RE.search(haystack):
+    if _SALARY_Q_RE.search(id_haystack):
+        if _CURRENT_SALARY_RE.search(id_haystack):
             return _result(None, 'Your profile stores expected salary, not current or previous compensation.')
         amount = prefs.get('salary_amount')
         currency = str(prefs.get('salary_currency') or '').strip().upper()
         saved_period = _normalize_saved_period(prefs.get('salary_period'))
         if amount in ('', None) or not currency or not saved_period:
             return _result(None, 'No complete salary expectation (amount, currency, and period) is saved in your profile.')
-        asked_currencies = _extract_asked_currencies(haystack)
+        asked_currencies = _extract_asked_currencies(id_haystack)
         if asked_currencies and asked_currencies != {currency}:
             return _result(None, f'Saved salary is in {currency}, while this field asks in {", ".join(sorted(asked_currencies))}.')
-        asked_period = _question_salary_period(haystack)
+        asked_period = _question_salary_period(id_haystack)
         if asked_period is not None and asked_period != saved_period:
             return _result(None, f'Saved salary is per {saved_period}, while this field asks per {asked_period}.')
         amount_str = str(amount).strip()
@@ -629,17 +698,21 @@ def _deterministic_fact_answer(
     matches_work_auth = bool(_WORK_AUTH_Q_RE.search(haystack))
     matches_sponsorship = bool(_SPONSORSHIP_Q_RE.search(haystack))
     if matches_work_auth or matches_sponsorship:
-        mentioned_countries = _extract_mentioned_countries(haystack)
+        if _DECLARATION_STATEMENT_RE.search(raw_haystack) or _WH_QUESTION_RE.search(haystack) or _WORK_AUTH_QUALIFIER_RE.search(haystack):
+            return _result(None, 'Confirm specific permit, citizenship, or authorization statements directly.')
+        mentioned_countries = _extract_mentioned_countries(raw_haystack)
         saved_country = _normalize_country_code(prefs.get('authorization_country'))
         if mentioned_countries and (saved_country is None or mentioned_countries != {saved_country}):
             return _result(None, 'Work authorization in your profile is not saved for the country requested here.')
-        if matches_work_auth and matches_sponsorship:
+        if _WITHOUT_SPONSORSHIP_RE.search(haystack):
             remainder = _WITHOUT_SPONSORSHIP_RE.sub(' ', haystack)
-            if _WITHOUT_SPONSORSHIP_RE.search(haystack) and not _NEGATION_RE.search(remainder):
+            if (matches_work_auth or _WORK_WITHOUT_SPONSORSHIP_RE.search(haystack)) and not _NEGATION_RE.search(remainder):
                 auth = prefs.get('authorized_to_work')
                 sponsor = prefs.get('sponsorship_required')
                 if isinstance(auth, bool) and isinstance(sponsor, bool):
                     return _boolean_result(auth and not sponsor, 'work authorization without sponsorship')
+            return _result(None, 'Confirm this combined work authorization and sponsorship question directly.')
+        if matches_work_auth and matches_sponsorship:
             return _result(None, 'Confirm this combined work authorization and sponsorship question directly.')
         if _NEGATION_RE.search(haystack):
             return _result(None, 'Confirm this negated work authorization or sponsorship question directly.')
@@ -650,13 +723,42 @@ def _deterministic_fact_answer(
             if not isinstance(auth, bool):
                 return _result(None, 'No work authorization status is saved in your profile.')
             return _boolean_result(auth, 'work authorization status')
+        if not _SPONSORSHIP_REQUIRE_RE.search(haystack):
+            return _result(None, 'Confirm this visa sponsorship question directly.')
         sponsor = prefs.get('sponsorship_required')
         if not isinstance(sponsor, bool):
             return _result(None, 'No visa sponsorship requirement is saved in your profile.')
         return _boolean_result(sponsor, 'visa sponsorship requirement')
 
+    if _DRIVING_LICENCE_Q_RE.search(id_haystack):
+        licence = str(contact.get('driving_licence') or '').strip()
+        if not licence:
+            return _result(None, 'No driving licence information is saved in your profile.')
+        if question.options or _NEGATION_RE.search(haystack) or _DECLARATION_STATEMENT_RE.search(raw_haystack):
+            return _result(None, 'Confirm your driving licence details directly.')
+        return _result(licence, 'No driving licence information is saved in your profile.')
+
+    if _NATIONALITY_Q_RE.search(id_haystack):
+        nationality = str(contact.get('nationality') or '').strip()
+        if not nationality or question.options or _DECLARATION_STATEMENT_RE.search(raw_haystack):
+            return _result(None, 'Confirm your nationality or citizenship directly.')
+        return _result(nationality, 'No nationality is saved in your profile.')
+
+    if _BIRTH_DATE_Q_RE.search(id_haystack):
+        birth_date = str(contact.get('birth_date') or '').strip()
+        if not birth_date:
+            return _result(None, 'No birth date is saved in your profile.')
+        formatted = _format_date_value(birth_date, field_type=question.field_type, tone=tone)
+        return _result(formatted, 'Saved birth date does not match the required date format.')
+
     if _RELOCATE_Q_RE.search(haystack):
-        if _RELOCATE_ASSISTANCE_RE.search(haystack) or _NEGATION_RE.search(haystack) or not _RELOCATE_WILLING_RE.search(haystack):
+        if (
+            _RELOCATE_ASSISTANCE_RE.search(haystack)
+            or _NEGATION_RE.search(haystack)
+            or _DECLARATION_STATEMENT_RE.search(raw_haystack)
+            or _WH_QUESTION_RE.search(haystack)
+            or not _RELOCATE_WILLING_RE.search(haystack)
+        ):
             return _result(None, 'Your profile stores willingness to relocate, not relocation assistance or specific relocation terms.')
         val = prefs.get('willing_to_relocate')
         if not isinstance(val, bool):
@@ -664,7 +766,12 @@ def _deterministic_fact_answer(
         return _boolean_result(val, 'relocation preference')
 
     if _ONSITE_Q_RE.search(haystack):
-        if _NEGATION_RE.search(haystack) or not _ONSITE_WILLING_RE.search(haystack):
+        if (
+            _NEGATION_RE.search(haystack)
+            or _DECLARATION_STATEMENT_RE.search(raw_haystack)
+            or _WH_QUESTION_RE.search(haystack)
+            or not _ONSITE_WILLING_RE.search(haystack)
+        ):
             return _result(None, 'Confirm this on-site question directly.')
         val = prefs.get('willing_to_work_onsite')
         if not isinstance(val, bool):

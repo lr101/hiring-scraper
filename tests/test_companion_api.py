@@ -54,6 +54,12 @@ class CompanionPackagingAndUrlMatchTests(unittest.TestCase):
         self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/jobs'), '')
         self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/apply'), '')
         self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/apply?code=123'), '')
+        self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/apply?code=123&source=organic'), '')
+        self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/apply?source=organic'), '')
+        self.assertEqual(
+            companion.normalize_match_url('https://nordlicht-werk.de/jobs/42/apply'),
+            'https://nordlicht-werk.de/jobs/42/apply',
+        )
         self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/jobs/dev?accessToken=secret'), '')
         self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/jobs/dev?X-Amz-Signature=deadbeef'), '')
         routed = companion.normalize_match_url('https://nordlicht-werk.de/portal/#/apply/42?utm_medium=cpc')

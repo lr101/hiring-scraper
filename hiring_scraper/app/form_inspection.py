@@ -17,9 +17,10 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from hiring_scraper import challenges
-from hiring_scraper.app import apply_urls, form_questions
-from hiring_scraper.app.database import SessionLocal
+from hiring_scraper.app import apply_urls, database, form_questions
 from hiring_scraper.app.models import ApplicationFormAnswers, ApplicationMotivation, Job, UserProfile, utcnow
+
+SessionLocal = database.SessionLocal
 from hiring_scraper.app.posting_fetch import MAX_HTML_BYTES, _STRIP_BEFORE_CAP_RE
 from hiring_scraper.html_tree import _Element, _TreeParser, _clean_text, _visible_text
 from hiring_scraper.http import Client
@@ -53,7 +54,7 @@ _UNAVAILABLE_OR_JS_SHELL_RE = re.compile(
 _EXCLUDED_FORM_RE = re.compile(
     r'\b(?:newsletter|subscribe|abonnieren|job\s*alert|suche|search|cookie|consent|login|log\s*in|sign\s*in|'
     r'anmelden|registrier\w*|sign\s*up|create\s+account|passwort\s+vergessen|forgot\s+password|'
-    r'feedback\s+form|website\s+feedback)\b',
+    r'feedback|support|helpdesk|ticket|bug\s*report|contact\s+us|kontaktformular|kommentar|comment)\b',
     re.I,
 )
 _STANDARD_FIELD_RE = re.compile(
@@ -222,9 +223,10 @@ def _is_standard_or_ignored_field(label: str, name: str, field_id: str, autocomp
     return False
 
 
-def _select_options(el: _Element) -> list[str]:
+def _select_options(el: _Element) -> tuple[list[str], bool]:
     options: list[str] = []
     seen: set[str] = set()
+    oversized = False
     for child in _walk(el):
         if child.tag != 'option':
             continue
@@ -235,14 +237,15 @@ def _select_options(el: _Element) -> list[str]:
         if not val and re.match(r'^(?:bitte\s+w[äa]hlen|ausw[äa]hlen|select|please\s+select|choose|--|-+$)', text, re.I):
             continue
         if text.casefold() not in seen:
+            if len(options) >= form_questions.MAX_OPTIONS:
+                oversized = True
+                break
             seen.add(text.casefold())
             options.append(text)
-            if len(options) >= form_questions.MAX_OPTIONS:
-                break
-    return options
+    return options, oversized
 
 
-def _decode_html_with_truncation(body: bytes) -> tuple[str, bool]:
+def _decode_raw_html(body: bytes) -> tuple[str, bool]:
     truncated = len(body) > MAX_HTML_BYTES * 2
     raw = body[:MAX_HTML_BYTES * 2]
     text = ''
@@ -254,6 +257,11 @@ def _decode_html_with_truncation(body: bytes) -> tuple[str, bool]:
             continue
     if not text:
         text = raw.decode('utf-8', errors='replace')
+    return text, truncated
+
+
+def _decode_html_with_truncation(body: bytes) -> tuple[str, bool]:
+    text, truncated = _decode_raw_html(body)
     cleaned = _STRIP_BEFORE_CAP_RE.sub('', text)
     if len(cleaned) > MAX_HTML_BYTES:
         truncated = True
@@ -341,7 +349,7 @@ def _is_application_form(form_el: _Element, labels_by_id: dict[str, str]) -> tup
         if _CV_FILE_RE.search(full_norm) or _COVER_LETTER_FILE_RE.search(full_norm):
             has_explicit_cv_or_letter_file = True
 
-    if _EXCLUDED_FORM_RE.search(f'{form_attr} {form_text[:500]}') and not has_explicit_cv_or_letter_file:
+    if _EXCLUDED_FORM_RE.search(f'{_normalize_file_token_text(form_attr)} {form_text[:500]}') and not has_explicit_cv_or_letter_file:
         return False, control_truncated, controls
     has_app_cue = bool(_APPLICATION_FORM_CUE_RE.search(f'{form_attr} {form_text}'))
     if has_explicit_cv_or_letter_file:
@@ -370,13 +378,18 @@ def extract_custom_form_questions_with_status(
     max_questions: int = MAX_INSPECTED_QUESTIONS,
 ) -> InspectionOutcome:
     """Extract custom non-contact application questions and an explicit inspection outcome."""
-    html_text, html_truncated = _decode_html_with_truncation(html_bytes)
+    raw_text, raw_truncated = _decode_raw_html(html_bytes)
+    cleaned_text = _STRIP_BEFORE_CAP_RE.sub('', raw_text)
+    html_truncated = raw_truncated or len(cleaned_text) > MAX_HTML_BYTES
+    html_text = cleaned_text[:MAX_HTML_BYTES]
     if not html_text:
         return InspectionOutcome('fetch_failed')
     if challenges.is_bot_challenge(html_text):
         return InspectionOutcome('bot_challenge')
     if _LOGIN_WALL_RE.search(html_text[:4000]):
         return InspectionOutcome('login_wall')
+    if _UNAVAILABLE_OR_JS_SHELL_RE.search(html_text[:20000]):
+        return InspectionOutcome('fetch_failed')
     parser = _TreeParser()
     try:
         parser.feed(html_text)
@@ -406,8 +419,6 @@ def extract_custom_form_questions_with_status(
     if truncated:
         return InspectionOutcome('partial_scan')
     if not app_forms:
-        if _UNAVAILABLE_OR_JS_SHELL_RE.search(html_text[:8000]):
-            return InspectionOutcome('fetch_failed')
         return InspectionOutcome('no_static_form')
 
     has_cover_letter_upload = False
@@ -476,9 +487,11 @@ def extract_custom_form_questions_with_status(
                 field_type = 'text'
             if _is_standard_or_ignored_field(label, name, field_id, autocomplete, field_type):
                 continue
-            options = _select_options(ctrl) if ctrl.tag == 'select' else []
-            if ctrl.tag == 'select' and len(options) < 2:
-                continue
+            options: list[str] = []
+            if ctrl.tag == 'select':
+                options, oversized = _select_options(ctrl)
+                if oversized or len(options) < 2:
+                    continue
             max_len = _parse_maxlength(ctrl.attrs.get('maxlength'))
             candidate = form_questions.FormQuestion(
                 id=(field_id or name or f'field_{len(questions) + 1}')[:80],
@@ -512,7 +525,7 @@ def extract_custom_form_questions_with_status(
         for name, group in radio_groups.items():
             if len(questions) >= max_questions:
                 break
-            if len(group['options']) < 2:
+            if len(group['options']) < 2 or len(group['options']) > form_questions.MAX_OPTIONS:
                 continue
             label = _clean_text(group['label'])
             if not label or _is_standard_or_ignored_field(label, name, '', '', 'radio'):
@@ -523,7 +536,7 @@ def extract_custom_form_questions_with_status(
                 label=label[:form_questions.MAX_LABEL_CHARS],
                 field_type='radio',
                 help_text=help_text,
-                options=tuple(group['options'][:form_questions.MAX_OPTIONS]),
+                options=tuple(group['options']),
                 required=bool(group['required']),
             )
             if form_questions.is_restricted_question(candidate):
@@ -536,6 +549,7 @@ def extract_custom_form_questions_with_status(
                 'id': candidate.id,
                 'label': candidate.label,
                 'field_type': 'radio',
+                **({'help_text': candidate.help_text} if candidate.help_text else {}),
                 'options': list(candidate.options),
                 **({'required': True} if candidate.required else {}),
             })
@@ -545,6 +559,8 @@ def extract_custom_form_questions_with_status(
     if truncated:
         return InspectionOutcome('partial_scan')
     if not questions:
+        if _UNAVAILABLE_OR_JS_SHELL_RE.search(raw_text[:20000]):
+            return InspectionOutcome('fetch_failed')
         return InspectionOutcome('no_custom_fields')
     tone = form_questions.detect_form_tone(
         [*tone_samples, *(q['label'] for q in questions)],
@@ -739,13 +755,28 @@ def load_saved_form_answers(
         )
         if row.input_digest != expected_digest:
             return None
+    question_meta = {
+        q['id']: q for q in (row.questions or []) if isinstance(q, dict) and isinstance(q.get('id'), str)
+    }
+    enriched_answers: list[dict[str, Any]] = []
+    for entry in (row.answers or []):
+        if not isinstance(entry, dict):
+            continue
+        item = dict(entry)
+        qmeta = question_meta.get(item.get('id'))
+        if qmeta:
+            item.setdefault('help_text', qmeta.get('help_text', ''))
+            item.setdefault('placeholder', qmeta.get('placeholder', ''))
+            if qmeta.get('field_type'):
+                item.setdefault('field_type', qmeta['field_type'])
+        enriched_answers.append(item)
     return {
         'source_url': row.source_url,
         'tone': row.tone,
         'has_cover_letter_upload': bool(row.has_cover_letter_upload),
         'input_digest': row.input_digest,
         'questions': list(row.questions or []),
-        'answers': list(row.answers or []),
+        'answers': enriched_answers,
         'updated_at': row.updated_at.isoformat() if row.updated_at else None,
     }
 
@@ -756,6 +787,10 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
 
 
+def _resolve_session_factory(session_factory: Callable[[], Session] | None) -> Callable[[], Session]:
+    return session_factory or SessionLocal
+
+
 def enqueue_form_inspection(
     profile_id: int,
     job_id: int,
@@ -764,7 +799,7 @@ def enqueue_form_inspection(
     language: str = 'de',
     model: str | None = None,
     provider: str | None = None,
-    session_factory: Callable[[], Session] = SessionLocal,
+    session_factory: Callable[[], Session] | None = None,
 ) -> bool:
     """Queue a non-blocking form inspection without altering host/path routing or erasing valid answers."""
     if not apply_urls.is_public_employer_url(source_url, allow_dns_lookup=False):
@@ -772,7 +807,8 @@ def enqueue_form_inspection(
     stored_url = apply_urls.sanitize_url_for_storage(str(source_url))
     now = utcnow()
     options = {k: v for k, v in {'model': model, 'provider': provider}.items() if v}
-    with session_factory() as session:
+    factory = _resolve_session_factory(session_factory)
+    with factory() as session:
         bind = session.get_bind() if hasattr(session, 'get_bind') else None
         dialect = bind.dialect.name if bind is not None else ''
         if dialect == 'postgresql':
@@ -844,10 +880,11 @@ def enqueue_form_inspection(
     return True
 
 
-def claim_form_inspection(*, session_factory: Callable[[], Session] = SessionLocal) -> dict[str, Any] | None:
+def claim_form_inspection(*, session_factory: Callable[[], Session] | None = None) -> dict[str, Any] | None:
     """Claim one queued or lease-expired form inspection row with SKIP LOCKED."""
     now = utcnow()
-    with session_factory() as session:
+    factory = _resolve_session_factory(session_factory)
+    with factory() as session:
         stmt = (
             select(ApplicationFormAnswers)
             .where(
@@ -1116,6 +1153,16 @@ def _record_non_destructive_outcome(
     session.flush()
 
 
+def _publish_lock_statements(profile_id: int, job_id: int) -> tuple[Any, Any, Any]:
+    return (
+        select(UserProfile).where(UserProfile.id == profile_id).with_for_update(read=True),
+        select(Job).where(Job.id == job_id).with_for_update(read=True),
+        select(ApplicationFormAnswers)
+        .where(ApplicationFormAnswers.profile_id == profile_id, ApplicationFormAnswers.job_id == job_id)
+        .with_for_update(),
+    )
+
+
 def _run_inspection_and_publish(
     profile_id: int,
     job_id: int,
@@ -1124,16 +1171,17 @@ def _run_inspection_and_publish(
     language: str,
     generate: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     client_factory: Callable[[], Any] | None = None,
-    session_factory: Callable[[], Session] = SessionLocal,
+    session_factory: Callable[[], Session] | None = None,
     started_at: datetime | None = None,
     expected_generation: int | None = None,
     expected_lease_token: str | None = None,
     attempts: int = 1,
 ) -> dict[str, Any]:
+    factory = _resolve_session_factory(session_factory)
     run_started = started_at or utcnow()
     if not is_inspectable_url(source_url):
         if expected_generation is not None and expected_lease_token is not None:
-            with session_factory() as session:
+            with factory() as session:
                 _record_non_destructive_outcome(
                     session,
                     profile_id=profile_id,
@@ -1153,7 +1201,7 @@ def _run_inspection_and_publish(
     )
     if inspection.outcome != 'ok' or inspection.form is None or not inspection.form.questions:
         saved_outcome = inspection.outcome
-        with session_factory() as session:
+        with factory() as session:
             if inspection.outcome == 'no_custom_fields':
                 saved_empty = save_form_answers(
                     session,
@@ -1193,7 +1241,7 @@ def _run_inspection_and_publish(
     inspected = inspection.form
     from hiring_scraper.app import apply_sessions
 
-    with session_factory() as session:
+    with factory() as session:
         profile = session.get(UserProfile, profile_id)
         job = session.get(Job, job_id)
         if profile is None or job is None:
@@ -1226,12 +1274,13 @@ def _run_inspection_and_publish(
         generate=generate,
     )
     answers = result.get('answers') or []
-    with session_factory() as session:
+    with factory() as session:
         bind = session.get_bind() if hasattr(session, 'get_bind') else None
         if bind is not None and bind.dialect.name == 'postgresql' and isinstance(session, Session):
-            session.get(ApplicationFormAnswers, (profile_id, job_id), with_for_update=True, populate_existing=True)
-            profile = session.get(UserProfile, profile_id, with_for_update={'read': True, 'key_share': True}, populate_existing=True)
-            job = session.get(Job, job_id, with_for_update={'read': True, 'key_share': True}, populate_existing=True)
+            profile_lock, job_lock, row_lock = _publish_lock_statements(profile_id, job_id)
+            profile = session.scalars(profile_lock.execution_options(populate_existing=True)).first()
+            job = session.scalars(job_lock.execution_options(populate_existing=True)).first()
+            session.scalars(row_lock.execution_options(populate_existing=True)).first()
         else:
             profile = session.get(UserProfile, profile_id)
             job = session.get(Job, job_id)
@@ -1299,7 +1348,7 @@ def pregenerate_for_prepared_job(
     input_digest: str | None = None,
     generate: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     client_factory: Callable[[], Any] | None = None,
-    session_factory: Callable[[], Session] = SessionLocal,
+    session_factory: Callable[[], Session] | None = None,
 ) -> dict[str, Any]:
     """Inspect a public employer form on demand and store pre-generated answers with atomic fencing."""
     return _run_inspection_and_publish(
@@ -1315,12 +1364,13 @@ def pregenerate_for_prepared_job(
 
 def process_form_inspection_once(
     *,
-    session_factory: Callable[[], Session] = SessionLocal,
+    session_factory: Callable[[], Session] | None = None,
     client_factory: Callable[[], Any] | None = None,
     generate: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
 ) -> bool:
     """Process one queued background form inspection completely outside preparation lanes."""
-    claimed = claim_form_inspection(session_factory=session_factory)
+    factory = _resolve_session_factory(session_factory)
+    claimed = claim_form_inspection(session_factory=factory)
     if claimed is None:
         return False
     opts = claimed.get('request_options') or {}
@@ -1345,14 +1395,14 @@ def process_form_inspection_once(
             language=claimed['language'],
             generate=effective_generate,
             client_factory=client_factory,
-            session_factory=session_factory,
+            session_factory=factory,
             expected_generation=claimed['generation'],
             expected_lease_token=claimed['lease_token'],
             attempts=claimed['attempts'],
         )
     except Exception as exc:
         LOG.warning('Background form inspection failed for job %s (%s)', claimed['job_id'], type(exc).__name__)
-        with session_factory() as session:
+        with factory() as session:
             retry_at = (
                 utcnow() + FORM_INSPECTION_RETRY_DELAY
                 if claimed['attempts'] < MAX_FORM_INSPECTION_ATTEMPTS

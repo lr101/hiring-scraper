@@ -44,11 +44,26 @@ _SENSITIVE_KEY_SUBSTRINGS = (
     'token', 'secret', 'password', 'passwd', 'signature', 'apikey', 'authkey', 'sessionid', 'email',
 )
 _GENERIC_URL_SEGMENTS = frozenset({
-    '', 'apply', 'bewerben', 'bewerbung', 'application', 'form',
-    'jobs', 'job', 'careers', 'career', 'stellenangebote', 'stellen',
-    'vacancies', 'openings', 'positions', 'index.html', 'index.php',
+    '', 'apply', 'apply-now', 'bewerben', 'bewerbung', 'jetzt-bewerben', 'online-bewerbung',
+    'application', 'form', 'jobs', 'job', 'careers', 'career', 'karriere', 'karriereportal',
+    'career-portal', 'stellenangebote', 'stellen', 'vacancies', 'openings', 'positions',
+    'portal', 'index.html', 'index.php',
 })
+_TRAILING_APPLY_SEGMENTS = frozenset({
+    'apply', 'apply-now', 'bewerben', 'bewerbung', 'jetzt-bewerben', 'online-bewerbung',
+    'application', 'form', 'index.html', 'index.php',
+})
+_LOCALE_PATH_SEGMENT_RE = re.compile(r'^[a-z]{2}(?:-[a-z]{2})?$', re.I)
 _LOCALE_QUERY_KEYS = frozenset({'lang', 'locale', 'language', 'hl'})
+VACANCY_IDENTITY_QUERY_KEYS = frozenset({
+    'id', 'ref', 'refid', 'reference', 'referenz', 'referenznummer', 'referenzcode',
+    'job', 'jobid', 'jobcode', 'jobref', 'jobnum', 'jobnumber', 'jobreq', 'jobreqid',
+    'ghjid', 'ghjob', 'jid', 'vid', 'pid', 'oid', 'rid',
+    'req', 'reqid', 'requisition', 'requisitionid', 'requisitionnumber',
+    'vacancy', 'vacancyid', 'vacancycode', 'position', 'positionid', 'positioncode',
+    'posting', 'postingid', 'opening', 'openingid', 'offer', 'offerid',
+    'stelle', 'stellenid', 'stellennummer', 'anzeige', 'anzeigenid', 'adid',
+})
 
 
 def _is_tracking_query_key(key: str) -> bool:
@@ -442,20 +457,38 @@ def resolve_apply_urls_batch(
     return resolved
 
 
+def _path_has_vacancy_identity(path: str) -> bool:
+    segments = [seg.casefold() for seg in (path or '').split('/') if seg]
+    while segments and segments[-1] in _TRAILING_APPLY_SEGMENTS:
+        segments.pop()
+    while segments and _LOCALE_PATH_SEGMENT_RE.fullmatch(segments[0]):
+        segments.pop(0)
+    return any(seg not in _GENERIC_URL_SEGMENTS for seg in segments)
+
+
+def _query_has_vacancy_identity(query: str) -> bool:
+    for key, value in parse_qsl(query or '', keep_blank_values=True):
+        if not value.strip():
+            continue
+        norm_key = re.sub(r'[^a-z0-9]', '', key.casefold())
+        if norm_key in VACANCY_IDENTITY_QUERY_KEYS:
+            return True
+    return False
+
+
 def is_generic_without_identity(url: str) -> bool:
     """Return True when a sanitized URL points to a generic landing/apply path with no vacancy identity."""
     parts = urlsplit(url.strip())
-    last_segment = parts.path.rstrip('/').rsplit('/', 1)[-1].casefold()
-    if last_segment not in _GENERIC_URL_SEGMENTS:
+    if _path_has_vacancy_identity(parts.path):
+        return False
+    if _query_has_vacancy_identity(parts.query):
         return False
     if parts.fragment.startswith(('/', '!')):
-        return False
-    non_locale = [
-        (k, v)
-        for k, v in parse_qsl(parts.query, keep_blank_values=True)
-        if k.casefold() not in _LOCALE_QUERY_KEYS and v.strip()
-    ]
-    return not non_locale
+        frag_body = parts.fragment.lstrip('!')
+        frag_path, _, frag_query = frag_body.partition('?')
+        if _path_has_vacancy_identity(frag_path) or _query_has_vacancy_identity(frag_query):
+            return False
+    return True
 
 
 def save_user_apply_url(

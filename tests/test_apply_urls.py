@@ -301,25 +301,94 @@ class ApplyUrlResolutionUnitTests(unittest.TestCase):
             for bad_generic in (
                 'https://nordlicht-werk.de/apply?code=123',
                 'https://nordlicht-werk.de/apply?code=123&lang=en',
+                'https://nordlicht-werk.de/apply?code=123&source=organic',
                 'https://nordlicht-werk.de/apply',
                 'https://nordlicht-werk.de/apply?lang=de',
+                'https://nordlicht-werk.de/jobs/apply',
             ):
                 with self.subTest(bad_generic=bad_generic), self.assertRaises(ValueError):
                     apply_urls.save_user_apply_url(session, 1, ba_job, bad_generic)
 
-        sheet_session = MagicMock()
-        sheet_row = SimpleNamespace(id=77, url_key='https://nordlicht-werk.de/jobs/42?lang=de', title='Other', event_date=None, matched_job_id=None)
-        sheet_session.scalar.return_value = None
-        sheet_session.scalars.return_value.all.return_value = [sheet_row]
-        clean_job = self._fake_job(job_id=50, url='https://nordlicht-werk.de/jobs/42', raw_metadata={})
-        clean_job.title = 'Unrelated Title'
-        self.assertTrue(auto_apply._sheet_role_blocks(sheet_session, clean_job, {50}, ('other',)))
-        self.assertIs(
-            auto_apply._find_matching_sheet_application(
-                sheet_session, clean_job, {50}, ('other',), statuses=('applied',),
-            ),
-            sheet_row,
-        )
+            ok_session = MagicMock()
+            ok_session.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name='sqlite'))
+            ok_session.get.return_value = None
+            saved_slug_apply = apply_urls.save_user_apply_url(
+                ok_session, 1, ba_job, 'https://nordlicht-werk.de/jobs/42/apply',
+            )
+            self.assertEqual(saved_slug_apply, 'https://nordlicht-werk.de/jobs/42/apply')
+            self.assertEqual(
+                auto_apply._dedicated_vacancy_url('https://nordlicht-werk.de/jobs/42/apply'),
+                'nordlicht-werk.de/jobs/42/apply',
+            )
+            self.assertIsNone(auto_apply._dedicated_vacancy_url('https://nordlicht-werk.de/apply?source=organic'))
+
+        from sqlalchemy import create_engine, text
+
+        sqlite_engine = create_engine('sqlite:///:memory:')
+        self.addCleanup(sqlite_engine.dispose)
+        with sqlite_engine.begin() as conn:
+            conn.execute(text("""
+                CREATE TABLE external_applications (
+                    id INTEGER PRIMARY KEY,
+                    row_key TEXT UNIQUE NOT NULL,
+                    title TEXT NOT NULL,
+                    title_key TEXT,
+                    company TEXT NOT NULL,
+                    company_keys TEXT NOT NULL DEFAULT '{}',
+                    location TEXT,
+                    status TEXT NOT NULL,
+                    raw_status TEXT,
+                    event_date DATE,
+                    link TEXT,
+                    url_key TEXT,
+                    matched_job_id INTEGER,
+                    first_seen_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            """))
+            rows_payload = [
+                {
+                    'id': idx,
+                    'row_key': f'r-{idx}',
+                    'title': f'Role {idx}',
+                    'title_key': f'role {idx}',
+                    'company': 'Other GmbH',
+                    'status': 'applied',
+                    'url_key': f'https://ats.nordlicht-werk.de/apply?jobId={idx}',
+                    'ts': '2027-01-01T00:00:00Z',
+                }
+                for idx in range(1, 505)
+            ]
+            rows_payload[200]['url_key'] = 'https://ats.nordlicht-werk.de/apply?jobId=target201&lang=de'
+            rows_payload[502]['url_key'] = 'https://ats.nordlicht-werk.de/apply?jobId=target503&lang=de'
+            conn.execute(
+                text("""
+                    INSERT INTO external_applications
+                    (id, row_key, title, title_key, company, company_keys, status, url_key, first_seen_at, updated_at)
+                    VALUES (:id, :row_key, :title, :title_key, :company, '{}', :status, :url_key, :ts, :ts)
+                """),
+                rows_payload,
+            )
+        with Session(sqlite_engine) as sql_session:
+            for target_id in ('target201', 'target503'):
+                target_job = self._fake_job(
+                    job_id=900,
+                    url=f'https://ats.nordlicht-werk.de/apply?jobId={target_id}',
+                    raw_metadata={},
+                )
+                target_job.title = 'Unrelated Title'
+                self.assertTrue(auto_apply._sheet_role_blocks(sql_session, target_job, {900}, ()))
+                found = auto_apply._find_matching_sheet_application(
+                    sql_session, target_job, {900}, (), statuses=('applied',),
+                )
+                self.assertIsNotNone(found)
+            miss_job = self._fake_job(
+                job_id=901,
+                url='https://ats.nordlicht-werk.de/apply?jobId=nonexistent',
+                raw_metadata={},
+            )
+            miss_job.title = 'Unrelated Title'
+            self.assertFalse(auto_apply._sheet_role_blocks(sql_session, miss_job, {901}, ()))
 
         chunk_session = MagicMock()
         active_late = self._fake_job(job_id=601, url='https://nordlicht-werk.de/jobs/late-sibling', provider='external_html')

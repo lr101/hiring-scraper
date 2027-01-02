@@ -27,13 +27,7 @@ router = APIRouter(tags=['Browser companion'])
 
 MAX_RECENT_JOBS = 40
 _ACTIVE_STAGES = ('open', 'in_gots_hand', 'new', 'waiting_for_reply', 'interview')
-_GENERIC_APPLY_SEGMENTS = frozenset({'apply', 'bewerben', 'bewerbung', 'application', 'form'})
-_IDENTITY_QUERY_KEYS = frozenset({
-    'id', 'ref', 'jobid', 'job_id', 'job-id', 'gh_jid', 'gh_job', 'jid',
-    'requisitionid', 'requisition_id', 'reqid', 'req_id', 'vacancyid',
-    'vacancy_id', 'positionid', 'position_id', 'reference', 'referenznummer',
-    'stelle', 'stellenid', 'posting', 'postingid', 'opening', 'openingid',
-})
+_IDENTITY_QUERY_KEYS = apply_urls.VACANCY_IDENTITY_QUERY_KEYS
 
 
 class CompanionContextRequest(BaseModel):
@@ -51,6 +45,8 @@ def normalize_match_url(url: str | None) -> str:
     sanitized, stripped_sensitive = apply_urls.sanitize_url_with_info(url)
     if stripped_sensitive:
         return ''
+    if apply_urls.is_generic_without_identity(sanitized):
+        return ''
     canon = canonical_vacancy_url(sanitized)
     if not canon:
         return ''
@@ -58,19 +54,17 @@ def normalize_match_url(url: str | None) -> str:
     allowlisted_query = [
         (k, v)
         for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-        if k.casefold() in _IDENTITY_QUERY_KEYS and v.strip()
+        if ''.join(ch for ch in k.casefold() if ch.isalnum()) in _IDENTITY_QUERY_KEYS and v.strip()
     ]
     all_query = parse_qsl(parsed.query, keep_blank_values=True)
     if len(allowlisted_query) < len(all_query):
         unknown_non_locale = [
             (k, v) for k, v in all_query
-            if k.casefold() not in _IDENTITY_QUERY_KEYS and k.casefold() not in {'lang', 'locale', 'language'}
+            if ''.join(ch for ch in k.casefold() if ch.isalnum()) not in _IDENTITY_QUERY_KEYS
+            and k.casefold() not in {'lang', 'locale', 'language', 'hl'}
         ]
         if unknown_non_locale:
             return ''
-    last_segment = parsed.path.rstrip('/').rsplit('/', 1)[-1].casefold()
-    if last_segment in _GENERIC_APPLY_SEGMENTS and not allowlisted_query and not parsed.fragment:
-        return ''
     clean = urlunsplit((
         parsed.scheme,
         parsed.netloc,

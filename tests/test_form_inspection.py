@@ -123,6 +123,22 @@ class FormInspectionUnitTests(unittest.TestCase):
             form_inspection.extract_custom_form_questions_with_status(unavailable, 'https://nordlicht-werk.de/jobs/1').outcome,
             'fetch_failed',
         )
+        unavailable_with_cv = b"""<html><body>
+          <h1>Service temporarily unavailable</h1>
+          <form action="/apply"><input type="file" name="cv" accept=".pdf" /></form>
+        </body></html>"""
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(unavailable_with_cv, 'https://nordlicht-werk.de/jobs/1').outcome,
+            'fetch_failed',
+        )
+        js_required_with_cv = b"""<html><body>
+          <noscript>Please enable JavaScript</noscript>
+          <form action="/apply"><input type="file" name="cv" accept=".pdf" /></form>
+        </body></html>"""
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(js_required_with_cv, 'https://nordlicht-werk.de/jobs/1').outcome,
+            'fetch_failed',
+        )
 
         standard_only_app = b"""<html><body>
           <form action="/apply">
@@ -326,6 +342,26 @@ class FormInspectionUnitTests(unittest.TestCase):
         self.assertIn('application_form_answers.generation =', pg_gen_update)
         self.assertIn('application_form_answers.lease_token =', pg_gen_update)
         self.assertIn('application_form_answers.available_at >', pg_gen_update)
+
+        lock_stmts = [
+            str(stmt.compile(dialect=postgresql.dialect()))
+            for stmt in form_inspection._publish_lock_statements(1, 42)
+        ]
+        self.assertIn('FOR SHARE', lock_stmts[0])
+        self.assertNotIn('KEY SHARE', lock_stmts[0])
+        self.assertIn('FOR SHARE', lock_stmts[1])
+        self.assertNotIn('KEY SHARE', lock_stmts[1])
+        self.assertIn('FOR UPDATE', lock_stmts[2])
+
+        patched_factory = MagicMock()
+        patched_session = MagicMock()
+        patched_session.__enter__.return_value = patched_session
+        patched_session.__exit__.return_value = False
+        patched_session.scalars.return_value.first.return_value = None
+        patched_factory.return_value = patched_session
+        with patch.object(form_inspection, 'SessionLocal', patched_factory):
+            self.assertFalse(form_inspection.process_form_inspection_once())
+        patched_factory.assert_called_once()
 
         expired_row = ApplicationFormAnswers(
             profile_id=1,

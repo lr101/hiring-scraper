@@ -1270,6 +1270,11 @@ def _escape_like(value: str) -> str:
     return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
 
 
+_SHEET_PREFIX_CHUNK = 10
+_SHEET_SCAN_PAGE_SIZE = 500
+_SHEET_SCAN_MAX_PAGES = 20
+
+
 def _find_matching_sheet_application(
     session: Session,
     job: Job,
@@ -1297,18 +1302,48 @@ def _find_matching_sheet_application(
     prefixes = sorted({d.split('?', 1)[0].split('#', 1)[0] for d in dedicated if d})
     if not prefixes:
         return None
-    like_clauses = [
-        ExternalApplication.url_key.ilike(f'%{_escape_like(prefix)}%', escape='\\')
-        for prefix in prefixes[:10]
-    ]
-    candidates = session.scalars(
-        select(ExternalApplication)
-        .where(*base_filters, ExternalApplication.url_key.is_not(None), or_(*like_clauses))
-        .limit(200),
-    ).all()
-    for row in candidates:
-        if row.url_key and _dedicated_vacancy_url(row.url_key) in dedicated:
-            return row
+    for offset in range(0, len(prefixes), _SHEET_PREFIX_CHUNK):
+        chunk = prefixes[offset:offset + _SHEET_PREFIX_CHUNK]
+        like_clauses = [
+            ExternalApplication.url_key.ilike(f'%{_escape_like(prefix)}%', escape='\\')
+            for prefix in chunk
+        ]
+        last_id = 0
+        for page in range(_SHEET_SCAN_MAX_PAGES):
+            filters = [
+                *base_filters,
+                ExternalApplication.url_key.is_not(None),
+                or_(*like_clauses),
+            ]
+            if last_id > 0:
+                filters.append(ExternalApplication.id > last_id)
+            candidates = session.scalars(
+                select(ExternalApplication)
+                .where(*filters)
+                .order_by(ExternalApplication.id.asc())
+                .limit(_SHEET_SCAN_PAGE_SIZE),
+            ).all()
+            for row in candidates:
+                if row.url_key and _dedicated_vacancy_url(row.url_key) in dedicated:
+                    return row
+            if len(candidates) < _SHEET_SCAN_PAGE_SIZE:
+                break
+            next_id = getattr(candidates[-1], 'id', None)
+            if not isinstance(next_id, int) or next_id <= last_id:
+                return ExternalApplication(
+                    row_key='__sheet_scan_ambiguous__',
+                    title='Unverified historical spreadsheet application (scan limit reached)',
+                    company='',
+                    status='applied',
+                )
+            last_id = next_id
+            if page + 1 == _SHEET_SCAN_MAX_PAGES:
+                return ExternalApplication(
+                    row_key='__sheet_scan_ambiguous__',
+                    title='Unverified historical spreadsheet application (scan limit reached)',
+                    company='',
+                    status='applied',
+                )
     return None
 
 
@@ -1333,6 +1368,8 @@ def _dedicated_vacancy_url(url: str | None) -> str | None:
     if not isinstance(url, str) or not url.strip():
         return None
     cleaned = apply_urls.sanitize_url_for_storage(url) if apply_urls.is_safe_http_url(url) else url
+    if apply_urls.is_generic_without_identity(cleaned):
+        return None
     canon = canonical_vacancy_url(cleaned)
     if not canon:
         return None
@@ -1346,9 +1383,6 @@ def _dedicated_vacancy_url(url: str | None) -> str | None:
         if k.casefold() not in _LOCALE_QUERY_KEYS
     ]
     query_str = urlencode(sorted(filtered_query))
-    last = parsed.path.rstrip('/').rsplit('/', 1)[-1].casefold()
-    if last in _GENERIC_APPLY_SEGMENTS and not query_str and not parsed.fragment:
-        return None
     host = (parsed.hostname or '').removeprefix('www.')
     netloc = f'{host}:{parsed.port}' if parsed.port is not None else host
     query = f'?{query_str}' if query_str else ''
