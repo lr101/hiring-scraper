@@ -11,6 +11,8 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, validates
 from pgvector.sqlalchemy import Vector
 
+from hiring_scraper.job_directions import matching_directions
+
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -398,6 +400,8 @@ class UserProfile(Base):
         }
         if localized_roles:
             preferences['localized_content'] = localized_roles
+        if directions := matching_directions((self.preferences or {}).get('job_directions')):
+            preferences['job_directions'] = directions
         from hiring_scraper.app.tex_cv import cv_language_fallback, cv_career_fallback, cv_matching_sources
         cv_facts = cv_career_fallback(self.cv)
         if cv_facts:
@@ -924,6 +928,16 @@ class ApplicationMotivation(Base):
     profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
     job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True, index=True)
     text: Mapped[str] = mapped_column(String(600), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
+class ApplicationDirection(Base):
+    """The direction the applicant chose for one job; an empty id means the standard letter."""
+    __tablename__ = 'application_directions'
+
+    profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True, index=True)
+    direction_id: Mapped[str] = mapped_column(String(40), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 

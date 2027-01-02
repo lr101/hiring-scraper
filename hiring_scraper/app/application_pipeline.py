@@ -484,6 +484,8 @@ def _input_digest(inp: PreparationInput, base: CvDocument, evidence: dict) -> st
         'job': job_for_digest,
         'language': inp.language,
     }
+    if direction := _direction(inp):
+        payload['job_direction'] = direction
     resolved = _resolve_prompts_dir(inp.prompts_dir).resolve()
     if resolved != PROMPTS.resolve():
         payload['prompts_digest'] = _digest([
@@ -556,6 +558,21 @@ def _voice(inp: PreparationInput, stage: str | None = None) -> dict:
     return voice
 
 
+_DIRECTION_STAGES = frozenset({'letter', 'review', 'revise', 'revise_multi', 'motivation'})
+
+
+def _direction(inp: PreparationInput) -> dict[str, str]:
+    direction = inp.profile.get('job_direction')
+    if not isinstance(direction, dict):
+        return {}
+    return {'name': str(direction.get('name') or ''), 'instructions': str(direction.get('letter_instructions') or '')}
+
+
+def _direction_rules(prompts_dir: Path | None) -> str:
+    path = _resolve_prompts_dir(prompts_dir) / 'direction.txt'
+    return (path if path.exists() else PROMPTS / 'direction.txt').read_text(encoding='utf-8').rstrip()
+
+
 _MAX_TARGETS = 25
 
 
@@ -587,8 +604,10 @@ def _prompt(stage: str, inp: PreparationInput, evidence: dict, **blocks) -> str:
     company_research = str(inp.job.get('company_research') or '').strip()
     if company_research and stage in ('letter', 'review', 'revise', 'revise_multi', 'motivation'):
         job['company_research'] = company_research[:2400]
+    direction = _direction(inp) if stage in _DIRECTION_STAGES else {}
     return '\n\n'.join([
         _instructions(stage, inp.prompts_dir),
+        *([_direction_rules(inp.prompts_dir), 'DIRECTION\n' + _json(direction)] if direction else []),
         f'Target language: {language} ({inp.language})',
         'VOICE (tone only, never facts)\n```json\n' + _json(_voice(inp, stage)) + '\n```',
         'EVIDENCE\n' + _json(evidence),
@@ -2121,6 +2140,7 @@ def _letter_prose_issues(
 
 _LETTER_STATUS_KEYS = (
     'profile:job_motivation',
+    'profile:direction_motivation',
     'profile:form_of_address',
     'profile:personal_story',
     'profile:career_goals',
@@ -2132,7 +2152,8 @@ _LETTER_STATUS_KEYS = (
     'profile:notice_period',
     'profile:available_from',
 )
-_LETTER_ONLY_SOURCES = frozenset({'profile:personal_story', 'profile:job_motivation', 'profile:form_of_address'})
+_LETTER_ONLY_SOURCES = frozenset({'profile:personal_story', 'profile:job_motivation',
+                                  'profile:direction_motivation', 'profile:form_of_address'})
 _JOB_SEARCH_AI_META_RE = re.compile(
     r'\b(?:'
     r'human[- ]in[- ]the[- ]loop|'

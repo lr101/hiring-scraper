@@ -56,6 +56,21 @@ Each suggestion must cite at least one profile or CV fact; a reason that only pr
 employer is dropped. Suggestions are never saved or used on their own: choosing one copies
 it into the field for editing, and it is saved like a note you typed.
 
+### Job directions
+
+**Profile → Job goals → Other directions** holds up to five fields the applicant wants to move into
+without matching experience. Each has its own job titles, titles to leave out, a reason in the
+applicant's words and letter instructions.
+
+- **Assignment:** a job belongs to the first direction whose titles occur in the job title. **Letter
+  direction** on the preparation page overrides this for one job, including back to the standard letter.
+- **Letter:** `prompts/direction.txt` is added to the letter, review and revision prompts. The letter says
+  why this field and which past tasks carry over, and never claims knowledge of the field. The reason comes only from the
+  profile text. The CV and the email keep their usual prompts.
+- **Search and score:** up to 10 direction titles are searched on Arbeitsagentur in addition to the 20 profile
+  roles. Matching jobs are analysed earlier and score between 45 and 100. The score breakdown shows the
+  score from the CV alone, which auto-apply compares with its minimum.
+
 The profile's **Salutation / Anrede** is the applicant's own form of address. With "Frau"
 or "Herr", German letters refer to the applicant's role in the matching form. The subject
 line keeps the posting title unless the generated subject only adds a person suffix such

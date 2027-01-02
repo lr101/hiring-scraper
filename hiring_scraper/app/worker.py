@@ -37,6 +37,7 @@ from hiring_scraper.app.feed_schedules import (
     is_synthetic_germany_scope, next_scope_due, scope_due_at,
 )
 from hiring_scraper.geography import haversine_m
+from hiring_scraper.job_directions import direction_search_terms
 from hiring_scraper.app.employers import EmployerUpsertDeferred, upsert_job_employer
 from hiring_scraper.app.default_job_feeds import DEFAULT_FEED_PROVIDERS, ensure_default_job_feeds
 from hiring_scraper.ats import (
@@ -530,6 +531,12 @@ def _profile_role_lists() -> list:
     return desired + secondary
 
 
+def _profile_directions() -> list:
+    with SessionLocal() as session:
+        preferences = session.scalars(select(UserProfile.preferences).order_by(UserProfile.id)).all()
+    return [row for item in preferences if isinstance(item, dict) for row in item.get("job_directions") or []]
+
+
 def _arbeitsagentur_terms(source_config: dict) -> tuple[str, ...]:
     from hiring_scraper.regional import DEFAULT_TERMS, profile_search_terms
 
@@ -540,10 +547,12 @@ def _arbeitsagentur_terms(source_config: dict) -> tuple[str, ...]:
         return tuple(configured)
     try:
         role_lists = _profile_role_lists()
+        directions = _profile_directions()
     except (DBAPIError, DatabasePoolTimeout):
         LOG.warning("Could not read profile roles for BA search terms; using defaults", exc_info=True)
         return DEFAULT_TERMS
-    return profile_search_terms(role_lists, default=DEFAULT_TERMS)
+    terms = profile_search_terms(role_lists, default=DEFAULT_TERMS)
+    return (*terms, *direction_search_terms(directions, known=terms))
 
 
 def _matches_location_filter(job_data: dict, location_filter: dict) -> bool:

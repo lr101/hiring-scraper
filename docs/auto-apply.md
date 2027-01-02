@@ -38,7 +38,7 @@ Auto-apply starts disabled and in dry run. Configure it under **Settings → Aut
 re-checks call it. A job must be active, unexpired, not on LinkedIn, freshly scored
 (current `score_version`, no pending rematch), eligible (never `match_tier = 'unlikely'`,
 `eligible = false`, or unverified language/work-authorization gates) and inside the score band.
-A job lifted by a boosted profile language must also reach the minimum score without the boost.
+A job lifted by a boosted profile language or a job direction must also reach the minimum score without the boost.
 It must also pass the duplicate and activity rules above. Live email and
 autonomous websites also need a fresh sheet. Both also need room under the daily limit.
 

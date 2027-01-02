@@ -257,6 +257,9 @@ class RegionalProfileTermsTests(unittest.TestCase):
     def test_feed_terms_prefer_configuration_then_profiles_then_defaults(self):
         from hiring_scraper.app import worker
         from hiring_scraper.regional import DEFAULT_TERMS
+        directions = patch.object(worker, '_profile_directions', return_value=[])
+        directions.start()
+        self.addCleanup(directions.stop)
         with patch.object(worker, '_profile_role_lists', return_value=[['Data Engineer'], ['Analyst']]) as roles:
             self.assertEqual(worker._arbeitsagentur_terms({'terms': ['Fixed']}), ('Fixed',))
             roles.assert_not_called()

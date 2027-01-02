@@ -21,6 +21,7 @@ from sqlalchemy import func, or_, select
 from hiring_scraper.app.database import SessionLocal, retry_transient
 from hiring_scraper.app.models import Job, JobFeed, UserProfile, utcnow
 from hiring_scraper.http import Client
+from hiring_scraper.job_directions import direction_for_title
 from hiring_scraper.crawl_policy import ORIGIN_PACER
 from hiring_scraper.workday import DETAIL_METHOD as WORKDAY_DETAIL_METHOD
 from hiring_scraper.matching import VERIFIED_DETAIL_METHODS, VERSION, detail_updates, enrich_job
@@ -210,8 +211,10 @@ def sparse_detail_ids(feed_id: int, source_revision: int) -> list[int]:
         ).all()
         if not candidates:
             return []
-        roles = title_roles(session.scalar(select(UserProfile.preferences).limit(1)) or {})
-    candidates.sort(key=lambda row: -title_role_fit(row.title, roles))
+        preferences = session.scalar(select(UserProfile.preferences).limit(1)) or {}
+    roles, directions = title_roles(preferences), preferences.get('job_directions')
+    candidates.sort(key=lambda row: -max(title_role_fit(row.title, roles),
+                                         float(direction_for_title(row.title, directions) is not None)))
     return [row.id for row in candidates[:SPARSE_DETAIL_LIMIT]]
 
 

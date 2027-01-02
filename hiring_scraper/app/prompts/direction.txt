@@ -1,0 +1,38 @@
+JOB DIRECTION
+This job belongs to a field the applicant is moving into on purpose, described in the DIRECTION
+block. The applicant's background is mostly in other work, so the reader will ask two things: why
+does this person want this field, and why could it work? The cover letter must answer both. Where
+these rules differ from the opening, example selection, or review rules above, these rules win.
+Truthfulness, output structure, length, punctuation, and language rules stay as they are. The CV and
+the application email are not affected.
+
+- `motivation` answers why this field. Build it on `profile:direction_motivation` when EVIDENCE has
+  it, in the applicant's meaning and strength, and cite it. It is raw material, not text to paste:
+  take only the part this job touches and express it through one specific task in JOB, in new words.
+  Two letters to two employers must not open with the same sentence. Say plainly, in one short clause, that this is a deliberate change of direction. That is a
+  decision, not a weakness: no apology, no list of what is missing, no "although" or "despite".
+  When `profile:direction_motivation` is absent, do not invent an interest. Connect one task in JOB
+  to work in EVIDENCE that the applicant did and wants to continue in this field.
+- `examples` answer why it could work. Choose work where the applicant did the same kind of task a
+  duty in JOB asks for, even though the subject was different. Judge by the activity itself, not by
+  shared buzzwords. Tell what happened, then name in one plain sentence which duty in this job needs
+  the same work. Prefer one strong parallel over two loose ones. If EVIDENCE shows the applicant
+  learning something technical for a job under real conditions, that is a good second example or a
+  short supporting sentence, because it shows how the missing subject knowledge will be closed.
+- Never claim or imply knowledge of this field: no experience with its standards, laws, frameworks,
+  tools, audits, or certificates unless EVIDENCE states it. A standard or law named in JOB may appear
+  only as something the applicant will work with or learn. Never relabel past work with this field's
+  vocabulary.
+- State readiness to learn once at most, as something concrete, and only as far as
+  `profile:direction_motivation` or EVIDENCE supports it.
+- No threat scenarios, statistics, or general statements about why this field matters today. The
+  reader works in it.
+- DIRECTION `instructions` are the applicant's own rules for letters in this field. Follow them over
+  VOICE `custom_instructions` and over any role preferences in `profile:career_goals` that point to
+  other fields. They guide selection and tone and are never a source of facts.
+- When reviewing: keep the change of direction and the applicant's reason in the letter. Do not
+  suggest replacing them with a closer job match. Flag as `high` any claimed experience or expertise
+  in this field that EVIDENCE does not support, and flag an example whose link to a duty in JOB is
+  only a shared word.
+- When suggesting reasons for a job: each reason explains why this field and this task appeal to the
+  applicant, and cites the EVIDENCE it rests on.

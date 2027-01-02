@@ -49,7 +49,13 @@ export type ProfileAttachment = {
   updated_at: string
 }
 
+export type JobDirection = {
+  id: string; name: string; titles: string[]; excluded_titles: string[]
+  motivation: string; letter_instructions: string
+}
+
 export type Profile = {
+  job_directions?: JobDirection[]
   duty_evidence?: DutyEvidence[]
   updated_at?: string
   localized_content?: Partial<Record<'en' | 'de', Partial<LocalizedProfileContent>>>
@@ -158,6 +164,16 @@ export function selectedBoostedLanguages(languages: string[], boosted: string[] 
     if (wanted.has(identity) && !selected.has(identity)) selected.set(identity, language)
   }
   return [...selected.values()]
+}
+
+export function newJobDirection(): JobDirection {
+  return { id: `direction-${Math.random().toString(36).slice(2, 12)}`, name: '', titles: [], excluded_titles: [], motivation: '', letter_instructions: '' }
+}
+
+export function savedJobDirections(directions: JobDirection[] = []): JobDirection[] {
+  return directions.filter(({ name, titles, excluded_titles, motivation, letter_instructions }) =>
+    [name, ...titles, ...excluded_titles, motivation, letter_instructions].some(value => value.trim()))
+    .map(direction => ({ ...direction, name: direction.name.trim() || direction.titles[0] || 'New direction' }))
 }
 
 export function skillEvidenceKey(skill: string, evidence: Profile['skill_evidence']) {

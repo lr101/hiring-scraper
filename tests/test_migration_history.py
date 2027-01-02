@@ -841,6 +841,17 @@ class HistoricalUpgradeTests(unittest.TestCase):
             command.upgrade(self.config, 'head')
             assert_schema_matches_models(at_head=True)
 
+    def test_0067_application_directions_up_down_up(self):
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            for revision, present in (('0066_job_missing_since', False), ('0067_application_directions', True)) * 2:
+                engine = create_engine(self.target)
+                move = command.downgrade if inspect(engine).has_table('application_directions') else command.upgrade
+                move(self.config, revision)
+                engine.dispose()
+                engine = create_engine(self.target)
+                self.assertEqual(inspect(engine).has_table('application_directions'), present)
+                engine.dispose()
+
     def test_0066_missing_since_up_down_up(self):
         with patch.dict(os.environ, {'DATABASE_URL': self.target}):
             for revision, present in (('0065_employer_posting_websites', False), ('0066_job_missing_since', True)) * 2:

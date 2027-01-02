@@ -19,10 +19,11 @@ from hiring_scraper.app import application_preparation_queue as queue, source_ch
 from hiring_scraper.app.database import SessionLocal, dialect_insert, get_session, retry_transient
 from hiring_scraper.app.document_filenames import DOCUMENT_KEEP_VERSIONS_MAX, content_disposition, job_document_filename
 from hiring_scraper.app.models import (
-    ApplicationDocument, ApplicationDocumentRender, ApplicationMotivation, Job, ProfileCV,
+    ApplicationDirection, ApplicationDocument, ApplicationDocumentRender, ApplicationMotivation, Job, ProfileCV,
     ProfileIndexChanged, ProfilePhoto, UserProfile, hold_profiles, utcnow,
 )
 from hiring_scraper.app.profiles import require_profile
+from hiring_scraper.job_directions import resolve_direction
 from hiring_scraper.documents.schema import CvDocument, LetterDocument, unit_by_id, walk_units
 
 LOG = logging.getLogger(__name__)
@@ -373,6 +374,18 @@ def _restore_revise_job_snapshot(fields: dict[str, Any], body: dict[str, Any]) -
         job['description'] = saved_job.strip()
 
 
+def _direction_choice(session, profile_id, job_id) -> str | None:
+    row = session.get(ApplicationDirection, (profile_id, job_id))
+    return row.direction_id if row is not None else None
+
+
+def _application_direction(session, profile, job):
+    directions = (profile.preferences or {}).get('job_directions')
+    if not directions:
+        return None
+    return resolve_direction(job.title, directions, _direction_choice(session, profile.id, job.id))
+
+
 def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple[dict, int]:
     profile = session.get(UserProfile, profile_id)
     job = session.get(Job, job_id)
@@ -418,6 +431,10 @@ def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple
     motivation = session.get(ApplicationMotivation, (profile_id, job_id))
     if motivation is not None and motivation.text.strip():
         profile_payload['job_motivation'] = motivation.text.strip()
+    direction = _application_direction(session, profile, job)
+    if direction is not None:
+        profile_payload['job_direction'] = {key: str(direction.get(key) or '')
+                                            for key in ('name', 'motivation', 'letter_instructions')}
     return {
         'base_cv': document,
         'profile': profile_payload,
@@ -772,6 +789,10 @@ class MotivationRequest(StrictModel):
     text: str = Field(max_length=MAX_MOTIVATION)
 
 
+class DirectionRequest(StrictModel):
+    choice: str | None = Field(default=None, pattern=r'^[a-z0-9-]{0,40}$')
+
+
 class SuggestMotivationRequest(StrictModel):
     job_id: int = Field(gt=0)
     language: Language = 'en'
@@ -837,8 +858,10 @@ def _json(content, status_code=200):
 
 
 def _require_job(session, job_id):
-    if session.get(Job, job_id, with_for_update={'read': True, 'key_share': True}) is None:
+    job = session.get(Job, job_id, with_for_update={'read': True, 'key_share': True})
+    if job is None:
         raise HTTPException(404, 'Job not found.')
+    return job
 
 
 def _hold_cv(session, profile_id, *, exclusive=False):
@@ -1180,6 +1203,46 @@ def save_motivation(profile_id: int, job_id: int, request: MotivationRequest,
         ))
     session.commit()
     return _json({'text': text})
+
+
+def _direction_json(session, profile, job) -> dict:
+    directions = (profile.preferences or {}).get('job_directions') or []
+    choice = _direction_choice(session, profile.id, job.id) if directions else None
+    known = {row['id'] for row in directions}
+    suggested = resolve_direction(job.title, directions, None)
+    return {'options': [{'id': row['id'], 'name': row['name']} for row in directions],
+            'choice': choice if choice == '' or choice in known else None,
+            'suggested': suggested['id'] if suggested else None}
+
+
+@router.get('/{profile_id}/application-documents/direction')
+def get_direction(profile_id: int, job_id: int, session: Session = Depends(get_session)):
+    profile = require_profile(profile_id, session)
+    return _json(_direction_json(session, profile, _require_job(session, job_id)))
+
+
+@router.put('/{profile_id}/application-documents/direction')
+def save_direction(profile_id: int, job_id: int, request: DirectionRequest,
+                   session: Session = Depends(get_session)):
+    """Choose the letter direction for this job. Null follows the job title, an empty string is the standard letter."""
+    profile = require_profile(profile_id, session)
+    job = _require_job(session, job_id)
+    if request.choice and request.choice not in {
+            row['id'] for row in (profile.preferences or {}).get('job_directions') or []}:
+        raise HTTPException(422, 'This direction is no longer in your profile. Reload the page.')
+    if request.choice is None:
+        session.execute(delete(ApplicationDirection).where(
+            ApplicationDirection.profile_id == profile_id, ApplicationDirection.job_id == job_id))
+    else:
+        insert = dialect_insert(session)
+        statement = insert(ApplicationDirection).values(
+            profile_id=profile_id, job_id=job_id, direction_id=request.choice, updated_at=utcnow())
+        session.execute(statement.on_conflict_do_update(
+            index_elements=['profile_id', 'job_id'],
+            set_={'direction_id': statement.excluded.direction_id, 'updated_at': statement.excluded.updated_at},
+        ))
+    session.commit()
+    return _json(_direction_json(session, profile, job))
 
 
 _SUGGESTION_ERRORS = {
