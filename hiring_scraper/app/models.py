@@ -39,6 +39,9 @@ class Company(Base):
         Index("ix_companies_homepage_resolution_due", "homepage_resolution_next_at", "id",
               postgresql_include=["homepage_resolution_attempts", "homepage_resolution_lease_until"],
               postgresql_where=text("website_url IS NULL AND homepage_source_tags IS NOT NULL")),
+        Index("ix_companies_posting_homepage_due", "homepage_resolution_next_at", "id",
+              postgresql_include=["homepage_resolution_attempts", "homepage_resolution_lease_until"],
+              postgresql_where=text("website_url IS NULL AND posting_evidence_at IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -60,6 +63,7 @@ class Company(Base):
     irrelevant_checks: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text('0'))
     ranking_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     homepage_source_tags: Mapped[dict | None] = mapped_column(JSON)
+    posting_evidence_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     homepage_resolution_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     homepage_resolution_next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     homepage_resolution_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)

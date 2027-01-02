@@ -30,27 +30,43 @@
       "unit": "KiB"
     },
     "postgres.discovery_claim.claim_batch.3000_companies.buffers": {
-      "value": 546.0,
+      "value": 554.0,
       "unit": "buffers"
     },
     "postgres.discovery_claim.claim_batch.40000_companies.buffers": {
-      "value": 2543.0,
+      "value": 2677.0,
       "unit": "buffers"
     },
     "postgres.discovery_claim.country_window.3000_companies.buffers": {
-      "value": 589.0,
+      "value": 600.0,
       "unit": "buffers"
     },
     "postgres.discovery_claim.country_window.40000_companies.buffers": {
-      "value": 783.0,
+      "value": 923.0,
       "unit": "buffers"
     },
     "postgres.discovery_claim.due_window.3000_companies.buffers": {
-      "value": 71.0,
+      "value": 82.0,
       "unit": "buffers"
     },
     "postgres.discovery_claim.due_window.40000_companies.buffers": {
-      "value": 779.0,
+      "value": 930.0,
+      "unit": "buffers"
+    },
+    "postgres.discovery_claim.homepage_map.3000_companies.buffers": {
+      "value": 203.0,
+      "unit": "buffers"
+    },
+    "postgres.discovery_claim.homepage_map.40000_companies.buffers": {
+      "value": 200.0,
+      "unit": "buffers"
+    },
+    "postgres.discovery_claim.homepage_postings.3000_companies.buffers": {
+      "value": 104.0,
+      "unit": "buffers"
+    },
+    "postgres.discovery_claim.homepage_postings.40000_companies.buffers": {
+      "value": 101.0,
       "unit": "buffers"
     }
   }

@@ -841,11 +841,11 @@ class HistoricalUpgradeTests(unittest.TestCase):
             command.upgrade(self.config, 'head')
             assert_schema_matches_models(at_head=True)
 
-    def test_0065_missing_since_up_down_up(self):
+    def test_0066_missing_since_up_down_up(self):
         with patch.dict(os.environ, {'DATABASE_URL': self.target}):
-            for revision, present in (('0064_auto_apply_daily_cap', False), ('0065_job_missing_since', True)) * 2:
+            for revision, present in (('0065_employer_posting_websites', False), ('0066_job_missing_since', True)) * 2:
                 engine = create_engine(self.target)
-                move = command.downgrade if revision.startswith('0064') and inspect(engine).has_table('jobs') else command.upgrade
+                move = command.downgrade if revision.startswith('0065') and inspect(engine).has_table('jobs') else command.upgrade
                 move(self.config, revision)
                 self.assertEqual('missing_since' in {c['name'] for c in inspect(engine).get_columns('jobs')}, present)
                 engine.dispose()
@@ -881,6 +881,41 @@ class HistoricalUpgradeTests(unittest.TestCase):
             self.assertEqual(limit(), 25)
             command.upgrade(self.config, '0064_auto_apply_daily_cap')
             self.assertEqual(limit(), 25)
+
+    def test_0065_queues_hiring_employers_without_a_website(self):
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            command.upgrade(self.config, '0064_auto_apply_daily_cap')
+            engine = create_engine(self.target)
+            self.addCleanup(engine.dispose)
+            with engine.begin() as connection:
+                connection.execute(text("""
+                    INSERT INTO companies (source, source_id, name, website_url, career_status, discovery_attempt_count)
+                    SELECT CASE WHEN name = 'map' THEN 'openstreetmap' ELSE 'job_feed_employer' END, name, name,
+                           CASE WHEN name = 'known' THEN 'https://known.example/' END, 'not_checked', 0
+                      FROM unnest(ARRAY['direct', 'agency', 'inactive', 'known', 'map']) AS name"""))
+                connection.execute(text("""
+                    INSERT INTO job_feeds (company_id, provider, board_url, feed_url, status, job_count)
+                    SELECT min(id), 'arbeitsagentur', 'https://board.example/', 'https://board.example/', 'windowed', 0
+                      FROM companies"""))
+                connection.execute(text("""
+                    INSERT INTO jobs (feed_id, employer_company_id, external_id, title, url, is_active, is_remote,
+                                      raw_metadata, first_seen_at, last_seen_at)
+                    SELECT (SELECT id FROM job_feeds), id, name, name, 'https://board.example/', name <> 'inactive',
+                           false, CASE WHEN name = 'agency' THEN '{"employer_type": "agency"}' ELSE '{}' END::json,
+                           now(), now()
+                      FROM companies"""))
+
+            def queued():
+                with engine.connect() as connection:
+                    return dict(connection.execute(text(
+                        "SELECT name, homepage_resolution_next_at < now() + interval '14 days' FROM companies "
+                        'WHERE posting_evidence_at IS NOT NULL')).all())
+
+            command.upgrade(self.config, '0065_employer_posting_websites')
+            self.assertEqual(queued(), {'direct': True})
+            command.downgrade(self.config, '0064_auto_apply_daily_cap')
+            command.upgrade(self.config, '0065_employer_posting_websites')
+            self.assertEqual(queued(), {'direct': True})
 
     def test_0056_autonomous_forms_up_down_up(self):
         with patch.dict(os.environ, {'DATABASE_URL': self.target}):

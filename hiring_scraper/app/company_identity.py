@@ -4,16 +4,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from hiring_scraper.app.models import Company
+from hiring_scraper.employer_hosts import APPLICATION_SYSTEM_HOSTS, JOB_BOARD_HOSTS, domain_on
 
-_APPLICATION_SYSTEM_HOSTS = {
-    'greenhouse.io', 'lever.co', 'personio.de', 'personio.com', 'ashbyhq.com',
-    'recruitee.com', 'smartrecruiters.com', 'myworkdayjobs.com', 'softgarden.io',
-    'softgarden.de', 'onlyfy.jobs', 'successfactors.eu', 'successfactors.com',
-    'workable.com', 'teamtailor.com', 'breezy.hr', 'join.com',
-}
-_JOB_BOARD_HOSTS = {
-    'helixjobs.com', 'linkedin.com', 'indeed.com', 'stepstone.de', 'xing.com', 'arbeitsagentur.de',
-}
 _CAREER_SUBDOMAINS = {'careers', 'career', 'jobs', 'job', 'karriere', 'recruiting', 'recruitment'}
 
 
@@ -30,16 +22,15 @@ def company_domain(url: str) -> str:
 
 
 def _is_hosted_on(url: str, hosts: set[str]) -> bool:
-    domain = website_domain(url)
-    return any(domain == host or domain.endswith('.' + host) for host in hosts)
+    return domain_on(website_domain(url), hosts)
 
 
 def is_hosted_job_site(url: str) -> bool:
-    return _is_hosted_on(url, _APPLICATION_SYSTEM_HOSTS | _JOB_BOARD_HOSTS)
+    return _is_hosted_on(url, APPLICATION_SYSTEM_HOSTS | JOB_BOARD_HOSTS)
 
 
 def is_application_system(url: str) -> bool:
-    return _is_hosted_on(url, _APPLICATION_SYSTEM_HOSTS)
+    return _is_hosted_on(url, APPLICATION_SYSTEM_HOSTS)
 
 
 def find_company_by_website(session: Session, url: str) -> Company | None:

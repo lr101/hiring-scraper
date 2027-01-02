@@ -2,8 +2,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = '0065_job_missing_since'
-down_revision = '0064_auto_apply_daily_cap'
+revision = '0066_job_missing_since'
+down_revision = '0065_employer_posting_websites'
 branch_labels = None
 depends_on = None
 
