@@ -3,13 +3,13 @@
   const MAX_OPTIONS = 40;
   const MAX_OPTION_CHARS = 160;
   const MAX_ANSWER_CHARS = 4000;
-  const CONSENT_RE = /(datenschutz|privacy|consent|einwillig|zustimm|einverstanden|stimme .* zu|agree|terms|agb|nutzungsbedingungen|talent ?pool|bewerberpool|newsletter|marketing|job ?alert|kontaktier|data\s+retention|datenaufbewahrung|datenspeicherung|dsgvo|gdpr|(?:speicherung|verarbeitung|aufbewahrung)\s+(?:meiner|ihrer)\s+daten|(?:store|keep|retain|process|save)\s+(?:your|my)\s+(?:personal\s+)?(?:data|information|cv|resume|application)|\bpersonal\s+data\b|\bpersonenbezogene\w*\s+daten\b|\bfuture\s+(?:vacancies|roles|opportunities|positions)\b|\bzuk[uü]nftige\w*\s+(?:stellen|vakanzen|positionen)\b)/i;
+  const CONSENT_RE = /(datenschutz|privacy|consent|einwillig|zustimm|einverstanden|erm[aä]chtig\w*|stimme .* zu|agree|terms|agb|nutzungsbedingungen|talent ?pool|bewerberpool|newsletter|marketing|job ?alert|kontaktier|data\s+retention|datenaufbewahrung|datenspeicherung|dsgvo|gdpr|(?:speicherung|verarbeitung|aufbewahrung)\s+(?:meiner|ihrer)\s+daten|(?:store|keep|retain|process|save)\s+(?:your|my)\s+(?:personal\s+)?(?:data|information|cv|resume|application)|\b(?:authori[sz]e\s+us|permission\s+to\s+(?:verify|check|contact|share)|background\s+check|verify\s+(?:your|my)\s+(?:work|employment|background|identity|references?)|certify\s+that|declare\s+that|attest\s+that|ich\s+best[aä]tige|ich\s+versichere|d[uü]rfen\s+wir|[uü]berpr[uü]fung\s+(?:meiner|ihrer)|referenzen\s+einholen)\b|\bpersonal\s+data\b|\bpersonenbezogene\w*\s+daten\b|\bfuture\s+(?:vacancies|roles|opportunities|positions)\b|\bzuk[uü]nftige\w*\s+(?:stellen|vakanzen|positionen)\b)/i;
   const RESTRICTED_RE = /\b(password|passwort|kennwort|passphrase|pin|otp|tan|token|secret|captcha|iban|bic|bank\w*|kontonummer|credit.?card|kreditkarte\w*|steuernummer|sozialversicherung\w*|social\s+security)\b/i;
   const IGNORED_TYPES = new Set(["hidden", "submit", "button", "reset", "image", "password", "search", "file"]);
   const DU_RE = /\b(erz[aä]hl\s+uns|dein(?:e[mnrs]?)?|dir|dich|du|euch|euer|eure[mnrs]?|bewirb\s+dich|schreib\s+uns)\b/i;
   const SIE_RE = /\b(erz[aä]hlen\s+sie|m[oö]chten\s+sie|wollen\s+sie|w[uü]rden\s+sie|ihr(?:e[mnrs]?)?\s+(?:nachricht|anschreiben|bewerbung|lebenslauf|gehaltsvorstellung|eintrittstermin|k[uü]ndigungsfrist|vorname|nachname)|bewerben\s+sie\s+sich|teilen\s+sie\s+uns|haben\s+sie|sind\s+sie|ihnen)\b/i;
-  const COVER_LETTER_FILE_RE = /(anschreiben|motivationsschreiben|cover\s*letter|motivation)/i;
-  const CV_FILE_RE = /(lebenslauf|\bcv\b|resume|r[eé]sum[eé]|curriculum)/i;
+  const COVER_LETTER_FILE_RE = /(anschreiben|motivationsschreiben|cover[\s_-]*letter|motivation)/i;
+  const CV_FILE_RE = /(?:^|[^a-z0-9])(?:lebenslauf|cv|resume|r[eé]sum[eé]|curriculum)(?:$|[^a-z0-9])/i;
   const GENERIC_APP_FILE_RE = /(bewerbungsunterlagen|unterlagen|dokumente|documents?|attachments?|anh[aä]nge)/i;
   const IMAGE_ONLY_FILE_RE = /(?:(?:bewerbungs|profil|pass|licht)?(?:foto|bild)\b|photo|avatar|portrait|headshot|picture|\bimage\b|_image|image_)/i;
   const APP_FORM_CUE_RE = /\b(bewerb\w*|apply|application|lebenslauf|cv|resume|anschreiben|cover\s*letter|gehaltsvorstellung|eintrittstermin)\b/i;
@@ -18,18 +18,27 @@
   const PERIOD_HOUR_RE = /(?:stundenlohn|stundensatz|\bstunden?\b|\bhourly\b|\bper\s+hour\b)/i;
   const CURRENT_SALARY_RE = /\b(current|present|previous|prior|last|existing|aktuell\w*|bisherig\w*|derzeitig\w*|letzt\w*)\b/i;
   const QUANTITATIVE_RE = /\b(how\s+many|wie\s+viele|number\s+of|anzahl|days\s+per\s+week|tage\s+pro\s+woche|in\s+weeks|in\s+wochen|in\s+days|in\s+tagen|in\s+months|in\s+monaten)\b/i;
+  const ISO_CURRENCY_CODES = new Set([
+    "AED", "ARS", "AUD", "BGN", "BRL", "CAD", "CHF", "CLP", "CNY", "COP", "CZK", "DKK", "EGP",
+    "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "ISK", "JPY", "KRW", "MAD", "MXN", "MYR",
+    "NGN", "NOK", "NZD", "PEN", "PHP", "PKR", "PLN", "QAR", "RON", "RSD", "RUB", "SAR", "SEK",
+    "SGD", "THB", "TRY", "TWD", "UAH", "USD", "VND", "ZAR",
+  ]);
   const CURRENCY_PATTERNS = [
     ["EUR", /(?:\bEUR\b|\beuros?\b|€)/i],
     ["USD", /(?:\bUSD\b|\bUS\$|\bdollars?\b|\$)/i],
     ["CHF", /(?:\bCHF\b|\bfranken\b|\bswiss\s+francs?\b)/i],
     ["GBP", /(?:\bGBP\b|\bpounds?\b|£)/i],
-    ["CAD", /\bCAD\b/i],
-    ["AUD", /\bAUD\b/i],
-    ["PLN", /\bPLN\b/i],
-    ["SEK", /\bSEK\b/i],
-    ["NOK", /\bNOK\b/i],
-    ["DKK", /\bDKK\b/i],
-    ["JPY", /(?:\bJPY\b|¥)/i],
+    ["INR", /(?:\bINR\b|\brupees?\b|₹)/i],
+    ["JPY", /(?:\bJPY\b|\byen\b|¥)/i],
+    ["CNY", /(?:\bCNY\b|\bRMB\b|\byuan\b)/i],
+    ["KRW", /(?:\bKRW\b|₩)/i],
+    ["BRL", /(?:\bBRL\b|\bR\$)/i],
+    ["PLN", /(?:\bPLN\b|\bz[łl]oty\b)/i],
+    ["TRY", /(?:\bTRY\b|₺)/i],
+    ["ILS", /(?:\bILS\b|₪)/i],
+    ["PHP", /(?:\bPHP\b|₱)/i],
+    ["THB", /(?:\bTHB\b|฿)/i],
   ];
 
   const AUTOCOMPLETE_MAP = {
@@ -274,11 +283,36 @@
 
   function detectAskedCurrencies(meta) {
     const text = `${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""}`;
-    const found = [];
+    const found = new Set();
     for (const [code, regex] of CURRENCY_PATTERNS) {
-      if (regex.test(text)) found.push(code);
+      if (regex.test(text)) found.add(code);
     }
-    return found;
+    for (const match of text.matchAll(/\b([A-Z]{3})\b/g)) {
+      if (ISO_CURRENCY_CODES.has(match[1])) found.add(match[1]);
+    }
+    for (const match of text.matchAll(/\bin\s+([a-z]{3})\b/gi)) {
+      const upper = match[1].toUpperCase();
+      if (ISO_CURRENCY_CODES.has(upper)) found.add(upper);
+    }
+    return [...found];
+  }
+
+  function isFieldSafetyRefused(key, meta, profileFacts) {
+    const prefs = profileFacts?.preferences || {};
+    const fieldContext = `${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""}`;
+    if (key === "salary") {
+      if (CURRENT_SALARY_RE.test(fieldContext)) return true;
+      const currency = String(prefs.salary_currency || "").trim().toUpperCase();
+      const savedPeriod = normalizeSalaryPeriod(prefs.salary_period);
+      const askedCurrencies = detectAskedCurrencies(meta);
+      if (askedCurrencies.length && (!currency || askedCurrencies.length > 1 || askedCurrencies[0] !== currency)) return true;
+      const askedPeriod = detectAskedSalaryPeriod(meta);
+      if (askedPeriod && (!savedPeriod || askedPeriod !== savedPeriod)) return true;
+    }
+    if (key === "notice_period" && (meta.inputType === "number" || QUANTITATIVE_RE.test(fieldContext))) {
+      return true;
+    }
+    return false;
   }
 
   function resolveProfileValue(key, profileFacts, meta = {}) {
@@ -410,6 +444,10 @@
     return "auto";
   }
 
+  function getOwnFileInputText(el, doc) {
+    return `${getLabelText(el, doc)} ${el.name || ""} ${el.id || ""} ${el.getAttribute?.("aria-label") || ""}`.trim();
+  }
+
   function isPdfCompatibleFileInput(el, doc) {
     if (!el || el.disabled) return false;
     const accept = String(el.accept || el.getAttribute?.("accept") || "").toLowerCase().trim();
@@ -418,8 +456,12 @@
       const allowsPdf = tokens.some((tok) => tok === "application/pdf" || tok === ".pdf" || tok === "*/*" || tok === "application/*");
       if (!allowsPdf) return false;
     }
-    const text = `${getLabelText(el, doc)} ${getHelpText(el, "", doc)} ${el.name || ""} ${el.id || ""} ${el.getAttribute?.("aria-label") || ""}`;
-    if (IMAGE_ONLY_FILE_RE.test(text) && !CV_FILE_RE.test(text) && !COVER_LETTER_FILE_RE.test(text)) {
+    const ownText = getOwnFileInputText(el, doc);
+    if (IMAGE_ONLY_FILE_RE.test(ownText) && !CV_FILE_RE.test(ownText) && !COVER_LETTER_FILE_RE.test(ownText)) {
+      return false;
+    }
+    const fullText = `${ownText} ${getHelpText(el, "", doc)}`;
+    if (IMAGE_ONLY_FILE_RE.test(fullText) && !CV_FILE_RE.test(fullText) && !COVER_LETTER_FILE_RE.test(fullText)) {
       return false;
     }
     return true;
@@ -427,13 +469,18 @@
 
   function classifyFileInput(el, doc) {
     if (!isPdfCompatibleFileInput(el, doc)) return "incompatible";
-    const text = `${getLabelText(el, doc)} ${getHelpText(el, "", doc)} ${el.name || ""} ${el.id || ""} ${el.getAttribute?.("aria-label") || ""}`;
-    const isCv = CV_FILE_RE.test(text);
-    const isCover = COVER_LETTER_FILE_RE.test(text);
+    const ownText = getOwnFileInputText(el, doc);
+    const fullText = `${ownText} ${getHelpText(el, "", doc)}`;
+    const isCvOwn = CV_FILE_RE.test(ownText);
+    const isCoverOwn = COVER_LETTER_FILE_RE.test(ownText);
+    if (isCvOwn && !isCoverOwn) return "cv";
+    if (isCoverOwn && !isCvOwn) return "cover_letter";
+    const isCv = isCvOwn || CV_FILE_RE.test(fullText);
+    const isCover = isCoverOwn || COVER_LETTER_FILE_RE.test(fullText);
     if (isCv && !isCover) return "cv";
     if (isCover && !isCv) return "cover_letter";
-    if ((el.multiple && (isCv || isCover || GENERIC_APP_FILE_RE.test(text))) || (isCv && isCover)) return "multi";
-    if (GENERIC_APP_FILE_RE.test(text)) return "application_doc";
+    if ((el.multiple && (isCv || isCover || GENERIC_APP_FILE_RE.test(fullText))) || (isCv && isCover)) return "multi";
+    if (GENERIC_APP_FILE_RE.test(fullText)) return "application_doc";
     const formText = el.form ? String(el.form.textContent || "").slice(0, 1200) : "";
     if (formText && APP_FORM_CUE_RE.test(formText) && el.multiple) return "multi";
     return "unclassified";
@@ -448,6 +495,10 @@
       if (!answer || answer.status !== "answered" || !String(answer.value || "").trim()) continue;
       const ansId = normalizeText(answer.id || "");
       const ansLabel = normalizeText(stripRequiredMarkers(answer.label || ""));
+      if (normLabel && ansLabel) {
+        if (ansLabel === normLabel) return answer;
+        continue;
+      }
       if ((ansId && (ansId === normId || ansId === normName)) || (ansLabel && ansLabel === normLabel)) {
         return answer;
       }
@@ -557,6 +608,7 @@
       }
 
       const key = matchProfileKey(meta, { hasFirstNameSibling, hasHouseNumberSibling });
+      const safetyRefused = key ? isFieldSafetyRefused(key, meta, profileFacts) : false;
       if (key) {
         const value = resolveProfileValue(key, profileFacts, meta);
         if (value) {
@@ -579,7 +631,7 @@
 
       if (String(meta.el.value || "").trim()) continue;
 
-      const pre = findPregeneratedMatch(meta, pregeneratedAnswers);
+      const pre = safetyRefused ? null : findPregeneratedMatch(meta, pregeneratedAnswers);
       if (pre && fill) {
         if (isConsentText(pre.label) || isConsentText(pre.value)) {
           skipped.push({ id: meta.qid, label: meta.label || pre.label, reason: "restricted" });

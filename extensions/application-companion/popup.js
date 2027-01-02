@@ -112,16 +112,6 @@
     });
   }
 
-  async function runInTab(tabId, func, args = []) {
-    await ensureAutofillInjected(tabId);
-    const results = await chrome.scripting.executeScript({
-      target: { tabId },
-      func,
-      args,
-    });
-    return results?.[0]?.result ?? null;
-  }
-
   async function assertTabUnchanged(expectedTabId, expectedUrl) {
     const tab = await activeTab();
     if (!tab || tab.id !== expectedTabId || (tab.url || "") !== expectedUrl) {
@@ -129,7 +119,7 @@
     }
   }
 
-  async function assertOperationCurrent(opEpoch, snap) {
+  function checkSyncOperation(opEpoch, snap) {
     const currentJobId = state.context?.selected_job?.job_id ?? null;
     if (
       opEpoch !== operationEpoch
@@ -139,7 +129,24 @@
     ) {
       throw new OperationSupersededError();
     }
+  }
+
+  async function assertOperationCurrent(opEpoch, snap) {
+    checkSyncOperation(opEpoch, snap);
     await assertTabUnchanged(snap.tabId, snap.tabUrl);
+    checkSyncOperation(opEpoch, snap);
+  }
+
+  async function runGuardedInTab(opEpoch, snap, func, args = []) {
+    await assertOperationCurrent(opEpoch, snap);
+    await ensureAutofillInjected(snap.tabId);
+    await assertOperationCurrent(opEpoch, snap);
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: snap.tabId },
+      func,
+      args,
+    });
+    return results?.[0]?.result ?? null;
   }
 
   function renderExtraAttachments(selected) {
@@ -246,9 +253,10 @@
     operationEpoch++;
     setError("");
     if (!state.origin || !state.profileId) {
+      state.context = null;
       els.connectCard.hidden = false;
       els.workspace.hidden = true;
-      return;
+      return false;
     }
     state.loadingContext = true;
     state.lastScan = null;
@@ -257,22 +265,28 @@
       renderJobUI();
     }
     const tab = await activeTab();
-    if (seq !== requestSeq) return;
+    if (seq !== requestSeq) return false;
     state.tabId = tab?.id ?? null;
     state.tabUrl = tab?.url || "";
+    let succeeded = false;
     try {
       const client = createClient(state.origin);
       const nextContext = await client.getContext(state.profileId, {
         url: state.tabUrl,
         jobId: explicitJobId,
       });
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
       state.context = nextContext;
       state.extraAttachmentSelection = {};
       els.connectCard.hidden = true;
       els.disconnectBtn.hidden = false;
+      succeeded = true;
     } catch (reason) {
-      if (seq !== requestSeq) return;
+      if (seq !== requestSeq) return false;
+      state.context = null;
+      state.lastScan = null;
+      state.extraAttachmentSelection = {};
+      els.reportCard.hidden = true;
       setError(reason instanceof Error ? reason.message : "Could not reach Radius.");
       els.connectCard.hidden = false;
     } finally {
@@ -281,6 +295,7 @@
         renderJobUI();
       }
     }
+    return succeeded;
   }
 
   function showProfilePicker(items) {
@@ -302,15 +317,31 @@
   async function finalizeProfileConnection(origin, profile) {
     const previousOrigin = state.origin;
     operationEpoch++;
+    state.context = null;
+    state.lastScan = null;
+    state.extraAttachmentSelection = {};
+    els.reportCard.hidden = true;
+    els.profilePickerWrap.hidden = true;
     state.origin = origin;
     state.profileId = profile.id;
-    els.profilePickerWrap.hidden = true;
+    renderJobUI();
+    const ok = await refreshContext();
+    if (!ok) {
+      state.origin = "";
+      state.profileId = null;
+      state.context = null;
+      renderJobUI();
+      if (origin !== previousOrigin) {
+        await revokeOriginPermission(origin);
+      }
+      setStatus("");
+      return;
+    }
     await chrome.storage.local.set({ radiusOrigin: origin, radiusProfileId: profile.id });
     if (previousOrigin && previousOrigin !== origin) {
       await revokeOriginPermission(previousOrigin);
     }
     setStatus(`Connected to ${new URL(origin).host} as ${profile.name}.`);
-    await refreshContext();
   }
 
   async function connect() {
@@ -409,13 +440,17 @@
     els.fillBtn.disabled = true;
     els.answerBtn.disabled = true;
     try {
-      await assertOperationCurrent(opEpoch, snap);
-      const scan = await runInTab(
-        snap.tabId,
-        (facts, pre) => globalThis.radiusAutofill.scanAndFill(document, facts, pre, { fill: true }),
-        [snap.profileFacts, snap.pregenerated],
+      const scan = await runGuardedInTab(
+        opEpoch,
+        snap,
+        (facts, pre, expectedUrl) => {
+          if (typeof location !== "undefined" && expectedUrl && location.href !== expectedUrl) return null;
+          return globalThis.radiusAutofill.scanAndFill(document, facts, pre, { fill: true });
+        },
+        [snap.profileFacts, snap.pregenerated, snap.tabUrl],
       );
       await assertOperationCurrent(opEpoch, snap);
+      if (!scan) throw new OperationSupersededError();
       state.lastScan = scan;
       const reportItems = [];
       if (scan?.filled?.length) {
@@ -442,14 +477,18 @@
             });
           }
         }
-        await assertOperationCurrent(opEpoch, snap);
         if (downloaded.length) {
-          const uploadRes = await runInTab(
-            snap.tabId,
-            (items) => globalThis.radiusAutofill.attachPdfs(document, items),
-            [downloaded],
+          const uploadRes = await runGuardedInTab(
+            opEpoch,
+            snap,
+            (items, expectedUrl) => {
+              if (typeof location !== "undefined" && expectedUrl && location.href !== expectedUrl) return null;
+              return globalThis.radiusAutofill.attachPdfs(document, items);
+            },
+            [downloaded, snap.tabUrl],
           );
           await assertOperationCurrent(opEpoch, snap);
+          if (!uploadRes) throw new OperationSupersededError();
           if (uploadRes?.attached?.length) {
             reportItems.push({ text: `Attached: ${uploadRes.attached.map((f) => f.filename).join(", ")}.` });
           }
@@ -507,13 +546,17 @@
     els.fillBtn.disabled = true;
     els.answerBtn.disabled = true;
     try {
-      await assertOperationCurrent(opEpoch, snap);
-      const scan = await runInTab(
-        snap.tabId,
-        (facts, pre) => globalThis.radiusAutofill.scanAndFill(document, facts, pre, { fill: false }),
-        [snap.profileFacts, []],
+      const scan = await runGuardedInTab(
+        opEpoch,
+        snap,
+        (facts, pre, expectedUrl) => {
+          if (typeof location !== "undefined" && expectedUrl && location.href !== expectedUrl) return null;
+          return globalThis.radiusAutofill.scanAndFill(document, facts, pre, { fill: false });
+        },
+        [snap.profileFacts, [], snap.tabUrl],
       );
       await assertOperationCurrent(opEpoch, snap);
+      if (!scan) throw new OperationSupersededError();
       state.lastScan = scan;
       const questions = scan?.remainingQuestions || [];
       if (!questions.length) {
@@ -529,13 +572,17 @@
         page_tone: scan.tone || "auto",
         has_cover_letter_upload: Boolean(scan.hasCoverLetterUpload && snap.hasVerifiedCoverLetter),
       });
-      await assertOperationCurrent(opEpoch, snap);
-      const applyRes = await runInTab(
-        snap.tabId,
-        (answers) => globalThis.radiusAutofill.applyFormAnswers(document, answers),
-        [response.answers || []],
+      const applyRes = await runGuardedInTab(
+        opEpoch,
+        snap,
+        (answers, expectedUrl) => {
+          if (typeof location !== "undefined" && expectedUrl && location.href !== expectedUrl) return null;
+          return globalThis.radiusAutofill.applyFormAnswers(document, answers);
+        },
+        [response.answers || [], snap.tabUrl],
       );
       await assertOperationCurrent(opEpoch, snap);
+      if (!applyRes) throw new OperationSupersededError();
       const items = [];
       for (const ok of applyRes?.applied || []) {
         items.push({ text: `Filled: ${ok.label}` });

@@ -3,12 +3,15 @@
     "gclid", "fbclid", "msclkid", "trk", "gh_src", "mc_cid", "mc_eid",
   ]);
   const SENSITIVE_NORMALIZED = new Set([
-    "token", "accesstoken", "idtoken", "refreshtoken", "authtoken", "auth",
-    "key", "apikey", "secret", "clientsecret", "password", "pass", "pwd", "code",
-    "session", "sessionid", "sid", "sig", "signature", "jwt", "csrf", "xsrf",
+    "token", "auth", "key", "secret", "password", "pass", "pwd", "code",
+    "session", "sid", "sig", "signature", "jwt", "csrf", "xsrf",
     "nonce", "state", "authorization", "credential", "credentials",
+    "email", "mail", "phone", "tel",
   ]);
   const SENSITIVE_PREFIXES = ["xamz", "xgoog", "oauth"];
+  const SENSITIVE_SUBSTRINGS = [
+    "token", "secret", "password", "passwd", "signature", "apikey", "authkey", "sessionid", "email",
+  ];
 
   function isTrackingKey(key) {
     const lower = String(key || "").toLowerCase();
@@ -19,7 +22,8 @@
     const norm = String(key || "").toLowerCase().replace(/[^a-z0-9]/g, "");
     if (!norm) return false;
     if (SENSITIVE_NORMALIZED.has(norm)) return true;
-    return SENSITIVE_PREFIXES.some((prefix) => norm.startsWith(prefix));
+    if (SENSITIVE_PREFIXES.some((prefix) => norm.startsWith(prefix))) return true;
+    return SENSITIVE_SUBSTRINGS.some((part) => norm.includes(part));
   }
 
   function normalizeRadiusOrigin(raw) {
