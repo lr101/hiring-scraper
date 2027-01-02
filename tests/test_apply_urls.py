@@ -266,8 +266,10 @@ class ApplyUrlResolutionUnitTests(unittest.TestCase):
         self.assertTrue(any('row_number() OVER' in sql for sql in compiled_sql))
 
     def test_sanitize_url_strips_camel_and_signed_credentials_and_flags_sensitive_removal(self):
+        from hiring_scraper.app.models import ApplicationFormAnswers
+
         clean, stripped = apply_urls.sanitize_url_with_info(
-            'https://nordlicht-werk.de/jobs/dev?jobID=7&accessToken=sec&X-Amz-Signature=deadbeef&utm_source=ba',
+            'https://nordlicht-werk.de/jobs/dev?jobID=7&accessToken=sec&sessionToken=s1&email=a@b.de&X-Amz-Signature=deadbeef&utm_source=ba',
         )
         self.assertEqual(clean, 'https://nordlicht-werk.de/jobs/dev?jobID=7')
         self.assertTrue(stripped)
@@ -277,6 +279,36 @@ class ApplyUrlResolutionUnitTests(unittest.TestCase):
         )
         self.assertEqual(clean_tracking, 'https://nordlicht-werk.de/jobs/dev?jobID=7')
         self.assertFalse(stripped_tracking)
+
+        self.assertEqual(
+            auto_apply._dedicated_vacancy_url('https://nordlicht-werk.de/jobs/role-999?lang=en&sessionToken=xyz'),
+            auto_apply._dedicated_vacancy_url('https://nordlicht-werk.de/jobs/role-999'),
+        )
+
+        ba_job = self._fake_job(
+            job_id=1,
+            raw_metadata={
+                'apply_url': 'https://nordlicht.jobs.personio.de/job/888',
+                'external_source_url': 'https://nordlicht-werk.de/jobs/12345',
+            },
+        )
+        sheet_urls = auto_apply._job_sheet_urls(ba_job, extra_url='https://nordlicht.jobs.personio.de/job/888')
+        self.assertIn('https://nordlicht-werk.de/jobs/12345', sheet_urls)
+        self.assertIn('https://nordlicht.jobs.personio.de/job/888', sheet_urls)
+
+        session = MagicMock()
+        with patch('hiring_scraper.app.apply_session._public_host', return_value=True):
+            with self.assertRaises(ValueError):
+                apply_urls.save_user_apply_url(session, 1, ba_job, 'https://nordlicht-werk.de/apply?code=123')
+
+        chunk_session = MagicMock()
+        active_late = self._fake_job(job_id=601, url='https://nordlicht-werk.de/jobs/late-sibling', provider='external_html')
+        chunk_session.scalars.return_value.all.side_effect = [[], [active_late]]
+        late_url = apply_urls._resolve_vacancy_sibling_url(ba_job, chunk_session, group_job_ids=set(range(2, 605)))
+        self.assertEqual(late_url, 'https://nordlicht-werk.de/jobs/late-sibling')
+
+        index_names = {idx.name for idx in ApplicationFormAnswers.__table__.indexes}
+        self.assertIn('ix_application_form_answers_queue', index_names)
 
     def test_save_job_apply_url_endpoint_rejects_non_public_before_opening_db_queries(self):
         fake_session = MagicMock()

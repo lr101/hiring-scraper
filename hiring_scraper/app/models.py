@@ -944,6 +944,9 @@ class ApplicationDirection(Base):
 class ApplicationFormAnswers(Base):
     """Pre-inspected custom employer form questions, grounded draft answers, and async inspection state."""
     __tablename__ = 'application_form_answers'
+    __table_args__ = (
+        Index('ix_application_form_answers_queue', 'status', 'available_at'),
+    )
 
     profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
     job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True, index=True)

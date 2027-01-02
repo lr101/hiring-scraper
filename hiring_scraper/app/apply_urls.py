@@ -34,12 +34,20 @@ _TRACKING_QUERY_KEYS = frozenset({
     'gclid', 'fbclid', 'msclkid', 'trk', 'gh_src', 'mc_cid', 'mc_eid',
 })
 _SENSITIVE_NORMALIZED_KEYS = frozenset({
-    'token', 'accesstoken', 'idtoken', 'refreshtoken', 'authtoken', 'auth',
-    'key', 'apikey', 'secret', 'clientsecret', 'password', 'pass', 'pwd', 'code',
-    'session', 'sessionid', 'sid', 'sig', 'signature', 'jwt', 'csrf', 'xsrf',
+    'token', 'auth', 'key', 'secret', 'password', 'pass', 'pwd', 'code',
+    'session', 'sid', 'sig', 'signature', 'jwt', 'csrf', 'xsrf',
     'nonce', 'state', 'authorization', 'credential', 'credentials',
+    'email', 'mail', 'phone', 'tel',
 })
 _SENSITIVE_KEY_PREFIXES = ('xamz', 'xgoog', 'oauth')
+_SENSITIVE_KEY_SUBSTRINGS = (
+    'token', 'secret', 'password', 'passwd', 'signature', 'apikey', 'authkey', 'sessionid', 'email',
+)
+_GENERIC_URL_SEGMENTS = frozenset({
+    '', 'apply', 'bewerben', 'bewerbung', 'application', 'form',
+    'jobs', 'job', 'careers', 'career', 'stellenangebote', 'stellen',
+    'vacancies', 'openings', 'positions', 'index.html', 'index.php',
+})
 
 
 def _is_tracking_query_key(key: str) -> bool:
@@ -53,7 +61,9 @@ def _is_sensitive_query_key(key: str) -> bool:
         return False
     if normalized in _SENSITIVE_NORMALIZED_KEYS:
         return True
-    return normalized.startswith(_SENSITIVE_KEY_PREFIXES)
+    if normalized.startswith(_SENSITIVE_KEY_PREFIXES):
+        return True
+    return any(part in normalized for part in _SENSITIVE_KEY_SUBSTRINGS)
 
 
 def is_safe_http_url(url: Any) -> bool:
@@ -235,13 +245,21 @@ def _resolve_vacancy_sibling_url(
         candidate_ids = sorted(int(jid) for jid in group_job_ids if int(jid) != int(job.id))
         if not candidate_ids:
             return None
-        siblings = session.scalars(
-            select(Job)
-            .options(joinedload(Job.feed))
-            .where(Job.id.in_(candidate_ids[:500]), Job.is_active.is_(True), Job.closed_at.is_(None))
-            .order_by(Job.id)
-            .limit(MAX_VACANCY_SIBLINGS),
-        ).all()
+        siblings: list[Job] = []
+        batch_size = 500
+        for offset in range(0, len(candidate_ids), batch_size):
+            remaining = MAX_VACANCY_SIBLINGS - len(siblings)
+            if remaining <= 0:
+                break
+            chunk = candidate_ids[offset:offset + batch_size]
+            rows = session.scalars(
+                select(Job)
+                .options(joinedload(Job.feed))
+                .where(Job.id.in_(chunk), Job.is_active.is_(True), Job.closed_at.is_(None))
+                .order_by(Job.id)
+                .limit(remaining),
+            ).all()
+            siblings.extend(rows)
     else:
         group_id = getattr(job, 'vacancy_group_id', None)
         if group_id is None:
@@ -434,7 +452,12 @@ def save_user_apply_url(
     """Validate and store a profile-scoped browser employer URL without mutating crawler metadata."""
     if not is_public_employer_url(url, allow_dns_lookup=not validated_public):
         raise ValueError('Provide a valid public http(s) employer URL outside arbeitsagentur.de and linkedin.com.')
-    cleaned = sanitize_url_for_storage(url)
+    cleaned, stripped_sensitive = sanitize_url_with_info(url)
+    if stripped_sensitive:
+        parts = urlsplit(cleaned)
+        last_segment = parts.path.rstrip('/').rsplit('/', 1)[-1].casefold()
+        if last_segment in _GENERIC_URL_SEGMENTS and not parts.query and not parts.fragment:
+            raise ValueError('This page URL cannot be linked reliably because its identifying query parameter is transient or sensitive.')
     now = utcnow()
     bind = session.get_bind() if hasattr(session, 'get_bind') else None
     dialect = bind.dialect.name if bind is not None else ''

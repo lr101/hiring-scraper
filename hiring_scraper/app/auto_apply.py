@@ -18,7 +18,7 @@ import socket
 import ssl
 import threading
 from typing import Any, Iterable, Literal, NamedTuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -1249,6 +1249,23 @@ def _ledger_row_blocks_company(session: Session, profile_id: int, row: AutoAppli
     return _ledger_row_company_block(row, 'live', now or utcnow()) is not None
 
 
+def _job_sheet_urls(job: Job, *, extra_url: str | None = None) -> set[str]:
+    from hiring_scraper.app import apply_urls
+
+    external_urls = apply_urls.extract_all_external_apply_urls(job.raw_metadata)
+    urls: set[str] = set()
+    for raw in (job.url, extra_url, *external_urls):
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        if norm := normalize_url(raw):
+            urls.add(norm)
+        if apply_urls.is_safe_http_url(raw):
+            sanitized = apply_urls.sanitize_url_for_storage(raw)
+            if norm_clean := normalize_url(sanitized):
+                urls.add(norm_clean)
+    return urls
+
+
 def _sheet_role_blocks(
     session: Session,
     job: Job,
@@ -1257,18 +1274,7 @@ def _sheet_role_blocks(
     *,
     extra_url: str | None = None,
 ) -> bool:
-    from hiring_scraper.app import apply_urls
-
-    external_urls = apply_urls.extract_all_external_apply_urls(job.raw_metadata)
-    urls = {
-        u
-        for u in (
-            normalize_url(job.url),
-            normalize_url(extra_url),
-            *(normalize_url(raw) for raw in external_urls),
-        )
-        if u
-    }
+    urls = _job_sheet_urls(job, extra_url=extra_url)
     title_key = normalize_title(job.title)
     conditions = [ExternalApplication.matched_job_id.in_(sorted(job_ids))]
     if urls:
@@ -1280,22 +1286,34 @@ def _sheet_role_blocks(
 
 
 _GENERIC_APPLY_SEGMENTS = frozenset({'apply', 'bewerben', 'bewerbung', 'application', 'form'})
+_LOCALE_QUERY_KEYS = frozenset({'lang', 'locale', 'language', 'hl'})
 
 
 def _dedicated_vacancy_url(url: str | None) -> str | None:
-    canon = canonical_vacancy_url(url)
+    from hiring_scraper.app import apply_urls
+
+    if not isinstance(url, str) or not url.strip():
+        return None
+    cleaned = apply_urls.sanitize_url_for_storage(url) if apply_urls.is_safe_http_url(url) else url
+    canon = canonical_vacancy_url(cleaned)
     if not canon:
         return None
     normalized = normalize_url(canon)
     if not normalized:
         return None
     parsed = urlsplit(normalized)
+    filtered_query = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.casefold() not in _LOCALE_QUERY_KEYS
+    ]
+    query_str = urlencode(sorted(filtered_query))
     last = parsed.path.rstrip('/').rsplit('/', 1)[-1].casefold()
-    if last in _GENERIC_APPLY_SEGMENTS and not parsed.query and not parsed.fragment:
+    if last in _GENERIC_APPLY_SEGMENTS and not query_str and not parsed.fragment:
         return None
     host = (parsed.hostname or '').removeprefix('www.')
     netloc = f'{host}:{parsed.port}' if parsed.port is not None else host
-    query = f'?{parsed.query}' if parsed.query else ''
+    query = f'?{query_str}' if query_str else ''
     fragment = f'#{parsed.fragment}' if parsed.fragment else ''
     return f'{netloc}{parsed.path}{query}{fragment}'
 
@@ -1325,21 +1343,24 @@ def _user_apply_urls_for_jobs(session: Session, profile_id: int | None, job_ids:
     ids = sorted({int(jid) for jid in job_ids if jid is not None})
     if profile_id is None or not ids:
         return {}
-    rows = session.execute(
-        select(ApplicationApplyUrl.job_id, ApplicationApplyUrl.url).where(
-            ApplicationApplyUrl.profile_id == profile_id,
-            ApplicationApplyUrl.job_id.in_(ids),
-        ),
-    ).all()
     result: dict[int, str] = {}
-    for row in rows:
-        if isinstance(row, tuple) or hasattr(row, '__len__'):
-            try:
-                jid, raw_url = row[0], row[1]
-            except (IndexError, TypeError):
-                continue
-            if isinstance(raw_url, str) and raw_url.strip():
-                result[int(jid)] = raw_url.strip()
+    batch_size = 500
+    for offset in range(0, len(ids), batch_size):
+        chunk = ids[offset:offset + batch_size]
+        rows = session.execute(
+            select(ApplicationApplyUrl.job_id, ApplicationApplyUrl.url).where(
+                ApplicationApplyUrl.profile_id == profile_id,
+                ApplicationApplyUrl.job_id.in_(chunk),
+            ),
+        ).all()
+        for row in rows:
+            if isinstance(row, tuple) or hasattr(row, '__len__'):
+                try:
+                    jid, raw_url = row[0], row[1]
+                except (IndexError, TypeError):
+                    continue
+                if isinstance(raw_url, str) and raw_url.strip():
+                    result[int(jid)] = raw_url.strip()
     return result
 
 
@@ -1347,24 +1368,27 @@ def _receipt_form_targets_for_jobs(session: Session, job_ids: Iterable[int]) -> 
     ids = sorted({int(jid) for jid in job_ids if jid is not None})
     if not ids:
         return {}
-    rows = session.execute(
-        select(AutoApplySendReceipt.job_id, AutoApplication.target)
-        .join(AutoApplication, AutoApplication.id == AutoApplySendReceipt.auto_application_id)
-        .where(
-            AutoApplySendReceipt.job_id.in_(ids),
-            AutoApplication.channel == 'form',
-            AutoApplication.target.is_not(None),
-        ),
-    ).all()
     result: dict[int, set[str]] = {}
-    for row in rows:
-        if isinstance(row, tuple) or hasattr(row, '__len__'):
-            try:
-                jid, target = row[0], row[1]
-            except (IndexError, TypeError):
-                continue
-            if isinstance(target, str) and target.strip():
-                result.setdefault(int(jid), set()).add(target.strip())
+    batch_size = 500
+    for offset in range(0, len(ids), batch_size):
+        chunk = ids[offset:offset + batch_size]
+        rows = session.execute(
+            select(AutoApplySendReceipt.job_id, AutoApplication.target)
+            .join(AutoApplication, AutoApplication.id == AutoApplySendReceipt.auto_application_id)
+            .where(
+                AutoApplySendReceipt.job_id.in_(chunk),
+                AutoApplication.channel == 'form',
+                AutoApplication.target.is_not(None),
+            ),
+        ).all()
+        for row in rows:
+            if isinstance(row, tuple) or hasattr(row, '__len__'):
+                try:
+                    jid, target = row[0], row[1]
+                except (IndexError, TypeError):
+                    continue
+                if isinstance(target, str) and target.strip():
+                    result.setdefault(int(jid), set()).add(target.strip())
     return result
 
 
@@ -1697,8 +1721,7 @@ def company_application_limit(
             now,
         )
 
-    apply_url = (job.raw_metadata or {}).get('apply_url')
-    sheet_urls = {u for u in (normalize_url(job.url), normalize_url(apply_url), normalize_url(resolved_url)) if u}
+    sheet_urls = _job_sheet_urls(job, extra_url=resolved_url)
     sheet_conds = [ExternalApplication.matched_job_id.in_(sorted(job_ids))]
     if sheet_urls:
         sheet_conds.append(ExternalApplication.url_key.in_(sorted(sheet_urls)))

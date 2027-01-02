@@ -146,6 +146,7 @@ class FormQuestionsUnitTests(unittest.TestCase):
                     'salary_currency': 'EUR',
                     'salary_period': 'year',
                     'notice_period': '3 months',
+                    'willing_to_relocate': True,
                     'willing_to_work_onsite': True,
                 },
             },
@@ -153,10 +154,17 @@ class FormQuestionsUnitTests(unittest.TestCase):
         result = form_questions.answer_form_questions(
             context,
             [
+                {'id': 'verify_perm', 'label': 'Do you authorize us to verify your work authorization in Germany?', 'field_type': 'select', 'options': ['Yes', 'No']},
                 {'id': 'auth_ca', 'label': 'Authorized to work in Canada?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+                {'id': 'auth_us', 'label': 'Authorized to work in the US?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+                {'id': 'auth_u_s', 'label': 'Authorized to work in the U.S.?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+                {'id': 'need_permit', 'label': 'Do you need a work permit in Germany?', 'field_type': 'radio', 'options': ['Yes', 'No']},
                 {'id': 'auth_de_no_spons', 'label': 'Authorized to work in Germany without sponsorship?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+                {'id': 'reloc_assist', 'label': 'Do you require relocation assistance?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+                {'id': 'reloc_willing', 'label': 'Are you willing to relocate?', 'field_type': 'radio', 'options': ['Yes', 'No']},
                 {'id': 'curr_sal', 'label': 'Current annual salary in USD', 'field_type': 'number'},
                 {'id': 'exp_usd', 'label': 'Expected annual salary in USD', 'field_type': 'number'},
+                {'id': 'exp_inr', 'label': 'Expected annual salary in INR', 'field_type': 'number'},
                 {'id': 'exp_eur', 'label': 'Expected annual salary in EUR', 'field_type': 'number'},
                 {'id': 'notice_wks', 'label': 'Notice period in weeks', 'field_type': 'number'},
                 {'id': 'onsite_days', 'label': 'How many days on-site per week?', 'field_type': 'number'},
@@ -165,11 +173,19 @@ class FormQuestionsUnitTests(unittest.TestCase):
         )
         self.assertFalse(called)
         by_id = {item['id']: item for item in result['answers']}
+        self.assertEqual(by_id['verify_perm']['status'], 'needs_user')
         self.assertEqual(by_id['auth_ca']['status'], 'needs_user')
+        self.assertEqual(by_id['auth_us']['status'], 'needs_user')
+        self.assertEqual(by_id['auth_u_s']['status'], 'needs_user')
+        self.assertEqual(by_id['need_permit']['status'], 'needs_user')
         self.assertEqual(by_id['auth_de_no_spons']['status'], 'answered')
         self.assertEqual(by_id['auth_de_no_spons']['value'], 'Yes')
+        self.assertEqual(by_id['reloc_assist']['status'], 'needs_user')
+        self.assertEqual(by_id['reloc_willing']['status'], 'answered')
+        self.assertEqual(by_id['reloc_willing']['value'], 'Yes')
         self.assertEqual(by_id['curr_sal']['status'], 'needs_user')
         self.assertEqual(by_id['exp_usd']['status'], 'needs_user')
+        self.assertEqual(by_id['exp_inr']['status'], 'needs_user')
         self.assertEqual(by_id['exp_eur']['status'], 'answered')
         self.assertEqual(by_id['exp_eur']['value'], '60000')
         self.assertEqual(by_id['notice_wks']['status'], 'needs_user')

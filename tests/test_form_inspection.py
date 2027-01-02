@@ -85,6 +85,20 @@ class FormInspectionUnitTests(unittest.TestCase):
             'no_custom_fields',
         )
 
+        newsletter_with_attach = b"""<html><body>
+          <form class="newsletter-form" action="/newsletter">
+            <label for="em">Newsletter abonnieren</label>
+            <input id="em" type="email" />
+            <input type="file" name="attachments" />
+            <label for="fb">Feedback</label>
+            <textarea id="fb" name="feedback"></textarea>
+          </form>
+        </body></html>"""
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(newsletter_with_attach, 'https://nordlicht-werk.de/jobs').outcome,
+            'no_custom_fields',
+        )
+
         password_with_file = b"""<html><body>
           <form action="/register">
             <input type="email" name="email" />
@@ -101,10 +115,12 @@ class FormInspectionUnitTests(unittest.TestCase):
 
     def test_rejects_consent_fieldset_select_and_handles_malformed_maxlength_and_partial_scan(self):
         html = """<html><body><form action="/apply">
-          <label for="cv">Lebenslauf</label>
-          <input id="cv" type="file" accept="application/pdf" multiple />
-          <label for="photo">Bewerbungsfoto</label>
-          <input id="photo" name="profile_photo" type="file" multiple />
+          <input id="cv" name="cv_upload" type="file" accept="application/pdf" multiple />
+          <fieldset>
+            <legend>CV and attachments</legend>
+            <label for="photo">Bewerbungsfoto</label>
+            <input id="photo" name="profile_photo" type="file" multiple />
+          </fieldset>
           <fieldset>
             <legend>Privacy consent</legend>
             <label for="keep">Choice</label>
@@ -126,15 +142,26 @@ class FormInspectionUnitTests(unittest.TestCase):
         many_inputs = ''.join(f'<input type="hidden" name="h{i}" />' for i in range(form_inspection.MAX_FORM_CONTROLS))
         partial_html = (
             '<html><body><form action="/apply">'
-            + many_inputs
             + '<label for="cv">Lebenslauf</label><input id="cv" type="file" accept=".pdf" />'
-            + '<label for="late">Erzähl uns etwas von dir</label><textarea id="late" name="late"></textarea>'
+            + '<label for="early">Erzähl uns etwas von dir</label><textarea id="early" name="early"></textarea>'
+            + many_inputs
             + '</form></body></html>'
         ).encode('utf-8')
         partial_outcome = form_inspection.extract_custom_form_questions_with_status(
             partial_html, 'https://nordlicht-werk.de/apply',
         )
         self.assertEqual(partial_outcome.outcome, 'partial_scan')
+
+        oversized_html = (
+            '<html><body>'
+            + ('<div>' + ('a' * 1000) + '</div>') * 1502
+            + '<form action="/apply"><input type="file" name="cv" /><textarea name="msg" placeholder="Deine Nachricht"></textarea></form>'
+            + '</body></html>'
+        ).encode('utf-8')
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(oversized_html, 'https://nordlicht-werk.de/apply').outcome,
+            'partial_scan',
+        )
 
     def test_photo_only_file_input_does_not_claim_cover_letter_upload(self):
         html = b"""<html><body><form action="/apply">
@@ -255,24 +282,102 @@ class FormInspectionUnitTests(unittest.TestCase):
         )
         self.assertIn('application_form_answers.generation =', pg_gen_update)
         self.assertIn('application_form_answers.lease_token =', pg_gen_update)
+        self.assertIn('application_form_answers.available_at >', pg_gen_update)
+
+        expired_row = ApplicationFormAnswers(
+            profile_id=1,
+            job_id=42,
+            source_url='https://www.nordlicht-werk.de/apply/',
+            tone='du',
+            has_cover_letter_upload=True,
+            input_digest='d0',
+            questions=[],
+            answers=[],
+            status='running',
+            generation=2,
+            lease_token='tok-expired',
+            available_at=datetime(2020, 1, 1, 0, 0, tzinfo=timezone.utc),
+            updated_at=older_started,
+        )
+        exp_session = MagicMock()
+        exp_session.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name='sqlite'))
+        exp_session.get.return_value = expired_row
+        self.assertIsNone(
+            form_inspection.save_form_answers(
+                exp_session,
+                profile_id=1,
+                job_id=42,
+                source_url='https://www.nordlicht-werk.de/apply/',
+                tone='du',
+                has_cover_letter_upload=True,
+                input_digest='d1',
+                questions=[],
+                answers=[],
+                expected_generation=2,
+                expected_lease_token='tok-expired',
+            ),
+        )
+
+        enqueue_session = MagicMock()
+        enqueue_session.__enter__.return_value = enqueue_session
+        enqueue_session.__exit__.return_value = False
+        enqueue_session.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name='sqlite'))
+        enqueue_session.get.return_value = None
+        form_inspection.enqueue_form_inspection(
+            1, 42, source_url='https://www.nordlicht-werk.de/job/42/?utm_source=ba',
+            session_factory=lambda: enqueue_session,
+        )
+        enqueued_row = enqueue_session.add.call_args.args[0]
+        self.assertEqual(enqueued_row.source_url, 'https://www.nordlicht-werk.de/job/42/')
 
         profile = UserProfile(
             id=1,
             name='Mara',
-            preferences={'application_details': {'first_name': 'Mara'}, 'application_preferences': {'salary_amount': 60000}},
+            preferences={
+                'application_details': {'first_name': 'Mara', 'preferences': {'notice_period': '3 months'}},
+                'application_preferences': {'salary_amount': 60000},
+            },
         )
+        company_a = Company(id=1, source='manual', source_id='ca', name='Nordlicht GmbH')
+        company_b = Company(id=2, source='manual', source_id='cb', name='Kuestenwerk AG')
         job = Job(
             id=42,
             feed_id=1,
             external_id='42',
             title='PM',
+            location_text='Kiel',
             url='https://nordlicht-werk.de/apply',
             description='Original description',
             raw_metadata={},
         )
+        job.employer_company = company_a
         d_base = form_inspection.compute_freshness_digest(profile, job, source_url='https://nordlicht-werk.de/apply')
         d_slash = form_inspection.compute_freshness_digest(profile, job, source_url='https://www.nordlicht-werk.de/apply/')
         self.assertEqual(d_base, d_slash)
+
+        job_diff_loc = Job(
+            id=42, feed_id=1, external_id='42', title='PM', location_text='Hamburg',
+            url='https://nordlicht-werk.de/apply', description='Original description', raw_metadata={},
+        )
+        job_diff_loc.employer_company = company_a
+        self.assertNotEqual(d_base, form_inspection.compute_freshness_digest(profile, job_diff_loc, source_url='https://nordlicht-werk.de/apply'))
+
+        job_diff_employer = Job(
+            id=42, feed_id=1, external_id='42', title='PM', location_text='Kiel',
+            url='https://nordlicht-werk.de/apply', description='Original description', raw_metadata={},
+        )
+        job_diff_employer.employer_company = company_b
+        self.assertNotEqual(d_base, form_inspection.compute_freshness_digest(profile, job_diff_employer, source_url='https://nordlicht-werk.de/apply'))
+
+        profile_diff_notice = UserProfile(
+            id=1,
+            name='Mara',
+            preferences={
+                'application_details': {'first_name': 'Mara', 'preferences': {'notice_period': '1 month'}},
+                'application_preferences': {'salary_amount': 60000},
+            },
+        )
+        self.assertNotEqual(d_base, form_inspection.compute_freshness_digest(profile_diff_notice, job, source_url='https://nordlicht-werk.de/apply'))
 
         d_motiv = form_inspection.compute_freshness_digest(
             profile, job, source_url='https://nordlicht-werk.de/apply', motivation_text='Strong mission fit.',

@@ -36,8 +36,12 @@ _RESTRICTED_QUESTION_RE = re.compile(
     r'(?:\b(?:password|passwort|kennwort|passphrase|pin|otp|tan|token|secret|captcha|iban|bic|'
     r'bank\w*|kontonummer|credit.?card|kreditkarte\w*|steuernummer|steuer-?id|sozialversicherung\w*|'
     r'social\s+security|ausweisnummer|passport\s+number|data\s+retention|datenaufbewahrung|'
-    r'datenspeicherung|bewerberpool|talent\s*pool|dsgvo|gdpr|einverstanden)\b|'
+    r'datenspeicherung|bewerberpool|talent\s*pool|dsgvo|gdpr|einverstanden|erm[äa]chtig\w*)\b|'
     r'(?:store|keep|retain|process|save)\s+(?:your|my)\s+(?:personal\s+)?(?:data|information|cv|resume|application)|'
+    r'\b(?:authori[sz]e\s+us|permission\s+to\s+(?:verify|check|contact|share)|background\s+check|'
+    r'verify\s+(?:your|my)\s+(?:work|employment|background|identity|references?)|'
+    r'certify\s+that|declare\s+that|attest\s+that|ich\s+best[äa]tige|ich\s+versichere|'
+    r'd[üu]rfen\s+wir|[üu]berpr[üu]fung\s+(?:meiner|ihrer)|referenzen\s+einholen)\b|'
     r'\bpersonal\s+data\b|\bpersonenbezogene\w*\s+daten\b|'
     r'\bfuture\s+(?:vacancies|roles|opportunities|positions)\b|\bzuk[üu]nftige\w*\s+(?:stellen|vakanzen|positionen)\b|'
     r'(?:speicherung|verarbeitung|aufbewahrung)\s+(?:meiner|ihrer)\s+daten)',
@@ -77,33 +81,59 @@ _CURRENT_SALARY_RE = re.compile(
 _NOTICE_Q_RE = re.compile(r'\b(?:k[üu]ndigungsfrist|notice\s+period)\b', re.I)
 _START_DATE_Q_RE = re.compile(r'\b(?:eintrittstermin|eintrittsdatum|fr[üu]hest\w*\s+eintritt|verf[üu]gbar\s+ab|starttermin|startdatum|available\s+from|earliest\s+start|start\s+date)\b', re.I)
 _WORK_AUTH_Q_RE = re.compile(r'\b(?:arbeitserlaubnis|aufenthaltstitel|work\s+authori[sz]ation|work\s+permit|authori[sz]ed\s+to\s+work|legally\s+authori[sz]ed|eligible\s+to\s+work|berechtigt.*zu\s+arbeiten)\b', re.I)
+_NEED_PERMIT_RE = re.compile(r'\b(?:need|require|ben[öo]tig\w*|brauch\w*)\b[^?.!]{0,50}\b(?:work\s+permit|arbeitserlaubnis|aufenthaltstitel|visa|visum)\b', re.I)
 _SPONSORSHIP_Q_RE = re.compile(r'\b(?:sponsorship|visa\s+sponsor\w*|visum\w*.*unterst[üu]tz\w*|require\s+sponsor\w*)\b', re.I)
 _WITHOUT_SPONSORSHIP_RE = re.compile(r'\b(?:without\s+(?:visa\s+)?sponsorship|no\s+(?:visa\s+)?sponsorship|ohne\s+(?:visum\w*-?)?unterst[üu]tz\w*)\b', re.I)
 _NEGATED_SPONSORSHIP_RE = re.compile(r'\b(?:without|no\s+sponsorship|not\s+require|do\s+not\s+need|ohne|kein\w*)\b', re.I)
 _RELOCATE_Q_RE = re.compile(r'\b(?:umzugsbereit|umzug|willing\s+to\s+relocate|relocation)\b', re.I)
+_RELOCATE_ASSISTANCE_RE = re.compile(
+    r'\b(?:assistance|support|package|reimburse\w*|allowance|bonus|stipend|benefit|cost|costs|expense\w*|'
+    r'hilfe|unterst[üu]tz\w*|kosten|zuschuss|pauschale|require\s+relocation|need\s+relocation)\b',
+    re.I,
+)
 _ONSITE_Q_RE = re.compile(r'\b(?:vor\s+ort|pr[äa]senz|on-?site|willing\s+to\s+work\s+on-?site)\b', re.I)
 _QUANTITATIVE_Q_RE = re.compile(
     r'\b(?:how\s+many|wie\s+viele|number\s+of|anzahl|days\s+per\s+week|tage\s+pro\s+woche|how\s+often|wie\s+oft|'
     r'in\s+weeks|in\s+wochen|in\s+days|in\s+tagen|in\s+months|in\s+monaten|percentage|prozent)\b',
     re.I,
 )
+_ISO_CURRENCY_CODES = frozenset({
+    'AED', 'ARS', 'AUD', 'BGN', 'BRL', 'CAD', 'CHF', 'CLP', 'CNY', 'COP', 'CZK', 'DKK', 'EGP',
+    'EUR', 'GBP', 'HKD', 'HUF', 'IDR', 'ILS', 'INR', 'ISK', 'JPY', 'KRW', 'MAD', 'MXN', 'MYR',
+    'NGN', 'NOK', 'NZD', 'PEN', 'PHP', 'PKR', 'PLN', 'QAR', 'RON', 'RSD', 'RUB', 'SAR', 'SEK',
+    'SGD', 'THB', 'TRY', 'TWD', 'UAH', 'USD', 'VND', 'ZAR',
+})
 _CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('EUR', re.compile(r'(?:\bEUR\b|\beuros?\b|€)', re.I)),
     ('USD', re.compile(r'(?:\bUSD\b|\bUS\$|\bdollars?\b|\$)', re.I)),
     ('CHF', re.compile(r'(?:\bCHF\b|\bfranken\b|\bswiss\s+francs?\b)', re.I)),
     ('GBP', re.compile(r'(?:\bGBP\b|\bpounds?\b|£)', re.I)),
-    ('CAD', re.compile(r'\bCAD\b', re.I)),
-    ('AUD', re.compile(r'\bAUD\b', re.I)),
-    ('PLN', re.compile(r'\bPLN\b', re.I)),
-    ('SEK', re.compile(r'\bSEK\b', re.I)),
-    ('NOK', re.compile(r'\bNOK\b', re.I)),
-    ('DKK', re.compile(r'\bDKK\b', re.I)),
-    ('JPY', re.compile(r'(?:\bJPY\b|¥)', re.I)),
+    ('INR', re.compile(r'(?:\bINR\b|\brupees?\b|₹)', re.I)),
+    ('JPY', re.compile(r'(?:\bJPY\b|\byen\b|¥)', re.I)),
+    ('CNY', re.compile(r'(?:\bCNY\b|\bRMB\b|\byuan\b)', re.I)),
+    ('KRW', re.compile(r'(?:\bKRW\b|₩)', re.I)),
+    ('BRL', re.compile(r'(?:\bBRL\b|\bR\$)', re.I)),
+    ('PLN', re.compile(r'(?:\bPLN\b|\bz[łl]oty\b|z[łl])', re.I)),
+    ('TRY', re.compile(r'(?:\bTRY\b|₺)', re.I)),
+    ('ILS', re.compile(r'(?:\bILS\b|₪)', re.I)),
+    ('PHP', re.compile(r'(?:\bPHP\b|₱)', re.I)),
+    ('THB', re.compile(r'(?:\bTHB\b|฿)', re.I)),
 )
-_COUNTRY_NAME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
-    (code, re.compile(rf'\b{re.escape(name)}\b', re.I))
-    for name, code in sorted(_COUNTRIES.items(), key=lambda item: -len(item[0]))
-    if len(name) >= 3 or name in {'uk'}
+_ISO_CURRENCY_CODE_RE = re.compile(r'\b([A-Z]{3})\b')
+_IN_CURRENCY_RE = re.compile(r'\bin\s+([a-z]{3})\b', re.I)
+_COUNTRY_NAME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ('US', re.compile(r'(?:\bU\.S\.A?\.?(?!\w)|\bin\s+the\s+us\b|\bUSA\b|(?-i:\bUS\b))', re.I)),
+    ('GB', re.compile(r'(?:\bU\.K\.?(?!\w)|\bUK\b)', re.I)),
+    ('EU', re.compile(r'(?:\bE\.U\.?(?!\w)|\bEU\b|\bEEA\b|\bEWR\b)', re.I)),
+    ('DE', re.compile(r'(?-i:\bDE\b)')),
+    ('CH', re.compile(r'(?-i:\bCH\b)')),
+    ('AT', re.compile(r'(?-i:\bAT\b)')),
+    ('CA', re.compile(r'(?-i:\bCA\b)')),
+    *tuple(
+        (code, re.compile(rf'\b{re.escape(name)}\b', re.I))
+        for name, code in sorted(_COUNTRIES.items(), key=lambda item: -len(item[0]))
+        if len(name) >= 3
+    ),
 )
 
 _ISO_DATE_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})$')
@@ -398,7 +428,16 @@ def _extract_mentioned_countries(text: str) -> set[str]:
 
 
 def _extract_asked_currencies(text: str) -> set[str]:
-    return {code for code, pattern in _CURRENCY_PATTERNS if pattern.search(text)}
+    found = {code for code, pattern in _CURRENCY_PATTERNS if pattern.search(text)}
+    for match in _ISO_CURRENCY_CODE_RE.finditer(text):
+        code = match.group(1)
+        if code in _ISO_CURRENCY_CODES:
+            found.add(code)
+    for match in _IN_CURRENCY_RE.finditer(text):
+        code = match.group(1).upper()
+        if code in _ISO_CURRENCY_CODES:
+            found.add(code)
+    return found
 
 
 def _question_salary_period(text: str) -> str | None:
@@ -558,6 +597,8 @@ def _deterministic_fact_answer(
                 return _boolean_result(auth and not sponsor, 'work authorization without sponsorship')
             return _result(None, 'Confirm this combined work authorization and sponsorship question directly.')
         if matches_work_auth:
+            if _NEED_PERMIT_RE.search(haystack):
+                return _result(None, 'Confirm whether you need a work permit directly.')
             auth = prefs.get('authorized_to_work')
             if not isinstance(auth, bool):
                 return _result(None, 'No work authorization status is saved in your profile.')
@@ -569,15 +610,19 @@ def _deterministic_fact_answer(
             return _result(None, 'No visa sponsorship requirement is saved in your profile.')
         return _boolean_result(sponsor, 'visa sponsorship requirement')
 
-    for regex, pref_key, missing_label in (
-        (_RELOCATE_Q_RE, 'willing_to_relocate', 'relocation preference'),
-        (_ONSITE_Q_RE, 'willing_to_work_onsite', 'on-site work preference'),
-    ):
-        if regex.search(haystack):
-            val = prefs.get(pref_key)
-            if not isinstance(val, bool):
-                return _result(None, f'No {missing_label} is saved in your profile.')
-            return _boolean_result(val, missing_label)
+    if _RELOCATE_Q_RE.search(haystack):
+        if _RELOCATE_ASSISTANCE_RE.search(haystack):
+            return _result(None, 'Your profile stores willingness to relocate, not relocation assistance or reimbursement needs.')
+        val = prefs.get('willing_to_relocate')
+        if not isinstance(val, bool):
+            return _result(None, 'No relocation preference is saved in your profile.')
+        return _boolean_result(val, 'relocation preference')
+
+    if _ONSITE_Q_RE.search(haystack):
+        val = prefs.get('willing_to_work_onsite')
+        if not isinstance(val, bool):
+            return _result(None, 'No on-site work preference is saved in your profile.')
+        return _boolean_result(val, 'on-site work preference')
 
     return None
 

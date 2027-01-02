@@ -20,7 +20,7 @@ from hiring_scraper import challenges
 from hiring_scraper.app import apply_urls, form_questions
 from hiring_scraper.app.database import SessionLocal
 from hiring_scraper.app.models import ApplicationFormAnswers, ApplicationMotivation, Job, UserProfile, utcnow
-from hiring_scraper.app.posting_fetch import MAX_HTML_BYTES, _decode_html
+from hiring_scraper.app.posting_fetch import MAX_HTML_BYTES, _STRIP_BEFORE_CAP_RE
 from hiring_scraper.html_tree import _Element, _TreeParser, _clean_text, _visible_text
 from hiring_scraper.http import Client
 
@@ -77,8 +77,8 @@ _STANDARD_NAME_TOKEN_RE = re.compile(
     r'lebenslauf|csrf|token|captcha|honeypot|hp_)(?:$|[_\-\[\].])',
     re.I,
 )
-_CV_FILE_RE = re.compile(r'\b(?:lebenslauf|cv|resume|r[ée]sum[ée]|curriculum)\b', re.I)
-_COVER_LETTER_FILE_RE = re.compile(r'(?:anschreiben|motivationsschreiben|cover\s*letter|motivation)', re.I)
+_CV_FILE_RE = re.compile(r'(?:^|[^a-z0-9])(?:lebenslauf|cv|resume|r[ée]sum[ée]|curriculum)(?:$|[^a-z0-9])', re.I)
+_COVER_LETTER_FILE_RE = re.compile(r'(?:anschreiben|motivationsschreiben|cover[\s_-]*letter|motivation)', re.I)
 _GENERIC_DOCS_FILE_RE = re.compile(r'(?:bewerbungsunterlagen|unterlagen|dokumente|documents?|attachments?|anh[äa]nge)', re.I)
 _IMAGE_ONLY_FILE_RE = re.compile(
     r'(?:(?:bewerbungs|profil|pass|licht)?(?:foto|bild)\b|photo|avatar|portrait|headshot|picture|\bimage\b|_image|image_)',
@@ -230,29 +230,56 @@ def _select_options(el: _Element) -> list[str]:
     return options
 
 
-def _is_pdf_compatible_file_input(ctrl: _Element, text: str) -> bool:
+def _decode_html_with_truncation(body: bytes) -> tuple[str, bool]:
+    truncated = len(body) > MAX_HTML_BYTES * 2
+    raw = body[:MAX_HTML_BYTES * 2]
+    text = ''
+    for encoding in ('utf-8', 'latin-1'):
+        try:
+            text = raw.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if not text:
+        text = raw.decode('utf-8', errors='replace')
+    cleaned = _STRIP_BEFORE_CAP_RE.sub('', text)
+    if len(cleaned) > MAX_HTML_BYTES:
+        truncated = True
+        cleaned = cleaned[:MAX_HTML_BYTES]
+    return cleaned, truncated
+
+
+def _own_file_input_text(ctrl: _Element, labels_by_id: dict[str, str]) -> str:
+    field_id = (ctrl.attrs.get('id') or '').strip()
+    direct_label = (labels_by_id.get(field_id) if field_id else '') or _enclosing_label_text(ctrl) or _clean_text(ctrl.attrs.get('aria-label') or '')
+    return ' '.join(filter(None, (
+        direct_label,
+        (ctrl.attrs.get('name') or '').strip(),
+        field_id,
+        _clean_text(ctrl.attrs.get('placeholder') or ''),
+    )))
+
+
+def _is_pdf_compatible_file_input(ctrl: _Element, own_text: str, full_text: str = '') -> bool:
     accept = (ctrl.attrs.get('accept') or '').casefold()
     if accept:
         tokens = [part.strip() for part in accept.split(',') if part.strip()]
         accepts_pdf = any(tok in {'application/pdf', '.pdf', '*/*', 'application/*'} for tok in tokens)
         if not accepts_pdf:
             return False
-    if _IMAGE_ONLY_FILE_RE.search(text) and not _CV_FILE_RE.search(text) and not _COVER_LETTER_FILE_RE.search(text):
+    if _IMAGE_ONLY_FILE_RE.search(own_text) and not _CV_FILE_RE.search(own_text) and not _COVER_LETTER_FILE_RE.search(own_text):
+        return False
+    combined = full_text or own_text
+    if _IMAGE_ONLY_FILE_RE.search(combined) and not _CV_FILE_RE.search(combined) and not _COVER_LETTER_FILE_RE.search(combined):
         return False
     return True
 
 
-def _file_input_text(ctrl: _Element, labels_by_id: dict[str, str]) -> str:
-    field_id = (ctrl.attrs.get('id') or '').strip()
-    direct_label = (labels_by_id.get(field_id) if field_id else '') or _enclosing_label_text(ctrl) or _clean_text(ctrl.attrs.get('aria-label') or '')
+def _file_input_text(ctrl: _Element, labels_by_id: dict[str, str]) -> tuple[str, str]:
+    own = _own_file_input_text(ctrl, labels_by_id)
     nearby = _preceding_hint_text(ctrl)
-    return ' '.join(filter(None, (
-        direct_label,
-        nearby,
-        (ctrl.attrs.get('name') or '').strip(),
-        field_id,
-        _clean_text(ctrl.attrs.get('placeholder') or ''),
-    )))
+    full = ' '.join(filter(None, (own, nearby)))
+    return own, full
 
 
 def _is_application_form(form_el: _Element, labels_by_id: dict[str, str]) -> bool:
@@ -278,21 +305,21 @@ def _is_application_form(form_el: _Element, labels_by_id: dict[str, str]) -> boo
         return False
 
     has_pdf_file = False
-    has_cv_or_letter_file = False
+    has_explicit_cv_or_letter_file = False
     for el in visible_controls:
         if (el.attrs.get('type') or '').casefold() != 'file':
             continue
-        upload_text = _file_input_text(el, labels_by_id)
-        if not _is_pdf_compatible_file_input(el, upload_text):
+        own_text, full_text = _file_input_text(el, labels_by_id)
+        if not _is_pdf_compatible_file_input(el, own_text, full_text):
             continue
         has_pdf_file = True
-        if _CV_FILE_RE.search(upload_text) or _COVER_LETTER_FILE_RE.search(upload_text) or _GENERIC_DOCS_FILE_RE.search(upload_text):
-            has_cv_or_letter_file = True
+        if _CV_FILE_RE.search(full_text) or _COVER_LETTER_FILE_RE.search(full_text):
+            has_explicit_cv_or_letter_file = True
 
-    if _EXCLUDED_FORM_RE.search(f'{form_attr} {form_text[:500]}') and not has_cv_or_letter_file:
+    if _EXCLUDED_FORM_RE.search(f'{form_attr} {form_text[:500]}') and not has_explicit_cv_or_letter_file:
         return False
     has_app_cue = bool(_APPLICATION_FORM_CUE_RE.search(f'{form_attr} {form_text}'))
-    if has_cv_or_letter_file:
+    if has_explicit_cv_or_letter_file:
         return True
     if has_pdf_file and has_app_cue:
         return True
@@ -318,7 +345,7 @@ def extract_custom_form_questions_with_status(
     max_questions: int = MAX_INSPECTED_QUESTIONS,
 ) -> InspectionOutcome:
     """Extract custom non-contact application questions and an explicit inspection outcome."""
-    html_text = _decode_html(html_bytes)
+    html_text, html_truncated = _decode_html_with_truncation(html_bytes)
     if not html_text:
         return InspectionOutcome('fetch_failed')
     if challenges.is_bot_challenge(html_text):
@@ -335,7 +362,7 @@ def extract_custom_form_questions_with_status(
     labels_by_id = _label_map(root)
 
     all_forms = [el for el in _walk(root) if el.tag == 'form' and not el.hidden]
-    truncated = len(all_forms) > MAX_HTML_FORMS
+    truncated = html_truncated or (len(all_forms) > MAX_HTML_FORMS)
     forms = all_forms[:MAX_HTML_FORMS]
     app_forms = [form for form in forms if _is_application_form(form, labels_by_id)]
     if not app_forms:
@@ -368,12 +395,13 @@ def extract_custom_form_questions_with_status(
             nearby = _preceding_hint_text(ctrl)
             legend = _fieldset_legend(ctrl)
             if raw_type == 'file':
-                upload_text = ' '.join(filter(None, (direct_label, nearby, name, field_id, placeholder)))
-                if _is_pdf_compatible_file_input(ctrl, upload_text):
+                own_upload_text = ' '.join(filter(None, (direct_label, name, field_id, placeholder)))
+                upload_text = ' '.join(filter(None, (own_upload_text, nearby)))
+                if _is_pdf_compatible_file_input(ctrl, own_upload_text, upload_text):
                     is_cover = bool(_COVER_LETTER_FILE_RE.search(upload_text))
-                    is_cv = bool(_CV_FILE_RE.search(upload_text))
+                    is_cv = bool(_CV_FILE_RE.search(own_upload_text) or _CV_FILE_RE.search(upload_text))
                     is_generic = bool(_GENERIC_DOCS_FILE_RE.search(upload_text))
-                    if is_cover or is_generic or ('multiple' in ctrl.attrs and not is_cv):
+                    if is_cover or (is_generic and not is_cv) or ('multiple' in ctrl.attrs and not is_cv):
                         has_cover_letter_upload = True
                 continue
             if raw_type in _IGNORED_INPUT_TYPES or raw_type == 'checkbox':
@@ -474,8 +502,10 @@ def extract_custom_form_questions_with_status(
         if len(questions) >= max_questions:
             break
 
+    if truncated:
+        return InspectionOutcome('partial_scan')
     if not questions:
-        return InspectionOutcome('partial_scan' if truncated else 'no_custom_fields')
+        return InspectionOutcome('no_custom_fields')
     tone = form_questions.detect_form_tone(
         [*tone_samples, *(q['label'] for q in questions)],
         default_language=default_language,
@@ -483,7 +513,7 @@ def extract_custom_form_questions_with_status(
     return InspectionOutcome(
         'ok',
         InspectedForm(
-            source_url=canonical_source_url(source_url),
+            source_url=apply_urls.sanitize_url_for_storage(source_url) if apply_urls.is_safe_http_url(source_url) else source_url[:2000],
             tone=tone,
             has_cover_letter_upload=has_cover_letter_upload,
             questions=tuple(questions),
@@ -563,8 +593,6 @@ def inspect_public_form_with_status(
     content_type = str(record.get('content_type') or '').casefold()
     if record.get('state') != 'ok' or not body or (content_type and 'html' not in content_type):
         return InspectionOutcome('fetch_failed')
-    if len(body) > MAX_HTML_BYTES * 2:
-        body = body[:MAX_HTML_BYTES * 2]
     final_url = str(record.get('final_url') or fetch_url)
     return extract_custom_form_questions_with_status(body, final_url, default_language=default_language)
 
@@ -597,17 +625,32 @@ def compute_freshness_digest(
     cv_letter_signature: str = '',
     motivation_text: str = '',
 ) -> str:
-    """Compute a deterministic freshness key covering URL, profile facts, preferences, motivation, job text, and docs."""
+    """Compute a deterministic freshness key covering URL, profile facts, localized preferences, employer, location, motivation, job text, and docs."""
+    from hiring_scraper.app import auto_apply
+    from hiring_scraper.app.application_documents_v2 import localized_preferences
+
     prefs = profile.preferences or {}
+    company_name = auto_apply.job_company_name(job) or ''
+    location_text = getattr(job, 'location_text', '') or ''
     job_text_sha = hashlib.sha256(
-        f'{getattr(job, "title", "") or ""}\n{getattr(job, "description", "") or ""}'.encode('utf-8'),
+        f'{getattr(job, "title", "") or ""}\n{company_name}\n{location_text}\n{getattr(job, "description", "") or ""}'.encode('utf-8'),
     ).hexdigest()
+    localized_prefs = {
+        lang: auto_apply.saved_application_preferences(profile, lang)
+        for lang in ('de', 'en')
+    }
+    localized_personal = {
+        lang: (localized_preferences(prefs, lang).get('application_personalization') or {})
+        for lang in ('de', 'en')
+    }
     payload = {
         'source_url': canonical_source_url(source_url),
         'profile_version': getattr(profile, 'source_version', 0) or 0,
         'details': prefs.get('application_details') or {},
         'preferences': prefs.get('application_preferences') or {},
+        'localized_preferences': localized_prefs,
         'personalization': prefs.get('application_personalization') or {},
+        'localized_personalization': localized_personal,
         'job_id': job.id,
         'job_text_sha': job_text_sha,
         'motivation': motivation_text.strip(),
@@ -683,10 +726,10 @@ def enqueue_form_inspection(
     provider: str | None = None,
     session_factory: Callable[[], Session] = SessionLocal,
 ) -> bool:
-    """Queue a non-blocking form inspection without touching existing valid answers until replacement succeeds."""
+    """Queue a non-blocking form inspection without altering host/path routing or erasing valid answers."""
     if not apply_urls.is_public_employer_url(source_url, allow_dns_lookup=False):
         return False
-    clean_url = canonical_source_url(source_url)
+    stored_url = apply_urls.sanitize_url_for_storage(str(source_url))
     now = utcnow()
     options = {k: v for k, v in {'model': model, 'provider': provider}.items() if v}
     with session_factory() as session:
@@ -696,7 +739,7 @@ def enqueue_form_inspection(
             statement = pg_insert(ApplicationFormAnswers).values(
                 profile_id=profile_id,
                 job_id=job_id,
-                source_url=clean_url,
+                source_url=stored_url,
                 tone='sie',
                 has_cover_letter_upload=False,
                 input_digest=None,
@@ -732,7 +775,7 @@ def enqueue_form_inspection(
                 session.add(ApplicationFormAnswers(
                     profile_id=profile_id,
                     job_id=job_id,
-                    source_url=clean_url,
+                    source_url=stored_url,
                     tone='sie',
                     has_cover_letter_upload=False,
                     input_digest=None,
@@ -748,7 +791,7 @@ def enqueue_form_inspection(
                     updated_at=now,
                 ))
             else:
-                existing.source_url = clean_url
+                existing.source_url = stored_url
                 existing.status = 'queued'
                 existing.generation = int(getattr(existing, 'generation', 0) or 0) + 1
                 existing.language = (language or 'de')[:8]
@@ -830,6 +873,7 @@ def _build_fenced_save_statement(
         ]
         if expected_lease_token is not None:
             where_clause.append(ApplicationFormAnswers.lease_token == expected_lease_token)
+            where_clause.append(ApplicationFormAnswers.available_at > now)
         return (
             update(ApplicationFormAnswers)
             .where(*where_clause)
@@ -901,7 +945,7 @@ def save_form_answers(
     expected_generation: int | None = None,
     expected_lease_token: str | None = None,
 ) -> dict[str, Any] | None:
-    clean_url = canonical_source_url(source_url)
+    stored_url = apply_urls.sanitize_url_for_storage(source_url) if apply_urls.is_safe_http_url(source_url) else source_url[:2000]
     now = utcnow()
     bind = session.get_bind() if hasattr(session, 'get_bind') else None
     dialect = bind.dialect.name if bind is not None else ''
@@ -909,7 +953,7 @@ def save_form_answers(
         statement = _build_fenced_save_statement(
             profile_id=profile_id,
             job_id=job_id,
-            clean_url=clean_url,
+            clean_url=stored_url,
             tone=tone,
             has_cover_letter_upload=has_cover_letter_upload,
             input_digest=input_digest,
@@ -929,8 +973,12 @@ def save_form_answers(
         if expected_generation is not None:
             if existing is None or int(getattr(existing, 'generation', 0)) != expected_generation:
                 return None
-            if expected_lease_token is not None and getattr(existing, 'lease_token', None) != expected_lease_token:
-                return None
+            if expected_lease_token is not None:
+                if getattr(existing, 'lease_token', None) != expected_lease_token:
+                    return None
+                avail_ts = _as_utc(getattr(existing, 'available_at', None))
+                if avail_ts is None or avail_ts <= _as_utc(now):
+                    return None
         elif existing is not None and started_at is not None:
             existing_ts = _as_utc(existing.updated_at)
             started_ts = _as_utc(started_at)
@@ -940,7 +988,7 @@ def save_form_answers(
             session.add(ApplicationFormAnswers(
                 profile_id=profile_id,
                 job_id=job_id,
-                source_url=clean_url,
+                source_url=stored_url,
                 tone=tone[:16],
                 has_cover_letter_upload=bool(has_cover_letter_upload),
                 input_digest=input_digest[:64] if input_digest else None,
@@ -955,7 +1003,7 @@ def save_form_answers(
                 updated_at=now,
             ))
         else:
-            existing.source_url = clean_url
+            existing.source_url = stored_url
             existing.tone = tone[:16]
             existing.has_cover_letter_upload = bool(has_cover_letter_upload)
             existing.input_digest = input_digest[:64] if input_digest else None
@@ -969,7 +1017,7 @@ def save_form_answers(
             existing.updated_at = now
     session.flush()
     return {
-        'source_url': clean_url,
+        'source_url': stored_url,
         'tone': tone[:16],
         'has_cover_letter_upload': bool(has_cover_letter_upload),
         'input_digest': input_digest[:64] if input_digest else None,
@@ -1002,6 +1050,7 @@ def _record_non_destructive_outcome(
                 ApplicationFormAnswers.job_id == job_id,
                 ApplicationFormAnswers.generation == expected_generation,
                 ApplicationFormAnswers.lease_token == expected_lease_token,
+                ApplicationFormAnswers.available_at > now,
             )
             .values(
                 status=next_status,
@@ -1012,10 +1061,13 @@ def _record_non_destructive_outcome(
         )
     else:
         existing = session.get(ApplicationFormAnswers, (profile_id, job_id))
+        avail_ts = _as_utc(getattr(existing, 'available_at', None)) if existing is not None else None
         if (
             existing is not None
             and int(getattr(existing, 'generation', 0)) == expected_generation
             and getattr(existing, 'lease_token', None) == expected_lease_token
+            and avail_ts is not None
+            and avail_ts > _as_utc(now)
         ):
             existing.status = next_status
             existing.available_at = retry_at
@@ -1053,7 +1105,7 @@ def _run_inspection_and_publish(
                 session.commit()
         return {'attempted': False, 'outcome': 'uninspectable_url', 'questions_found': 0, 'answers_ready': 0}
 
-    canonical_requested = canonical_source_url(source_url)
+    requested_stored = apply_urls.sanitize_url_for_storage(str(source_url))
     inspection = inspect_public_form_with_status(
         source_url,
         default_language=language,
@@ -1066,7 +1118,7 @@ def _run_inspection_and_publish(
                     session,
                     profile_id=profile_id,
                     job_id=job_id,
-                    source_url=canonical_requested,
+                    source_url=requested_stored,
                     tone='sie',
                     has_cover_letter_upload=False,
                     input_digest=None,
@@ -1116,7 +1168,7 @@ def _run_inspection_and_publish(
         started_digest = compute_freshness_digest(
             profile,
             job,
-            source_url=canonical_requested,
+            source_url=requested_stored,
             cv_letter_signature=_document_signature(session, profile_id, job_id),
             motivation_text=_motivation_text(session, profile_id, job_id),
         )
@@ -1125,13 +1177,16 @@ def _run_inspection_and_publish(
     result = form_questions.answer_form_questions(
         context,
         list(inspected.questions),
-        page_url=canonical_requested,
+        page_url=requested_stored,
         page_tone=inspected.tone,
         has_cover_letter_upload=bool(inspected.has_cover_letter_upload and has_verified_cover_letter),
         generate=generate,
     )
     answers = result.get('answers') or []
     with session_factory() as session:
+        bind = session.get_bind() if hasattr(session, 'get_bind') else None
+        if bind is not None and bind.dialect.name == 'postgresql' and isinstance(session, Session):
+            session.get(ApplicationFormAnswers, (profile_id, job_id), with_for_update=True, populate_existing=True)
         profile = session.get(UserProfile, profile_id)
         job = session.get(Job, job_id)
         if profile is None or job is None:
@@ -1139,7 +1194,7 @@ def _run_inspection_and_publish(
         current_digest = compute_freshness_digest(
             profile,
             job,
-            source_url=canonical_requested,
+            source_url=requested_stored,
             cv_letter_signature=_document_signature(session, profile_id, job_id),
             motivation_text=_motivation_text(session, profile_id, job_id),
         )
@@ -1159,7 +1214,7 @@ def _run_inspection_and_publish(
             session,
             profile_id=profile_id,
             job_id=job_id,
-            source_url=canonical_requested,
+            source_url=requested_stored,
             tone=result.get('tone') or inspected.tone,
             has_cover_letter_upload=bool(inspected.has_cover_letter_upload and has_verified_cover_letter),
             input_digest=current_digest,
@@ -1171,6 +1226,14 @@ def _run_inspection_and_publish(
             expected_lease_token=expected_lease_token,
         )
         session.commit()
+    if saved is None:
+        return {
+            'attempted': True,
+            'outcome': 'fenced_out',
+            'questions_found': len(inspected.questions),
+            'answers_ready': 0,
+            'record': None,
+        }
     ready_count = sum(1 for item in answers if item.get('status') == 'answered' and item.get('value'))
     return {
         'attempted': True,
