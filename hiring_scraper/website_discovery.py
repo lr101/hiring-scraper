@@ -226,34 +226,39 @@ def _imprint_names_employer(candidate: dict, doc: OwnerDocument, url: str) -> bo
 
     These are the first one in the text, those in headings and those labelled as operator.
 
-    None means the imprint does not settle it, so other evidence may.
+    None means the imprint does not settle it, so other evidence may. A name without a legal form is never settled.
     """
     text = ' '.join(doc.text)
     name = _entity_words(_primary_name(candidate))
     forms = [index for index, word in enumerate(name) if word in OPERATOR_FORMS]
-    if (not forms or not _compact_brand(candidate, url) or
+    if (not name or not _compact_brand(candidate, url) or
             PARKED.search(text) or DIRECTORY.search(text)):
         return None
-    name = name[:forms[-1] + 1]
+    if forms:
+        name = name[:forms[-1] + 1]
     named, first_text, labelled = [], True, False
     for line, heading in doc.imprint_lines():
         for index, part in enumerate(OPERATOR_LABEL.split(line)):
             labelled = labelled or index > 0
             words = _entity_words(part)
             if not set(words) & OPERATOR_FORMS:
-                labelled = labelled and set(words) <= IMPRINT_LABELS
+                labelled = labelled and (index > 0 or set(words) <= IMPRINT_LABELS)
                 continue
             if heading or first_text or labelled:
                 named.append(_names_entity(name, words))
             first_text = first_text and heading
             labelled = False
-    return all(named) if named else None
+    if named and not all(named):
+        return False
+    return True if named and forms else None
 
 
 def _names_entity(name: list[str], words: list[str]) -> bool:
     while words and words[0] in IMPRINT_LABELS and words[:len(name)] != name:
         words = words[1:]
-    return words[:len(name)] == name and not set(words[len(name):len(name) + 1]) & (OPERATOR_FORMS | PARTNER_WORDS)
+    if words[:len(name)] != name:
+        return False
+    return not set(name) & OPERATOR_FORMS or not set(words[len(name):len(name) + 1]) & (OPERATOR_FORMS | PARTNER_WORDS)
 
 
 def _brand_tokens(candidate: dict) -> set[str]:

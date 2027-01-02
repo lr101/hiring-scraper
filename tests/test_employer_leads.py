@@ -141,6 +141,15 @@ class PostingLeadVerificationTests(unittest.TestCase):
             with self.subTest(method=method):
                 self.assertFalse(verify_lead(candidate, 'https://acme.de/', Site(pages), method)['accepted'])
 
+    def test_an_employer_without_a_legal_form_is_also_checked_against_the_operator(self):
+        for imprint, accepted in (('Acme Pumpen GmbH, jobs@acme.de', True),
+                                  ('Acme Pumpen GmbH – Betreiber: Acme Holding AG, jobs@acme.de', False)):
+            with self.subTest(imprint=imprint):
+                pages = company_site('acme.de', imprint, title='Acme Pumpen')
+                decision = verify_lead({'source_id': '1', 'name': 'Acme Pumpen', 'tags': {'posting:email': 'jobs@acme.de'}},
+                                       'https://acme.de/', Site(pages), 'posting_email')
+                self.assertEqual(decision['accepted'], accepted)
+
     def test_an_operator_that_equals_the_page_title_still_counts(self):
         for body, accepted in (('<h1>Impressum</h1><p>Acme Pumpen GmbH</p>', True),
                                ('<h1>Acme Pumpen GmbH</h1><p>Hafenweg 1</p>', True),
@@ -151,6 +160,7 @@ class PostingLeadVerificationTests(unittest.TestCase):
                                ('<p>Acme Pumpen GmbH</p><p>Betreiber:<br>Acme Holding AG</p>', False),
                                ('<p>Acme Pumpen GmbH – Betreiber: Acme Holding AG</p>', False),
                                ('<p>Acme Pumpen GmbH</p><p>Website-Betreiber: Acme Holding AG</p>', False),
+                               ('Acme Pumpen GmbH<br>Betreiber dieser Internetpräsenz:<br>Acme Holding AG', False),
                                ('<p>Betreiber der Website ist die Acme Pumpen GmbH</p>', True),
                                ('<p>Acme Pumpen GmbH</p><p>Hausbank: Nord Bank AG</p>', True)):
             pages = company_site('acme.de', '')
