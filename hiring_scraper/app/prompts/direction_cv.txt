@@ -1,0 +1,18 @@
+JOB DIRECTION
+This job belongs to a field the applicant is moving into on purpose, named in the DIRECTION block. The
+CV must foreground the verified work that carries over to this job's daily tasks, not the applicant's
+previous specialty. All truthfulness and headline rules stay.
+
+- Profile: after the degree or core background, name the kinds of work from EVIDENCE that match this
+  job's daily tasks; leave out former-specialty domains (such as product design, CAD, or prototyping)
+  unless JOB asks for them. Prove them with the closest paid work (such as process, requirements,
+  coordination, training, customer systems, or data work when relevant); use a study project only when
+  no paid work shows a core duty.
+- Entries: put the bullet closest to this job's daily work first, and focus rewrites there. Keep any
+  bullet order VOICE asks for.
+- Skills: reorder both the skill lines (`unit_ids`) and the items inside each grouped line (using
+  `updates` — do not leave them in base order) so transferable skills and tools closest to this job's
+  daily work (such as process, requirements, documentation, coordination, office, CRM, or data tools)
+  come first and unrequested former-specialty items (such as CAD, 3D printing, or physical product
+  design) come last.
+- Never use this field's vocabulary for past work, and never add its standards, laws, or tools.

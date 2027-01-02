@@ -43,8 +43,9 @@ from hiring_scraper.documents.schema import (
     walk_units,
 )
 from hiring_scraper.documents.text import unit_full_text
+from hiring_scraper.letter_topics import TOPIC_SOURCE_PREFIX
 
-PIPELINE_VERSION = 'application-documents-v2.49'
+PIPELINE_VERSION = 'application-documents-v2.50'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 MAX_CUSTOM_INSTRUCTIONS = 5000
@@ -491,6 +492,8 @@ def _input_digest(inp: PreparationInput, base: CvDocument, evidence: dict) -> st
     }
     if direction := _direction(inp):
         payload['job_direction'] = direction
+    if topics := _topics(inp):
+        payload['letter_topics'] = topics
     resolved = _resolve_prompts_dir(inp.prompts_dir).resolve()
     if resolved != PROMPTS.resolve():
         payload['prompts_digest'] = _digest([
@@ -563,7 +566,7 @@ def _voice(inp: PreparationInput, stage: str | None = None) -> dict:
     return voice
 
 
-_DIRECTION_STAGES = frozenset({'letter', 'review', 'revise', 'revise_multi', 'motivation'})
+_LETTER_RULE_STAGES = frozenset({'letter', 'review', 'revise', 'revise_multi', 'motivation'})
 
 
 def _direction(inp: PreparationInput) -> dict[str, str]:
@@ -573,9 +576,14 @@ def _direction(inp: PreparationInput) -> dict[str, str]:
     return {'name': str(direction.get('name') or ''), 'instructions': str(direction.get('letter_instructions') or '')}
 
 
-def _direction_rules(prompts_dir: Path | None) -> str:
-    path = _resolve_prompts_dir(prompts_dir) / 'direction.txt'
-    return (path if path.exists() else PROMPTS / 'direction.txt').read_text(encoding='utf-8').rstrip()
+def _topics(inp: PreparationInput) -> list[dict[str, str]]:
+    return [{key: str(topic.get(key) or '') for key in ('id', 'name', 'instructions')}
+            for topic in inp.profile.get('requested_topics') or []]
+
+
+def _extra_rules(name: str, prompts_dir: Path | None) -> str:
+    path = _resolve_prompts_dir(prompts_dir) / f'{name}.txt'
+    return (path if path.exists() else PROMPTS / f'{name}.txt').read_text(encoding='utf-8').rstrip()
 
 
 _MAX_TARGETS = 25
@@ -609,10 +617,14 @@ def _prompt(stage: str, inp: PreparationInput, evidence: dict, **blocks) -> str:
     company_research = str(inp.job.get('company_research') or '').strip()
     if company_research and stage in ('letter', 'review', 'revise', 'revise_multi', 'motivation'):
         job['company_research'] = company_research[:2400]
-    direction = _direction(inp) if stage in _DIRECTION_STAGES else {}
+    direction = _direction(inp) if stage in _LETTER_RULE_STAGES else {}
+    cv_direction = {'name': _direction(inp)['name']} if stage == 'cv' and _direction(inp) else {}
+    topics = _topics(inp) if stage in _LETTER_RULE_STAGES else []
     return '\n\n'.join([
         _instructions(stage, inp.prompts_dir),
-        *([_direction_rules(inp.prompts_dir), 'DIRECTION\n' + _json(direction)] if direction else []),
+        *([_extra_rules('direction', inp.prompts_dir), 'DIRECTION\n' + _json(direction)] if direction else []),
+        *([_extra_rules('direction_cv', inp.prompts_dir), 'DIRECTION\n' + _json(cv_direction)] if cv_direction else []),
+        *([_extra_rules('topic', inp.prompts_dir), 'LETTER TOPICS\n' + _json(topics)] if topics else []),
         f'Target language: {language} ({inp.language})',
         'VOICE (tone only, never facts)\n```json\n' + _json(_voice(inp, stage)) + '\n```',
         'EVIDENCE\n' + _json(evidence),
@@ -2398,7 +2410,8 @@ def _letter_evidence(
         ):
             kept[item['source']] = evidence[item['source']]
     for source, fact in evidence.items():
-        if source.startswith('evidence:') and _LETTER_STATUS_TEXT_RE.search(fact):
+        if source.startswith(TOPIC_SOURCE_PREFIX) or (
+                source.startswith('evidence:') and _LETTER_STATUS_TEXT_RE.search(fact)):
             kept[source] = fact
     if general_evidence is None:
         _, general_evidence = _build_letter_groups(base, evidence, posting=posting, targets=targets)
@@ -3805,7 +3818,7 @@ def prepare_documents(
             extra_blocks['base_profile_reference'] = base_profile_text[:600]
         cv_evidence = {
             k: v for k, v in evidence.items()
-            if k not in _LETTER_ONLY_SOURCES and not k.startswith('cv:profile:')
+            if k not in _LETTER_ONLY_SOURCES and not k.startswith(('cv:profile:', TOPIC_SOURCE_PREFIX))
         }
         prompt = _prompt('cv', inp, cv_evidence, targets=targets, keyword_plan=plan, format=cv_format(base),
                          entries=entries, skills=skills, summary_evidence=_standalone_evidence(base, evidence),

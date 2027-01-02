@@ -390,7 +390,7 @@ def format_salutation(contact: ContactPerson | None, *, company: str, language: 
     if contact is not None and contact.name:
         if language == 'de':
             if contact.gender in ('female', 'male'):
-                honorific = 'Liebe Frau' if contact.gender == 'female' else 'Lieber Herr'
+                honorific = 'Sehr geehrte Frau' if contact.gender == 'female' else 'Sehr geehrter Herr'
                 surname = _surname_parts(contact.name)
                 return f'{honorific} {" ".join(filter(None, (contact.title, *surname)))},'
             if len(contact.name.split()) >= 2:

@@ -32,19 +32,19 @@ def _job(description: str, *, meta: dict | None = None, title: str = 'Projektman
 class ContactPersonDiscoveryTests(unittest.TestCase):
     def test_german_contact_person_patterns_and_salutations(self):
         cases = [
-            ('Ihre Ansprechpartnerin für diese Stelle ist Dr. Anna Müller.', '', 'Liebe Frau Dr. Müller,'),
-            ('Ihr Ansprechpartner für Rückfragen: Max Mustermann', '', 'Lieber Herr Mustermann,'),
-            ('Ansprechpartnerin\nPersonalabteilung\nJulia Schneider\nj.schneider@orbit.de', '', 'Liebe Frau Schneider,'),
+            ('Ihre Ansprechpartnerin für diese Stelle ist Dr. Anna Müller.', '', 'Sehr geehrte Frau Dr. Müller,'),
+            ('Ihr Ansprechpartner für Rückfragen: Max Mustermann', '', 'Sehr geehrter Herr Mustermann,'),
+            ('Ansprechpartnerin\nPersonalabteilung\nJulia Schneider\nj.schneider@orbit.de', '', 'Sehr geehrte Frau Schneider,'),
             ('Ansprechpartner:in: Robin Hale', '', 'Guten Tag Robin Hale,'),
             ('Ansprechperson: Lisa Meyer', '', 'Guten Tag Lisa Meyer,'),
             ('Kontakt: Morgan Alder', '', 'Guten Tag Morgan Alder,'),
             ('Bei Fragen wenden Sie sich gerne an Lukas Weber.', '', 'Guten Tag Lukas Weber,'),
-            ('Bei Fragen steht Ihnen Frau Dr. Sabine Koch gerne zur Verfügung.', '', 'Liebe Frau Dr. Koch,'),
-            ('Rückfragen beantwortet Ihnen Herrn Thomas Berg.', '', 'Lieber Herr Berg,'),
+            ('Bei Fragen steht Ihnen Frau Dr. Sabine Koch gerne zur Verfügung.', '', 'Sehr geehrte Frau Dr. Koch,'),
+            ('Rückfragen beantwortet Ihnen Herrn Thomas Berg.', '', 'Sehr geehrter Herr Berg,'),
             ('Anna Müller\nHR Manager\nanna.mueller@orbit-werke.de', '', 'Guten Tag Anna Müller,'),
-            ('Kontakt: Frau Michele Wagner', 'Wagner', 'Liebe Frau Wagner,'),
+            ('Kontakt: Frau Michele Wagner', 'Wagner', 'Sehr geehrte Frau Wagner,'),
             ('Ansprechpartnerin: Avery Frost. Fragen an Robin Hale', 'Robin Hale', 'Guten Tag Robin Hale,'),
-            ('Ansprechpartnerin: Robin Hale', 'Kim Hale', 'Liebe Frau Hale,'),
+            ('Ansprechpartnerin: Robin Hale', 'Kim Hale', 'Sehr geehrte Frau Hale,'),
         ]
         for description, proposed, expected in cases:
             with self.subTest(description=description, proposed=proposed):
@@ -131,7 +131,7 @@ class ContactPersonDiscoveryTests(unittest.TestCase):
             job_description='Ihre Ansprechpartnerin für diese Position ist Anna Müller (a.mueller@orbit-werke.de).',
             company_name='Orbit Werke GmbH',
         )
-        self.assertTrue(body.startswith('Liebe Frau Müller,\n\nim Anhang dieser E-Mail'))
+        self.assertTrue(body.startswith('Sehr geehrte Frau Müller,\n\nim Anhang dieser E-Mail'))
 
 
 class FallbackEmailDiscoveryTests(unittest.TestCase):
@@ -358,7 +358,7 @@ class EmailAttachmentEnforcementTests(unittest.TestCase):
 
         self.assertEqual(result['contact_email'], 'anna.mueller@orbit-werke.de')
         self.assertEqual(result['contact_name'], 'Anna Müller')
-        self.assertEqual(result['salutation'], 'Liebe Frau Müller,')
+        self.assertEqual(result['salutation'], 'Sehr geehrte Frau Müller,')
         self.assertEqual(result['source'], 'fetched')
         self.assertEqual(events, ['rollback', 'fetch:https://orbit-werke.de/jobs/1'])
 

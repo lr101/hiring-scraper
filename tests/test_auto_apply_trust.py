@@ -194,15 +194,15 @@ class ContactRankingTests(unittest.TestCase):
         for proposed in ('', 'Schmidt'):
             with self.subTest(proposed=proposed):
                 self.assertEqual(
-                    contact_discovery.discover_salutation(posting, proposed_name=proposed), 'Lieber Herr Klein,')
-        self.assertEqual(contact_discovery.discover_salutation('Fachliche Fragen: Frau Schmidt'), 'Liebe Frau Schmidt,')
+                    contact_discovery.discover_salutation(posting, proposed_name=proposed), 'Sehr geehrter Herr Klein,')
+        self.assertEqual(contact_discovery.discover_salutation('Fachliche Fragen: Frau Schmidt'), 'Sehr geehrte Frau Schmidt,')
 
     def test_owner_of_the_recipient_mailbox_is_greeted(self):
         posting = 'Ansprechpartnerin: Anna Schmidt\nKontakt: Herr Peter Klein'
-        self.assertEqual(contact_discovery.discover_salutation(posting), 'Liebe Frau Schmidt,')
+        self.assertEqual(contact_discovery.discover_salutation(posting), 'Sehr geehrte Frau Schmidt,')
         self.assertEqual(
             contact_discovery.discover_salutation(posting, recipient_email='peter.klein@orbit-werke.de'),
-            'Lieber Herr Klein,',
+            'Sehr geehrter Herr Klein,',
         )
 
     def test_unmatched_proposed_name_keeps_the_real_contact(self):
@@ -221,9 +221,9 @@ class ContactRankingTests(unittest.TestCase):
 class SalutationConsistencyTests(unittest.TestCase):
     def test_personal_mailbox_must_match_the_person_greeted(self):
         for recipient, salutation in (
-            ('peter.klein@orbit-werke.de', 'Liebe Frau Schmidt,'),
+            ('peter.klein@orbit-werke.de', 'Sehr geehrte Frau Schmidt,'),
             ('p.klein@orbit-werke.de', 'Dear Sarah Jenkins,'),
-            ('anna.klein@klein-orbit.de', 'Liebe Frau Schmidt,'),
+            ('anna.klein@klein-orbit.de', 'Sehr geehrte Frau Schmidt,'),
         ):
             with self.subTest(recipient=recipient):
                 self.assertEqual(
@@ -233,15 +233,15 @@ class SalutationConsistencyTests(unittest.TestCase):
 
     def test_shared_mailboxes_teams_and_spelling_variants_are_accepted(self):
         for recipient, salutation in (
-            ('karriere@orbit-werke.de', 'Liebe Frau Schmidt,'),
-            ('hr.berlin@orbit-werke.de', 'Liebe Frau Schmidt,'),
-            ('orbit.werke@orbit-werke.de', 'Liebe Frau Schmidt,'),
-            ('peter.klein@orbit-werke.de', 'Lieber Herr Klein,'),
+            ('karriere@orbit-werke.de', 'Sehr geehrte Frau Schmidt,'),
+            ('hr.berlin@orbit-werke.de', 'Sehr geehrte Frau Schmidt,'),
+            ('orbit.werke@orbit-werke.de', 'Sehr geehrte Frau Schmidt,'),
+            ('peter.klein@orbit-werke.de', 'Sehr geehrter Herr Klein,'),
             ('peter.klein@orbit-werke.de', 'Sehr geehrte Damen und Herren,'),
             ('peter.klein@orbit-werke.de', 'Liebes Orbit-Team,'),
-            ('anna.mueller@orbit-werke.de', 'Liebe Frau Dr. Müller,'),
-            ('mueller.anna@orbit-werke.de', 'Liebe Frau Müller,'),
-            ('a.mueller-lenz@orbit-werke.de', 'Liebe Frau Müller-Lenz,'),
+            ('anna.mueller@orbit-werke.de', 'Sehr geehrte Frau Dr. Müller,'),
+            ('mueller.anna@orbit-werke.de', 'Sehr geehrte Frau Müller,'),
+            ('a.mueller-lenz@orbit-werke.de', 'Sehr geehrte Frau Müller-Lenz,'),
         ):
             with self.subTest(recipient=recipient, salutation=salutation):
                 self.assertIsNone(auto_apply.check_recipient_salutation_consistency(recipient, salutation))
@@ -250,10 +250,10 @@ class SalutationConsistencyTests(unittest.TestCase):
         posting = 'Bewerbung an Herrn Klein, klein@orbit-werke.de'
         self.assertEqual(
             auto_apply.check_recipient_salutation_consistency(
-                'klein@orbit-werke.de', 'Liebe Frau Schmidt,', job_description=posting),
+                'klein@orbit-werke.de', 'Sehr geehrte Frau Schmidt,', job_description=posting),
             'salutation_recipient_mismatch',
         )
-        self.assertIsNone(auto_apply.check_recipient_salutation_consistency('klein@orbit-werke.de', 'Liebe Frau Schmidt,'))
+        self.assertIsNone(auto_apply.check_recipient_salutation_consistency('klein@orbit-werke.de', 'Sehr geehrte Frau Schmidt,'))
 
     def test_built_email_greets_the_company_or_metadata_contact(self):
         def build(**extra) -> str:
@@ -265,7 +265,7 @@ class SalutationConsistencyTests(unittest.TestCase):
             ).get_body().get_content()
 
         self.assertTrue(build().startswith('Liebes Orbit-Team,'))
-        self.assertTrue(build(raw_metadata={'contact_name': 'Frau Lena Vogt'}).startswith('Liebe Frau Vogt,'))
+        self.assertTrue(build(raw_metadata={'contact_name': 'Frau Lena Vogt'}).startswith('Sehr geehrte Frau Vogt,'))
 
 
 class PostingRequirementsTests(unittest.TestCase):
@@ -696,7 +696,7 @@ class TrustedSendingTests(AutoApplyPostgresTestCase):
 
     def test_greeting_someone_else_holds_the_email(self):
         posting = 'Bitte senden Sie Ihre Bewerbung an Herrn Klein, peter.klein@solstice-werke.de.'
-        job_id = self._prepare('mismatch', posting, letter=_letter('Liebe Frau Schmidt,'))
+        job_id = self._prepare('mismatch', posting, letter=_letter('Sehr geehrte Frau Schmidt,'))
         smtp = FakeSmtp()
         row = self._rows(job_id)[0]
         self.assertEqual((row.state, row.reason), ('needs_manual', 'salutation_recipient_mismatch'))
@@ -712,7 +712,7 @@ class TrustedSendingTests(AutoApplyPostgresTestCase):
 
     def test_shared_mailbox_with_a_named_contact_is_sent(self):
         posting = 'Ansprechpartnerin: Frau Schmidt. Bitte senden Sie Ihre Bewerbung an karriere@solstice-werke.de.'
-        self._prepare('shared', posting, letter=_letter('Liebe Frau Schmidt,'))
+        self._prepare('shared', posting, letter=_letter('Sehr geehrte Frau Schmidt,'))
         smtp = FakeSmtp()
         self.assertEqual(self._send(smtp), 'sent')
         self.assertEqual(smtp.recipients, ['karriere@solstice-werke.de'])

@@ -117,15 +117,20 @@ class LetterTests(unittest.TestCase):
         return pipeline.PreparationInput(base_cv=self.CV, profile=profile, job={'title': 'Cyber Security Manager'},
                                          language='en', today=date(2027, 1, 2))
 
-    def test_direction_rules_reach_letter_stages_only(self):
+    def test_direction_rules_reach_letter_and_cv_stages(self):
         inp = self.inputs(SECURITY)
         rules = (pipeline.PROMPTS / 'direction.txt').read_text(encoding='utf-8').splitlines()[0]
+        cv_rules = (pipeline.PROMPTS / 'direction_cv.txt').read_text(encoding='utf-8').splitlines()[1]
         for stage in ('letter', 'review', 'revise', 'revise_multi', 'motivation'):
             prompt = pipeline._prompt(stage, inp, {})
             self.assertIn(rules, prompt)
             self.assertIn(SECURITY['letter_instructions'], prompt)
-        self.assertNotIn(SECURITY['letter_instructions'], pipeline._prompt('cv', inp, {}))
+        cv_prompt = pipeline._prompt('cv', inp, {})
+        self.assertIn(cv_rules, cv_prompt)
+        self.assertIn(SECURITY['name'], cv_prompt)
+        self.assertNotIn(SECURITY['letter_instructions'], cv_prompt)
         self.assertNotIn('DIRECTION\n', pipeline._prompt('letter', self.inputs(None), {}))
+        self.assertNotIn('DIRECTION\n', pipeline._prompt('cv', self.inputs(None), {}))
 
     def test_reason_is_citable_in_the_letter_and_kept_out_of_the_cv(self):
         from hiring_scraper.documents.evidence import build_evidence

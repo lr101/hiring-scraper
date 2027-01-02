@@ -78,13 +78,13 @@ class ContactMetadataAndPostingRetentionTests(unittest.TestCase):
         self.assertNotIn('scraper_debug', raw_meta)
 
         inp = pipeline.PreparationInput(**fields)
-        self.assertEqual(pipeline._salutation(inp, 'Kestrel Werke GmbH', ''), 'Liebe Frau Müller,')
+        self.assertEqual(pipeline._salutation(inp, 'Kestrel Werke GmbH', ''), 'Sehr geehrte Frau Müller,')
 
         nested_only = replace(inp, job={**inp.job, 'raw_metadata': {'contact': raw_meta['contact']}})
-        self.assertEqual(pipeline._salutation(nested_only, 'Kestrel Werke GmbH', ''), 'Liebe Frau Dr. Berg,')
+        self.assertEqual(pipeline._salutation(nested_only, 'Kestrel Werke GmbH', ''), 'Sehr geehrte Frau Dr. Berg,')
 
         recruiter_only = replace(inp, job={**inp.job, 'raw_metadata': {'recruiter': 'Herr Max Weber'}})
-        self.assertEqual(pipeline._salutation(recruiter_only, 'Kestrel Werke GmbH', ''), 'Lieber Herr Weber,')
+        self.assertEqual(pipeline._salutation(recruiter_only, 'Kestrel Werke GmbH', ''), 'Sehr geehrter Herr Weber,')
 
         job.raw_metadata = {'source_page_url': 'https://example.test/board'}
         with patch.object(documents, 'base_cv_document', return_value=(base_cv, 'stored', [])):
@@ -225,7 +225,7 @@ class ContactMetadataAndPostingRetentionTests(unittest.TestCase):
         self.assertEqual(len(resumed_prompts), 1)
         self.assertIn('Kennziffer 2026-PM-42', resumed_prompts[0])
         letter_body = next(body for kind, body, _ in reversed(published) if kind == 'letter')
-        self.assertEqual(letter_body['salutation']['text'], 'Liebe Frau Klein,')
+        self.assertEqual(letter_body['salutation']['text'], 'Sehr geehrte Frau Klein,')
         self.assertEqual(letter_body['subject']['text'], 'Bewerbung als Projektmanager (Kennziffer 2026-PM-42)')
         self.assertIn('Kennziffer 2026-PM-42', letter_body['review_sources']['job'])
 

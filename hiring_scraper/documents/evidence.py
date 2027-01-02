@@ -7,6 +7,7 @@ from typing import Any
 
 from hiring_scraper.documents.schema import CvDocument, Entry, Unit
 from hiring_scraper.documents.text import unit_full_text
+from hiring_scraper.letter_topics import TOPIC_SOURCE_PREFIX
 
 _MD_HEADING_RE = re.compile(r'^\s*#{1,6}\s+\S')
 _MD_RULE_RE = re.compile(r'^\s*(?:[-*_]\s*){3,}$')
@@ -281,6 +282,10 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
     direction = prof.get('job_direction')
     if isinstance(direction, Mapping) and str(direction.get('motivation') or '').strip():
         evidence['profile:direction_motivation'] = str(direction['motivation']).strip()
+
+    for topic in prof.get('requested_topics') or []:
+        if isinstance(topic, Mapping) and topic.get('id') and str(topic.get('facts') or '').strip():
+            evidence[f"{TOPIC_SOURCE_PREFIX}{topic['id']}"] = str(topic['facts']).strip()
 
     app_details = prof.get('application_details')
     if isinstance(app_details, Mapping):

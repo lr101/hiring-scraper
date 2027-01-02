@@ -3,6 +3,7 @@ import { profileForLanguage } from './profile-language.js'
 import SiteHeader from './SiteHeader'
 import BaseCvStudio from './BaseCvStudio'
 import JobDirections from './JobDirections'
+import LetterTopics from './LetterTopics'
 import './profile-onboarding.css'
 import { readCVPhoto } from './cvPhoto'
 import { ProfileCardsSkeleton, ProfileEditorSkeleton } from './Skeleton'
@@ -10,8 +11,8 @@ import { navigateTo } from './router'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 import type { AttachmentCategory, DutyEvidence, SearchArea, Profile, ProfileAttachment, ProfileSetupStep, StyleExemplar } from './profile'
-import { formatProfileSkills, parseProfileSkills, profileBoardLink, profileDraftFingerprint, profileSetupSections, savedJobDirections, selectedBoostedLanguages, selectedLanguageLevels, skillEvidenceKey, updateProfileLanguage } from './profile'
-const empty = (): Profile => ({ duty_evidence: [], job_directions: [], localized_content: {}, application_personalization: {}, application_details: { preferences: {} }, cv: null, photo: null, attachments: [], name: '', summary: '', custom_instructions: '', skills: [], desired_roles: [], secondary_roles: [], work_styles: [], employment_types: [],
+import { formatProfileSkills, parseProfileSkills, profileBoardLink, profileDraftFingerprint, profileSetupSections, savedJobDirections, savedLetterTopics, selectedBoostedLanguages, selectedLanguageLevels, skillEvidenceKey, updateProfileLanguage } from './profile'
+const empty = (): Profile => ({ duty_evidence: [], job_directions: [], letter_topics: [], localized_content: {}, application_personalization: {}, application_details: { preferences: {} }, cv: null, photo: null, attachments: [], name: '', summary: '', custom_instructions: '', skills: [], desired_roles: [], secondary_roles: [], work_styles: [], employment_types: [],
   seniority_levels: [], experience_years: null, languages: [], language_levels: {}, excluded_terms: [], skill_evidence: {}, search_area: null,
   education: [], certifications: [], matching_defaults: { min_match_score: 0, include_unknown: true, low_afd_vote_share_weight: 0 } })
 const terms = (value: string) => value.split(',').map(term => term.trim()).filter(Boolean)
@@ -232,6 +233,7 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
       const edited = { ...form, skills: parseProfileSkills(skillsText), desired_roles: terms(rolesText), excluded_terms: terms(excludedText), secondary_roles: terms(secondaryText), languages: terms(languageText), language_levels: selectedLanguageLevels(terms(languageText), form.language_levels), boosted_languages: selectedBoostedLanguages(terms(languageText), form.boosted_languages), certifications: terms(certificationsText) }
       const payload = updateProfileLanguage(storedForm, edited, contentLanguage)
       payload.job_directions = savedJobDirections(payload.job_directions)
+      payload.letter_topics = savedLetterTopics(payload.letter_topics)
       if (payload.duty_evidence) payload.duty_evidence = payload.duty_evidence.filter(row => row.quote.trim())
       const id = payload.id
       delete payload.id
@@ -796,6 +798,7 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
             </div>
           </details>
         </fieldset>
+        <LetterTopics topics={form.letter_topics ?? []} onChange={letter_topics => setForm(previous => ({ ...previous, letter_topics }))} />
         <fieldset className="profile-section"><legend>{text('Application writing preferences', 'Schreibstil für Bewerbungen')}</legend>
           <label htmlFor="profile-custom-instructions">{text('Custom application instructions', 'Eigene Bewerbungsanweisungen')}</label>
           <textarea id="profile-custom-instructions" aria-describedby="profile-instructions-help" rows={5} maxLength={5000} value={form.custom_instructions} onChange={event => setForm({ ...form, custom_instructions: event.target.value })}

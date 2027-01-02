@@ -56,11 +56,16 @@ Review priorities
        maxims, advert duty recaps, Wikipedia-style company summaries, awkward calques,
        blaming colleagues/employers, English business jargon in German letters,
        ALL-CAPS company names, or forbidden punctuation (`–`, `—`, `;`, ` - `).
+     - Patch out sentences that explain what an example shows or that the job needs the same,
+       meta-openers announcing what an example illustrates, behavioral narration (speaking openly,
+       admitting a gap, asking for time or help, listening) instead of concrete work, German
+       `"würde"`, and literal translations of notes.
      - Patch choppy CV-bullet staccato sequences, repetitive passive-modal openers, tautological
        outcomes, stacked tool/deliverable dumps, abstract bridge clichés, and stock AI filler.
      - Keep `fit` concise and direct (neutral permit name only, no legal-pathway explanations like
-       a later Blue Card, no choppy fragments, no irrelevant A2 languages, no AI job-search
-       meta-disclosures, and no repeated city/background from Paragraph 1).
+       a later Blue Card, relocation only for non-remote jobs in another city, no choppy fragments,
+       no irrelevant A2 languages, no AI job-search meta-disclosures, and no repeated
+       city/background from Paragraph 1).
      - Do not shorten a cover letter below ~130 body words unless RENDER shows overflow past 1 page,
        and never inject forced transitions or employer-benefit bridges when the prose already flows.
    - CV:

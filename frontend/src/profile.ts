@@ -54,7 +54,10 @@ export type JobDirection = {
   motivation: string; letter_instructions: string
 }
 
+export type LetterTopic = { id: string; name: string; keywords: string[]; facts: string; instructions: string }
+
 export type Profile = {
+  letter_topics?: LetterTopic[]
   job_directions?: JobDirection[]
   duty_evidence?: DutyEvidence[]
   updated_at?: string
@@ -166,8 +169,19 @@ export function selectedBoostedLanguages(languages: string[], boosted: string[] 
   return [...selected.values()]
 }
 
+const randomId = (prefix: string) => `${prefix}-${Math.random().toString(36).slice(2, 12)}`
+
+export function newLetterTopic(): LetterTopic {
+  return { id: randomId('topic'), name: '', keywords: [], facts: '', instructions: '' }
+}
+
+export function savedLetterTopics(topics: LetterTopic[] = []): LetterTopic[] {
+  return topics.filter(({ name, keywords, facts, instructions }) => [name, ...keywords, facts, instructions].some(value => value.trim()))
+    .map(topic => ({ ...topic, name: topic.name.trim() || topic.keywords[0] || 'New topic' }))
+}
+
 export function newJobDirection(): JobDirection {
-  return { id: `direction-${Math.random().toString(36).slice(2, 12)}`, name: '', titles: [], excluded_titles: [], motivation: '', letter_instructions: '' }
+  return { id: randomId('direction'), name: '', titles: [], excluded_titles: [], motivation: '', letter_instructions: '' }
 }
 
 export function savedJobDirections(directions: JobDirection[] = []): JobDirection[] {

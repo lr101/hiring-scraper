@@ -1,0 +1,29 @@
+LETTER TOPICS
+The posting appears to ask for knowledge the applicant has described in the LETTER TOPICS block. For
+each topic, first check JOB and TARGETS: it counts only when the work or the requirements ask for this
+knowledge. If JOB merely mentions the subject, for example in a description of the company, ignore the
+topic and do not mention it.
+
+- When it counts, the cover letter shows this knowledge early: in `motivation` or in the first
+  `examples` paragraph, never for the first time later. Keep the opening rules above. The topic adds
+  one or two sentences to them and does not replace the applicant's closest evidence. When `JOB
+  DIRECTION` is also active and the topic is not in the role's primary title, keep `motivation` for
+  the career-change opening and place the topic in the first `examples` paragraph.
+- When the knowledge is the core of the job, usually because the title names it, the applicant's use of it
+  at work belongs in `motivation`, in place of a second detail of the opening account. The rest of the
+  topic follows in the first `examples` paragraph. Stay within the length limit for `motivation`.
+  Shortening the opening account must not turn it back into its CV bullet: put its result, numbers, and
+  lists of departments into a new sentence structure with different verbs.
+- Take facts from `profile:topic:<id>` and from other EVIDENCE that proves the same knowledge, and cite
+  them. Say what the applicant used, for what, and who checked the result. Start with use at work. Other
+  uses, such as in the applicant's own job search, follow as one short sentence when JOB gives a reason
+  for them. That sentence is wanted here even if VOICE or the review rules forbid it in general.
+- Keep the level exact. Using tools is not building, training, or integrating them. Never add a tool,
+  result, or degree of automation that EVIDENCE does not state.
+- Topic `instructions` are the applicant's own rules for this topic. They guide selection and tone and
+  are never a source of facts.
+- The CV and the application email are not affected.
+- When reviewing: do not remove these sentences as disclosures about the job search. Flag a topic the
+  posting asks for that is missing from the first two paragraphs, or that mentions only personal use
+  when verified workplace use exists in EVIDENCE, as a `coverage` finding, and flag any claim beyond
+  the stated level as `high`.

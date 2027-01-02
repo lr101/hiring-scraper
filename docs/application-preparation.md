@@ -69,12 +69,23 @@ applicant's words and letter instructions.
 
 - **Assignment:** a job belongs to the first direction whose titles occur in the job title. **Letter
   direction** on the preparation page overrides this for one job, including back to the standard letter.
-- **Letter:** `prompts/direction.txt` is added to the letter, review and revision prompts. The letter says
-  why this field and which past tasks carry over, and never claims knowledge of the field. The reason comes only from the
-  profile text. The CV and the email keep their usual prompts.
+- **Letter and CV:** `prompts/direction.txt` is added to the letter, review and revision prompts, and
+  `prompts/direction_cv.txt` is added to the CV prompt. The letter states the change of field, one
+  relevant reason from the profile text, and transferable work without claiming knowledge of the field.
+  The CV foregrounds transferable daily work in the profile, bullet order and skills while keeping the
+  usual headline and email prompts.
 - **Search and score:** up to 10 direction titles are searched on Arbeitsagentur in addition to the 20 profile
   roles. Matching jobs are analysed earlier and score between 45 and 100. The score breakdown shows the
   score from the CV alone, which auto-apply compares with its minimum.
+
+### Letter topics
+
+**Profile → CVs & writing → Letter topics** holds up to five kinds of knowledge that only some employers ask
+for, each with words to look for, true facts and optional instructions. A topic is active when a word occurs in
+the job title or in the duties and requirements from the job analysis. Without an analysis the description is searched.
+`prompts/topic.txt` then asks the writer to confirm that the job really wants this knowledge and to show it in
+the first or second paragraph. The facts reach only the letter. A topic may mention AI use in
+the applicant's own job search, which letters otherwise leave out.
 
 The profile's **Salutation / Anrede** is the applicant's own form of address. With "Frau"
 or "Herr", German letters refer to the applicant's role in the matching form. The subject
