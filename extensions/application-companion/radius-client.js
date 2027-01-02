@@ -12,6 +12,29 @@
   const SENSITIVE_SUBSTRINGS = [
     "token", "secret", "password", "passwd", "signature", "apikey", "authkey", "sessionid", "email",
   ];
+  const GENERIC_URL_SEGMENTS = new Set([
+    "", "apply", "bewerben", "bewerbung", "application", "form",
+    "jobs", "job", "careers", "career", "stellenangebote", "stellen",
+    "vacancies", "openings", "positions", "index.html", "index.php",
+  ]);
+  const LOCALE_PARAMS = new Set(["lang", "locale", "language", "hl"]);
+
+  function isGenericWithoutIdentity(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return true;
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      return true;
+    }
+    const lastSeg = parsed.pathname.replace(/\/+$/, "").split("/").pop().toLowerCase();
+    if (!GENERIC_URL_SEGMENTS.has(lastSeg)) return false;
+    if (parsed.hash && (parsed.hash.startsWith("#/") || parsed.hash.startsWith("#!"))) return false;
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (!LOCALE_PARAMS.has(k.toLowerCase()) && String(v || "").trim()) return false;
+    }
+    return true;
+  }
 
   function isTrackingKey(key) {
     const lower = String(key || "").toLowerCase();
@@ -152,10 +175,13 @@
         });
       },
       saveApplyUrl: (profileId, jobId, url) => {
-        const cleanUrl = sanitizeTabUrl(url, origin);
+        const info = sanitizeTabUrlInfo(url, origin);
+        if (!info.url || isGenericWithoutIdentity(info.url)) {
+          return Promise.reject(new Error("This page URL cannot be linked reliably because it lacks a stable vacancy identifier."));
+        }
         return requestJson(origin, `/api/v1/profiles/${profileId}/jobs/${jobId}/apply-url`, {
           method: "POST",
-          body: JSON.stringify({ url: cleanUrl }),
+          body: JSON.stringify({ url: info.url }),
         });
       },
       draftFormAnswers: (profileId, jobId, payload) =>
@@ -175,7 +201,7 @@
     };
   }
 
-  const api = { normalizeRadiusOrigin, sanitizeTabUrl, sanitizeTabUrlInfo, createClient };
+  const api = { normalizeRadiusOrigin, sanitizeTabUrl, sanitizeTabUrlInfo, isGenericWithoutIdentity, createClient };
   globalThis.radiusClient = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;

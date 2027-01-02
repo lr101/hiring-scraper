@@ -1,28 +1,39 @@
 (() => {
   const MAX_QUESTIONS = 20;
+  const MAX_SCAN_CONTROLS = 400;
   const MAX_OPTIONS = 40;
   const MAX_OPTION_CHARS = 160;
   const MAX_ANSWER_CHARS = 4000;
-  const CONSENT_RE = /(datenschutz|privacy|consent|einwillig|zustimm|einverstanden|erm[aä]chtig\w*|stimme .* zu|agree|terms|agb|nutzungsbedingungen|talent ?pool|bewerberpool|newsletter|marketing|job ?alert|kontaktier|data\s+retention|datenaufbewahrung|datenspeicherung|dsgvo|gdpr|(?:speicherung|verarbeitung|aufbewahrung)\s+(?:meiner|ihrer)\s+daten|(?:store|keep|retain|process|save)\s+(?:your|my)\s+(?:personal\s+)?(?:data|information|cv|resume|application)|\b(?:authori[sz]e\s+us|permission\s+to\s+(?:verify|check|contact|share)|background\s+check|verify\s+(?:your|my)\s+(?:work|employment|background|identity|references?)|certify\s+that|declare\s+that|attest\s+that|ich\s+best[aä]tige|ich\s+versichere|d[uü]rfen\s+wir|[uü]berpr[uü]fung\s+(?:meiner|ihrer)|referenzen\s+einholen)\b|\bpersonal\s+data\b|\bpersonenbezogene\w*\s+daten\b|\bfuture\s+(?:vacancies|roles|opportunities|positions)\b|\bzuk[uü]nftige\w*\s+(?:stellen|vakanzen|positionen)\b)/i;
+  const CONSENT_RE = /(datenschutz|privacy|consent|einwillig|zustimm|einverstanden|erm[aä]chtig\w*|stimme .* zu|agree|terms|agb|nutzungsbedingungen|talent ?pool|bewerberpool|newsletter|marketing|job ?alert|kontaktier|data\s+retention|datenaufbewahrung|datenspeicherung|dsgvo|gdpr|(?:speicherung|verarbeitung|aufbewahrung)\s+(?:meiner|ihrer)\s+daten|(?:store|keep|retain|process|save)\s+(?:your|my)\s+(?:personal\s+)?(?:data|information|cv|resume|application)|\b(?:certif(?:y|ies|ied|ication)|attest\w*|hereby|affirm\w*|swear|warrant|acknowledge\w*|opt[\s-]?in|permission|background\s+check|criminal|convict\w*|felony|disabilit\w*|disabled|accommodat\w*|handicap\w*|medical|health|veteran|ethnicity|gender\s+identity|sexual\s+orientation|religion|marital\s+status|behindert\w*|schwerbehinder\w*|gesundheit\w*|strafregister|f[uü]hrungszeugnis|versichere|best[aä]tige\w*|referenzen\s+einholen|declare\s+that|d[uü]rfen\s+wir|[uü]berpr[uü]fung\s+(?:meiner|ihrer))\b|\b(?:authori[sz]e\s+(?:the\s+)?(?:company|employer|us|you|recruiter|third|them)|(?:check|verify)\s+(?:your|my)\s+(?:work|employment|background|identity|references?|eligibility|status))\b|\bpersonal\s+data\b|\bpersonenbezogene\w*\s+daten\b|\bfuture\s+(?:vacancies|roles|opportunities|positions)\b|\bzuk[uü]nftige\w*\s+(?:stellen|vakanzen|positionen)\b)/i;
   const RESTRICTED_RE = /\b(password|passwort|kennwort|passphrase|pin|otp|tan|token|secret|captcha|iban|bic|bank\w*|kontonummer|credit.?card|kreditkarte\w*|steuernummer|sozialversicherung\w*|social\s+security)\b/i;
+  const THIRD_PARTY_CONTACT_RE = /\b(reference|referenz\w*|referee|emergency|notfall\w*|recruiter|hiring\s+manager|manager|supervisor|vorgesetzt\w*|company|unternehmen\w*|employer|arbeitgeber\w*|contact\s+person|ansprechpartner\w*|spouse|partner|parent|guardian|next\s+of\s+kin|billing|rechnungs?\w*)\b/i;
+  const EXCLUDED_FORM_RE = /\b(newsletter|subscribe|abonnieren|job\s*alert|suche|search|cookie|consent|login|log\s*in|sign\s*in|anmelden|registrier\w*|sign\s*up|create\s+account|feedback\s+form|website\s+feedback)\b/i;
   const IGNORED_TYPES = new Set(["hidden", "submit", "button", "reset", "image", "password", "search", "file"]);
   const DU_RE = /\b(erz[aä]hl\s+uns|dein(?:e[mnrs]?)?|dir|dich|du|euch|euer|eure[mnrs]?|bewirb\s+dich|schreib\s+uns)\b/i;
   const SIE_RE = /\b(erz[aä]hlen\s+sie|m[oö]chten\s+sie|wollen\s+sie|w[uü]rden\s+sie|ihr(?:e[mnrs]?)?\s+(?:nachricht|anschreiben|bewerbung|lebenslauf|gehaltsvorstellung|eintrittstermin|k[uü]ndigungsfrist|vorname|nachname)|bewerben\s+sie\s+sich|teilen\s+sie\s+uns|haben\s+sie|sind\s+sie|ihnen)\b/i;
   const COVER_LETTER_FILE_RE = /(anschreiben|motivationsschreiben|cover[\s_-]*letter|motivation)/i;
   const CV_FILE_RE = /(?:^|[^a-z0-9])(?:lebenslauf|cv|resume|r[eé]sum[eé]|curriculum)(?:$|[^a-z0-9])/i;
   const GENERIC_APP_FILE_RE = /(bewerbungsunterlagen|unterlagen|dokumente|documents?|attachments?|anh[aä]nge)/i;
-  const IMAGE_ONLY_FILE_RE = /(?:(?:bewerbungs|profil|pass|licht)?(?:foto|bild)\b|photo|avatar|portrait|headshot|picture|\bimage\b|_image|image_)/i;
+  const IMAGE_ONLY_FILE_RE = /(?:(?:^|[^a-z0-9])(?:bewerbungs|profil|pass|licht)?(?:foto|bild)(?:$|[^a-z0-9])|photo|avatar|portrait|headshot|picture|(?:^|[^a-z0-9])image(?:$|[^a-z0-9]))/i;
   const APP_FORM_CUE_RE = /\b(bewerb\w*|apply|application|lebenslauf|cv|resume|anschreiben|cover\s*letter|gehaltsvorstellung|eintrittstermin)\b/i;
+  const SALARY_CONTEXT_RE = /(?:\b(?:salary|compensation|stundenlohn|stundensatz)\b|gehalt)/i;
+  const NOTICE_CONTEXT_RE = /\b(k[uü]ndigungsfrist|notice\s+period)\b/i;
   const PERIOD_YEAR_RE = /(?:jahres|bruttojahres|\bjahr\b|\bannual\b|\byearly\b|\bper\s+year\b|\bp\.?\s*a\.?)/i;
   const PERIOD_MONTH_RE = /(?:monats|monatlich|\bmonat\b|\bmonthly\b|\bper\s+month\b)/i;
   const PERIOD_HOUR_RE = /(?:stundenlohn|stundensatz|\bstunden?\b|\bhourly\b|\bper\s+hour\b)/i;
   const CURRENT_SALARY_RE = /\b(current|present|previous|prior|last|existing|aktuell\w*|bisherig\w*|derzeitig\w*|letzt\w*)\b/i;
   const QUANTITATIVE_RE = /\b(how\s+many|wie\s+viele|number\s+of|anzahl|days\s+per\s+week|tage\s+pro\s+woche|in\s+weeks|in\s+wochen|in\s+days|in\s+tagen|in\s+months|in\s+monaten)\b/i;
-  const ISO_CURRENCY_CODES = new Set([
-    "AED", "ARS", "AUD", "BGN", "BRL", "CAD", "CHF", "CLP", "CNY", "COP", "CZK", "DKK", "EGP",
-    "EUR", "GBP", "HKD", "HUF", "IDR", "ILS", "INR", "ISK", "JPY", "KRW", "MAD", "MXN", "MYR",
-    "NGN", "NOK", "NZD", "PEN", "PHP", "PKR", "PLN", "QAR", "RON", "RSD", "RUB", "SAR", "SEK",
-    "SGD", "THB", "TRY", "TWD", "UAH", "USD", "VND", "ZAR",
+  const NON_CURRENCY_ACRONYMS = new Set([
+    "FTE", "OTE", "CTC", "GPA", "MBA", "PHD", "PDF", "MIN", "MAX", "NET", "AVG", "EST",
+    "PER", "FOR", "AND", "THE", "YOU", "ARE", "NOT", "YES", "DER", "DIE", "DAS", "UND",
+    "MIT", "VON", "PRO", "BIS", "STD", "MON", "JAH", "HRS", "DAY", "JOB", "PAY", "TAX",
+    "RAW", "ANN", "GRO", "SAL", "CUR", "EXP", "REQ",
+  ]);
+  const NON_CURRENCY_LOWER_3 = new Set([
+    "the", "and", "for", "per", "all", "any", "one", "two", "six", "ten", "net", "max",
+    "min", "ote", "ctc", "fte", "der", "die", "das", "dem", "den", "ein", "pro", "bis",
+    "von", "mit", "und", "our", "his", "her", "its", "you", "now", "day", "hrs", "job",
+    "pay", "tax", "raw",
   ]);
   const CURRENCY_PATTERNS = [
     ["EUR", /(?:\bEUR\b|\beuros?\b|€)/i],
@@ -32,13 +43,17 @@
     ["INR", /(?:\bINR\b|\brupees?\b|₹)/i],
     ["JPY", /(?:\bJPY\b|\byen\b|¥)/i],
     ["CNY", /(?:\bCNY\b|\bRMB\b|\byuan\b)/i],
-    ["KRW", /(?:\bKRW\b|₩)/i],
+    ["KRW", /(?:\bKRW\b|\bwon\b|₩)/i],
     ["BRL", /(?:\bBRL\b|\bR\$)/i],
     ["PLN", /(?:\bPLN\b|\bz[łl]oty\b)/i],
     ["TRY", /(?:\bTRY\b|₺)/i],
     ["ILS", /(?:\bILS\b|₪)/i],
     ["PHP", /(?:\bPHP\b|₱)/i],
-    ["THB", /(?:\bTHB\b|฿)/i],
+    ["THB", /(?:\bTHB\b|\bbaht\b|฿)/i],
+    ["VND", /(?:\bVND\b|₫)/i],
+    ["UAH", /(?:\bUAH\b|₴)/i],
+    ["RUB", /(?:\bRUB\b|₽)/i],
+    ["__OTHER__", /\b(?:shillings?|takas?|dinars?|dirhams?|riyals?|pesos?|kronor|kroner|rand|ringgit)\b/i],
   ];
 
   const AUTOCOMPLETE_MAP = {
@@ -166,13 +181,31 @@
   function collectControlOptions(el) {
     if (!el || (el.tagName || "").toLowerCase() !== "select") return [];
     const values = [];
-    for (const opt of [...(el.options || [])]) {
-      const text = (opt.textContent || "").replace(/\s+/g, " ").trim();
-      const val = String(opt.value || "").trim();
+    const rawOpts = [...(el.options || [])].slice(0, MAX_OPTIONS);
+    for (const opt of rawOpts) {
+      const text = (opt.textContent || "").replace(/\s+/g, " ").trim().slice(0, MAX_OPTION_CHARS);
+      const val = String(opt.value || "").trim().slice(0, MAX_OPTION_CHARS);
       if (text) values.push(text);
       if (val && val !== text) values.push(val);
     }
     return values;
+  }
+
+  function fieldSemanticSignature(el, doc) {
+    const tag = (el?.tagName || "").toLowerCase();
+    const type = tag === "input" ? (el?.type || "text").toLowerCase() : tag;
+    const label = getLabelText(el, doc);
+    const legend = getFieldsetLegend(el);
+    const help = getHelpText(el, label, doc);
+    const placeholder = el?.placeholder || "";
+    const options = tag === "select" ? collectControlOptions(el).join("|") : "";
+    return `${tag}|${type}|${normalizeText(legend)}|${normalizeText(label)}|${normalizeText(placeholder)}|${normalizeText(help)}|${normalizeText(options)}`;
+  }
+
+  function radioGroupSignature(radios, doc) {
+    return radios
+      .map((el) => `${normalizeText(getFieldsetLegend(el))}|${normalizeText(getLabelText(el, doc))}|${normalizeText(el.value || "")}`)
+      .join("||");
   }
 
   function isConsentText(text) {
@@ -227,6 +260,8 @@
   function matchProfileKey(meta, { hasFirstNameSibling = false, hasHouseNumberSibling = false } = {}) {
     if (meta.tag === "textarea") return null;
     if (isConsentField(meta) || isRestrictedField(meta)) return null;
+    const ownerCheckText = `${meta.legend || ""} ${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""} ${meta.name || ""} ${meta.id || ""}`;
+    if (THIRD_PARTY_CONTACT_RE.test(ownerCheckText)) return null;
 
     const acKey = parseAutocompleteKey(meta.autocomplete, { hasHouseNumberSibling });
     if (acKey) return acKey;
@@ -288,19 +323,21 @@
       if (regex.test(text)) found.add(code);
     }
     for (const match of text.matchAll(/\b([A-Z]{3})\b/g)) {
-      if (ISO_CURRENCY_CODES.has(match[1])) found.add(match[1]);
+      if (!NON_CURRENCY_ACRONYMS.has(match[1])) found.add(match[1]);
     }
     for (const match of text.matchAll(/\bin\s+([a-z]{3})\b/gi)) {
-      const upper = match[1].toUpperCase();
-      if (ISO_CURRENCY_CODES.has(upper)) found.add(upper);
+      const lower = match[1].toLowerCase();
+      if (!NON_CURRENCY_LOWER_3.has(lower)) found.add(lower.toUpperCase());
     }
     return [...found];
   }
 
   function isFieldSafetyRefused(key, meta, profileFacts) {
     const prefs = profileFacts?.preferences || {};
-    const fieldContext = `${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""}`;
-    if (key === "salary") {
+    const fieldContext = `${meta.legend || ""} ${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""} ${meta.name || ""} ${meta.id || ""}`;
+    const isSalaryField = key === "salary" || SALARY_CONTEXT_RE.test(fieldContext);
+    const isNoticeField = key === "notice_period" || NOTICE_CONTEXT_RE.test(fieldContext);
+    if (isSalaryField) {
       if (CURRENT_SALARY_RE.test(fieldContext)) return true;
       const currency = String(prefs.salary_currency || "").trim().toUpperCase();
       const savedPeriod = normalizeSalaryPeriod(prefs.salary_period);
@@ -309,7 +346,7 @@
       const askedPeriod = detectAskedSalaryPeriod(meta);
       if (askedPeriod && (!savedPeriod || askedPeriod !== savedPeriod)) return true;
     }
-    if (key === "notice_period" && (meta.inputType === "number" || QUANTITATIVE_RE.test(fieldContext))) {
+    if (isNoticeField && (meta.inputType === "number" || QUANTITATIVE_RE.test(fieldContext))) {
       return true;
     }
     return false;
@@ -444,8 +481,25 @@
     return "auto";
   }
 
+  function normalizeFileTokenText(text) {
+    return String(text || "")
+      .replace(/([a-z])([A-Z])/g, "$1 $2")
+      .replace(/[_\-]+/g, " ");
+  }
+
   function getOwnFileInputText(el, doc) {
     return `${getLabelText(el, doc)} ${el.name || ""} ${el.id || ""} ${el.getAttribute?.("aria-label") || ""}`.trim();
+  }
+
+  function isExcludedFileForm(el) {
+    const form = el?.form;
+    if (!form) return false;
+    const formControls = typeof form.querySelectorAll === "function"
+      ? [...form.querySelectorAll('input[type="password"]')]
+      : [];
+    if (formControls.length > 0) return true;
+    const formText = `${form.id || ""} ${form.className || ""} ${form.action || ""} ${form.name || ""} ${String(form.textContent || "").slice(0, 600)}`;
+    return EXCLUDED_FORM_RE.test(formText);
   }
 
   function isPdfCompatibleFileInput(el, doc) {
@@ -456,12 +510,12 @@
       const allowsPdf = tokens.some((tok) => tok === "application/pdf" || tok === ".pdf" || tok === "*/*" || tok === "application/*");
       if (!allowsPdf) return false;
     }
-    const ownText = getOwnFileInputText(el, doc);
-    if (IMAGE_ONLY_FILE_RE.test(ownText) && !CV_FILE_RE.test(ownText) && !COVER_LETTER_FILE_RE.test(ownText)) {
+    const ownNorm = normalizeFileTokenText(getOwnFileInputText(el, doc));
+    if (IMAGE_ONLY_FILE_RE.test(ownNorm) && !CV_FILE_RE.test(ownNorm) && !COVER_LETTER_FILE_RE.test(ownNorm)) {
       return false;
     }
-    const fullText = `${ownText} ${getHelpText(el, "", doc)}`;
-    if (IMAGE_ONLY_FILE_RE.test(fullText) && !CV_FILE_RE.test(fullText) && !COVER_LETTER_FILE_RE.test(fullText)) {
+    const fullNorm = normalizeFileTokenText(`${ownNorm} ${getHelpText(el, "", doc)}`);
+    if (IMAGE_ONLY_FILE_RE.test(fullNorm) && !CV_FILE_RE.test(fullNorm) && !COVER_LETTER_FILE_RE.test(fullNorm)) {
       return false;
     }
     return true;
@@ -469,18 +523,21 @@
 
   function classifyFileInput(el, doc) {
     if (!isPdfCompatibleFileInput(el, doc)) return "incompatible";
-    const ownText = getOwnFileInputText(el, doc);
-    const fullText = `${ownText} ${getHelpText(el, "", doc)}`;
-    const isCvOwn = CV_FILE_RE.test(ownText);
-    const isCoverOwn = COVER_LETTER_FILE_RE.test(ownText);
+    const ownNorm = normalizeFileTokenText(getOwnFileInputText(el, doc));
+    const fullNorm = normalizeFileTokenText(`${ownNorm} ${getHelpText(el, "", doc)}`);
+    const isCvOwn = CV_FILE_RE.test(ownNorm);
+    const isCoverOwn = COVER_LETTER_FILE_RE.test(ownNorm);
+    if (isExcludedFileForm(el) && !isCvOwn && !isCoverOwn) {
+      return "incompatible";
+    }
     if (isCvOwn && !isCoverOwn) return "cv";
     if (isCoverOwn && !isCvOwn) return "cover_letter";
-    const isCv = isCvOwn || CV_FILE_RE.test(fullText);
-    const isCover = isCoverOwn || COVER_LETTER_FILE_RE.test(fullText);
+    const isCv = isCvOwn || CV_FILE_RE.test(fullNorm);
+    const isCover = isCoverOwn || COVER_LETTER_FILE_RE.test(fullNorm);
     if (isCv && !isCover) return "cv";
     if (isCover && !isCv) return "cover_letter";
-    if ((el.multiple && (isCv || isCover || GENERIC_APP_FILE_RE.test(fullText))) || (isCv && isCover)) return "multi";
-    if (GENERIC_APP_FILE_RE.test(fullText)) return "application_doc";
+    if ((el.multiple && (isCv || isCover || GENERIC_APP_FILE_RE.test(fullNorm))) || (isCv && isCover)) return "multi";
+    if (GENERIC_APP_FILE_RE.test(fullNorm)) return "application_doc";
     const formText = el.form ? String(el.form.textContent || "").slice(0, 1200) : "";
     if (formText && APP_FORM_CUE_RE.test(formText) && el.multiple) return "multi";
     return "unclassified";
@@ -512,7 +569,7 @@
   }
 
   function scanAndFill(doc, profileFacts, pregeneratedAnswers = [], { fill = true } = {}) {
-    const allControls = [...doc.querySelectorAll("input,textarea,select")];
+    const allControls = [...doc.querySelectorAll("input,textarea,select")].slice(0, MAX_SCAN_CONTROLS);
     const forms = [...new Set(allControls.map((el) => el.form).filter(Boolean))];
     const fileInputs = allControls.filter((el) => (el.type || "").toLowerCase() === "file" && !el.disabled);
     const classifiedFiles = fileInputs.map((el) => ({ el, kind: classifyFileInput(el, doc) }));
@@ -536,7 +593,10 @@
       const helpText = getHelpText(el, label, doc);
       const options = collectControlOptions(el);
       const qid = `q_${index + 1}`;
-      if (el.dataset) el.dataset.radiusFieldId = qid;
+      if (el.dataset) {
+        el.dataset.radiusFieldId = qid;
+        el.dataset.radiusFieldSig = fieldSemanticSignature(el, doc);
+      }
       return {
         el,
         index,
@@ -608,7 +668,7 @@
       }
 
       const key = matchProfileKey(meta, { hasFirstNameSibling, hasHouseNumberSibling });
-      const safetyRefused = key ? isFieldSafetyRefused(key, meta, profileFacts) : false;
+      const safetyRefused = isFieldSafetyRefused(key, meta, profileFacts);
       if (key) {
         const value = resolveProfileValue(key, profileFacts, meta);
         if (value) {
@@ -670,6 +730,10 @@
     }
 
     for (const group of radioGroups.values()) {
+      const sig = radioGroupSignature(group.elements, doc);
+      for (const radioEl of group.elements) {
+        if (radioEl.dataset) radioEl.dataset.radiusRadioSig = sig;
+      }
       if (group.checked || group.options.length < 2) continue;
       if (
         group.restricted
@@ -707,7 +771,7 @@
     const applied = [];
     const needsUser = [];
     const skipped = [];
-    const controls = [...doc.querySelectorAll("input,textarea,select")];
+    const controls = [...doc.querySelectorAll("input,textarea,select")].slice(0, MAX_SCAN_CONTROLS);
 
     for (const answer of answers || []) {
       if (!answer) continue;
@@ -721,6 +785,11 @@
         );
         if (!radios.length) {
           skipped.push({ id: answer.id, label: answer.label, reason: "control_not_found" });
+          continue;
+        }
+        const expectedRadioSig = radios[0].dataset?.radiusRadioSig;
+        if (expectedRadioSig && radioGroupSignature(radios, doc) !== expectedRadioSig) {
+          skipped.push({ id: answer.id, label: answer.label, reason: "field_changed" });
           continue;
         }
         if (radios.some((el) => el.checked)) {
@@ -762,6 +831,10 @@
       const target = controls.find((el) => el.dataset?.radiusFieldId === answer.id);
       if (!target) {
         skipped.push({ id: answer.id, label: answer.label, reason: "control_not_found" });
+        continue;
+      }
+      if (target.dataset?.radiusFieldSig && fieldSemanticSignature(target, doc) !== target.dataset.radiusFieldSig) {
+        skipped.push({ id: answer.id, label: answer.label, reason: "field_changed" });
         continue;
       }
       if (isControlRestricted(target, doc) || isConsentText(answer.label) || isConsentText(answer.value)) {

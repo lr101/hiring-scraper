@@ -217,6 +217,7 @@
     renderExtraAttachments(selected);
 
     const sanitizedTabUrl = sanitizeTabUrl(state.tabUrl, state.origin);
+    const isGeneric = globalThis.radiusClient?.isGenericWithoutIdentity;
     const canOpenEmployer = Boolean(
       selected?.apply_url &&
       !isArbeitsagenturUrl(selected.apply_url) &&
@@ -226,6 +227,7 @@
       selected &&
       sanitizedTabUrl &&
       !isArbeitsagenturUrl(sanitizedTabUrl) &&
+      (!isGeneric || !isGeneric(sanitizedTabUrl)) &&
       selected.apply_url !== sanitizedTabUrl
     );
     els.openEmployerBtn.hidden = !canOpenEmployer;
@@ -395,11 +397,14 @@
   }
 
   async function disconnect() {
-    const previousOrigin = state.origin;
+    const stored = await chrome.storage.local.get(["radiusOrigin"]);
+    const originsToRevoke = [...new Set([state.origin, stored?.radiusOrigin].filter(Boolean))];
     requestSeq++;
     operationEpoch++;
     await chrome.storage.local.remove(["radiusOrigin", "radiusProfileId"]);
-    await revokeOriginPermission(previousOrigin);
+    for (const origin of originsToRevoke) {
+      await revokeOriginPermission(origin);
+    }
     state = {
       origin: "",
       profileId: null,
