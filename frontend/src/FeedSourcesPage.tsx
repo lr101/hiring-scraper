@@ -7,6 +7,8 @@ const apiUrl = (path: string) => `${API_BASE_URL}${path}`
 const ATS_PROVIDERS = ['greenhouse', 'lever', 'personio', 'ashby', 'recruitee', 'smartrecruiters', 'workday', 'softgarden', 'successfactors', 'onlyfy']
 const MANAGED_PROVIDERS = ['external_html', 'browser_html', 'rss', 'arbeitsagentur', ...ATS_PROVIDERS]
 
+const JOB_BOARD_PROVIDERS = ['germantechjobs', 'arbeitnow']
+
 type LocationFilter = {
   query: string; city: string; label: string; radius_km: number
   latitude: number | null; longitude: number | null; precision: string | null; country_code: string
@@ -27,6 +29,8 @@ function providerLabel(provider: string) {
   if (provider === 'external_html') return 'Public HTML page'
   if (provider === 'html_jobs') return 'Company HTML page'
   if (provider === 'rss') return 'RSS / Atom feed'
+  if (provider === 'germantechjobs') return 'GermanTechJobs job board'
+  if (provider === 'arbeitnow') return 'Arbeitnow job board'
   if (provider === 'arbeitsagentur') return 'Agentur für Arbeit scheduled search'
   if (ATS_PROVIDERS.includes(provider)) {
     const label = provider.replaceAll('_', ' ')
@@ -384,7 +388,7 @@ export default function FeedSourcesPage() {
                   {feed.last_error && feed.enabled && <p className="feed-last-error">{feed.last_error}</p>}
                 </div>
                 <div className="managed-feed-actions">
-                  {manuallyManaged && <button type="button" className="secondary-small-button" disabled={!feed.enabled || isBusy} onClick={() => void runAction(feed.id, () => scanNow(feed))}>{isBusy ? 'Working…' : 'Scan now'}</button>}
+                  {(manuallyManaged || JOB_BOARD_PROVIDERS.includes(feed.provider)) && <button type="button" className="secondary-small-button" disabled={!feed.enabled || isBusy} onClick={() => void runAction(feed.id, () => scanNow(feed))}>{isBusy ? 'Working…' : 'Scan now'}</button>}
                   {(feed.provider !== 'arbeitsagentur' || isBaAdapter) && <button type="button" className="text-button" disabled={isBusy} onClick={() => void runAction(feed.id, () => updateFeed(feed, { enabled: !feed.enabled }))}>{feed.enabled ? 'Pause' : 'Resume'}</button>}
                   {!isEditing && <button type="button" className="text-button" aria-expanded={false} onClick={() => setEditingFeedId(feed.id)}>Edit</button>}
                 </div>

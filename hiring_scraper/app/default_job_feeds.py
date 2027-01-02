@@ -15,6 +15,7 @@ from hiring_scraper.app.feed_deduplication import (
 from hiring_scraper.app.models import Company, JobFeed, utcnow
 
 
+DEFAULT_FEED_PROVIDERS = frozenset({"rss", "germantechjobs", "arbeitnow"})
 CONFIG_PATH = Path(__file__).with_name("default_job_feeds.json")
 
 
@@ -31,9 +32,9 @@ def _configured_feeds() -> list[dict]:
         page_url, website_url = feed.get("source_page_url"), feed.get("website_url")
         if (not isinstance(feed_id, str) or not feed_id or len(feed_id) > 100 or feed_id in seen_ids
                 or not isinstance(feed.get("name"), str) or not feed["name"].strip() or len(feed["name"]) > 500
-                or feed.get("provider") != "rss" or not isinstance(feed_url, str)
+                or feed.get("provider") not in DEFAULT_FEED_PROVIDERS or not isinstance(feed_url, str)
                 or not isinstance(page_url, str) or not isinstance(website_url, str)):
-            raise ValueError("Default job feed entries need unique IDs, RSS provider and source URLs")
+            raise ValueError("Default job feed entries need unique IDs, a supported provider and source URLs")
         parsed_feed, parsed_page, parsed_site = map(urlsplit, (feed_url, page_url, website_url))
         if any(parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
                for parsed in (parsed_feed, parsed_page, parsed_site)):

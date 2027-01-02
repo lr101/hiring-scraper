@@ -278,6 +278,9 @@ def fetch_feed(client, provider, feed_url, board_url, *, conditional_headers=Non
         from .onlyfy import fetch_board
         return fetch_board(client, feed_url, pace=pace,
                            page_limit=onlyfy_page_limit() if page_limit is None else max(1, int(page_limit)))
+    if provider == 'arbeitnow':
+        from .arbeitnow import PAGE_LIMIT, fetch_board
+        return fetch_board(client, pace=pace, page_limit=PAGE_LIMIT if page_limit is None else max(1, int(page_limit)))
     query = None
     partial = False
     smartrecruiters_parts = smartrecruiters_query = None
@@ -1040,6 +1043,9 @@ def parse_feed(provider, body, board_url):
     try:
         if provider == 'rss':
             return _parse_rss(body, board_url)
+        if provider == 'germantechjobs':
+            from .germantechjobs import parse_feed as parse_germantechjobs
+            return parse_germantechjobs(body)
         if provider == 'smartrecruiters':
             return _parse_smartrecruiters(body, board_url)
         if provider == 'telekom':
