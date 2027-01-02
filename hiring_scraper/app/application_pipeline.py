@@ -7,7 +7,7 @@ import random
 import re
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from functools import cache
@@ -44,7 +44,7 @@ from hiring_scraper.documents.schema import (
 )
 from hiring_scraper.documents.text import unit_full_text
 
-PIPELINE_VERSION = 'application-documents-v2.48'
+PIPELINE_VERSION = 'application-documents-v2.49'
 SLEEP = time.sleep
 PROMPTS = Path(__file__).with_name('prompts')
 MAX_CUSTOM_INSTRUCTIONS = 5000
@@ -83,7 +83,6 @@ _BLOCKING_PROSE_CODES = frozenset({
     'letter_forbidden_punctuation',
     'letter_repeated_location',
     'letter_motivation_too_long',
-    'letter_motivation_repeats_example',
     'letter_cv_ngram_overlap',
     'letter_duplicate_employer',
     'letter_overbroad_visa',
@@ -355,6 +354,12 @@ class _LetterResponse(_Response):
 class _LetterExample(_Response):
     priority: int
     duty: str
+
+
+class _EvidencePlan(_Response):
+    main_work: str
+    product_and_users: str
+    comparison: str
 
 
 class _LetterSlots(_Response):
@@ -1067,6 +1072,11 @@ def _skills_prompt_payload(base: CvDocument, evidence: dict[str, str]) -> list[d
     return sections
 
 
+def _join_sentences(texts: Iterable[str]) -> str:
+    parts = [text.strip() for text in texts if text.strip()]
+    return ' '.join(part if part.endswith(('.', '!', '?', ':')) else f'{part}.' for part in parts)
+
+
 def _cv_from_slots(
     output: dict, response: type[_CvSlots], slot_map: dict[str, dict[str, tuple[str, Unit]]],
     base: CvDocument, *, forbid_semicolons: bool = False, target_title: str = '',
@@ -1160,7 +1170,7 @@ def _cv_from_slots(
         groups = [written[start:start + size] for start in range(0, len(written), size)]
         profile.units = [
             *(_ai(new_id(f'u-ai-profile-{idx}'), _SourcedText(
-                text=' '.join(item.text.strip() for item in group),
+                text=_join_sentences(item.text for item in group),
                 sources=list(dict.fromkeys(source for item in group for source in item.sources)),
             )) for idx, group in enumerate(groups, 1)),
             *(unit for unit in profile.units if unit.hidden),
@@ -1812,10 +1822,13 @@ def _contact_metadata_for_discovery(raw_metadata: Any) -> dict[str, str] | None:
     return normalized or None
 
 
+_GLUED_REFERENCE_WORD_RE = re.compile(r'(?<=\d{3})[A-ZÄÖÜ][a-zäöüß]{2,}$')
+
+
 def _extract_posting_reference(text: str | None) -> str | None:
     found: dict[str, str] = {}
     for match in _POSTING_REF_RE.finditer(text or ''):
-        code = match.group(1).strip('.,;:()')
+        code = _GLUED_REFERENCE_WORD_RE.sub('', match.group(1).strip('.,;:()'))
         if len(code) >= 2 and any(ch.isdigit() for ch in code):
             found.setdefault(code.casefold(), code)
     return next(iter(found.values())) if len(found) == 1 else None
@@ -2075,38 +2088,11 @@ def _letter_prose_issues(
         if p1_words > _MAX_LETTER_MOTIVATION_WORDS or len(p1_sentences) > 4:
             issues.append(_ProseIssue(
                 'letter_motivation_too_long',
-                f'Paragraph 1 (motivation) has {p1_words} words ({len(p1_sentences)} sentences); keep the opening short and warm (2 to 3 sentences, around 40 to 70 words, at most {_MAX_LETTER_MOTIVATION_WORDS} words) and save concrete past employer/project stories strictly for `examples`.',
+                f'Paragraph 1 (motivation) has {p1_words} words ({len(p1_sentences)} sentences); keep the opening to one piece of work plus one sentence about this job (2 to 4 sentences, around 35 to 80 words, at most {_MAX_LETTER_MOTIVATION_WORDS} words) and move further detail to `examples`.',
                 'review_style',
-                'Paragraph 1 is too long; keep the opening concise and put project stories in the example paragraphs.',
+                'Paragraph 1 is too long; keep the opening concise and move further detail to the example paragraphs.',
                 unit_id=first_body.id,
             ))
-        former_companies = {
-            editorial.employer_key(entry.locked.company, ''): entry.locked.company
-            for src_cv in (base, cv) for section in src_cv.sections for entry in section.entries
-            if entry.kind == 'work' and entry.locked and entry.locked.company
-        }
-        p1_lower = first_body.text.casefold()
-        for emp_key, emp_label in former_companies.items():
-            if not emp_key or len(emp_key) < 4:
-                continue
-            emp_pat = re.compile(r'(?<!\w)' + r'[\W_]+'.join(map(re.escape, emp_key.split())) + r'(?!\w)', re.I)
-            if not emp_pat.search(p1_lower):
-                continue
-            for ex_unit in letter.paragraphs:
-                if ex_unit.id == first_body.id or ex_unit.hidden or ex_unit.role == 'close':
-                    continue
-                if emp_pat.search(ex_unit.text):
-                    issues.append(_ProseIssue(
-                        'letter_motivation_repeats_example',
-                        f'Paragraph 1 already tells the {emp_label} story that is developed in a later example paragraph; keep Paragraph 1 to a short warm personal intro plus the link to the target company, and save {emp_label} strictly for `examples`.',
-                        'review_style',
-                        f'Paragraph 1 repeats the {emp_label} experience already covered in an example paragraph.',
-                        unit_id=first_body.id,
-                    ))
-                    break
-            else:
-                continue
-            break
     if letter.language == 'de' and first_body is not None:
         if editorial.has_de_salutation_case_error(letter.salutation.text, first_body.text):
             issues.append(_ProseIssue(
@@ -2560,8 +2546,18 @@ def _letter_contract(
         sources=(list[Literal[allowed_all]], ...),
     )
     examples = create_model('LetterExamples', __base__=_Response, **fields)
+    plan_field = {}
+    if groups:
+        slot_names = Literal[tuple(groups)]
+        evidence_plan = create_model(
+            'LetterEvidencePlan', __base__=_EvidencePlan,
+            opening_slot=(slot_names, ...),
+            second_slot=(slot_names | None, ...),
+        )
+        plan_field = {'evidence_plan': (evidence_plan | None, None)}
     response = create_model(
         'LetterDraft', __base__=_LetterSlots,
+        **plan_field,
         motivation=(motivation, ...),
         examples=(examples, ...),
         fit=(fit | None, ...),
@@ -2658,6 +2654,7 @@ def _letter_from_slots(
         ((slot, example) for slot, example in reply.pop('examples').items() if example is not None),
         key=lambda item: item[1]['priority'],
     )
+    reply.pop('evidence_plan', None)
     motivation = reply.pop('motivation')
     email_payload = reply.pop('email_body')
     email_body: dict | None = None

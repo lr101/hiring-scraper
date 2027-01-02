@@ -232,6 +232,10 @@ _DE_FUNCTION_WORDS = frozenset({
 _SENTENCE_SPLIT_RE = re.compile(r'(?<=[.!?])\s+')
 
 
+_ISO_DATE_RE = re.compile(r'\b(\d{4})-(\d{2})-(\d{2})\b')
+_GERMAN_DATE_RE = re.compile(r'\b(\d{1,2})\.\s?(\d{1,2})\.\s?(\d{4})\b')
+
+
 def _normalize_number(raw_digits: str, is_percent: bool) -> str:
     s = raw_digits.strip()
     if re.fullmatch(r'\d{1,3}(?:\.\d{3})+', s):
@@ -259,6 +263,17 @@ def extract_numbers(text: str) -> list[tuple[str, str]]:
         norm = _normalize_number(digits, is_pct)
         results.append((raw, norm))
     return results
+
+
+def _without_supported_dates(text: str, corpus: str) -> str:
+    supported = {
+        *_ISO_DATE_RE.findall(corpus),
+        *((year, month.zfill(2), day.zfill(2)) for day, month, year in _GERMAN_DATE_RE.findall(corpus)),
+    }
+    return _GERMAN_DATE_RE.sub(
+        lambda match: ' ' if (match[3], match[2].zfill(2), match[1].zfill(2)) in supported else match[0],
+        text,
+    )
 
 
 def extract_tech_tokens(text: str) -> list[str]:
@@ -585,7 +600,7 @@ def check_document(
             number_corpus = f'{number_corpus}\n{job_corpus}'
         allowed_numbers = {norm for _, norm in extract_numbers(number_corpus)}
         flagged_nums: set[str] = set()
-        for raw_num, norm_num in extract_numbers(full_text):
+        for raw_num, norm_num in extract_numbers(_without_supported_dates(full_text, number_corpus)):
             if norm_num in allowed_numbers or norm_num in flagged_nums:
                 continue
             if len(norm_num) == 4 and norm_num.isdigit() and re.search(rf'\b{re.escape(norm_num)}\b', number_corpus):

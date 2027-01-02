@@ -31,17 +31,15 @@ Review priorities
      `coverage` finding — do not force an artificial benefit bridge). Flag if an example omits the
      employer or study context it came from, misses its declared duty in `LETTER EXAMPLE DUTIES`,
      or if verified work authorization or relevant working languages from EVIDENCE were omitted.
-   - Check whether the opening explains why one specific aspect of the employer's work matters
-     to this applicant. If it only lists business areas, suggest a supported use case from JOB
-     and a personal connection. Accept a specific task when company information is thin.
-     Rephrase discovery stories and rhetorical or indirect question formulas in the opening as
-     direct statements of interest in the team's work. Preserve the warm personal introduction.
-   - Check the personal detail in the opening. It needs a clear link to this job through a shared
-     task, tool, language, subject, or group of people. If the only link is a general virtue (such
-     as running marathons for a tax office), flag it as a `coverage` finding and suggest
-     a closer verified detail, or leaving it out. If it is a study project although EVIDENCE has
-     paid work with a real link to this job, flag it as a `coverage` finding and suggest that work.
-   - Flag multiple academic examples or coursework that displaces equally relevant work. Suggest
+   - The opening should give a concrete reason to interview this applicant for THIS job. Flag it as a
+     `coverage` finding when it tells an incident that shows no work or judgment JOB needs (such as
+     travel, chance, or personal circumstances), when only a subject word links it to JOB, when its
+     last sentence does not reach this employer, or when the next paragraph retells it. Suggest the
+     verified evidence closest to the main work of JOB. Keep a one-sentence personal introduction (name,
+     origin, reason for coming here) in front of that evidence. Do not replace concrete work with a general
+     statement of interest.
+   - Flag multiple academic examples or coursework that displaces equally relevant work. A study
+     project may lead when it is clearly closer to JOB than any paid work. Suggest
      a verified professional alternative as a manual `coverage` finding when available. Keep a single
      project that uniquely demonstrates a core requirement. Treat research jobs as work.
    - CV: compare visible CV coverage against TARGETS and MISSING CV KEYWORDS. For a relevant
@@ -53,10 +51,8 @@ Review priorities
 
 3. Natural target-language writing (`style`):
    - Cover letter:
-     - Patch cold, robotic, or bureaucratic openings (a warm, brief first-person introduction from
-       `profile:personal_story` connected to the company is intended — do NOT strip a friendly
-       personal opener), overly long Paragraph 1 walls of text (> ~80 words) or Paragraph 1
-       retelling a past project story already covered in Paragraph 2, general truths or `"man"`
+     - Patch cold, robotic, or bureaucratic openings (keep an opening that starts from concrete work),
+       overly long Paragraph 1 walls of text (> ~95 words), rhetorical questions, general truths or `"man"`
        maxims, advert duty recaps, Wikipedia-style company summaries, awkward calques,
        blaming colleagues/employers, English business jargon in German letters,
        ALL-CAPS company names, or forbidden punctuation (`–`, `—`, `;`, ` - `).

@@ -413,6 +413,27 @@ class GroundingChecksTests(unittest.TestCase):
             for f in check_document(wrong_month_en, grounded_ev, language='en', profile=grounded_profile)
         ))
 
+    def test_numeric_german_date_matches_the_same_profile_date_only(self):
+        profile = {'application_details': {'preferences': {'available_from': '2027-01-15'}}}
+        evidence = build_evidence(self.base_cv, profile)
+
+        def number_codes(date):
+            letter = _make_letter('de', [Unit(
+                id='u-date', text=f'Mein frühester Eintrittstermin ist der {date}.',
+                role='bring', origin='ai', sources=['profile:available_from'],
+            )])
+            return [
+                f.code for f in check_document(letter, evidence, language='de', profile=profile)
+                if f.code == 'unsupported_number'
+            ]
+
+        for date in ('15.01.2027', '15.1.2027', '15. 1. 2027'):
+            with self.subTest(date=date):
+                self.assertEqual(number_codes(date), [])
+        for date in ('16.01.2027', '15.02.2027', '15.01.2028'):
+            with self.subTest(date=date):
+                self.assertTrue(number_codes(date))
+
     def test_placeholders_language_mix_and_repetition(self):
         letter = _make_letter(
             'de',
