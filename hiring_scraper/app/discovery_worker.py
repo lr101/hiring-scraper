@@ -331,6 +331,7 @@ def _homepage_candidate(company: Company, postings: list[dict]) -> dict:
         "source_id": company.source_id, "name": company.name, "category": company.category,
         "latitude": company.latitude, "longitude": company.longitude,
         "tags": tags, "posting_leads": leads.urls,
+        "known_from_postings": company.posting_evidence_at is not None,
     }
 
 

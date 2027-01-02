@@ -136,7 +136,7 @@ class PostingLeadVerificationTests(unittest.TestCase):
         pages = company_site('acme.de', 'Acme Pumpen GmbH & Co. KG, Hafenweg 1, 77694 Kehl', title='Acme Pumpen GmbH')
         candidate = {'source_id': '1', 'name': 'Acme Pumpen GmbH',
                      'tags': {'addr:city': 'Kehl', 'addr:postcode': '77694', 'email': 'info@acme.de'},
-                     'posting_leads': (('posting_link', 'https://acme.de/'),)}
+                     'known_from_postings': True}
         for method in ('posting_link', 'email', 'search'):
             with self.subTest(method=method):
                 self.assertFalse(verify_lead(candidate, 'https://acme.de/', Site(pages), method)['accepted'])
@@ -146,7 +146,7 @@ class PostingLeadVerificationTests(unittest.TestCase):
                                ('<h1>Acme Pumpen GmbH</h1><p>Hafenweg 1</p>', True),
                                ('<h1>Acme Pumpen GmbH</h1><p>Betreiber: Acme Holding AG</p>', False),
                                ('<h1>Acme Holding AG</h1><p>Acme Pumpen GmbH</p>', False),
-                               ('<h1>Acme <span>Pumpen GmbH</span></h1><p>Betreiber: Acme Holding AG</p>', False),
+                               ('<h1>Acme <span>Pumpen</span> GmbH</h1><p>Betreiber: Acme Holding AG</p>', False),
                                ('<h1>Acme Pumpen GmbH</h1><h2>Betreiber: Acme Holding AG</h2>', False),
                                ('<p>Acme Pumpen GmbH</p><p>Betreiber:<br>Acme Holding AG</p>', False),
                                ('<p>Betreiber der Website ist die Acme Pumpen GmbH</p>', True),

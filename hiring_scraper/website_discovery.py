@@ -386,7 +386,7 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
             pending.append((2, home, False))
     legal = bool(set(phrase(_primary_name(candidate)).split()) & LEGAL_FORMS)
     imprints = [entry for entry in documents if entry[3]]
-    if method in POSTING_METHODS or candidate.get('posting_leads'):
+    if method in POSTING_METHODS or candidate.get('known_from_postings'):
         operators = {final_url: _imprint_names_employer(candidate, owner, final_url)
                      for final_url, doc, owner, _ in imprints if not DIRECTORY.search(' '.join(doc.text))}
         if False in operators.values():
