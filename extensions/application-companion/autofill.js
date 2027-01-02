@@ -2,12 +2,13 @@
   const MAX_QUESTIONS = 20;
   const MAX_SCAN_CONTROLS = 400;
   const MAX_OPTIONS = 40;
+  const MAX_SAFETY_SCAN_OPTIONS = 500;
   const MAX_OPTION_CHARS = 160;
   const MAX_ANSWER_CHARS = 4000;
-  const CONSENT_RE = /(datenschutz|privacy|consent|einwillig|zustimm|einverstanden|erm[aä]chtig\w*|stimme .* zu|agree|terms|agb|nutzungsbedingungen|talent ?pool|bewerberpool|newsletter|marketing|job ?alert|kontaktier|data\s+retention|datenaufbewahrung|datenspeicherung|dsgvo|gdpr|(?:speicherung|verarbeitung|aufbewahrung)\s+(?:meiner|ihrer)\s+daten|(?:store|keep|retain|process|save)\s+(?:your|my)\s+(?:personal\s+)?(?:data|information|cv|resume|application)|\b(?:certif(?:y|ies|ied|ication)|attest\w*|hereby|affirm\w*|swear|warrant|acknowledge\w*|opt[\s-]?in|permission|background\s+check|criminal|convict\w*|felony|disabilit\w*|disabled|accommodat\w*|handicap\w*|medical|health|veteran|ethnicity|gender\s+identity|sexual\s+orientation|religion|marital\s+status|behindert\w*|schwerbehinder\w*|gesundheit\w*|strafregister|f[uü]hrungszeugnis|versichere|best[aä]tige\w*|referenzen\s+einholen|declare\s+that|d[uü]rfen\s+wir|[uü]berpr[uü]fung\s+(?:meiner|ihrer))\b|\b(?:authori[sz]e\s+(?:the\s+)?(?:company|employer|us|you|recruiter|third|them)|(?:check|verify)\s+(?:your|my)\s+(?:work|employment|background|identity|references?|eligibility|status))\b|\bpersonal\s+data\b|\bpersonenbezogene\w*\s+daten\b|\bfuture\s+(?:vacancies|roles|opportunities|positions)\b|\bzuk[uü]nftige\w*\s+(?:stellen|vakanzen|positionen)\b)/i;
+  const CONSENT_RE = /(datenschutz|privacy|consent|einwillig|zustimm|einverstanden|erm[aä]chtig\w*|stimme .* zu|agree|terms|agb|nutzungsbedingungen|talent ?pool|bewerberpool|newsletter|marketing|job ?alert|kontaktier|data\s+retention|datenaufbewahrung|datenspeicherung|dsgvo|gdpr|(?:speicherung|verarbeitung|aufbewahrung)\s+(?:meiner|ihrer)\s+daten|(?:store|keep|retain|process|save)\s+(?:your|my)\s+(?:personal\s+)?(?:data|information|cv|resume|application)|\b(?:certif(?:y|ies|ied|ication)|attest\w*|hereby|affirm\w*|swear|warrant|acknowledge\w*|opt[\s-]?in|permission|background\s+check|criminal|convict\w*|felony|disabilit\w*|disabled|accommodat\w*|handicap\w*|medical|health|veteran|ethnicity|gender\s+identity|sexual\s+orientation|religion|marital\s+status|behindert\w*|schwerbehinder\w*|gesundheit\w*|strafregister|f[uü]hrungszeugnis|security\s+clearance|sicherheits[uü]berpr[uü]fung|versichere|best[aä]tige\w*|referenzen\s+einholen|declare\s+that|d[uü]rfen\s+wir|[uü]berpr[uü]fung\s+(?:meiner|ihrer)|ich\s+erkl[aä]re\s+mich|hiermit\s+(?:best[aä]tige|versichere|erkl[aä]re|willige))\b|\b(?:authori[sz](?:e|ing)\s+(?!to\s+work\b)[a-z0-9]|(?:check|verify|verifying|validate|validating|investigate|screen|screening)\s+(?:your|my|the\s+applicant'?s?)\b|to\s+(?:check|verify|validate|confirm|investigate|screen)\s+(?:your|my|the\s+applicant'?s?)\b|confirm\s+(?:that\s+)?(?:i|you|my|your)\b|please\s+confirm\b|kindly\s+confirm\b|by\s+(?:submitting|checking|selecting|applying)\b)|(?:^|[\s:;,.("'])(?:i|ich)\s+(?:hereby\s+)?(?:confirm|certify|attest|declare|affirm|agree|consent|acknowledge|verify|validate|understand|represent|warrant|state|swear|accept|grant|permit|allow|best[aä]tige|versichere|erkl[aä]re|stimme|willige|akzeptiere|erkenne)\b|\bpersonal\s+data\b|\bpersonenbezogene\w*\s+daten\b|\bfuture\s+(?:vacancies|roles|opportunities|positions)\b|\bzuk[uü]nftige\w*\s+(?:stellen|vakanzen|positionen)\b)/i;
   const RESTRICTED_RE = /\b(password|passwort|kennwort|passphrase|pin|otp|tan|token|secret|captcha|iban|bic|bank\w*|kontonummer|credit.?card|kreditkarte\w*|steuernummer|sozialversicherung\w*|social\s+security)\b/i;
   const THIRD_PARTY_CONTACT_RE = /\b(reference|referenz\w*|referee|emergency|notfall\w*|recruiter|hiring\s+manager|manager|supervisor|vorgesetzt\w*|company|unternehmen\w*|employer|arbeitgeber\w*|contact\s+person|ansprechpartner\w*|spouse|partner|parent|guardian|next\s+of\s+kin|billing|rechnungs?\w*)\b/i;
-  const EXCLUDED_FORM_RE = /\b(newsletter|subscribe|abonnieren|job\s*alert|suche|search|cookie|consent|login|log\s*in|sign\s*in|anmelden|registrier\w*|sign\s*up|create\s+account|feedback\s+form|website\s+feedback)\b/i;
+  const EXCLUDED_FORM_RE = /\b(newsletter|subscribe|abonnieren|job\s*alert|suche|search|cookie|consent|login|log\s*in|sign\s*in|anmelden|registrier\w*|sign\s*up|create\s+account|passwort\s+vergessen|forgot\s+password|feedback|support|helpdesk|ticket|bug\s*report|contact\s+us|kontaktformular|kommentar|comment)\b/i;
   const IGNORED_TYPES = new Set(["hidden", "submit", "button", "reset", "image", "password", "search", "file"]);
   const DU_RE = /\b(erz[aä]hl\s+uns|dein(?:e[mnrs]?)?|dir|dich|du|euch|euer|eure[mnrs]?|bewirb\s+dich|schreib\s+uns)\b/i;
   const SIE_RE = /\b(erz[aä]hlen\s+sie|m[oö]chten\s+sie|wollen\s+sie|w[uü]rden\s+sie|ihr(?:e[mnrs]?)?\s+(?:nachricht|anschreiben|bewerbung|lebenslauf|gehaltsvorstellung|eintrittstermin|k[uü]ndigungsfrist|vorname|nachname)|bewerben\s+sie\s+sich|teilen\s+sie\s+uns|haben\s+sie|sind\s+sie|ihnen)\b/i;
@@ -18,9 +19,11 @@
   const APP_FORM_CUE_RE = /\b(bewerb\w*|apply|application|lebenslauf|cv|resume|anschreiben|cover\s*letter|gehaltsvorstellung|eintrittstermin)\b/i;
   const SALARY_CONTEXT_RE = /(?:\b(?:salary|compensation|stundenlohn|stundensatz)\b|gehalt)/i;
   const NOTICE_CONTEXT_RE = /\b(k[uü]ndigungsfrist|notice\s+period)\b/i;
-  const PERIOD_YEAR_RE = /(?:jahres|bruttojahres|\bjahr\b|\bannual\b|\byearly\b|\bper\s+year\b|\bp\.?\s*a\.?)/i;
-  const PERIOD_MONTH_RE = /(?:monats|monatlich|\bmonat\b|\bmonthly\b|\bper\s+month\b)/i;
-  const PERIOD_HOUR_RE = /(?:stundenlohn|stundensatz|\bstunden?\b|\bhourly\b|\bper\s+hour\b)/i;
+  const PERIOD_YEAR_RE = /(?:jahres|bruttojahres|\bjahr\b|\bannual\b|\byearly\b|\bper\s+year\b|\bp\.?\s*a\.?|\/\s*(?:year|yr|jahr)\b)/i;
+  const PERIOD_MONTH_RE = /(?:monats|monatlich|\bmonat\b|\bmonthly\b|\bper\s+month\b|\bpro\s+monat\b|\/\s*(?:month|mo|monat)\b)/i;
+  const PERIOD_WEEK_RE = /(?:wochengehalt|wochenlohn|w[oö]chentlich|\bweekly\b|\bper\s+week\b|\bpro\s+woche\b|(?<!\d[hH])(?<!hrs)(?<!hour)(?<!hours)(?<!std)(?<!stunde)(?<!stunden)\s*\/\s*(?:week|wk|woche)\b)/i;
+  const PERIOD_DAY_RE = /(?:tagessatz|tagesgehalt|tageslohn|t[aä]glich|\bdaily\b|\bper\s+day\b|\bpro\s+tag\b|(?<!\d[hH])(?<!hrs)(?<!hour)(?<!hours)(?<!std)\s*\/\s*(?:day|tag)\b)/i;
+  const PERIOD_HOUR_RE = /(?:stundenlohn|stundensatz|\bstunden?\b|\bhourly\b|\bper\s+hour\b|\bpro\s+stunde\b|\/\s*(?:hour|hr|stunde|std)\b)/i;
   const CURRENT_SALARY_RE = /\b(current|present|previous|prior|last|existing|aktuell\w*|bisherig\w*|derzeitig\w*|letzt\w*)\b/i;
   const QUANTITATIVE_RE = /\b(how\s+many|wie\s+viele|number\s+of|anzahl|days\s+per\s+week|tage\s+pro\s+woche|in\s+weeks|in\s+wochen|in\s+days|in\s+tagen|in\s+months|in\s+monaten)\b/i;
   const NON_CURRENCY_ACRONYMS = new Set([
@@ -37,15 +40,24 @@
   ]);
   const CURRENCY_PATTERNS = [
     ["EUR", /(?:\bEUR\b|\beuros?\b|€)/i],
-    ["USD", /(?:\bUSD\b|\bUS\$|\bdollars?\b|\$)/i],
+    ["AUD", /(?:\bAUD\b|\bA\$)/i],
+    ["CAD", /(?:\bCAD\b|\bC\$)/i],
+    ["NZD", /(?:\bNZD\b|\bNZ\$)/i],
+    ["HKD", /(?:\bHKD\b|\bHK\$)/i],
+    ["SGD", /(?:\bSGD\b|\bS\$)/i],
+    ["BRL", /(?:\bBRL\b|\bR\$)/i],
+    ["USD", /(?:\bUSD\b|\bUS\$|\bdollars?\b|(?<![ACSRHZK])\$)/i],
     ["CHF", /(?:\bCHF\b|\bfranken\b|\bswiss\s+francs?\b)/i],
     ["GBP", /(?:\bGBP\b|\bpounds?\b|£)/i],
-    ["INR", /(?:\bINR\b|\brupees?\b|₹)/i],
+    ["INR", /(?:\bINR\b|\brupees?\b|\bRs\.?(?!\w)|₹)/i],
     ["JPY", /(?:\bJPY\b|\byen\b|¥)/i],
     ["CNY", /(?:\bCNY\b|\bRMB\b|\byuan\b)/i],
     ["KRW", /(?:\bKRW\b|\bwon\b|₩)/i],
-    ["BRL", /(?:\bBRL\b|\bR\$)/i],
-    ["PLN", /(?:\bPLN\b|\bz[łl]oty\b)/i],
+    ["PLN", /(?:\bPLN\b|\bz[łl]ot(?:y|ych|e)\b|zł)/i],
+    ["NGN", /(?:\bNGN\b|\bnaira\b|₦)/i],
+    ["BDT", /(?:\bBDT\b|\btakas?\b|৳)/i],
+    ["CZK", /(?:\bCZK\b|Kč)/i],
+    ["HUF", /(?:\bHUF\b|\bforint\b|\bFt\b)/i],
     ["TRY", /(?:\bTRY\b|₺)/i],
     ["ILS", /(?:\bILS\b|₪)/i],
     ["PHP", /(?:\bPHP\b|₱)/i],
@@ -53,8 +65,9 @@
     ["VND", /(?:\bVND\b|₫)/i],
     ["UAH", /(?:\bUAH\b|₴)/i],
     ["RUB", /(?:\bRUB\b|₽)/i],
-    ["__OTHER__", /\b(?:shillings?|takas?|dinars?|dirhams?|riyals?|pesos?|kronor|kroner|rand|ringgit)\b/i],
+    ["__OTHER__", /\b(?:shillings?|dinars?|dirhams?|riyals?|pesos?|kronor|kroner|rand|ringgit|cedis?|tenge|lari|manat|dram|ksh|ush|tsh|rm|rp|kr)\b/i],
   ];
+  const KNOWN_CURRENCY_SYMBOLS = new Set(["€", "$", "£", "₹", "¥", "₩", "₦", "৳", "₺", "₪", "₱", "฿", "₫", "₴", "₽"]);
 
   const AUTOCOMPLETE_MAP = {
     "given-name": "first_name",
@@ -178,10 +191,21 @@
     return filtered.join(" ").slice(0, 400);
   }
 
-  function collectControlOptions(el) {
+  function splitIdentifierText(text) {
+    return String(text || "")
+      .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+      .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+      .replace(/[_\-\[\].]+/g, " ");
+  }
+
+  function isOversizedSelect(el) {
+    return Boolean(el && (el.tagName || "").toLowerCase() === "select" && (el.options || []).length > MAX_OPTIONS);
+  }
+
+  function collectControlOptions(el, limit = MAX_OPTIONS) {
     if (!el || (el.tagName || "").toLowerCase() !== "select") return [];
     const values = [];
-    const rawOpts = [...(el.options || [])].slice(0, MAX_OPTIONS);
+    const rawOpts = [...(el.options || [])].slice(0, limit);
     for (const opt of rawOpts) {
       const text = (opt.textContent || "").replace(/\s+/g, " ").trim().slice(0, MAX_OPTION_CHARS);
       const val = String(opt.value || "").trim().slice(0, MAX_OPTION_CHARS);
@@ -198,13 +222,18 @@
     const legend = getFieldsetLegend(el);
     const help = getHelpText(el, label, doc);
     const placeholder = el?.placeholder || "";
-    const options = tag === "select" ? collectControlOptions(el).join("|") : "";
-    return `${tag}|${type}|${normalizeText(legend)}|${normalizeText(label)}|${normalizeText(placeholder)}|${normalizeText(help)}|${normalizeText(options)}`;
+    const optCount = tag === "select" ? (el?.options || []).length : 0;
+    const options = tag === "select" ? collectControlOptions(el, MAX_SAFETY_SCAN_OPTIONS).join("|") : "";
+    return `${tag}|${type}|${normalizeText(legend)}|${normalizeText(label)}|${normalizeText(placeholder)}|${normalizeText(help)}|${optCount}|${normalizeText(options)}`;
   }
 
   function radioGroupSignature(radios, doc) {
     return radios
-      .map((el) => `${normalizeText(getFieldsetLegend(el))}|${normalizeText(getLabelText(el, doc))}|${normalizeText(el.value || "")}`)
+      .map((el) => {
+        const label = getLabelText(el, doc);
+        const help = getHelpText(el, label, doc);
+        return `${normalizeText(getFieldsetLegend(el))}|${normalizeText(label)}|${normalizeText(help)}|${normalizeText(el.value || "")}`;
+      })
       .join("||");
   }
 
@@ -224,10 +253,16 @@
   }
 
   function isControlRestricted(el, doc, extraMeta = {}) {
+    const tag = (el?.tagName || "").toLowerCase();
+    if (tag === "select" && (el?.options || []).length > MAX_SAFETY_SCAN_OPTIONS) {
+      return true;
+    }
     const label = extraMeta.label !== undefined ? extraMeta.label : getLabelText(el, doc);
     const legend = extraMeta.legend !== undefined ? extraMeta.legend : getFieldsetLegend(el);
     const helpText = extraMeta.helpText !== undefined ? extraMeta.helpText : getHelpText(el, label, doc);
-    const options = extraMeta.options !== undefined ? extraMeta.options : collectControlOptions(el);
+    const options = tag === "select"
+      ? collectControlOptions(el, MAX_SAFETY_SCAN_OPTIONS)
+      : (extraMeta.options !== undefined ? extraMeta.options : []);
     const meta = {
       label,
       legend,
@@ -259,8 +294,11 @@
 
   function matchProfileKey(meta, { hasFirstNameSibling = false, hasHouseNumberSibling = false } = {}) {
     if (meta.tag === "textarea") return null;
+    if (meta.el && isExcludedForm(meta.el)) return null;
     if (isConsentField(meta) || isRestrictedField(meta)) return null;
-    const ownerCheckText = `${meta.legend || ""} ${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""} ${meta.name || ""} ${meta.id || ""}`;
+    const ownerCheckText = splitIdentifierText(
+      `${meta.legend || ""} ${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""} ${meta.name || ""} ${meta.id || ""}`
+    );
     if (THIRD_PARTY_CONTACT_RE.test(ownerCheckText)) return null;
 
     const acKey = parseAutocompleteKey(meta.autocomplete, { hasHouseNumberSibling });
@@ -308,19 +346,30 @@
     return null;
   }
 
+  function combinedFieldContext(meta) {
+    return splitIdentifierText(
+      `${meta.legend || ""} ${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""} ${meta.name || ""} ${meta.id || ""}`
+    );
+  }
+
   function detectAskedSalaryPeriod(meta) {
-    const text = `${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""}`;
+    const text = combinedFieldContext(meta);
     if (PERIOD_HOUR_RE.test(text)) return "hour";
+    if (PERIOD_DAY_RE.test(text)) return "day";
+    if (PERIOD_WEEK_RE.test(text)) return "week";
     if (PERIOD_MONTH_RE.test(text)) return "month";
     if (PERIOD_YEAR_RE.test(text)) return "year";
     return null;
   }
 
   function detectAskedCurrencies(meta) {
-    const text = `${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""}`;
+    const text = combinedFieldContext(meta);
     const found = new Set();
     for (const [code, regex] of CURRENCY_PATTERNS) {
       if (regex.test(text)) found.add(code);
+    }
+    for (const match of text.matchAll(/\p{Sc}/gu)) {
+      if (!KNOWN_CURRENCY_SYMBOLS.has(match[0])) found.add("__OTHER__");
     }
     for (const match of text.matchAll(/\b([A-Z]{3})\b/g)) {
       if (!NON_CURRENCY_ACRONYMS.has(match[1])) found.add(match[1]);
@@ -334,7 +383,7 @@
 
   function isFieldSafetyRefused(key, meta, profileFacts) {
     const prefs = profileFacts?.preferences || {};
-    const fieldContext = `${meta.legend || ""} ${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""} ${meta.name || ""} ${meta.id || ""}`;
+    const fieldContext = combinedFieldContext(meta);
     const isSalaryField = key === "salary" || SALARY_CONTEXT_RE.test(fieldContext);
     const isNoticeField = key === "notice_period" || NOTICE_CONTEXT_RE.test(fieldContext);
     if (isSalaryField) {
@@ -355,7 +404,7 @@
   function resolveProfileValue(key, profileFacts, meta = {}) {
     const contact = profileFacts?.contact || {};
     const prefs = profileFacts?.preferences || {};
-    const fieldContext = `${meta.label || ""} ${meta.placeholder || ""} ${meta.helpText || ""}`;
+    const fieldContext = combinedFieldContext(meta);
     switch (key) {
       case "full_name":
         return [contact.first_name, contact.last_name].filter(Boolean).join(" ").trim();
@@ -414,9 +463,21 @@
     return value;
   }
 
-  function matchSelectOption(selectEl, value) {
+  function matchSelectOption(selectEl, value, { strictVisibleOption = false } = {}) {
     const target = normalizeText(value);
     if (!target) return null;
+    if (strictVisibleOption) {
+      if (isOversizedSelect(selectEl)) return null;
+      const matches = [];
+      for (const option of [...(selectEl.options || [])]) {
+        if (option.disabled) continue;
+        const rawText = String(option.textContent || "");
+        const rawVal = String(option.value || "");
+        if (isConsentText(rawText) || isConsentText(rawVal)) return null;
+        if (normalizeText(rawText) === target) matches.push(option.value);
+      }
+      return matches.length === 1 ? matches[0] : null;
+    }
     const aliases = {
       frau: ["frau", "ms", "mrs", "miss", "female", "weiblich", "f", "w"],
       herr: ["herr", "mr", "male", "mannlich", "m"],
@@ -424,7 +485,7 @@
       germany: ["germany", "deutschland", "de"],
     };
     const candidates = new Set([target, ...(aliases[target] || [])]);
-    for (const option of [...selectEl.options]) {
+    for (const option of [...(selectEl.options || [])]) {
       if (option.disabled) continue;
       const optText = normalizeText(option.textContent || "");
       const optVal = normalizeText(option.value || "");
@@ -433,7 +494,7 @@
     return null;
   }
 
-  function setControlValue(el, value) {
+  function setControlValue(el, value, { strictVisibleOption = false } = {}) {
     if (!el || el.disabled || el.readOnly) return { ok: false, reason: "disabled" };
     const tag = (el.tagName || "").toLowerCase();
     const existing = String(el.value || "").trim();
@@ -442,7 +503,10 @@
     }
     let nextValue = String(value || "");
     if (tag === "select") {
-      const matched = matchSelectOption(el, nextValue);
+      if (strictVisibleOption && isOversizedSelect(el)) {
+        return { ok: false, reason: "too_many_options" };
+      }
+      const matched = matchSelectOption(el, nextValue, { strictVisibleOption });
       if (matched === null) return { ok: false, reason: "no_matching_option" };
       nextValue = matched;
       const proto = typeof HTMLSelectElement !== "undefined" ? HTMLSelectElement.prototype : null;
@@ -491,15 +555,31 @@
     return `${getLabelText(el, doc)} ${el.name || ""} ${el.id || ""} ${el.getAttribute?.("aria-label") || ""}`.trim();
   }
 
-  function isExcludedFileForm(el) {
+  function isExcludedForm(el) {
     const form = el?.form;
     if (!form) return false;
     const formControls = typeof form.querySelectorAll === "function"
       ? [...form.querySelectorAll('input[type="password"]')]
       : [];
     if (formControls.length > 0) return true;
-    const formText = `${form.id || ""} ${form.className || ""} ${form.action || ""} ${form.name || ""} ${String(form.textContent || "").slice(0, 600)}`;
-    return EXCLUDED_FORM_RE.test(formText);
+    const formMeta = splitIdentifierText(`${form.id || ""} ${form.className || ""} ${form.action || ""} ${form.name || ""}`);
+    if (EXCLUDED_FORM_RE.test(formMeta)) return true;
+    const formText = String(form.textContent || "").slice(0, 600);
+    if (EXCLUDED_FORM_RE.test(formText) && !APP_FORM_CUE_RE.test(`${formMeta} ${formText}`)) return true;
+    return false;
+  }
+
+  function hasApplicationFormEvidence(el, doc) {
+    if (isExcludedForm(el)) return false;
+    if (el?.form) {
+      const formMeta = splitIdentifierText(`${el.form.id || ""} ${el.form.className || ""} ${el.form.action || ""} ${el.form.name || ""}`);
+      const formText = `${formMeta} ${String(el.form.textContent || "").slice(0, 1500)}`;
+      return APP_FORM_CUE_RE.test(formText);
+    }
+    const ownAndHelp = splitIdentifierText(`${getOwnFileInputText(el, doc)} ${getHelpText(el, "", doc)}`);
+    if (EXCLUDED_FORM_RE.test(ownAndHelp)) return false;
+    const bodyText = String(doc?.body?.textContent || "").slice(0, 2000);
+    return APP_FORM_CUE_RE.test(bodyText);
   }
 
   function isPdfCompatibleFileInput(el, doc) {
@@ -527,7 +607,7 @@
     const fullNorm = normalizeFileTokenText(`${ownNorm} ${getHelpText(el, "", doc)}`);
     const isCvOwn = CV_FILE_RE.test(ownNorm);
     const isCoverOwn = COVER_LETTER_FILE_RE.test(ownNorm);
-    if (isExcludedFileForm(el) && !isCvOwn && !isCoverOwn) {
+    if (isExcludedForm(el) && !isCvOwn && !isCoverOwn) {
       return "incompatible";
     }
     if (isCvOwn && !isCoverOwn) return "cv";
@@ -536,29 +616,44 @@
     const isCover = isCoverOwn || COVER_LETTER_FILE_RE.test(fullNorm);
     if (isCv && !isCover) return "cv";
     if (isCover && !isCv) return "cover_letter";
-    if ((el.multiple && (isCv || isCover || GENERIC_APP_FILE_RE.test(fullNorm))) || (isCv && isCover)) return "multi";
+    if (isCv && isCover) return "multi";
+    if (!hasApplicationFormEvidence(el, doc)) {
+      return isExcludedForm(el) ? "incompatible" : "unclassified";
+    }
+    if (el.multiple && GENERIC_APP_FILE_RE.test(fullNorm)) return "multi";
     if (GENERIC_APP_FILE_RE.test(fullNorm)) return "application_doc";
-    const formText = el.form ? String(el.form.textContent || "").slice(0, 1200) : "";
-    if (formText && APP_FORM_CUE_RE.test(formText) && el.multiple) return "multi";
+    if (el.multiple) return "multi";
     return "unclassified";
   }
 
   function findPregeneratedMatch(meta, pregeneratedAnswers) {
     if (!Array.isArray(pregeneratedAnswers) || !pregeneratedAnswers.length) return null;
+    if (meta.tag === "select" && isOversizedSelect(meta.el)) return null;
+    const metaType = meta.tag === "textarea" ? "textarea" : meta.tag === "select" ? "select" : meta.inputType;
     const normLabel = normalizeText(stripRequiredMarkers(meta.label || ""));
     const normId = normalizeText(meta.id || "");
     const normName = normalizeText(meta.name || "");
+    const normHelp = normalizeText(meta.helpText || "");
+    const normPlaceholder = normalizeText(meta.placeholder || "");
+    const normLegend = normalizeText(meta.legend || "");
     for (const answer of pregeneratedAnswers) {
       if (!answer || answer.status !== "answered" || !String(answer.value || "").trim()) continue;
+      if (answer.field_type && answer.field_type !== metaType) continue;
       const ansId = normalizeText(answer.id || "");
       const ansLabel = normalizeText(stripRequiredMarkers(answer.label || ""));
+      let keyMatched = false;
       if (normLabel && ansLabel) {
-        if (ansLabel === normLabel) return answer;
-        continue;
+        keyMatched = ansLabel === normLabel;
+      } else {
+        keyMatched = Boolean((ansId && (ansId === normId || ansId === normName)) || (ansLabel && ansLabel === normLabel));
       }
-      if ((ansId && (ansId === normId || ansId === normName)) || (ansLabel && ansLabel === normLabel)) {
-        return answer;
-      }
+      if (!keyMatched) continue;
+      const ansHelp = normalizeText(answer.help_text || "");
+      const ansPlaceholder = normalizeText(answer.placeholder || "");
+      if (normHelp !== ansHelp) continue;
+      if (normPlaceholder !== ansPlaceholder) continue;
+      if (normLegend && !ansHelp.includes(normLegend) && !ansLabel.includes(normLegend)) continue;
+      return answer;
     }
     return null;
   }
@@ -626,6 +721,7 @@
     const radioGroups = new Map();
 
     for (const meta of metas) {
+      if (isExcludedForm(meta.el)) continue;
       if (meta.inputType === "radio") {
         if (!meta.name) continue;
         const gKey = radioGroupKey(meta.el, forms);
@@ -636,7 +732,8 @@
             name: meta.name,
             form: meta.el.form || null,
             label: meta.legend || meta.helpText || meta.name,
-            helpText: meta.helpText || "",
+            helpParts: [],
+            helpText: "",
             options: [],
             elements: [],
             checked: false,
@@ -644,6 +741,10 @@
             restricted: false,
           };
           radioGroups.set(gKey, group);
+        }
+        if (meta.helpText && !group.helpParts.includes(meta.helpText)) {
+          group.helpParts.push(meta.helpText);
+          group.helpText = group.helpParts.join(" ").slice(0, 400);
         }
         if (meta.el.dataset) meta.el.dataset.radiusRadioGroup = group.gid;
         if (meta.el.checked) group.checked = true;
@@ -697,11 +798,16 @@
           skipped.push({ id: meta.qid, label: meta.label || pre.label, reason: "restricted" });
           continue;
         }
-        const res = setControlValue(meta.el, pre.value);
+        const res = setControlValue(meta.el, pre.value, { strictVisibleOption: true });
         if (res.ok) {
           prefilled.push({ id: meta.qid, label: meta.label || pre.label });
           continue;
         }
+      }
+
+      if (meta.tag === "select" && isOversizedSelect(meta.el)) {
+        skipped.push({ id: meta.qid, label: meta.label || meta.name, reason: "too_many_options" });
+        continue;
       }
 
       const questionLabel = meta.label || meta.placeholder || meta.helpText;
@@ -735,6 +841,10 @@
         if (radioEl.dataset) radioEl.dataset.radiusRadioSig = sig;
       }
       if (group.checked || group.options.length < 2) continue;
+      if (group.options.length > MAX_OPTIONS) {
+        skipped.push({ id: group.gid, label: group.label, reason: "too_many_options" });
+        continue;
+      }
       if (
         group.restricted
         || isConsentText(group.label)
@@ -750,6 +860,7 @@
           id: group.gid,
           label: group.label.slice(0, 300),
           field_type: "radio",
+          help_text: group.helpText.slice(0, 400),
           options: group.options.slice(0, MAX_OPTIONS),
           required: group.required,
         });
@@ -804,7 +915,11 @@
           continue;
         }
         const targetNorm = normalizeText(answer.value);
-        const chosen = radios.find((el) => normalizeText(getLabelText(el, doc) || el.value) === targetNorm);
+        const matchingRadios = radios.filter((el) => {
+          const visibleLabel = getLabelText(el, doc);
+          return normalizeText(visibleLabel || el.value) === targetNorm;
+        });
+        const chosen = matchingRadios.length === 1 ? matchingRadios[0] : null;
         if (!chosen) {
           skipped.push({ id: answer.id, label: answer.label, reason: "no_matching_radio" });
           continue;
@@ -837,11 +952,19 @@
         skipped.push({ id: answer.id, label: answer.label, reason: "field_changed" });
         continue;
       }
+      if (isExcludedForm(target)) {
+        skipped.push({ id: answer.id, label: answer.label, reason: "excluded_form" });
+        continue;
+      }
       if (isControlRestricted(target, doc) || isConsentText(answer.label) || isConsentText(answer.value)) {
         needsUser.push({ id: answer.id, label: answer.label, reason: "Requires your direct confirmation." });
         continue;
       }
-      const res = setControlValue(target, answer.value);
+      if (isOversizedSelect(target)) {
+        skipped.push({ id: answer.id, label: answer.label, reason: "too_many_options" });
+        continue;
+      }
+      const res = setControlValue(target, answer.value, { strictVisibleOption: true });
       if (res.ok) applied.push({ id: answer.id, label: answer.label });
       else skipped.push({ id: answer.id, label: answer.label, reason: res.reason });
     }

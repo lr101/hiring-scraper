@@ -145,6 +145,9 @@ test("radiusClient normalizes origins, strips camelCase and AWS signed credentia
     assert.equal(sentBodies[1].auto_match, true);
     await assert.rejects(() => client.saveApplyUrl(1, 9, "https://nordlicht-werk.de/apply?code=123"), /vacancy identifier/i);
     await assert.rejects(() => client.saveApplyUrl(1, 9, "https://nordlicht-werk.de/apply?code=123&lang=en"), /vacancy identifier/i);
+    await assert.rejects(() => client.saveApplyUrl(1, 9, "https://nordlicht-werk.de/apply?code=123&source=organic"), /vacancy identifier/i);
+    await client.saveApplyUrl(1, 9, "https://nordlicht-werk.de/jobs/42/apply");
+    assert.equal(sentBodies[sentBodies.length - 1].url, "https://nordlicht-werk.de/jobs/42/apply");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -243,7 +246,13 @@ test("scanAndFill maps split German fields, bare Name with Vorname, pregenerated
   };
 
   const pregenerated = [
-    { id: "message", label: "Deine Nachricht *", value: "Hallo liebes Nordlicht-Team!", status: "answered" },
+    {
+      id: "message",
+      label: "Deine Nachricht *",
+      help_text: "Erzähl uns bitte etwas von dir.",
+      value: "Hallo liebes Nordlicht-Team!",
+      status: "answered",
+    },
   ];
 
   const result = autofill.scanAndFill(doc, profileFacts, pregenerated, { fill: true });
@@ -273,6 +282,10 @@ test("scanAndFill parses WHATWG autocomplete tokens, enforces salary currency/cu
   const email = makeElement({ type: "email", label: "E-Mail" });
   const annualNum = makeElement({ type: "number", label: "Expected annual salary (EUR)" });
   const usdSalary = makeElement({ type: "number", label: "Expected annual salary in USD" });
+  const usdNameSalary = makeElement({ name: "expected_salary_USD", id: "expected_salary_USD", type: "number", label: "Expected annual salary" });
+  const camelCurrentSalary = makeElement({ name: "currentSalary", id: "currentSalary", type: "number", label: "Annual salary (EUR)" });
+  const plnSymSalary = makeElement({ type: "number", label: "Expected annual salary (zł)" });
+  const weeklyEurSalary = makeElement({ type: "number", label: "Expected salary (EUR/week)" });
   const inrSalary = makeElement({ type: "number", label: "Expected annual salary in INR" });
   const kesSalary = makeElement({ type: "number", label: "Expected annual salary in KES" });
   const bdtSalary = makeElement({ type: "number", label: "Expected annual salary in BDT" });
@@ -281,6 +294,10 @@ test("scanAndFill parses WHATWG autocomplete tokens, enforces salary currency/cu
   const textareaUsd = makeElement({ tag: "textarea", id: "sal_note", label: "Expected annual salary", helpText: "Please state amount in USD" });
   const textareaCurrent = makeElement({ tag: "textarea", id: "sal_curr", label: "Expected annual salary", placeholder: "Your current salary" });
   const refEmail = makeElement({ type: "email", label: "Reference email" });
+  const refEmailName = makeElement({ name: "reference_email", id: "reference_email", type: "email", label: "Email" });
+  const emergEmailName = makeElement({ name: "emergencyContactEmail", id: "emergencyContactEmail", type: "email", label: "Email" });
+  const newsletterForm = { id: "newsletter", action: "/newsletter", textContent: "Newsletter", querySelectorAll: () => [] };
+  const newsletterEmail = makeElement({ type: "email", label: "Email", form: newsletterForm });
   const emergencyPhone = makeElement({ type: "tel", label: "Emergency contact phone" });
   const hourly = makeElement({ type: "text", label: "Stundenlohn" });
   const noticeWeeks = makeElement({ type: "number", label: "Notice period in weeks" });
@@ -305,8 +322,10 @@ test("scanAndFill parses WHATWG autocomplete tokens, enforces salary currency/cu
   };
 
   const controls = [
-    first, last, country, street, email, annualNum, usdSalary, inrSalary, kesSalary, bdtSalary, bhdSalary,
-    currentSalary, textareaUsd, textareaCurrent, refEmail, emergencyPhone, hourly, noticeWeeks, custom,
+    first, last, country, street, email, annualNum, usdSalary, usdNameSalary, camelCurrentSalary,
+    plnSymSalary, weeklyEurSalary, inrSalary, kesSalary, bdtSalary, bhdSalary, currentSalary,
+    textareaUsd, textareaCurrent, refEmail, refEmailName, emergEmailName, newsletterEmail,
+    emergencyPhone, hourly, noticeWeeks, custom,
   ];
   const dryScan = autofill.scanAndFill(makeDoc(controls), facts, [], { fill: false });
   assert.equal(first.value, "");
@@ -325,6 +344,10 @@ test("scanAndFill parses WHATWG autocomplete tokens, enforces salary currency/cu
   assert.equal(street.value, "Hauptstraße 12");
   assert.equal(annualNum.value, "60000");
   assert.equal(usdSalary.value, "");
+  assert.equal(usdNameSalary.value, "");
+  assert.equal(camelCurrentSalary.value, "");
+  assert.equal(plnSymSalary.value, "");
+  assert.equal(weeklyEurSalary.value, "");
   assert.equal(inrSalary.value, "");
   assert.equal(kesSalary.value, "");
   assert.equal(bdtSalary.value, "");
@@ -333,11 +356,23 @@ test("scanAndFill parses WHATWG autocomplete tokens, enforces salary currency/cu
   assert.equal(textareaUsd.value, "");
   assert.equal(textareaCurrent.value, "");
   assert.equal(refEmail.value, "");
+  assert.equal(refEmailName.value, "");
+  assert.equal(emergEmailName.value, "");
+  assert.equal(newsletterEmail.value, "");
   assert.equal(emergencyPhone.value, "");
   assert.equal(hourly.value, "");
   assert.equal(noticeWeeks.value, "");
   assert.equal(filled.prefilled.length, 0);
   assert.ok(filled.filled.some((item) => item.key === "salary"));
+
+  const preHelpMismatch = makeElement({ id: "wa_live", type: "text", label: "Work authorization", helpText: "Authorized in Canada?" });
+  autofill.scanAndFill(
+    makeDoc([preHelpMismatch]),
+    { contact: {}, preferences: {} },
+    [{ id: "wa_live", label: "Work authorization", value: "Yes", status: "answered" }],
+    { fill: true }
+  );
+  assert.equal(preHelpMismatch.value, "");
 
   const driftInput = makeElement({ id: "sal_live", type: "text", label: "Expected annual salary in EUR" });
   const driftDoc = makeDoc([driftInput]);
@@ -350,6 +385,20 @@ test("scanAndFill parses WHATWG autocomplete tokens, enforces salary currency/cu
   assert.equal(driftInput.value, "");
   assert.equal(driftRes.applied.length, 0);
   assert.equal(driftRes.skipped[0].reason, "field_changed");
+
+  const descNode = { textContent: "Authorized to work in Germany?" };
+  const radioYes = makeElement({ type: "radio", name: "wa_radio", value: "yes", label: "Yes", ariaDescribedBy: "wa_desc" });
+  const radioNo = makeElement({ type: "radio", name: "wa_radio", value: "no", label: "No", ariaDescribedBy: "wa_desc" });
+  const radioDoc = makeDoc([radioYes, radioNo], "Apply", { wa_desc: descNode });
+  const radioScan = autofill.scanAndFill(radioDoc, { contact: {}, preferences: {} }, [], { fill: false });
+  const rgId = radioScan.remainingQuestions[0].id;
+  descNode.textContent = "Authorized to work in Canada?";
+  const radioDriftRes = autofill.applyFormAnswers(radioDoc, [
+    { id: rgId, label: "Authorized to work in Germany?", status: "answered", value: "Yes" },
+  ]);
+  assert.equal(radioYes.checked, false);
+  assert.equal(radioDriftRes.applied.length, 0);
+  assert.equal(radioDriftRes.skipped[0].reason, "field_changed");
 });
 
 test("consent selects, data-retention/future-vacancy radios, and oversized radio options are handled safely", () => {
@@ -412,41 +461,110 @@ test("consent selects, data-retention/future-vacancy radios, and oversized radio
       { value: "No", textContent: "No" },
     ],
   });
-  const doc = makeDoc([consentSelect, verifySelect, certifySelect, futureYes, futureNo, longRadioA, longRadioB, preCheckedA, preCheckedB]);
+  const acmeValidateSelect = makeElement({
+    tag: "select",
+    id: "acme_validate",
+    name: "acme_validate",
+    label: "Do you authorize Acme to validate your work authorization in Germany?",
+    form,
+    options: [
+      { value: "", textContent: "Select" },
+      { value: "Yes", textContent: "Yes" },
+      { value: "No", textContent: "No" },
+    ],
+  });
+  const confirmDeclSelect = makeElement({
+    tag: "select",
+    id: "confirm_decl",
+    name: "confirm_decl",
+    label: "I confirm I am authorized to work in Germany",
+    form,
+    options: [
+      { value: "", textContent: "Select" },
+      { value: "Yes", textContent: "Yes" },
+      { value: "No", textContent: "No" },
+    ],
+  });
+  const citizenValueSelect = makeElement({
+    tag: "select",
+    id: "citizen_opt",
+    name: "citizen_opt",
+    label: "Authorized to work in Germany?",
+    form,
+    options: [
+      { value: "", textContent: "Select" },
+      { value: "yes", textContent: "Yes, I am a German citizen" },
+      { value: "no", textContent: "No" },
+    ],
+  });
+  const opt41ConsentSelect = makeElement({
+    tag: "select",
+    id: "opt41_consent",
+    name: "opt41_consent",
+    label: "Preference",
+    form,
+    options: [
+      ...Array.from({ length: 40 }, (_, i) => ({ value: `opt_${i}`, textContent: `Option ${i}` })),
+      { value: "agree_ret", textContent: "I agree to data retention" },
+    ],
+  });
+  const doc = makeDoc([
+    consentSelect, verifySelect, certifySelect, acmeValidateSelect, confirmDeclSelect,
+    citizenValueSelect, opt41ConsentSelect, futureYes, futureNo, longRadioA, longRadioB,
+    preCheckedA, preCheckedB,
+  ]);
   const scan = autofill.scanAndFill(
     doc,
     { contact: {}, preferences: {} },
-    [{ id: "choice1", label: "Option", value: "Yes", status: "answered" }],
+    [
+      { id: "choice1", label: "Option", value: "Yes", status: "answered" },
+      { id: "citizen_opt", label: "Authorized to work in Germany?", value: "Yes", status: "answered" },
+      { id: "opt41_consent", label: "Preference", value: "I agree to data retention", status: "answered" },
+    ],
     { fill: true }
   );
 
   assert.equal(consentSelect.value, "");
   assert.equal(verifySelect.value, "");
   assert.equal(certifySelect.value, "");
+  assert.equal(acmeValidateSelect.value, "");
+  assert.equal(confirmDeclSelect.value, "");
+  assert.equal(citizenValueSelect.value, "");
+  assert.equal(opt41ConsentSelect.value, "");
   assert.equal(scan.prefilled.length, 0);
-  assert.equal(scan.remainingQuestions.length, 1);
-  assert.equal(scan.remainingQuestions[0].label, "Work mode");
-  assert.ok(scan.remainingQuestions[0].options[0].length <= 160);
+  assert.equal(scan.remainingQuestions.length, 2);
+  assert.ok(scan.remainingQuestions.some((q) => q.label === "Work mode"));
+  const workModeQ = scan.remainingQuestions.find((q) => q.label === "Work mode");
+  assert.ok(workModeQ.options[0].length <= 160);
 
   const applied = autofill.applyFormAnswers(doc, [
     { id: consentSelect.dataset.radiusFieldId, label: "Option", status: "answered", value: "Yes" },
     { id: verifySelect.dataset.radiusFieldId, label: "Do you authorize the company to check your work authorization in Germany?", status: "answered", value: "Yes" },
     { id: certifySelect.dataset.radiusFieldId, label: "I hereby certify I am authorized to work in Germany", status: "answered", value: "Yes" },
+    { id: acmeValidateSelect.dataset.radiusFieldId, label: "Do you authorize Acme to validate your work authorization in Germany?", status: "answered", value: "Yes" },
+    { id: confirmDeclSelect.dataset.radiusFieldId, label: "I confirm I am authorized to work in Germany", status: "answered", value: "Yes" },
+    { id: citizenValueSelect.dataset.radiusFieldId, label: "Authorized to work in Germany?", status: "answered", value: "Yes" },
+    { id: opt41ConsentSelect.dataset.radiusFieldId, label: "Preference", status: "answered", value: "I agree to data retention" },
     { id: futureYes.dataset.radiusRadioGroup, label: "Choice", status: "answered", value: "Yes" },
     { id: preCheckedA.dataset.radiusRadioGroup, label: "Umzugsbereit?", status: "answered", value: "Nein" },
-    { id: scan.remainingQuestions[0].id, label: "Work mode", status: "answered", value: "Hybrid" },
+    { id: workModeQ.id, label: "Work mode", status: "answered", value: "Hybrid" },
   ]);
 
   assert.equal(consentSelect.value, "");
   assert.equal(verifySelect.value, "");
   assert.equal(certifySelect.value, "");
+  assert.equal(acmeValidateSelect.value, "");
+  assert.equal(confirmDeclSelect.value, "");
+  assert.equal(citizenValueSelect.value, "");
+  assert.equal(opt41ConsentSelect.value, "");
   assert.equal(futureYes.checked, false);
   assert.equal(preCheckedA.checked, true);
   assert.equal(longRadioB.checked, true);
   assert.equal(applied.applied.length, 1);
-  assert.equal(applied.needsUser.length, 4);
-  assert.equal(applied.skipped.length, 1);
-  assert.equal(applied.skipped[0].reason, "preserved");
+  assert.equal(applied.needsUser.length, 7);
+  assert.equal(applied.skipped.length, 2);
+  assert.ok(applied.skipped.some((s) => s.reason === "preserved"));
+  assert.ok(applied.skipped.some((s) => s.reason === "no_matching_option"));
 });
 
 test("attachPdfs blocks Bewerbungsfoto/profile_photo multiple inputs without accept and routes CV and cover letter safely", () => {
@@ -487,11 +605,27 @@ test("attachPdfs blocks Bewerbungsfoto/profile_photo multiple inputs without acc
       multiple: true,
       form: newsletterForm,
     });
+    const feedbackForm = { id: "feedback", action: "/feedback", textContent: "Send feedback", querySelectorAll: () => [] };
+    const feedbackAttach = makeElement({
+      name: "attachments",
+      type: "file",
+      multiple: true,
+      form: feedbackForm,
+    });
+    const unrelatedForm = { id: "misc", action: "/misc", textContent: "Upload document", querySelectorAll: () => [] };
+    const unrelatedAttach = makeElement({
+      name: "attachments",
+      type: "file",
+      multiple: true,
+      form: unrelatedForm,
+    });
     const photoAccept = makeElement({ id: "avatar", type: "file", label: "Profilfoto", accept: "image/*" });
     const genericInput = makeElement({ id: "other", type: "file", label: "Datei auswählen" });
-    const photoDoc = makeDoc([photoMulti, newsletterAttach, photoAccept, genericInput]);
+    const photoDoc = makeDoc([photoMulti, newsletterAttach, feedbackAttach, unrelatedAttach, photoAccept, genericInput]);
     assert.equal(autofill.classifyFileInput(photoMulti, photoDoc), "incompatible");
     assert.equal(autofill.classifyFileInput(newsletterAttach, photoDoc), "incompatible");
+    assert.equal(autofill.classifyFileInput(feedbackAttach, photoDoc), "incompatible");
+    assert.equal(autofill.classifyFileInput(unrelatedAttach, photoDoc), "unclassified");
     const photoScan = autofill.scanAndFill(photoDoc, { contact: {}, preferences: {} }, [], { fill: false });
     assert.equal(photoScan.hasCoverLetterUpload, false);
     assert.equal(photoScan.fileSlotCount, 0);
@@ -504,6 +638,8 @@ test("attachPdfs blocks Bewerbungsfoto/profile_photo multiple inputs without acc
     assert.equal(refused.skipped.length, 2);
     assert.equal(photoMulti.files.length, 0);
     assert.equal(newsletterAttach.files.length, 0);
+    assert.equal(feedbackAttach.files.length, 0);
+    assert.equal(unrelatedAttach.files.length, 0);
 
     const cvMultiNoLabel = makeElement({ name: "cv_upload", type: "file", multiple: true, form: appForm });
     assert.equal(autofill.classifyFileInput(cvMultiNoLabel, makeDoc([cvMultiNoLabel])), "cv");

@@ -13,11 +13,48 @@
     "token", "secret", "password", "passwd", "signature", "apikey", "authkey", "sessionid", "email",
   ];
   const GENERIC_URL_SEGMENTS = new Set([
-    "", "apply", "bewerben", "bewerbung", "application", "form",
-    "jobs", "job", "careers", "career", "stellenangebote", "stellen",
-    "vacancies", "openings", "positions", "index.html", "index.php",
+    "", "apply", "apply-now", "bewerben", "bewerbung", "jetzt-bewerben", "online-bewerbung",
+    "application", "form", "jobs", "job", "careers", "career", "karriere", "karriereportal",
+    "career-portal", "stellenangebote", "stellen", "vacancies", "openings", "positions",
+    "portal", "index.html", "index.php",
   ]);
-  const LOCALE_PARAMS = new Set(["lang", "locale", "language", "hl"]);
+  const TRAILING_APPLY_SEGMENTS = new Set([
+    "apply", "apply-now", "bewerben", "bewerbung", "jetzt-bewerben", "online-bewerbung",
+    "application", "form", "index.html", "index.php",
+  ]);
+  const LOCALE_PATH_SEGMENT_RE = /^[a-z]{2}(?:-[a-z]{2})?$/i;
+  const VACANCY_IDENTITY_QUERY_KEYS = new Set([
+    "id", "ref", "refid", "reference", "referenz", "referenznummer", "referenzcode",
+    "job", "jobid", "jobcode", "jobref", "jobnum", "jobnumber", "jobreq", "jobreqid",
+    "ghjid", "ghjob", "jid", "vid", "pid", "oid", "rid",
+    "req", "reqid", "requisition", "requisitionid", "requisitionnumber",
+    "vacancy", "vacancyid", "vacancycode", "position", "positionid", "positioncode",
+    "posting", "postingid", "opening", "openingid", "offer", "offerid",
+    "stelle", "stellenid", "stellennummer", "anzeige", "anzeigenid", "adid",
+  ]);
+
+  function pathHasVacancyIdentity(pathname) {
+    const segments = String(pathname || "")
+      .split("/")
+      .map((seg) => seg.trim().toLowerCase())
+      .filter(Boolean);
+    while (segments.length && TRAILING_APPLY_SEGMENTS.has(segments[segments.length - 1])) {
+      segments.pop();
+    }
+    while (segments.length && LOCALE_PATH_SEGMENT_RE.test(segments[0])) {
+      segments.shift();
+    }
+    return segments.some((seg) => !GENERIC_URL_SEGMENTS.has(seg));
+  }
+
+  function queryHasVacancyIdentity(rawQuery) {
+    for (const [k, v] of new URLSearchParams(rawQuery || "").entries()) {
+      if (!String(v || "").trim()) continue;
+      const normKey = String(k || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (VACANCY_IDENTITY_QUERY_KEYS.has(normKey)) return true;
+    }
+    return false;
+  }
 
   function isGenericWithoutIdentity(rawUrl) {
     if (!rawUrl || typeof rawUrl !== "string") return true;
@@ -27,11 +64,14 @@
     } catch {
       return true;
     }
-    const lastSeg = parsed.pathname.replace(/\/+$/, "").split("/").pop().toLowerCase();
-    if (!GENERIC_URL_SEGMENTS.has(lastSeg)) return false;
-    if (parsed.hash && (parsed.hash.startsWith("#/") || parsed.hash.startsWith("#!"))) return false;
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (!LOCALE_PARAMS.has(k.toLowerCase()) && String(v || "").trim()) return false;
+    if (pathHasVacancyIdentity(parsed.pathname)) return false;
+    if (queryHasVacancyIdentity(parsed.search)) return false;
+    if (parsed.hash && (parsed.hash.startsWith("#/") || parsed.hash.startsWith("#!"))) {
+      const fragBody = parsed.hash.replace(/^#!?/, "");
+      const qIdx = fragBody.indexOf("?");
+      const fragPath = qIdx >= 0 ? fragBody.slice(0, qIdx) : fragBody;
+      const fragQuery = qIdx >= 0 ? fragBody.slice(qIdx + 1) : "";
+      if (pathHasVacancyIdentity(fragPath) || queryHasVacancyIdentity(fragQuery)) return false;
     }
     return true;
   }
