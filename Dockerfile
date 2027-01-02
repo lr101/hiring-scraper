@@ -24,7 +24,7 @@ RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts
 COPY runtime/agent-browser/export-runtime.mjs ./
 RUN node export-runtime.mjs /agent-browser-runtime
 
-FROM mirror.gcr.io/library/python:3.14-slim-bookworm@sha256:48b13b003dda20b16f9442b8475aa05fe21bf6579a8c881db92ffb4d8fd20f83 AS semantic-model-build
+FROM mirror.gcr.io/library/python:3.14-slim-bookworm@sha256:4d84f2ac464feeb211ba2fdc3e8766446938404b01ab71b16171404119d20b85 AS semantic-model-build
 WORKDIR /semantic-model-build
 COPY runtime/semantic-model/manifest.json runtime/semantic-model/fetch.py ./
 RUN python fetch.py /opt/models/multilingual-e5-small
@@ -41,7 +41,7 @@ FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada
 # Keep Python within the wheel support of the locked onnxruntime dependency.
 # Install Playwright Chromium + OS deps in its own stage so app code and unrelated
 # Python or AI runtime updates do not invalidate the Chromium layer.
-FROM mirror.gcr.io/library/python:3.14-slim-bookworm@sha256:48b13b003dda20b16f9442b8475aa05fe21bf6579a8c881db92ffb4d8fd20f83 AS chromium-runtime
+FROM mirror.gcr.io/library/python:3.14-slim-bookworm@sha256:4d84f2ac464feeb211ba2fdc3e8766446938404b01ab71b16171404119d20b85 AS chromium-runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     UV_COMPILE_BYTECODE=1 \
