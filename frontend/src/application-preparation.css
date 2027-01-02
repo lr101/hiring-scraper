@@ -1546,6 +1546,44 @@
   margin-top: 8px;
 }
 
+.apply-custom-question-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.apply-custom-question-form input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--at-line, var(--finish-line));
+  background: var(--at-surface, #fff);
+  color: var(--at-ink, var(--finish-ink));
+  font: inherit;
+  font-size: 13.5px;
+}
+
+.apply-custom-question-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.apply-custom-question-row input {
+  flex: 1 1 auto;
+}
+
+.apply-custom-answers-list {
+  margin-top: 10px;
+}
+
+.apply-handoff-field.is-needs-user {
+  cursor: default;
+  border-style: dashed;
+  background: var(--at-subtle, #f7f4ee);
+}
+
 .apply-email-optin {
   display: flex !important;
   flex-direction: row !important;

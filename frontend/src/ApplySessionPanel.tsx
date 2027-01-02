@@ -62,6 +62,19 @@ type ContactDiscoveryResponse = {
   salutation: string | null
   source: string | null
 }
+type DraftedFormAnswer = {
+  id: string
+  label: string
+  value: string
+  status: 'answered' | 'needs_user'
+  reason?: string
+  tone?: string
+}
+type FormAnswersResponse = {
+  job_id: number
+  tone: string
+  answers: DraftedFormAnswer[]
+}
 type Session = {
   id: string
   state: 'starting' | 'ready' | 'filling' | 'review' | 'user' | 'failed' | 'closed'
@@ -98,6 +111,9 @@ type CurrentSessionResponse = {
   filenames?: Record<string, string>
   document_labels?: Record<string, string>
   profile_fields?: HandoffField[]
+  apply_url?: string | null
+  pregenerated_answers?: DraftedFormAnswer[]
+  pregenerated_form?: { has_cover_letter_upload?: boolean } | null
 }
 
 const STATE_LABEL: Record<Session['state'], string> = {
@@ -206,6 +222,16 @@ export default function ApplySessionPanel({
   const [downloadedDocs, setDownloadedDocs] = useState<Record<string, boolean>>({})
   const [handoffError, setHandoffError] = useState('')
   const [savedFilledFields, setSavedFilledFields] = useState<HandoffField[]>([])
+  const [resolvedApplyUrl, setResolvedApplyUrl] = useState<string | null>(null)
+  const [customQuestion, setCustomQuestion] = useState('')
+  const [customHint, setCustomHint] = useState('')
+  const [draftingAnswer, setDraftingAnswer] = useState(false)
+  const [draftAnswerError, setDraftAnswerError] = useState('')
+  const [draftedAnswers, setDraftedAnswers] = useState<DraftedFormAnswer[]>([])
+  const [pregeneratedAnswers, setPregeneratedAnswers] = useState<DraftedFormAnswer[]>([])
+  const [pregeneratedHasCoverLetterUpload, setPregeneratedHasCoverLetterUpload] = useState(false)
+  const [inspectingForm, setInspectingForm] = useState(false)
+  const [inspectHint, setInspectHint] = useState('')
   const [initialDocs, setInitialDocs] = useState<{
     documents: string[]
     optionalDocuments: string[]
@@ -302,6 +328,14 @@ export default function ApplySessionPanel({
     setDownloadedDocs({})
     setHandoffError('')
     setSavedFilledFields([])
+    setResolvedApplyUrl(null)
+    setCustomQuestion('')
+    setCustomHint('')
+    setDraftAnswerError('')
+    setDraftedAnswers([])
+    setPregeneratedAnswers([])
+    setPregeneratedHasCoverLetterUpload(false)
+    setInspectHint('')
     setSessionChecked(false)
   }, [profileId, jobId])
 
@@ -312,6 +346,9 @@ export default function ApplySessionPanel({
     ).then(result => {
       setCompanyLimit(result.company_limit?.blocked ? result.company_limit : null)
       setSmtpConfigured(Boolean(result.smtp_configured))
+      setResolvedApplyUrl(result.apply_url ?? null)
+      setPregeneratedAnswers(result.pregenerated_answers ?? [])
+      setPregeneratedHasCoverLetterUpload(Boolean(result.pregenerated_form?.has_cover_letter_upload))
       setInitialDocs({
         documents: result.documents ?? [],
         optionalDocuments: result.optional_documents ?? [],
@@ -633,7 +670,7 @@ export default function ApplySessionPanel({
   const effectiveFilledFields = (session && !ended && session.filled_fields ? session.filled_fields : savedFilledFields) ?? []
   const effectiveProfileFields = (session && !ended && session.profile_fields?.length ? session.profile_fields : initialDocs.profileFields) ?? []
   const extraProfileFields = remainingProfileFields(effectiveProfileFields, effectiveFilledFields)
-  const handoffUrl = safeExternalUrl(session && !ended ? session.page_url : null) ?? safeExternalUrl(postingUrl)
+  const handoffUrl = safeExternalUrl(session && !ended ? session.page_url : null) ?? safeExternalUrl(resolvedApplyUrl) ?? safeExternalUrl(postingUrl)
   const captchaDetected = Boolean(
     session && !ended && hasCaptchaBlocker([...(session.needs_user ?? []), session.summary, session.message]),
   )
@@ -730,6 +767,76 @@ export default function ApplySessionPanel({
       return `${sessionUrl}/documents/${encodeURIComponent(key)}`
     }
     return `${API}/api/v1/profiles/${profileId}/apply-documents/${encodeURIComponent(key)}?job_id=${jobId}`
+  }
+
+  async function inspectEmployerForm() {
+    if (inspectingForm || !connected || closed) return
+    setInspectingForm(true)
+    setInspectHint('')
+    setDraftAnswerError('')
+    try {
+      const result = await applicationRequest<{
+        outcome?: string
+        questions_found: number
+        answers_ready: number
+        answers: DraftedFormAnswer[]
+        form?: { has_cover_letter_upload?: boolean } | null
+      }>(
+        `${API}/api/v1/profiles/${profileId}/jobs/${jobId}/inspect-form`,
+        { method: 'POST' },
+      )
+      setPregeneratedHasCoverLetterUpload(Boolean(result.form?.has_cover_letter_upload))
+      if (result.answers?.length) {
+        setPregeneratedAnswers(result.answers)
+        setInspectHint(`Found ${result.questions_found} extra ${result.questions_found === 1 ? 'field' : 'fields'}.`)
+      } else {
+        setPregeneratedAnswers([])
+        const outcomeMessage = result.outcome === 'bot_challenge'
+          ? 'This page showed a verification check; open it in your browser and use the question box or Chrome companion.'
+          : result.outcome === 'login_wall'
+            ? 'This application form requires a login before its questions are visible.'
+            : result.outcome === 'partial_scan'
+              ? 'This page was too large to scan completely; use the question box or Chrome companion for extra fields.'
+              : 'No extra custom fields were readable on this public page.'
+        setInspectHint(outcomeMessage)
+      }
+    } catch (reason) {
+      setDraftAnswerError(message(reason))
+    } finally {
+      setInspectingForm(false)
+    }
+  }
+
+  async function draftCustomQuestion(event: React.FormEvent) {
+    event.preventDefault()
+    const label = customQuestion.trim()
+    if (!label || draftingAnswer || closed) return
+    setDraftAnswerError('')
+    setDraftingAnswer(true)
+    try {
+      const result = await applicationRequest<FormAnswersResponse>(
+        `${API}/api/v1/profiles/${profileId}/jobs/${jobId}/form-answers`,
+        jsonRequest('POST', {
+          questions: [{
+            id: `custom_${Date.now()}`,
+            label,
+            field_type: 'textarea',
+            hint: customHint.trim(),
+          }],
+          page_url: handoffUrl,
+          has_cover_letter_upload: Boolean(pregeneratedHasCoverLetterUpload && availableDocuments.includes('cover_letter')),
+        }),
+      )
+      if (result.answers?.length) {
+        setDraftedAnswers(current => [...result.answers, ...current].slice(0, 12))
+        setCustomQuestion('')
+        setCustomHint('')
+      }
+    } catch (reason) {
+      setDraftAnswerError(message(reason))
+    } finally {
+      setDraftingAnswer(false)
+    }
   }
 
   function renderHandoffField(item: HandoffField) {
@@ -872,6 +979,85 @@ export default function ApplySessionPanel({
     </div>)}
 
     {handoffError && <p className="preparation-error" role="alert">{handoffError}</p>}
+
+    {pregeneratedAnswers.length > 0 && <div className="apply-handoff-section">
+      <div className="apply-handoff-section-head">
+        <span>Pre-drafted form answers ({pregeneratedAnswers.length})</span>
+        <span className="apply-handoff-hint">Tap to copy</span>
+      </div>
+      <div className="apply-handoff-list">
+        {pregeneratedAnswers.map(item => (
+          item.status === 'answered' && item.value
+            ? renderHandoffField({ key: `pre:${item.id}`, label: item.label, value: item.value })
+            : <div key={`pre:${item.id}`} className="apply-handoff-field is-needs-user">
+              <span className="apply-handoff-field-body">
+                <span className="apply-handoff-field-label">{item.label}</span>
+                <span className="apply-handoff-field-value">{item.reason || 'Needs your direct input.'}</span>
+              </span>
+              <span className="apply-handoff-field-action">Needs you</span>
+            </div>
+        ))}
+      </div>
+    </div>}
+
+    <div className="apply-handoff-section apply-custom-question">
+      <div className="apply-handoff-section-head">
+        <span>Answer an extra form question</span>
+        {handoffUrl && connected
+          ? <button
+            type="button"
+            className="text-button"
+            disabled={inspectingForm}
+            onClick={() => void inspectEmployerForm()}
+          >
+            {inspectingForm ? 'Scanning form…' : 'Scan employer form'}
+          </button>
+          : <span className="apply-handoff-hint">Grounded in your profile</span>}
+      </div>
+      {inspectHint && <p className="finish-help" role="status">{inspectHint}</p>}
+      <form className="apply-custom-question-form" onSubmit={event => void draftCustomQuestion(event)}>
+        <input
+          type="text"
+          value={customQuestion}
+          maxLength={300}
+          disabled={!connected || draftingAnswer}
+          placeholder='Paste a form prompt, e.g. "Erzähl uns bitte etwas von dir"'
+          onChange={event => setCustomQuestion(event.target.value)}
+        />
+        <div className="apply-custom-question-row">
+          <input
+            type="text"
+            value={customHint}
+            maxLength={500}
+            disabled={!connected || draftingAnswer}
+            placeholder="Optional note, e.g. friendly & personal, refer to cover letter for jobs"
+            onChange={event => setCustomHint(event.target.value)}
+          />
+          <button
+            type="submit"
+            className="apply-ghost-btn"
+            disabled={!connected || draftingAnswer || !customQuestion.trim()}
+          >
+            {draftingAnswer ? 'Drafting…' : 'Draft answer'}
+          </button>
+        </div>
+      </form>
+      {!connected && <p className="finish-help">Connect your AI provider in Settings to draft custom form answers.</p>}
+      {draftAnswerError && <p className="preparation-error" role="alert">{draftAnswerError}</p>}
+      {draftedAnswers.length > 0 && <div className="apply-handoff-list apply-custom-answers-list">
+        {draftedAnswers.map(item => (
+          item.status === 'answered' && item.value
+            ? renderHandoffField({ key: `draft:${item.id}`, label: item.label, value: item.value })
+            : <div key={`draft:${item.id}`} className="apply-handoff-field is-needs-user">
+              <span className="apply-handoff-field-body">
+                <span className="apply-handoff-field-label">{item.label}</span>
+                <span className="apply-handoff-field-value">{item.reason || 'Needs your direct input.'}</span>
+              </span>
+              <span className="apply-handoff-field-action">Needs you</span>
+            </div>
+        ))}
+      </div>}
+    </div>
   </section> : null
 
   async function copyEmailField(field: 'to' | 'subject' | 'body', value: string) {

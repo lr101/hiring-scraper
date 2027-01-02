@@ -9,8 +9,8 @@ from sqlalchemy import create_engine, event, insert, text
 from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper.app import (
-    application_preparation_queue, auto_apply_worker, cleanup, discovery_worker, job_analysis_worker, job_location_scope,
-    job_search, search_snapshots, semantic_search_worker, worker,
+    application_preparation_queue, auto_apply_worker, cleanup, discovery_worker, form_inspection, job_analysis_worker,
+    job_location_scope, job_search, search_snapshots, semantic_search_worker, worker,
 )
 from hiring_scraper.app.analysis_gate import profile_embedding_hash, profile_embedding_text
 from hiring_scraper.app.models import (
@@ -28,7 +28,7 @@ def _no_inference(*_args, **_kwargs):
     raise AssertionError('an idle cycle ran model inference')
 
 
-def _idle_cycles():
+def _idle_cycles(session_factory=None):
     return {
         'semantic search indexer': semantic_search_worker.process_index_batch,
         'profile index backfill': job_search.refresh_profile_match_indexes_once,
@@ -46,6 +46,8 @@ def _idle_cycles():
             job_analysis_worker.analyse_next_job(analyse=_no_inference)),
         'application render claim': lambda: application_preparation_queue.process_render_once(
             lambda *_args: None),
+        'application form inspection claim': lambda: form_inspection.process_form_inspection_once(
+            session_factory=session_factory, generate=_no_inference),
         'auto apply': auto_apply_worker.run_once,
         'background cleanup': cleanup.cleanup_once,
     }
@@ -202,7 +204,7 @@ class IdleWorkerCostTests(unittest.TestCase):
             if connection.scalar(text('SELECT EXISTS (SELECT 1 FROM job_location_scope_dirty)')):
                 raise AssertionError('The idle cost fixture must have an empty location scope queue')
         costs = {}
-        for name, cycle in (cycles if cycles is not None else _idle_cycles()).items():
+        for name, cycle in (cycles if cycles is not None else _idle_cycles(cls.factory)).items():
             statements = []
 
             def record(_connection, _cursor, statement, parameters, _context, many):
@@ -290,6 +292,11 @@ class IdleWorkerCostTests(unittest.TestCase):
                 failures.append(f'{name}: {small} -> {large} buffers; costliest statement: '
                                 f'{" ".join(worst.split())[:300]}')
         self.assertEqual(failures, [], '\n'.join(failures))
+        _, form_statements = self.costs[LARGE]['application form inspection claim']
+        self.assertTrue(
+            any('application_form_answers' in sql for sql, _ in form_statements),
+            f'Expected claim SQL on application_form_answers, got {len(form_statements)} statements',
+        )
 
     def test_cleanup_bounds_queries_with_retained_history_and_active_queue_rows(self):
         sizes = (SMALL, LARGE)

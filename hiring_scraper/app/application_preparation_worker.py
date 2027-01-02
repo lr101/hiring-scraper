@@ -75,6 +75,19 @@ def _render_loop(stop: threading.Event):
             stop.wait(1)
 
 
+def _form_inspection_loop(stop: threading.Event):
+    from hiring_scraper.app import form_inspection
+
+    while not stop.is_set():
+        try:
+            busy = form_inspection.process_form_inspection_once()
+        except Exception as error:
+            log_worker_failure(LOG, 'Form inspection lane cycle failed', error)
+            busy = False
+        if not busy:
+            stop.wait(2)
+
+
 def process_extra_once(quota: SpareQuota) -> bool:
     return queue.has_parallel_work() and quota.check() and queue.process_once(run)
 
@@ -95,6 +108,7 @@ def main():
     logging.basicConfig(level=logging.INFO)
     stop = threading.Event()
     threading.Thread(target=_render_loop, args=(stop,), name='render-lane', daemon=True).start()
+    threading.Thread(target=_form_inspection_loop, args=(stop,), name='form-inspection-lane', daemon=True).start()
     if lanes() > 1:
         threading.Thread(target=_extra_lane_loop, args=(stop,), name='preparation-lane-2', daemon=True).start()
     next_cleanup = time.monotonic()

@@ -48,6 +48,38 @@ def _workplace(postings: list[dict]) -> tuple[str | None, str | None]:
     return towns.most_common(1)[0][0] if towns else (None, None)
 
 
+def _metadata_lead_sources(metadata: dict) -> tuple[list[str], list[str]]:
+    links: list[str] = []
+    emails: list[str] = []
+    if not isinstance(metadata, dict):
+        return links, emails
+    for key in ('employer_website_url', 'apply_url', 'external_source_url'):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            links.append(value.strip())
+    for key in ('application_email', 'contact_email'):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            emails.append(value.strip())
+    record = metadata.get('source_record')
+    if isinstance(record, dict):
+        for key in ('arbeitgeberdarstellungUrl', 'externeURL', 'externeUrl', 'bewerbungsurl', 'bewerbungsUrl'):
+            value = record.get(key)
+            if isinstance(value, str) and value.strip():
+                links.append(value.strip())
+        bewerbung = record.get('bewerbung')
+        if isinstance(bewerbung, dict):
+            for key in ('bewerbungsurl', 'bewerbungsUrl', 'onlineBewerbungUrl', 'url'):
+                value = bewerbung.get(key)
+                if isinstance(value, str) and value.strip():
+                    links.append(value.strip())
+            kontakt = bewerbung.get('kontakt') if isinstance(bewerbung.get('kontakt'), dict) else {}
+            for candidate in (bewerbung.get('eMail'), bewerbung.get('email'), kontakt.get('eMail'), kontakt.get('email')):
+                if isinstance(candidate, str) and candidate.strip():
+                    emails.append(candidate.strip())
+    return links, emails
+
+
 def employer_leads(company_name: str, postings: list[dict]) -> EmployerLeads:
     """Unverified website evidence; every URL still has to pass ``website_discovery.verify_lead``."""
     direct = [posting for posting in postings if not is_agency_posting(posting)]
@@ -55,24 +87,38 @@ def employer_leads(company_name: str, postings: list[dict]) -> EmployerLeads:
     methods: dict[str, str] = {}
     emails: dict[str, str] = {}
     for posting in direct:
-        text = posting.get('description')
-        if not isinstance(text, str):
-            continue
-        text = _DOT.sub('.', _AT.sub('@', ' '.join(text[:MAX_TEXT_CHARS].split())))
         found = set()
-        for address in _EMAIL.findall(text):
-            domain = address.rpartition('@')[2].casefold()
-            employer = None if domain in FREE_EMAIL_DOMAINS else _employer_host(f'https://{domain}/')
-            if employer:
-                found.add(employer)
-                methods[employer] = 'posting_email'
-                emails.setdefault(address.casefold(), employer)
-        for link in _LINK.findall(text):
+        meta_links, meta_emails = _metadata_lead_sources(posting.get('raw_metadata') or {})
+        for address in meta_emails:
+            for matched in _EMAIL.findall(address):
+                domain = matched.rpartition('@')[2].casefold()
+                employer = None if domain in FREE_EMAIL_DOMAINS else _employer_host(f'https://{domain}/')
+                if employer:
+                    found.add(employer)
+                    methods[employer] = 'posting_email'
+                    emails.setdefault(matched.casefold(), employer)
+        for link in meta_links:
             link = link.rstrip('.,;:!?*_')
             employer = _employer_host(link if '://' in link else 'https://' + link)
             if employer:
                 found.add(employer)
                 methods.setdefault(employer, 'posting_link')
+        text = posting.get('description')
+        if isinstance(text, str):
+            text = _DOT.sub('.', _AT.sub('@', ' '.join(text[:MAX_TEXT_CHARS].split())))
+            for address in _EMAIL.findall(text):
+                domain = address.rpartition('@')[2].casefold()
+                employer = None if domain in FREE_EMAIL_DOMAINS else _employer_host(f'https://{domain}/')
+                if employer:
+                    found.add(employer)
+                    methods[employer] = 'posting_email'
+                    emails.setdefault(address.casefold(), employer)
+            for link in _LINK.findall(text):
+                link = link.rstrip('.,;:!?*_')
+                employer = _employer_host(link if '://' in link else 'https://' + link)
+                if employer:
+                    found.add(employer)
+                    methods.setdefault(employer, 'posting_link')
         mentions.update(found)
     ranked = sorted(mentions, key=lambda host: (
         not domain_names_company(company_name, host), methods[host] != 'posting_email', -mentions[host], host))

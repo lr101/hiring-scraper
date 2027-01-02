@@ -35,3 +35,4 @@ node tests/frontend_documents_copy_text.mjs
 node tests/frontend_documents_selection.mjs
 node tests/frontend_documents_types.mjs
 node tests/frontend_navigation.mjs
+node --test tests/test_extension_autofill.mjs

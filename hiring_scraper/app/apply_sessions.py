@@ -3,13 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
-from hiring_scraper.app import apply_session, database
+from hiring_scraper.app import apply_session, apply_urls, database, form_inspection, form_questions
 from hiring_scraper.app.database import get_session
 from hiring_scraper.app.models import Job
 from hiring_scraper.app.profile_facts import profile_data
@@ -46,6 +47,29 @@ class DirectEmailRequest(SessionEmailRequest):
 
 class ContactDiscoveryRequest(BaseModel):
     job_id: int
+
+
+class ApplyUrlSaveRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=2000)
+
+
+class FormQuestionItem(BaseModel):
+    id: str | None = Field(default=None, max_length=200)
+    label: str = Field(default='', max_length=600)
+    field_type: str = Field(default='textarea', max_length=30)
+    placeholder: str = Field(default='', max_length=400)
+    help_text: str = Field(default='', max_length=800)
+    options: list[Annotated[str, Field(max_length=240)]] = Field(default_factory=list, max_length=form_questions.MAX_OPTIONS)
+    max_length: int | None = Field(default=None, ge=1)
+    required: bool = False
+    hint: str = Field(default='', max_length=600)
+
+
+class FormAnswersRequest(BaseModel):
+    questions: list[FormQuestionItem] = Field(min_length=1, max_length=form_questions.MAX_QUESTIONS)
+    page_url: str | None = Field(default=None, max_length=2000)
+    page_tone: str = Field(default='auto', max_length=16)
+    has_cover_letter_upload: bool = True
 
 
 def _session_factory(session: Session):
@@ -354,7 +378,7 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
     limit = auto_apply.company_application_limit(session, profile_id, job)
     if limit is not None:
         raise HTTPException(409, limit['message'])
-    url = request.url or (job.raw_metadata or {}).get('apply_url') or job.url
+    url = request.url or apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
     if not isinstance(url, str) or not apply_session.public_url(url):
         raise HTTPException(422, 'This job has no public application link.')
     details = (profile.preferences or {}).get('application_details') or {}
@@ -410,8 +434,9 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
 
 
 @router.get('/profiles/{profile_id}/apply-session')
-def current_session(profile_id: int, job_id: int, session: Session = Depends(get_session)):
+def current_session(profile_id: int, job_id: int, response: Response, session: Session = Depends(get_session)):
     from hiring_scraper.app import auto_apply
+    response.headers['Cache-Control'] = 'no-store'
     existing = apply_session.find(profile_id, job_id)
     smtp_configured = auto_apply.smtp_config() is not None
     limit = None
@@ -424,9 +449,20 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
     filenames: dict[str, str] = {}
     document_labels: dict[str, str] = {}
     profile_fields: list[dict[str, str]] = []
+    resolved_apply_url: str | None = None
+    pregenerated_form: dict | None = None
     job = auto_apply._load_job(session, job_id)
     if job is not None and isinstance(session, Session):
         profile = require_profile(profile_id, session)
+        resolved_apply_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
+        pregenerated_form = form_inspection.load_saved_form_answers(
+            session,
+            profile_id,
+            job_id,
+            profile=profile,
+            job=job,
+            expected_source_url=resolved_apply_url,
+        )
         details = (profile.preferences or {}).get('application_details') or {}
         name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
         inv = _document_inventory(session, profile, job)
@@ -486,7 +522,146 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
         'filenames': filenames,
         'document_labels': document_labels,
         'profile_fields': profile_fields,
+        'apply_url': resolved_apply_url,
+        'pregenerated_answers': (pregenerated_form or {}).get('answers') or [],
+        'pregenerated_form': pregenerated_form,
     }
+
+
+@router.post('/profiles/{profile_id}/jobs/{job_id}/inspect-form')
+def inspect_and_pregenerate_form(
+    profile_id: int,
+    job_id: int,
+    response: Response,
+    session: Session = Depends(get_session),
+):
+    from hiring_scraper.app import auto_apply, codex_runtime
+    from hiring_scraper.app.board_scope import expiry
+
+    response.headers['Cache-Control'] = 'no-store'
+    profile = require_profile(profile_id, session)
+    job = auto_apply._load_job(session, job_id)
+    if job is None:
+        raise HTTPException(404, 'Job not found')
+    if not getattr(job, 'is_active', True) or getattr(job, 'closed_at', None) is not None or expiry(job).get('expired'):
+        raise HTTPException(409, 'This job posting is closed or expired.')
+    state = codex_runtime.status()
+    if not state['enabled']:
+        label = state.get('label') or 'your AI provider'
+        raise HTTPException(503, f'Connect {label} in Radius settings before inspecting application forms.')
+    resolved_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
+    if not apply_urls.is_public_employer_url(resolved_url, allow_dns_lookup=False):
+        raise HTTPException(422, 'No direct public employer form URL is available to inspect for this job.')
+    inv = _document_inventory(session, profile, job)
+    language = _infer_doc_language(job, inv['language'])
+    factory = _session_factory(session)
+    session.rollback()
+    if not form_inspection.is_inspectable_url(resolved_url):
+        raise HTTPException(422, 'No direct public employer form URL is available to inspect for this job.')
+    outcome = form_inspection.pregenerate_for_prepared_job(
+        profile_id,
+        job_id,
+        source_url=resolved_url,
+        language=language,
+        session_factory=factory,
+    )
+    record = outcome.get('record')
+    return {
+        'job_id': job.id,
+        'outcome': outcome.get('outcome', 'ok'),
+        'source_url': (record or {}).get('source_url') or resolved_url,
+        'questions_found': outcome.get('questions_found', 0),
+        'answers_ready': outcome.get('answers_ready', 0),
+        'answers': (record or {}).get('answers') or [],
+        'form': record,
+    }
+
+
+@router.post('/profiles/{profile_id}/jobs/{job_id}/apply-url')
+def save_job_apply_url(
+    profile_id: int,
+    job_id: int,
+    request: ApplyUrlSaveRequest,
+    response: Response,
+    session: Session = Depends(get_session),
+):
+    response.headers['Cache-Control'] = 'no-store'
+    if not apply_urls.is_public_employer_url(request.url, allow_dns_lookup=True):
+        raise HTTPException(422, 'Provide a valid public http(s) employer URL outside arbeitsagentur.de and linkedin.com.')
+    require_profile(profile_id, session)
+    job = session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(404, 'Job not found')
+    try:
+        saved = apply_urls.save_user_apply_url(session, profile_id, job, request.url, validated_public=True)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    session.commit()
+    return {'job_id': job.id, 'apply_url': saved, 'source': 'user_browser'}
+
+
+@router.post('/profiles/{profile_id}/jobs/{job_id}/form-answers')
+def generate_form_answers(
+    profile_id: int,
+    job_id: int,
+    request: FormAnswersRequest,
+    response: Response,
+    session: Session = Depends(get_session),
+):
+    from hiring_scraper.app import auto_apply, codex_runtime
+    from hiring_scraper.app.board_scope import expiry
+
+    response.headers['Cache-Control'] = 'no-store'
+    profile = require_profile(profile_id, session)
+    job = auto_apply._load_job(session, job_id)
+    if job is None:
+        raise HTTPException(404, 'Job not found')
+    if not getattr(job, 'is_active', True) or getattr(job, 'closed_at', None) is not None or expiry(job).get('expired'):
+        raise HTTPException(409, 'This job posting is closed or expired.')
+    raw_questions = [item.model_dump() for item in request.questions]
+    try:
+        sanitized = form_questions.sanitize_questions(raw_questions)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    inv = _document_inventory(session, profile, job)
+    cv_summary = _tailored_cv_text(session, profile_id, job.id)
+    context = form_questions.build_form_answer_context(
+        session,
+        profile,
+        job,
+        language=inv['language'],
+        cv_text=cv_summary,
+        letter_text=inv['letter'],
+    )
+    applicant = context.get('applicant') if isinstance(context.get('applicant'), dict) else {}
+    tone_preview = form_questions.detect_form_tone(
+        [part for q in sanitized for part in (q.label, q.placeholder, q.help_text, q.hint)],
+        job_description=str((context.get('job') or {}).get('description') or ''),
+        default_language=str(context.get('language') or 'de'),
+        explicit_tone=None if request.page_tone in (None, '', 'auto') else request.page_tone,
+    )
+    needs_ai = any(
+        not form_questions.is_restricted_question(q)
+        and form_questions._deterministic_fact_answer(q, applicant, tone=tone_preview) is None
+        for q in sanitized
+    )
+    if needs_ai:
+        state = codex_runtime.status()
+        if not state['enabled']:
+            label = state.get('label') or 'your AI provider'
+            raise HTTPException(503, f'Connect {label} in Radius settings before drafting form answers.')
+    raw_url = request.page_url or apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
+    resolved_url = apply_urls.sanitize_url_for_storage(raw_url) if raw_url and apply_urls.is_safe_http_url(raw_url) else None
+    has_verified_letter = bool(request.has_cover_letter_upload and 'cover_letter' in inv.get('files', {}))
+    session.rollback()
+    result = form_questions.answer_form_questions(
+        context,
+        raw_questions,
+        page_url=resolved_url,
+        page_tone=request.page_tone,
+        has_cover_letter_upload=has_verified_letter,
+    )
+    return {'job_id': job.id, **result}
 
 
 @router.post('/profiles/{profile_id}/apply-contact')
@@ -510,11 +685,13 @@ def discover_apply_contact(profile_id: int, request: ContactDiscoveryRequest, se
     contact_from_job = contact_discovery.extract_contact_person(
         description, raw_metadata=raw_metadata, language=language, recipient_email=email_from_job or '',
     )
-    candidate_urls: list[str] = []
-    for raw_url in (raw_metadata.get('apply_url'), job.url):
-        if isinstance(raw_url, str) and apply_session.public_url(raw_url) and raw_url not in candidate_urls:
-            candidate_urls.append(raw_url)
+    raw_candidate_urls: list[str] = []
+    resolved_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
+    for raw_url in (resolved_url, raw_metadata.get('apply_url'), job.url):
+        if isinstance(raw_url, str) and raw_url.strip() and raw_url not in raw_candidate_urls:
+            raw_candidate_urls.append(raw_url)
     session.rollback()
+    candidate_urls = [url for url in raw_candidate_urls if apply_session.public_url(url)]
 
     found_email = email_from_job
     found_contact = contact_from_job
@@ -611,23 +788,22 @@ def send_direct_email(profile_id: int, request: DirectEmailRequest, session: Ses
 
 @router.get('/profiles/{profile_id}/apply-documents/{document}')
 def download_profile_apply_document(profile_id: int, document: str, job_id: int, session: Session = Depends(get_session)):
-    existing = apply_session.find(profile_id, job_id)
-    if existing is not None:
-        try:
-            filename, data = existing.get_document(document)
-        except apply_session.SessionError:
-            pass
-        else:
-            return _pdf_attachment_response(filename, data)
+    from hiring_scraper.app import auto_apply
+
     profile = require_profile(profile_id, session)
-    job = session.get(Job, job_id)
+    job = auto_apply._load_job(session, job_id)
     if job is None:
         raise HTTPException(404, 'Job not found')
-    files, _letter, _language, _labels, _letter_body = _documents(session, profile, job)
-    item = files.get(document)
+    inv = _document_inventory(session, profile, job)
+    existing = apply_session.find(profile_id, job_id)
+    if existing is not None:
+        existing.refresh_documents(inv['files'], inv['labels'], default_keys=inv['default_keys'])
+    item = inv['files'].get(document)
     if item is None:
         raise HTTPException(404, 'Document unavailable.')
-    return _pdf_attachment_response(item[0], item[1])
+    response = _pdf_attachment_response(item[0], item[1])
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @router.get('/apply-sessions/{session_id}')

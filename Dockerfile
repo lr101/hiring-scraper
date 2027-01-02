@@ -94,6 +94,9 @@ COPY fixtures ./fixtures
 COPY scripts/ci/browser_sandbox_smoke.py /usr/local/bin/hiring-browser-sandbox-smoke.py
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --locked --no-dev
 COPY --from=frontend-build /frontend/dist ./frontend/dist
+COPY extensions/application-companion ./extensions/application-companion
+COPY scripts/build_extension.py ./scripts/build_extension.py
+RUN .venv/bin/python scripts/build_extension.py --output frontend/dist/downloads
 COPY docker/entrypoint.py /usr/local/bin/hiring-entrypoint.py
 ENV PATH="/app/.venv/bin:$PATH"
 EXPOSE 8000

@@ -23,6 +23,7 @@ from hiring_scraper.app.application_documents_v2 import router as application_do
 from hiring_scraper.app.application_generation import router as application_generation_router
 from hiring_scraper.app.apply_sessions import router as apply_sessions_router
 from hiring_scraper.app.auto_apply_api import router as auto_apply_router
+from hiring_scraper.app.companion import router as companion_router
 from hiring_scraper.app.focus import router as focus_router
 from hiring_scraper.app.journey import (  # noqa: F401
     APPLICATION_WEEKLY_GOAL, ApplicationRequest, _application_momentum_json, get_application_momentum,
@@ -530,6 +531,7 @@ app.include_router(application_documents_v2_router)
 app.include_router(application_generation_router)
 app.include_router(apply_sessions_router)
 app.include_router(auto_apply_router)
+app.include_router(companion_router)
 app.include_router(focus_router)
 app.include_router(journey_router)
 
@@ -1555,6 +1557,14 @@ def get_job(job_id: int, session: Session = Depends(get_session),
         raise HTTPException(status_code=404, detail="Job not found")
     job = row[0]
     data = search_snapshots.job_json(job, include_description=True)
+    from hiring_scraper.app import apply_urls
+    resolved_apply_url, resolved_source = apply_urls.resolve_job_apply_url(
+        job,
+        session,
+        profile_id=profile_id,
+    )
+    if resolved_source in {"user_browser", "apply_url", "external_source_url", "vacancy_sibling"} and resolved_apply_url:
+        data["apply_url"] = resolved_apply_url
     promoted_priority = False
     if include_analysis:
         analysis_status, version, is_queued, is_priority, *values = row[1:]

@@ -21,6 +21,10 @@
 - Add **Other directions** to your profile for fields you want to move into, such as cyber security. Radius searches for their job titles, lifts those jobs in your list, focuses the CV on transferable work and writes a cover letter that explains the change. You can switch the direction on the preparation page.
 - Add **Letter topics** to your profile for knowledge only some employers ask for, such as working with AI. Cover letters mention it early when the job asks for it and leave it out otherwise.
 - Find the websites and job feeds of employers that are known only from job postings, such as those on Arbeitsagentur. Radius reads company emails and links in the posting and checks the site's imprint before using it.
+- Resolve direct employer application URLs and structured contact details for Arbeitsagentur jobs from API metadata, matching direct-feed vacancies in the same vacancy group, or browser-linked URLs.
+- Draft grounded answers for extra employer application form fields (`POST /api/v1/profiles/{profile_id}/jobs/{job_id}/form-answers`) with Du/Sie tone detection and a quick-answer box inside the browser handoff panel.
+- Pre-inspect direct public employer application forms during document preparation (and on demand via **Scan employer form**) to pre-draft grounded answers for custom fields without blocking CV or cover letter generation.
+- Add a thin Chrome MV3 companion extension downloadable from Settings (`/downloads/radius-application-companion.zip`) for one-click profile autofill, PDF attachment, grounded answering of extra form fields, linking browser-resolved employer URLs back to Radius, and marking jobs applied.
 - Read German tech jobs from GermanTechJobs and Arbeitnow by default, and look for the websites and job feeds of the employers they name.
 - Get an email as soon as the documents for a top match are ready.
 - Review missing job keywords that match your CV or profile, and allow grounded updates to the CV skills section during tailoring. Radius checks the wording again after AI edits and flags omissions for review.

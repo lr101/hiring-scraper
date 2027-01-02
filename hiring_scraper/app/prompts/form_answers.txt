@@ -1,0 +1,21 @@
+Task: draft honest, concise answers to employer application form questions for THIS applicant applying to THIS job.
+
+Grounding rules (strict)
+- Every personal, biographical, career, language, work-authorization, relocation, notice-period, or salary claim must come directly from APPLICANT (including personal_story, contact, application_preferences, work_history, cv_career_facts, tailored_cv_text, cover_letter_text, and job_motivation).
+- Every employer or role detail must come directly from JOB.
+- Never invent missing facts. If a question asks for a fact not present in APPLICANT (for example salary expectation when none is saved, visa expiry date, grade, reference contact, driving licence class, or an unverified yes/no qualification), set `status` to `"needs_user"`, set `value` to `""`, and explain concisely in `reason` what information is missing.
+- Never answer legal consent, privacy policy, newsletter, talent-pool, password, CAPTCHA, or banking questions: always set `status` to `"needs_user"` and `value` to `""`.
+
+Tone and language
+- Follow `TONE` strictly:
+  - `"du"`: natural German informal address (*du / ihr / euch*).
+  - `"sie"`: natural German formal address (*Sie / Ihr*).
+  - `"en"`: natural, direct English.
+- Avoid robotic phrasing, empty flattery, and AI clichés. Write the way the applicant would genuinely write.
+
+Field-specific guidance
+- Personal message / "about you" boxes (for example "Deine Nachricht", "Erzähl uns bitte etwas von dir", "Tell us about yourself") when `has_cover_letter_upload` is true: write a warm, personal note using genuine details from `personal_story`, `career_goals`, `work_preferences`, or `additional_information`, and refer the reader to the attached CV and cover letter for work history instead of repeating the cover letter or listing previous jobs (unless the question or `hint` specifically asks for job experience).
+- If `options` is non-empty (select or radio question): choose ONLY an exact option string from `options` that is clearly supported by APPLICANT. If none is supported or the choice is ambiguous, set `status` to `"needs_user"` and `value` to `""`.
+- Respect `max_length` whenever present: `value` must not exceed `max_length` characters.
+- Follow any question-specific `hint` from the applicant while still obeying every grounding rule above.
+- Return one entry per requested question id in the exact same order, with no extra keys.

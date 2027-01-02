@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -12,7 +13,9 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
+from hiring_scraper.ats import identify as identify_ats
 from hiring_scraper.challenges import is_bot_challenge
+from hiring_scraper.employer_hosts import APPLICATION_SYSTEM_HOSTS, domain_on, is_shared_host
 from hiring_scraper.http import Client, OriginPacer, RequestBudget
 
 BASE_URL = 'https://rest.arbeitsagentur.de/jobboerse/jobsuche-service'
@@ -88,6 +91,88 @@ def _coordinate(value, limit):
     return result if math.isfinite(result) and -limit <= result <= limit else None
 
 
+_ARBEITSAGENTUR_HOSTS = frozenset({'arbeitsagentur.de'})
+_SIMPLE_EMAIL_RE = re.compile(r'^[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+$', re.I)
+
+
+def _is_non_public_host(host: str) -> bool:
+    lowered = host.strip().strip('[]').casefold().rstrip('.')
+    if not lowered or lowered == 'localhost' or lowered.endswith('.localhost') or lowered.endswith('.local'):
+        return True
+    try:
+        addr = ipaddress.ip_address(lowered.split('%', 1)[0])
+    except ValueError:
+        return '.' not in lowered
+    return not addr.is_global
+
+
+def _clean_external_url(value) -> str | None:
+    text = _text(value)
+    if not text or len(text) > 2000:
+        return None
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return None
+    host = (parts.hostname or '').casefold().rstrip('.')
+    if parts.scheme not in {'http', 'https'} or not host or parts.username or parts.password:
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if _is_non_public_host(host) or domain_on(host, _ARBEITSAGENTUR_HOSTS):
+        return None
+    return text
+
+
+def _external_apply_url(row: dict) -> tuple[str | None, bool]:
+    for key in ('bewerbungsurl', 'bewerbungsUrl'):
+        if url := _clean_external_url(row.get(key)):
+            return url, True
+    bewerbung = row.get('bewerbung')
+    if isinstance(bewerbung, dict):
+        for key in ('bewerbungsurl', 'bewerbungsUrl', 'onlineBewerbungUrl', 'url'):
+            if url := _clean_external_url(bewerbung.get(key)):
+                return url, True
+    for key in ('externeURL', 'externeUrl'):
+        if url := _clean_external_url(row.get(key)):
+            host = (urlsplit(url).hostname or '').casefold().rstrip('.')
+            try:
+                is_ats = domain_on(host, APPLICATION_SYSTEM_HOSTS) or identify_ats(url) is not None
+            except ValueError:
+                is_ats = False
+            return url, is_ats
+    return None, False
+
+
+def _employer_website_url(row: dict) -> str | None:
+    url = _clean_external_url(row.get('arbeitgeberdarstellungUrl'))
+    return url if url and not is_shared_host(url) else None
+
+
+def _bewerbung_contact(row: dict) -> tuple[str | None, str | None]:
+    bewerbung = row.get('bewerbung')
+    if not isinstance(bewerbung, dict):
+        return None, None
+    kontakt = bewerbung.get('kontakt') if isinstance(bewerbung.get('kontakt'), dict) else {}
+    email = None
+    for candidate in (bewerbung.get('eMail'), bewerbung.get('email'), kontakt.get('eMail'), kontakt.get('email')):
+        text = _text(candidate)
+        if text and len(text) <= 254 and _SIMPLE_EMAIL_RE.fullmatch(text):
+            domain = text.rpartition('@')[2].casefold()
+            if not domain_on(domain, _ARBEITSAGENTUR_HOSTS):
+                email = text
+                break
+    anrede = _text(kontakt.get('anrede'))
+    vorname = _text(kontakt.get('vorname'))
+    nachname = _text(kontakt.get('nachname'))
+    contact_person = None
+    if vorname and nachname:
+        honorific = anrede if anrede.casefold() in {'frau', 'herr', 'herrn'} else ''
+        contact_person = ' '.join(part for part in (honorific, vorname, nachname) if part)
+    return email, contact_person
+
+
 def _country(value):
     label = _text(value).upper()
     countries = {'DEUTSCHLAND': 'DE', 'GERMANY': 'DE', 'ÖSTERREICH': 'AT', 'OESTERREICH': 'AT', 'AUSTRIA': 'AT',
@@ -152,9 +237,12 @@ def normalize_job(row: dict, observed_at: str | None = None) -> dict:
     publication = publication if isinstance(publication, dict) else {}
     observed = row.get('_checked_at') or observed_at or _now()
     source_url = 'https://www.arbeitsagentur.de/jobsuche/jobdetail/' + quote(reference, safe='')
+    external_url, is_explicit_form = _external_apply_url(row)
+    employer_website = _employer_website_url(row)
+    application_email, contact_person = _bewerbung_contact(row)
     metadata = {'source': 'arbeitsagentur', 'source_reference': reference, 'source_url': source_url,
                 'source_observed_at': observed, 'source_api_url': row.get('_detail_url') or row.get('_search_url'),
-                'external_source_url': row.get('externeURL'), 'employer_hash': employer_hash or None,
+                'external_source_url': external_url, 'employer_hash': employer_hash or None,
                 'employer_type': 'agency' if agency else 'unverified_employer',
                 'is_private_agency': row.get('istPrivateArbeitsvermittlung'),
                 'is_staffing_agency': row.get('istArbeitnehmerUeberlassung'),
@@ -164,6 +252,14 @@ def normalize_job(row: dict, observed_at: str | None = None) -> dict:
                 'publication_expires_at': publication.get('bis'), 'contract_end': row.get('befristetBis'),
                 'search_terms': row.get('_search_terms', []), 'detail_state': row.get('_detail_state', 'captured' if row.get('stellenangebotsBeschreibung') else 'summary'),
                 'source_record': dict(row)}
+    if external_url and is_explicit_form:
+        metadata['apply_url'] = external_url
+    if employer_website:
+        metadata['employer_website_url'] = employer_website
+    if application_email:
+        metadata['application_email'] = application_email
+    if contact_person:
+        metadata['contact_person'] = contact_person
     if row.get('_detail_attempt_at'):
         metadata['detail_attempt_at'] = row['_detail_attempt_at']
     if metadata['detail_state'] == 'ok' and _text(row.get('stellenangebotsBeschreibung')):

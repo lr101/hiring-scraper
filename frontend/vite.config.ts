@@ -16,6 +16,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': { target: 'http://127.0.0.1:8000', ws: true },
+      '/downloads': 'http://127.0.0.1:8000',
       '/health': 'http://127.0.0.1:8000',
     },
   },
