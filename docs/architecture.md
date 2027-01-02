@@ -56,6 +56,19 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
 
 - Bound browser slots per process and parser work per page. Treat truncated input as partial. On shutdown, stop claiming work and let expired leases recover unfinished tasks. Interactive Apply Prep and autonomous website Auto-apply share the bounded `agent-browser` CDP backend and per-session daemon teardown documented in [auto-apply](auto-apply.md#browser-automation-backend-agent-browser-over-cdp).
 
+## Websites of employers found in job postings
+
+Every posting that names an employer creates or reuses a company. An employer without a website is
+queued when one of its postings contains a company email or link, or when a web search key is set
+(`TAVILY_API_KEY` or `BRAVE_SEARCH_API_KEY`). The discovery worker then reads the employer's recent
+active postings (`hiring_scraper/app/employer_leads.py`) and checks each lead against the site itself. A domain
+found in a posting also counts when it resembles the company name and its own imprint names exactly that legal
+entity as operator. Two different verified domains leave the company unresolved. Recruitment-agency postings, free email
+providers, job boards and application systems are never used as leads.
+
+Once a website is saved, normal career discovery crawls it and registers its job feed. The worker
+alternates between these employers and mapped companies. It tries each company up to three times.
+
 ## Workday feeds
 
 `hiring_scraper/workday.py` reads a Workday board's public search, limited to Germany when the
@@ -80,6 +93,20 @@ reports it gone in two scans. Only a full unfiltered read can close jobs by omis
   onlyfy reports. Full descriptions are loaded for a bounded number of jobs per scan.
 
 Discovery recognises these sites on employer domains too, and drops the HTML pages their feed covers.
+
+## Job boards for all of Germany
+
+`hiring_scraper/app/default_job_feeds.json` lists boards that every installation reads. Their postings name an
+employer, so the employer's own website and feed are looked up as described above. A board read is a window, so a
+posting that is no longer listed is not treated as closed. A scan adds at most 500 new postings and leaves the rest
+to later scans, which bounds the ingestion transaction.
+
+- **GermanTechJobs** (`hiring_scraper/germantechjobs.py`): one RSS file of about 14 MB with the newest 2,000 postings,
+  read up to 30 MB. Job, employer and salary come from the title. The feed states no workplace, so it is taken from a
+  city at the end of the title or from the posting page, for at most 100 postings per scan. Unread postings count as
+  "workplace unknown". While some are unread, the feed's `ETag` is not stored, so the next scan continues. The feed renews its dates almost daily, so the first date seen is kept.
+- **Arbeitnow** (`hiring_scraper/arbeitnow.py`): the newest 10 pages of the public API. Sister sites abroad and
+  postings without a recognisable German workplace are left out.
 
 ## HTML posting feeds
 

@@ -31,6 +31,7 @@ _LEVER_PATH_RE = re.compile(r'/v0/postings/' + _FEED_TOKEN)
 _ASHBY_PATH_RE = re.compile(r'/posting-api/job-board/' + _FEED_TOKEN)
 _PERSONIO_HOST_RE = re.compile(r'[\w-]+\.jobs\.personio\.(?:de|com)')
 _SMARTRECRUITERS_PATH_RE = re.compile(r'/v1/companies/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/postings')
+_ARBEITNOW_QUERY_RE = re.compile(r'page=[1-9][0-9]?')
 _SHARED_SERVICES = ('myworkdayjobs.com', 'onlyfy.jobs', 'career.softgarden.de')
 SITE_FEED_PATHS = frozenset({'/jobs.feed.json', '/sitemal.xml'})
 _SMARTRECRUITERS_OFFSET_RE = re.compile(r'0|[1-9][0-9]{0,7}')
@@ -502,6 +503,7 @@ class Client:
         p = urlsplit(url)
         host = p.hostname or ''
         from .ats import _recruitee_host
+        from .germantechjobs import FEED_MAX_BODY_BYTES as GERMANTECHJOBS_MAX_BODY_BYTES, FEED_URL as GERMANTECHJOBS_FEED_URL
         from .workday import is_detail_url
         smartrecruiters_public = False
         smartrecruiters_route = (host == 'api.smartrecruiters.com'
@@ -525,11 +527,15 @@ class Client:
             _PERSONIO_HOST_RE.fullmatch(host) and p.path == '/xml' or
             _recruitee_host(host) and p.path == '/api/feeds/offers.xml' and not p.query and not p.fragment or
             is_detail_url(url) or
+            url == GERMANTECHJOBS_FEED_URL or
+            host == 'www.arbeitnow.com' and p.path == '/api/job-board-api' and
+            _ARBEITNOW_QUERY_RE.fullmatch(p.query) and not p.fragment or
             smartrecruiters_public
         )
         if p.scheme != 'https' or p.username or p.password or p.port not in (None,443) or not allowed:
             return {'url':url,'state':'unsupported_api'},b''
-        record, body = self._raw(url, conditional_headers, max_bytes=self.FEED_MAX_BODY_BYTES)
+        body_limit = GERMANTECHJOBS_MAX_BODY_BYTES if url == GERMANTECHJOBS_FEED_URL else self.FEED_MAX_BODY_BYTES
+        record, body = self._raw(url, conditional_headers, max_bytes=body_limit)
         if is_bot_challenge(body, record.get('cf_mitigated')):
             return {**record, 'state': 'bot_challenge',
                     'error': 'The source returned a bot or CAPTCHA challenge.',

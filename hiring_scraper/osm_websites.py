@@ -22,9 +22,11 @@ _NAME_NOISE = {
     "com", "de", "org", "net", "eu", "www", "info", "co",
 }
 _GENERIC_TLDS = {"com", "org", "net", "eu", "info", "biz", "gov", "edu", "int"}
-_FREE_EMAIL_DOMAINS = {
+FREE_EMAIL_DOMAINS = {
     "aol.com", "gmail.com", "gmx.de", "gmx.net", "googlemail.com", "hotmail.com", "live.com",
     "msn.com", "outlook.com", "t-online.de", "web.de", "yahoo.com", "yahoo.de",
+    "arcor.de", "freenet.de", "hotmail.de", "icloud.com", "mail.de", "online.de", "outlook.de", "posteo.de",
+    "gmx.at", "gmx.ch", "live.de", "mailbox.org", "me.com", "proton.me", "protonmail.com", "tuta.io", "vodafone.de",
 }
 _EMAIL = re.compile(r"(?<![\w.+-])[^\s@,;<>]+@([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
                     r"(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?![\w.-])", re.IGNORECASE)
@@ -326,7 +328,7 @@ def resolve_osm_email_websites(candidates: list[dict], verification_evidence: ob
         for domain in domains:
             website_url = _email_website_url(domain)
             score = _identity_score(candidate.get("name", ""), [], website_url)
-            free_provider = domain in _FREE_EMAIL_DOMAINS
+            free_provider = domain in FREE_EMAIL_DOMAINS
             already_mapped_domain = domain in mapped_domains
             public_domain = is_public_hostname(_hostname(website_url))
             verification = verifications.get((source_id, domain), {})
