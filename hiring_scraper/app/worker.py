@@ -24,10 +24,10 @@ from hiring_scraper.app.database import (
     SessionLocal, is_transient_database_error, log_worker_failure, retry_transient,
 )
 from hiring_scraper.app.crawl_ranking import refresh_company_rank, next_company_due, next_productive_feed_due
-from hiring_scraper.app.models import (Company, ConfiguredLocation, Job, JobFeed, JobLocation,
-                                      ScanRun, UserProfile, utcnow)
+from hiring_scraper.app.models import (Company, ConfiguredLocation, Job, JobApplication, JobFeed, JobLocation,
+                                      ScanRun, UserProfile, reserve_job_source_rows, utcnow)
 from hiring_scraper.app.applications import (
-    MISSING_COMPLETE_SCANS_TO_CLOSE, close_job_applications, reopen_job_applications,
+    close_job_applications, record_missing_scan, reopen_job_applications,
 )
 from hiring_scraper.app.board_scope import resolve_german_city_centroid
 from hiring_scraper.app.job_search import (
@@ -195,7 +195,8 @@ def _request(feed: JobFeed, search_scope: dict | None = None,
                     max_requests=max_requests, user_agent=USER_AGENT)
     headers = {}
     conditional = (feed.provider not in {"lever", "smartrecruiters"}
-                   and not (paginated_html and getattr(feed, "status", None) == "windowed"))
+                   and not (paginated_html and getattr(feed, "status", None) == "windowed")
+                   and not ((feed.etag or feed.last_modified) and _has_unconfirmed_missing_jobs(feed.id)))
     if feed.etag and conditional:
         headers["If-None-Match"] = feed.etag
     if feed.last_modified and conditional:
@@ -217,6 +218,19 @@ def _request(feed: JobFeed, search_scope: dict | None = None,
     return metadata, body
 
 
+def _has_unconfirmed_missing_jobs(feed_id: int) -> bool:
+    """A 304 reply cannot say whether the jobs another read missed are listed, so these feeds need a full read."""
+    with SessionLocal() as session:
+        return session.scalar(select(Job.id).where(
+            Job.feed_id == feed_id, Job.is_active.is_(True), Job.missing_complete_scans > 0).limit(1)) is not None
+
+
+def _confirmation_order(row, now: datetime) -> tuple:
+    """Jobs already reported gone first, then an hourly rotation so live unlisted jobs cannot block the rest."""
+    turn = f"{now:%Y-%m-%dT%H}:{row.external_id}"
+    return -row.missing_complete_scans, hashlib.sha256(turn.encode()).digest()
+
+
 def _source_refused(metadata: dict) -> bool:
     return (metadata.get("status") in {401, 403, 429, 503}
             or metadata.get("state") in {"bot_challenge", "origin_backoff", "request_budget_exhausted"})
@@ -226,12 +240,15 @@ def _find_gone_html_jobs(client: Client, feed: JobFeed, parsed: dict) -> None:
     """Ask the posting pages themselves about unlisted jobs of a paginated listing."""
     listed = {str(job["id"]) for job in parsed["jobs"]}
     with SessionLocal() as session:
-        rows = session.execute(select(Job.external_id, Job.url).where(
+        rows = session.execute(select(Job.external_id, Job.url, Job.missing_complete_scans).where(
             Job.feed_id == feed.id, Job.is_active.is_(True),
             Job.raw_metadata[PAGINATED_KEY].as_boolean().is_(True),
-        ).order_by(Job.missing_complete_scans.desc(), Job.last_seen_at, Job.id)).all()
+        )).all()
     own = page_keys(feed.feed_url, feed.board_url)
-    missing = [row for row in rows if row.external_id not in listed and canonical_page_url(row.url) not in own]
+    now = utcnow()
+    missing = sorted((row for row in rows
+                      if row.external_id not in listed and canonical_page_url(row.url) not in own),
+                     key=lambda row: _confirmation_order(row, now))
     gone = parsed["gone_ids"] = []
     for row in missing[:GONE_CHECKS_PER_SCAN]:
         _pace_origin(row.url)
@@ -253,7 +270,7 @@ def _add_posting_details(client: Client, feed: JobFeed, parsed: dict) -> None:
         return
     with SessionLocal() as session:
         stored = {row.external_id: row for row in session.execute(select(
-            Job.external_id, Job.title, Job.url, Job.is_active, Job.missing_complete_scans, Job.last_seen_at,
+            Job.external_id, Job.title, Job.url, Job.is_active, Job.missing_complete_scans,
             func.length(func.coalesce(Job.description, "")).label("described"),
         ).where(Job.feed_id == feed.id))}
 
@@ -270,7 +287,8 @@ def _add_posting_details(client: Client, feed: JobFeed, parsed: dict) -> None:
             return False
         return not drop_new_posting(_normalized_fields(job), _location_rows(job, []))
 
-    day = utcnow().date().isoformat()
+    now = utcnow()
+    day = now.date().isoformat()
     sparse = sorted((job for job in parsed["jobs"] if needs_detail(job)),
                     key=lambda job: hashlib.sha256(f"{day}:{job['id']}".encode()).digest())
     for job in sparse[:DETAILS_PER_SCAN]:
@@ -284,7 +302,7 @@ def _add_posting_details(client: Client, feed: JobFeed, parsed: dict) -> None:
         return
     listed = {job["id"] for job in parsed["jobs"]}
     missing = sorted((row for row in stored.values() if row.is_active and row.external_id not in listed),
-                     key=lambda row: (-row.missing_complete_scans, _aware_utc(row.last_seen_at), row.external_id))
+                     key=lambda row: _confirmation_order(row, now))
     gone = parsed["gone_ids"] = []
     for row in missing[:GONE_CHECKS_PER_SCAN]:
         _, metadata, body = fetch(row.url)
@@ -323,6 +341,30 @@ def _regional_attempts(feed_id, refs):
     return saved
 
 
+def _find_gone_regional_jobs(feed: JobFeed, listed: list[str], out: Path, progress) -> list[str]:
+    """Ask the source about tracked jobs its searches no longer return. A search alone never proves a job is gone."""
+    from hiring_scraper.regional import gone_references
+
+    if not listed:
+        return []
+    now = utcnow()
+    try:
+        with SessionLocal() as session:
+            rows = session.execute(select(Job.external_id, Job.missing_complete_scans).where(
+                Job.feed_id == feed.id, Job.is_active.is_(True),
+                Job.id.in_(select(JobApplication.job_id).where(
+                    JobApplication.status.not_in(("closed", "rejected", "not_interested")))),
+            )).all()
+    except (DBAPIError, DatabasePoolTimeout) as error:
+        log_worker_failure(LOG, "Could not read tracked BA jobs, skipping the gone check", error)
+        return []
+    seen = set(listed)
+    missing = sorted((row for row in rows if row.external_id not in seen),
+                     key=lambda row: _confirmation_order(row, now))
+    return gone_references([row.external_id for row in missing[:GONE_CHECKS_PER_SCAN]], control=listed[0],
+                           out=out, delay=REQUEST_DELAY_SECONDS, progress=progress)
+
+
 def _request_arbeitsagentur(feed: JobFeed, search_scope: dict | None = None,
                            *, run_id: int | None = None) -> tuple[dict, bytes]:
     from hiring_scraper.regional import acquire
@@ -354,7 +396,11 @@ def _request_arbeitsagentur(feed: JobFeed, search_scope: dict | None = None,
         )
         snapshot_bytes = (capture_dir / "snapshot.json").read_bytes()
         snapshot = json.loads(snapshot_bytes)
-    raw_jobs = snapshot.get("jobs", []) if isinstance(snapshot, dict) else []
+        raw_jobs = snapshot.get("jobs", []) if isinstance(snapshot, dict) else []
+        gone_ids = [] if manifest.get("stop_reason") or manifest.get("state") in {"throttled", "bot_challenge"} else (
+            _find_gone_regional_jobs(
+                feed, [str(row["external_id"]) for row in raw_jobs if isinstance(row, dict) and row.get("external_id")],
+                Path(directory) / "gone", lambda: _heartbeat_adapter_feed(feed, run_id)))
     jobs = []
     for row in raw_jobs:
         if not isinstance(row, dict):
@@ -394,7 +440,7 @@ def _request_arbeitsagentur(feed: JobFeed, search_scope: dict | None = None,
     complete_capture = capture_state == "complete_selected_search"
     windowed_capture = complete_capture or (capture_state == "partial" and bool(jobs))
     return ({"state": "ok", "status": 200,
-             "parsed_feed": {"jobs": jobs, "complete": False, "windowed": windowed_capture},
+             "parsed_feed": {"jobs": jobs, "complete": False, "windowed": windowed_capture, "gone_ids": gone_ids},
              "pagination": {"complete": complete_capture, "state": capture_state,
                             "search_scope": scope_type or "country"}}, snapshot_bytes)
 
@@ -670,6 +716,23 @@ def _pause_gone_feed(feed: JobFeed, run: ScanRun, status: int | None, now: datet
                 feed.id, feed.feed_url, GONE_FEED_CONSECUTIVE_SCANS, status)
 
 
+def _close_jobs_on_gone_page(session, feed: JobFeed, now: datetime) -> None:
+    """Close the vacancy whose own page is the gone feed. Jobs a gone listing linked to may still exist."""
+    page = page_keys(feed.feed_url, feed.board_url)
+    job_ids = [row.id for row in session.execute(select(Job.id, Job.url).where(
+        Job.feed_id == feed.id, Job.is_active.is_(True)))
+        if canonical_page_url(row.url) in page]
+    if not job_ids:
+        return
+    reserve_job_source_rows(session, job_ids)
+    for job in session.scalars(select(Job).where(Job.id.in_(job_ids), Job.is_active.is_(True))):
+        job.is_active = False
+        job.closed_at = now
+    session.flush()
+    refresh_application_matches_for_jobs(
+        session, job_ids, before_publish=lambda publish: close_job_applications(publish, job_ids, now))
+
+
 def _schedule_career_revisit(company: Company, now: datetime) -> None:
     due = next_company_due(company, now)
     previous = company.next_discovery_at
@@ -814,6 +877,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             detail = metadata.get("error") or state or f"HTTP {status}"
             if feed.provider != "arbeitsagentur" and _feed_is_gone(session, feed, run, status, now):
                 _pause_gone_feed(feed, run, status, now)
+                _close_jobs_on_gone_page(session, feed, now)
                 return
             _requeue_search_scope(feed, run, _retry_after(metadata.get("retry_after"), now)
                                   or _backoff(1, incomplete=True))
@@ -876,7 +940,6 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
         adopted_ids = {new_id for _, new_id in moved}
         from hiring_scraper.app.job_ingestion import apply_feed_job, prepare_feed_job
         from hiring_scraper.app import scrape_filter
-        from hiring_scraper.app.models import reserve_job_source_rows
 
         seen = set()
         touched_jobs: set[Job] = set()
@@ -977,10 +1040,7 @@ def _persist_result(feed_id: int, run_id: int, metadata: dict, body: bytes,
             for external_id, job in current.items():
                 if external_id in seen or not job.is_active or not counts_missing(job):
                     continue
-                job.missing_complete_scans += 1
-                if job.missing_complete_scans >= MISSING_COMPLETE_SCANS_TO_CLOSE:
-                    job.is_active = False
-                    job.closed_at = now
+                if record_missing_scan(job, now):
                     closed_jobs.add(job)
                     touched_jobs.add(job)
 

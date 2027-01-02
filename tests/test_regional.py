@@ -158,6 +158,30 @@ class RegionalAcquisitionTests(unittest.TestCase):
 if __name__ == '__main__':
     unittest.main()
 
+class GoneReferenceTests(unittest.TestCase):
+    def _gone(self, answers, refs=('a', 'b', 'c')):
+        from hiring_scraper import regional
+        asked = []
+
+        class Client:
+            def request_json(self, url):
+                ref = next(ref for ref in ('control', *refs) if regional._detail_url(ref) == url)
+                asked.append(ref)
+                status = answers.get(ref, 200)
+                return {'state': 'ok' if status == 200 else 'http_error', 'status': status}, None
+
+        return regional.gone_references(refs, control='control', out=None, client=Client()), asked
+
+    def test_only_not_found_answers_count(self):
+        self.assertEqual(self._gone({'a': 404, 'c': 410})[0], ['a', 'c'])
+
+    def test_a_failing_control_reference_proves_nothing(self):
+        self.assertEqual(self._gone({'control': 404, 'a': 404}), ([], ['control']))
+
+    def test_a_refusal_stops_the_check(self):
+        self.assertEqual(self._gone({'a': 404, 'b': 429, 'c': 404}), (['a'], ['control', 'a', 'b']))
+
+
 class RegionalCountryAndCaptureTests(unittest.TestCase):
     def test_observed_austrian_country_code_is_preserved(self):
         result = normalize_job({**ROW, 'stellenlokationen': [{'adresse': {'ort': 'Vienna', 'land': 'OESTERREICH'}}]})

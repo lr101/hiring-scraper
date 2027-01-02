@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper import ats
-from hiring_scraper.app import worker
+from hiring_scraper.app import applications, worker
 from hiring_scraper.app.models import Base, Company, Job, JobFeed, ScanRun, utcnow
 from hiring_scraper.app.job_search import ProfileIndexChanged
 from hiring_scraper.discovery import discover
@@ -273,6 +273,7 @@ class LeverFeedTests(unittest.TestCase):
         self.assertTrue(board['pagination']['error'])
 
 
+@patch.object(applications, 'JOB_CLOSE_MIN_MISSING_HOURS', 0)
 class LeverWorkerTests(unittest.TestCase):
     def setUp(self):
         self.engine = pg.engine(self)

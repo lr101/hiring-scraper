@@ -19,7 +19,7 @@ from sqlalchemy.exc import DBAPIError, TimeoutError as DatabasePoolTimeout
 from sqlalchemy.orm import selectinload, undefer
 
 from hiring_scraper.app.applications import (
-    MISSING_COMPLETE_SCANS_TO_CLOSE, close_job_applications, reopen_job_applications,
+    close_job_applications, record_missing_scan, reopen_job_applications,
 )
 from hiring_scraper.app.board_scope import resolve_german_city_centroid
 from hiring_scraper.app import source_changes
@@ -529,10 +529,7 @@ def _apply_board_jobs(session, feed: JobFeed, plans, omitted, company_address, c
             touched_jobs.add(job)
 
     for job in omitted:
-        job.missing_complete_scans += 1
-        if job.missing_complete_scans >= MISSING_COMPLETE_SCANS_TO_CLOSE:
-            job.is_active = False
-            job.closed_at = now
+        if record_missing_scan(job, now):
             closed_jobs.add(job)
             touched_jobs.add(job)
 

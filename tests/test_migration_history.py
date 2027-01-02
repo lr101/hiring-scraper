@@ -841,6 +841,15 @@ class HistoricalUpgradeTests(unittest.TestCase):
             command.upgrade(self.config, 'head')
             assert_schema_matches_models(at_head=True)
 
+    def test_0065_missing_since_up_down_up(self):
+        with patch.dict(os.environ, {'DATABASE_URL': self.target}):
+            for revision, present in (('0064_auto_apply_daily_cap', False), ('0065_job_missing_since', True)) * 2:
+                engine = create_engine(self.target)
+                move = command.downgrade if revision.startswith('0064') and inspect(engine).has_table('jobs') else command.upgrade
+                move(self.config, revision)
+                self.assertEqual('missing_since' in {c['name'] for c in inspect(engine).get_columns('jobs')}, present)
+                engine.dispose()
+
     def test_0064_daily_cap_up_down_up(self):
         def limit():
             with engine.connect() as connection:

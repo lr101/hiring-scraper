@@ -301,6 +301,7 @@ class Job(Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     missing_complete_scans: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    missing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source_content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, deferred=True)
 

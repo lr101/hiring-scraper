@@ -5,7 +5,7 @@ from unittest.mock import patch
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from hiring_scraper.app import worker
+from hiring_scraper.app import applications, worker
 from hiring_scraper.app.models import Company, Job, JobFeed, ScanRun, utcnow
 from hiring_scraper.ats import fetch_feed
 from hiring_scraper.discovery import discover
@@ -141,6 +141,7 @@ class DiscoveryFoldingTests(unittest.TestCase):
         self.assertEqual(set(boards), {LISTING, LISTING + '?ort=mainz'})
 
 
+@patch.object(applications, 'JOB_CLOSE_MIN_MISSING_HOURS', 0)
 class PaginatedScanTests(unittest.TestCase):
     def setUp(self):
         self.engine = pg.engine(self)

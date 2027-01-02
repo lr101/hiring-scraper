@@ -307,6 +307,35 @@ def detail_order(refs, summaries, saved, now):
     return [ref for _, ref in sorted(pending, key=lambda pair: pair[0])]
 
 
+def _detail_url(ref: str) -> str:
+    return BASE_URL + '/pc/v4/jobdetails/' + quote(base64.b64encode(ref.encode()).decode(), safe='')
+
+
+def gone_references(refs, *, control: str, out, delay=1, client=None, progress=None) -> list[str]:
+    """References the source answers 404 or 410 for, trusted only while a listed ``control`` reference still loads."""
+    refs = list(dict.fromkeys(refs))
+    if not refs:
+        return []
+    if client is None:
+        out = Path(out)
+        out.mkdir(parents=True)
+        budget = len(refs) + 1
+        transport = Client(out/'http', delay=delay, max_requests=budget,
+                           origin_pacer=OriginPacer(), request_budget=RequestBudget(budget))
+        client = RegionalClient(transport, max_requests=budget, retries=0, progress=progress)
+    record, _ = client.request_json(_detail_url(control))
+    if record['state'] != 'ok':
+        return []
+    gone = []
+    for ref in refs:
+        record, _ = client.request_json(_detail_url(ref))
+        if record.get('status') in {404, 410}:
+            gone.append(ref)
+        elif record['state'] != 'ok':
+            break
+    return gone
+
+
 def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3, page_size=100,
             max_details=100, max_requests=300, delay=1, retries=2, client=None,
             progress=None, load_attempts=None) -> dict:
@@ -423,8 +452,7 @@ def acquire(out, *, city=None, radius_km=None, terms=DEFAULT_TERMS, max_pages=3,
             manifest['detail_errors'].append({'reference': ref, 'state': 'request_budget_exhausted'})
             partial = True
             break
-        code = quote(base64.b64encode(ref.encode()).decode(), safe='')
-        url = BASE_URL + '/pc/v4/jobdetails/' + code
+        url = _detail_url(ref)
         record, detail = client.request_json(url)
         summaries[ref]['_detail_attempt_at'] = _now()
         detail_ref = (detail.get('referenznummer') or detail.get('refnr')) if detail else None

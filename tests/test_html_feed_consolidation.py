@@ -8,7 +8,7 @@ from unittest.mock import patch
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import sessionmaker
 
-from hiring_scraper.app import discovery_worker, html_feed_consolidation as cleanup, worker
+from hiring_scraper.app import applications, discovery_worker, html_feed_consolidation as cleanup, worker
 from hiring_scraper.app.models import (
     Company, DiscoveryRun, Job, JobApplication, JobFeed, ScanRun, UserProfile, utcnow,
 )
@@ -209,6 +209,7 @@ class DatabaseCase(unittest.TestCase):
             return job.is_active, job.missing_complete_scans
 
 
+@patch.object(applications, 'JOB_CLOSE_MIN_MISSING_HOURS', 0)
 class ClosureOwnershipTests(DatabaseCase):
     career = HOST + "/jobs"
     detail = HOST + "/stellenangebot/folded/1"

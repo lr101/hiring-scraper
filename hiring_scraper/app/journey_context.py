@@ -14,6 +14,7 @@ from sqlalchemy import and_, case, func, select, tuple_
 from sqlalchemy.orm import Session, aliased
 
 from hiring_scraper.app.application_preparation_queue import ACTIVE as ACTIVE_TASK_STATES
+from hiring_scraper.app.applications import AUTO_APPLY_NEEDS_YOU
 from hiring_scraper.app.models import (
     ApplicationDocument, ApplicationEmail, ApplicationMomentumEvent, ApplicationPreparationTask, AutoApplication,
     Company, Job, JobFeed, JobVacancyGroup,
@@ -332,7 +333,6 @@ def employer_history(session: Session, profile_ids: Iterable[int], jobs: Iterabl
 AUTO_APPLY_STATE_RANK = {state: rank for rank, state in enumerate((
     'sent', 'uncertain', 'sending', 'needs_manual', 'awaiting_approval', 'ready', 'preparing', 'queued',
     'failed', 'dry_run_done'))}
-AUTO_APPLY_NEEDS_YOU = frozenset({'uncertain', 'needs_manual', 'awaiting_approval', 'failed'})
 
 
 def auto_apply_summary(session: Session, pairs: Iterable[tuple[int, int]], *,
@@ -384,6 +384,28 @@ def auto_apply_summary(session: Session, pairs: Iterable[tuple[int, int]], *,
                         'sent_at': _iso(row.sent_at), 'updated_at': _iso(row.updated_at),
                         'needs_you': row.state in AUTO_APPLY_NEEDS_YOU}
     return result
+
+
+def pairs_needing_you(session: Session, pairs: Iterable[tuple[int, int]]) -> set[tuple[int, int]]:
+    """Pairs whose auto-apply record, as shown on the row, waits for the applicant."""
+    wanted = set(pairs)
+    if not wanted:
+        return set()
+    own, member = aliased(JobVacancyGroup), aliased(JobVacancyGroup)
+    waiting = (AutoApplication.profile_id.in_({profile_id for profile_id, _job_id in wanted}),
+               AutoApplication.state.in_(sorted(AUTO_APPLY_NEEDS_YOU)), AutoApplication.job_id.is_not(None))
+    candidates = sorted(wanted.intersection(
+        (row.profile_id, row.job_id) for row in session.execute(
+            select(AutoApplication.profile_id, AutoApplication.job_id).where(*waiting).union(
+                select(AutoApplication.profile_id, member.job_id)
+                .join(own, own.job_id == AutoApplication.job_id)
+                .join(member, member.vacancy_group_id == own.vacancy_group_id)
+                .where(*waiting)))))
+    found: set[tuple[int, int]] = set()
+    for start in range(0, len(candidates), MAX_PAGE_ROWS):
+        summaries = auto_apply_summary(session, candidates[start:start + MAX_PAGE_ROWS])
+        found.update(pair for pair, summary in summaries.items() if summary and summary['needs_you'])
+    return found
 
 
 EMAIL_EFFECT_STAGE = {'interview': 'interview', 'rejection': 'rejected'}

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {
-  applyStageToPage, bucketCount, bucketHelp, jobNegativeStageAction, journeyBuckets, mailBadgeMeta, readBucket,
+  applyStageToPage, bucketCount, bucketHelp, bucketOfStatus, jobNegativeStageAction, journeyBuckets, journeyListUrl, mailBadgeMeta, readBucket,
   relativeDate, stageHelp, stageReasonText, statusesOfListUrl,
 } from '../frontend/src/journeyModel.ts'
 import {
@@ -30,6 +30,15 @@ assert.equal(bucketCount('archive', counts), 7)
 assert.equal(bucketCount('all', counts), 20)
 assert.equal(bucketCount('applied', undefined), null, 'unknown counts must stay unknown, not zero')
 
+assert.equal(readBucket(new URLSearchParams('view=needs-you')), 'needs-you')
+assert.equal(bucketOfStatus('open'), 'to-apply', 'a stage belongs to its own tab, not to the overlapping filter')
+assert.equal(bucketCount('needs-you', counts, 3), 3)
+assert.equal(bucketCount('needs-you', counts), null)
+const listQuery = bucket => new URL(journeyListUrl('', '1', bucket, 'match', 0, '', 50), 'http://localhost').searchParams
+assert.equal(listQuery('needs-you').get('needs_you'), 'true')
+assert.equal(listQuery('needs-you').get('statuses'), 'new,open,in_gots_hand')
+assert.equal(listQuery('review').get('needs_you'), null)
+
 // A saved stage moves the row out of a bucket it no longer belongs to and keeps counts consistent.
 const row = (id, status, profile_id = 1) => ({ id, profile_id, title: `Role ${id}`, application: { profile_id, job_id: id, status } })
 const page = { items: [row(1, 'new'), row(2, 'new'), row(1, 'new', 2)], total: 3, counts: { ...counts } }
@@ -45,6 +54,11 @@ assert.equal(kept.items[1].application.status, 'interview')
 assert.equal(kept.total, 3)
 assert.equal(applyStageToPage(page, ['new'], { profile_id: 1, job_id: 99, status: 'open' }), page,
   'a row that is not on the page leaves the page untouched')
+const waitingPage = { items: [{ ...row(1, 'new'), auto_application: { needs_you: true } }, row(2, 'new')], total: 2,
+  counts: { ...counts }, needs_you_count: 1 }
+const pendingStages = ['new', 'open', 'in_gots_hand']
+assert.equal(applyStageToPage(waitingPage, pendingStages, { profile_id: 1, job_id: 1, status: 'waiting_for_reply' }).needs_you_count, 0)
+assert.equal(applyStageToPage(waitingPage, pendingStages, { profile_id: 1, job_id: 2, status: 'not_interested' }).needs_you_count, 1)
 assert.deepEqual(statusesOfListUrl('/api/v1/applications?profile_ids=1&statuses=open%2Cin_gots_hand'), ['open', 'in_gots_hand'])
 assert.deepEqual(statusesOfListUrl('/api/v1/applications?profile_ids=1&statuses=all'), [])
 
