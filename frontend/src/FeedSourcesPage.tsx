@@ -27,6 +27,8 @@ function providerLabel(provider: string) {
   if (provider === 'external_html') return 'Public HTML page'
   if (provider === 'html_jobs') return 'Company HTML page'
   if (provider === 'rss') return 'RSS / Atom feed'
+  if (provider === 'germantechjobs') return 'GermanTechJobs job board'
+  if (provider === 'arbeitnow') return 'Arbeitnow job board'
   if (provider === 'arbeitsagentur') return 'Agentur für Arbeit scheduled search'
   if (ATS_PROVIDERS.includes(provider)) {
     const label = provider.replaceAll('_', ' ')

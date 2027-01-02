@@ -94,6 +94,19 @@ reports it gone in two scans. Only a full unfiltered read can close jobs by omis
 
 Discovery recognises these sites on employer domains too, and drops the HTML pages their feed covers.
 
+## Job boards for all of Germany
+
+`hiring_scraper/app/default_job_feeds.json` lists boards that every installation reads. Their postings name an
+employer, so the employer's own website and feed are looked up as described above. A board read is a window, so a
+posting that is no longer listed is not treated as closed.
+
+- **GermanTechJobs** (`hiring_scraper/germantechjobs.py`): one RSS file of about 14 MB with the newest 2,000 postings,
+  read up to 30 MB. Job, employer and salary come from the title. The feed states no workplace, so it is taken from a
+  city at the end of the title or from the posting page, for at most 100 postings per scan. Unread postings count as
+  "workplace unknown". The feed renews its dates almost daily, so the first date seen is kept.
+- **Arbeitnow** (`hiring_scraper/arbeitnow.py`): the newest 10 pages of the public API. Sister sites abroad and
+  postings without a recognisable German workplace are left out.
+
 ## HTML posting feeds
 
 Many HTML feeds are a single vacancy's detail page rather than a listing.

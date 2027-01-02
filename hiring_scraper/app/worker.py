@@ -24,7 +24,7 @@ from hiring_scraper.app.database import (
     SessionLocal, is_transient_database_error, log_worker_failure, retry_transient,
 )
 from hiring_scraper.app.crawl_ranking import refresh_company_rank, next_company_due, next_productive_feed_due
-from hiring_scraper.app.models import (Company, ConfiguredLocation, Job, JobFeed, JobLocation,
+from hiring_scraper.app.models import (Company, ConfiguredLocation, Job, JobFeed, JobFilter, JobLocation,
                                       ScanRun, UserProfile, utcnow)
 from hiring_scraper.app.applications import (
     MISSING_COMPLETE_SCANS_TO_CLOSE, close_job_applications, reopen_job_applications,
@@ -38,13 +38,14 @@ from hiring_scraper.app.feed_schedules import (
 )
 from hiring_scraper.geography import haversine_m
 from hiring_scraper.app.employers import EmployerUpsertDeferred, upsert_job_employer
-from hiring_scraper.app.default_job_feeds import ensure_default_job_feeds
+from hiring_scraper.app.default_job_feeds import DEFAULT_FEED_PROVIDERS, ensure_default_job_feeds
 from hiring_scraper.ats import (
     PAGINATED_HTML_PROVIDERS, expected_partial_feed, fetch_feed, html_listing_page_limit, lever_page_limit, onlyfy_page_limit,
     parse_feed, smartrecruiters_page_limit, workday_page_limit,
 )
 from hiring_scraper.app.html_feed_rules import feed_company_address, with_company_address
-from hiring_scraper import onlyfy, workday
+from hiring_scraper.arbeitnow import PAGE_LIMIT as ARBEITNOW_PAGE_LIMIT
+from hiring_scraper import germantechjobs, onlyfy, workday
 from hiring_scraper.browser import BROWSER_CLIENT_REQUEST_BUDGET
 from hiring_scraper.feed_pages import (
     HTML_PAGE_PROVIDERS, HTML_PROVIDER_FAMILY, PAGINATED_KEY, canonical_page_url, page_keys, page_owns_job, stamp_source_page,
@@ -59,6 +60,7 @@ POLL_SECONDS = max(3, int(os.getenv("SCAN_POLL_SECONDS", "3")))
 IDLE_POLL_MAX_SECONDS = max(POLL_SECONDS, int(os.getenv("SCAN_IDLE_POLL_MAX_SECONDS", "30")))
 NEW_HTML_FEED_PRIORITY_SECONDS = 300
 DETAILS_PER_SCAN = 15
+LOCATIONS_PER_SCAN = 100
 DETAIL_READERS = {"workday": workday, "onlyfy": onlyfy}
 GONE_CHECKS_PER_SCAN = 10
 OVERDUE_FEED_PRIORITY_SECONDS = 900
@@ -99,7 +101,7 @@ def _claim_due_feed() -> tuple[int, int, int, dict | None] | None:
     overdue_feed = JobFeed.next_scan_at <= now - timedelta(seconds=OVERDUE_FEED_PRIORITY_SECONDS)
     overdue_inventory = and_(overdue_feed, or_(
         JobFeed.provider == "arbeitsagentur",
-        and_(Company.source == "default_job_feed", JobFeed.provider == "rss"),
+        and_(Company.source == "default_job_feed", JobFeed.provider.in_(DEFAULT_FEED_PROVIDERS)),
     ))
     with SessionLocal.begin() as session:
         statement = (select(JobFeed).join(Company)
@@ -190,6 +192,8 @@ def _request(feed: JobFeed, search_scope: dict | None = None,
                     workday_page_limit() + 1 + DETAILS_PER_SCAN + GONE_CHECKS_PER_SCAN
                     if feed.provider == "workday" else
                     2 * (onlyfy_page_limit() + DETAILS_PER_SCAN) if feed.provider == "onlyfy" else
+                    2 + ARBEITNOW_PAGE_LIMIT if feed.provider == "arbeitnow" else
+                    8 + 2 * LOCATIONS_PER_SCAN if feed.provider == "germantechjobs" else
                     8 + 2 * (html_listing_page_limit() + GONE_CHECKS_PER_SCAN) if paginated_html else 8)
     client = Client(CAPTURE_DIR, persist_captures=False, timeout=20, delay=REQUEST_DELAY_SECONDS, origin_pacer=ORIGIN_PACER,
                     max_requests=max_requests, user_agent=USER_AGENT)
@@ -204,6 +208,13 @@ def _request(feed: JobFeed, search_scope: dict | None = None,
                                 conditional_headers=headers, pace=_pace_origin)
     if feed.provider in DETAIL_READERS and metadata.get("parsed_feed"):
         _add_posting_details(client, feed, metadata["parsed_feed"])
+    if feed.provider == "germantechjobs" and metadata.get("state") == "ok":
+        try:
+            parsed = parse_feed(feed.provider, body, feed.feed_url)
+        except (ValueError, TypeError) as error:
+            return {**metadata, "schema_error": str(error)}, body
+        _add_posting_locations(client, feed, parsed["jobs"])
+        metadata = {**metadata, "parsed_feed": parsed}
     if paginated_html and (parsed := metadata.get("parsed_feed")) and (parsed["complete"] or parsed.get("windowed")):
         _find_gone_html_jobs(client, feed, parsed)
     if (feed.provider == "rss" and feed.company.source == "default_job_feed" and
@@ -292,6 +303,41 @@ def _add_posting_details(client: Client, feed: JobFeed, parsed: dict) -> None:
             return
         if workday.is_posting_gone(metadata, body):
             gone.append(row.external_id)
+
+
+def _add_posting_locations(client: Client, feed: JobFeed, jobs: list[dict]) -> None:
+    """Keep the first date and known workplace of unchanged postings, then read a few missing workplaces."""
+    with SessionLocal() as session:
+        stored = {row.external_id: row for row in session.execute(select(
+            Job.external_id, Job.title, Job.url, Job.date_posted, Job.location_text,
+            Job.raw_metadata["location_source"].as_string().label("location_source"),
+            JobFilter.job_id.is_not(None).label("filtered"),
+        ).outerjoin(JobFilter, JobFilter.job_id == Job.id).where(Job.feed_id == feed.id))}
+    missing = []
+    for job in jobs:
+        old = stored.get(job["id"])
+        if old is not None and (old.title, old.url) == (job["title"], job["url"]):
+            if old.date_posted:
+                job["date_posted"] = old.date_posted
+            if old.location_source == germantechjobs.PAGE_LOCATION and old.location_text:
+                germantechjobs.set_location(job, old.location_text, germantechjobs.PAGE_LOCATION)
+        if not job.get("location"):
+            missing.append(job)
+    day = utcnow().date().isoformat()
+
+    def read_order(job: dict) -> tuple:
+        old = stored.get(job["id"])
+        return (bool(old and old.filtered), old is not None,
+                hashlib.sha256(f"{day}:{job['id']}".encode()).digest())
+
+    missing.sort(key=read_order)
+    for job in missing[:LOCATIONS_PER_SCAN]:
+        _pace_origin(job["url"])
+        metadata, body = client.get(job["url"])
+        if _source_refused(metadata):
+            return
+        if metadata.get("state") == "ok" and (city := germantechjobs.parse_city(body)):
+            germantechjobs.set_location(job, city, germantechjobs.PAGE_LOCATION)
 
 
 def _heartbeat_adapter_feed(feed: JobFeed, run_id: int | None) -> None:
