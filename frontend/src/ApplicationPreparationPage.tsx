@@ -28,6 +28,8 @@ const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 const LABELS = { cv: 'CV', letter: 'Cover letter', review: 'Review' }
 type WorkspaceTab = 'cv' | 'letter' | 'apply' | 'email' | 'setup'
 const TAB_ORDER: readonly WorkspaceTab[] = ['cv', 'letter', 'apply', 'email', 'setup']
+const AUTOMATIC_DIRECTION = 'auto:title'
+type DirectionState = { options: { id: string; name: string }[]; choice: string | null; suggested: string | null }
 type Job = { id: number; title: string; company_name: string; url?: string; description?: string | null; expired?: boolean; is_active?: boolean }
 
 function message(reason: unknown) {
@@ -239,6 +241,27 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
       .catch(reason => { if (!controller.signal.aborted) setMotivationError(message(reason)) })
     return () => controller.abort()
   }, [motivationUrl])
+
+  const directionUrl = `${documentsUrl}/direction${query}`
+  const [direction, setDirection] = useState<DirectionState>()
+  const [directionError, setDirectionError] = useState('')
+  const [directionSaving, setDirectionSaving] = useState(false)
+  useEffect(() => {
+    const controller = new AbortController()
+    applicationRequest<DirectionState>(directionUrl, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]) })
+      .then(setDirection)
+      .catch(reason => { if (!controller.signal.aborted) setDirectionError(message(reason)) })
+    return () => controller.abort()
+  }, [directionUrl])
+  async function chooseDirection(choice: string | null) {
+    setDirectionSaving(true)
+    setDirectionError('')
+    try {
+      setDirection(await applicationRequest<DirectionState>(directionUrl, jsonRequest('PUT', { choice }, AbortSignal.timeout(15000))))
+      setRefresh(current => current + 1)
+    } catch (reason) { setDirectionError(message(reason)) }
+    finally { setDirectionSaving(false) }
+  }
 
   const [suggestions, setSuggestions] = useState<{ text: string }[]>()
   const [suggesting, setSuggesting] = useState(false)
@@ -465,7 +488,7 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
     finally { setBaseSaving(false) }
   }
 
-  const canPrepare = !closed && !active && !busy && connected && taskLoaded
+  const canPrepare = !closed && !active && !busy && !directionSaving && connected && taskLoaded
     && base?.source === 'stored' && !baseDirty && !baseSaving
   async function prepare() {
     if (!canPrepare || !await saveMotivation()) return
@@ -646,7 +669,18 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
             </button>
           </div>
         </div>
+
+        {direction && direction.options.length > 0 && <div className="setup-option">
+          <label className="setup-option-label" htmlFor="setup-direction">Letter direction</label>
+          <select id="setup-direction" value={direction.choice ?? AUTOMATIC_DIRECTION} disabled={modeDisabled || directionSaving}
+            onChange={event => void chooseDirection(event.target.value === AUTOMATIC_DIRECTION ? null : event.target.value)}>
+            <option value={AUTOMATIC_DIRECTION}>By job title ({direction.options.find(option => option.id === direction.suggested)?.name ?? 'Standard'})</option>
+            <option value="">Standard</option>
+            {direction.options.map(option => <option key={option.id} value={option.id}>{option.name}</option>)}
+          </select>
+        </div>}
       </div>
+      {directionError && <p className="preparation-error" role="alert">{directionError}</p>}
     </section>
 
     {!hasDocuments ? (

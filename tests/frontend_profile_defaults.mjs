@@ -74,3 +74,10 @@ assert.equal(helpers.profileBoardDefaults(
 assert.deepEqual(helpers.selectedBoostedLanguages(['German', ' spanish '], ['Spanish', 'French']), ['spanish'])
 assert.deepEqual(helpers.selectedBoostedLanguages(['German'], undefined), [])
 console.log('Boosted languages follow the saved language list')
+
+const blank = helpers.newJobDirection()
+assert.match(blank.id, /^[a-z0-9-]{1,40}$/)
+assert.deepEqual(helpers.savedJobDirections([blank]), [])
+assert.equal(helpers.savedJobDirections([{ ...blank, titles: ['ISMS'] }])[0].name, 'ISMS')
+assert.equal(helpers.savedJobDirections([{ ...blank, name: ' Cyber security ' }])[0].name, 'Cyber security')
+console.log('Blank job directions are dropped and unnamed ones get a name')

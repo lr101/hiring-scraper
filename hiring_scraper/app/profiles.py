@@ -80,7 +80,7 @@ class MatchingDefaults(BaseModel):
 
 NEW_PREFERENCES = {'duty_evidence', 'language_levels', 'boosted_languages', 'skill_evidence', 'summary', 'custom_instructions', 'search_area',
                    'secondary_roles', 'education', 'certifications', 'matching_defaults', 'application_details',
-                   'application_personalization', 'localized_content'}
+                   'application_personalization', 'localized_content', 'job_directions'}
 
 
 class StyleExemplar(BaseModel):
@@ -88,6 +88,16 @@ class StyleExemplar(BaseModel):
     language: Literal['en', 'de']
     kind: Literal['cover_letter', 'cv_summary']
     text: str = Field(max_length=16000)
+
+
+class JobDirection(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    id: str = Field(pattern=r'^[a-z0-9-]{1,40}$')
+    name: str = Field(min_length=1, max_length=80)
+    titles: list[Term] = Field(default_factory=list, max_length=20)
+    excluded_titles: list[Term] = Field(default_factory=list, max_length=20)
+    motivation: str = Field(default='', max_length=1500)
+    letter_instructions: str = Field(default='', max_length=3000)
 
 
 class ApplicationPersonalization(BaseModel):
@@ -265,6 +275,13 @@ class ProfileRequest(BaseModel):
     education: list[Education] = Field(default_factory=list, max_length=20)
     certifications: list[Term] = Field(default_factory=list, max_length=50)
     matching_defaults: MatchingDefaults = Field(default_factory=MatchingDefaults)
+    job_directions: list[JobDirection] = Field(default_factory=list, max_length=5)
+
+    @model_validator(mode='after')
+    def unique_directions(self):
+        if len({direction.id for direction in self.job_directions}) != len(self.job_directions):
+            raise ValueError('Use unique job direction IDs')
+        return self
 
 
 class CVPreview(BaseModel):
@@ -353,6 +370,8 @@ def _save(profile, request, session):
         data.get('application_details', {}).pop('house_number', None)
     if not data.get('boosted_languages'):
         data.pop('boosted_languages', None)
+    if not data.get('job_directions'):
+        data.pop('job_directions', None)
     profile.preferences = data
     profile.updated_at = utcnow()
     current_matching = profile.matching_preferences

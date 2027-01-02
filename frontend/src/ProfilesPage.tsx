@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { profileForLanguage } from './profile-language.js'
 import SiteHeader from './SiteHeader'
 import BaseCvStudio from './BaseCvStudio'
+import JobDirections from './JobDirections'
 import './profile-onboarding.css'
 import { readCVPhoto } from './cvPhoto'
 import { ProfileCardsSkeleton, ProfileEditorSkeleton } from './Skeleton'
@@ -9,8 +10,8 @@ import { navigateTo } from './router'
 
 const API = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '')
 import type { AttachmentCategory, DutyEvidence, SearchArea, Profile, ProfileAttachment, ProfileSetupStep, StyleExemplar } from './profile'
-import { formatProfileSkills, parseProfileSkills, profileBoardLink, profileDraftFingerprint, profileSetupSections, selectedBoostedLanguages, selectedLanguageLevels, skillEvidenceKey, updateProfileLanguage } from './profile'
-const empty = (): Profile => ({ duty_evidence: [], localized_content: {}, application_personalization: {}, application_details: { preferences: {} }, cv: null, photo: null, attachments: [], name: '', summary: '', custom_instructions: '', skills: [], desired_roles: [], secondary_roles: [], work_styles: [], employment_types: [],
+import { formatProfileSkills, parseProfileSkills, profileBoardLink, profileDraftFingerprint, profileSetupSections, savedJobDirections, selectedBoostedLanguages, selectedLanguageLevels, skillEvidenceKey, updateProfileLanguage } from './profile'
+const empty = (): Profile => ({ duty_evidence: [], job_directions: [], localized_content: {}, application_personalization: {}, application_details: { preferences: {} }, cv: null, photo: null, attachments: [], name: '', summary: '', custom_instructions: '', skills: [], desired_roles: [], secondary_roles: [], work_styles: [], employment_types: [],
   seniority_levels: [], experience_years: null, languages: [], language_levels: {}, excluded_terms: [], skill_evidence: {}, search_area: null,
   education: [], certifications: [], matching_defaults: { min_match_score: 0, include_unknown: true, low_afd_vote_share_weight: 0 } })
 const terms = (value: string) => value.split(',').map(term => term.trim()).filter(Boolean)
@@ -230,6 +231,7 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
     try {
       const edited = { ...form, skills: parseProfileSkills(skillsText), desired_roles: terms(rolesText), excluded_terms: terms(excludedText), secondary_roles: terms(secondaryText), languages: terms(languageText), language_levels: selectedLanguageLevels(terms(languageText), form.language_levels), boosted_languages: selectedBoostedLanguages(terms(languageText), form.boosted_languages), certifications: terms(certificationsText) }
       const payload = updateProfileLanguage(storedForm, edited, contentLanguage)
+      payload.job_directions = savedJobDirections(payload.job_directions)
       if (payload.duty_evidence) payload.duty_evidence = payload.duty_evidence.filter(row => row.quote.trim())
       const id = payload.id
       delete payload.id
@@ -515,6 +517,7 @@ function ProfileEditorPage({ profileId, initialProfile, singleProfile = false }:
             <label>Country code<input maxLength={2} value={form.search_area.country_code ?? ''} placeholder="DE" onChange={event => setForm({ ...form, search_area: { ...form.search_area!, country_code: event.target.value.toUpperCase() || null } })} /></label>
           </div><div className="profile-section-toolbar"><details><summary>Map coordinates</summary><div className="profile-area-grid">{(['latitude','longitude'] as const).map(key => <label key={key}>{key}<input type="number" step="any" min={key === 'latitude' ? -90 : -180} max={key === 'latitude' ? 90 : 180} value={form.search_area![key] ?? ''} onChange={event => setForm({ ...form, search_area: { ...form.search_area!, [key]: event.target.value === '' ? null : Number(event.target.value) } })} /></label>)}</div></details><button type="button" className="text-button" onClick={() => setForm({ ...form, search_area: null })}>Use board area instead</button></div></> : <p className="muted">No profile search area set — search for a German city or postcode above, or leave blank to use your active area on Discover.</p>}
         </fieldset>
+        <JobDirections directions={form.job_directions ?? []} onChange={job_directions => setForm(previous => ({ ...previous, job_directions }))} />
 <details className="profile-advanced"><summary>More search preferences</summary>
         <label>{text('Adjacent roles', 'Weitere Positionen')} <small>{text('Other roles you would consider; separate with commas', 'Weitere mögliche Positionen; mit Kommas trennen')}</small><input value={secondaryText} onChange={event => setSecondaryText(event.target.value)} /></label>
         {choices('employment_types','Employment types',[['full_time','Full time'],['part_time','Part time'],['contract','Contract'],['internship','Internship'],['working_student','Student job'],['apprenticeship','Apprenticeship'],['dual_study','Dual study']])}

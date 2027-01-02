@@ -278,6 +278,10 @@ def build_evidence(base_cv: CvDocument, profile: Mapping[str, Any] | None = None
     if job_motivation:
         evidence['profile:job_motivation'] = job_motivation
 
+    direction = prof.get('job_direction')
+    if isinstance(direction, Mapping) and str(direction.get('motivation') or '').strip():
+        evidence['profile:direction_motivation'] = str(direction['motivation']).strip()
+
     app_details = prof.get('application_details')
     if isinstance(app_details, Mapping):
         form_of_address = str(app_details.get('salutation') or '').strip()
