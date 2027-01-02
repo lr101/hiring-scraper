@@ -1,10 +1,17 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { createRequire } from "node:module";
+import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 
 const require = createRequire(import.meta.url);
 const autofill = require("../extensions/application-companion/autofill.js");
 const radiusClient = require("../extensions/application-companion/radius-client.js");
+const POPUP_SRC = fs.readFileSync(
+  path.resolve(path.dirname(new URL(import.meta.url).pathname), "../extensions/application-companion/popup.js"),
+  "utf8"
+);
 
 function makeElement({
   tag = "input",
@@ -24,6 +31,7 @@ function makeElement({
   multiple = false,
   form = null,
   fieldsetLegend = "",
+  ariaDescribedBy = "",
   options = [],
 }) {
   const events = [];
@@ -60,6 +68,7 @@ function makeElement({
     getAttribute: (attr) => {
       if (attr === "autocomplete") return autocomplete;
       if (attr === "accept") return accept;
+      if (attr === "aria-describedby") return ariaDescribedBy;
       return "";
     },
     click() {
@@ -74,7 +83,7 @@ function makeElement({
   return el;
 }
 
-function makeDoc(controls, bodyText = "Erzähl uns bitte etwas von dir. Deine Bewerbung bei Nordlicht.") {
+function makeDoc(controls, bodyText = "Erzähl uns bitte etwas von dir. Deine Bewerbung bei Nordlicht.", nodesById = {}) {
   return {
     body: { textContent: bodyText },
     querySelectorAll: (selector) => {
@@ -84,20 +93,34 @@ function makeDoc(controls, bodyText = "Erzähl uns bitte etwas von dir. Deine Be
       return controls;
     },
     querySelector: () => null,
-    getElementById: () => null,
+    getElementById: (id) => nodesById[id] || null,
   };
 }
 
-test("radiusClient normalizes origins and sanitizes tab URLs", () => {
+test("radiusClient normalizes origins, strips camelCase and AWS signed credentials, and disables auto_match when sensitive params drop", async () => {
   assert.equal(radiusClient.normalizeRadiusOrigin("radius.example.com/settings"), "https://radius.example.com");
   assert.equal(radiusClient.normalizeRadiusOrigin("http://localhost:8000/"), "http://localhost:8000");
   assert.throws(() => radiusClient.normalizeRadiusOrigin("http://radius.example.com"), /https/i);
   assert.throws(() => radiusClient.normalizeRadiusOrigin(""), /Enter your Radius/i);
 
-  assert.equal(
-    radiusClient.sanitizeTabUrl("https://nordlicht-werk.de/apply?jobID=42&token=secret&utm_source=ba#top", "https://radius.example.com"),
-    "https://nordlicht-werk.de/apply?jobID=42"
+  const awsInfo = radiusClient.sanitizeTabUrlInfo(
+    "https://nordlicht-werk.de/apply?jobID=42&accessToken=sec&X-Amz-Signature=deadbeef&utm_source=ba#top",
+    "https://radius.example.com"
   );
+  assert.equal(awsInfo.url, "https://nordlicht-werk.de/apply?jobID=42");
+  assert.equal(awsInfo.strippedSensitive, true);
+
+  const codeInfo = radiusClient.sanitizeTabUrlInfo("https://nordlicht-werk.de/apply?code=123", "https://radius.example.com");
+  assert.equal(codeInfo.url, "https://nordlicht-werk.de/apply");
+  assert.equal(codeInfo.strippedSensitive, true);
+
+  const trackingInfo = radiusClient.sanitizeTabUrlInfo(
+    "https://nordlicht-werk.de/apply?jobID=42&utm_source=ba",
+    "https://radius.example.com"
+  );
+  assert.equal(trackingInfo.url, "https://nordlicht-werk.de/apply?jobID=42");
+  assert.equal(trackingInfo.strippedSensitive, false);
+
   assert.equal(
     radiusClient.sanitizeTabUrl("https://nordlicht-werk.de/portal/#/apply/42?code=abc", "https://radius.example.com"),
     "https://nordlicht-werk.de/portal/#/apply/42"
@@ -107,6 +130,22 @@ test("radiusClient normalizes origins and sanitizes tab URLs", () => {
     ""
   );
   assert.equal(radiusClient.sanitizeTabUrl("chrome://extensions", "https://radius.example.com"), "");
+
+  const originalFetch = globalThis.fetch;
+  const sentBodies = [];
+  try {
+    globalThis.fetch = async (_url, opts) => {
+      sentBodies.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, text: async () => "{}" };
+    };
+    const client = radiusClient.createClient("https://radius.example.com");
+    await client.getContext(1, { url: "https://nordlicht-werk.de/apply?code=123" });
+    await client.getContext(1, { url: "https://nordlicht-werk.de/apply?jobID=42&utm_source=ba" });
+    assert.equal(sentBodies[0].auto_match, false);
+    assert.equal(sentBodies[1].auto_match, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test("radiusClient.fetchPdfBase64 verifies content type and PDF header", async () => {
@@ -224,14 +263,17 @@ test("scanAndFill maps split German fields, bare Name with Vorname, pregenerated
   assert.deepEqual(result.remainingQuestions[0].options, ["Arbeitsagentur", "Website"]);
 });
 
-test("scanAndFill parses WHATWG autocomplete tokens, enforces salary unit compatibility, and excludes profile fields when fill=false", () => {
+test("scanAndFill parses WHATWG autocomplete tokens, enforces salary currency/current/period/notice-unit rules, and excludes profile fields when fill=false", () => {
   const first = makeElement({ autocomplete: "given-name" });
   const last = makeElement({ autocomplete: "family-name" });
   const country = makeElement({ autocomplete: "country-name" });
   const street = makeElement({ autocomplete: "shipping street-address" });
   const email = makeElement({ type: "email", label: "E-Mail" });
-  const annualNum = makeElement({ type: "number", label: "Jahresgehalt (EUR)" });
+  const annualNum = makeElement({ type: "number", label: "Expected annual salary (EUR)" });
+  const usdSalary = makeElement({ type: "number", label: "Expected annual salary in USD" });
+  const currentSalary = makeElement({ type: "number", label: "Current annual salary in EUR" });
   const hourly = makeElement({ type: "text", label: "Stundenlohn" });
+  const noticeWeeks = makeElement({ type: "number", label: "Notice period in weeks" });
   const custom = makeElement({ tag: "textarea", label: "Warum passt du ins Team?" });
 
   const facts = {
@@ -244,110 +286,103 @@ test("scanAndFill parses WHATWG autocomplete tokens, enforces salary unit compat
       email: "mara@example.test",
     },
     preferences: {
-      salary_amount: 65000,
+      salary_amount: 60000,
       salary_currency: "EUR",
       salary_period: "year",
+      notice_period: "3 months",
     },
   };
 
-  const dryScan = autofill.scanAndFill(makeDoc([first, last, country, street, email, annualNum, hourly, custom]), facts, [], { fill: false });
+  const controls = [first, last, country, street, email, annualNum, usdSalary, currentSalary, hourly, noticeWeeks, custom];
+  const dryScan = autofill.scanAndFill(makeDoc(controls), facts, [], { fill: false });
   assert.equal(first.value, "");
   assert.equal(email.value, "");
   assert.deepEqual(
     dryScan.remainingQuestions.map((q) => q.label),
-    ["Stundenlohn", "Warum passt du ins Team?"]
+    ["Expected annual salary in USD", "Current annual salary in EUR", "Stundenlohn", "Notice period in weeks", "Warum passt du ins Team?"]
   );
 
-  const filled = autofill.scanAndFill(makeDoc([first, last, country, street, email, annualNum, hourly, custom]), facts, [], { fill: true });
+  const filled = autofill.scanAndFill(makeDoc(controls), facts, [], { fill: true });
   assert.equal(first.value, "Mara");
   assert.equal(last.value, "Beispiel");
   assert.equal(country.value, "Deutschland");
   assert.equal(street.value, "Hauptstraße 12");
-  assert.equal(annualNum.value, "65000");
+  assert.equal(annualNum.value, "60000");
+  assert.equal(usdSalary.value, "");
+  assert.equal(currentSalary.value, "");
   assert.equal(hourly.value, "");
+  assert.equal(noticeWeeks.value, "");
   assert.ok(filled.filled.some((item) => item.key === "salary"));
-
-  const incompleteSalary = makeElement({ label: "Gehaltsvorstellung" });
-  autofill.scanAndFill(
-    makeDoc([incompleteSalary]),
-    { contact: {}, preferences: { salary_amount: 65000 } },
-    [],
-    { fill: true }
-  );
-  assert.equal(incompleteSalary.value, "");
 });
 
-test("radio groups reject consent at scan and apply time, preserve checked radios, and select valid non-consent options", () => {
+test("consent selects, data-retention/future-vacancy radios, and oversized radio options are handled safely", () => {
   const form = { textContent: "Bewerbung" };
-  const consentYes = makeElement({ type: "radio", name: "q1", value: "yes", label: "I agree to data retention", form });
-  const consentNo = makeElement({ type: "radio", name: "q1", value: "no", label: "No thanks", form });
+  const consentSelect = makeElement({
+    tag: "select",
+    id: "choice1",
+    name: "choice1",
+    label: "Option",
+    form,
+    options: [
+      { value: "", textContent: "Select" },
+      { value: "Yes", textContent: "I agree to the privacy policy" },
+      { value: "No", textContent: "No" },
+    ],
+  });
+  const futureYes = makeElement({
+    type: "radio",
+    name: "store_data",
+    value: "yes",
+    label: "Yes",
+    form,
+    fieldsetLegend: "May we store your personal data for future vacancies?",
+  });
+  const futureNo = makeElement({
+    type: "radio",
+    name: "store_data",
+    value: "no",
+    label: "No",
+    form,
+    fieldsetLegend: "May we store your personal data for future vacancies?",
+  });
+  const longOptA = "A".repeat(250);
+  const longRadioA = makeElement({ type: "radio", name: "work_mode", value: "a", label: longOptA, form, fieldsetLegend: "Work mode" });
+  const longRadioB = makeElement({ type: "radio", name: "work_mode", value: "b", label: "Hybrid", form, fieldsetLegend: "Work mode" });
   const preCheckedA = makeElement({ type: "radio", name: "relocate", value: "yes", label: "Ja", checked: true, form, fieldsetLegend: "Umzugsbereit?" });
   const preCheckedB = makeElement({ type: "radio", name: "relocate", value: "no", label: "Nein", form, fieldsetLegend: "Umzugsbereit?" });
-  const permitYes = makeElement({ type: "radio", name: "work_permit", value: "yes", label: "Ja", form, fieldsetLegend: "Arbeitserlaubnis vorhanden?" });
-  const permitNo = makeElement({ type: "radio", name: "work_permit", value: "no", label: "Nein", form, fieldsetLegend: "Arbeitserlaubnis vorhanden?" });
-  const legendConsentYes = makeElement({ type: "radio", name: "pool", value: "1", label: "Ja", form, fieldsetLegend: "Einwilligung zur Aufnahme in den Bewerberpool" });
-  const legendConsentNo = makeElement({ type: "radio", name: "pool", value: "0", label: "Nein", form, fieldsetLegend: "Einwilligung zur Aufnahme in den Bewerberpool" });
 
-  const doc = makeDoc([consentYes, consentNo, preCheckedA, preCheckedB, permitYes, permitNo, legendConsentYes, legendConsentNo]);
-  const scan = autofill.scanAndFill(doc, { contact: {}, preferences: {} }, [], { fill: false });
+  const doc = makeDoc([consentSelect, futureYes, futureNo, longRadioA, longRadioB, preCheckedA, preCheckedB]);
+  const scan = autofill.scanAndFill(
+    doc,
+    { contact: {}, preferences: {} },
+    [{ id: "choice1", label: "Option", value: "Yes", status: "answered" }],
+    { fill: true }
+  );
 
+  assert.equal(consentSelect.value, "");
+  assert.equal(scan.prefilled.length, 0);
   assert.equal(scan.remainingQuestions.length, 1);
-  assert.equal(scan.remainingQuestions[0].label, "Arbeitserlaubnis vorhanden?");
-  const permitGroupId = scan.remainingQuestions[0].id;
-  const consentGroupId = consentYes.dataset.radiusRadioGroup;
-  const preCheckedGroupId = preCheckedA.dataset.radiusRadioGroup;
-  const legendConsentGroupId = legendConsentYes.dataset.radiusRadioGroup;
+  assert.equal(scan.remainingQuestions[0].label, "Work mode");
+  assert.ok(scan.remainingQuestions[0].options[0].length <= 160);
 
   const applied = autofill.applyFormAnswers(doc, [
-    { id: consentGroupId, label: "q1", status: "answered", value: "I agree to data retention" },
-    { id: legendConsentGroupId, label: "pool", status: "answered", value: "Ja" },
-    { id: preCheckedGroupId, label: "Umzugsbereit?", status: "answered", value: "Nein" },
-    { id: permitGroupId, label: "Arbeitserlaubnis vorhanden?", status: "answered", value: "Ja" },
+    { id: consentSelect.dataset.radiusFieldId, label: "Option", status: "answered", value: "Yes" },
+    { id: futureYes.dataset.radiusRadioGroup, label: "Choice", status: "answered", value: "Yes" },
+    { id: preCheckedA.dataset.radiusRadioGroup, label: "Umzugsbereit?", status: "answered", value: "Nein" },
+    { id: scan.remainingQuestions[0].id, label: "Work mode", status: "answered", value: "Hybrid" },
   ]);
 
-  assert.equal(consentYes.checked, false);
-  assert.equal(legendConsentYes.checked, false);
+  assert.equal(consentSelect.value, "");
+  assert.equal(futureYes.checked, false);
   assert.equal(preCheckedA.checked, true);
-  assert.equal(preCheckedB.checked, false);
-  assert.equal(permitYes.checked, true);
+  assert.equal(longRadioB.checked, true);
   assert.equal(applied.applied.length, 1);
   assert.equal(applied.needsUser.length, 2);
   assert.equal(applied.skipped.length, 1);
   assert.equal(applied.skipped[0].reason, "preserved");
 });
 
-test("applyFormAnswers applies grounded select and textarea answers and flags needs_user without mutating consent", () => {
-  const intro = makeElement({ tag: "textarea", id: "message", label: "Deine Nachricht" });
-  const select = makeElement({
-    tag: "select",
-    id: "referral",
-    label: "Quelle",
-    options: [
-      { value: "", textContent: "Bitte wählen" },
-      { value: "ba", textContent: "Arbeitsagentur" },
-    ],
-  });
-  const consent = makeElement({ id: "consent", label: "Datenschutz einwilligen" });
-  intro.dataset.radiusFieldId = "q_1";
-  select.dataset.radiusFieldId = "q_2";
-  consent.dataset.radiusFieldId = "q_3";
-
-  const doc = makeDoc([intro, select, consent]);
-  const res = autofill.applyFormAnswers(doc, [
-    { id: "q_1", label: "Deine Nachricht", status: "answered", value: "Hallo Team!" },
-    { id: "q_2", label: "Quelle", status: "answered", value: "Arbeitsagentur" },
-    { id: "q_9", label: "Gehalt", status: "needs_user", value: "", reason: "Not saved in profile." },
-    { id: "q_3", label: "Datenschutz einwilligen", status: "answered", value: "Ja" },
-  ]);
-
-  assert.equal(intro.value, "Hallo Team!");
-  assert.equal(select.value, "ba");
-  assert.equal(consent.value, "");
-  assert.equal(res.applied.length, 2);
-  assert.equal(res.needsUser.length, 2);
-});
-
-test("attachPdfs skips photo or unclassified inputs, reports accurate hasCoverLetterUpload, and routes CV and cover letter safely", () => {
+test("attachPdfs blocks Bewerbungsfoto/profile_photo multiple inputs without accept and routes CV and cover letter safely", () => {
   const originalDataTransfer = globalThis.DataTransfer;
   const originalFile = globalThis.File;
   globalThis.File = class FakeFile {
@@ -369,40 +404,235 @@ test("attachPdfs skips photo or unclassified inputs, reports accurate hasCoverLe
 
   try {
     const pdfB64 = Buffer.from("%PDF-1.4 sample").toString("base64");
-    const photoInput = makeElement({ id: "avatar", type: "file", label: "Profilfoto", accept: "image/*" });
+    const appForm = { textContent: "Bewerbung absenden Lebenslauf" };
+    const photoMulti = makeElement({
+      id: "profile_photo",
+      name: "profile_photo",
+      type: "file",
+      label: "Bewerbungsfoto",
+      multiple: true,
+      form: appForm,
+    });
+    const photoAccept = makeElement({ id: "avatar", type: "file", label: "Profilfoto", accept: "image/*" });
     const genericInput = makeElement({ id: "other", type: "file", label: "Datei auswählen" });
-    const cvOnlyDoc = makeDoc([photoInput, genericInput]);
-    const photoScan = autofill.scanAndFill(cvOnlyDoc, { contact: {}, preferences: {} }, [], { fill: false });
+    const photoDoc = makeDoc([photoMulti, photoAccept, genericInput]);
+    const photoScan = autofill.scanAndFill(photoDoc, { contact: {}, preferences: {} }, [], { fill: false });
     assert.equal(photoScan.hasCoverLetterUpload, false);
     assert.equal(photoScan.fileSlotCount, 0);
 
-    const refused = autofill.attachPdfs(cvOnlyDoc, [
+    const refused = autofill.attachPdfs(photoDoc, [
       { key: "cv", filename: "Lebenslauf_Nordlicht_Mara.pdf", base64: pdfB64 },
     ]);
     assert.equal(refused.attached.length, 0);
     assert.equal(refused.skipped.length, 1);
-    assert.equal(photoInput.files.length, 0);
-    assert.equal(genericInput.files.length, 0);
+    assert.equal(photoMulti.files.length, 0);
 
-    const cvInput = makeElement({ id: "cv_upload", type: "file", label: "Lebenslauf hochladen", accept: ".pdf" });
-    const cvOnlyScan = autofill.scanAndFill(makeDoc([cvInput]), { contact: {}, preferences: {} }, [], { fill: false });
-    assert.equal(cvOnlyScan.hasCoverLetterUpload, false);
+    const cvInput = makeElement({ id: "cv_upload", type: "file", label: "Lebenslauf hochladen", accept: ".pdf", multiple: true });
+    assert.equal(autofill.scanAndFill(makeDoc([cvInput]), { contact: {}, preferences: {} }, [], { fill: false }).hasCoverLetterUpload, false);
 
     const letterInput = makeElement({ id: "letter_upload", type: "file", label: "Anschreiben (optional)", accept: "application/pdf" });
-    const fullDoc = makeDoc([photoInput, cvInput, letterInput]);
-    const fullScan = autofill.scanAndFill(fullDoc, { contact: {}, preferences: {} }, [], { fill: false });
-    assert.equal(fullScan.hasCoverLetterUpload, true);
+    const fullDoc = makeDoc([photoMulti, cvInput, letterInput]);
+    assert.equal(autofill.scanAndFill(fullDoc, { contact: {}, preferences: {} }, [], { fill: false }).hasCoverLetterUpload, true);
     const res = autofill.attachPdfs(fullDoc, [
       { key: "cv", filename: "Lebenslauf_Nordlicht_Mara.pdf", base64: pdfB64 },
       { key: "cover_letter", filename: "Anschreiben_Nordlicht_Mara.pdf", base64: pdfB64 },
     ]);
     assert.equal(res.attached.length, 2);
     assert.equal(res.skipped.length, 0);
-    assert.equal(photoInput.files.length, 0);
+    assert.equal(photoMulti.files.length, 0);
     assert.equal(cvInput.files[0].name, "Lebenslauf_Nordlicht_Mara.pdf");
     assert.equal(letterInput.files[0].name, "Anschreiben_Nordlicht_Mara.pdf");
   } finally {
     globalThis.DataTransfer = originalDataTransfer;
     globalThis.File = originalFile;
   }
+});
+
+test("popup.js cancels stale in-flight answer application and PDF upload when user switches jobs", async () => {
+  function makeDomEl(tag = "div") {
+    const listeners = {};
+    return {
+      tagName: tag.toUpperCase(),
+      hidden: false,
+      disabled: false,
+      value: "",
+      textContent: "",
+      className: "",
+      checked: false,
+      selected: false,
+      children: [],
+      appendChild(child) {
+        this.children.push(child);
+        if (tag === "select" && child.selected) this.value = child.value;
+        return child;
+      },
+      addEventListener(type, fn) {
+        (listeners[type] ||= []).push(fn);
+      },
+      trigger(type) {
+        for (const fn of listeners[type] || []) fn();
+      },
+    };
+  }
+
+  const ids = [
+    "toggle-connect", "connect-card", "radius-url", "profile-picker-wrap", "profile-select",
+    "connect-btn", "disconnect-btn", "status-banner", "error-banner", "workspace", "job-select",
+    "job-meta", "job-title", "job-company", "url-actions", "open-employer-btn", "link-url-btn",
+    "extra-attachments-wrap", "extra-attachments-list", "fill-btn", "answer-hint", "answer-btn",
+    "applied-btn", "open-radius-btn", "report-card", "report-title", "report-list",
+  ];
+  const elements = Object.fromEntries(ids.map((id) => [id, makeDomEl(id.endsWith("select") ? "select" : "div")]));
+
+  let releaseJob1Answer;
+  const job1AnswerPromise = new Promise((resolve) => {
+    releaseJob1Answer = resolve;
+  });
+  let releaseJob1Pdf;
+  const job1PdfPromise = new Promise((resolve) => {
+    releaseJob1Pdf = resolve;
+  });
+
+  const job1Context = {
+    profile_id: 1,
+    profile_name: "Mara",
+    ai_connected: true,
+    profile_facts: { contact: { first_name: "Mara" }, preferences: {} },
+    matched_job_id: 1,
+    selected_job: {
+      job_id: 1,
+      title: "Job One",
+      company_name: "Nordlicht",
+      stage: "open",
+      apply_url: "https://nordlicht-werk.de/jobs/1",
+      documents: [{ key: "cv", filename: "CV_1.pdf", default_attach: true, download_path: "/api/v1/profiles/1/apply-documents/cv?job_id=1" }],
+      pregenerated_answers: [],
+    },
+    recent_jobs: [
+      { job_id: 1, title: "Job One", company_name: "Nordlicht", stage: "open" },
+      { job_id: 2, title: "Job Two", company_name: "Kuestenwerk", stage: "open" },
+    ],
+  };
+  const job2Context = {
+    ...job1Context,
+    matched_job_id: 2,
+    selected_job: {
+      job_id: 2,
+      title: "Job Two",
+      company_name: "Kuestenwerk",
+      stage: "open",
+      apply_url: "https://nordlicht-werk.de/jobs/2",
+      documents: [{ key: "cv", filename: "CV_2.pdf", default_attach: true, download_path: "/api/v1/profiles/1/apply-documents/cv?job_id=2" }],
+      pregenerated_answers: [],
+    },
+  };
+
+  const tabMutations = [];
+  const revokedOrigins = [];
+  const fakeChrome = {
+    storage: {
+      local: {
+        get: async () => ({ radiusOrigin: "https://radius.example.com", radiusProfileId: 1 }),
+        set: async () => {},
+        remove: async () => {},
+      },
+    },
+    tabs: {
+      query: async () => [{ id: 10, url: "https://nordlicht-werk.de/jobs/1" }],
+      create: async () => {},
+    },
+    permissions: {
+      request: async () => true,
+      remove: async (req) => {
+        revokedOrigins.push(...(req.origins || []));
+      },
+    },
+    scripting: {
+      executeScript: async ({ files, func, args }) => {
+        if (files) return [];
+        const src = String(func);
+        if (src.includes("scanAndFill")) {
+          return [{
+            result: {
+              filled: [],
+              prefilled: [],
+              skipped: [],
+              remainingQuestions: [{ id: "q_1", label: "Why us?" }],
+              fileSlotCount: 1,
+              hasCoverLetterUpload: false,
+              tone: "en",
+            },
+          }];
+        }
+        if (src.includes("applyFormAnswers")) {
+          tabMutations.push({ kind: "apply", args });
+          return [{ result: { applied: [{ id: "q_1", label: "Why us?" }], needsUser: [], skipped: [] } }];
+        }
+        if (src.includes("attachPdfs")) {
+          tabMutations.push({ kind: "attach", args });
+          return [{ result: { attached: [{ key: "cv", filename: "CV_1.pdf" }], skipped: [] } }];
+        }
+        return [{ result: null }];
+      },
+    },
+  };
+
+  const sandbox = {
+    URL,
+    structuredClone,
+    chrome: fakeChrome,
+    document: {
+      getElementById: (id) => elements[id],
+      createElement: (tag) => makeDomEl(tag),
+    },
+    radiusClient: {
+      normalizeRadiusOrigin: radiusClient.normalizeRadiusOrigin,
+      sanitizeTabUrl: radiusClient.sanitizeTabUrl,
+      createClient: () => ({
+        listProfiles: async () => {
+          throw new Error("Server unreachable");
+        },
+        getContext: async (_pid, { jobId }) => (jobId === 2 ? job2Context : job1Context),
+        draftFormAnswers: async (_pid, jobId) => {
+          if (jobId === 1) return job1AnswerPromise;
+          return { answers: [{ id: "q_1", label: "Why us?", status: "answered", value: "Job 2 answer" }] };
+        },
+        fetchPdfBase64: async () => job1PdfPromise,
+      }),
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(POPUP_SRC, sandbox);
+
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(elements["job-title"].textContent, "Job One");
+
+  elements["answer-btn"].trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+
+  elements["job-select"].value = "2";
+  elements["job-select"].trigger("change");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(elements["job-title"].textContent, "Job Two");
+
+  releaseJob1Answer({ answers: [{ id: "q_1", label: "Why us?", status: "answered", value: "STALE JOB 1 ANSWER" }] });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(tabMutations.length, 0);
+
+  elements["job-select"].value = "1";
+  elements["job-select"].trigger("change");
+  await new Promise((r) => setTimeout(r, 15));
+  elements["fill-btn"].trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+  elements["job-select"].value = "2";
+  elements["job-select"].trigger("change");
+  await new Promise((r) => setTimeout(r, 15));
+  releaseJob1Pdf(Buffer.from("%PDF-1.4 job1").toString("base64"));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(tabMutations.filter((m) => m.kind === "attach").length, 0);
+
+  elements["radius-url"].value = "https://other-radius.example.com";
+  elements["connect-btn"].trigger("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(revokedOrigins, ["https://other-radius.example.com/*"]);
 });

@@ -1,6 +1,13 @@
 (() => {
   const { normalizeRadiusOrigin, sanitizeTabUrl, createClient } = globalThis.radiusClient;
 
+  class OperationSupersededError extends Error {
+    constructor() {
+      super("Operation superseded by a newer selection or navigation.");
+      this.superseded = true;
+    }
+  }
+
   const els = {
     toggleConnect: document.getElementById("toggle-connect"),
     connectCard: document.getElementById("connect-card"),
@@ -32,6 +39,7 @@
   };
 
   let requestSeq = 0;
+  let operationEpoch = 0;
   let state = {
     origin: "",
     profileId: null,
@@ -84,6 +92,14 @@
     }
   }
 
+  async function revokeOriginPermission(origin) {
+    if (!origin || !chrome.permissions?.remove) return;
+    try {
+      await chrome.permissions.remove({ origins: [`${origin}/*`] });
+    } catch {
+    }
+  }
+
   async function activeTab() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     return tab || null;
@@ -111,6 +127,19 @@
     if (!tab || tab.id !== expectedTabId || (tab.url || "") !== expectedUrl) {
       throw new Error("The active page changed while working. Open the popup again to verify the target form.");
     }
+  }
+
+  async function assertOperationCurrent(opEpoch, snap) {
+    const currentJobId = state.context?.selected_job?.job_id ?? null;
+    if (
+      opEpoch !== operationEpoch
+      || state.origin !== snap.origin
+      || state.profileId !== snap.profileId
+      || currentJobId !== (snap.jobId ?? null)
+    ) {
+      throw new OperationSupersededError();
+    }
+    await assertTabUnchanged(snap.tabId, snap.tabUrl);
   }
 
   function renderExtraAttachments(selected) {
@@ -214,6 +243,7 @@
 
   async function refreshContext(explicitJobId = null) {
     const seq = ++requestSeq;
+    operationEpoch++;
     setError("");
     if (!state.origin || !state.profileId) {
       els.connectCard.hidden = false;
@@ -270,10 +300,15 @@
   }
 
   async function finalizeProfileConnection(origin, profile) {
+    const previousOrigin = state.origin;
+    operationEpoch++;
     state.origin = origin;
     state.profileId = profile.id;
     els.profilePickerWrap.hidden = true;
     await chrome.storage.local.set({ radiusOrigin: origin, radiusProfileId: profile.id });
+    if (previousOrigin && previousOrigin !== origin) {
+      await revokeOriginPermission(previousOrigin);
+    }
     setStatus(`Connected to ${new URL(origin).host} as ${profile.name}.`);
     await refreshContext();
   }
@@ -288,6 +323,7 @@
       setError(reason.message);
       return;
     }
+    const previousOrigin = state.origin;
     let granted = false;
     try {
       granted = await chrome.permissions.request({ origins: [`${origin}/*`] });
@@ -318,6 +354,9 @@
         }
       }
     } catch (reason) {
+      if (origin !== previousOrigin) {
+        await revokeOriginPermission(origin);
+      }
       setError(reason instanceof Error ? reason.message : "Could not connect to Radius.");
     } finally {
       els.connectBtn.disabled = false;
@@ -327,13 +366,9 @@
   async function disconnect() {
     const previousOrigin = state.origin;
     requestSeq++;
+    operationEpoch++;
     await chrome.storage.local.remove(["radiusOrigin", "radiusProfileId"]);
-    if (previousOrigin && chrome.permissions?.remove) {
-      try {
-        await chrome.permissions.remove({ origins: [`${previousOrigin}/*`] });
-      } catch {
-      }
-    }
+    await revokeOriginPermission(previousOrigin);
     state = {
       origin: "",
       profileId: null,
@@ -356,8 +391,11 @@
 
   async function fillAndAttach() {
     if (!state.tabId || !state.context || state.loadingContext) return;
+    const opEpoch = operationEpoch;
     const snap = {
       origin: state.origin,
+      profileId: state.profileId,
+      jobId: state.context.selected_job?.job_id ?? null,
       tabId: state.tabId,
       tabUrl: state.tabUrl,
       profileFacts: structuredClone(state.context.profile_facts || {}),
@@ -371,12 +409,13 @@
     els.fillBtn.disabled = true;
     els.answerBtn.disabled = true;
     try {
-      await assertTabUnchanged(snap.tabId, snap.tabUrl);
+      await assertOperationCurrent(opEpoch, snap);
       const scan = await runInTab(
         snap.tabId,
         (facts, pre) => globalThis.radiusAutofill.scanAndFill(document, facts, pre, { fill: true }),
         [snap.profileFacts, snap.pregenerated],
       );
+      await assertOperationCurrent(opEpoch, snap);
       state.lastScan = scan;
       const reportItems = [];
       if (scan?.filled?.length) {
@@ -390,22 +429,40 @@
         setStatus("Attaching tailored PDFs…");
         const client = createClient(snap.origin);
         const downloaded = [];
+        const failedDownloads = [];
         for (const doc of snap.docs) {
-          const base64 = await client.fetchPdfBase64(doc.download_path);
-          downloaded.push({ key: doc.key, filename: doc.filename, base64 });
+          await assertOperationCurrent(opEpoch, snap);
+          try {
+            const base64 = await client.fetchPdfBase64(doc.download_path);
+            downloaded.push({ key: doc.key, filename: doc.filename, base64 });
+          } catch (downloadErr) {
+            failedDownloads.push({
+              filename: doc.filename,
+              reason: downloadErr instanceof Error ? downloadErr.message : "download failed",
+            });
+          }
         }
-        await assertTabUnchanged(snap.tabId, snap.tabUrl);
-        const uploadRes = await runInTab(
-          snap.tabId,
-          (items) => globalThis.radiusAutofill.attachPdfs(document, items),
-          [downloaded],
-        );
-        if (uploadRes?.attached?.length) {
-          reportItems.push({ text: `Attached: ${uploadRes.attached.map((f) => f.filename).join(", ")}.` });
+        await assertOperationCurrent(opEpoch, snap);
+        if (downloaded.length) {
+          const uploadRes = await runInTab(
+            snap.tabId,
+            (items) => globalThis.radiusAutofill.attachPdfs(document, items),
+            [downloaded],
+          );
+          await assertOperationCurrent(opEpoch, snap);
+          if (uploadRes?.attached?.length) {
+            reportItems.push({ text: `Attached: ${uploadRes.attached.map((f) => f.filename).join(", ")}.` });
+          }
+          if (uploadRes?.skipped?.length) {
+            reportItems.push({
+              text: `Not attached automatically: ${uploadRes.skipped.map((f) => f.filename).join(", ")} (upload manually).`,
+              warn: true,
+            });
+          }
         }
-        if (uploadRes?.skipped?.length) {
+        for (const failed of failedDownloads) {
           reportItems.push({
-            text: `Not attached automatically: ${uploadRes.skipped.map((f) => f.filename).join(", ")} (upload manually).`,
+            text: `Could not download ${failed.filename}: ${failed.reason}`,
             warn: true,
           });
         }
@@ -419,19 +476,22 @@
       if (!reportItems.length) {
         reportItems.push({ text: "No empty fillable fields were detected on this page." });
       }
+      await assertOperationCurrent(opEpoch, snap);
       setReport("Filled for your review", reportItems);
       setStatus("Done. Review every field before submitting.");
     } catch (reason) {
+      if (reason?.superseded) return;
       setError(reason instanceof Error ? reason.message : "Could not fill this page.");
       setStatus("");
     } finally {
-      renderJobUI();
+      if (opEpoch === operationEpoch) renderJobUI();
     }
   }
 
   async function answerExtraQuestions() {
     const selected = state.context?.selected_job;
     if (!state.tabId || !selected || state.loadingContext) return;
+    const opEpoch = operationEpoch;
     const snap = {
       origin: state.origin,
       profileId: state.profileId,
@@ -447,12 +507,13 @@
     els.fillBtn.disabled = true;
     els.answerBtn.disabled = true;
     try {
-      await assertTabUnchanged(snap.tabId, snap.tabUrl);
+      await assertOperationCurrent(opEpoch, snap);
       const scan = await runInTab(
         snap.tabId,
         (facts, pre) => globalThis.radiusAutofill.scanAndFill(document, facts, pre, { fill: false }),
         [snap.profileFacts, []],
       );
+      await assertOperationCurrent(opEpoch, snap);
       state.lastScan = scan;
       const questions = scan?.remainingQuestions || [];
       if (!questions.length) {
@@ -468,12 +529,13 @@
         page_tone: scan.tone || "auto",
         has_cover_letter_upload: Boolean(scan.hasCoverLetterUpload && snap.hasVerifiedCoverLetter),
       });
-      await assertTabUnchanged(snap.tabId, snap.tabUrl);
+      await assertOperationCurrent(opEpoch, snap);
       const applyRes = await runInTab(
         snap.tabId,
         (answers) => globalThis.radiusAutofill.applyFormAnswers(document, answers),
         [response.answers || []],
       );
+      await assertOperationCurrent(opEpoch, snap);
       const items = [];
       for (const ok of applyRes?.applied || []) {
         items.push({ text: `Filled: ${ok.label}` });
@@ -487,24 +549,35 @@
       setReport("Extra questions", items);
       setStatus("Review drafted answers carefully before submitting.");
     } catch (reason) {
+      if (reason?.superseded) return;
       setError(reason instanceof Error ? reason.message : "Could not draft answers.");
       setStatus("");
     } finally {
-      renderJobUI();
+      if (opEpoch === operationEpoch) renderJobUI();
     }
   }
 
   async function linkCurrentUrl() {
     const selected = state.context?.selected_job;
     if (!selected || !state.tabUrl || state.loadingContext) return;
+    const opEpoch = operationEpoch;
+    const snap = {
+      origin: state.origin,
+      profileId: state.profileId,
+      jobId: selected.job_id,
+      tabId: state.tabId,
+      tabUrl: state.tabUrl,
+    };
     setError("");
     els.linkUrlBtn.disabled = true;
     try {
-      const client = createClient(state.origin);
-      await client.saveApplyUrl(state.profileId, selected.job_id, state.tabUrl);
+      const client = createClient(snap.origin);
+      await client.saveApplyUrl(snap.profileId, snap.jobId, snap.tabUrl);
+      await assertOperationCurrent(opEpoch, snap);
       setStatus("Saved this employer URL to Radius.");
-      await refreshContext(selected.job_id);
+      await refreshContext(snap.jobId);
     } catch (reason) {
+      if (reason?.superseded) return;
       setError(reason instanceof Error ? reason.message : "Could not save this URL.");
       els.linkUrlBtn.disabled = false;
     }
@@ -513,14 +586,24 @@
   async function markApplied() {
     const selected = state.context?.selected_job;
     if (!selected || state.loadingContext) return;
+    const opEpoch = operationEpoch;
+    const snap = {
+      origin: state.origin,
+      profileId: state.profileId,
+      jobId: selected.job_id,
+      tabId: state.tabId,
+      tabUrl: state.tabUrl,
+    };
     setError("");
     els.appliedBtn.disabled = true;
     try {
-      const client = createClient(state.origin);
-      await client.markApplied(state.profileId, selected.job_id);
+      const client = createClient(snap.origin);
+      await client.markApplied(snap.profileId, snap.jobId);
+      await assertOperationCurrent(opEpoch, snap);
       setStatus("Marked as Applied in Journey.");
-      await refreshContext(selected.job_id);
+      await refreshContext(snap.jobId);
     } catch (reason) {
+      if (reason?.superseded) return;
       setError(reason instanceof Error ? reason.message : "Could not update Journey.");
       els.appliedBtn.disabled = false;
     }
@@ -538,6 +621,7 @@
   els.jobSelect.addEventListener("change", () => {
     const id = Number(els.jobSelect.value);
     state.lastScan = null;
+    operationEpoch++;
     if (id > 0) {
       void refreshContext(id);
     } else if (state.context) {

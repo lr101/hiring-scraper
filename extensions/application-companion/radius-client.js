@@ -1,10 +1,26 @@
 (() => {
-  const SENSITIVE_PARAMS = new Set([
-    "token", "access_token", "id_token", "refresh_token", "auth", "auth_token",
-    "key", "api_key", "apikey", "secret", "password", "pass", "pwd", "code",
-    "session", "session_id", "sessionid", "sid", "sig", "signature", "jwt",
-    "gclid", "fbclid", "msclkid", "trk", "gh_src",
+  const TRACKING_PARAMS = new Set([
+    "gclid", "fbclid", "msclkid", "trk", "gh_src", "mc_cid", "mc_eid",
   ]);
+  const SENSITIVE_NORMALIZED = new Set([
+    "token", "accesstoken", "idtoken", "refreshtoken", "authtoken", "auth",
+    "key", "apikey", "secret", "clientsecret", "password", "pass", "pwd", "code",
+    "session", "sessionid", "sid", "sig", "signature", "jwt", "csrf", "xsrf",
+    "nonce", "state", "authorization", "credential", "credentials",
+  ]);
+  const SENSITIVE_PREFIXES = ["xamz", "xgoog", "oauth"];
+
+  function isTrackingKey(key) {
+    const lower = String(key || "").toLowerCase();
+    return lower.startsWith("utm_") || TRACKING_PARAMS.has(lower);
+  }
+
+  function isSensitiveKey(key) {
+    const norm = String(key || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!norm) return false;
+    if (SENSITIVE_NORMALIZED.has(norm)) return true;
+    return SENSITIVE_PREFIXES.some((prefix) => norm.startsWith(prefix));
+  }
 
   function normalizeRadiusOrigin(raw) {
     const text = String(raw || "").trim();
@@ -25,37 +41,50 @@
 
   function stripSensitiveParams(rawQuery) {
     const kept = new URLSearchParams();
+    let strippedSensitive = false;
     for (const [k, v] of new URLSearchParams(rawQuery).entries()) {
-      const lower = k.toLowerCase();
-      if (lower.startsWith("utm_") || SENSITIVE_PARAMS.has(lower)) continue;
+      if (isTrackingKey(k)) continue;
+      if (isSensitiveKey(k)) {
+        strippedSensitive = true;
+        continue;
+      }
       kept.append(k, v);
     }
-    return kept.toString();
+    return { query: kept.toString(), strippedSensitive };
   }
 
-  function sanitizeTabUrl(raw, radiusOrigin = "") {
-    if (!raw || typeof raw !== "string") return "";
+  function sanitizeTabUrlInfo(raw, radiusOrigin = "") {
+    if (!raw || typeof raw !== "string") return { url: "", strippedSensitive: false };
     let parsed;
     try {
       parsed = new URL(raw);
     } catch {
-      return "";
+      return { url: "", strippedSensitive: false };
     }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
-    if (radiusOrigin && parsed.origin === radiusOrigin) return "";
-    const query = stripSensitiveParams(parsed.search);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return { url: "", strippedSensitive: false };
+    if (radiusOrigin && parsed.origin === radiusOrigin) return { url: "", strippedSensitive: false };
+    const main = stripSensitiveParams(parsed.search);
     let hash = "";
+    let strippedFrag = false;
     if (parsed.hash && (parsed.hash.startsWith("#/") || parsed.hash.startsWith("#!"))) {
       const qIdx = parsed.hash.indexOf("?");
       if (qIdx >= 0) {
         const hashPath = parsed.hash.slice(0, qIdx);
-        const cleanHashQuery = stripSensitiveParams(parsed.hash.slice(qIdx + 1));
-        hash = cleanHashQuery ? `${hashPath}?${cleanHashQuery}` : hashPath;
+        const fragRes = stripSensitiveParams(parsed.hash.slice(qIdx + 1));
+        strippedFrag = fragRes.strippedSensitive;
+        hash = fragRes.query ? `${hashPath}?${fragRes.query}` : hashPath;
       } else {
         hash = parsed.hash;
       }
     }
-    return `${parsed.origin}${parsed.pathname}${query ? `?${query}` : ""}${hash}`.slice(0, 2000);
+    return {
+      url: `${parsed.origin}${parsed.pathname}${main.query ? `?${main.query}` : ""}${hash}`.slice(0, 2000),
+      strippedSensitive: main.strippedSensitive || strippedFrag,
+    };
+  }
+
+  function sanitizeTabUrl(raw, radiusOrigin = "") {
+    return sanitizeTabUrlInfo(raw, radiusOrigin).url;
   }
 
   async function requestJson(origin, path, options = {}) {
@@ -108,12 +137,13 @@
       origin,
       listProfiles: () => requestJson(origin, "/api/v1/profiles"),
       getContext: (profileId, { url = "", jobId = null } = {}) => {
-        const cleanUrl = sanitizeTabUrl(url, origin);
+        const info = sanitizeTabUrlInfo(url, origin);
         return requestJson(origin, `/api/v1/profiles/${profileId}/companion/context`, {
           method: "POST",
           body: JSON.stringify({
-            ...(cleanUrl ? { url: cleanUrl } : {}),
+            ...(info.url ? { url: info.url } : {}),
             ...(jobId ? { job_id: jobId } : {}),
+            auto_match: !info.strippedSensitive,
           }),
         });
       },
@@ -141,7 +171,7 @@
     };
   }
 
-  const api = { normalizeRadiusOrigin, sanitizeTabUrl, createClient };
+  const api = { normalizeRadiusOrigin, sanitizeTabUrl, sanitizeTabUrlInfo, createClient };
   globalThis.radiusClient = api;
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
