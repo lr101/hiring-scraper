@@ -77,6 +77,7 @@ _WORKPLACE_NOISE_RE = re.compile(
 _WORKPLACE_PART_RE = re.compile(r'[,;/|]|\b(?:bei|oder)\b')
 _CITY_REGION_RE = re.compile(r'\s+(?:am|an|im|in|ob)\s.*')
 _REGION_CODE_RE = re.compile(r',\s*(?!DE\b)[A-Z]{2}$')
+_GERMAN_STATE_CODE_RE = re.compile(r'([^,]+),\s*(?:BB|BE|BW|BY|HB|HE|HH|MV|NI|NW|RP|SH|SL|SN|ST|TH)')
 _FOREIGN_CITIES = {
     **dict.fromkeys(('bregenz', 'graz', 'innsbruck', 'klagenfurt', 'kufstein', 'linz', 'salzburg', 'vienna', 'villach',
                      'wels', 'wien'), 'AT'),
@@ -104,6 +105,9 @@ def workplace_country(label: str) -> str | None:
     from hiring_scraper.app.board_scope import location_text_countries
     from hiring_scraper.geography import GERMAN_STATES
 
+    with_state = _GERMAN_STATE_CODE_RE.fullmatch(label.strip())
+    if with_state and is_german_city(with_state[1]):
+        return 'DE'
     countries = location_text_countries(label)
     if countries:
         return 'DE' if 'DE' in countries else sorted(countries)[0]
