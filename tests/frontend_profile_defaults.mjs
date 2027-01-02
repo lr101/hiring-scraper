@@ -81,3 +81,8 @@ assert.deepEqual(helpers.savedJobDirections([blank]), [])
 assert.equal(helpers.savedJobDirections([{ ...blank, titles: ['ISMS'] }])[0].name, 'ISMS')
 assert.equal(helpers.savedJobDirections([{ ...blank, name: ' Cyber security ' }])[0].name, 'Cyber security')
 console.log('Blank job directions are dropped and unnamed ones get a name')
+
+const topic = helpers.newLetterTopic()
+assert.deepEqual(helpers.savedLetterTopics([topic]), [])
+assert.equal(helpers.savedLetterTopics([{ ...topic, keywords: ['KI'] }])[0].name, 'KI')
+console.log('Blank letter topics are dropped')

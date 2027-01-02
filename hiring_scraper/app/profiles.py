@@ -80,7 +80,7 @@ class MatchingDefaults(BaseModel):
 
 NEW_PREFERENCES = {'duty_evidence', 'language_levels', 'boosted_languages', 'skill_evidence', 'summary', 'custom_instructions', 'search_area',
                    'secondary_roles', 'education', 'certifications', 'matching_defaults', 'application_details',
-                   'application_personalization', 'localized_content', 'job_directions'}
+                   'application_personalization', 'localized_content', 'job_directions', 'letter_topics'}
 
 
 class StyleExemplar(BaseModel):
@@ -98,6 +98,15 @@ class JobDirection(BaseModel):
     excluded_titles: list[Term] = Field(default_factory=list, max_length=20)
     motivation: str = Field(default='', max_length=1500)
     letter_instructions: str = Field(default='', max_length=3000)
+
+
+class LetterTopic(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    id: str = Field(pattern=r'^[a-z0-9-]{1,40}$')
+    name: str = Field(min_length=1, max_length=80)
+    keywords: list[Term] = Field(default_factory=list, max_length=20)
+    facts: str = Field(default='', max_length=2000)
+    instructions: str = Field(default='', max_length=2000)
 
 
 class ApplicationPersonalization(BaseModel):
@@ -276,11 +285,14 @@ class ProfileRequest(BaseModel):
     certifications: list[Term] = Field(default_factory=list, max_length=50)
     matching_defaults: MatchingDefaults = Field(default_factory=MatchingDefaults)
     job_directions: list[JobDirection] = Field(default_factory=list, max_length=5)
+    letter_topics: list[LetterTopic] = Field(default_factory=list, max_length=5)
 
     @model_validator(mode='after')
-    def unique_directions(self):
+    def unique_ids(self):
         if len({direction.id for direction in self.job_directions}) != len(self.job_directions):
             raise ValueError('Use unique job direction IDs')
+        if len({topic.id for topic in self.letter_topics}) != len(self.letter_topics):
+            raise ValueError('Use unique letter topic IDs')
         return self
 
 
@@ -372,6 +384,8 @@ def _save(profile, request, session):
         data.pop('boosted_languages', None)
     if not data.get('job_directions'):
         data.pop('job_directions', None)
+    if not data.get('letter_topics'):
+        data.pop('letter_topics', None)
     profile.preferences = data
     profile.updated_at = utcnow()
     current_matching = profile.matching_preferences

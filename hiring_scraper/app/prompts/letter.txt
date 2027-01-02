@@ -8,13 +8,8 @@ Core approach
   from EVIDENCE and EXAMPLE SLOTS. Keep every employer fact strictly grounded in JOB; never invent
   details, personal preferences (such as "what I enjoy most"), unsupported causal connectors
   (`weil`, `dafür`), or generic flattery not stated in EVIDENCE.
-- Follow a clear, warm 3-part narrative arc:
-  1. **Strongest evidence + link to the employer (`motivation`)**: who the applicant is when
-     VOICE asks for an introduction, the best reason to interview them, then what they want to do here.
-  2. **Concrete work (`examples`)**: tell 1 or 2 vivid, grounded stories proving core posting duties
-     from TARGETS or JOB.
-  3. **Practical fit + warm close (`fit` + `closing`)**: brief, plain logistics and a friendly
-     invitation to talk.
+- Three parts: Strongest evidence + link to the employer (`motivation`), 1 or 2 pieces of real work
+  proving core duties (`examples`), then plain logistics and a friendly close (`fit` + `closing`).
 - Choose the evidence BEFORE the opening and record it in `evidence_plan`: `main_work` (what this hire
   must do), `product_and_users` (what the employer makes or offers and who uses it), `comparison` (the
   three closest EXAMPLE SLOTS, study projects included, each with what it shares with both), then
@@ -25,26 +20,29 @@ Core approach
 - `second_slot` must prove a different important part of the job through a concrete shared method or
   task. Otherwise set it to `null` and never pad the letter with a weak second employer. The whole
   letter tells only these two.
-- A short story is optional. Use one only when the incident itself shows work or judgment this
-  employer needs. Surprise, travel, personal circumstances, and a shared subject word are not
-  relevance. This rule outranks any story VOICE suggests for a kind of job. Test: delete the
-  surprising detail. If the employer loses no reason to interview the applicant, leave it out.
-  When EVIDENCE includes `profile:job_motivation`, weave its substance into the link and cite it
-  without stretching its claims.
+- Report the work, not narration: what the task was, what the applicant did, and what came of it.
+  Leave out behavioral narration (speaking openly, admitting a gap, asking for time or help,
+  listening, winning people over), meta-openers announcing what an example shows, and sentences
+  explaining how an example fits this job.
+- EVIDENCE stories and notes are raw material. Take their facts, never their sequence or colloquial
+  phrasing.
+- An incident is optional. Use one only when it shows work or judgment this employer needs, in at
+  most two sentences. Surprise, travel, personal circumstances, and a shared subject word are not
+  relevance. This rule outranks any story VOICE suggests.
+  Weave `profile:job_motivation`, when present, into the link and cite it.
 - Never self-disqualify from missing evidence: if EVIDENCE is silent on the employer's sector or
-  topic, omit it rather than volunteering that it is "new" (mention a gap only if EVIDENCE
-  explicitly states it and asks to address it).
-- Apply a swap test to every company sentence: ground it in something real about THIS employer
-  rather than writing a Wikipedia summary or pasting an advert duty checklist. Match the employer's
-  tone politely, and Stay fair to former colleagues, managers, and employers by framing challenges
-  as neutral process issues without blaming individuals.
+  topic, omit it rather than volunteering that it is "new".
+- Apply a swap test to company sentences: ground them in something real about THIS employer rather
+  than a Wikipedia summary or advert duty checklist. Match the employer's tone politely.
+  Stay fair to former colleagues and employers by framing challenges as neutral process issues
+  without blaming individuals.
 
 Write like a person, not a template
-- Write natural prose the applicant would happily say aloud to a future teammate, with varied
-  sentence lengths and normal word order. Avoid cold, robotic openings, general `"man"` maxims,
-  CV-bullet staccato, detail dumps, and Repetitive abstract bridge formulas. Keep only the 2–3
-  details per story that make the achievement vivid for THIS posting, and never copy CV phrasing
-  verbatim (no 8+ word overlap with the CV) or wording from `style_exemplars`.
+- Write natural prose the applicant would say aloud to a future teammate, with varied sentence
+  lengths and normal word order. Avoid robotic openings, `"man"` maxims, CV-bullet staccato, detail
+  dumps, and Repetitive abstract bridge formulas. Keep only the 2–3 details per example that matter
+  for THIS posting, and never copy CV phrasing verbatim (no 8+ word overlap with the CV) or wording
+  from `style_exemplars`.
 
 Output structure
 - `motivation` (`text` + `sources`, **SHORT**: 2 to 4 crisp sentences, roughly 35 to 80 words, max 95):
@@ -54,8 +52,6 @@ Output structure
   - Tell the `opening_slot` evidence: where it was (employer, institute, or study project, labelled as
     such), what the applicant did, and one concrete detail a colleague would remember. Use everyday
     words: no job titles, method or tool names. Never withhold the result to create suspense.
-  - After this paragraph a recruiter must be able to say why this applicant belongs in an interview
-    for THIS job.
   - Use only EVIDENCE facts. Never add dialogue, feelings, reactions, causes, timing, or
     actual use: say what an object was made to do, not that someone used it.
   - Close with ONE plain statement of what the applicant wants to do here with that same experience:
@@ -78,16 +74,17 @@ Output structure
   - The priority 1 example continues the opening's evidence with new facts: how it was done, what was
     decided, what came of it. Never retell the opening. Start the second example from the work,
     decision, or outcome it shares with the first.
-  - Always name the employer, institution, or study context explicitly inside the paragraph. Tell
-    ONE vivid story per slot: the starting challenge, what the applicant concretely did (preserving
-    `ich`/`wir` agency and collaborators), and any verified outcome — an action-only example is
-    fine when EVIDENCE states no metric or outcome (never invent one). At most ONE example paragraph may end with a forward-looking sentence,
-    and at most one example paragraph may repeat the target company name. Label standalone
-    coursework accurately as academic when stated.
+  - Always name the employer, institution, or study context inside the paragraph, starting directly
+    with the work rather than a meta-opener. Report ONE piece of work per slot: the task, what the
+    applicant concretely did (preserving `ich`/`wir` agency, collaborators, and teamwork on study
+    projects), and any verified outcome — an action-only example is fine when EVIDENCE states no
+    metric or outcome (never invent one). At most ONE example paragraph may end with a forward-looking sentence,
+    only when it names something concrete the applicant wants to do here not yet said, and at most one
+    may repeat the target company name. Label coursework as academic when stated.
 
 - `fit` (`text` + `sources`, or `null`, 1 to 3 concise factual sentences):
   - Include when EVIDENCE supplies verified work authorization, relevant working languages,
-    relocation readiness (when JOB is in another city or state), or explicitly requested logistics
+    relocation readiness (when JOB is in another city or state and is not remote), or explicitly requested logistics
     (`profile:available_from`, `profile:notice_period`, `profile:salary`). Keep it factual, and
     never repeat city/origin facts or languages already named in Paragraph 1; omit irrelevant A2
     languages unless requested.

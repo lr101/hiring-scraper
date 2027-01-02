@@ -9,11 +9,15 @@ MAX_DIRECTION_TERMS = 10
 _WORD_RE = re.compile(r'\w+')
 
 
-def _contains_phrase(title_words: Sequence[str], phrase: str) -> bool:
-    parts = _WORD_RE.findall(phrase.casefold())
+def title_words(text: str | None) -> list[str]:
+    return _WORD_RE.findall(str(text or '').casefold())
+
+
+def contains_phrase(words: Sequence[str], phrase: str) -> bool:
+    parts = title_words(phrase)
     return bool(parts) and all(
-        any(word == part or (len(part) >= 4 and word.startswith(part)) or (len(part) >= 5 and part in word)
-            for word in title_words)
+        any(word == part or (len(part) == 3 and word == part + 's') or (len(part) >= 4 and word.startswith(part)) or (len(part) >= 5 and part in word)
+            for word in words)
         for part in parts
     )
 
@@ -27,12 +31,12 @@ def _terms(direction: Mapping[str, Any], key: str) -> list[str]:
 
 
 def direction_for_title(title: str | None, directions: Any) -> tuple[Mapping[str, Any], str] | None:
-    words = _WORD_RE.findall(str(title or '').casefold())
+    words = title_words(title)
     for direction in _valid(directions):
-        if any(_contains_phrase(words, term) for term in _terms(direction, 'excluded_titles')):
+        if any(contains_phrase(words, term) for term in _terms(direction, 'excluded_titles')):
             continue
         for term in _terms(direction, 'titles'):
-            if _contains_phrase(words, term):
+            if contains_phrase(words, term):
                 return direction, term
     return None
 

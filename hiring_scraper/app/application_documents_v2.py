@@ -24,6 +24,7 @@ from hiring_scraper.app.models import (
 )
 from hiring_scraper.app.profiles import require_profile
 from hiring_scraper.job_directions import resolve_direction
+from hiring_scraper.letter_topics import requested_topics
 from hiring_scraper.documents.schema import CvDocument, LetterDocument, unit_by_id, walk_units
 
 LOG = logging.getLogger(__name__)
@@ -435,12 +436,17 @@ def snapshot_inputs(session, profile_id, job_id, language, mode='full') -> tuple
     if direction is not None:
         profile_payload['job_direction'] = {key: str(direction.get(key) or '')
                                             for key in ('name', 'motivation', 'letter_instructions')}
+    targets = posting_targets(session, job_id)
+    topics = requested_topics((profile.preferences or {}).get('letter_topics'), title=job.title,
+                              description=job.description, targets=targets)
+    if topics:
+        profile_payload['requested_topics'] = topics
     return {
         'base_cv': document,
         'profile': profile_payload,
         'job': job_payload,
         'language': language, 'mode': mode, 'today': date.today(),
-        'targets': posting_targets(session, job_id),
+        'targets': targets,
     }, profile.source_version
 
 

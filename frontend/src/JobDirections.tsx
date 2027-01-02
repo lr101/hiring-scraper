@@ -5,7 +5,7 @@ import { newJobDirection } from './profile'
 const MAX_DIRECTIONS = 5
 const listed = (value: string) => value.split(',').map(term => term.trim()).filter(Boolean)
 
-function TermsInput({ value, placeholder, onChange }: { value: string[]; placeholder: string; onChange: (terms: string[]) => void }) {
+export function TermsInput({ value, placeholder, onChange }: { value: string[]; placeholder: string; onChange: (terms: string[]) => void }) {
   const [draft, setDraft] = useState(value.join(', '))
   return <input value={draft} placeholder={placeholder} onChange={event => { setDraft(event.target.value); onChange(listed(event.target.value)) }} />
 }
