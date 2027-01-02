@@ -144,6 +144,18 @@ class EmployerWebsiteQueueTests(unittest.TestCase):
         self.ingest(LEAD, external_id='2')
         self.assertIsNotNone(self.company(company_id).homepage_resolution_next_at)
 
+    def test_a_new_lead_is_scheduled_after_the_first_posting_closed(self):
+        company_id = self.ingest(LEAD)
+        self.resolve(self.claim(company_id))
+        with self.factory.begin() as session:
+            session.scalar(select(Job)).is_active = False
+        self.assertEqual(self.resolve(self.claim(company_id)), [])
+        self.assertIsNone(self.company(company_id).homepage_resolution_next_at)
+        self.ingest(LEAD, external_id='2')
+        company = self.company(company_id)
+        self.assertEqual(company.homepage_resolution_attempts, 1)
+        self.assertIsNotNone(company.homepage_resolution_next_at)
+
     def test_hiring_employers_and_mapped_companies_take_turns(self):
         due = utcnow() - timedelta(days=30)
         with self.factory.begin() as session:

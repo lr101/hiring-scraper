@@ -1,3 +1,4 @@
+import time
 import unittest
 
 from hiring_scraper.app.employer_leads import MAX_LEADS, employer_leads, has_website_lead
@@ -42,6 +43,11 @@ class EmployerLeadTests(unittest.TestCase):
         self.assertEqual(employer_leads('Acme GmbH', [posting(text)]).urls, ())
         self.assertTrue(has_website_lead('Acme GmbH', posting(text + ' www.acme.de')))
 
+    def test_long_whitespace_is_read_in_linear_time(self):
+        started = time.perf_counter()
+        self.assertTrue(has_website_lead('Acme GmbH', posting(' \n' * 18_000 + 'job (at) acme.de')))
+        self.assertLess(time.perf_counter() - started, 1)
+
     def test_agency_postings_are_ignored(self):
         self.assertFalse(has_website_lead('Acme GmbH', posting('job@acme.de', employer_type='agency')))
         self.assertEqual(employer_leads('Acme GmbH', [
@@ -73,9 +79,42 @@ class PostingLeadVerificationTests(unittest.TestCase):
     def test_a_parent_company_or_other_legal_entity_is_rejected(self):
         for name, domain, imprint in (
                 ('FairNetz GmbH', 'stadtwerke-reutlingen.de', 'Stadtwerke Reutlingen GmbH und FairNetz GmbH'),
-                ('Acme Pumpen GmbH', 'acme-pumpen.de', 'Acme Holding AG, Hafenweg 1, 20095 Hamburg')):
-            with self.subTest(name=name):
+                ('Acme Pumpen GmbH', 'acme-pumpen.de', 'Acme Holding AG, Hafenweg 1, 20095 Hamburg'),
+                ('Acme Pumpen GmbH', 'acme-pumpen.de', 'Nord Acme Pumpen GmbH, 20095 Hamburg'),
+                ('Acme Pumpen GmbH', 'acme-pumpen.de', 'Acme Pumpen GmbH & Co. KG, 20095 Hamburg'),
+                ('Acme Pumpen GmbH', 'acme-pumpen.de',
+                 'Acme Holding AG<br>vertreten durch<br>Acme Pumpen GmbH, 20095 Hamburg')):
+            with self.subTest(imprint=imprint):
                 self.assertFalse(self.verify(name, domain, imprint)['accepted'])
+
+    def test_common_imprint_wording_may_precede_the_operator(self):
+        for imprint in ('Angaben gemäß § 5 DDG: Acme Pumpen GmbH, 20095 Hamburg',
+                        'Diensteanbieter<br>Acme Pumpen GmbH'):
+            with self.subTest(imprint=imprint):
+                self.assertTrue(self.verify('Acme Pumpen GmbH', 'acme-pumpen.de', imprint)['accepted'])
+
+    def test_a_domain_that_redirects_to_an_application_system_is_rejected(self):
+        class Redirecting(Site):
+            def get(self, url):
+                record, body = super().get(url)
+                return {**record, 'final_url': url.replace('acme-pumpen.de', 'acme-pumpen.jobs.personio.de')}, body
+
+        site = Redirecting(company_site('acme-pumpen.de', 'Acme Pumpen GmbH'))
+        decision = verify_lead({'source_id': '1', 'name': 'Acme Pumpen GmbH', 'tags': {}},
+                               'https://acme-pumpen.de/', site, 'posting_email')
+        self.assertFalse(decision['accepted'])
+
+    def test_a_map_email_for_the_same_domain_does_not_hide_the_posting_evidence(self):
+        pages = {**company_site('acme-pumpen.de', 'Acme Pumpen GmbH'),
+                 **company_site('acme-pumpen.com', 'Acme Pumpen GmbH')}
+        candidate = {'source_id': '1', 'name': 'Acme Pumpen GmbH', 'tags': {'email': 'info@acme-pumpen.de'},
+                     'posting_leads': (('posting_link', 'https://acme-pumpen.de/'),
+                                       ('posting_link', 'https://acme-pumpen.com/'))}
+        discover_missing_websites([candidate], Site(pages))
+        self.assertIsNone(candidate.get('website_url'))
+        candidate['posting_leads'] = candidate['posting_leads'][:1]
+        discover_missing_websites([candidate], Site(pages))
+        self.assertEqual(candidate['website_url'], 'https://acme-pumpen.de/')
 
     def test_search_results_keep_the_stricter_location_check(self):
         self.assertFalse(self.verify('Acme Pumpen GmbH', 'acme-pumpen.de', 'Acme Pumpen GmbH, 20095 Hamburg',

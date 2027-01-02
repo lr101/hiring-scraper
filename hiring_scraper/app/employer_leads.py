@@ -4,25 +4,15 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 
-from hiring_scraper.app.company_identity import company_domain, is_hosted_job_site
-from hiring_scraper.ats import identify
+from hiring_scraper.app.company_identity import company_domain
+from hiring_scraper.employer_hosts import is_shared_host
 from hiring_scraper.osm_websites import FREE_EMAIL_DOMAINS
 from hiring_scraper.website_discovery import domain_names_company, public_url
 
-_NOT_AN_EMPLOYER = frozenset({
-    '11880.com', 'absolventa.de', 'apple.com', 'arbeitnow.com', 'arbeitsagentur.de', 'ausbildung.de', 'avature.net',
-    'azubiyo.de', 'b-ite.de', 'bit.ly', 'bundesanzeiger.de', 'calendly.com', 'compleet.com', 'concludis.de',
-    'coveto.de', 'dvinci-easy.com', 'dvinci-hr.com', 'dvinci.de', 'empfehlungsbund.de', 'finest-jobs.com',
-    'forms.office.com', 'germantechjobs.de', 'get-in-engineering.de', 'get-in-it.de', 'glassdoor.com', 'glassdoor.de',
-    'handelsregister.de', 'heyjobs.co', 'icims.com', 'interamt.de', 'jobexport.de', 'jobware.de', 'jobwoche.de',
-    'kimeta.de', 'lnkd.in', 'mein-check-in.de', 'monster.de', 'onapply.de', 'persy.jobs', 'prescreen.io',
-    'rexx-systems.com', 'stellenanzeigen.de', 't.co', 't1p.de', 'taleo.net', 'tiktok.com', 'tinyurl.com',
-    'twitter.com', 'umantis.com', 'wa.me', 'whatsapp.com', 'wlw.de', 'workwise.io', 'x.com', 'yourfirm.de', 'youtu.be',
-})
 MAX_LEADS = 3
 MAX_TEXT_CHARS = 40_000
-_AT = re.compile(r'\s*[\[({]\s*(?:at|ät)\s*[\])}]\s*', re.I)
-_DOT = re.compile(r'\s*[\[({]\s*(?:dot|punkt)\s*[\])}]\s*', re.I)
+_AT = re.compile(r' ?[\[({] ?(?:at|ät) ?[\])}] ?', re.I)
+_DOT = re.compile(r' ?[\[({] ?(?:dot|punkt) ?[\])}] ?', re.I)
 _EMAIL = re.compile(r'[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,4}')
 _LINK = re.compile(r'(?:https?://|\bwww\.)[^\s<>"\'()\[\]]{3,300}', re.I)
 _TOWN = re.compile(r'(?P<city>[^,;]{2,80}),\s*(?P<postcode>\d{5})')
@@ -43,12 +33,7 @@ def is_agency_posting(posting: dict) -> bool:
 
 def _employer_host(url: str) -> str | None:
     safe = public_url(url)
-    if not safe or is_hosted_job_site(safe) or identify(safe):
-        return None
-    domain = company_domain(safe)
-    if any(domain == host or domain.endswith('.' + host) for host in _NOT_AN_EMPLOYER):
-        return None
-    return domain or None
+    return None if not safe or is_shared_host(safe) else company_domain(safe) or None
 
 
 def _workplace(postings: list[dict]) -> tuple[str | None, str | None]:
@@ -72,7 +57,7 @@ def employer_leads(company_name: str, postings: list[dict]) -> EmployerLeads:
         text = posting.get('description')
         if not isinstance(text, str):
             continue
-        text = _DOT.sub('.', _AT.sub('@', text[:MAX_TEXT_CHARS]))
+        text = _DOT.sub('.', _AT.sub('@', ' '.join(text[:MAX_TEXT_CHARS].split())))
         found = set()
         for address in _EMAIL.findall(text):
             domain = address.rpartition('@')[2].casefold()

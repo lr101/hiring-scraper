@@ -10,6 +10,7 @@ from threading import Lock
 from urllib.parse import urlencode, urlsplit, urlunsplit
 from urllib.request import Request, build_opener
 
+from hiring_scraper.employer_hosts import is_shared_host
 from hiring_scraper.http import NoRedirect
 from hiring_scraper.osm_websites import is_public_hostname, resolve_osm_email_websites
 from hiring_scraper.pages import Document, clean_url
@@ -121,6 +122,7 @@ class OwnerDocument(Document):
     def __init__(self):
         super().__init__()
         self.excluded = []
+        self.lines = []
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
@@ -149,6 +151,11 @@ class OwnerDocument(Document):
 IMPRINT = re.compile(r'impressum|imprint|legal.notice', re.I)
 DIRECTORY = re.compile(r'firma eintragen|unternehmen eintragen|firmenverzeichnis|branchenbuch|'
                        r'ist das dein unternehmen|business directory|company directory', re.I)
+IMPRINT_LABELS = frozenset(phrase(
+    'Impressum Imprint Angaben Informationen Information gemäß nach laut SS 5 TMG DDG und the of Firma Name Anschrift '
+    'Anbieter Diensteanbieter Dienstanbieter Betreiber Herausgeber Inhaber Verantwortlich Verantwortlicher für den '
+    'Inhalt der die das dieser diese Website Webseite Internetseite Seite Seiten ist im Sinne des Gesetzes Kontakt '
+    'Adresse Company Provider Publisher Responsible').split())
 LEGAL_FORMS = {'gmbh', 'ag', 'kg', 'ug', 'gbr', 'ohg'}
 INDUSTRY_WORDS = GENERIC_NAME | {'metallbau', 'elektrotechnik', 'zimmerei', 'holzbau',
     'transporte', 'malerbetrieb', 'maler', 'stuckateurbetrieb', 'logistik', 'service',
@@ -176,11 +183,21 @@ def _legal_match(candidate: dict, text: str) -> bool:
         _without_partner_and(' ' + name + ' ') in _without_partner_and(' ' + phrase(text) + ' '))
 
 
-def _imprint_names_employer(candidate: dict, doc: Document, url: str) -> bool:
+def _imprint_names_employer(candidate: dict, doc: OwnerDocument, url: str) -> bool:
+    """Whether the first legal entity an imprint names, its operator, is exactly this employer."""
     text = ' '.join(doc.text)
-    return bool(set(_legal_company_name(candidate).split()) & LEGAL_FORMS and
-                _legal_match(candidate, text) and _compact_brand(candidate, url) and
-                not PARKED.search(text) and not DIRECTORY.search(text))
+    name = _without_partner_and(_legal_company_name(candidate)).split()
+    if (not set(name) & LEGAL_FORMS or not _compact_brand(candidate, url) or
+            PARKED.search(text) or DIRECTORY.search(text)):
+        return False
+    for line in doc.lines:
+        words = _without_partner_and(phrase(line) + ' ').split()
+        if not set(words) & LEGAL_FORMS:
+            continue
+        while words and words[0] in IMPRINT_LABELS and words[:len(name)] != name:
+            words.pop(0)
+        return words[:len(name)] == name and not set(words[len(name):len(name) + 1]) & (LEGAL_FORMS | {'co'})
+    return False
 
 
 def _brand_tokens(candidate: dict) -> set[str]:
@@ -262,6 +279,9 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
         if record.get('state') != 'ok' or not final_url:
             result['reason'] = record.get('state') or 'unsafe_destination'
             continue
+        if is_shared_host(final_url):
+            result['reason'] = 'non_company_url'
+            continue
         if destination_host and host(final_url) != destination_host:
             result['reason'] = 'different_owner_host'
             continue
@@ -281,6 +301,7 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
             declaration = re.split(r'Haftung(?:sausschluss)?|Urheberrecht|Quellenangaben|'
                                    r'Konzept\s*(?:&|und)\s*Gestaltung',
                                    body_text, maxsplit=1, flags=re.I)[0]
+            owner.lines = [line for line in owner.text if line not in owner.title]
             for heading in owner.headings:
                 declaration = declaration.replace(heading, '', 1)
             owner.text = [declaration]
@@ -439,18 +460,16 @@ def discover_missing_websites(candidates: list[dict], client, *, search=None,
                               companies_found=len(candidates),
                               homepages_found=sum(bool(r.get('website_url')) for r in candidates))
 
-    def check(context, leads, strategy=None, query=None):
+    def check(context, leads, strategy=None, query=None, *, limit=max_candidates):
         candidate = context['candidate']
         seen = set()
-        checked = 0
         for method, lead in leads:
             url = public_url(lead)
-            if not url or host(url) in seen:
+            if not url or (method, host(url)) in seen:
                 continue
-            seen.add(host(url))
-            if checked >= max(0, max_candidates):
+            seen.add((method, host(url)))
+            if len({name for _, name in seen}) > max(0, limit):
                 break
-            checked += 1
             cache_key = (method, url)
             if cache_key in context['checked']:
                 continue
@@ -488,7 +507,9 @@ def discover_missing_websites(candidates: list[dict], client, *, search=None,
                                                 'contact:email':tags.get('contact:email')}])
         emails = [r['website_url'] for r in email_rows if r.get('ineligible_reason') not in
                   {'free_email_provider','non_public_email_domain'}]
-        check(context, [('email', url) for url in emails] + list(candidate.get('posting_leads') or ()))
+        posting_leads = list(candidate.get('posting_leads') or ())
+        check(context, posting_leads + [('email', url) for url in emails],
+              limit=max_candidates + len(posting_leads))
     searches = 0
     query_cache = {}
     unavailable = False

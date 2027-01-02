@@ -15,6 +15,7 @@ from hiring_scraper.app.feed_deduplication import (
     canonical_feed_key, find_active_feed_by_canonical_key,
 )
 from hiring_scraper.app.models import Company, JobFeed, utcnow
+from hiring_scraper.crawl_policy import HOMEPAGE_RESOLUTION_MAX_ATTEMPTS
 from hiring_scraper.website_discovery import configured_website_search
 
 _THIRD_PARTY_COMPANY_HOSTS = {
@@ -186,7 +187,8 @@ def _queue_website_resolution(company: Company, job_data: dict, now: datetime) -
     if not has_lead and not configured_website_search():
         return
     company.posting_evidence_at = now
-    if company.homepage_resolution_next_at is None and company.homepage_resolution_attempts == 0:
+    if (company.homepage_resolution_next_at is None and
+            (company.homepage_resolution_attempts or 0) < HOMEPAGE_RESOLUTION_MAX_ATTEMPTS):
         days = 1 if has_lead else 7
         offset = int.from_bytes(
             hashlib.sha256(f"posting-homepage:{company.id}".encode()).digest()[:8], "big")

@@ -50,7 +50,7 @@ from hiring_scraper.app.employers import EmployerUpsertDeferred
 from hiring_scraper.discovery import discover, trusted_html_jobs, trusted_html_source
 from hiring_scraper.feed_pages import HTML_PROVIDER_FAMILY, PAGINATED_KEY, page_keys, page_owns_job
 from hiring_scraper.http import Client
-from hiring_scraper.crawl_policy import ORIGIN_PACER
+from hiring_scraper.crawl_policy import HOMEPAGE_RESOLUTION_MAX_ATTEMPTS, ORIGIN_PACER
 from hiring_scraper.app.worker_lifecycle import Backoff, LeaseHeartbeat, install_stop_handlers
 from hiring_scraper.location_discovery import (
     LocationSearchCancelled,
@@ -65,8 +65,6 @@ IDLE_POLL_MAX_SECONDS = max(POLL_SECONDS, int(os.getenv("CAREER_DISCOVERY_IDLE_P
 INTERVAL_DAYS = max(1, int(os.getenv("CAREER_DISCOVERY_INTERVAL_DAYS", "30")))
 LEASE_MINUTES = max(5, int(os.getenv("CAREER_DISCOVERY_LEASE_MINUTES", "30")))
 HOMEPAGE_RESOLUTION_LEASE_MINUTES = max(5, int(os.getenv("HOMEPAGE_RESOLUTION_LEASE_MINUTES", "15")))
-HOMEPAGE_RESOLUTION_MAX_ATTEMPTS = min(
-    3, max(1, int(os.getenv("HOMEPAGE_RESOLUTION_MAX_ATTEMPTS", "3"))))
 LOCATION_SCAN_MAX_ATTEMPTS = 3
 NATIONAL_MAP_INTERVAL_SECONDS = max(60, int(os.getenv('NATIONAL_MAP_INTERVAL_SECONDS','300')))
 NATIONAL_FIRST_CRAWL_SPREAD_SECONDS = 300
