@@ -314,7 +314,8 @@ def _add_posting_details(client: Client, feed: JobFeed, parsed: dict) -> None:
 def _limit_new_postings(feed: JobFeed, parsed: dict) -> bool:
     """Leave all but the newest unknown postings to later scans, and say whether none were left."""
     with SessionLocal() as session:
-        known = set(session.scalars(select(Job.external_id).where(Job.feed_id == feed.id)))
+        known = set(session.scalars(select(Job.external_id).where(
+            Job.feed_id == feed.id, Job.external_id.in_([job["id"] for job in parsed["jobs"]]))))
     new = [job["id"] for job in parsed["jobs"] if job["id"] not in known]
     later = set(new[NEW_BOARD_POSTINGS_PER_SCAN:])
     parsed["jobs"] = [job for job in parsed["jobs"] if job["id"] not in later]
@@ -331,7 +332,8 @@ def _add_posting_locations(client: Client, feed: JobFeed, jobs: list[dict]) -> b
             Job.external_id, Job.title, Job.url, Job.date_posted, Job.location_text,
             Job.raw_metadata["location_source"].as_string().label("location_source"),
             JobFilter.job_id.is_not(None).label("filtered"),
-        ).outerjoin(JobFilter, JobFilter.job_id == Job.id).where(Job.feed_id == feed.id))}
+        ).outerjoin(JobFilter, JobFilter.job_id == Job.id).where(
+            Job.feed_id == feed.id, Job.external_id.in_([job["id"] for job in jobs])))}
     missing = []
     for job in jobs:
         old = stored.get(job["id"])
@@ -346,7 +348,7 @@ def _add_posting_locations(client: Client, feed: JobFeed, jobs: list[dict]) -> b
 
     def read_order(job: dict) -> tuple:
         old = stored.get(job["id"])
-        return (bool(old and old.filtered), old is not None,
+        return (bool(old and old.filtered),
                 hashlib.sha256(f"{day}:{job['id']}".encode()).digest())
 
     missing.sort(key=read_order)

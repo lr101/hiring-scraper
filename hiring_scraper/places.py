@@ -73,29 +73,49 @@ def is_municipality(value: str) -> bool:
 
 
 _WORKPLACE_NOISE_RE = re.compile(
-    r'\([^)]*\)|\b\d{5}\b|\ba\.\s?M\.|\bi\.\s?Br\.|\b(?:office|büro|hq|headquarters|hybrid|remote|onsite)\b', re.I)
-_WORKPLACE_PART_RE = re.compile(r'[,;/|]|\bbei\b')
+    r'\([^)]*\)|\b\d{4,5}\b|\ba\.\s?M\.|\bi\.\s?Br\.|\b(?:office|büro|hq|headquarters|hybrid|remote|onsite)\b', re.I)
+_WORKPLACE_PART_RE = re.compile(r'[,;/|]|\b(?:bei|oder)\b')
+_CITY_REGION_RE = re.compile(r'\s+(?:am|an|im|in|ob)\s.*')
 _REGION_CODE_RE = re.compile(r',\s*(?!DE\b)[A-Z]{2}$')
-_LARGER_FOREIGN_CITIES = frozenset({'bergen', 'groningen', 'krakow', 'linz', 'salzburg'})
+_FOREIGN_CITIES = {
+    **dict.fromkeys(('bregenz', 'graz', 'innsbruck', 'klagenfurt', 'kufstein', 'linz', 'salzburg', 'vienna', 'villach',
+                     'wels', 'wien'), 'AT'),
+    **dict.fromkeys(('basel', 'bern', 'geneva', 'genf', 'lausanne', 'luzern', 'st. gallen', 'winterthur', 'zug',
+                     'zurich', 'zürich'), 'CH'),
+    **dict.fromkeys(('amsterdam', 'eindhoven', 'groningen', 'rotterdam'), 'NL'),
+    **dict.fromkeys(('krakow', 'warsaw', 'warschau'), 'PL'),
+    'barcelona': 'ES', 'brussels': 'BE', 'brüssel': 'BE', 'copenhagen': 'DK', 'dublin': 'IE',
+    'london': 'GB', 'luxembourg': 'LU', 'luxemburg': 'LU', 'madrid': 'ES', 'milan': 'IT', 'paris': 'FR',
+    'prag': 'CZ', 'prague': 'CZ', 'stockholm': 'SE',
+}
 _GERMAN_AREAS = frozenset({'bavaria', 'bundesweit', 'deutschlandweit', 'nrw'})
 
 
-def is_german_workplace(label: str) -> bool:
-    """Whether a workplace label positively names Germany, or starts with a German municipality or state."""
-    from hiring_scraper.app.board_scope import location_text_countries, resolve_german_city_centroid
+def is_german_city(name: str) -> bool:
+    """Whether this is a German municipality, also when the label adds its region, as in "Lindenberg im Allgäu"."""
+    from hiring_scraper.app.board_scope import resolve_german_city_centroid
+
+    return any(bool(city) and (is_municipality(city) or resolve_german_city_centroid(city) is not None)
+               for city in (name, _CITY_REGION_RE.sub('', name)))
+
+
+def workplace_country(label: str) -> str | None:
+    """The country a workplace label states or its first place is known to be in, or None when neither is clear."""
+    from hiring_scraper.app.board_scope import location_text_countries
     from hiring_scraper.geography import GERMAN_STATES
 
     countries = location_text_countries(label)
     if countries:
-        return 'DE' in countries
+        return 'DE' if 'DE' in countries else sorted(countries)[0]
     if _REGION_CODE_RE.search(label.strip()):
-        return False
-    place = ' '.join(_WORKPLACE_PART_RE.split(_WORKPLACE_NOISE_RE.sub(' ', label))[0].split()).strip(' -–')
+        return None
+    first, *others = _WORKPLACE_PART_RE.split(_WORKPLACE_NOISE_RE.sub(' ', label))
+    place = ' '.join(first.split()).strip(' -–')
     key = place.casefold()
-    if not place or key in _LARGER_FOREIGN_CITIES:
-        return False
-    return (key in _GERMAN_AREAS or key in {state.casefold() for state in GERMAN_STATES} or is_municipality(place) or
-            resolve_german_city_centroid(place) is not None)
+    if key in _FOREIGN_CITIES:
+        return None if others else _FOREIGN_CITIES[key]
+    german_area = key in _GERMAN_AREAS or key in {state.casefold() for state in GERMAN_STATES}
+    return 'DE' if german_area or is_german_city(place) else None
 
 
 def _country(value: str, *, codes: bool) -> str | None:

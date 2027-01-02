@@ -29,13 +29,11 @@ def _posting_url(value: str | None) -> str | None:
 
 
 def _city_in_title(title: str) -> str | None:
-    from .app.board_scope import resolve_german_city_centroid
-
     _, separator, suffix = title.rpartition(' - ')
     city = re.sub(r'\s*\([^)]*\)$', '', suffix)
     if not separator or re.search(r'[^\w\s.-]', city):
         return None
-    return city if places.is_municipality(city) or resolve_german_city_centroid(city, 'DE') is not None else None
+    return city if places.is_german_city(city) else None
 
 
 def set_location(job: dict, city: str | None, source: str) -> None:
@@ -43,7 +41,7 @@ def set_location(job: dict, city: str | None, source: str) -> None:
     job['raw_metadata'] = {**job['raw_metadata'], 'location_source': source}
     if city:
         job['location'] = city
-        job['locations'] = [{'label': city, **({'country_code': 'DE'} if places.is_german_workplace(city) else {})}]
+        job['locations'] = [{'label': city, 'country_code': places.workplace_country(city)}]
 
 
 def _parse_item(item: ET.Element) -> dict | None:

@@ -88,7 +88,8 @@ class GermanTechJobsParserTests(unittest.TestCase):
         self.assertNotIn('date_posted', job)
 
     def test_a_foreign_workplace_is_not_marked_as_german(self):
-        for city, country in (('Paris, France', None), ('Ulm', 'DE')):
+        for city, country in (('Paris, France', 'FR'), ('5020 Salzburg', 'AT'), ('Zürich', 'CH'), ('Reutte', None), ('Wien oder München', None),
+                              ('Ulm', 'DE')):
             job = {'raw_metadata': {}}
             germantechjobs.set_location(job, city, germantechjobs.PAGE_LOCATION)
             self.assertEqual(job['locations'][0].get('country_code'), country)
@@ -109,12 +110,12 @@ class ArbeitnowTests(unittest.TestCase):
     def test_only_known_german_workplaces_are_kept(self):
         for label in ('Munich', 'München, Bayern, Deutschland', 'Walldorf', 'Berlin Office (Hybrid)', 'Germany Remote',
                       'Darmstadt, DE', '10115 Berlin', 'Berlin / München', 'Kehl, Baden-Württemberg', 'Frankfurt a.M.',
-                      'Freiburg i. Br.', 'Eschborn bei Frankfurt', 'Bayern', 'Deutschlandweit'):
+                      'Freiburg i. Br.', 'Eschborn bei Frankfurt', 'Bayern', 'Deutschlandweit', 'Lindenberg im Allgäu'):
             with self.subTest(label=label):
-                self.assertTrue(places.is_german_workplace(label))
+                self.assertEqual(places.workplace_country(label), 'DE')
         for label in ('London', 'Amsterdam', 'Zurich', 'Paris, France', 'Vienna', 'Salzburg', 'Berlin, NH', 'Homeoffice', 'Remote (EU)', ''):
             with self.subTest(label=label):
-                self.assertFalse(places.is_german_workplace(label))
+                self.assertNotEqual(places.workplace_country(label), 'DE')
 
     def test_foreign_sites_and_repeated_postings_are_left_out(self):
         metadata, client = self.read(
@@ -235,6 +236,15 @@ class BoardScanTests(unittest.TestCase):
         self.assertTrue(jobs['a'].is_remote)
         self.assertIsNone(jobs['b'].location_text)
         self.assertNotIn('c', jobs)
+
+    def test_a_posting_found_to_be_abroad_is_not_added(self):
+        self.load_defaults()
+        base = 'https://germantechjobs.de/jobs/'
+        _, jobs = self.scan('germantechjobs', {
+            germantechjobs.FEED_URL: rss(('a', 'Developer @ Acme GmbH [1 €]'), ('b', 'Developer @ Acme GmbH [1 €]')),
+            base + 'a': posting_page('Developer', 'Zürich', 'Acme GmbH'),
+            base + 'b': posting_page('Developer', 'Ulm', 'Acme GmbH')})
+        self.assertEqual(set(jobs), {'b'})
 
     def test_named_employers_are_queued_for_their_own_website(self):
         self.load_defaults()

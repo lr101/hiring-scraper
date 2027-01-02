@@ -76,7 +76,7 @@ def fetch_board(client, *, page_limit: int = PAGE_LIMIT, pace=None) -> tuple[dic
             if job['id'] in seen:
                 continue
             seen.add(job['id'])
-            if not job['url'].startswith(GERMAN_SITE) or not places.is_german_workplace(job['location']):
+            if not job['url'].startswith(GERMAN_SITE) or places.workplace_country(job['location']) != 'DE':
                 pagination['outside_germany'] += 1
                 continue
             job['locations'] = [{'label': job['location'], 'country_code': 'DE'}]
