@@ -89,6 +89,7 @@ class LocationDiscoveryCampaignWorkerTests(unittest.TestCase):
             session.flush()
             session.add(models.Job(feed_id=feed.id, external_id="old", title="Previous role",
                        url="https://fresh.example/jobs/old", missing_complete_scans=1,
+                       missing_since=utcnow() - timedelta(days=3),
                        locations=[models.JobLocation(label="Karlsruhe")]))
             job = models.DiscoveryJob(label="Karlsruhe", city="Karlsruhe", latitude=49.0,
                 longitude=8.4, radius_km=15, status="queued", stage="career_page_discovery",

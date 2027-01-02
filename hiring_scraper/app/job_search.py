@@ -28,6 +28,7 @@ from hiring_scraper.app.match_compute import (
     match_row_payload,
     snapshot_explanation_is_current,
 )
+from hiring_scraper.app.applications import removable_review_entry
 from hiring_scraper.app.models import (
     ProfileIndexChanged, hold_profiles,
     Company, Job, JobApplication, JobFeed, JobLocation, JobSearchState, MatchDirtyJob,
@@ -376,7 +377,7 @@ def evaluate_stored_new_application(
     }
     if application_match_allowed(job, profile, stored_result):
         return "qualifies"
-    return "retract"
+    return "pending" if stored_result["pending"] and stored_result["eligible"] else "retract"
 
 
 def upsert_new_match_states(session: Session, matches: list[dict]) -> None:
@@ -568,8 +569,7 @@ def ensure_profile_match_indexes(session: Session, profiles: list[UserProfile]) 
             session.execute(delete(ProfileJobMatch).where(ProfileJobMatch.profile_id.in_(stable_ids)))
             session.execute(delete(JobApplication).where(
                 JobApplication.profile_id.in_(stable_ids),
-                JobApplication.status == "new",
-                JobApplication.auto_created.is_(True),
+                removable_review_entry(),
             ))
             for batch in _iter_pending_batches(match_spool):
                 _upsert_profile_matches(session, [row for row in batch if row["profile_id"] in stable_ids])
@@ -722,7 +722,7 @@ def _refresh_application_matches_for_jobs(
                                 "created_at": now,
                                 "updated_at": now,
                             })
-                        else:
+                        elif not result.get("pending"):
                             retract_app_pairs.append([profile.id, job.id])
                 if matches or states or delete_match_pairs or retract_app_pairs:
                     _write_pending(pending_spool, {
@@ -787,8 +787,7 @@ def _refresh_application_matches_for_jobs(
                         tuple_(JobApplication.profile_id, JobApplication.job_id).in_(
                             retract_app_pairs[start:start + 500]
                         ),
-                        JobApplication.status == "new",
-                        JobApplication.auto_created.is_(True),
+                        removable_review_entry(),
                     ))
             if matches:
                 _upsert_profile_matches(session, matches)
@@ -804,11 +803,6 @@ def _refresh_application_matches_for_jobs(
 def clear_profile_match_scores(session: Session, profile_id: int) -> None:
     session.execute(delete(ProfileMatchProgress).where(ProfileMatchProgress.profile_id == profile_id))
     session.execute(delete(ProfileJobMatch).where(ProfileJobMatch.profile_id == profile_id))
-    session.execute(delete(JobApplication).where(
-        JobApplication.profile_id == profile_id,
-        JobApplication.status == "new",
-        JobApplication.auto_created.is_(True),
-    ))
 
 
 def reevaluate_profile_new_applications(
@@ -872,6 +866,8 @@ def reevaluate_profile_new_applications(
                     stale_to_queue.append(job.id)
                 continue
             evaluated += 1
+            if decision == "pending":
+                continue
             if decision == "qualifies":
                 states.append({
                     "profile_id": profile.id,
@@ -887,8 +883,7 @@ def reevaluate_profile_new_applications(
             stale = delete(JobApplication).where(
                 JobApplication.profile_id == profile.id,
                 JobApplication.job_id.in_(retract_ids),
-                JobApplication.status == "new",
-                JobApplication.auto_created.is_(True),
+                removable_review_entry(),
             )
             deleted = session.execute(stale)
             retracted += int(deleted.rowcount or 0)

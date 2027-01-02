@@ -16,6 +16,7 @@
 - Opt into dry-run application planning, email or website delivery, digest reminders, read-only sheet imports and employer reply tracking.
 - Filter paused applications by reason and mode, then re-evaluate the backlog after fixing a blocker. Radius can also shorten AI drafts to fix PDF layout problems.
 - Read Workday, softgarden, SuccessFactors and onlyfy job boards directly, with full job descriptions. SuccessFactors works for career sites on the employer's own domain.
+- Journey has a **Needs you** tab with every job auto-apply is waiting on you for.
 - Boost a language in your profile. Jobs that require or welcome it score 80 or more and are analysed first. Auto-apply still checks the score without the boost against its minimum.
 - Find the websites and job feeds of employers that are known only from job postings, such as those on Arbeitsagentur. Radius reads company emails and links in the posting and checks the site's imprint before using it.
 - Read German tech jobs from GermanTechJobs and Arbeitnow by default, and look for the websites and job feeds of the employers they name.
@@ -38,7 +39,9 @@
 - Explore uses the same list for jobs that are not in your Journey yet, ordered by stored match score. Sorting by match no longer falls back to discovery order.
 - Database queries for Journey, Explore, job details, momentum, analysis progress, and stage updates use targeted PostgreSQL indexes, scalar projections, deferred-join pagination, and shared vacancy-group lookups to avoid N+1 and full-inventory scans.
 - Matching defaults to GPT-6 Luna through ChatGPT. Select local models explicitly in Settings. A CEFR level shortfall lowers the score while keeping the job visible.
-- Missing jobs close after two complete scans. Partial inventories cannot establish that a vacancy disappeared.
+- Missing jobs close after two complete scans at least 48 hours apart (`JOB_CLOSE_MIN_MISSING_HOURS`). Before, a feed scanned every 2 hours could close a job the same day. Partial inventories cannot establish that a vacancy disappeared.
+- Jobs that auto-apply needs you for stay in To review when scores change, and missing ones are restored. Journey entries also stay while a job is analysed again or your profile is rescored.
+- Arbeitsagentur jobs in Journey and single-vacancy pages now close once their own page is gone.
 - Background workers skip unchanged records and retry transient database failures without repeating completed crawls.
 
 ### Fixed

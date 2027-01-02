@@ -5,7 +5,7 @@ from unittest.mock import patch
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from hiring_scraper.app import worker
+from hiring_scraper.app import applications, worker
 from hiring_scraper.app.models import Company, Job, JobFeed, ScanRun, utcnow
 from hiring_scraper.ats import fetch_feed
 from hiring_scraper.discovery import discover
@@ -141,6 +141,7 @@ class DiscoveryFoldingTests(unittest.TestCase):
         self.assertEqual(set(boards), {LISTING, LISTING + '?ort=mainz'})
 
 
+@patch.object(applications, 'JOB_CLOSE_MIN_MISSING_HOURS', 0)
 class PaginatedScanTests(unittest.TestCase):
     def setUp(self):
         self.engine = pg.engine(self)
@@ -182,7 +183,7 @@ class PaginatedScanTests(unittest.TestCase):
     def test_unlisted_job_closes_after_its_own_page_is_gone_twice(self):
         self._scan({LISTING: page(0, 1, links=link('?seite=2')), LISTING + '?seite=2': page(2, 3)})
         later = {LISTING: page(0, links=link('?seite=2')), LISTING + '?seite=2': page(3)}
-        gone = {HOST + '/jobs/1': 404, HOST + '/jobs/2': 503}
+        gone = {HOST + '/jobs/1': 404, HOST + '/jobs/2': 500}
         _, jobs, _ = self._scan(later, gone)
         self.assertEqual(jobs, {0: True, 1: True, 2: True, 3: True})
         _, jobs, _ = self._scan(later, gone)

@@ -4,7 +4,9 @@ PostgreSQL with PostGIS and pgvector stores inventory, profile data, work queues
 
 ## Invariants
 
-- **Closure only after complete scans.** A job closes only when two consecutive complete scans omit it. Failed, blocked, partial, rolling or geographically
+- **Closure only after complete scans.** A job closes only when two consecutive complete scans omit it and at least
+  `JOB_CLOSE_MIN_MISSING_HOURS` (default 48) passed since the first miss, so a fast scan cadence cannot close a job within hours.
+  A feed with a missed job is read in full instead of with a conditional request. Failed, blocked, partial, rolling or geographically
   filtered reads never close jobs. A reappearing job reopens the same record.
 - **Untrusted URLs.** Source URLs are restricted to public HTTP(S) hosts; each
   redirect is rechecked, and response size, redirects, time and request counts are bounded.
@@ -39,6 +41,9 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
   model outputs, call the matching `source_changes.*_changed()` function before
   commit. It drops caches whose inputs changed and queues rematching. Undeclared tracked
   writes fail tests (strict mode) and log an error in production.
+
+- The matcher may remove automatic To review entries only through `applications.removable_review_entry()`.
+  It keeps jobs auto-apply still needs the applicant for. An entry also stays while its new analysis or score is pending.
 
 - Queue derived work in the transaction that changes its inputs. Keep the last usable result until its replacement is ready. Pair evidence belongs to one exact analysis revision. A stale explanation must never describe a different stored score.
 - Compute outside transactions. Before publishing, verify source revisions and lease ownership. Hold jobs in ID order, then profiles, then derived rows. If an edit wins, retry from current inputs.
@@ -76,6 +81,12 @@ board offers that filter, up to `WORKDAY_PAGE_LIMIT` pages (default 25) of 20 jo
 full descriptions for a bounded number of jobs. All `*.myworkdayjobs.com` hosts share one pace and one
 `Retry-After`. Filtered reads are `windowed`; a job missing from one closes only after Workday
 reports it gone in two scans. Only a full unfiltered read can close jobs by omission.
+
+## Arbeitsagentur feeds
+
+Searches are always `windowed`, so omission proves nothing. Each scan asks the source about up to 10 open
+Journey jobs its searches did not return. A 404 or 410 counts as a miss, but only while a job from the
+current results still loads. Jobs outside Journey are not checked.
 
 ## softgarden, SuccessFactors and onlyfy feeds
 
@@ -127,6 +138,8 @@ Two or more distinct job URLs always make a **listing**; URL routes never decide
   counts a missing job only if its `source_page_url` is unset or equals (canonically)
   the feed URL or the scan's final URL. Feed scans record the stable feed URL (not a
   redirect target, which can carry per-request session ids) as each job's source.
+- **Gone postings.** When the feed is itself a vacancy's page and is paused after repeated 404 or 410
+  replies, that vacancy closes. Jobs that a gone listing linked to stay open.
 - **Cadence.** When a scan's content shows a single posting, the read is an expected
   partial one: the feed stays `incomplete`, closes nothing and is rescanned on the
   normal schedule instead of the hourly partial-read retry, including after a 304 reply.

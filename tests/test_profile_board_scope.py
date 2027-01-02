@@ -1,7 +1,11 @@
 import unittest
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 from hiring_scraper.app import api, models, profiles
+from hiring_scraper.app.board_scope import expiry
 from tests import pg
 
 AREA = dict(label='Heidelberg', city='Heidelberg', latitude=49.3988, longitude=8.6724,
@@ -88,6 +92,13 @@ class ProfileBoardScopeTests(unittest.TestCase):
         self.job('valid', locations=[models.JobLocation(label='Heidelberg', country_code='DE')])
         self.assertEqual({x['external_id'] for x in self.board(profile)['items']},
                          {'wrong-coordinates', 'valid'})
+
+    def test_a_deadline_at_midnight_lasts_through_that_day(self):
+        today = datetime.now(timezone.utc).date()
+        for value, expired in ((f'{today}T00:00:00', False), (f'{today}T00:00:00Z', False), (str(today), False),
+                               (f'{today - timedelta(days=1)}T00:00:00Z', True), (f'{today - timedelta(days=1)}T12:00:00Z', True)):
+            with self.subTest(value=value):
+                self.assertEqual(expiry(SimpleNamespace(raw_metadata={'validThrough': value}))['expired'], expired)
 
     def test_expired_jobs_are_excluded_without_mutating_lifecycle(self):
         expired = self.job('expired', metadata={'validThrough':'2000-01-01'})

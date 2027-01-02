@@ -9,7 +9,7 @@ from unittest.mock import patch
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from hiring_scraper.app import discovery_worker, worker
+from hiring_scraper.app import applications, discovery_worker, worker
 from hiring_scraper.app.api import get_company
 from hiring_scraper.app.discovery_jobs import create_discovery_job
 from hiring_scraper.app.models import (Base, Company, ConfiguredLocation, DiscoveryJob,
@@ -40,6 +40,7 @@ def capture(folder, url, body, content_type='text/html'):
         'content_type': content_type, 'sha256': hashlib.sha256(body).hexdigest(), 'capture': key}))
 
 
+@patch.object(applications, 'JOB_CLOSE_MIN_MISSING_HOURS', 0)
 class RecruiteeIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

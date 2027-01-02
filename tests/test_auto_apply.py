@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import uuid
 
 from fastapi.testclient import TestClient
-from sqlalchemy import event, func, select, text
+from sqlalchemy import delete, event, func, select, text, update
 from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper.app import (
@@ -2578,6 +2578,97 @@ class EmailSendTests(AutoApplyPostgresTestCase):
                 session.scalar(select(JobApplication.status).where(JobApplication.job_id == interview_job)),
                 'interview',
             )
+
+
+class ReviewRetentionTests(AutoApplyPostgresTestCase):
+    """Applications waiting for the applicant stay visible in Journey while their posting is open."""
+
+    def _review(self, slug: str, state: str | None, **values) -> int:
+        job_id = self._add_job(slug, email_to=f'jobs@{slug}-werke.de')
+        with self.factory.begin() as session:
+            if state is not None:
+                session.add(AutoApplication(
+                    profile_id=self.profile_id, job_id=job_id, vacancy_key=f'job:{job_id}', channel='email',
+                    target=f'jobs@{slug}-werke.de', state=state, **{'mode': 'dry_run', **values}))
+            auto_apply.ensure_job_in_review(session, self.profile_id, job_id, utcnow())
+        return job_id
+
+    def _in_review(self) -> set[int]:
+        with self.factory() as session:
+            return set(session.scalars(select(JobApplication.job_id).where(JobApplication.status == 'new')))
+
+    def _reevaluate(self, decision: str) -> None:
+        from hiring_scraper.app import job_search
+        with self.factory.begin() as session:
+            profile = session.get(UserProfile, self.profile_id)
+            profile.match_index_version = job_search._profile_index_version(profile)
+        with (self.factory.begin() as session,
+              patch.object(job_search, 'evaluate_stored_new_application', return_value=decision)):
+            job_search.reevaluate_profile_new_applications(session, session.get(UserProfile, self.profile_id))
+
+    def test_matcher_removes_only_entries_nobody_waits_for(self):
+        kept = {self._review(state.replace('_', '-'), state)
+                for state in ('needs_manual', 'awaiting_approval', 'uncertain', 'failed', 'sending')}
+        for slug, state in (('plain', None), ('skipped', 'skipped'), ('done', 'dry_run_done')):
+            self._review(slug, state)
+        self._reevaluate('retract')
+        self.assertEqual(self._in_review(), kept)
+
+    def test_pending_score_keeps_the_entry(self):
+        job_id = self._review('pending', None)
+        self._reevaluate('pending')
+        self.assertEqual(self._in_review(), {job_id})
+
+    def test_rescoring_the_profile_keeps_entries_until_each_job_is_checked(self):
+        from hiring_scraper.app import job_search
+        job_id = self._review('rescored', None)
+        with self.factory.begin() as session:
+            job_search.clear_profile_match_scores(session, self.profile_id)
+        self.assertEqual(self._in_review(), {job_id})
+        with self.factory() as session:
+            self.assertIsNone(session.get(ProfileJobMatch, (self.profile_id, job_id)))
+
+    def test_incremental_rematch_keeps_pending_and_removes_ineligible(self):
+        from hiring_scraper.app import job_search
+        job_id = self._review('rematch', None)
+        real = job_search.compute_match
+        for change, expected in (({'pending': True, 'eligible': True, 'score': 0}, {job_id}),
+                                 ({'pending': False, 'eligible': False}, set())):
+            with (self.factory.begin() as session, patch.object(
+                    job_search, 'compute_match', side_effect=lambda *a, **k: {**real(*a, **k), **change})):
+                session.execute(delete(ProfileJobMatch))
+                job_search._refresh_application_matches_for_jobs(session, [job_id])
+            self.assertEqual(self._in_review(), expected)
+
+    def test_sweep_restores_missing_entries_of_open_jobs_only(self):
+        self._settings(enabled=True)
+        restored = self._review('restore', 'needs_manual')
+        closed = self._review('closed', 'failed')
+        other_mode = self._review('other-mode', 'failed', mode='live')
+        decided = self._review('decided', 'uncertain')
+        with self.factory.begin() as session:
+            session.execute(delete(JobApplication).where(JobApplication.job_id != decided))
+            session.execute(update(JobApplication).values(status='interview'))
+            session.get(Job, closed).is_active = False
+        for _ in range(2):
+            auto_apply.retire_superseded_once(session_factory=self.factory)
+            self.assertEqual(self._in_review(), {restored}, (closed, other_mode))
+        with self.factory() as session:
+            self.assertEqual(session.scalar(select(JobApplication.status).where(
+                JobApplication.job_id == decided)), 'interview')
+
+    def test_digest_reports_open_jobs_only(self):
+        self._settings(enabled=True)
+        self._review('digest-open', 'needs_manual', reason='captcha')
+        closed = self._review('digest-closed', 'needs_manual', reason='captcha')
+        expired = self._review('digest-expired', 'failed', reason='captcha')
+        with self.factory.begin() as session:
+            session.get(Job, closed).is_active = False
+            session.get(Job, expired).raw_metadata = {'validThrough': '2020-01-01'}
+        env = {**LIVE_ENV, 'RADIUS_AUTO_APPLY_NOTIFY_TO': APPLY_FROM}
+        with patch.dict(os.environ, env):
+            result = auto_apply.send_update_digest_once(session_factory=self.factory, smtp_connect=FakeSmtp())
+        self.assertEqual((result['needs_attention'], result['failed']), (1, 0))
 
 
 class JourneyQueueSyncTests(AutoApplyPostgresTestCase):

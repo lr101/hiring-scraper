@@ -537,7 +537,7 @@ class FeedWorkerSafetyTests(unittest.TestCase):
         with self.factory.begin() as session:
             profile = UserProfile(name='Concurrent closure', preferences={})
             job = Job(feed_id=feed_id, external_id='closing', title='Closing role', url='https://acme.example/jobs/closing',
-                      missing_complete_scans=1)
+                      missing_complete_scans=1, missing_since=utcnow() - timedelta(days=3))
             session.add_all([profile, job])
             session.flush()
             profile_id, job_id = profile.id, job.id

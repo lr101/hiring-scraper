@@ -333,6 +333,44 @@ class JourneyContextTests(unittest.TestCase):
         self.assertEqual(items[self.jobs[1].id]['stage_reason']['by'], 'auto_apply')
         self.assertEqual(items[self.jobs[1].id]['stage_reason']['auto_state'], 'needs_manual')
 
+    def test_needs_you_filter_lists_only_pending_jobs_auto_apply_waits_on(self):
+        waiting, in_progress, applied = self.jobs
+        self.save(waiting, 'new')
+        self.save(in_progress, 'new')
+        self.save(applied, 'waiting_for_reply')
+        self.save(self.elsewhere, 'open')
+        self.session.add_all([
+            AutoApplication(profile_id=self.pid, job_id=job.id, vacancy_key=str(job.id), channel='form',
+                            target=job.url, mode='live', state=state)
+            for job, state in ((waiting, 'needs_manual'), (in_progress, 'preparing'), (applied, 'failed'),
+                               (self.elsewhere, 'uncertain'))])
+        self.session.commit()
+
+        everything = self.journey()
+        self.assertEqual((everything['total'], everything['needs_you_count']), (4, 2))
+        filtered = self.journey(needs_you=True, statuses='new,open,in_gots_hand')
+        self.assertEqual({item['id'] for item in filtered['items']}, {waiting.id, self.elsewhere.id})
+        self.assertEqual((filtered['total'], filtered['needs_you_count']), (2, 2))
+        self.assertEqual(filtered['counts'], everything['counts'])
+
+        self.save(waiting, 'not_interested')
+        self.assertEqual(self.journey(needs_you=True)['needs_you_count'], 1)
+
+    def test_needs_you_filter_pages_past_the_context_row_limit(self):
+        total = journey_context.MAX_PAGE_ROWS + 1
+        jobs = [models.Job(feed=self.jobs[0].feed, external_id=f'many-{index}', title=f'Many {index}',
+                           url=f'https://lumen.test/many/{index}', description='Build services.')
+                for index in range(total)]
+        self.session.add_all(jobs)
+        self.session.flush()
+        for job in jobs:
+            self.session.add(models.JobApplication(profile_id=self.pid, job_id=job.id, status='new'))
+            self.session.add(AutoApplication(profile_id=self.pid, job_id=job.id, vacancy_key=str(job.id),
+                                             channel='form', target=job.url, mode='live', state='needs_manual'))
+        self.session.commit()
+        page = self.journey(needs_you=True, offset=40)
+        self.assertEqual((page['total'], page['needs_you_count'], len(page['items'])), (total, total, 40))
+
     def test_list_rows_drop_raw_metadata_and_context_calls_are_bounded(self):
         self.save(self.jobs[0], 'open')
         item = self.journey()['items'][0]

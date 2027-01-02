@@ -39,6 +39,7 @@ APPLICATION_WEEKLY_GOAL = max(1, int(os.getenv("APPLICATION_WEEKLY_GOAL", "10"))
 JOURNEY_SEARCH_MAX_LENGTH = 200
 JOURNEY_SEARCH_MAX_TERMS = 8
 JOURNEY_SEARCH_BATCH = 1000
+PENDING_STATUSES = ('new', 'open', 'in_gots_hand')
 
 
 def _deduplicate_pending_roles(session: Session, profile_ids, states):
@@ -47,7 +48,7 @@ def _deduplicate_pending_roles(session: Session, profile_ids, states):
     from hiring_scraper.app.models import AutoApplication, AutoApplySendReceipt, ExternalApplication
     from hiring_scraper.auto_apply_sheet import company_keys, normalize_title, normalize_url, resolve_company_name
 
-    pending = ('new', 'open', 'in_gots_hand')
+    pending = PENDING_STATUSES
     candidates = {(row.profile_id, row.job_id): row for row in states if row.status in pending}
     if not candidates:
         return states
@@ -529,6 +530,7 @@ def get_analysis_progress(profile_ids: str = Query(..., max_length=1200),
 def list_applications(profile_ids: str = Query(..., max_length=1200),
                       statuses: str | None = Query(None, max_length=160),
                       q: Annotated[str | None, Query(max_length=JOURNEY_SEARCH_MAX_LENGTH)] = None,
+                      needs_you: bool = False,
                       sort: Literal['match', 'posted', 'discovered'] = 'match',
                       offset: Annotated[int, Query(ge=0)] = 0,
                       limit: Annotated[int, Query(ge=1, le=100)] = 40,
@@ -561,6 +563,11 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
         counts[application.status] += 1
     applications = [application for application in canonical_states
                     if not selected_statuses or application.status in selected_statuses]
+    from hiring_scraper.app import journey_context
+    needing_you = journey_context.pairs_needing_you(session, (
+        (row.profile_id, row.job_id) for row in canonical_states if row.status in PENDING_STATUSES))
+    if needs_you:
+        applications = [row for row in applications if (row.profile_id, row.job_id) in needing_you]
     total = len(applications)
     order = {
         'posted': lambda row: (row.posted_rank, row.match_rank, row.discovered_rank, row.id),
@@ -621,7 +628,6 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
         if isinstance(explanation, dict) and explanation.get('matched_skills'):
             card['matched_skills'] = explanation['matched_skills']
         cards[pair] = card
-    from hiring_scraper.app import journey_context
     page_jobs = [jobs_by_id[row.job_id] for row in applications]
     with journey_context.page_context(session, [job.id for job in page_jobs]):
         documents = journey_context.document_status(session, displayed_pairs, jobs=jobs_by_id)
@@ -656,6 +662,6 @@ def list_applications(profile_ids: str = Query(..., max_length=1200),
         stale_documents['in_progress_count'] += part['in_progress_count']
         stale_documents['hand_edited_count'] += part['hand_edited_count']
     return {'profile_ids': selected_ids, 'items': items, 'counts': counts,
-            'total': total,
+            'needs_you_count': len(needing_you), 'total': total,
             'offset': offset, 'limit': limit, 'sort': sort, 'q': search, 'matching_pending': matching_pending,
             'analysis_backlog': analysis_backlog, 'stale_documents': stale_documents}
