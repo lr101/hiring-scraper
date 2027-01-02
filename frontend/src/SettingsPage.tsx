@@ -432,6 +432,10 @@ export default function SettingsPage() {
         <Row id="application-model-heading" title="Application model" help="Used for new preparations and revisions with the selected provider. Availability depends on your subscription.">
           <ApplicationModel provider={activeProvider} onSaved={() => setModelRevision(value => value + 1)} />
         </Row>
+        <Row title="Chrome companion" help="Fills profile details, attaches tailored PDFs, and drafts answers for extra form fields directly in your desktop Chrome tab. You always review and submit yourself.">
+          <a className="settings-action" href="/downloads/radius-application-companion.zip" download>Download extension <Chevron /></a>
+          <p className="settings-note">Extract the ZIP and load its <code>extension/</code> folder in <code>chrome://extensions</code> with Developer mode on.</p>
+        </Row>
       </section>
 
       <AutoApplySettingsSection />

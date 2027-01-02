@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Radius Companion</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header class="head">
+    <div class="brand">
+      <img src="icons/32.png" alt="" width="20" height="20" />
+      <span>Radius Companion</span>
+    </div>
+    <button id="toggle-connect" type="button" class="link-btn">Connection</button>
+  </header>
+
+  <section id="connect-card" class="card" hidden>
+    <label class="field">
+      <span>Radius URL</span>
+      <input id="radius-url" type="url" placeholder="https://radius.example.com" autocomplete="url" />
+    </label>
+    <div class="row">
+      <button id="connect-btn" type="button" class="primary-btn">Connect</button>
+      <button id="disconnect-btn" type="button" class="ghost-btn" hidden>Disconnect</button>
+    </div>
+    <p class="hint">Sign in to Radius in Chrome first if your server uses authentication.</p>
+  </section>
+
+  <p id="status-banner" class="banner" role="status" hidden></p>
+  <p id="error-banner" class="banner is-error" role="alert" hidden></p>
+
+  <main id="workspace" hidden>
+    <section class="card">
+      <div class="row row-between">
+        <label class="field grow">
+          <span>Active job</span>
+          <select id="job-select"></select>
+        </label>
+      </div>
+      <div id="job-meta" class="meta" hidden>
+        <strong id="job-title"></strong>
+        <span id="job-company"></span>
+      </div>
+      <div id="url-actions" class="row wrap" hidden>
+        <button id="open-employer-btn" type="button" class="ghost-btn" hidden>Open employer site ↗</button>
+        <button id="link-url-btn" type="button" class="ghost-btn" hidden>Link this page to job</button>
+      </div>
+    </section>
+
+    <section class="card actions-card">
+      <button id="fill-btn" type="button" class="primary-btn full">Fill form &amp; attach PDFs</button>
+      <div class="field">
+        <label for="answer-hint">Optional style note for extra questions</label>
+        <input id="answer-hint" type="text" maxlength="400" placeholder="e.g. warm &amp; personal, refer to cover letter for jobs" />
+      </div>
+      <button id="answer-btn" type="button" class="ghost-btn full">Answer extra questions</button>
+      <div class="row row-between">
+        <button id="applied-btn" type="button" class="ghost-btn">Mark as applied</button>
+        <button id="open-radius-btn" type="button" class="link-btn">Open in Radius ↗</button>
+      </div>
+      <p class="hint">Radius never submits applications. Always review before pressing Submit.</p>
+    </section>
+
+    <section id="report-card" class="card" hidden>
+      <strong id="report-title">Form summary</strong>
+      <ul id="report-list" class="report-list"></ul>
+    </section>
+  </main>
+
+  <script src="radius-client.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -163,6 +163,32 @@ Interactive Apply Prep shares the `agent-browser` CDP automation backend, safety
 guards, and configuration (`RADIUS_APPLY_BROWSER_BACKEND`, `RADIUS_AGENT_BROWSER_BIN`,
 `AGENT_BROWSER_EXECUTABLE_PATH`) documented in [Auto-apply](auto-apply.md#browser-automation-backend-agent-browser-over-cdp).
 
+## Faster browser applications, pre-drafted fields, and Chrome companion
+
+For postings imported from Agentur für Arbeit, Radius prefers a direct employer
+application URL whenever one is present in the API metadata (`externeURL`,
+`externeUrl`, or `bewerbung`) or on an active sibling posting in the same vacancy
+group. Radius never bypasses bot protection or CAPTCHAs on `arbeitsagentur.de`.
+
+When a resolved direct employer URL is publicly readable, document preparation
+also performs a non-blocking, fail-open form inspection after CV and cover letter
+publication to detect custom non-contact fields (such as *"Deine Nachricht / Erzähl
+uns bitte etwas von dir"*, salary, notice period, or referral selects) and pre-draft
+grounded answers in the form's *Du/Sie* or English tone. Missing applicant facts
+and legal consent boxes are always flagged as `needs_user`. You can also scan a
+public form on demand (**Scan employer form**) or paste any extra question into
+**Answer an extra form question** inside the browser handoff panel.
+
+On desktop Chrome, you can download the thin **Chrome companion** from **Settings
+→ AI & Models → Chrome companion** (`/downloads/radius-application-companion.zip`)
+or package it locally with `python scripts/build_extension.py`. The extension runs
+directly in your normal browser tab (with your own logins and cookies), fills
+standard profile fields and pre-drafted answers in one click, attaches verified
+CV and cover letter PDFs, sends any remaining custom questions to Radius for
+grounded AI answers, saves employer URLs back to Radius when you navigate from
+Agentur für Arbeit, and lets you mark the role applied without leaving the tab.
+It never checks consent boxes or clicks Submit.
+
 ## Data and deployment
 
 - Radius sends the selected base CV, relevant profile preferences and job
