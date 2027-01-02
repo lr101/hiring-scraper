@@ -360,6 +360,8 @@ class ContactMetadataAndPostingRetentionTests(unittest.TestCase):
             ('Ref.-Nr. 4711-B', '4711-B'),
             ('Kennziffer 2026-A1 (Ref.-Nr. 2026-A1)', '2026-A1'),
             ('Please quote Reference code: WD-2026-09.', 'WD-2026-09'),
+            ('Berufserfahrene | Job-ID: 204517Arbeiten bei der Gruppe', '204517'),
+            ('Kennziffer 2026Berlin angeben.', '2026'),
             ('Bitte unter Angabe der Kennziffer bewerben.', None),
             ('Referenzprojekte 2025 in der Industrie.', None),
             ('Kennziffer 2026-A1 oder Kennziffer 2026-B2 angeben.', None),

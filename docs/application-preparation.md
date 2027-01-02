@@ -18,7 +18,12 @@ documents already published.
 The letter answers the question employers often ask: what draws you to this job and
 this company? Before writing, Radius reads the employer's homepage, its products or
 solutions page and its about page (`hiring_scraper/app/company_research.py`) when the
-company has a website on file. After a personal opening, each experience paragraph
+company has a website on file. When the letter instructions in the profile ask for a
+personal introduction, the first sentence gives it. The opening then tells the evidence closest to the main
+work of the job and ends with what the applicant wants to do there. Paid work wins when two examples
+are equally close, but a study project may lead when it is clearly closer. A story is used only when
+the incident itself shows work or judgment the employer needs. This outranks story suggestions in the
+profile's letter instructions. After the opening, each experience paragraph
 starts from one concrete aspect of the employer's products, customers or role and uses
 one directly relevant experience or project to explain why it matters to the applicant.
 Radius picks one or two such experiences and leaves loosely related ones to the CV.

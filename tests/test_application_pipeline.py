@@ -2460,6 +2460,15 @@ class PipelineTests(unittest.TestCase):
         self.assertIn('verified work authorization', letter_prompt)
         self.assertIn('NEVER remove or alter verified work authorization', review_prompt)
 
+    def test_cv_profile_sentences_are_separated_by_full_stops(self):
+        reply = cv_reply()
+        reply['profile']['first']['text'] = reply['profile']['first']['text'].rstrip('.')
+        result = self.run_with(cv=reply)
+        text = result.cv['sections'][0]['units'][0]['text']
+        self.assertIn('varied visitor groups. Partnered with local librarians', text)
+        self.assertIn('practical materials. Brings structured', text)
+        self.assertNotIn('..', text)
+
     def test_review_patch_rejects_cv_profile_style_regressions(self):
         result = self.run_with(review={
             'findings': [],
@@ -3109,12 +3118,11 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
         review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
         self.assertIn('Apply a swap test', letter_prompt)
-        self.assertIn('Start with WORK SLOTS', letter_prompt)
-        self.assertIn('at most one academic example', letter_prompt)
+        self.assertIn('Choose the evidence BEFORE the opening', letter_prompt)
+        self.assertIn('Use at most one academic example', letter_prompt)
         self.assertIn('concrete use case', letter_prompt)
-        self.assertIn('Skip the discovery story', letter_prompt)
-        self.assertIn('indirect question formulas', letter_prompt)
-        self.assertIn('direct statements of interest', review_prompt)
+        self.assertIn('Do not tell how the applicant found the job', letter_prompt)
+        self.assertIn('rhetorical questions', review_prompt)
         self.assertIn('multiple academic examples', review_prompt)
         self.assertIn('Stay fair to former colleagues', letter_prompt)
         self.assertIn('explain legal pathways', letter_prompt)
@@ -3186,13 +3194,30 @@ class ApplicationEmailPromptAndValidationTests(unittest.TestCase):
         letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
         review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
         self.assertIn('Write like a person, not a template', letter_prompt)
-        self.assertIn('Warm human opening + link to the employer', letter_prompt)
+        self.assertIn('Strongest evidence + link to the employer', letter_prompt)
         self.assertIn('Repetitive abstract bridge formulas', letter_prompt)
-        self.assertIn('save concrete stories strictly for `examples`', letter_prompt)
+        self.assertIn('continues the opening\'s evidence with new facts', letter_prompt)
         self.assertIn('robotic, or bureaucratic openings', review_prompt)
         # Copyable connector formulas from earlier prompt versions ended up in every letter.
         for formula in ('Am meisten reizt mich dabei', 'reizt mich besonders, weil', 'Gerade deshalb ...",'):
             self.assertNotIn(formula, letter_prompt)
+
+    def test_letter_plan_names_only_offered_slots_and_stays_out_of_the_letter(self):
+        inp = inputs()
+        base = CvDocument.model_validate(inp.base_cv)
+        evidence = pipeline.build_evidence(base, inp.profile)
+        groups, response = pipeline._letter_contract(base, evidence)
+        output = slot_letter_reply(response.model_json_schema(), letter_reply())
+        without_plan = pipeline._letter_from_slots(output, response, groups, evidence, inp, base, base)
+        output['evidence_plan'] = {
+            'main_work': 'Plan exhibits', 'product_and_users': 'Museum visitors', 'comparison': 'work-1 is closest',
+            'opening_slot': next(iter(groups)), 'second_slot': None,
+        }
+        planned = pipeline._letter_from_slots(output, response, groups, evidence, inp, base, base)
+        self.assertEqual(planned.model_dump(), without_plan.model_dump())
+        output['evidence_plan']['opening_slot'] = 'work-unknown'
+        with self.assertRaises(ValidationError):
+            pipeline._letter_from_slots(output, response, groups, evidence, inp, base, base)
 
     def test_letter_from_slots_populates_and_validates_email_body(self):
         inp = inputs()
@@ -3369,26 +3394,26 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         oversized = replace(inputs(), profile={**inputs().profile, 'custom_instructions': 'x' * (limit + 1)})
         self.assertEqual(len(pipeline._voice(oversized)['custom_instructions']), limit)
 
-    def test_letter_and_review_prompts_require_a_job_link_for_the_opening_detail(self):
-        letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
-        review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
-        self.assertIn('The link must be a shared task, tool, language, subject, or group of people', letter_prompt)
-        self.assertIn('If no detail passes', letter_prompt)
-        self.assertIn('Check the personal detail in the opening', review_prompt)
-        # Asking for a general motivation made every letter open with the same belief.
+    def test_letter_opening_leads_with_the_closest_evidence_and_only_relevant_stories(self):
+        letter_prompt = ' '.join((pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8').split())
+        review_prompt = ' '.join((pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8').split())
+        self.assertIn('Surprise, travel, personal circumstances, and a shared subject word are not relevance', letter_prompt)
+        self.assertIn('This rule outranks any story VOICE suggests', letter_prompt)
+        self.assertIn('Never withhold the result to create suspense', letter_prompt)
+        self.assertIn('Prefer paid work when two examples are equally close', letter_prompt)
+        self.assertIn('study project, labelled as such', letter_prompt)
+        self.assertIn('When VOICE asks for a personal introduction, the first sentence gives it', letter_prompt)
+        self.assertIn('Without that request, leave the name out', letter_prompt)
+        self.assertIn('Keep a one-sentence personal introduction', review_prompt)
+        self.assertIn('Never add dialogue, feelings, reactions, causes', letter_prompt)
+        self.assertIn('not that someone used it', letter_prompt)
+        self.assertIn('study project leads when its task, users, or kind of product is clearly closer', letter_prompt)
+        self.assertIn('study project may lead when it is clearly closer', review_prompt)
+        self.assertNotIn('naming no former employer', letter_prompt)
+        self.assertIn('Do not replace concrete work with a general statement of interest', review_prompt)
+        self.assertIn('shows no work or judgment JOB needs', review_prompt)
         self.assertNotIn('what energizes them', letter_prompt)
         self.assertNotIn('what drives them', letter_prompt)
-
-    def test_letter_opening_prefers_work_and_keeps_study_projects_as_a_fallback(self):
-        letter_prompt = (pipeline.PROMPTS / 'letter.txt').read_text(encoding='utf-8')
-        review_prompt = (pipeline.PROMPTS / 'review.txt').read_text(encoding='utf-8')
-        self.assertIn('Look at paid work first', letter_prompt)
-        self.assertLess(letter_prompt.index('Look at paid work first'),
-                        letter_prompt.index('A study or team project is the last choice'))
-        # Applicants without linked work can still open with coursework, labelled as such.
-        self.assertIn('Open with one only when no work or personal detail', letter_prompt)
-        self.assertIn('a study or team project, say so', letter_prompt)
-        self.assertIn('If it is a study project although EVIDENCE has', review_prompt)
 
     def test_plain_strips_soft_hyphens_and_reading_order_ignores_soft_hyphens(self):
         from hiring_scraper.app.application_pdf import _reading_order_check
@@ -4189,12 +4214,13 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
         evidence = pipeline.build_evidence(base, inp.profile)
         _, response = pipeline._letter_contract(base, evidence)
         field_order = list(response.model_fields)
+        self.assertLess(field_order.index('evidence_plan'), field_order.index('motivation'))
         self.assertLess(field_order.index('motivation'), field_order.index('examples'))
         self.assertLess(field_order.index('examples'), field_order.index('fit'))
         self.assertLess(field_order.index('fit'), field_order.index('closing'))
         self.assertLess(field_order.index('closing'), field_order.index('email_body'))
 
-    def test_letter_allows_warm_personal_opening_and_blocks_bloated_or_duplicate_p1(self):
+    def test_letter_allows_story_continued_in_paragraph_two_and_blocks_bloated_opening(self):
         inp = replace(inputs(), language='de', profile={
             **inputs().profile,
             'application_personalization': {
@@ -4232,15 +4258,14 @@ class GermanCvQualityRegressionTests(unittest.TestCase):
             pipeline._letter_draft(bloated, inp, base)
         self.assertIn('letter_motivation_too_long', bloat_ctx.exception.codes)
 
-        # Paragraph 1 narrating the same former employer already covered in Paragraph 2 is blocked.
-        dup_story = deepcopy(warm)
-        dup_story['paragraphs'][0]['text'] = (
-            'ich bin Eli und habe bei Sedge Workshop bereits genau an dieser Schnittstelle gearbeitet. '
+        story = deepcopy(warm)
+        story['paragraphs'][0]['text'] = (
+            'bei Sedge Workshop sollte ich eine fertige Station betreuen, doch die Gäste nutzten sie anders als geplant. '
             'Bei XPOSE360 möchte ich digitale Kundenprojekte begleiten.'
         )
-        with self.assertRaises(pipeline._InvalidResponse) as dup_ctx:
-            pipeline._letter_draft(dup_story, inp, base)
-        self.assertIn('letter_motivation_repeats_example', dup_ctx.exception.codes)
+        opened = pipeline._letter_draft(story, inp, base)
+        self.assertTrue(opened.paragraphs[0].text.startswith('bei Sedge Workshop'))
+        self.assertIn('Sedge Workshop', opened.paragraphs[1].text)
 
     def test_email_body_flags_merged_logistics_and_letter_p1_duplication_while_allowing_closing_invitation(self):
         inp = replace(inputs(), language='de', job={

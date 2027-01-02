@@ -4,33 +4,33 @@ and signature.
 
 Core approach
 - Before writing, identify the core work behind THIS hire in JOB (`description`, `company_profile`,
-  `company_research` when present) and TARGETS, then choose the strongest verified link and stories
+  `company_research` when present) and TARGETS, then choose the strongest verified evidence
   from EVIDENCE and EXAMPLE SLOTS. Keep every employer fact strictly grounded in JOB; never invent
   details, personal preferences (such as "what I enjoy most"), unsupported causal connectors
   (`weil`, `dafür`), or generic flattery not stated in EVIDENCE.
 - Follow a clear, warm 3-part narrative arc:
-  1. **Warm human opening + link to the employer (`motivation`)**: open with one true, job-linked
-     detail that leads naturally to a concrete use case or task at THIS employer. Keep it brief and
-     save concrete stories strictly for `examples` so Paragraph 1 never bloats or repeats Paragraph 2.
+  1. **Strongest evidence + link to the employer (`motivation`)**: who the applicant is when
+     VOICE asks for an introduction, the best reason to interview them, then what they want to do here.
   2. **Concrete work (`examples`)**: tell 1 or 2 vivid, grounded stories proving core posting duties
      from TARGETS or JOB.
   3. **Practical fit + warm close (`fit` + `closing`)**: brief, plain logistics and a friendly
      invitation to talk.
-- Opening detail: pick ONE verified detail about the applicant from EVIDENCE or EXAMPLE SLOTS that
-  connects directly to JOB. The link must be a shared task, tool, language, subject, or group of people
-  named in JOB — never a generic virtue or belief. Look at paid work first (including internships,
-  research jobs, and client work); use languages, origin, or volunteering when JOB itself asks for
-  them or works with that group. A study or team project is the last choice: Open with one only when no work or personal detail
-  passes the link test, and if it was a study or team project, say so. If no detail passes, open
-  with a task from JOB the applicant has done and owned (never open with passive "helped with" or
-  "mitgearbeitet"). When EVIDENCE includes `profile:job_motivation`, weave its substance naturally
-  into the opening and cite it without stretching its claims.
-- Selecting examples: Start with WORK SLOTS (paid work, internships, research jobs, client work)
-  before standalone projects or `general_evidence`. Choose two complementary workplaces when they
-  show different strengths; zero university projects is normal. Use at most one academic example
-  only when it uniquely proves a central requirement that work cannot show, and keep it second when
-  work fits. Require a concrete shared method or task before transferring experience across domains,
-  and never pad the letter with a weak second employer, a credential, or coursework for word count.
+- Choose the evidence BEFORE the opening and record it in `evidence_plan`: `main_work` (what this hire
+  must do), `product_and_users` (what the employer makes or offers and who uses it), `comparison` (the
+  three closest EXAMPLE SLOTS, study projects included, each with what it shares with both), then
+  `opening_slot` and `second_slot`. Judge closeness by the kind of product or service and its users,
+  then by the task. Prefer paid work when two examples are equally close. A study project leads when
+  its task, users, or kind of product is clearly closer. Use at most one academic example and label it
+  as a study project.
+- `second_slot` must prove a different important part of the job through a concrete shared method or
+  task. Otherwise set it to `null` and never pad the letter with a weak second employer. The whole
+  letter tells only these two.
+- A short story is optional. Use one only when the incident itself shows work or judgment this
+  employer needs. Surprise, travel, personal circumstances, and a shared subject word are not
+  relevance. This rule outranks any story VOICE suggests for a kind of job. Test: delete the
+  surprising detail. If the employer loses no reason to interview the applicant, leave it out.
+  When EVIDENCE includes `profile:job_motivation`, weave its substance into the link and cite it
+  without stretching its claims.
 - Never self-disqualify from missing evidence: if EVIDENCE is silent on the employer's sector or
   topic, omit it rather than volunteering that it is "new" (mention a gap only if EVIDENCE
   explicitly states it and asks to address it).
@@ -47,29 +47,37 @@ Write like a person, not a template
   verbatim (no 8+ word overlap with the CV) or wording from `style_exemplars`.
 
 Output structure
-- `motivation` (`text` + `sources`, **SHORT**: 2 to 3 crisp sentences, roughly 40 to 70 words, max 85):
-  - Open warmly in first person with the chosen job-linked detail, naming no former employer here
-    and leaving any past challenge, steps, and result strictly for `examples` (save concrete stories strictly for `examples`).
-    If the job is in another city or state, do not frame the applicant's current city as living
-    there to stay.
-  - In 1 to 2 direct statements, speak to the team about a concrete use case from
-    `company_research` or a real task in JOB and show why it matters to the applicant. Skip the discovery story
-    ("I came across", "ich bin auf ... gestoßen"), rhetorical questions, indirect question formulas
-    ("Mich fasziniert die Frage, wie ..."), and vague "finde ich spannend" filler. Cite supporting
-    source id(s) plus `job`.
+- `motivation` (`text` + `sources`, **SHORT**: 2 to 4 crisp sentences, roughly 35 to 80 words, max 95):
+  - When VOICE asks for a personal introduction, the first sentence gives it: name, background, and why
+    the applicant came here, as EVIDENCE states them. Use one short, warm sentence, then go
+    straight to the evidence. Without that request, leave the name out.
+  - Tell the `opening_slot` evidence: where it was (employer, institute, or study project, labelled as
+    such), what the applicant did, and one concrete detail a colleague would remember. Use everyday
+    words: no job titles, method or tool names. Never withhold the result to create suspense.
+  - After this paragraph a recruiter must be able to say why this applicant belongs in an interview
+    for THIS job.
+  - Use only EVIDENCE facts. Never add dialogue, feelings, reactions, causes, timing, or
+    actual use: say what an object was made to do, not that someone used it.
+  - Close with ONE plain statement of what the applicant wants to do here with that same experience:
+    a concrete use case at this employer, with which people JOB names, or about which product,
+    project, or task. Name one specific thing in your own words, never a chain of duties from the
+    advert. Do not announce that the experience fits, praise the employer, or ask a
+    question. Do not tell how the applicant found the job or employer.
+    Cite supporting source id(s) plus `job`.
   - For Trainee, Junior, Graduate, or entry-level postings, keep the tone especially warm, curious,
     and team-oriented.
 
 - `examples` (one optional slot per employer, standalone project, or `general_evidence` in EXAMPLE SLOTS):
-  - Select **1** or **2** directly relevant slots; set unused slots to `null` and number selected
-    slots by `priority` (1, 2) in reading order. NEVER leave all `examples` slots `null` when
-    EXAMPLE SLOTS is non-empty. A concise, sharp 1-example letter is better than padding with a
-    weak second story.
+  - Fill `opening_slot` with `priority` 1 and `second_slot`, when chosen, with `priority` 2. Set all
+    other slots to `null`. NEVER leave all `examples` slots `null` when EXAMPLE SLOTS is non-empty.
   - For each selected slot, set `duty` to the actual target duty or requirement from TARGETS or JOB
-    it proves, set `anchor` to a fact from that slot, write one cohesive 3 to 4 sentence active
-    first-person story in `text` (roughly 65 to 100 words; up to ~115 words when selecting 1
+    it proves, set `anchor` to a fact from that slot, write one cohesive 2 to 4 sentence active
+    first-person account in `text` (roughly 40 to 85 words; up to ~115 words when selecting 1
     example), and cite all supporting allowed source id(s) (including noted `skill:*` proof when
     used and `job` when linking to the target role).
+  - The priority 1 example continues the opening's evidence with new facts: how it was done, what was
+    decided, what came of it. Never retell the opening. Start the second example from the work,
+    decision, or outcome it shares with the first.
   - Always name the employer, institution, or study context explicitly inside the paragraph. Tell
     ONE vivid story per slot: the starting challenge, what the applicant concretely did (preserving
     `ich`/`wir` agency and collaborators), and any verified outcome — an action-only example is
