@@ -111,10 +111,10 @@ class ArbeitnowTests(unittest.TestCase):
         for label in ('Munich', 'München, Bayern, Deutschland', 'Walldorf', 'Berlin Office (Hybrid)', 'Germany Remote',
                       'Darmstadt, DE', '10115 Berlin', 'Berlin / München', 'Kehl, Baden-Württemberg', 'Frankfurt a.M.',
                       'Freiburg i. Br.', 'Eschborn bei Frankfurt', 'Bayern', 'Deutschlandweit', 'Lindenberg im Allgäu',
-                      'Berlin, BE', 'Munich, BY', 'Frankfurt am Main, HE'):
+                      'Remote, Berlin', 'Hybrid / München', '10115, Berlin', 'Berlin, BE', 'Munich, BY', 'Frankfurt am Main, HE'):
             with self.subTest(label=label):
                 self.assertEqual(places.workplace_country(label), 'DE')
-        for label in ('London', 'Amsterdam', 'Zurich', 'Paris, France', 'Vienna', 'Salzburg', 'Brussels, BE', 'Berlin, NH', 'Homeoffice', 'Remote (EU)', ''):
+        for label in ('London', 'Amsterdam', 'Zurich', 'Paris, France', 'Vienna', 'Salzburg', 'Remote, London', 'Remote, Hybrid', 'Brussels, BE', 'Berlin, NH', 'Homeoffice', 'Remote (EU)', ''):
             with self.subTest(label=label):
                 self.assertNotEqual(places.workplace_country(label), 'DE')
 

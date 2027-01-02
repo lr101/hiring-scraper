@@ -113,8 +113,9 @@ def workplace_country(label: str) -> str | None:
         return 'DE' if 'DE' in countries else sorted(countries)[0]
     if _REGION_CODE_RE.search(label.strip()):
         return None
-    first, *others = _WORKPLACE_PART_RE.split(_WORKPLACE_NOISE_RE.sub(' ', label))
-    place = ' '.join(first.split()).strip(' -–')
+    parts = (' '.join(part.split()).strip(' -–') for part in
+             _WORKPLACE_PART_RE.split(_WORKPLACE_NOISE_RE.sub(' ', label)))
+    place, *others = [part for part in parts if part] or ['']
     key = place.casefold()
     if key in _FOREIGN_CITIES:
         return None if others else _FOREIGN_CITIES[key]
