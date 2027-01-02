@@ -187,7 +187,7 @@ IMPRINT_LABELS = frozenset(phrase(
     'Anbieter Diensteanbieter Dienstanbieter Betreiber Herausgeber Inhaber Verantwortlich Verantwortlicher für den '
     'Inhalt der die das dieser diese Website Webseite Internetseite Seite Seiten ist im Sinne des Gesetzes Kontakt '
     'Adresse Company Provider Publisher Responsible').split())
-OPERATOR_LABELS = frozenset({'betreiber', 'anbieter', 'diensteanbieter', 'dienstanbieter', 'herausgeber'})
+OPERATOR_LABEL = re.compile(r'\b(?:\w+-)?\w*(?:betreiber(?:in)?|anbieter(?:in)?|herausgeber(?:in)?)\b', re.I)
 PARTNER_WORDS = frozenset({'co', 'cie', 'compagnie'})
 LEGAL_FORMS = {'gmbh', 'ag', 'kg', 'ug', 'gbr', 'ohg'}
 OPERATOR_FORMS = frozenset(LEGAL_FORMS | {'eg', 'ggmbh', 'kgaa', 'mbh', 'partg', 'se'})
@@ -235,17 +235,18 @@ def _imprint_names_employer(candidate: dict, doc: OwnerDocument, url: str) -> bo
             PARKED.search(text) or DIRECTORY.search(text)):
         return None
     name = name[:forms[-1] + 1]
-    named, first_text, label = [], True, False
+    named, first_text, labelled = [], True, False
     for line, heading in doc.imprint_lines():
-        words = _entity_words(line)
-        label = label or bool(words) and words[0] in OPERATOR_LABELS
-        if not set(words) & OPERATOR_FORMS:
-            label = label and set(words) <= IMPRINT_LABELS
-            continue
-        if heading or first_text or label:
-            named.append(_names_entity(name, words))
-        first_text = first_text and heading
-        label = False
+        for index, part in enumerate(OPERATOR_LABEL.split(line)):
+            labelled = labelled or index > 0
+            words = _entity_words(part)
+            if not set(words) & OPERATOR_FORMS:
+                labelled = labelled and set(words) <= IMPRINT_LABELS
+                continue
+            if heading or first_text or labelled:
+                named.append(_names_entity(name, words))
+            first_text = first_text and heading
+            labelled = False
     return all(named) if named else None
 
 

@@ -149,6 +149,8 @@ class PostingLeadVerificationTests(unittest.TestCase):
                                ('<h1>Acme <span>Pumpen</span> GmbH</h1><p>Betreiber: Acme Holding AG</p>', False),
                                ('<h1>Acme Pumpen GmbH</h1><h2>Betreiber: Acme Holding AG</h2>', False),
                                ('<p>Acme Pumpen GmbH</p><p>Betreiber:<br>Acme Holding AG</p>', False),
+                               ('<p>Acme Pumpen GmbH – Betreiber: Acme Holding AG</p>', False),
+                               ('<p>Acme Pumpen GmbH</p><p>Website-Betreiber: Acme Holding AG</p>', False),
                                ('<p>Betreiber der Website ist die Acme Pumpen GmbH</p>', True),
                                ('<p>Acme Pumpen GmbH</p><p>Hausbank: Nord Bank AG</p>', True)):
             pages = company_site('acme.de', '')
