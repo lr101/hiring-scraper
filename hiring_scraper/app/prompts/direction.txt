@@ -6,13 +6,19 @@ these rules differ from the opening, example selection, or review rules above, t
 Truthfulness, output structure, length, punctuation, and language rules stay as they are. The CV and
 the application email are not affected.
 
-- `motivation` answers why this field. Build it on `profile:direction_motivation` when EVIDENCE has
-  it, in the applicant's meaning and strength, and cite it. It is raw material, not text to paste:
-  take only the part this job touches and express it through one specific task in JOB, in new words.
-  Two letters to two employers must not open with the same sentence. Say plainly, in one short clause, that this is a deliberate change of direction. That is a
-  decision, not a weakness: no apology, no list of what is missing, no "although" or "despite".
-  When `profile:direction_motivation` is absent, do not invent an interest. Connect one task in JOB
-  to work in EVIDENCE that the applicant did and wants to continue in this field.
+- Fill `evidence_plan` as described above, but judge closeness by the activity a duty in JOB asks
+  for, because product and users will rarely match. `opening_slot` is the strongest parallel. Its
+  account belongs in `examples`, not in `motivation`.
+- `motivation` answers why this field, in 2 to 4 sentences. Keep the personal introduction first
+  when VOICE asks for one, then give the reason instead of the `opening_slot` evidence. Build it on
+  `profile:direction_motivation` when EVIDENCE has it, in the applicant's meaning and strength, and
+  cite it. It is raw material, not text to paste: take only the part this job touches and express it
+  through one specific task in JOB, in new words. Two letters to two employers must not open with
+  the same sentence. Say plainly, in one short clause, that this is a deliberate change of
+  direction. That is a decision, not a weakness: no apology, no list of what is missing, no
+  "although" or "despite". When `profile:direction_motivation` is absent, do not invent an interest.
+  Connect one task in JOB to work in EVIDENCE that the applicant did and wants to continue in this
+  field.
 - `examples` answer why it could work. Choose work where the applicant did the same kind of task a
   duty in JOB asks for, even though the subject was different. Judge by the activity itself, not by
   shared buzzwords. Tell what happened, then name in one plain sentence which duty in this job needs
@@ -20,9 +26,9 @@ the application email are not affected.
   learning something technical for a job under real conditions, that is a good second example or a
   short supporting sentence, because it shows how the missing subject knowledge will be closed.
 - Never claim or imply knowledge of this field: no experience with its standards, laws, frameworks,
-  tools, audits, or certificates unless EVIDENCE states it. A standard or law named in JOB may appear
-  only as something the applicant will work with or learn. Never relabel past work with this field's
-  vocabulary.
+  tools, audits, or certificates unless EVIDENCE states it. A standard or law named in JOB may
+  appear only as something the applicant will work with or learn. Never relabel past work with this
+  field's vocabulary.
 - State readiness to learn once at most, as something concrete, and only as far as
   `profile:direction_motivation` or EVIDENCE supports it.
 - No threat scenarios, statistics, or general statements about why this field matters today. The
