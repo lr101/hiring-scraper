@@ -120,7 +120,7 @@ def _identity(candidate: dict, doc: Document, url: str, method: str, lead_url: s
 
 INLINE_TAGS = frozenset({'a', 'abbr', 'b', 'bdi', 'em', 'font', 'i', 'mark', 'nobr', 'small', 'span', 'strong', 'sub',
                          'sup', 'u', 'wbr'})
-PARTNERSHIP_TAIL = re.compile(r'\s*(?:&|\+|u\.|und\b|co\b)', re.I)
+PARTNERSHIP_TAIL = re.compile(r'\s*(?:&|\+|u\.|und\b|co\b|cie\b)', re.I)
 
 
 class OwnerDocument(Document):
@@ -128,28 +128,19 @@ class OwnerDocument(Document):
         super().__init__()
         self.excluded = []
         self.line_parts = [[]]
-        self.heading_lines = set()
 
-    @property
-    def lines(self) -> list[str]:
-        """The visible body text as a reader sees it, one entry per block."""
+    def imprint_lines(self) -> list[tuple[str, bool]]:
+        """Each block of visible text before credits and disclaimers, and whether it is a heading."""
         lines = []
         for parts in self.line_parts:
-            line = ' '.join(''.join(parts).split())
-            if lines and PARTNERSHIP_TAIL.match(line):
-                lines[-1] += ' ' + line
-            elif line:
-                lines.append(line)
-        return lines
-
-    def operator_lines(self) -> tuple[list[str], list[str]]:
-        """Text and heading lines before credits and disclaimers."""
-        text, headings = [], []
-        for line in self.lines:
+            line = ' '.join(''.join(text for text, _ in parts).split())
             if IMPRINT_CREDITS.match(line):
                 break
-            (headings if line in self.heading_lines else text).append(line)
-        return text, headings
+            if lines and PARTNERSHIP_TAIL.match(line):
+                lines[-1] = (lines[-1][0] + ' ' + line, lines[-1][1])
+            elif line:
+                lines.append((line, any(heading for _, heading in parts)))
+        return lines
 
     def _break_line(self, tag):
         if tag not in INLINE_TAGS and self.line_parts[-1]:
@@ -158,9 +149,7 @@ class OwnerDocument(Document):
     def handle_data(self, data):
         super().handle_data(data)
         if not self.hidden and not self.in_title:
-            self.line_parts[-1].append(data)
-            if self.in_heading:
-                self.heading_lines.add(' '.join(data.split()))
+            self.line_parts[-1].append((data, self.in_heading))
 
     def handle_starttag(self, tag, attrs):
         self._break_line(tag)
@@ -198,6 +187,8 @@ IMPRINT_LABELS = frozenset(phrase(
     'Anbieter Diensteanbieter Dienstanbieter Betreiber Herausgeber Inhaber Verantwortlich Verantwortlicher für den '
     'Inhalt der die das dieser diese Website Webseite Internetseite Seite Seiten ist im Sinne des Gesetzes Kontakt '
     'Adresse Company Provider Publisher Responsible').split())
+OPERATOR_LABELS = frozenset({'betreiber', 'anbieter', 'diensteanbieter', 'dienstanbieter', 'herausgeber'})
+PARTNER_WORDS = frozenset({'co', 'cie', 'compagnie'})
 LEGAL_FORMS = {'gmbh', 'ag', 'kg', 'ug', 'gbr', 'ohg'}
 OPERATOR_FORMS = frozenset(LEGAL_FORMS | {'eg', 'ggmbh', 'kgaa', 'mbh', 'partg', 'se'})
 INDUSTRY_WORDS = GENERIC_NAME | {'metallbau', 'elektrotechnik', 'zimmerei', 'holzbau',
@@ -227,11 +218,13 @@ def _legal_match(candidate: dict, text: str) -> bool:
 
 
 def _entity_words(value: str) -> list[str]:
-    return [word for word in phrase(re.sub(r'\bu\.?\s+(?=co\b)', '', value, flags=re.I)).split() if word != 'und']
+    return [word for word in phrase(re.sub(r'\bu(?:\.\s*|\s+)(?=(?:co|cie)\b)', '', value, flags=re.I)).split() if word != 'und']
 
 
 def _imprint_names_employer(candidate: dict, doc: OwnerDocument, url: str) -> bool | None:
-    """Whether the first legal entity in the imprint's text, and in its headings, is exactly this employer.
+    """Whether the legal entities an imprint presents as its operator are all exactly this employer.
+
+    These are the first one in the text, those in headings and those labelled as operator.
 
     None means the imprint does not settle it, so other evidence may.
     """
@@ -242,19 +235,24 @@ def _imprint_names_employer(candidate: dict, doc: OwnerDocument, url: str) -> bo
             PARKED.search(text) or DIRECTORY.search(text)):
         return None
     name = name[:forms[-1] + 1]
-    verdicts = {_first_entity_is(name, lines) for lines in doc.operator_lines()}
-    return False if False in verdicts else True if True in verdicts else None
-
-
-def _first_entity_is(name: list[str], lines: list[str]) -> bool | None:
-    for line in lines:
+    named, first_text, label = [], True, False
+    for line, heading in doc.imprint_lines():
         words = _entity_words(line)
+        label = label or bool(words) and words[0] in OPERATOR_LABELS
         if not set(words) & OPERATOR_FORMS:
+            label = label and set(words) <= IMPRINT_LABELS
             continue
-        while words and words[0] in IMPRINT_LABELS and words[:len(name)] != name:
-            words.pop(0)
-        return words[:len(name)] == name and not set(words[len(name):len(name) + 1]) & (OPERATOR_FORMS | {'co'})
-    return None
+        if heading or first_text or label:
+            named.append(_names_entity(name, words))
+        first_text = first_text and heading
+        label = False
+    return all(named) if named else None
+
+
+def _names_entity(name: list[str], words: list[str]) -> bool:
+    while words and words[0] in IMPRINT_LABELS and words[:len(name)] != name:
+        words = words[1:]
+    return words[:len(name)] == name and not set(words[len(name):len(name) + 1]) & (OPERATOR_FORMS | PARTNER_WORDS)
 
 
 def _brand_tokens(candidate: dict) -> set[str]:

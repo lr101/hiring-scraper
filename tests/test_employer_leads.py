@@ -106,7 +106,7 @@ class PostingLeadVerificationTests(unittest.TestCase):
     def test_inline_markup_and_line_breaks_do_not_shorten_the_operator(self):
         for imprint in ('<strong>Acme Pumpen GmbH</strong> &amp; Co. KG', '<b>Acme Pumpen GmbH</b><br>&amp; Co. KG',
                         '<span>Acme</span> <span>Pumpen GmbH</span><br>und Co. KG', 'Acme Pumpen GmbH u. Co. KG',
-                        'Acme Pumpen GmbH<br>u. Co. KG'):
+                        'Acme Pumpen GmbH<br>u. Co. KG', 'Acme Pumpen GmbH u.Co. KG'):
             with self.subTest(imprint=imprint):
                 self.assertFalse(self.verify('Acme Pumpen GmbH', 'acme.de', imprint)['accepted'])
                 self.assertTrue(self.verify('Acme Pumpen GmbH & Co. KG', 'acme.de', imprint)['accepted'])
@@ -145,7 +145,12 @@ class PostingLeadVerificationTests(unittest.TestCase):
         for body, accepted in (('<h1>Impressum</h1><p>Acme Pumpen GmbH</p>', True),
                                ('<h1>Acme Pumpen GmbH</h1><p>Hafenweg 1</p>', True),
                                ('<h1>Acme Pumpen GmbH</h1><p>Betreiber: Acme Holding AG</p>', False),
-                               ('<h1>Acme Holding AG</h1><p>Acme Pumpen GmbH</p>', False)):
+                               ('<h1>Acme Holding AG</h1><p>Acme Pumpen GmbH</p>', False),
+                               ('<h1>Acme <span>Pumpen GmbH</span></h1><p>Betreiber: Acme Holding AG</p>', False),
+                               ('<h1>Acme Pumpen GmbH</h1><h2>Betreiber: Acme Holding AG</h2>', False),
+                               ('<p>Acme Pumpen GmbH</p><p>Betreiber:<br>Acme Holding AG</p>', False),
+                               ('<p>Betreiber der Website ist die Acme Pumpen GmbH</p>', True),
+                               ('<p>Acme Pumpen GmbH</p><p>Hausbank: Nord Bank AG</p>', True)):
             pages = company_site('acme.de', '')
             pages['https://acme.de/impressum'] = f'<title>Acme Pumpen GmbH</title>{body}'
             with self.subTest(body=body):
