@@ -1,0 +1,104 @@
+import unittest
+
+from hiring_scraper.app.employer_leads import MAX_LEADS, employer_leads, has_website_lead
+from hiring_scraper.website_discovery import OwnerDocument, discover_missing_websites, verify_lead
+
+
+def posting(description, *locations, employer_type='unverified_employer'):
+    return {'description': description, 'locations': [{'label': label} for label in locations],
+            'raw_metadata': {'employer_type': employer_type}}
+
+
+class Site:
+    def __init__(self, pages):
+        self.pages = pages
+        self.records = []
+
+    def get(self, url):
+        self.records.append(url)
+        body = self.pages.get(url)
+        if body is None:
+            return {'state': 'http_error', 'status': 404}, b''
+        return {'state': 'ok', 'final_url': url, 'content_type': 'text/html'}, body.encode()
+
+
+def company_site(domain, imprint, title='Startseite'):
+    return {f'https://{domain}/': f'<title>{title}</title><p>Willkommen</p><a href="/impressum">Impressum</a>',
+            f'https://{domain}/impressum': f'<title>Impressum</title><p>{imprint}</p>'}
+
+
+class EmployerLeadTests(unittest.TestCase):
+    def test_reads_plain_and_obfuscated_addresses_with_the_workplace(self):
+        leads = employer_leads('Acme Pumpen GmbH', [
+            posting('Bewerbung an jobs(at)acme-pumpen[dot]de, mehr auf www.acme-pumpen.de/karriere.', 'Kehl, 77694')])
+        self.assertEqual(leads.urls, (('posting_email', 'https://acme-pumpen.de/'),))
+        self.assertEqual(leads.emails, ('jobs@acme-pumpen.de',))
+        self.assertEqual((leads.city, leads.postcode), ('Kehl', '77694'))
+
+    def test_shared_hosts_are_never_leads(self):
+        text = ('acme@gmail.com max@web.de info@arbeitsagentur.de https://recruitingapp-5074.de.umantis.com/Jobs/1 '
+                'https://acme.dvinci.de/jobs https://acme.jobs.personio.de/job/1 https://www.youtube.com/acme '
+                'https://www.linkedin.com/company/acme https://bit.ly/3acme http://127.0.0.1/acme')
+        self.assertEqual(employer_leads('Acme GmbH', [posting(text)]).urls, ())
+        self.assertTrue(has_website_lead('Acme GmbH', posting(text + ' www.acme.de')))
+
+    def test_agency_postings_are_ignored(self):
+        self.assertFalse(has_website_lead('Acme GmbH', posting('job@acme.de', employer_type='agency')))
+        self.assertEqual(employer_leads('Acme GmbH', [
+            posting('job@acme.de', 'Ulm, 89073', employer_type='agency')]).city, None)
+
+    def test_the_company_domain_survives_the_cap(self):
+        text = ' '.join(f'https://partner{index}.de' for index in range(MAX_LEADS + 3))
+        leads = employer_leads('Zeppelin Werk GmbH', [posting(text + ' https://jobs.zeppelin-werk.de/42')])
+        self.assertEqual(len(leads.urls), MAX_LEADS)
+        self.assertEqual(leads.urls[0], ('posting_link', 'https://zeppelin-werk.de/'))
+
+    def test_workplace_city_and_postcode_come_from_one_location(self):
+        leads = employer_leads('Acme GmbH', [
+            posting('', 'Ulm, 89073'), posting('', 'Kehl, 77694'), posting('', 'Ulm, 89073')])
+        self.assertEqual((leads.city, leads.postcode), ('Ulm', '89073'))
+
+
+class PostingLeadVerificationTests(unittest.TestCase):
+    def verify(self, name, domain, imprint, method='posting_email', **tags):
+        return verify_lead({'source_id': '1', 'name': name, 'tags': tags}, f'https://{domain}/',
+                           Site(company_site(domain, imprint)), method)
+
+    def test_an_imprint_with_the_exact_legal_name_verifies_a_branch_workplace(self):
+        decision = self.verify('Acme Pumpen GmbH & Co. KG', 'acme-pumpen.de',
+                               'Acme Pumpen GmbH und Co. KG, Hafenweg 1, 20095 Hamburg', **{'addr:city': 'Kehl'})
+        self.assertTrue(decision['accepted'], decision)
+        self.assertEqual(decision['website_url'], 'https://acme-pumpen.de/')
+
+    def test_a_parent_company_or_other_legal_entity_is_rejected(self):
+        for name, domain, imprint in (
+                ('FairNetz GmbH', 'stadtwerke-reutlingen.de', 'Stadtwerke Reutlingen GmbH und FairNetz GmbH'),
+                ('Acme Pumpen GmbH', 'acme-pumpen.de', 'Acme Holding AG, Hafenweg 1, 20095 Hamburg')):
+            with self.subTest(name=name):
+                self.assertFalse(self.verify(name, domain, imprint)['accepted'])
+
+    def test_search_results_keep_the_stricter_location_check(self):
+        self.assertFalse(self.verify('Acme Pumpen GmbH', 'acme-pumpen.de', 'Acme Pumpen GmbH, 20095 Hamburg',
+                                     method='search')['accepted'])
+
+    def test_two_verified_domains_stay_unresolved(self):
+        pages = {**company_site('acme-pumpen.de', 'Acme Pumpen GmbH'),
+                 **company_site('acme-pumpen.com', 'Acme Pumpen GmbH')}
+        leads = (('posting_email', 'https://acme-pumpen.de/'), ('posting_link', 'https://acme-pumpen.com/'))
+        candidate = {'source_id': '1', 'name': 'Acme Pumpen GmbH', 'tags': {}, 'posting_leads': leads}
+        discover_missing_websites([candidate], Site(pages))
+        self.assertIsNone(candidate.get('website_url'))
+
+        candidate['posting_leads'] = leads[1:]
+        discover_missing_websites([candidate], Site(pages))
+        self.assertEqual(candidate['website_url'], 'https://acme-pumpen.com/')
+        self.assertEqual(candidate['domain_match_method'], 'posting_link_verified_page')
+
+    def test_valueless_attributes_do_not_break_the_reader(self):
+        document = OwnerDocument()
+        document.feed('<div class id><p>Acme GmbH</p></div>')
+        self.assertIn('Acme GmbH', ' '.join(document.text))
+
+
+if __name__ == '__main__':
+    unittest.main()

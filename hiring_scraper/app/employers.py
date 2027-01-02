@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
 from sqlalchemy import func, select, text
@@ -10,10 +10,12 @@ from sqlalchemy.orm import Session
 
 from hiring_scraper.app import source_changes
 from hiring_scraper.app.database import dialect_insert
+from hiring_scraper.app.employer_leads import has_website_lead, is_agency_posting
 from hiring_scraper.app.feed_deduplication import (
     canonical_feed_key, find_active_feed_by_canonical_key,
 )
 from hiring_scraper.app.models import Company, JobFeed, utcnow
+from hiring_scraper.website_discovery import configured_website_search
 
 _THIRD_PARTY_COMPANY_HOSTS = {
     "facebook.com", "glassdoor.com", "indeed.com", "jobware.de", "kununu.com",
@@ -177,6 +179,20 @@ def _register_direct_feed(session: Session, company: Company, url: str, now: dat
     return True
 
 
+def _queue_website_resolution(company: Company, job_data: dict, now: datetime) -> None:
+    if company.website_url or company.crawl_paused or is_agency_posting(job_data):
+        return
+    has_lead = has_website_lead(company.name, job_data)
+    if not has_lead and not configured_website_search():
+        return
+    company.posting_evidence_at = now
+    if company.homepage_resolution_next_at is None and company.homepage_resolution_attempts == 0:
+        days = 1 if has_lead else 7
+        offset = int.from_bytes(
+            hashlib.sha256(f"posting-homepage:{company.id}".encode()).digest()[:8], "big")
+        company.homepage_resolution_next_at = now + timedelta(seconds=offset % (days * 86400))
+
+
 def upsert_job_employer(session: Session, feed: JobFeed, job_data: dict,
                         now: datetime | None = None) -> Company | None:
     organization = hiring_organization(job_data)
@@ -270,6 +286,7 @@ def upsert_job_employer(session: Session, feed: JobFeed, job_data: dict,
             due = due.replace(tzinfo=timezone.utc)
         if is_new or due is None or due > now:
             company.next_discovery_at = now
+    _queue_website_resolution(company, job_data, now)
     if is_new or source_changes.tracked_values(company) != before:
         source_changes.companies_changed(session, [company.id])
     return company

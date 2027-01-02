@@ -29,6 +29,13 @@ GENERIC_NAME = {'software', 'media', 'security', 'transport', 'immobilien', 'man
                 'center', 'company', 'consulting', 'architekten', 'group', 'gruppe'}
 PARKED = re.compile(r'domain (?:is )?for sale|buy this domain|domain kaufen|domain steht zum verkauf', re.I)
 CONTACT = re.compile(r'impressum|imprint|kontakt|contact|about|uber.uns|ueber.uns', re.I)
+POSTING_METHODS = frozenset({'posting_email', 'posting_link'})
+EMAIL_METHODS = frozenset({'email', 'posting_email'})
+MATCH_METHODS = {
+    'email': 'osm_email_verified_page',
+    'posting_email': 'posting_email_verified_page',
+    'posting_link': 'posting_link_verified_page',
+}
 _SEARCH_LOCK = Lock()
 _LAST_SEARCH = 0.0
 
@@ -88,7 +95,7 @@ def _identity(candidate: dict, doc: Document, url: str, method: str, lead_url: s
         return False
     domain_tokens = tokens(host(url).replace('.', ' '))
     brand = bool(_brand_tokens(candidate) & domain_tokens)
-    email_same_host = method == 'email' and host(url) == host(lead_url)
+    email_same_host = method in EMAIL_METHODS and host(url) == host(lead_url)
     company_phrase = phrase(candidate['name'])
     legal_name = bool(set(company_phrase.split()) & {'gmbh', 'ag', 'kg', 'ug', 'gbr'})
     legal_match = not legal_name or (' ' + company_phrase + ' ') in (' ' + phrase(text) + ' ')
@@ -120,7 +127,7 @@ class OwnerDocument(Document):
         excluded = (tag in {'footer', 'nav', 'aside'} or
                     attributes.get('role') in {'contentinfo', 'navigation'} or
                     bool(re.search(r'(?:^|[\s_-])(?:footer|navigation)(?:$|[\s_-])',
-                                   attributes.get('class', '') + ' ' + attributes.get('id', ''), re.I)))
+                                   (attributes.get('class') or '') + ' ' + (attributes.get('id') or ''), re.I)))
         if tag in {'div', 'section', 'footer', 'nav', 'aside'}:
             self.excluded.append((tag, excluded))
             if excluded:
@@ -159,9 +166,21 @@ def _legal_company_name(candidate: dict) -> str:
     return ' '.join(words[:forms[-1]+1] if forms else words)
 
 
+def _without_partner_and(value: str) -> str:
+    return value.replace(' und co ', ' co ')
+
+
 def _legal_match(candidate: dict, text: str) -> bool:
     name = _legal_company_name(candidate)
-    return not (set(name.split()) & LEGAL_FORMS) or (' ' + name + ' ') in (' ' + phrase(text) + ' ')
+    return not (set(name.split()) & LEGAL_FORMS) or (
+        _without_partner_and(' ' + name + ' ') in _without_partner_and(' ' + phrase(text) + ' '))
+
+
+def _imprint_names_employer(candidate: dict, doc: Document, url: str) -> bool:
+    text = ' '.join(doc.text)
+    return bool(set(_legal_company_name(candidate).split()) & LEGAL_FORMS and
+                _legal_match(candidate, text) and _compact_brand(candidate, url) and
+                not PARKED.search(text) and not DIRECTORY.search(text))
 
 
 def _brand_tokens(candidate: dict) -> set[str]:
@@ -177,6 +196,10 @@ def _compact_brand(candidate: dict, url: str) -> bool:
     return any(t in domain for t in brands | (variants - INDUSTRY_WORDS - tokens(_primary_name(candidate)))
                if len(t) >= 4 or (len(t) >= 3 and any(c.isdigit() for c in t))) or bool(
                    brands & tokens(host(url)))
+
+
+def domain_names_company(name: str, domain: str) -> bool:
+    return _compact_brand({'name': name}, f'https://{domain}/')
 
 
 def _phone_key(value: str) -> str:
@@ -200,7 +223,7 @@ def _source_contact_matches(candidate: dict, doc: Document) -> bool:
                     (not postcode and street and street <= visible)))
     email_pattern = r'[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}'
     page_emails = {e.casefold() for e in re.findall(email_pattern, text)}
-    source_emails = {e.casefold() for k in ('email', 'contact:email')
+    source_emails = {e.casefold() for k in ('email', 'contact:email', 'posting:email')
                      for e in re.findall(email_pattern, str(tags.get(k) or ''))}
     page_phones = {_phone_key(p) for p in re.findall(r'(?<!\w)(?:\+\s*)?\d[\d ()/.-]{5,}\d(?!\w)', text)} - {''}
     source_phones = {_phone_key(str(tags.get(k) or '')) for k in ('phone', 'contact:phone')} - {''}
@@ -287,7 +310,9 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
         if DIRECTORY.search(' '.join(doc.text)):
             continue
         if (_identity(candidate, owner, final_url, method, url) or
-                _owner_identity(candidate, owner, final_url, headings)):
+                _owner_identity(candidate, owner, final_url, headings) or
+                (is_imprint and method in POSTING_METHODS and
+                 _imprint_names_employer(candidate, owner, final_url))):
             return {**result, 'accepted': True, 'reason': 'verified_identity',
                     'website_url': root(final_url), 'evidence_url': final_url}
     return result
@@ -414,11 +439,11 @@ def discover_missing_websites(candidates: list[dict], client, *, search=None,
                               companies_found=len(candidates),
                               homepages_found=sum(bool(r.get('website_url')) for r in candidates))
 
-    def check(context, leads, method, strategy=None, query=None):
+    def check(context, leads, strategy=None, query=None):
         candidate = context['candidate']
         seen = set()
         checked = 0
-        for lead in leads:
+        for method, lead in leads:
             url = public_url(lead)
             if not url or host(url) in seen:
                 continue
@@ -444,9 +469,9 @@ def discover_missing_websites(candidates: list[dict], client, *, search=None,
         if len(verified) == 1:
             chosen = next(iter(verified.values()))
             suffix = chosen.get('query_strategy')
-            match_method = ('osm_email_verified_page' if chosen['method']=='email' else
-                            'web_search_verified_' + suffix if suffix in {'contact_fallback','official_fallback'}
-                            else 'web_search_verified_page')
+            match_method = (MATCH_METHODS.get(chosen['method']) or
+                            ('web_search_verified_' + suffix if suffix in {'contact_fallback','official_fallback'}
+                             else 'web_search_verified_page'))
             candidate.update(website_url=chosen['website_url'], domain=host(chosen['website_url']),
                              domain_match_method=match_method, domain_evidence_url=chosen['evidence_url'])
         elif len(verified) > 1:
@@ -463,7 +488,7 @@ def discover_missing_websites(candidates: list[dict], client, *, search=None,
                                                 'contact:email':tags.get('contact:email')}])
         emails = [r['website_url'] for r in email_rows if r.get('ineligible_reason') not in
                   {'free_email_provider','non_public_email_domain'}]
-        check(context, emails, 'email')
+        check(context, [('email', url) for url in emails] + list(candidate.get('posting_leads') or ()))
     searches = 0
     query_cache = {}
     unavailable = False
@@ -488,6 +513,6 @@ def discover_missing_websites(candidates: list[dict], client, *, search=None,
                     LOG.warning('Company website search failed; retaining unresolved candidate')
                     unavailable = True
                     continue
-            leads = [hit.get('url') for hit in query_cache[query] if isinstance(hit, dict)]
-            check(context, leads, 'search', strategy, query)
+            leads = [('search', hit.get('url')) for hit in query_cache[query] if isinstance(hit, dict)]
+            check(context, leads, strategy, query)
     return decisions
