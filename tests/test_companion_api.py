@@ -39,9 +39,9 @@ class CompanionPackagingAndUrlMatchTests(unittest.TestCase):
                 self.assertNotIn('externally_connectable', manifest)
                 self.assertNotIn('tabs', manifest['permissions'])
 
-    def test_normalize_match_url_preserves_identity_params_and_strips_tracking_or_secrets(self):
+    def test_normalize_match_url_preserves_identity_params_and_refuses_collapsed_or_generic_urls(self):
         a = companion.normalize_match_url(
-            'https://www.nordlicht-werk.de/jobs/apply?jobID=1&utm_source=ba&token=secret123#section',
+            'https://www.nordlicht-werk.de/jobs/apply?jobID=1&utm_source=ba#section',
         )
         b = companion.normalize_match_url(
             'https://nordlicht-werk.de/jobs/apply/?jobID=1',
@@ -51,8 +51,11 @@ class CompanionPackagingAndUrlMatchTests(unittest.TestCase):
         )
         self.assertEqual(a, b)
         self.assertNotEqual(a, c)
-        self.assertNotIn('token=', a)
         self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/jobs'), '')
+        self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/apply'), '')
+        self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/apply?code=123'), '')
+        self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/jobs/dev?accessToken=secret'), '')
+        self.assertEqual(companion.normalize_match_url('https://nordlicht-werk.de/jobs/dev?X-Amz-Signature=deadbeef'), '')
         routed = companion.normalize_match_url('https://nordlicht-werk.de/portal/#/apply/42?utm_medium=cpc')
         self.assertIn('#/apply/42', routed)
 
@@ -245,6 +248,41 @@ class CompanionPackagingAndUrlMatchTests(unittest.TestCase):
             active_res = client.post('/api/v1/profiles/1/companion/context', json={'job_id': 56})
         self.assertEqual(active_res.status_code, 200)
         self.assertEqual(active_res.json()['selected_job']['job_id'], 56)
+
+    def test_download_profile_apply_document_serves_optional_attachment_without_active_session(self):
+        fake_session = MagicMock()
+        fake_profile = SimpleNamespace(id=1, name='Mara', preferences={})
+        fake_job = SimpleNamespace(id=99, title='Innovation Manager')
+        fake_inv = {
+            'files': {
+                'cv': ('Lebenslauf_Nordlicht_Mara.pdf', b'%PDF-1.4 cv'),
+                'attachment_1': ('Zeugnis_Mara.pdf', b'%PDF-1.4 cert'),
+            },
+            'labels': {'attachment_1': 'Zeugnis'},
+            'default_keys': ['cv'],
+        }
+
+        def override_session():
+            yield fake_session
+
+        api.app.dependency_overrides[database.get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+        client = TestClient(api.app)
+
+        with patch('hiring_scraper.app.apply_sessions.require_profile', return_value=fake_profile), \
+                patch('hiring_scraper.app.auto_apply._load_job', return_value=fake_job), \
+                patch('hiring_scraper.app.apply_sessions._document_inventory', return_value=fake_inv), \
+                patch('hiring_scraper.app.apply_sessions.apply_session.find', return_value=None):
+            cv_res = client.get('/api/v1/profiles/1/apply-documents/cv?job_id=99')
+            opt_res = client.get('/api/v1/profiles/1/apply-documents/attachment_1?job_id=99')
+            missing_res = client.get('/api/v1/profiles/1/apply-documents/unknown?job_id=99')
+
+        self.assertEqual(cv_res.status_code, 200)
+        self.assertEqual(cv_res.content, b'%PDF-1.4 cv')
+        self.assertEqual(cv_res.headers.get('cache-control'), 'no-store')
+        self.assertEqual(opt_res.status_code, 200)
+        self.assertEqual(opt_res.content, b'%PDF-1.4 cert')
+        self.assertEqual(missing_res.status_code, 404)
 
 
 if __name__ == '__main__':

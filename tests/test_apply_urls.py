@@ -64,6 +64,18 @@ class ArbeitsagenturUrlAndContactExtractionTests(unittest.TestCase):
         self.assertNotIn('employer_website_url', meta)
         self.assertNotIn('application_email', meta)
 
+        malformed_port = normalize_job({
+            'referenznummer': '10000-334-S',
+            'titel': 'Innovation Engineer',
+            'firma': 'Nordlicht GmbH',
+            'externeUrl': 'https://nordlicht-werk.de:99999/jobs/42',
+            'arbeitgeberdarstellungUrl': 'http://127.0.0.1:8080/home',
+        })
+        self.assertEqual(malformed_port['title'], 'Innovation Engineer')
+        self.assertIsNone(malformed_port['raw_metadata']['external_source_url'])
+        self.assertNotIn('apply_url', malformed_port['raw_metadata'])
+        self.assertNotIn('employer_website_url', malformed_port['raw_metadata'])
+
     def test_employer_leads_reads_structured_metadata_when_description_has_no_links(self):
         leads = employer_leads('Nordlicht GmbH', [{
             'description': 'Spannende Rolle im Bereich Portfolio-Innovation in Kiel.',
@@ -107,7 +119,7 @@ class ApplyUrlResolutionUnitTests(unittest.TestCase):
             employer_company_id=employer_company_id,
             is_active=is_active,
             closed_at=closed_at,
-            feed=SimpleNamespace(provider=provider, company_id=employer_company_id),
+            feed=SimpleNamespace(provider=provider, company_id=employer_company_id, company=None),
         )
 
     def test_extract_external_apply_url_checks_apply_url_external_and_source_record(self):
@@ -182,11 +194,106 @@ class ApplyUrlResolutionUnitTests(unittest.TestCase):
 
     def test_job_dedicated_urls_includes_external_source_and_resolved_destination(self):
         ba_job = self._fake_job(
-            raw_metadata={'source': 'arbeitsagentur', 'external_source_url': 'https://nordlicht-werk.de/jobs/12345'},
+            raw_metadata={
+                'source': 'arbeitsagentur',
+                'apply_url': 'https://nordlicht.jobs.personio.de/job/888',
+                'external_source_url': 'https://nordlicht-werk.de/jobs/12345',
+            },
         )
         urls = auto_apply._job_dedicated_urls(ba_job, extra_url='https://nordlicht.jobs.personio.de/job/999')
+        self.assertIn('nordlicht.jobs.personio.de/job/888', urls)
         self.assertIn('nordlicht-werk.de/jobs/12345', urls)
         self.assertIn('nordlicht.jobs.personio.de/job/999', urls)
+
+    def test_check_eligibility_blocks_duplicate_via_previous_jobs_browser_apply_url(self):
+        from sqlalchemy.dialects import postgresql
+
+        prev_ba_job = self._fake_job(
+            job_id=101,
+            url='https://www.arbeitsagentur.de/jobsuche/jobdetail/10000-101-S',
+            raw_metadata={'source': 'arbeitsagentur'},
+            vacancy_group_id=10,
+            employer_company_id=7,
+        )
+        prev_ba_job.title = 'Innovationsmanager'
+        prev_ba_job.employer_company = SimpleNamespace(name='Nordlicht GmbH')
+
+        candidate_job = self._fake_job(
+            job_id=202,
+            url='https://nordlicht-werk.de/jobs/role-999',
+            raw_metadata={},
+            vacancy_group_id=20,
+            employer_company_id=8,
+        )
+        candidate_job.title = 'Portfolio Lead'
+        candidate_job.employer_company = SimpleNamespace(name='Anders AG')
+        candidate_job.description = 'Wir suchen eine erfahrene Person für Innovation und Produktentwicklung.' * 10
+
+        profile = SimpleNamespace(id=1, name='Mara', preferences={}, match_index_version=1)
+        settings = AutoApplySettings(min_score=50, manual_score=95, channels=['form', 'email'], form_automation=True)
+        match = SimpleNamespace(match_tier='good', match_score=75, score_version='v-test', explanation={'fit_score': 75})
+        tracked_app = SimpleNamespace(job_id=101, status='waiting_for_reply', job=prev_ba_job)
+
+        session = MagicMock()
+        session.get.side_effect = lambda model, key: match if model.__name__ == 'ProfileJobMatch' else None
+        session.scalars.return_value.unique.return_value.all.return_value = [tracked_app]
+        session.execute.return_value.all.return_value = [(101, 'https://nordlicht-werk.de/jobs/role-999')]
+
+        with patch('hiring_scraper.app.auto_apply.profile_match_index_stale', return_value=False), \
+                patch('hiring_scraper.app.auto_apply.current_score_version', return_value='v-test'), \
+                patch('hiring_scraper.app.auto_apply.auto_preparation.posting_language_with_detail', return_value=('de', '')), \
+                patch('hiring_scraper.app.auto_apply.posting_readiness', return_value=('ready', None)), \
+                patch('hiring_scraper.app.auto_apply.vacancy_scope', return_value=('v:202', {202}, {'v:202'})), \
+                patch('hiring_scraper.app.apply_urls.resolve_job_apply_url', return_value=(candidate_job.url, 'job_url')):
+            eligibility = auto_apply.check_eligibility(session, profile, candidate_job, settings, mode='live')
+        self.assertFalse(eligibility.eligible)
+        self.assertEqual(eligibility.reason, 'already_tracked')
+
+        compiled_sql: list[str] = []
+        batch_session = MagicMock()
+
+        def capture_exec(stmt):
+            compiled_sql.append(str(stmt.compile(dialect=postgresql.dialect())))
+            res = MagicMock()
+            if 'vacancy_group_id' in compiled_sql[-1] and 'row_number' not in compiled_sql[-1]:
+                res.all.return_value = [(101, 10)]
+            else:
+                res.all.return_value = []
+            return res
+
+        batch_session.execute.side_effect = capture_exec
+        apply_urls.resolve_apply_urls_batch(batch_session, [prev_ba_job], profile_id=None)
+        self.assertTrue(any('row_number() OVER' in sql for sql in compiled_sql))
+
+    def test_sanitize_url_strips_camel_and_signed_credentials_and_flags_sensitive_removal(self):
+        clean, stripped = apply_urls.sanitize_url_with_info(
+            'https://nordlicht-werk.de/jobs/dev?jobID=7&accessToken=sec&X-Amz-Signature=deadbeef&utm_source=ba',
+        )
+        self.assertEqual(clean, 'https://nordlicht-werk.de/jobs/dev?jobID=7')
+        self.assertTrue(stripped)
+
+        clean_tracking, stripped_tracking = apply_urls.sanitize_url_with_info(
+            'https://nordlicht-werk.de/jobs/dev?jobID=7&utm_source=ba&gclid=123',
+        )
+        self.assertEqual(clean_tracking, 'https://nordlicht-werk.de/jobs/dev?jobID=7')
+        self.assertFalse(stripped_tracking)
+
+    def test_save_job_apply_url_endpoint_rejects_non_public_before_opening_db_queries(self):
+        fake_session = MagicMock()
+
+        def override_session():
+            yield fake_session
+
+        api.app.dependency_overrides[database.get_session] = override_session
+        self.addCleanup(api.app.dependency_overrides.clear)
+        client = TestClient(api.app)
+
+        with patch('hiring_scraper.app.apply_urls.is_public_employer_url', return_value=False) as check_mock:
+            res = client.post('/api/v1/profiles/1/jobs/9/apply-url', json={'url': 'http://127.0.0.1/internal'})
+        self.assertEqual(res.status_code, 422)
+        check_mock.assert_called_once_with('http://127.0.0.1/internal', allow_dns_lookup=True)
+        fake_session.get.assert_not_called()
+        fake_session.execute.assert_not_called()
 
     def test_save_user_apply_url_uses_override_table_sanitizes_url_and_never_mutates_raw_metadata(self):
         ba_job = self._fake_job(job_id=1, employer_company_id=7, raw_metadata={'source': 'arbeitsagentur'})

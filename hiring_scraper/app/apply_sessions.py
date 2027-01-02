@@ -550,12 +550,14 @@ def inspect_and_pregenerate_form(
         label = state.get('label') or 'your AI provider'
         raise HTTPException(503, f'Connect {label} in Radius settings before inspecting application forms.')
     resolved_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
-    if not form_inspection.is_inspectable_url(resolved_url):
+    if not apply_urls.is_public_employer_url(resolved_url, allow_dns_lookup=False):
         raise HTTPException(422, 'No direct public employer form URL is available to inspect for this job.')
     inv = _document_inventory(session, profile, job)
     language = _infer_doc_language(job, inv['language'])
     factory = _session_factory(session)
     session.rollback()
+    if not form_inspection.is_inspectable_url(resolved_url):
+        raise HTTPException(422, 'No direct public employer form URL is available to inspect for this job.')
     outcome = form_inspection.pregenerate_for_prepared_job(
         profile_id,
         job_id,
@@ -584,12 +586,14 @@ def save_job_apply_url(
     session: Session = Depends(get_session),
 ):
     response.headers['Cache-Control'] = 'no-store'
+    if not apply_urls.is_public_employer_url(request.url, allow_dns_lookup=True):
+        raise HTTPException(422, 'Provide a valid public http(s) employer URL outside arbeitsagentur.de and linkedin.com.')
     require_profile(profile_id, session)
     job = session.get(Job, job_id)
     if job is None:
         raise HTTPException(404, 'Job not found')
     try:
-        saved = apply_urls.save_user_apply_url(session, profile_id, job, request.url)
+        saved = apply_urls.save_user_apply_url(session, profile_id, job, request.url, validated_public=True)
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
     session.commit()
@@ -681,12 +685,13 @@ def discover_apply_contact(profile_id: int, request: ContactDiscoveryRequest, se
     contact_from_job = contact_discovery.extract_contact_person(
         description, raw_metadata=raw_metadata, language=language, recipient_email=email_from_job or '',
     )
-    candidate_urls: list[str] = []
+    raw_candidate_urls: list[str] = []
     resolved_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
     for raw_url in (resolved_url, raw_metadata.get('apply_url'), job.url):
-        if isinstance(raw_url, str) and apply_session.public_url(raw_url) and raw_url not in candidate_urls:
-            candidate_urls.append(raw_url)
+        if isinstance(raw_url, str) and raw_url.strip() and raw_url not in raw_candidate_urls:
+            raw_candidate_urls.append(raw_url)
     session.rollback()
+    candidate_urls = [url for url in raw_candidate_urls if apply_session.public_url(url)]
 
     found_email = email_from_job
     found_contact = contact_from_job
@@ -783,23 +788,22 @@ def send_direct_email(profile_id: int, request: DirectEmailRequest, session: Ses
 
 @router.get('/profiles/{profile_id}/apply-documents/{document}')
 def download_profile_apply_document(profile_id: int, document: str, job_id: int, session: Session = Depends(get_session)):
-    existing = apply_session.find(profile_id, job_id)
-    if existing is not None:
-        try:
-            filename, data = existing.get_document(document)
-        except apply_session.SessionError:
-            pass
-        else:
-            return _pdf_attachment_response(filename, data)
+    from hiring_scraper.app import auto_apply
+
     profile = require_profile(profile_id, session)
-    job = session.get(Job, job_id)
+    job = auto_apply._load_job(session, job_id)
     if job is None:
         raise HTTPException(404, 'Job not found')
-    files, _letter, _language, _labels, _letter_body = _documents(session, profile, job)
-    item = files.get(document)
+    inv = _document_inventory(session, profile, job)
+    existing = apply_session.find(profile_id, job_id)
+    if existing is not None:
+        existing.refresh_documents(inv['files'], inv['labels'], default_keys=inv['default_keys'])
+    item = inv['files'].get(document)
     if item is None:
         raise HTTPException(404, 'Document unavailable.')
-    return _pdf_attachment_response(item[0], item[1])
+    response = _pdf_attachment_response(item[0], item[1])
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 @router.get('/apply-sessions/{session_id}')

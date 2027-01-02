@@ -17,7 +17,7 @@ import smtplib
 import socket
 import ssl
 import threading
-from typing import Any, Literal, NamedTuple
+from typing import Any, Iterable, Literal, NamedTuple
 from urllib.parse import urlsplit
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -45,6 +45,7 @@ from hiring_scraper.app.job_search import profile_match_index_stale
 from hiring_scraper.app.match_compute import current_score_version
 from hiring_scraper.documents import editorial
 from hiring_scraper.app.models import (
+    ApplicationApplyUrl,
     ApplicationDocument,
     ApplicationDocumentRender,
     ApplicationEmail,
@@ -1258,9 +1259,16 @@ def _sheet_role_blocks(
 ) -> bool:
     from hiring_scraper.app import apply_urls
 
-    apply_url = (job.raw_metadata or {}).get('apply_url')
-    external_url = apply_urls.extract_external_apply_url(job.raw_metadata)
-    urls = {u for u in (normalize_url(job.url), normalize_url(apply_url), normalize_url(external_url), normalize_url(extra_url)) if u}
+    external_urls = apply_urls.extract_all_external_apply_urls(job.raw_metadata)
+    urls = {
+        u
+        for u in (
+            normalize_url(job.url),
+            normalize_url(extra_url),
+            *(normalize_url(raw) for raw in external_urls),
+        )
+        if u
+    }
     title_key = normalize_title(job.title)
     conditions = [ExternalApplication.matched_job_id.in_(sorted(job_ids))]
     if urls:
@@ -1292,21 +1300,72 @@ def _dedicated_vacancy_url(url: str | None) -> str | None:
     return f'{netloc}{parsed.path}{query}{fragment}'
 
 
-def _job_dedicated_urls(job: Job, *, extra_url: str | None = None) -> set[str]:
+def _job_dedicated_urls(
+    job: Job,
+    *,
+    extra_url: str | None = None,
+    extra_urls: Iterable[str | None] = (),
+) -> set[str]:
     from hiring_scraper.app import apply_urls
 
-    apply_url = (job.raw_metadata or {}).get('apply_url')
-    external_url = apply_urls.extract_external_apply_url(job.raw_metadata)
+    external_urls = apply_urls.extract_all_external_apply_urls(job.raw_metadata)
     return {
         u
         for u in (
             _dedicated_vacancy_url(job.url),
-            _dedicated_vacancy_url(apply_url),
-            _dedicated_vacancy_url(external_url),
             _dedicated_vacancy_url(extra_url),
+            *(_dedicated_vacancy_url(raw) for raw in external_urls),
+            *(_dedicated_vacancy_url(raw) for raw in extra_urls),
         )
         if u
     }
+
+
+def _user_apply_urls_for_jobs(session: Session, profile_id: int | None, job_ids: Iterable[int]) -> dict[int, str]:
+    ids = sorted({int(jid) for jid in job_ids if jid is not None})
+    if profile_id is None or not ids:
+        return {}
+    rows = session.execute(
+        select(ApplicationApplyUrl.job_id, ApplicationApplyUrl.url).where(
+            ApplicationApplyUrl.profile_id == profile_id,
+            ApplicationApplyUrl.job_id.in_(ids),
+        ),
+    ).all()
+    result: dict[int, str] = {}
+    for row in rows:
+        if isinstance(row, tuple) or hasattr(row, '__len__'):
+            try:
+                jid, raw_url = row[0], row[1]
+            except (IndexError, TypeError):
+                continue
+            if isinstance(raw_url, str) and raw_url.strip():
+                result[int(jid)] = raw_url.strip()
+    return result
+
+
+def _receipt_form_targets_for_jobs(session: Session, job_ids: Iterable[int]) -> dict[int, set[str]]:
+    ids = sorted({int(jid) for jid in job_ids if jid is not None})
+    if not ids:
+        return {}
+    rows = session.execute(
+        select(AutoApplySendReceipt.job_id, AutoApplication.target)
+        .join(AutoApplication, AutoApplication.id == AutoApplySendReceipt.auto_application_id)
+        .where(
+            AutoApplySendReceipt.job_id.in_(ids),
+            AutoApplication.channel == 'form',
+            AutoApplication.target.is_not(None),
+        ),
+    ).all()
+    result: dict[int, set[str]] = {}
+    for row in rows:
+        if isinstance(row, tuple) or hasattr(row, '__len__'):
+            try:
+                jid, target = row[0], row[1]
+            except (IndexError, TypeError):
+                continue
+            if isinstance(target, str) and target.strip():
+                result.setdefault(int(jid), set()).add(target.strip())
+    return result
 
 
 def application_role_keys(c_keys, title_key, urls) -> set[str]:
@@ -1317,12 +1376,25 @@ def application_role_keys(c_keys, title_key, urls) -> set[str]:
     return keys
 
 
-def _digest_role_keys(job: Job) -> set[str]:
-    return application_role_keys(job_company_keys(job), normalize_title(job.title), _job_dedicated_urls(job))
+def _digest_role_keys(job: Job, *, extra_urls: Iterable[str | None] = ()) -> set[str]:
+    return application_role_keys(
+        job_company_keys(job),
+        normalize_title(job.title),
+        _job_dedicated_urls(job, extra_urls=extra_urls),
+    )
 
 
-def _same_role_as_job(other_job: Job, c_keys: tuple[str, ...], title_key: str, job_urls: set[str]) -> bool:
-    return not _digest_role_keys(other_job).isdisjoint(application_role_keys(c_keys, title_key, job_urls))
+def _same_role_as_job(
+    other_job: Job,
+    c_keys: tuple[str, ...],
+    title_key: str,
+    job_urls: set[str],
+    *,
+    other_extra_urls: Iterable[str | None] = (),
+) -> bool:
+    return not _digest_role_keys(other_job, extra_urls=other_extra_urls).isdisjoint(
+        application_role_keys(c_keys, title_key, job_urls),
+    )
 
 
 def _ledger_row_blocks_vacancy(mode: str):
@@ -1361,11 +1433,11 @@ def _find_company_block(
     excluded_urls = exclude_urls or set()
     block: _CompanyBlock | None = None
 
-    def _is_excluded_job(other_job: Job | None, other_job_id: int | None) -> bool:
+    def _is_excluded_job(other_job: Job | None, other_job_id: int | None, other_extra_urls: Iterable[str | None] = ()) -> bool:
         if other_job_id is not None and other_job_id in excluded_ids:
             return True
         if other_job is not None and (exclude_title_key or excluded_urls):
-            return _same_role_as_job(other_job, c_keys, exclude_title_key, excluded_urls)
+            return _same_role_as_job(other_job, c_keys, exclude_title_key, excluded_urls, other_extra_urls=other_extra_urls)
         return False
 
     if tracked_apps is None:
@@ -1375,10 +1447,11 @@ def _find_company_block(
             .options(joinedload(JobApplication.job).joinedload(Job.employer_company),
                      joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company))
         ).unique().all()
+    tracked_override_urls = _user_apply_urls_for_jobs(session, profile_id, [app.job_id for app in tracked_apps]) if excluded_urls else {}
     company_apps = [
         app for app in tracked_apps
         if app.status not in ('new', 'not_interested')
-        and not _is_excluded_job(app.job, app.job_id)
+        and not _is_excluded_job(app.job, app.job_id, (tracked_override_urls.get(app.job_id),))
         and _same_company(app.job, key_set, employer_company_id)
     ]
     if company_apps:
@@ -1559,10 +1632,18 @@ def company_application_limit(
         )
     ).unique().all()
 
+    tracked_override_urls = _user_apply_urls_for_jobs(
+        session,
+        profile_id,
+        [app.job_id for app in tracked_apps if app.status in APPLIED_ROLE_STATUSES],
+    )
     for app in tracked_apps:
         if app.status not in APPLIED_ROLE_STATUSES:
             continue
-        if app.job_id in job_ids or (app.job is not None and _same_role_as_job(app.job, c_keys, title_key, job_urls)):
+        if app.job_id in job_ids or (
+            app.job is not None
+            and _same_role_as_job(app.job, c_keys, title_key, job_urls, other_extra_urls=(tracked_override_urls.get(app.job_id),))
+        ):
             return _format_company_block(
                 _CompanyBlock('already_applied', 'journey', same_job=True, recent_job_id=app.job_id,
                               recent_job_title=app.job.title if app.job is not None else None),
@@ -1585,8 +1666,12 @@ def company_application_limit(
             .join(AutoApplySendReceipt, AutoApplySendReceipt.job_id == Job.id)
             .options(joinedload(Job.employer_company), joinedload(Job.feed).joinedload(JobFeed.company))
         ).unique().all()
+        receipt_ids = [rj.id for rj in receipt_jobs]
+        receipt_overrides = _user_apply_urls_for_jobs(session, profile_id, receipt_ids)
+        receipt_targets = _receipt_form_targets_for_jobs(session, receipt_ids)
         for receipt_job in receipt_jobs:
-            if _same_role_as_job(receipt_job, c_keys, title_key, job_urls):
+            other_extras = (receipt_overrides.get(receipt_job.id), *receipt_targets.get(receipt_job.id, ()))
+            if _same_role_as_job(receipt_job, c_keys, title_key, job_urls, other_extra_urls=other_extras):
                 return _format_company_block(
                     _CompanyBlock('already_applied', 'auto_apply', same_job=True, recent_job_id=receipt_job.id,
                                   recent_job_title=receipt_job.title),
@@ -1790,8 +1875,14 @@ def check_eligibility(
             joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
         )
     ).unique().all()
-    if any(app.job_id in job_ids or (app.job is not None and _same_role_as_job(app.job, c_keys, title_key, job_urls))
-           for app in tracked_apps):
+    tracked_overrides = _user_apply_urls_for_jobs(session, profile.id, [app.job_id for app in tracked_apps])
+    if any(
+        app.job_id in job_ids or (
+            app.job is not None
+            and _same_role_as_job(app.job, c_keys, title_key, job_urls, other_extra_urls=(tracked_overrides.get(app.job_id),))
+        )
+        for app in tracked_apps
+    ):
         return Eligibility(False, 'already_tracked')
 
     receipts = select(AutoApplySendReceipt.job_id).where(AutoApplySendReceipt.job_id.in_(sorted(job_ids)))
@@ -1808,8 +1899,20 @@ def check_eligibility(
         if own_row is not None and own_row.claim_token:
             receipt_jobs_stmt = receipt_jobs_stmt.where(
                 AutoApplySendReceipt.claim_token.is_distinct_from(own_row.claim_token))
-        if any(_same_role_as_job(receipt_job, c_keys, title_key, job_urls)
-               for receipt_job in session.scalars(receipt_jobs_stmt).unique().all()):
+        receipt_jobs = session.scalars(receipt_jobs_stmt).unique().all()
+        receipt_ids = [rj.id for rj in receipt_jobs]
+        receipt_overrides = _user_apply_urls_for_jobs(session, profile.id, receipt_ids)
+        receipt_targets = _receipt_form_targets_for_jobs(session, receipt_ids)
+        if any(
+            _same_role_as_job(
+                receipt_job,
+                c_keys,
+                title_key,
+                job_urls,
+                other_extra_urls=(receipt_overrides.get(receipt_job.id), *receipt_targets.get(receipt_job.id, ())),
+            )
+            for receipt_job in receipt_jobs
+        ):
             return Eligibility(False, 'already_sent')
 
     blocking_ledger = _ledger_row_blocks_vacancy(mode)
@@ -1835,8 +1938,12 @@ def check_eligibility(
                 joinedload(AutoApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
             )
         ).unique().all()
+        ledger_overrides = _user_apply_urls_for_jobs(session, profile.id, [other.job_id for other in same_company_rows])
         if any(
-            (other.job is not None and _same_role_as_job(other.job, c_keys, title_key, job_urls))
+            (
+                other.job is not None
+                and _same_role_as_job(other.job, c_keys, title_key, job_urls, other_extra_urls=(ledger_overrides.get(other.job_id),))
+            )
             or (other.channel == 'form' and job_urls and _dedicated_vacancy_url(other.target) in job_urls)
             for other in same_company_rows
         ):
@@ -3923,6 +4030,8 @@ def build_form_ready_notification_email(*, from_address: str, to_address: str, i
 
 
 def _already_applied(session: Session, profile_id: int, job_ids: set[int], *, job: Job | None = None) -> bool:
+    from hiring_scraper.app import apply_urls
+
     ids = sorted(job_ids)
     if (session.scalar(select(JobApplication.id).where(
         JobApplication.profile_id == profile_id, JobApplication.job_id.in_(ids), JobApplication.status != 'new',
@@ -3933,7 +4042,8 @@ def _already_applied(session: Session, profile_id: int, job_ids: set[int], *, jo
         return False
     c_keys = tuple(job_company_keys(job))
     title_key = normalize_title(job.title)
-    job_urls = _job_dedicated_urls(job)
+    resolved_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id, group_job_ids=job_ids)
+    job_urls = _job_dedicated_urls(job, extra_url=resolved_url)
     if not ((c_keys and title_key) or job_urls):
         return False
     tracked_apps = session.scalars(
@@ -3944,14 +4054,31 @@ def _already_applied(session: Session, profile_id: int, job_ids: set[int], *, jo
             joinedload(JobApplication.job).joinedload(Job.feed).joinedload(JobFeed.company),
         )
     ).unique().all()
-    if any(app.job is not None and _same_role_as_job(app.job, c_keys, title_key, job_urls) for app in tracked_apps):
+    tracked_overrides = _user_apply_urls_for_jobs(session, profile_id, [app.job_id for app in tracked_apps])
+    if any(
+        app.job is not None
+        and _same_role_as_job(app.job, c_keys, title_key, job_urls, other_extra_urls=(tracked_overrides.get(app.job_id),))
+        for app in tracked_apps
+    ):
         return True
     receipt_jobs = session.scalars(
         select(Job)
         .join(AutoApplySendReceipt, AutoApplySendReceipt.job_id == Job.id)
         .options(joinedload(Job.employer_company), joinedload(Job.feed).joinedload(JobFeed.company))
     ).unique().all()
-    return any(_same_role_as_job(receipt_job, c_keys, title_key, job_urls) for receipt_job in receipt_jobs)
+    receipt_ids = [rj.id for rj in receipt_jobs]
+    receipt_overrides = _user_apply_urls_for_jobs(session, profile_id, receipt_ids)
+    receipt_targets = _receipt_form_targets_for_jobs(session, receipt_ids)
+    return any(
+        _same_role_as_job(
+            receipt_job,
+            c_keys,
+            title_key,
+            job_urls,
+            other_extra_urls=(receipt_overrides.get(receipt_job.id), *receipt_targets.get(receipt_job.id, ())),
+        )
+        for receipt_job in receipt_jobs
+    )
 
 
 def _digest_reason(reason: str | None) -> str:
@@ -4507,22 +4634,37 @@ class _RoleIdentity(NamedTuple):
     title_key: str
     urls: set[str]
 
-    def covers(self, app: JobApplication) -> bool:
+    def covers(self, app: JobApplication, *, extra_urls: Iterable[str | None] = ()) -> bool:
         return app.job_id in self.job_ids or (
-            app.job is not None and _same_role_as_job(app.job, self.company_keys, self.title_key, self.urls))
+            app.job is not None
+            and _same_role_as_job(app.job, self.company_keys, self.title_key, self.urls, other_extra_urls=extra_urls)
+        )
 
 
-def _role_identity(session: Session, job: Job) -> _RoleIdentity:
-    return _RoleIdentity(vacancy_scope(session, job)[1], tuple(job_company_keys(job)), normalize_title(job.title),
-                         _job_dedicated_urls(job))
+def _role_identity(session: Session, job: Job, *, profile_id: int | None = None) -> _RoleIdentity:
+    from hiring_scraper.app import apply_urls
+
+    job_ids = vacancy_scope(session, job)[1]
+    resolved_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id, group_job_ids=job_ids)
+    return _RoleIdentity(
+        job_ids,
+        tuple(job_company_keys(job)),
+        normalize_title(job.title),
+        _job_dedicated_urls(job, extra_url=resolved_url),
+    )
 
 
 def _retire_unclicked_form(session: Session, row: AutoApplication, tracked_apps: list[JobApplication],
                            now: datetime) -> bool:
     if row.job is None:
         return False
-    role = _role_identity(session, row.job)
-    stages = {app.status for app in tracked_apps if app.status in JOURNEY_HANDLED_STAGES and role.covers(app)}
+    role = _role_identity(session, row.job, profile_id=row.profile_id)
+    overrides = _user_apply_urls_for_jobs(session, row.profile_id, [app.job_id for app in tracked_apps])
+    stages = {
+        app.status
+        for app in tracked_apps
+        if app.status in JOURNEY_HANDLED_STAGES and role.covers(app, extra_urls=(overrides.get(app.job_id),))
+    }
     if not stages:
         return False
     if stages == {'not_interested'}:
@@ -4540,10 +4682,11 @@ def _superseded_reason(session: Session, row: AutoApplication, tracked_apps: lis
         return 'job_inactive'
     if expiry(job)['expired']:
         return 'job_expired'
-    role = _role_identity(session, job)
-    if any(role.covers(app) for app in tracked_apps):
+    role = _role_identity(session, job, profile_id=row.profile_id)
+    overrides = _user_apply_urls_for_jobs(session, row.profile_id, [app.job_id for app in tracked_apps])
+    if any(role.covers(app, extra_urls=(overrides.get(app.job_id),)) for app in tracked_apps):
         return 'already_tracked'
-    if _sheet_role_blocks(session, job, role.job_ids, role.company_keys):
+    if _sheet_role_blocks(session, job, role.job_ids, role.company_keys, extra_url=overrides.get(job.id)):
         return 'already_tracked'
     return None
 

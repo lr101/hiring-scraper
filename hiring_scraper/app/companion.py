@@ -4,6 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
@@ -26,24 +27,58 @@ router = APIRouter(tags=['Browser companion'])
 
 MAX_RECENT_JOBS = 40
 _ACTIVE_STAGES = ('open', 'in_gots_hand', 'new', 'waiting_for_reply', 'interview')
+_GENERIC_APPLY_SEGMENTS = frozenset({'apply', 'bewerben', 'bewerbung', 'application', 'form'})
+_IDENTITY_QUERY_KEYS = frozenset({
+    'id', 'ref', 'jobid', 'job_id', 'job-id', 'gh_jid', 'gh_job', 'jid',
+    'requisitionid', 'requisition_id', 'reqid', 'req_id', 'vacancyid',
+    'vacancy_id', 'positionid', 'position_id', 'reference', 'referenznummer',
+    'stelle', 'stellenid', 'posting', 'postingid', 'opening', 'openingid',
+})
 
 
 class CompanionContextRequest(BaseModel):
     url: str | None = Field(default=None, max_length=2000)
     job_id: int | None = Field(default=None, ge=1)
+    auto_match: bool = True
 
 
 def normalize_match_url(url: str | None) -> str:
-    """Canonicalize a vacancy URL while preserving ports, ref/identity query params, and routed fragments."""
+    """Canonicalize a vacancy URL using an identity-param allowlist, declining matches when identity may be lost."""
     if not isinstance(url, str) or not url.strip():
         return ''
     if not apply_urls.is_safe_http_url(url):
         return ''
-    sanitized = apply_urls.sanitize_url_for_storage(url)
+    sanitized, stripped_sensitive = apply_urls.sanitize_url_with_info(url)
+    if stripped_sensitive:
+        return ''
     canon = canonical_vacancy_url(sanitized)
     if not canon:
         return ''
-    return canon.replace('://www.', '://', 1)
+    parsed = urlsplit(canon)
+    allowlisted_query = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.casefold() in _IDENTITY_QUERY_KEYS and v.strip()
+    ]
+    all_query = parse_qsl(parsed.query, keep_blank_values=True)
+    if len(allowlisted_query) < len(all_query):
+        unknown_non_locale = [
+            (k, v) for k, v in all_query
+            if k.casefold() not in _IDENTITY_QUERY_KEYS and k.casefold() not in {'lang', 'locale', 'language'}
+        ]
+        if unknown_non_locale:
+            return ''
+    last_segment = parsed.path.rstrip('/').rsplit('/', 1)[-1].casefold()
+    if last_segment in _GENERIC_APPLY_SEGMENTS and not allowlisted_query and not parsed.fragment:
+        return ''
+    clean = urlunsplit((
+        parsed.scheme,
+        parsed.netloc,
+        parsed.path,
+        urlencode(sorted(allowlisted_query)),
+        parsed.fragment,
+    ))
+    return clean.replace('://www.', '://', 1)
 
 
 def _match_job_for_url(tab_url: str | None, candidates: list[tuple[Job, str | None]]) -> Job | None:
@@ -174,7 +209,7 @@ def companion_context(
             'apply_url': resolved,
         })
 
-    matched_job = _match_job_for_url(request.url, candidates)
+    matched_job = _match_job_for_url(request.url, candidates) if request.auto_match else None
     selected_job: Job | None = None
     selected_resolved_url: str | None = None
     if request.job_id is not None:

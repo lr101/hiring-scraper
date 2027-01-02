@@ -6,7 +6,7 @@ import re
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, joinedload
 
@@ -30,12 +30,30 @@ _ATS_PROVIDERS = frozenset({
 })
 _EXTERNAL_URL_KEYS = ('externeURL', 'externeUrl', 'bewerbungsurl', 'bewerbungsUrl', 'onlineBewerbungUrl', 'url')
 _EMAIL_RE = re.compile(r'^[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+$', re.I)
-_SENSITIVE_QUERY_KEYS = frozenset({
-    'token', 'access_token', 'id_token', 'refresh_token', 'auth', 'auth_token',
-    'key', 'api_key', 'apikey', 'secret', 'password', 'pass', 'pwd', 'code',
-    'session', 'session_id', 'sessionid', 'sid', 'sig', 'signature', 'jwt',
-    'gclid', 'fbclid', 'msclkid', 'trk', 'gh_src',
+_TRACKING_QUERY_KEYS = frozenset({
+    'gclid', 'fbclid', 'msclkid', 'trk', 'gh_src', 'mc_cid', 'mc_eid',
 })
+_SENSITIVE_NORMALIZED_KEYS = frozenset({
+    'token', 'accesstoken', 'idtoken', 'refreshtoken', 'authtoken', 'auth',
+    'key', 'apikey', 'secret', 'clientsecret', 'password', 'pass', 'pwd', 'code',
+    'session', 'sessionid', 'sid', 'sig', 'signature', 'jwt', 'csrf', 'xsrf',
+    'nonce', 'state', 'authorization', 'credential', 'credentials',
+})
+_SENSITIVE_KEY_PREFIXES = ('xamz', 'xgoog', 'oauth')
+
+
+def _is_tracking_query_key(key: str) -> bool:
+    lowered = key.casefold()
+    return lowered.startswith('utm_') or lowered in _TRACKING_QUERY_KEYS
+
+
+def _is_sensitive_query_key(key: str) -> bool:
+    normalized = re.sub(r'[^a-z0-9]', '', key.casefold())
+    if not normalized:
+        return False
+    if normalized in _SENSITIVE_NORMALIZED_KEYS:
+        return True
+    return normalized.startswith(_SENSITIVE_KEY_PREFIXES)
 
 
 def is_safe_http_url(url: Any) -> bool:
@@ -101,28 +119,40 @@ def is_public_employer_url(url: Any, *, allow_dns_lookup: bool = True) -> bool:
     return True
 
 
-def _strip_sensitive_query(query: str) -> str:
-    kept = [
-        (k, v)
-        for k, v in parse_qsl(query, keep_blank_values=True)
-        if not k.casefold().startswith('utm_') and k.casefold() not in _SENSITIVE_QUERY_KEYS
-    ]
-    return urlencode(kept)
+def _strip_sensitive_query(query: str) -> tuple[str, bool]:
+    kept: list[tuple[str, str]] = []
+    stripped_sensitive = False
+    for key, value in parse_qsl(query, keep_blank_values=True):
+        if _is_tracking_query_key(key):
+            continue
+        if _is_sensitive_query_key(key):
+            stripped_sensitive = True
+            continue
+        kept.append((key, value))
+    return urlencode(kept), stripped_sensitive
 
 
-def sanitize_url_for_storage(url: str) -> str:
-    """Strip non-routed fragments and sensitive or tracking query parameters."""
+def sanitize_url_with_info(url: str) -> tuple[str, bool]:
+    """Strip tracking, sensitive query parameters, and non-routed fragments; report if sensitive params were dropped."""
     parts = urlsplit(url.strip())
-    clean_query = _strip_sensitive_query(parts.query)
+    clean_query, stripped_q = _strip_sensitive_query(parts.query)
+    stripped_frag = False
     fragment = ''
     if parts.fragment.startswith(('/', '!')):
         if '?' in parts.fragment:
             frag_path, frag_query = parts.fragment.split('?', 1)
-            clean_frag_query = _strip_sensitive_query(frag_query)
+            clean_frag_query, stripped_frag = _strip_sensitive_query(frag_query)
             fragment = f'{frag_path}?{clean_frag_query}' if clean_frag_query else frag_path
         else:
             fragment = parts.fragment
-    return urlunsplit((parts.scheme, parts.netloc, parts.path or '/', clean_query, fragment))[:MAX_APPLY_URL_LENGTH]
+    sanitized = urlunsplit((parts.scheme, parts.netloc, parts.path or '/', clean_query, fragment))[:MAX_APPLY_URL_LENGTH]
+    return sanitized, (stripped_q or stripped_frag)
+
+
+def sanitize_url_for_storage(url: str) -> str:
+    """Strip non-routed fragments and sensitive or tracking query parameters."""
+    sanitized, _ = sanitize_url_with_info(url)
+    return sanitized
 
 
 def _clean_external_url(value: Any) -> str | None:
@@ -135,25 +165,36 @@ def _clean_external_url(value: Any) -> str | None:
     return cleaned
 
 
-def extract_external_apply_url(raw_metadata: dict[str, Any] | None) -> str | None:
-    """Return a validated non-Arbeitsagentur application URL from stored job metadata."""
+def extract_all_external_apply_urls(raw_metadata: dict[str, Any] | None) -> tuple[str, ...]:
+    """Return all distinct validated non-Arbeitsagentur application URLs present in stored job metadata."""
     if not isinstance(raw_metadata, dict):
-        return None
+        return ()
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add(candidate: Any) -> None:
+        if url := _clean_external_url(candidate):
+            if url not in seen:
+                seen.add(url)
+                urls.append(url)
+
     for key in ('apply_url', 'external_source_url'):
-        if url := _clean_external_url(raw_metadata.get(key)):
-            return url
+        _add(raw_metadata.get(key))
     record = raw_metadata.get('source_record')
-    if not isinstance(record, dict):
-        return None
-    for key in ('externeURL', 'externeUrl', 'bewerbungsurl', 'bewerbungsUrl'):
-        if url := _clean_external_url(record.get(key)):
-            return url
-    bewerbung = record.get('bewerbung')
-    if isinstance(bewerbung, dict):
-        for key in _EXTERNAL_URL_KEYS:
-            if url := _clean_external_url(bewerbung.get(key)):
-                return url
-    return None
+    if isinstance(record, dict):
+        for key in ('externeURL', 'externeUrl', 'bewerbungsurl', 'bewerbungsUrl'):
+            _add(record.get(key))
+        bewerbung = record.get('bewerbung')
+        if isinstance(bewerbung, dict):
+            for key in _EXTERNAL_URL_KEYS:
+                _add(bewerbung.get(key))
+    return tuple(urls)
+
+
+def extract_external_apply_url(raw_metadata: dict[str, Any] | None) -> str | None:
+    """Return the first validated non-Arbeitsagentur application URL from stored job metadata."""
+    urls = extract_all_external_apply_urls(raw_metadata)
+    return urls[0] if urls else None
 
 
 def _sibling_rank(sibling: Job, url: str) -> tuple[int, int, float, int]:
@@ -197,7 +238,8 @@ def _resolve_vacancy_sibling_url(
         siblings = session.scalars(
             select(Job)
             .options(joinedload(Job.feed))
-            .where(Job.id.in_(candidate_ids[:MAX_VACANCY_SIBLINGS * 2]), Job.is_active.is_(True), Job.closed_at.is_(None))
+            .where(Job.id.in_(candidate_ids[:500]), Job.is_active.is_(True), Job.closed_at.is_(None))
+            .order_by(Job.id)
             .limit(MAX_VACANCY_SIBLINGS),
         ).all()
     else:
@@ -334,21 +376,33 @@ def resolve_apply_urls_batch(
         group_ids = sorted(set(group_map.values()))
         siblings_by_group: dict[int, list[Job]] = {}
         if group_ids:
-            sibling_rows = session.execute(
-                select(JobVacancyGroup.vacancy_group_id, Job)
+            ranked = (
+                select(
+                    JobVacancyGroup.vacancy_group_id.label('gid'),
+                    Job.id.label('job_id'),
+                    func.row_number().over(
+                        partition_by=JobVacancyGroup.vacancy_group_id,
+                        order_by=Job.id,
+                    ).label('rn'),
+                )
                 .join(Job, Job.id == JobVacancyGroup.job_id)
-                .options(joinedload(Job.feed))
                 .where(
                     JobVacancyGroup.vacancy_group_id.in_(group_ids),
                     Job.is_active.is_(True),
                     Job.closed_at.is_(None),
                 )
-                .order_by(Job.id),
+                .subquery()
+            )
+            sibling_rows = session.execute(
+                select(ranked.c.gid, Job)
+                .join(Job, Job.id == ranked.c.job_id)
+                .options(joinedload(Job.feed))
+                .where(ranked.c.rn <= MAX_VACANCY_SIBLINGS + 1)
+                .order_by(ranked.c.gid, Job.id),
             ).all()
             for gid, sibling in sibling_rows:
                 bucket = siblings_by_group.setdefault(int(gid), [])
-                if len(bucket) < MAX_VACANCY_SIBLINGS:
-                    bucket.append(sibling)
+                bucket.append(sibling)
         for job in needs_sibling:
             jid = int(job.id)
             gid = group_map.get(jid)
@@ -369,9 +423,16 @@ def resolve_apply_urls_batch(
     return resolved
 
 
-def save_user_apply_url(session: Session, profile_id: int, job: Job, url: str) -> str:
+def save_user_apply_url(
+    session: Session,
+    profile_id: int,
+    job: Job,
+    url: str,
+    *,
+    validated_public: bool = False,
+) -> str:
     """Validate and store a profile-scoped browser employer URL without mutating crawler metadata."""
-    if not is_public_employer_url(url, allow_dns_lookup=True):
+    if not is_public_employer_url(url, allow_dns_lookup=not validated_public):
         raise ValueError('Provide a valid public http(s) employer URL outside arbeitsagentur.de and linkedin.com.')
     cleaned = sanitize_url_for_storage(url)
     now = utcnow()

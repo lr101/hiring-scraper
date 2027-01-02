@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import math
 import re
@@ -94,18 +95,32 @@ _ARBEITSAGENTUR_HOSTS = frozenset({'arbeitsagentur.de'})
 _SIMPLE_EMAIL_RE = re.compile(r'^[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+$', re.I)
 
 
+def _is_non_public_host(host: str) -> bool:
+    lowered = host.strip().strip('[]').casefold().rstrip('.')
+    if not lowered or lowered == 'localhost' or lowered.endswith('.localhost') or lowered.endswith('.local'):
+        return True
+    try:
+        addr = ipaddress.ip_address(lowered.split('%', 1)[0])
+    except ValueError:
+        return '.' not in lowered
+    return not addr.is_global
+
+
 def _clean_external_url(value) -> str | None:
     text = _text(value)
     if not text or len(text) > 2000:
         return None
     try:
         parts = urlsplit(text)
+        port = parts.port
     except ValueError:
         return None
     host = (parts.hostname or '').casefold().rstrip('.')
     if parts.scheme not in {'http', 'https'} or not host or parts.username or parts.password:
         return None
-    if domain_on(host, _ARBEITSAGENTUR_HOSTS):
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    if _is_non_public_host(host) or domain_on(host, _ARBEITSAGENTUR_HOSTS):
         return None
     return text
 
@@ -122,7 +137,10 @@ def _external_apply_url(row: dict) -> tuple[str | None, bool]:
     for key in ('externeURL', 'externeUrl'):
         if url := _clean_external_url(row.get(key)):
             host = (urlsplit(url).hostname or '').casefold().rstrip('.')
-            is_ats = domain_on(host, APPLICATION_SYSTEM_HOSTS) or identify_ats(url) is not None
+            try:
+                is_ats = domain_on(host, APPLICATION_SYSTEM_HOSTS) or identify_ats(url) is not None
+            except ValueError:
+                is_ats = False
             return url, is_ats
     return None, False
 
