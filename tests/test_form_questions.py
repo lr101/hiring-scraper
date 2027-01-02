@@ -116,14 +116,82 @@ class FormQuestionsUnitTests(unittest.TestCase):
             {'language': 'de', 'job': {'title': 'PM'}, 'applicant': {}},
             [
                 {'id': 'q1', 'label': 'Preference', 'field_type': 'radio', 'options': ['I agree to data retention', 'No thanks']},
+                {'id': 'q2', 'label': 'May we store your personal data for future vacancies?', 'field_type': 'radio', 'options': ['Yes', 'No']},
                 {'id': 'privacy', 'label': 'Ich stimme der Datenschutzerklärung zu', 'field_type': 'checkbox'},
                 {'id': 'pw', 'label': 'Passwort für Ihr Bewerberkonto', 'field_type': 'text'},
             ],
             generate=fail_generate,
         )
         self.assertFalse(called)
-        self.assertEqual([item['status'] for item in result['answers']], ['needs_user', 'needs_user', 'needs_user'])
-        self.assertEqual([item['value'] for item in result['answers']], ['', '', ''])
+        self.assertEqual([item['status'] for item in result['answers']], ['needs_user', 'needs_user', 'needs_user', 'needs_user'])
+        self.assertEqual([item['value'] for item in result['answers']], ['', '', '', ''])
+
+    def test_deterministic_answers_enforce_country_currency_semantics_types_and_real_dates(self):
+        called = False
+
+        def fail_generate(_prompt, _schema):
+            nonlocal called
+            called = True
+            return {'answers': []}
+
+        context = {
+            'language': 'en',
+            'job': {'title': 'Product Manager'},
+            'applicant': {
+                'application_preferences': {
+                    'authorized_to_work': True,
+                    'authorization_country': 'DE',
+                    'sponsorship_required': False,
+                    'salary_amount': 60000,
+                    'salary_currency': 'EUR',
+                    'salary_period': 'year',
+                    'notice_period': '3 months',
+                    'willing_to_work_onsite': True,
+                },
+            },
+        }
+        result = form_questions.answer_form_questions(
+            context,
+            [
+                {'id': 'auth_ca', 'label': 'Authorized to work in Canada?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+                {'id': 'auth_de_no_spons', 'label': 'Authorized to work in Germany without sponsorship?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+                {'id': 'curr_sal', 'label': 'Current annual salary in USD', 'field_type': 'number'},
+                {'id': 'exp_usd', 'label': 'Expected annual salary in USD', 'field_type': 'number'},
+                {'id': 'exp_eur', 'label': 'Expected annual salary in EUR', 'field_type': 'number'},
+                {'id': 'notice_wks', 'label': 'Notice period in weeks', 'field_type': 'number'},
+                {'id': 'onsite_days', 'label': 'How many days on-site per week?', 'field_type': 'number'},
+            ],
+            generate=fail_generate,
+        )
+        self.assertFalse(called)
+        by_id = {item['id']: item for item in result['answers']}
+        self.assertEqual(by_id['auth_ca']['status'], 'needs_user')
+        self.assertEqual(by_id['auth_de_no_spons']['status'], 'answered')
+        self.assertEqual(by_id['auth_de_no_spons']['value'], 'Yes')
+        self.assertEqual(by_id['curr_sal']['status'], 'needs_user')
+        self.assertEqual(by_id['exp_usd']['status'], 'needs_user')
+        self.assertEqual(by_id['exp_eur']['status'], 'answered')
+        self.assertEqual(by_id['exp_eur']['value'], '60000')
+        self.assertEqual(by_id['notice_wks']['status'], 'needs_user')
+        self.assertEqual(by_id['onsite_days']['status'], 'needs_user')
+
+        date_res = form_questions.answer_form_questions(
+            {'language': 'en', 'job': {'title': 'PM'}, 'applicant': {}},
+            [
+                {'id': 'bad_date', 'label': 'Graduation date', 'field_type': 'date'},
+                {'id': 'good_date', 'label': 'Preferred interview date', 'field_type': 'date'},
+            ],
+            generate=lambda _p, _s: {
+                'answers': [
+                    {'id': 'bad_date', 'status': 'answered', 'value': '2026-02-31', 'reason': ''},
+                    {'id': 'good_date', 'status': 'answered', 'value': '2026-02-28', 'reason': ''},
+                ],
+            },
+        )
+        date_by_id = {item['id']: item for item in date_res['answers']}
+        self.assertEqual(date_by_id['bad_date']['status'], 'needs_user')
+        self.assertEqual(date_by_id['good_date']['status'], 'answered')
+        self.assertEqual(date_by_id['good_date']['value'], '2026-02-28')
 
     def test_missing_structured_facts_return_needs_user_without_model_hallucination(self):
         called = False

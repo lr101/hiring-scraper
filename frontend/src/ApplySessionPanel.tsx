@@ -113,6 +113,7 @@ type CurrentSessionResponse = {
   profile_fields?: HandoffField[]
   apply_url?: string | null
   pregenerated_answers?: DraftedFormAnswer[]
+  pregenerated_form?: { has_cover_letter_upload?: boolean } | null
 }
 
 const STATE_LABEL: Record<Session['state'], string> = {
@@ -228,6 +229,7 @@ export default function ApplySessionPanel({
   const [draftAnswerError, setDraftAnswerError] = useState('')
   const [draftedAnswers, setDraftedAnswers] = useState<DraftedFormAnswer[]>([])
   const [pregeneratedAnswers, setPregeneratedAnswers] = useState<DraftedFormAnswer[]>([])
+  const [pregeneratedHasCoverLetterUpload, setPregeneratedHasCoverLetterUpload] = useState(false)
   const [inspectingForm, setInspectingForm] = useState(false)
   const [inspectHint, setInspectHint] = useState('')
   const [initialDocs, setInitialDocs] = useState<{
@@ -332,6 +334,7 @@ export default function ApplySessionPanel({
     setDraftAnswerError('')
     setDraftedAnswers([])
     setPregeneratedAnswers([])
+    setPregeneratedHasCoverLetterUpload(false)
     setInspectHint('')
     setSessionChecked(false)
   }, [profileId, jobId])
@@ -345,6 +348,7 @@ export default function ApplySessionPanel({
       setSmtpConfigured(Boolean(result.smtp_configured))
       setResolvedApplyUrl(result.apply_url ?? null)
       setPregeneratedAnswers(result.pregenerated_answers ?? [])
+      setPregeneratedHasCoverLetterUpload(Boolean(result.pregenerated_form?.has_cover_letter_upload))
       setInitialDocs({
         documents: result.documents ?? [],
         optionalDocuments: result.optional_documents ?? [],
@@ -776,10 +780,12 @@ export default function ApplySessionPanel({
         questions_found: number
         answers_ready: number
         answers: DraftedFormAnswer[]
+        form?: { has_cover_letter_upload?: boolean } | null
       }>(
         `${API}/api/v1/profiles/${profileId}/jobs/${jobId}/inspect-form`,
         { method: 'POST' },
       )
+      setPregeneratedHasCoverLetterUpload(Boolean(result.form?.has_cover_letter_upload))
       if (result.answers?.length) {
         setPregeneratedAnswers(result.answers)
         setInspectHint(`Found ${result.questions_found} extra ${result.questions_found === 1 ? 'field' : 'fields'}.`)
@@ -789,7 +795,9 @@ export default function ApplySessionPanel({
           ? 'This page showed a verification check; open it in your browser and use the question box or Chrome companion.'
           : result.outcome === 'login_wall'
             ? 'This application form requires a login before its questions are visible.'
-            : 'No extra custom fields were readable on this public page.'
+            : result.outcome === 'partial_scan'
+              ? 'This page was too large to scan completely; use the question box or Chrome companion for extra fields.'
+              : 'No extra custom fields were readable on this public page.'
         setInspectHint(outcomeMessage)
       }
     } catch (reason) {
@@ -816,7 +824,7 @@ export default function ApplySessionPanel({
             hint: customHint.trim(),
           }],
           page_url: handoffUrl,
-          has_cover_letter_upload: availableDocuments.includes('cover_letter'),
+          has_cover_letter_upload: Boolean(pregeneratedHasCoverLetterUpload && availableDocuments.includes('cover_letter')),
         }),
       )
       if (result.answers?.length) {

@@ -697,36 +697,21 @@ def run_prepare(profile_id, request, progress):
     if posting_fetch_info.get('attempted') or posting_fetch_info.get('fetched') or posting_fetch_info.get('contact_discovered'):
         telemetry['posting_fetch'] = posting_fetch_info
     if can_inspect_form and resolved_apply_url and not progress.cancelled():
-        from hiring_scraper.app import codex_runtime, form_inspection, form_questions
-
-        def _form_generate(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
-            kwargs: dict[str, Any] = {
-                'timeout': form_questions.GENERATION_TIMEOUT_SECONDS,
-                'cancelled': progress.cancelled,
-                'model': request.get('model') or None,
-            }
-            if request.get('provider'):
-                kwargs['provider'] = request['provider']
-            return codex_runtime.generate(prompt, schema, **kwargs)
+        from hiring_scraper.app import form_inspection
 
         try:
-            form_info = form_inspection.pregenerate_for_prepared_job(
+            queued = form_inspection.enqueue_form_inspection(
                 profile_id,
                 job_id,
                 source_url=resolved_apply_url,
                 language=language,
-                input_digest=digest,
-                generate=_form_generate,
+                model=request.get('model') or None,
+                provider=request.get('provider') or None,
             )
-            if form_info.get('attempted'):
-                telemetry['form_inspection'] = {
-                    'attempted': True,
-                    'outcome': form_info.get('outcome', 'ok'),
-                    'questions_found': form_info.get('questions_found', 0),
-                    'answers_ready': form_info.get('answers_ready', 0),
-                }
+            if queued:
+                telemetry['form_inspection'] = {'queued': True}
         except Exception as error:
-            telemetry['form_inspection'] = {'attempted': True, 'error': type(error).__name__}
+            telemetry['form_inspection'] = {'queued': False, 'error': type(error).__name__}
     return {'published': progress.record.get('published') or {}, 'held': sorted(progress.record.get('held') or {}),
             'input_digest': digest, 'telemetry': telemetry, 'stage_states': stage_states}
 

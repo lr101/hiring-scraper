@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 import json
 import math
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any, Callable, Iterable, Literal
 from sqlalchemy.orm import Session
 
 from hiring_scraper.app import apply_session, apply_urls
+from hiring_scraper.app.board_scope import _COUNTRIES
 from hiring_scraper.app.models import ApplicationMotivation, Job, UserProfile
 from hiring_scraper.app.profile_facts import profile_data
 
@@ -31,10 +33,14 @@ ALLOWED_FIELD_TYPES = frozenset({
 ALLOWED_TONES = frozenset({'du', 'sie', 'en'})
 
 _RESTRICTED_QUESTION_RE = re.compile(
-    r'\b(?:password|passwort|kennwort|passphrase|pin|otp|tan|token|secret|captcha|iban|bic|'
+    r'(?:\b(?:password|passwort|kennwort|passphrase|pin|otp|tan|token|secret|captcha|iban|bic|'
     r'bank\w*|kontonummer|credit.?card|kreditkarte\w*|steuernummer|steuer-?id|sozialversicherung\w*|'
     r'social\s+security|ausweisnummer|passport\s+number|data\s+retention|datenaufbewahrung|'
-    r'speicherung\s+(?:meiner|ihrer)\s+daten)\b',
+    r'datenspeicherung|bewerberpool|talent\s*pool|dsgvo|gdpr|einverstanden)\b|'
+    r'(?:store|keep|retain|process|save)\s+(?:your|my)\s+(?:personal\s+)?(?:data|information|cv|resume|application)|'
+    r'\bpersonal\s+data\b|\bpersonenbezogene\w*\s+daten\b|'
+    r'\bfuture\s+(?:vacancies|roles|opportunities|positions)\b|\bzuk[üu]nftige\w*\s+(?:stellen|vakanzen|positionen)\b|'
+    r'(?:speicherung|verarbeitung|aufbewahrung)\s+(?:meiner|ihrer)\s+daten)',
     re.I,
 )
 _GERMAN_DU_RE = re.compile(
@@ -64,15 +70,44 @@ _ENGLISH_CUE_RE = re.compile(
 )
 
 _SALARY_Q_RE = re.compile(r'(?:gehalt|\b(?:salary|compensation|pay\s+expectation|stundenlohn|stundensatz)\b)', re.I)
+_CURRENT_SALARY_RE = re.compile(
+    r'\b(?:current|present|previous|prior|last|existing|aktuell\w*|bisherig\w*|derzeitig\w*|letzt\w*)\b',
+    re.I,
+)
 _NOTICE_Q_RE = re.compile(r'\b(?:k[üu]ndigungsfrist|notice\s+period)\b', re.I)
 _START_DATE_Q_RE = re.compile(r'\b(?:eintrittstermin|eintrittsdatum|fr[üu]hest\w*\s+eintritt|verf[üu]gbar\s+ab|starttermin|startdatum|available\s+from|earliest\s+start|start\s+date)\b', re.I)
-_WORK_AUTH_Q_RE = re.compile(r'\b(?:arbeitserlaubnis|aufenthaltstitel|work\s+authori[sz]ation|work\s+permit|authori[sz]ed\s+to\s+work|legally\s+authori[sz]ed|berechtigt.*zu\s+arbeiten)\b', re.I)
-_SPONSORSHIP_Q_RE = re.compile(r'\b(?:sponsorship|visa\s+sponsor|visum.*unterst[üu]tz|require\s+sponsor)\b', re.I)
+_WORK_AUTH_Q_RE = re.compile(r'\b(?:arbeitserlaubnis|aufenthaltstitel|work\s+authori[sz]ation|work\s+permit|authori[sz]ed\s+to\s+work|legally\s+authori[sz]ed|eligible\s+to\s+work|berechtigt.*zu\s+arbeiten)\b', re.I)
+_SPONSORSHIP_Q_RE = re.compile(r'\b(?:sponsorship|visa\s+sponsor\w*|visum\w*.*unterst[üu]tz\w*|require\s+sponsor\w*)\b', re.I)
+_WITHOUT_SPONSORSHIP_RE = re.compile(r'\b(?:without\s+(?:visa\s+)?sponsorship|no\s+(?:visa\s+)?sponsorship|ohne\s+(?:visum\w*-?)?unterst[üu]tz\w*)\b', re.I)
+_NEGATED_SPONSORSHIP_RE = re.compile(r'\b(?:without|no\s+sponsorship|not\s+require|do\s+not\s+need|ohne|kein\w*)\b', re.I)
 _RELOCATE_Q_RE = re.compile(r'\b(?:umzugsbereit|umzug|willing\s+to\s+relocate|relocation)\b', re.I)
 _ONSITE_Q_RE = re.compile(r'\b(?:vor\s+ort|pr[äa]senz|on-?site|willing\s+to\s+work\s+on-?site)\b', re.I)
+_QUANTITATIVE_Q_RE = re.compile(
+    r'\b(?:how\s+many|wie\s+viele|number\s+of|anzahl|days\s+per\s+week|tage\s+pro\s+woche|how\s+often|wie\s+oft|'
+    r'in\s+weeks|in\s+wochen|in\s+days|in\s+tagen|in\s+months|in\s+monaten|percentage|prozent)\b',
+    re.I,
+)
+_CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ('EUR', re.compile(r'(?:\bEUR\b|\beuros?\b|€)', re.I)),
+    ('USD', re.compile(r'(?:\bUSD\b|\bUS\$|\bdollars?\b|\$)', re.I)),
+    ('CHF', re.compile(r'(?:\bCHF\b|\bfranken\b|\bswiss\s+francs?\b)', re.I)),
+    ('GBP', re.compile(r'(?:\bGBP\b|\bpounds?\b|£)', re.I)),
+    ('CAD', re.compile(r'\bCAD\b', re.I)),
+    ('AUD', re.compile(r'\bAUD\b', re.I)),
+    ('PLN', re.compile(r'\bPLN\b', re.I)),
+    ('SEK', re.compile(r'\bSEK\b', re.I)),
+    ('NOK', re.compile(r'\bNOK\b', re.I)),
+    ('DKK', re.compile(r'\bDKK\b', re.I)),
+    ('JPY', re.compile(r'(?:\bJPY\b|¥)', re.I)),
+)
+_COUNTRY_NAME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (code, re.compile(rf'\b{re.escape(name)}\b', re.I))
+    for name, code in sorted(_COUNTRIES.items(), key=lambda item: -len(item[0]))
+    if len(name) >= 3 or name in {'uk'}
+)
 
-_ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
-_DE_DATE_RE = re.compile(r'^\d{2}\.\d{2}\.\d{4}$')
+_ISO_DATE_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})$')
+_DE_DATE_RE = re.compile(r'^(\d{2})\.(\d{2})\.(\d{4})$')
 _PERIOD_YEAR_RE = re.compile(r'(?:jahres|bruttojahres|\bjahr\b|\bannual\b|\byearly\b|\bper\s+year\b|\bp\.?\s*a\.?)', re.I)
 _PERIOD_MONTH_RE = re.compile(r'(?:monats|monatlich|\bmonat\b|\bmonthly\b|\bper\s+month\b)', re.I)
 _PERIOD_HOUR_RE = re.compile(r'(?:stundenlohn|stundensatz|\bstunden?\b|\bhourly\b|\bper\s+hour\b)', re.I)
@@ -318,21 +353,52 @@ def _match_boolean_option(flag: bool, options: tuple[str, ...]) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _parse_valid_date(raw: str) -> date | None:
+    text = raw.strip()
+    if match := _ISO_DATE_RE.fullmatch(text):
+        y, m, d = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    elif match := _DE_DATE_RE.fullmatch(text):
+        d, m, y = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    else:
+        return None
+    try:
+        return date(y, m, d)
+    except ValueError:
+        return None
+
+
 def _format_date_value(raw: str, *, field_type: str, tone: str) -> str | None:
     text = raw.strip()
-    if _ISO_DATE_RE.fullmatch(text):
+    parsed = _parse_valid_date(text)
+    if parsed is not None:
         if field_type == 'date':
-            return text
+            return parsed.isoformat()
         if tone in ('du', 'sie'):
-            y, m, d = text.split('-')
-            return f'{d}.{m}.{y}'
-        return text
-    if _DE_DATE_RE.fullmatch(text):
-        if field_type == 'date':
-            d, m, y = text.split('.')
-            return f'{y}-{m}-{d}'
-        return text
-    return None if field_type == 'date' else text
+            return parsed.strftime('%d.%m.%Y')
+        return parsed.isoformat()
+    return None if field_type == 'date' else (text or None)
+
+
+def _normalize_country_code(raw: Any) -> str | None:
+    text = str(raw or '').strip()
+    if not text:
+        return None
+    upper = text.upper()
+    if len(upper) == 2 and upper.isalpha():
+        return upper
+    return _COUNTRIES.get(text.casefold())
+
+
+def _extract_mentioned_countries(text: str) -> set[str]:
+    found: set[str] = set()
+    for code, pattern in _COUNTRY_NAME_PATTERNS:
+        if pattern.search(text):
+            found.add(code)
+    return found
+
+
+def _extract_asked_currencies(text: str) -> set[str]:
+    return {code for code, pattern in _CURRENCY_PATTERNS if pattern.search(text)}
 
 
 def _question_salary_period(text: str) -> str | None:
@@ -391,6 +457,27 @@ def _deterministic_fact_answer(
                     'tone': tone,
                 }
             chosen = matched
+        if question.field_type == 'number' and not _is_valid_number(chosen):
+            return {
+                'id': question.id,
+                'label': question.label,
+                'value': '',
+                'status': 'needs_user',
+                'reason': 'Saved preference cannot be converted into a plain number for this field.',
+                'tone': tone,
+            }
+        if question.field_type == 'date':
+            formatted_date = _format_date_value(chosen, field_type='date', tone=tone)
+            if not formatted_date:
+                return {
+                    'id': question.id,
+                    'label': question.label,
+                    'value': '',
+                    'status': 'needs_user',
+                    'reason': 'Saved value is not a valid calendar date.',
+                    'tone': tone,
+                }
+            chosen = formatted_date
         if question.max_length and len(chosen) > question.max_length:
             return {
                 'id': question.id,
@@ -409,12 +496,25 @@ def _deterministic_fact_answer(
             'tone': tone,
         }
 
+    def _boolean_result(flag: bool, missing_label: str) -> dict[str, Any]:
+        if question.field_type in ('number', 'date') or _QUANTITATIVE_Q_RE.search(haystack):
+            return _result(None, f'This field asks for a specific number or detail beyond your saved {missing_label}.')
+        if question.options:
+            matched = _match_boolean_option(flag, question.options)
+            return _result(matched, f'Confirm your {missing_label} choice directly.')
+        return _result(('Ja' if flag else 'Nein') if tone in ('du', 'sie') else ('Yes' if flag else 'No'), '')
+
     if _SALARY_Q_RE.search(haystack):
+        if _CURRENT_SALARY_RE.search(haystack):
+            return _result(None, 'Your profile stores expected salary, not current or previous compensation.')
         amount = prefs.get('salary_amount')
-        currency = str(prefs.get('salary_currency') or '').strip()
+        currency = str(prefs.get('salary_currency') or '').strip().upper()
         saved_period = _normalize_saved_period(prefs.get('salary_period'))
         if amount in ('', None) or not currency or not saved_period:
             return _result(None, 'No complete salary expectation (amount, currency, and period) is saved in your profile.')
+        asked_currencies = _extract_asked_currencies(haystack)
+        if asked_currencies and asked_currencies != {currency}:
+            return _result(None, f'Saved salary is in {currency}, while this field asks in {", ".join(sorted(asked_currencies))}.')
         asked_period = _question_salary_period(haystack)
         if asked_period is not None and asked_period != saved_period:
             return _result(None, f'Saved salary is per {saved_period}, while this field asks per {asked_period}.')
@@ -431,7 +531,11 @@ def _deterministic_fact_answer(
 
     if _NOTICE_Q_RE.search(haystack):
         notice = str(prefs.get('notice_period') or '').strip()
-        return _result(notice or None, 'No notice period is saved in your profile.')
+        if not notice:
+            return _result(None, 'No notice period is saved in your profile.')
+        if question.field_type == 'number' or _QUANTITATIVE_Q_RE.search(haystack):
+            return _result(None, 'Confirm your notice period in the exact unit requested by this field.')
+        return _result(notice, 'No notice period is saved in your profile.')
 
     if _START_DATE_Q_RE.search(haystack):
         avail = str(prefs.get('available_from') or '').strip()
@@ -440,9 +544,32 @@ def _deterministic_fact_answer(
         formatted = _format_date_value(avail, field_type=question.field_type, tone=tone)
         return _result(formatted, 'Saved start date does not match the required date format.')
 
+    matches_work_auth = bool(_WORK_AUTH_Q_RE.search(haystack))
+    matches_sponsorship = bool(_SPONSORSHIP_Q_RE.search(haystack))
+    if matches_work_auth or matches_sponsorship:
+        mentioned_countries = _extract_mentioned_countries(haystack)
+        saved_country = _normalize_country_code(prefs.get('authorization_country'))
+        if mentioned_countries and (saved_country is None or mentioned_countries != {saved_country}):
+            return _result(None, 'Work authorization in your profile is not saved for the country requested here.')
+        if matches_work_auth and matches_sponsorship:
+            auth = prefs.get('authorized_to_work')
+            sponsor = prefs.get('sponsorship_required')
+            if _WITHOUT_SPONSORSHIP_RE.search(haystack) and isinstance(auth, bool) and isinstance(sponsor, bool):
+                return _boolean_result(auth and not sponsor, 'work authorization without sponsorship')
+            return _result(None, 'Confirm this combined work authorization and sponsorship question directly.')
+        if matches_work_auth:
+            auth = prefs.get('authorized_to_work')
+            if not isinstance(auth, bool):
+                return _result(None, 'No work authorization status is saved in your profile.')
+            return _boolean_result(auth, 'work authorization status')
+        if _NEGATED_SPONSORSHIP_RE.search(haystack):
+            return _result(None, 'Confirm this sponsorship question directly because of its wording.')
+        sponsor = prefs.get('sponsorship_required')
+        if not isinstance(sponsor, bool):
+            return _result(None, 'No visa sponsorship requirement is saved in your profile.')
+        return _boolean_result(sponsor, 'visa sponsorship requirement')
+
     for regex, pref_key, missing_label in (
-        (_SPONSORSHIP_Q_RE, 'sponsorship_required', 'visa sponsorship requirement'),
-        (_WORK_AUTH_Q_RE, 'authorized_to_work', 'work authorization status'),
         (_RELOCATE_Q_RE, 'willing_to_relocate', 'relocation preference'),
         (_ONSITE_Q_RE, 'willing_to_work_onsite', 'on-site work preference'),
     ):
@@ -450,12 +577,7 @@ def _deterministic_fact_answer(
             val = prefs.get(pref_key)
             if not isinstance(val, bool):
                 return _result(None, f'No {missing_label} is saved in your profile.')
-            if question.options:
-                matched = _match_boolean_option(val, question.options)
-                return _result(matched, f'Confirm your {missing_label} choice directly.')
-            if tone in ('du', 'sie'):
-                return _result('Ja' if val else 'Nein', '')
-            return _result('Yes' if val else 'No', '')
+            return _boolean_result(val, missing_label)
 
     return None
 

@@ -15,13 +15,21 @@ def upgrade() -> None:
         sa.Column('job_id', sa.Integer(), sa.ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True),
         sa.Column('source_url', sa.String(length=2000), nullable=False),
         sa.Column('tone', sa.String(length=16), nullable=False),
-        sa.Column('has_cover_letter_upload', sa.Boolean(), nullable=False, server_default=sa.true()),
+        sa.Column('has_cover_letter_upload', sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.Column('input_digest', sa.String(length=64), nullable=True),
         sa.Column('questions', sa.JSON(), nullable=False),
         sa.Column('answers', sa.JSON(), nullable=False),
+        sa.Column('status', sa.String(length=32), nullable=False, server_default='ok'),
+        sa.Column('generation', sa.Integer(), nullable=False, server_default='1'),
+        sa.Column('language', sa.String(length=8), nullable=False, server_default='de'),
+        sa.Column('attempts', sa.Integer(), nullable=False, server_default='0'),
+        sa.Column('available_at', sa.DateTime(timezone=True), nullable=True),
+        sa.Column('lease_token', sa.String(length=64), nullable=True),
+        sa.Column('request_options', sa.JSON(), nullable=True),
         sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
     )
     op.create_index('ix_application_form_answers_job_id', 'application_form_answers', ['job_id'])
+    op.create_index('ix_application_form_answers_queue', 'application_form_answers', ['status', 'available_at'])
 
     op.create_table(
         'application_apply_urls',
@@ -43,5 +51,6 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index('ix_application_apply_urls_job_id', table_name='application_apply_urls')
     op.drop_table('application_apply_urls')
+    op.drop_index('ix_application_form_answers_queue', table_name='application_form_answers')
     op.drop_index('ix_application_form_answers_job_id', table_name='application_form_answers')
     op.drop_table('application_form_answers')
