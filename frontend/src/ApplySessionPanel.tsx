@@ -112,6 +112,7 @@ type CurrentSessionResponse = {
   document_labels?: Record<string, string>
   profile_fields?: HandoffField[]
   apply_url?: string | null
+  pregenerated_answers?: DraftedFormAnswer[]
 }
 
 const STATE_LABEL: Record<Session['state'], string> = {
@@ -226,6 +227,9 @@ export default function ApplySessionPanel({
   const [draftingAnswer, setDraftingAnswer] = useState(false)
   const [draftAnswerError, setDraftAnswerError] = useState('')
   const [draftedAnswers, setDraftedAnswers] = useState<DraftedFormAnswer[]>([])
+  const [pregeneratedAnswers, setPregeneratedAnswers] = useState<DraftedFormAnswer[]>([])
+  const [inspectingForm, setInspectingForm] = useState(false)
+  const [inspectHint, setInspectHint] = useState('')
   const [initialDocs, setInitialDocs] = useState<{
     documents: string[]
     optionalDocuments: string[]
@@ -327,6 +331,8 @@ export default function ApplySessionPanel({
     setCustomHint('')
     setDraftAnswerError('')
     setDraftedAnswers([])
+    setPregeneratedAnswers([])
+    setInspectHint('')
     setSessionChecked(false)
   }, [profileId, jobId])
 
@@ -338,6 +344,7 @@ export default function ApplySessionPanel({
       setCompanyLimit(result.company_limit?.blocked ? result.company_limit : null)
       setSmtpConfigured(Boolean(result.smtp_configured))
       setResolvedApplyUrl(result.apply_url ?? null)
+      setPregeneratedAnswers(result.pregenerated_answers ?? [])
       setInitialDocs({
         documents: result.documents ?? [],
         optionalDocuments: result.optional_documents ?? [],
@@ -758,6 +765,33 @@ export default function ApplySessionPanel({
     return `${API}/api/v1/profiles/${profileId}/apply-documents/${encodeURIComponent(key)}?job_id=${jobId}`
   }
 
+  async function inspectEmployerForm() {
+    if (inspectingForm || !connected) return
+    setInspectingForm(true)
+    setInspectHint('')
+    setDraftAnswerError('')
+    try {
+      const result = await applicationRequest<{
+        questions_found: number
+        answers_ready: number
+        answers: DraftedFormAnswer[]
+      }>(
+        `${API}/api/v1/profiles/${profileId}/jobs/${jobId}/inspect-form`,
+        { method: 'POST' },
+      )
+      if (result.answers?.length) {
+        setPregeneratedAnswers(result.answers)
+        setInspectHint(`Found ${result.questions_found} extra ${result.questions_found === 1 ? 'field' : 'fields'}.`)
+      } else {
+        setInspectHint('No extra custom fields were readable on this public page.')
+      }
+    } catch (reason) {
+      setDraftAnswerError(message(reason))
+    } finally {
+      setInspectingForm(false)
+    }
+  }
+
   async function draftCustomQuestion(event: React.FormEvent) {
     event.preventDefault()
     const label = customQuestion.trim()
@@ -931,11 +965,41 @@ export default function ApplySessionPanel({
 
     {handoffError && <p className="preparation-error" role="alert">{handoffError}</p>}
 
+    {pregeneratedAnswers.length > 0 && <div className="apply-handoff-section">
+      <div className="apply-handoff-section-head">
+        <span>Pre-drafted form answers ({pregeneratedAnswers.length})</span>
+        <span className="apply-handoff-hint">Tap to copy</span>
+      </div>
+      <div className="apply-handoff-list">
+        {pregeneratedAnswers.map(item => (
+          item.status === 'answered' && item.value
+            ? renderHandoffField({ key: `pre:${item.id}`, label: item.label, value: item.value })
+            : <div key={`pre:${item.id}`} className="apply-handoff-field is-needs-user">
+              <span className="apply-handoff-field-body">
+                <span className="apply-handoff-field-label">{item.label}</span>
+                <span className="apply-handoff-field-value">{item.reason || 'Needs your direct input.'}</span>
+              </span>
+              <span className="apply-handoff-field-action">Needs you</span>
+            </div>
+        ))}
+      </div>
+    </div>}
+
     <div className="apply-handoff-section apply-custom-question">
       <div className="apply-handoff-section-head">
         <span>Answer an extra form question</span>
-        <span className="apply-handoff-hint">Grounded in your profile</span>
+        {handoffUrl && connected
+          ? <button
+            type="button"
+            className="text-button"
+            disabled={inspectingForm}
+            onClick={() => void inspectEmployerForm()}
+          >
+            {inspectingForm ? 'Scanning form…' : 'Scan employer form'}
+          </button>
+          : <span className="apply-handoff-hint">Grounded in your profile</span>}
       </div>
+      {inspectHint && <p className="finish-help" role="status">{inspectHint}</p>}
       <form className="apply-custom-question-form" onSubmit={event => void draftCustomQuestion(event)}>
         <input
           type="text"

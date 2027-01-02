@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSoc
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
-from hiring_scraper.app import apply_session, apply_urls, database, form_questions
+from hiring_scraper.app import apply_session, apply_urls, database, form_inspection, form_questions
 from hiring_scraper.app.database import get_session
 from hiring_scraper.app.models import Job
 from hiring_scraper.app.profile_facts import profile_data
@@ -448,10 +448,12 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
     document_labels: dict[str, str] = {}
     profile_fields: list[dict[str, str]] = []
     resolved_apply_url: str | None = None
+    pregenerated_form: dict | None = None
     job = auto_apply._load_job(session, job_id)
     if job is not None and isinstance(session, Session):
         profile = require_profile(profile_id, session)
         resolved_apply_url = apply_urls.resolve_apply_url(job, session)
+        pregenerated_form = form_inspection.load_saved_form_answers(session, profile_id, job_id)
         details = (profile.preferences or {}).get('application_details') or {}
         name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
         inv = _document_inventory(session, profile, job)
@@ -512,6 +514,49 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
         'document_labels': document_labels,
         'profile_fields': profile_fields,
         'apply_url': resolved_apply_url,
+        'pregenerated_answers': (pregenerated_form or {}).get('answers') or [],
+        'pregenerated_form': pregenerated_form,
+    }
+
+
+@router.post('/profiles/{profile_id}/jobs/{job_id}/inspect-form')
+def inspect_and_pregenerate_form(
+    profile_id: int,
+    job_id: int,
+    session: Session = Depends(get_session),
+):
+    from hiring_scraper.app import auto_apply, codex_runtime
+
+    profile = require_profile(profile_id, session)
+    job = auto_apply._load_job(session, job_id)
+    if job is None:
+        raise HTTPException(404, 'Job not found')
+    state = codex_runtime.status()
+    if not state['enabled']:
+        label = state.get('label') or 'your AI provider'
+        raise HTTPException(503, f'Connect {label} in Radius settings before inspecting application forms.')
+    resolved_url = apply_urls.resolve_apply_url(job, session)
+    if not form_inspection.is_inspectable_url(resolved_url):
+        raise HTTPException(422, 'No direct public employer form URL is available to inspect for this job.')
+    inv = _document_inventory(session, profile, job)
+    language = _infer_doc_language(job, inv['language'])
+    factory = _session_factory(session)
+    session.rollback()
+    outcome = form_inspection.pregenerate_for_prepared_job(
+        profile_id,
+        job_id,
+        source_url=resolved_url,
+        language=language,
+        session_factory=factory,
+    )
+    record = outcome.get('record')
+    return {
+        'job_id': job.id,
+        'source_url': (record or {}).get('source_url') or resolved_url,
+        'questions_found': outcome.get('questions_found', 0),
+        'answers_ready': outcome.get('answers_ready', 0),
+        'answers': (record or {}).get('answers') or [],
+        'form': record,
     }
 
 

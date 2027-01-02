@@ -941,6 +941,21 @@ class ApplicationDirection(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class ApplicationFormAnswers(Base):
+    """Pre-inspected custom employer form questions and grounded draft answers for one job."""
+    __tablename__ = 'application_form_answers'
+
+    profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True, index=True)
+    source_url: Mapped[str] = mapped_column(String(2000), nullable=False)
+    tone: Mapped[str] = mapped_column(String(16), nullable=False, default='sie')
+    has_cover_letter_upload: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    input_digest: Mapped[str | None] = mapped_column(String(64))
+    questions: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
+    answers: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class ApplicationDocumentRender(Base):
     __tablename__ = 'application_document_renders'
     __table_args__ = (

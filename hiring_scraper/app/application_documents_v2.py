@@ -687,6 +687,25 @@ def run_prepare(profile_id, request, progress):
     telemetry = dict(result.telemetry or {})
     if posting_fetch_info.get('attempted') or posting_fetch_info.get('fetched') or posting_fetch_info.get('contact_discovered'):
         telemetry['posting_fetch'] = posting_fetch_info
+    if resolved_apply_url and not progress.cancelled():
+        from hiring_scraper.app import form_inspection
+        try:
+            form_info = form_inspection.pregenerate_for_prepared_job(
+                profile_id,
+                job_id,
+                source_url=resolved_apply_url,
+                language=language,
+                input_digest=digest,
+                generate=generate,
+            )
+            if form_info.get('attempted'):
+                telemetry['form_inspection'] = {
+                    'attempted': True,
+                    'questions_found': form_info.get('questions_found', 0),
+                    'answers_ready': form_info.get('answers_ready', 0),
+                }
+        except Exception as error:
+            telemetry['form_inspection'] = {'attempted': True, 'error': type(error).__name__}
     return {'published': progress.record.get('published') or {}, 'held': sorted(progress.record.get('held') or {}),
             'input_digest': digest, 'telemetry': telemetry, 'stage_states': stage_states}
 
