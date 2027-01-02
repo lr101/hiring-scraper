@@ -9,7 +9,7 @@ from sqlalchemy.orm import sessionmaker, undefer
 
 from hiring_scraper import workday
 from hiring_scraper.ats import fetch_feed, identify
-from hiring_scraper.app import enrichment, worker
+from hiring_scraper.app import applications, enrichment, worker
 from hiring_scraper.app.models import Company, Job, JobFeed, ScanRun, utcnow
 from hiring_scraper.http import Client, OriginPacer
 from tests import pg
@@ -184,6 +184,7 @@ class WorkdayFeedTests(unittest.TestCase):
                 self.assertEqual(send.call_count, 3)
 
 
+@patch.object(applications, 'JOB_CLOSE_MIN_MISSING_HOURS', 0)
 class WorkdayScanTests(unittest.TestCase):
     def setUp(self):
         self.engine = pg.engine(self)

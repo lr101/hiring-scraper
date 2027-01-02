@@ -183,7 +183,7 @@ class PaginatedScanTests(unittest.TestCase):
     def test_unlisted_job_closes_after_its_own_page_is_gone_twice(self):
         self._scan({LISTING: page(0, 1, links=link('?seite=2')), LISTING + '?seite=2': page(2, 3)})
         later = {LISTING: page(0, links=link('?seite=2')), LISTING + '?seite=2': page(3)}
-        gone = {HOST + '/jobs/1': 404, HOST + '/jobs/2': 503}
+        gone = {HOST + '/jobs/1': 404, HOST + '/jobs/2': 500}
         _, jobs, _ = self._scan(later, gone)
         self.assertEqual(jobs, {0: True, 1: True, 2: True, 3: True})
         _, jobs, _ = self._scan(later, gone)
