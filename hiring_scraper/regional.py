@@ -12,8 +12,9 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
+from hiring_scraper.ats import identify as identify_ats
 from hiring_scraper.challenges import is_bot_challenge
-from hiring_scraper.employer_hosts import domain_on, is_shared_host
+from hiring_scraper.employer_hosts import APPLICATION_SYSTEM_HOSTS, domain_on, is_shared_host
 from hiring_scraper.http import Client, OriginPacer, RequestBudget
 
 BASE_URL = 'https://rest.arbeitsagentur.de/jobboerse/jobsuche-service'
@@ -109,16 +110,21 @@ def _clean_external_url(value) -> str | None:
     return text
 
 
-def _external_apply_url(row: dict) -> str | None:
-    for key in ('externeURL', 'externeUrl', 'bewerbungsurl', 'bewerbungsUrl'):
+def _external_apply_url(row: dict) -> tuple[str | None, bool]:
+    for key in ('bewerbungsurl', 'bewerbungsUrl'):
         if url := _clean_external_url(row.get(key)):
-            return url
+            return url, True
     bewerbung = row.get('bewerbung')
     if isinstance(bewerbung, dict):
         for key in ('bewerbungsurl', 'bewerbungsUrl', 'onlineBewerbungUrl', 'url'):
             if url := _clean_external_url(bewerbung.get(key)):
-                return url
-    return None
+                return url, True
+    for key in ('externeURL', 'externeUrl'):
+        if url := _clean_external_url(row.get(key)):
+            host = (urlsplit(url).hostname or '').casefold().rstrip('.')
+            is_ats = domain_on(host, APPLICATION_SYSTEM_HOSTS) or identify_ats(url) is not None
+            return url, is_ats
+    return None, False
 
 
 def _employer_website_url(row: dict) -> str | None:
@@ -213,7 +219,7 @@ def normalize_job(row: dict, observed_at: str | None = None) -> dict:
     publication = publication if isinstance(publication, dict) else {}
     observed = row.get('_checked_at') or observed_at or _now()
     source_url = 'https://www.arbeitsagentur.de/jobsuche/jobdetail/' + quote(reference, safe='')
-    external_url = _external_apply_url(row)
+    external_url, is_explicit_form = _external_apply_url(row)
     employer_website = _employer_website_url(row)
     application_email, contact_person = _bewerbung_contact(row)
     metadata = {'source': 'arbeitsagentur', 'source_reference': reference, 'source_url': source_url,
@@ -228,7 +234,7 @@ def normalize_job(row: dict, observed_at: str | None = None) -> dict:
                 'publication_expires_at': publication.get('bis'), 'contract_end': row.get('befristetBis'),
                 'search_terms': row.get('_search_terms', []), 'detail_state': row.get('_detail_state', 'captured' if row.get('stellenangebotsBeschreibung') else 'summary'),
                 'source_record': dict(row)}
-    if external_url:
+    if external_url and is_explicit_form:
         metadata['apply_url'] = external_url
     if employer_website:
         metadata['employer_website_url'] = employer_website

@@ -553,15 +553,24 @@ def _run_layout_repair(profile_id, request, progress, inputs, digest, photo):
     return {'repaired': False, 'attempts': pipeline.LAYOUT_REPAIR_ATTEMPTS}
 
 
+def _resolve_prepare_apply_url(session: Any, profile_id: int, job_id: int, inputs: Any) -> str | None:
+    from hiring_scraper.app import apply_urls
+    if isinstance(session, Session):
+        job_row = session.get(Job, job_id)
+        if job_row is not None:
+            return apply_urls.resolve_apply_url(job_row, session, profile_id=profile_id)
+    return apply_urls.extract_external_apply_url(inputs.job.get('raw_metadata')) or str(inputs.job.get('url') or '').strip() or None
+
+
 def run_prepare(profile_id, request, progress):
-    from hiring_scraper.app import application_pipeline as pipeline, apply_urls
+    from hiring_scraper.app import application_pipeline as pipeline
     job_id, language, mode = request['job_id'], request['language'], request.get('mode', 'full')
     with SessionLocal() as session:
         fields, _ = snapshot_inputs(session, profile_id, job_id, language, mode)
         photo = _photo(session, profile_id)
-        job_row = session.get(Job, job_id)
-        resolved_apply_url = apply_urls.resolve_apply_url(job_row, session) if job_row is not None else None
-    inputs = _preparation_input(fields)
+        inputs = _preparation_input(fields)
+        resolved_apply_url = _resolve_prepare_apply_url(session, profile_id, job_id, inputs)
+        can_inspect_form = isinstance(session, Session)
     digest = pipeline.input_digest(inputs)
     fetch_checkpoint_key = f'posting_fetch:{digest}'
     posting_fetch_info: dict[str, Any] = {'attempted': False, 'fetched': False}
@@ -687,8 +696,19 @@ def run_prepare(profile_id, request, progress):
     telemetry = dict(result.telemetry or {})
     if posting_fetch_info.get('attempted') or posting_fetch_info.get('fetched') or posting_fetch_info.get('contact_discovered'):
         telemetry['posting_fetch'] = posting_fetch_info
-    if resolved_apply_url and not progress.cancelled():
-        from hiring_scraper.app import form_inspection
+    if can_inspect_form and resolved_apply_url and not progress.cancelled():
+        from hiring_scraper.app import codex_runtime, form_inspection, form_questions
+
+        def _form_generate(prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+            kwargs: dict[str, Any] = {
+                'timeout': form_questions.GENERATION_TIMEOUT_SECONDS,
+                'cancelled': progress.cancelled,
+                'model': request.get('model') or None,
+            }
+            if request.get('provider'):
+                kwargs['provider'] = request['provider']
+            return codex_runtime.generate(prompt, schema, **kwargs)
+
         try:
             form_info = form_inspection.pregenerate_for_prepared_job(
                 profile_id,
@@ -696,11 +716,12 @@ def run_prepare(profile_id, request, progress):
                 source_url=resolved_apply_url,
                 language=language,
                 input_digest=digest,
-                generate=generate,
+                generate=_form_generate,
             )
             if form_info.get('attempted'):
                 telemetry['form_inspection'] = {
                     'attempted': True,
+                    'outcome': form_info.get('outcome', 'ok'),
                     'questions_found': form_info.get('questions_found', 0),
                     'answers_ready': form_info.get('answers_ready', 0),
                 }

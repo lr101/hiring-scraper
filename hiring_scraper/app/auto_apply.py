@@ -892,15 +892,28 @@ class ChannelResolution(NamedTuple):
     reason: str | None = None
 
 
-def _has_known_application_form(job: Job, *, resolved_url: str | None = None) -> bool:
+def _has_known_application_form(
+    job: Job,
+    *,
+    resolved_url: str | None = None,
+    url_source: str | None = None,
+) -> bool:
     from hiring_scraper.app import apply_urls
     from hiring_scraper.app.company_identity import is_application_system
 
-    apply_url = resolved_url or apply_urls.extract_external_apply_url(job.raw_metadata)
-    if isinstance(apply_url, str) and apply_session.public_url(apply_url):
-        if not apply_urls.is_arbeitsagentur_url(apply_url):
+    if url_source == 'user_browser' and isinstance(resolved_url, str) and apply_session.public_url(resolved_url):
+        return True
+    explicit_apply = (job.raw_metadata or {}).get('apply_url')
+    if (
+        isinstance(explicit_apply, str)
+        and apply_session.public_url(explicit_apply)
+        and not apply_urls.is_arbeitsagentur_url(explicit_apply)
+    ):
+        return True
+    for candidate in (resolved_url, job.url):
+        if isinstance(candidate, str) and apply_session.public_url(candidate) and is_application_system(candidate):
             return True
-    return bool(apply_session.public_url(job.url or '')) and is_application_system(job.url)
+    return False
 
 
 def _resolve_channel_for_allowed(
@@ -910,20 +923,24 @@ def _resolve_channel_for_allowed(
     *,
     form_automation: bool = False,
     session: Session | None = None,
+    profile_id: int | None = None,
     group_job_ids: set[int] | None = None,
+    resolved_destination: tuple[str | None, str | None] | None = None,
 ) -> ChannelResolution:
     """Prefer the website. Email is direct only when no form is known and Radius cannot check the site itself."""
     from hiring_scraper.app import apply_urls
 
-    resolved_url, url_source = apply_urls.resolve_job_apply_url(job, session, group_job_ids=group_job_ids)
+    if resolved_destination is not None:
+        resolved_url, url_source = resolved_destination
+    else:
+        resolved_url, url_source = apply_urls.resolve_job_apply_url(
+            job, session, profile_id=profile_id, group_job_ids=group_job_ids,
+        )
     apply_url = resolved_url or job.url
     if is_linkedin_url(job.url) or is_linkedin_url(apply_url):
         return ChannelResolution(None, None, 'linkedin_excluded')
     website = 'form' in allowed and isinstance(apply_url, str) and apply_session.public_url(apply_url)
-    has_form = _has_known_application_form(
-        job,
-        resolved_url=apply_url if url_source in {'apply_url', 'external_source_url', 'vacancy_sibling'} else None,
-    )
+    has_form = _has_known_application_form(job, resolved_url=apply_url, url_source=url_source)
     if website and (form_automation or has_form):
         return ChannelResolution('form', apply_url)
     emails = application_emails(job)
@@ -945,7 +962,9 @@ def resolve_channel(
     smtp_configured: bool,
     *,
     session: Session | None = None,
+    profile_id: int | None = None,
     group_job_ids: set[int] | None = None,
+    resolved_destination: tuple[str | None, str | None] | None = None,
 ) -> ChannelResolution:
     allowed = set(settings.channels or ())
     resolved = _resolve_channel_for_allowed(
@@ -954,7 +973,9 @@ def resolve_channel(
         smtp_configured,
         form_automation=bool(settings.form_automation),
         session=session,
+        profile_id=profile_id,
         group_job_ids=group_job_ids,
+        resolved_destination=resolved_destination,
     )
     if resolved.channel is not None or resolved.reason in ('linkedin_excluded', 'smtp_not_configured'):
         return resolved
@@ -964,7 +985,9 @@ def resolve_channel(
             {'email', 'form'},
             smtp_configured,
             session=session,
+            profile_id=profile_id,
             group_job_ids=group_job_ids,
+            resolved_destination=resolved_destination,
         )
         if unrestricted.channel is not None or unrestricted.reason == 'smtp_not_configured':
             return ChannelResolution(None, None, 'channel_disabled')
@@ -1225,9 +1248,19 @@ def _ledger_row_blocks_company(session: Session, profile_id: int, row: AutoAppli
     return _ledger_row_company_block(row, 'live', now or utcnow()) is not None
 
 
-def _sheet_role_blocks(session: Session, job: Job, job_ids: set[int], c_keys: tuple[str, ...]) -> bool:
+def _sheet_role_blocks(
+    session: Session,
+    job: Job,
+    job_ids: set[int],
+    c_keys: tuple[str, ...],
+    *,
+    extra_url: str | None = None,
+) -> bool:
+    from hiring_scraper.app import apply_urls
+
     apply_url = (job.raw_metadata or {}).get('apply_url')
-    urls = {u for u in (normalize_url(job.url), normalize_url(apply_url)) if u}
+    external_url = apply_urls.extract_external_apply_url(job.raw_metadata)
+    urls = {u for u in (normalize_url(job.url), normalize_url(apply_url), normalize_url(external_url), normalize_url(extra_url)) if u}
     title_key = normalize_title(job.title)
     conditions = [ExternalApplication.matched_job_id.in_(sorted(job_ids))]
     if urls:
@@ -1259,9 +1292,21 @@ def _dedicated_vacancy_url(url: str | None) -> str | None:
     return f'{netloc}{parsed.path}{query}{fragment}'
 
 
-def _job_dedicated_urls(job: Job) -> set[str]:
+def _job_dedicated_urls(job: Job, *, extra_url: str | None = None) -> set[str]:
+    from hiring_scraper.app import apply_urls
+
     apply_url = (job.raw_metadata or {}).get('apply_url')
-    return {u for u in (_dedicated_vacancy_url(job.url), _dedicated_vacancy_url(apply_url)) if u}
+    external_url = apply_urls.extract_external_apply_url(job.raw_metadata)
+    return {
+        u
+        for u in (
+            _dedicated_vacancy_url(job.url),
+            _dedicated_vacancy_url(apply_url),
+            _dedicated_vacancy_url(external_url),
+            _dedicated_vacancy_url(extra_url),
+        )
+        if u
+    }
 
 
 def application_role_keys(c_keys, title_key, urls) -> set[str]:
@@ -1495,12 +1540,15 @@ def company_application_limit(
     *,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
+    from hiring_scraper.app import apply_urls
+
     now = _as_utc(now or utcnow())
     _, job_ids, all_keys = vacancy_scope(session, job)
     company_name = job_company_name(job)
     c_keys = tuple(company_keys(company_name))
     title_key = normalize_title(job.title)
-    job_urls = _job_dedicated_urls(job)
+    resolved_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id, group_job_ids=job_ids)
+    job_urls = _job_dedicated_urls(job, extra_url=resolved_url)
 
     tracked_apps = session.scalars(
         select(JobApplication)
@@ -1565,7 +1613,7 @@ def company_application_limit(
         )
 
     apply_url = (job.raw_metadata or {}).get('apply_url')
-    sheet_urls = {u for u in (normalize_url(job.url), normalize_url(apply_url)) if u}
+    sheet_urls = {u for u in (normalize_url(job.url), normalize_url(apply_url), normalize_url(resolved_url)) if u}
     sheet_conds = [ExternalApplication.matched_job_id.in_(sorted(job_ids))]
     if sheet_urls:
         sheet_conds.append(ExternalApplication.url_key.in_(sorted(sheet_urls)))
@@ -1721,13 +1769,18 @@ def check_eligibility(
     if readiness == 'reject':
         return Eligibility(False, readiness_reason, score=score)
 
+    from hiring_scraper.app import apply_urls
+
     vacancy_key, job_ids, all_keys = vacancy_scope(session, job)
     if own_row is not None:
         all_keys.add(own_row.vacancy_key)
     own_id = own_row.id if own_row is not None else None
     c_keys = tuple(job_company_keys(job))
     title_key = normalize_title(job.title)
-    job_urls = _job_dedicated_urls(job)
+    resolved_destination = apply_urls.resolve_job_apply_url(
+        job, session, profile_id=profile.id, group_job_ids=job_ids,
+    )
+    job_urls = _job_dedicated_urls(job, extra_url=resolved_destination[0])
 
     tracked_apps = session.scalars(
         select(JobApplication)
@@ -1798,7 +1851,7 @@ def check_eligibility(
             if _dedicated_vacancy_url(target) in job_urls:
                 return Eligibility(False, 'already_in_ledger')
 
-    if _sheet_role_blocks(session, job, job_ids, c_keys):
+    if _sheet_role_blocks(session, job, job_ids, c_keys, extra_url=resolved_destination[0]):
         return Eligibility(False, 'in_sheet')
     if (c_keys or job.employer_company_id is not None) and (
         reason := _company_blocker(
@@ -1819,7 +1872,9 @@ def check_eligibility(
         settings,
         smtp_configured=mode != 'live' or smtp_config() is not None,
         session=session,
+        profile_id=profile.id,
         group_job_ids=job_ids,
+        resolved_destination=resolved_destination,
     )
     if resolved.channel is None:
         return Eligibility(False, resolved.reason, vacancy_key=vacancy_key, company_keys=c_keys, score=score)

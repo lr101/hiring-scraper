@@ -956,6 +956,16 @@ class ApplicationFormAnswers(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
 
+class ApplicationApplyUrl(Base):
+    """Profile-scoped direct employer application URL linked from the applicant's browser."""
+    __tablename__ = 'application_apply_urls'
+
+    profile_id: Mapped[int] = mapped_column(ForeignKey('user_profiles.id', ondelete='CASCADE'), primary_key=True)
+    job_id: Mapped[int] = mapped_column(ForeignKey('jobs.id', ondelete='CASCADE'), primary_key=True, index=True)
+    url: Mapped[str] = mapped_column(String(2000), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+
+
 class ApplicationDocumentRender(Base):
     __tablename__ = 'application_document_renders'
     __table_args__ = (

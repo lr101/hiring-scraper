@@ -850,6 +850,7 @@ class HistoricalUpgradeTests(unittest.TestCase):
                 engine.dispose()
                 engine = create_engine(self.target)
                 self.assertEqual(inspect(engine).has_table('application_form_answers'), present)
+                self.assertEqual(inspect(engine).has_table('application_apply_urls'), present)
                 engine.dispose()
 
     def test_0067_application_directions_up_down_up(self):

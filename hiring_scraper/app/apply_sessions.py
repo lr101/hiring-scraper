@@ -377,7 +377,7 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
     limit = auto_apply.company_application_limit(session, profile_id, job)
     if limit is not None:
         raise HTTPException(409, limit['message'])
-    url = request.url or apply_urls.resolve_apply_url(job, session)
+    url = request.url or apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
     if not isinstance(url, str) or not apply_session.public_url(url):
         raise HTTPException(422, 'This job has no public application link.')
     details = (profile.preferences or {}).get('application_details') or {}
@@ -433,8 +433,9 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
 
 
 @router.get('/profiles/{profile_id}/apply-session')
-def current_session(profile_id: int, job_id: int, session: Session = Depends(get_session)):
+def current_session(profile_id: int, job_id: int, response: Response, session: Session = Depends(get_session)):
     from hiring_scraper.app import auto_apply
+    response.headers['Cache-Control'] = 'no-store'
     existing = apply_session.find(profile_id, job_id)
     smtp_configured = auto_apply.smtp_config() is not None
     limit = None
@@ -452,7 +453,7 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
     job = auto_apply._load_job(session, job_id)
     if job is not None and isinstance(session, Session):
         profile = require_profile(profile_id, session)
-        resolved_apply_url = apply_urls.resolve_apply_url(job, session)
+        resolved_apply_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
         pregenerated_form = form_inspection.load_saved_form_answers(session, profile_id, job_id)
         details = (profile.preferences or {}).get('application_details') or {}
         name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
@@ -535,7 +536,7 @@ def inspect_and_pregenerate_form(
     if not state['enabled']:
         label = state.get('label') or 'your AI provider'
         raise HTTPException(503, f'Connect {label} in Radius settings before inspecting application forms.')
-    resolved_url = apply_urls.resolve_apply_url(job, session)
+    resolved_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
     if not form_inspection.is_inspectable_url(resolved_url):
         raise HTTPException(422, 'No direct public employer form URL is available to inspect for this job.')
     inv = _document_inventory(session, profile, job)
@@ -565,14 +566,16 @@ def save_job_apply_url(
     profile_id: int,
     job_id: int,
     request: ApplyUrlSaveRequest,
+    response: Response,
     session: Session = Depends(get_session),
 ):
+    response.headers['Cache-Control'] = 'no-store'
     require_profile(profile_id, session)
     job = session.get(Job, job_id)
     if job is None:
         raise HTTPException(404, 'Job not found')
     try:
-        saved = apply_urls.save_user_apply_url(session, job, request.url)
+        saved = apply_urls.save_user_apply_url(session, profile_id, job, request.url)
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
     session.commit()
@@ -613,7 +616,7 @@ def generate_form_answers(
         cv_text=cv_summary,
         letter_text=inv['letter'],
     )
-    resolved_url = request.page_url or apply_urls.resolve_apply_url(job, session)
+    resolved_url = request.page_url or apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
     session.rollback()
     result = form_questions.answer_form_questions(
         context,
@@ -647,7 +650,7 @@ def discover_apply_contact(profile_id: int, request: ContactDiscoveryRequest, se
         description, raw_metadata=raw_metadata, language=language, recipient_email=email_from_job or '',
     )
     candidate_urls: list[str] = []
-    resolved_url = apply_urls.resolve_apply_url(job, session)
+    resolved_url = apply_urls.resolve_apply_url(job, session, profile_id=profile_id)
     for raw_url in (resolved_url, raw_metadata.get('apply_url'), job.url):
         if isinstance(raw_url, str) and apply_session.public_url(raw_url) and raw_url not in candidate_urls:
             candidate_urls.append(raw_url)
