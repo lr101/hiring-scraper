@@ -82,7 +82,7 @@ class FormInspectionUnitTests(unittest.TestCase):
         </body></html>"""
         self.assertEqual(
             form_inspection.extract_custom_form_questions_with_status(newsletter, 'https://nordlicht-werk.de/jobs').outcome,
-            'no_custom_fields',
+            'no_static_form',
         )
 
         newsletter_with_attach = b"""<html><body>
@@ -96,7 +96,7 @@ class FormInspectionUnitTests(unittest.TestCase):
         </body></html>"""
         self.assertEqual(
             form_inspection.extract_custom_form_questions_with_status(newsletter_with_attach, 'https://nordlicht-werk.de/jobs').outcome,
-            'no_custom_fields',
+            'no_static_form',
         )
 
         password_with_file = b"""<html><body>
@@ -110,6 +110,29 @@ class FormInspectionUnitTests(unittest.TestCase):
         </body></html>"""
         self.assertEqual(
             form_inspection.extract_custom_form_questions_with_status(password_with_file, 'https://nordlicht-werk.de/jobs').outcome,
+            'no_static_form',
+        )
+
+        js_shell = b'<html><body><div id="root"></div><noscript>Please enable JavaScript</noscript></body></html>'
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(js_shell, 'https://nordlicht-werk.de/jobs/1').outcome,
+            'no_static_form',
+        )
+        unavailable = b'<html><body><h1>Service temporarily unavailable</h1></body></html>'
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(unavailable, 'https://nordlicht-werk.de/jobs/1').outcome,
+            'fetch_failed',
+        )
+
+        standard_only_app = b"""<html><body>
+          <form action="/apply">
+            <label for="fn">Vorname</label><input id="fn" type="text" />
+            <label for="em">E-Mail</label><input id="em" type="email" />
+            <label for="cv">Lebenslauf</label><input id="cv" type="file" accept=".pdf" />
+          </form>
+        </body></html>"""
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(standard_only_app, 'https://nordlicht-werk.de/jobs/1').outcome,
             'no_custom_fields',
         )
 
@@ -119,7 +142,7 @@ class FormInspectionUnitTests(unittest.TestCase):
           <fieldset>
             <legend>CV and attachments</legend>
             <label for="photo">Bewerbungsfoto</label>
-            <input id="photo" name="profile_photo" type="file" multiple />
+            <input id="photo" name="bewerbungsfoto_upload" type="file" multiple />
           </fieldset>
           <fieldset>
             <legend>Privacy consent</legend>
@@ -160,6 +183,26 @@ class FormInspectionUnitTests(unittest.TestCase):
         ).encode('utf-8')
         self.assertEqual(
             form_inspection.extract_custom_form_questions_with_status(oversized_html, 'https://nordlicht-werk.de/apply').outcome,
+            'partial_scan',
+        )
+
+        many_nodes_html = ('<html><body>' + '<span></span>' * 60050 + '</body></html>').encode('utf-8')
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(many_nodes_html, 'https://nordlicht-werk.de/apply').outcome,
+            'partial_scan',
+        )
+
+        two_forms_html = (
+            '<html><body>'
+            '<form action="/apply"><input type="file" name="cv" />'
+            + ''.join(f'<textarea name="q{i}" placeholder="Question {i}"></textarea>' for i in range(9))
+            + '</form>'
+            '<form action="/apply2">'
+            + ''.join(f'<input type="hidden" name="h{i}" />' for i in range(form_inspection.MAX_FORM_CONTROLS + 5))
+            + '</form></body></html>'
+        ).encode('utf-8')
+        self.assertEqual(
+            form_inspection.extract_custom_form_questions_with_status(two_forms_html, 'https://nordlicht-werk.de/apply').outcome,
             'partial_scan',
         )
 

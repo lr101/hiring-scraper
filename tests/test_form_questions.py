@@ -151,45 +151,53 @@ class FormQuestionsUnitTests(unittest.TestCase):
                 },
             },
         }
-        result = form_questions.answer_form_questions(
-            context,
-            [
-                {'id': 'verify_perm', 'label': 'Do you authorize us to verify your work authorization in Germany?', 'field_type': 'select', 'options': ['Yes', 'No']},
-                {'id': 'auth_ca', 'label': 'Authorized to work in Canada?', 'field_type': 'radio', 'options': ['Yes', 'No']},
-                {'id': 'auth_us', 'label': 'Authorized to work in the US?', 'field_type': 'radio', 'options': ['Yes', 'No']},
-                {'id': 'auth_u_s', 'label': 'Authorized to work in the U.S.?', 'field_type': 'radio', 'options': ['Yes', 'No']},
-                {'id': 'need_permit', 'label': 'Do you need a work permit in Germany?', 'field_type': 'radio', 'options': ['Yes', 'No']},
-                {'id': 'auth_de_no_spons', 'label': 'Authorized to work in Germany without sponsorship?', 'field_type': 'radio', 'options': ['Yes', 'No']},
-                {'id': 'reloc_assist', 'label': 'Do you require relocation assistance?', 'field_type': 'radio', 'options': ['Yes', 'No']},
-                {'id': 'reloc_willing', 'label': 'Are you willing to relocate?', 'field_type': 'radio', 'options': ['Yes', 'No']},
-                {'id': 'curr_sal', 'label': 'Current annual salary in USD', 'field_type': 'number'},
-                {'id': 'exp_usd', 'label': 'Expected annual salary in USD', 'field_type': 'number'},
-                {'id': 'exp_inr', 'label': 'Expected annual salary in INR', 'field_type': 'number'},
-                {'id': 'exp_eur', 'label': 'Expected annual salary in EUR', 'field_type': 'number'},
-                {'id': 'notice_wks', 'label': 'Notice period in weeks', 'field_type': 'number'},
-                {'id': 'onsite_days', 'label': 'How many days on-site per week?', 'field_type': 'number'},
-            ],
-            generate=fail_generate,
-        )
+        batch_a = [
+            {'id': 'verify_perm', 'label': 'Do you authorize us to verify your work authorization in Germany?', 'field_type': 'select', 'options': ['Yes', 'No']},
+            {'id': 'certify_perm', 'label': 'I hereby certify I am authorized to work in Germany', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'company_check', 'label': 'Do you authorize the company to check your work authorization in Germany?', 'field_type': 'select', 'options': ['Yes', 'No']},
+            {'id': 'auth_ca', 'label': 'Authorized to work in Canada?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'auth_nl', 'label': 'Authorized to work in NL?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'auth_neg', 'label': 'Are you not authorized to work in Germany?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'auth_citizen_opt', 'label': 'Authorized to work in Germany?', 'field_type': 'select', 'options': ['Yes, I am a German citizen', 'No']},
+            {'id': 'auth_us', 'label': 'Authorized to work in the US?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'auth_u_s', 'label': 'Authorized to work in the U.S.?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'need_permit', 'label': 'Do you need a work permit in Germany?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'auth_de_no_spons', 'label': 'Authorized to work in Germany without sponsorship?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'reloc_assist', 'label': 'Do you require relocation assistance?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'reloc_willing', 'label': 'Are you willing to relocate?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+        ]
+        batch_b = [
+            {'id': 'onsite_disab', 'label': 'Do you need on-site accommodations for a disability?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'onsite_willing', 'label': 'Are you willing to work on-site?', 'field_type': 'radio', 'options': ['Yes', 'No']},
+            {'id': 'curr_sal', 'label': 'Current annual salary in USD', 'field_type': 'number'},
+            {'id': 'exp_usd', 'label': 'Expected annual salary in USD', 'field_type': 'number'},
+            {'id': 'exp_inr', 'label': 'Expected annual salary in INR', 'field_type': 'number'},
+            {'id': 'exp_kes', 'label': 'Expected annual salary in KES', 'field_type': 'number'},
+            {'id': 'exp_bdt', 'label': 'Expected annual salary in BDT', 'field_type': 'number'},
+            {'id': 'exp_bhd', 'label': 'Expected annual salary in BHD', 'field_type': 'number'},
+            {'id': 'exp_eur', 'label': 'Expected annual salary in EUR', 'field_type': 'number'},
+            {'id': 'notice_wks', 'label': 'Notice period in weeks', 'field_type': 'number'},
+            {'id': 'onsite_days', 'label': 'How many days on-site per week?', 'field_type': 'number'},
+        ]
+        res_a = form_questions.answer_form_questions(context, batch_a, generate=fail_generate)
+        res_b = form_questions.answer_form_questions(context, batch_b, generate=fail_generate)
         self.assertFalse(called)
-        by_id = {item['id']: item for item in result['answers']}
-        self.assertEqual(by_id['verify_perm']['status'], 'needs_user')
-        self.assertEqual(by_id['auth_ca']['status'], 'needs_user')
-        self.assertEqual(by_id['auth_us']['status'], 'needs_user')
-        self.assertEqual(by_id['auth_u_s']['status'], 'needs_user')
-        self.assertEqual(by_id['need_permit']['status'], 'needs_user')
+        by_id = {item['id']: item for item in [*res_a['answers'], *res_b['answers']]}
+        for must_need_user in (
+            'verify_perm', 'certify_perm', 'company_check', 'auth_ca', 'auth_nl', 'auth_neg',
+            'auth_citizen_opt', 'auth_us', 'auth_u_s', 'need_permit', 'reloc_assist', 'onsite_disab',
+            'curr_sal', 'exp_usd', 'exp_inr', 'exp_kes', 'exp_bdt', 'exp_bhd', 'notice_wks', 'onsite_days',
+        ):
+            with self.subTest(qid=must_need_user):
+                self.assertEqual(by_id[must_need_user]['status'], 'needs_user')
         self.assertEqual(by_id['auth_de_no_spons']['status'], 'answered')
         self.assertEqual(by_id['auth_de_no_spons']['value'], 'Yes')
-        self.assertEqual(by_id['reloc_assist']['status'], 'needs_user')
         self.assertEqual(by_id['reloc_willing']['status'], 'answered')
         self.assertEqual(by_id['reloc_willing']['value'], 'Yes')
-        self.assertEqual(by_id['curr_sal']['status'], 'needs_user')
-        self.assertEqual(by_id['exp_usd']['status'], 'needs_user')
-        self.assertEqual(by_id['exp_inr']['status'], 'needs_user')
+        self.assertEqual(by_id['onsite_willing']['status'], 'answered')
+        self.assertEqual(by_id['onsite_willing']['value'], 'Yes')
         self.assertEqual(by_id['exp_eur']['status'], 'answered')
         self.assertEqual(by_id['exp_eur']['value'], '60000')
-        self.assertEqual(by_id['notice_wks']['status'], 'needs_user')
-        self.assertEqual(by_id['onsite_days']['status'], 'needs_user')
 
         date_res = form_questions.answer_form_questions(
             {'language': 'en', 'job': {'title': 'PM'}, 'applicant': {}},

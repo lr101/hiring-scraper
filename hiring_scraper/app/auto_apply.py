@@ -1266,14 +1266,19 @@ def _job_sheet_urls(job: Job, *, extra_url: str | None = None) -> set[str]:
     return urls
 
 
-def _sheet_role_blocks(
+def _escape_like(value: str) -> str:
+    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+
+def _find_matching_sheet_application(
     session: Session,
     job: Job,
     job_ids: set[int],
     c_keys: tuple[str, ...],
     *,
     extra_url: str | None = None,
-) -> bool:
+    statuses: Iterable[str] | None = None,
+) -> ExternalApplication | None:
     urls = _job_sheet_urls(job, extra_url=extra_url)
     title_key = normalize_title(job.title)
     conditions = [ExternalApplication.matched_job_id.in_(sorted(job_ids))]
@@ -1282,7 +1287,40 @@ def _sheet_role_blocks(
     if c_keys and title_key:
         conditions.append(and_(ExternalApplication.company_keys.overlap(list(c_keys)),
                                ExternalApplication.title_key == title_key))
-    return session.scalar(select(ExternalApplication.id).where(or_(*conditions)).limit(1)) is not None
+    base_filters = [ExternalApplication.status.in_(tuple(statuses))] if statuses is not None else []
+    exact = session.scalar(select(ExternalApplication).where(*base_filters, or_(*conditions)).limit(1))
+    if exact is not None:
+        return exact
+    dedicated = _job_dedicated_urls(job, extra_url=extra_url)
+    if not dedicated:
+        return None
+    prefixes = sorted({d.split('?', 1)[0].split('#', 1)[0] for d in dedicated if d})
+    if not prefixes:
+        return None
+    like_clauses = [
+        ExternalApplication.url_key.ilike(f'%{_escape_like(prefix)}%', escape='\\')
+        for prefix in prefixes[:10]
+    ]
+    candidates = session.scalars(
+        select(ExternalApplication)
+        .where(*base_filters, ExternalApplication.url_key.is_not(None), or_(*like_clauses))
+        .limit(200),
+    ).all()
+    for row in candidates:
+        if row.url_key and _dedicated_vacancy_url(row.url_key) in dedicated:
+            return row
+    return None
+
+
+def _sheet_role_blocks(
+    session: Session,
+    job: Job,
+    job_ids: set[int],
+    c_keys: tuple[str, ...],
+    *,
+    extra_url: str | None = None,
+) -> bool:
+    return _find_matching_sheet_application(session, job, job_ids, c_keys, extra_url=extra_url) is not None
 
 
 _GENERIC_APPLY_SEGMENTS = frozenset({'apply', 'bewerben', 'bewerbung', 'application', 'form'})
@@ -1721,17 +1759,14 @@ def company_application_limit(
             now,
         )
 
-    sheet_urls = _job_sheet_urls(job, extra_url=resolved_url)
-    sheet_conds = [ExternalApplication.matched_job_id.in_(sorted(job_ids))]
-    if sheet_urls:
-        sheet_conds.append(ExternalApplication.url_key.in_(sorted(sheet_urls)))
-    if c_keys and title_key:
-        sheet_conds.append(and_(ExternalApplication.company_keys.overlap(list(c_keys)),
-                                ExternalApplication.title_key == title_key))
-    same_sheet = session.scalar(select(ExternalApplication).where(
-        ExternalApplication.status.in_(APPLIED_SHEET_STATUSES),
-        or_(*sheet_conds),
-    ).limit(1))
+    same_sheet = _find_matching_sheet_application(
+        session,
+        job,
+        job_ids,
+        c_keys,
+        extra_url=resolved_url,
+        statuses=APPLIED_SHEET_STATUSES,
+    )
     if same_sheet is not None:
         return _format_company_block(
             _CompanyBlock('already_applied', 'sheet', same_job=True, recent_job_id=same_sheet.matched_job_id,

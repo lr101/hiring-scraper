@@ -36,12 +36,18 @@ FORM_INSPECTION_RETRY_DELAY = timedelta(minutes=2)
 MAX_FORM_INSPECTION_ATTEMPTS = 2
 
 InspectionStatus = Literal[
-    'ok', 'no_custom_fields', 'partial_scan', 'bot_challenge', 'login_wall', 'fetch_failed', 'uninspectable_url',
+    'ok', 'no_custom_fields', 'no_static_form', 'partial_scan', 'bot_challenge', 'login_wall', 'fetch_failed', 'uninspectable_url',
 ]
 
 _LOGIN_WALL_RE = re.compile(
     r'\b(?:sign\s+in\s+to\s+apply|log\s+in\s+to\s+apply|please\s+log\s+in|bitte\s+melden\s+sie\s+sich\s+an|'
     r'anmelden\s+um\s+sich\s+zu\s+bewerben)\b',
+    re.I,
+)
+_UNAVAILABLE_OR_JS_SHELL_RE = re.compile(
+    r'\b(?:enable\s+javascript|javascript\s+(?:is\s+)?required|please\s+turn\s+on\s+javascript|'
+    r'javascript\s+aktivieren|temporarily\s+unavailable|service\s+unavailable|under\s+maintenance|'
+    r'wartungsarbeiten|vor[üu]bergehend\s+nicht\s+erreichbar)\b',
     re.I,
 )
 _EXCLUDED_FORM_RE = re.compile(
@@ -81,9 +87,15 @@ _CV_FILE_RE = re.compile(r'(?:^|[^a-z0-9])(?:lebenslauf|cv|resume|r[ée]sum[ée]
 _COVER_LETTER_FILE_RE = re.compile(r'(?:anschreiben|motivationsschreiben|cover[\s_-]*letter|motivation)', re.I)
 _GENERIC_DOCS_FILE_RE = re.compile(r'(?:bewerbungsunterlagen|unterlagen|dokumente|documents?|attachments?|anh[äa]nge)', re.I)
 _IMAGE_ONLY_FILE_RE = re.compile(
-    r'(?:(?:bewerbungs|profil|pass|licht)?(?:foto|bild)\b|photo|avatar|portrait|headshot|picture|\bimage\b|_image|image_)',
+    r'(?:(?:^|[^a-z0-9])(?:bewerbungs|profil|pass|licht)?(?:foto|bild)(?:$|[^a-z0-9])|'
+    r'photo|avatar|portrait|headshot|picture|(?:^|[^a-z0-9])image(?:$|[^a-z0-9]))',
     re.I,
 )
+
+
+def _normalize_file_token_text(text: str) -> str:
+    split = re.sub(r'([a-z])([A-Z])', r'\1 \2', text or '')
+    return re.sub(r'[_\-]+', ' ', split)
 _APPLICATION_FORM_CUE_RE = re.compile(
     r'\b(?:bewerb\w*|apply|application|lebenslauf|cv|resume|anschreiben|cover\s*letter|'
     r'gehaltsvorstellung|salary|eintrittstermin|start\s*date|k[üu]ndigungsfrist|notice\s*period|'
@@ -267,12 +279,24 @@ def _is_pdf_compatible_file_input(ctrl: _Element, own_text: str, full_text: str 
         accepts_pdf = any(tok in {'application/pdf', '.pdf', '*/*', 'application/*'} for tok in tokens)
         if not accepts_pdf:
             return False
-    if _IMAGE_ONLY_FILE_RE.search(own_text) and not _CV_FILE_RE.search(own_text) and not _COVER_LETTER_FILE_RE.search(own_text):
+    own_norm = _normalize_file_token_text(own_text)
+    if _IMAGE_ONLY_FILE_RE.search(own_norm) and not _CV_FILE_RE.search(own_norm) and not _COVER_LETTER_FILE_RE.search(own_norm):
         return False
-    combined = full_text or own_text
-    if _IMAGE_ONLY_FILE_RE.search(combined) and not _CV_FILE_RE.search(combined) and not _COVER_LETTER_FILE_RE.search(combined):
+    full_norm = _normalize_file_token_text(full_text or own_text)
+    if _IMAGE_ONLY_FILE_RE.search(full_norm) and not _CV_FILE_RE.search(full_norm) and not _COVER_LETTER_FILE_RE.search(full_norm):
         return False
     return True
+
+
+def _bounded_controls(form_el: _Element, limit: int = MAX_FORM_CONTROLS) -> tuple[list[_Element], bool]:
+    collected: list[_Element] = []
+    for el in _walk(form_el):
+        if el.tag not in {'input', 'textarea', 'select'}:
+            continue
+        if len(collected) >= limit:
+            return collected, True
+        collected.append(el)
+    return collected, False
 
 
 def _file_input_text(ctrl: _Element, labels_by_id: dict[str, str]) -> tuple[str, str]:
@@ -282,27 +306,27 @@ def _file_input_text(ctrl: _Element, labels_by_id: dict[str, str]) -> tuple[str,
     return own, full
 
 
-def _is_application_form(form_el: _Element, labels_by_id: dict[str, str]) -> bool:
+def _is_application_form(form_el: _Element, labels_by_id: dict[str, str]) -> tuple[bool, bool, list[_Element]]:
+    controls, control_truncated = _bounded_controls(form_el, MAX_FORM_CONTROLS)
     if (form_el.attrs.get('role') or '').casefold() == 'search':
-        return False
+        return False, control_truncated, controls
     form_text = _visible_text(form_el, limit=2000)
     form_attr = ' '.join(
         filter(None, (form_el.attrs.get('id'), form_el.attrs.get('class'), form_el.attrs.get('action'), form_el.attrs.get('name'))),
     )
-    controls = [el for el in _walk(form_el) if el.tag in {'input', 'textarea', 'select'}]
     if not controls:
-        return False
+        return False, control_truncated, controls
     visible_controls = [
         el for el in controls
         if not el.hidden and (el.attrs.get('type') or 'text').casefold() != 'hidden'
     ]
     if not visible_controls:
-        return False
+        return False, control_truncated, controls
     if any((el.attrs.get('type') or '').casefold() == 'password' for el in visible_controls):
-        return False
+        return False, control_truncated, controls
     has_search = any((el.attrs.get('type') or '').casefold() == 'search' for el in visible_controls)
     if has_search and len(visible_controls) <= 3:
-        return False
+        return False, control_truncated, controls
 
     has_pdf_file = False
     has_explicit_cv_or_letter_file = False
@@ -313,17 +337,18 @@ def _is_application_form(form_el: _Element, labels_by_id: dict[str, str]) -> boo
         if not _is_pdf_compatible_file_input(el, own_text, full_text):
             continue
         has_pdf_file = True
-        if _CV_FILE_RE.search(full_text) or _COVER_LETTER_FILE_RE.search(full_text):
+        full_norm = _normalize_file_token_text(full_text)
+        if _CV_FILE_RE.search(full_norm) or _COVER_LETTER_FILE_RE.search(full_norm):
             has_explicit_cv_or_letter_file = True
 
     if _EXCLUDED_FORM_RE.search(f'{form_attr} {form_text[:500]}') and not has_explicit_cv_or_letter_file:
-        return False
+        return False, control_truncated, controls
     has_app_cue = bool(_APPLICATION_FORM_CUE_RE.search(f'{form_attr} {form_text}'))
     if has_explicit_cv_or_letter_file:
-        return True
+        return True, control_truncated, controls
     if has_pdf_file and has_app_cue:
-        return True
-    return has_app_cue and len(visible_controls) >= 3
+        return True, control_truncated, controls
+    return (has_app_cue and len(visible_controls) >= 3), control_truncated, controls
 
 
 def _parse_maxlength(raw: str | None) -> int | None:
@@ -361,27 +386,40 @@ def extract_custom_form_questions_with_status(
     root = parser.root
     labels_by_id = _label_map(root)
 
-    all_forms = [el for el in _walk(root) if el.tag == 'form' and not el.hidden]
-    truncated = html_truncated or (len(all_forms) > MAX_HTML_FORMS)
-    forms = all_forms[:MAX_HTML_FORMS]
-    app_forms = [form for form in forms if _is_application_form(form, labels_by_id)]
+    forms: list[_Element] = []
+    truncated = html_truncated or bool(getattr(parser, 'truncated', False))
+    for el in _walk(root):
+        if el.tag == 'form' and not el.hidden:
+            if len(forms) >= MAX_HTML_FORMS:
+                truncated = True
+                break
+            forms.append(el)
+
+    app_forms: list[tuple[_Element, list[_Element]]] = []
+    for form in forms:
+        is_app, form_ctrl_truncated, form_controls = _is_application_form(form, labels_by_id)
+        if form_ctrl_truncated:
+            truncated = True
+        if is_app:
+            app_forms.append((form, form_controls))
+
+    if truncated:
+        return InspectionOutcome('partial_scan')
     if not app_forms:
-        return InspectionOutcome('partial_scan' if truncated else 'no_custom_fields')
+        if _UNAVAILABLE_OR_JS_SHELL_RE.search(html_text[:8000]):
+            return InspectionOutcome('fetch_failed')
+        return InspectionOutcome('no_static_form')
 
     has_cover_letter_upload = False
     questions: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
     tone_samples: list[str] = []
 
-    for form in app_forms:
+    for form, controls in app_forms:
         form_snippet = _visible_text(form, limit=1500)
         if form_snippet:
             tone_samples.append(form_snippet)
         radio_groups: dict[str, dict[str, Any]] = {}
-        all_controls = [el for el in _walk(form) if el.tag in {'input', 'textarea', 'select'}]
-        if len(all_controls) > MAX_FORM_CONTROLS:
-            truncated = True
-        controls = all_controls[:MAX_FORM_CONTROLS]
         for ctrl in controls:
             if ctrl.hidden or 'disabled' in ctrl.attrs:
                 continue
@@ -398,9 +436,11 @@ def extract_custom_form_questions_with_status(
                 own_upload_text = ' '.join(filter(None, (direct_label, name, field_id, placeholder)))
                 upload_text = ' '.join(filter(None, (own_upload_text, nearby)))
                 if _is_pdf_compatible_file_input(ctrl, own_upload_text, upload_text):
-                    is_cover = bool(_COVER_LETTER_FILE_RE.search(upload_text))
-                    is_cv = bool(_CV_FILE_RE.search(own_upload_text) or _CV_FILE_RE.search(upload_text))
-                    is_generic = bool(_GENERIC_DOCS_FILE_RE.search(upload_text))
+                    own_norm = _normalize_file_token_text(own_upload_text)
+                    full_norm = _normalize_file_token_text(upload_text)
+                    is_cover = bool(_COVER_LETTER_FILE_RE.search(full_norm))
+                    is_cv = bool(_CV_FILE_RE.search(own_norm) or _CV_FILE_RE.search(full_norm))
+                    is_generic = bool(_GENERIC_DOCS_FILE_RE.search(full_norm))
                     if is_cover or (is_generic and not is_cv) or ('multiple' in ctrl.attrs and not is_cv):
                         has_cover_letter_upload = True
                 continue
@@ -1112,9 +1152,10 @@ def _run_inspection_and_publish(
         client_factory=client_factory,
     )
     if inspection.outcome != 'ok' or inspection.form is None or not inspection.form.questions:
+        saved_outcome = inspection.outcome
         with session_factory() as session:
             if inspection.outcome == 'no_custom_fields':
-                save_form_answers(
+                saved_empty = save_form_answers(
                     session,
                     profile_id=profile_id,
                     job_id=job_id,
@@ -1129,6 +1170,8 @@ def _run_inspection_and_publish(
                     expected_generation=expected_generation,
                     expected_lease_token=expected_lease_token,
                 )
+                if saved_empty is None:
+                    saved_outcome = 'fenced_out'
             elif expected_generation is not None and expected_lease_token is not None:
                 retry_at = (
                     utcnow() + FORM_INSPECTION_RETRY_DELAY
@@ -1145,7 +1188,7 @@ def _run_inspection_and_publish(
                     retry_at=retry_at,
                 )
             session.commit()
-        return {'attempted': True, 'outcome': inspection.outcome, 'questions_found': 0, 'answers_ready': 0}
+        return {'attempted': True, 'outcome': saved_outcome, 'questions_found': 0, 'answers_ready': 0}
 
     inspected = inspection.form
     from hiring_scraper.app import apply_sessions
@@ -1187,8 +1230,11 @@ def _run_inspection_and_publish(
         bind = session.get_bind() if hasattr(session, 'get_bind') else None
         if bind is not None and bind.dialect.name == 'postgresql' and isinstance(session, Session):
             session.get(ApplicationFormAnswers, (profile_id, job_id), with_for_update=True, populate_existing=True)
-        profile = session.get(UserProfile, profile_id)
-        job = session.get(Job, job_id)
+            profile = session.get(UserProfile, profile_id, with_for_update={'read': True, 'key_share': True}, populate_existing=True)
+            job = session.get(Job, job_id, with_for_update={'read': True, 'key_share': True}, populate_existing=True)
+        else:
+            profile = session.get(UserProfile, profile_id)
+            job = session.get(Job, job_id)
         if profile is None or job is None:
             return {'attempted': True, 'outcome': 'stale_inputs', 'questions_found': len(inspected.questions), 'answers_ready': 0}
         current_digest = compute_freshness_digest(

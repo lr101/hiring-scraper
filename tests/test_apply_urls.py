@@ -298,8 +298,28 @@ class ApplyUrlResolutionUnitTests(unittest.TestCase):
 
         session = MagicMock()
         with patch('hiring_scraper.app.apply_session._public_host', return_value=True):
-            with self.assertRaises(ValueError):
-                apply_urls.save_user_apply_url(session, 1, ba_job, 'https://nordlicht-werk.de/apply?code=123')
+            for bad_generic in (
+                'https://nordlicht-werk.de/apply?code=123',
+                'https://nordlicht-werk.de/apply?code=123&lang=en',
+                'https://nordlicht-werk.de/apply',
+                'https://nordlicht-werk.de/apply?lang=de',
+            ):
+                with self.subTest(bad_generic=bad_generic), self.assertRaises(ValueError):
+                    apply_urls.save_user_apply_url(session, 1, ba_job, bad_generic)
+
+        sheet_session = MagicMock()
+        sheet_row = SimpleNamespace(id=77, url_key='https://nordlicht-werk.de/jobs/42?lang=de', title='Other', event_date=None, matched_job_id=None)
+        sheet_session.scalar.return_value = None
+        sheet_session.scalars.return_value.all.return_value = [sheet_row]
+        clean_job = self._fake_job(job_id=50, url='https://nordlicht-werk.de/jobs/42', raw_metadata={})
+        clean_job.title = 'Unrelated Title'
+        self.assertTrue(auto_apply._sheet_role_blocks(sheet_session, clean_job, {50}, ('other',)))
+        self.assertIs(
+            auto_apply._find_matching_sheet_application(
+                sheet_session, clean_job, {50}, ('other',), statuses=('applied',),
+            ),
+            sheet_row,
+        )
 
         chunk_session = MagicMock()
         active_late = self._fake_job(job_id=601, url='https://nordlicht-werk.de/jobs/late-sibling', provider='external_html')

@@ -9,8 +9,8 @@ from sqlalchemy import create_engine, event, insert, text
 from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper.app import (
-    application_preparation_queue, auto_apply_worker, cleanup, discovery_worker, job_analysis_worker, job_location_scope,
-    job_search, search_snapshots, semantic_search_worker, worker,
+    application_preparation_queue, auto_apply_worker, cleanup, discovery_worker, form_inspection, job_analysis_worker,
+    job_location_scope, job_search, search_snapshots, semantic_search_worker, worker,
 )
 from hiring_scraper.app.analysis_gate import profile_embedding_hash, profile_embedding_text
 from hiring_scraper.app.models import (
@@ -46,6 +46,8 @@ def _idle_cycles():
             job_analysis_worker.analyse_next_job(analyse=_no_inference)),
         'application render claim': lambda: application_preparation_queue.process_render_once(
             lambda *_args: None),
+        'application form inspection claim': lambda: form_inspection.process_form_inspection_once(
+            generate=_no_inference),
         'auto apply': auto_apply_worker.run_once,
         'background cleanup': cleanup.cleanup_once,
     }

@@ -29,7 +29,12 @@ def upgrade() -> None:
         sa.Column('updated_at', sa.DateTime(timezone=True), nullable=False),
     )
     op.create_index('ix_application_form_answers_job_id', 'application_form_answers', ['job_id'])
-    op.create_index('ix_application_form_answers_queue', 'application_form_answers', ['status', 'available_at'])
+    op.create_index(
+        'ix_application_form_answers_queue',
+        'application_form_answers',
+        ['status', 'available_at'],
+        postgresql_where=sa.text("status IN ('queued', 'running') AND available_at IS NOT NULL"),
+    )
 
     op.create_table(
         'application_apply_urls',

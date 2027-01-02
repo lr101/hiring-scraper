@@ -48,6 +48,7 @@ _GENERIC_URL_SEGMENTS = frozenset({
     'jobs', 'job', 'careers', 'career', 'stellenangebote', 'stellen',
     'vacancies', 'openings', 'positions', 'index.html', 'index.php',
 })
+_LOCALE_QUERY_KEYS = frozenset({'lang', 'locale', 'language', 'hl'})
 
 
 def _is_tracking_query_key(key: str) -> bool:
@@ -441,6 +442,22 @@ def resolve_apply_urls_batch(
     return resolved
 
 
+def is_generic_without_identity(url: str) -> bool:
+    """Return True when a sanitized URL points to a generic landing/apply path with no vacancy identity."""
+    parts = urlsplit(url.strip())
+    last_segment = parts.path.rstrip('/').rsplit('/', 1)[-1].casefold()
+    if last_segment not in _GENERIC_URL_SEGMENTS:
+        return False
+    if parts.fragment.startswith(('/', '!')):
+        return False
+    non_locale = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.casefold() not in _LOCALE_QUERY_KEYS and v.strip()
+    ]
+    return not non_locale
+
+
 def save_user_apply_url(
     session: Session,
     profile_id: int,
@@ -452,12 +469,9 @@ def save_user_apply_url(
     """Validate and store a profile-scoped browser employer URL without mutating crawler metadata."""
     if not is_public_employer_url(url, allow_dns_lookup=not validated_public):
         raise ValueError('Provide a valid public http(s) employer URL outside arbeitsagentur.de and linkedin.com.')
-    cleaned, stripped_sensitive = sanitize_url_with_info(url)
-    if stripped_sensitive:
-        parts = urlsplit(cleaned)
-        last_segment = parts.path.rstrip('/').rsplit('/', 1)[-1].casefold()
-        if last_segment in _GENERIC_URL_SEGMENTS and not parts.query and not parts.fragment:
-            raise ValueError('This page URL cannot be linked reliably because its identifying query parameter is transient or sensitive.')
+    cleaned, _ = sanitize_url_with_info(url)
+    if is_generic_without_identity(cleaned):
+        raise ValueError('This page URL cannot be linked reliably because it lacks a stable vacancy identifier.')
     now = utcnow()
     bind = session.get_bind() if hasattr(session, 'get_bind') else None
     dialect = bind.dialect.name if bind is not None else ''

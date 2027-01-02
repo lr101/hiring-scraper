@@ -36,12 +36,17 @@ _RESTRICTED_QUESTION_RE = re.compile(
     r'(?:\b(?:password|passwort|kennwort|passphrase|pin|otp|tan|token|secret|captcha|iban|bic|'
     r'bank\w*|kontonummer|credit.?card|kreditkarte\w*|steuernummer|steuer-?id|sozialversicherung\w*|'
     r'social\s+security|ausweisnummer|passport\s+number|data\s+retention|datenaufbewahrung|'
-    r'datenspeicherung|bewerberpool|talent\s*pool|dsgvo|gdpr|einverstanden|erm[äa]chtig\w*)\b|'
+    r'datenspeicherung|bewerberpool|talent\s*pool|dsgvo|gdpr|einverstanden|erm[äa]chtig\w*|'
+    r'certif(?:y|ies|ied|ication)|attest\w*|hereby|affirm\w*|swear|warrant|acknowledge\w*|'
+    r'consent\w*|opt[\s-]?in|permission|background\s+check|criminal|convict\w*|felony|'
+    r'disabilit\w*|disabled|accommodat\w*|handicap\w*|medical|health|veteran|ethnicity|'
+    r'gender\s+identity|sexual\s+orientation|religion|marital\s+status|behindert\w*|'
+    r'schwerbehinder\w*|gesundheit\w*|strafregister|f[üu]hrungszeugnis|versichere|'
+    r'best[äa]tige\w*|referenzen\s+einholen)\b|'
     r'(?:store|keep|retain|process|save)\s+(?:your|my)\s+(?:personal\s+)?(?:data|information|cv|resume|application)|'
-    r'\b(?:authori[sz]e\s+us|permission\s+to\s+(?:verify|check|contact|share)|background\s+check|'
-    r'verify\s+(?:your|my)\s+(?:work|employment|background|identity|references?)|'
-    r'certify\s+that|declare\s+that|attest\s+that|ich\s+best[äa]tige|ich\s+versichere|'
-    r'd[üu]rfen\s+wir|[üu]berpr[üu]fung\s+(?:meiner|ihrer)|referenzen\s+einholen)\b|'
+    r'\b(?:authori[sz]e\s+(?:the\s+)?(?:company|employer|us|you|recruiter|third|them)|'
+    r'(?:check|verify)\s+(?:your|my)\s+(?:work|employment|background|identity|references?|eligibility|status)|'
+    r'declare\s+that|d[üu]rfen\s+wir|[üu]berpr[üu]fung\s+(?:meiner|ihrer))\b|'
     r'\bpersonal\s+data\b|\bpersonenbezogene\w*\s+daten\b|'
     r'\bfuture\s+(?:vacancies|roles|opportunities|positions)\b|\bzuk[üu]nftige\w*\s+(?:stellen|vakanzen|positionen)\b|'
     r'(?:speicherung|verarbeitung|aufbewahrung)\s+(?:meiner|ihrer)\s+daten)',
@@ -84,24 +89,36 @@ _WORK_AUTH_Q_RE = re.compile(r'\b(?:arbeitserlaubnis|aufenthaltstitel|work\s+aut
 _NEED_PERMIT_RE = re.compile(r'\b(?:need|require|ben[öo]tig\w*|brauch\w*)\b[^?.!]{0,50}\b(?:work\s+permit|arbeitserlaubnis|aufenthaltstitel|visa|visum)\b', re.I)
 _SPONSORSHIP_Q_RE = re.compile(r'\b(?:sponsorship|visa\s+sponsor\w*|visum\w*.*unterst[üu]tz\w*|require\s+sponsor\w*)\b', re.I)
 _WITHOUT_SPONSORSHIP_RE = re.compile(r'\b(?:without\s+(?:visa\s+)?sponsorship|no\s+(?:visa\s+)?sponsorship|ohne\s+(?:visum\w*-?)?unterst[üu]tz\w*)\b', re.I)
-_NEGATED_SPONSORSHIP_RE = re.compile(r'\b(?:without|no\s+sponsorship|not\s+require|do\s+not\s+need|ohne|kein\w*)\b', re.I)
-_RELOCATE_Q_RE = re.compile(r'\b(?:umzugsbereit|umzug|willing\s+to\s+relocate|relocation)\b', re.I)
+_NEGATION_RE = re.compile(r"\b(?:not|n't|cannot|can't|no\s+longer|never|nicht|kein\w*|ohne)\b", re.I)
+_RELOCATE_Q_RE = re.compile(r'\b(?:umzugsbereit\w*|umzug|relocat\w*)\b', re.I)
+_RELOCATE_WILLING_RE = re.compile(r'\b(?:willing\s+to\s+relocate|open\s+to\s+relocat\w*|able\s+to\s+relocate|umzugsbereit\w*|bereit\b[^?.!]{0,30}\bumzuziehen)\b', re.I)
 _RELOCATE_ASSISTANCE_RE = re.compile(
     r'\b(?:assistance|support|package|reimburse\w*|allowance|bonus|stipend|benefit|cost|costs|expense\w*|'
     r'hilfe|unterst[üu]tz\w*|kosten|zuschuss|pauschale|require\s+relocation|need\s+relocation)\b',
     re.I,
 )
-_ONSITE_Q_RE = re.compile(r'\b(?:vor\s+ort|pr[äa]senz|on-?site|willing\s+to\s+work\s+on-?site)\b', re.I)
+_ONSITE_Q_RE = re.compile(r'\b(?:vor\s+ort|pr[äa]senz\w*|on-?site)\b', re.I)
+_ONSITE_WILLING_RE = re.compile(
+    r'\b(?:willing\s+to\s+work\s+on-?site|open\s+to\s+(?:working\s+)?on-?site|able\s+to\s+work\s+on-?site|'
+    r'can\s+you\s+work\s+on-?site|vor\s+ort\s+arbeiten|pr[äa]senz\w*\s+arbeiten|bereit\b[^?.!]{0,30}\bvor\s+ort)\b',
+    re.I,
+)
 _QUANTITATIVE_Q_RE = re.compile(
     r'\b(?:how\s+many|wie\s+viele|number\s+of|anzahl|days\s+per\s+week|tage\s+pro\s+woche|how\s+often|wie\s+oft|'
     r'in\s+weeks|in\s+wochen|in\s+days|in\s+tagen|in\s+months|in\s+monaten|percentage|prozent)\b',
     re.I,
 )
-_ISO_CURRENCY_CODES = frozenset({
-    'AED', 'ARS', 'AUD', 'BGN', 'BRL', 'CAD', 'CHF', 'CLP', 'CNY', 'COP', 'CZK', 'DKK', 'EGP',
-    'EUR', 'GBP', 'HKD', 'HUF', 'IDR', 'ILS', 'INR', 'ISK', 'JPY', 'KRW', 'MAD', 'MXN', 'MYR',
-    'NGN', 'NOK', 'NZD', 'PEN', 'PHP', 'PKR', 'PLN', 'QAR', 'RON', 'RSD', 'RUB', 'SAR', 'SEK',
-    'SGD', 'THB', 'TRY', 'TWD', 'UAH', 'USD', 'VND', 'ZAR',
+_NON_CURRENCY_ACRONYMS = frozenset({
+    'FTE', 'OTE', 'CTC', 'GPA', 'MBA', 'PHD', 'PDF', 'MIN', 'MAX', 'NET', 'AVG', 'EST',
+    'PER', 'FOR', 'AND', 'THE', 'YOU', 'ARE', 'NOT', 'YES', 'DER', 'DIE', 'DAS', 'UND',
+    'MIT', 'VON', 'PRO', 'BIS', 'STD', 'MON', 'JAH', 'HRS', 'DAY', 'JOB', 'PAY', 'TAX',
+    'RAW', 'ANN', 'GRO', 'SAL', 'CUR', 'EXP', 'REQ',
+})
+_NON_CURRENCY_LOWER_3 = frozenset({
+    'the', 'and', 'for', 'per', 'all', 'any', 'one', 'two', 'six', 'ten', 'net', 'max',
+    'min', 'ote', 'ctc', 'fte', 'der', 'die', 'das', 'dem', 'den', 'ein', 'pro', 'bis',
+    'von', 'mit', 'und', 'our', 'his', 'her', 'its', 'you', 'now', 'day', 'hrs', 'job',
+    'pay', 'tax', 'raw', 'full',
 })
 _CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('EUR', re.compile(r'(?:\bEUR\b|\beuros?\b|€)', re.I)),
@@ -111,24 +128,36 @@ _CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('INR', re.compile(r'(?:\bINR\b|\brupees?\b|₹)', re.I)),
     ('JPY', re.compile(r'(?:\bJPY\b|\byen\b|¥)', re.I)),
     ('CNY', re.compile(r'(?:\bCNY\b|\bRMB\b|\byuan\b)', re.I)),
-    ('KRW', re.compile(r'(?:\bKRW\b|₩)', re.I)),
+    ('KRW', re.compile(r'(?:\bKRW\b|\bwon\b|₩)', re.I)),
     ('BRL', re.compile(r'(?:\bBRL\b|\bR\$)', re.I)),
-    ('PLN', re.compile(r'(?:\bPLN\b|\bz[łl]oty\b|z[łl])', re.I)),
+    ('PLN', re.compile(r'(?:\bPLN\b|\bz[łl]oty\b)', re.I)),
     ('TRY', re.compile(r'(?:\bTRY\b|₺)', re.I)),
     ('ILS', re.compile(r'(?:\bILS\b|₪)', re.I)),
     ('PHP', re.compile(r'(?:\bPHP\b|₱)', re.I)),
-    ('THB', re.compile(r'(?:\bTHB\b|฿)', re.I)),
+    ('THB', re.compile(r'(?:\bTHB\b|\bbaht\b|฿)', re.I)),
+    ('VND', re.compile(r'(?:\bVND\b|₫)', re.I)),
+    ('UAH', re.compile(r'(?:\bUAH\b|₴)', re.I)),
+    ('RUB', re.compile(r'(?:\bRUB\b|₽)', re.I)),
+    ('__OTHER__', re.compile(r'\b(?:shillings?|takas?|dinars?|dirhams?|riyals?|pesos?|kronor|kroner|rand|ringgit)\b', re.I)),
 )
-_ISO_CURRENCY_CODE_RE = re.compile(r'\b([A-Z]{3})\b')
-_IN_CURRENCY_RE = re.compile(r'\bin\s+([a-z]{3})\b', re.I)
+_UPPER_3_RE = re.compile(r'\b([A-Z]{3})\b')
+_IN_3_RE = re.compile(r'\bin\s+([a-z]{3})\b', re.I)
+_NON_COUNTRY_2LETTER = frozenset({
+    'IN', 'ON', 'TO', 'OF', 'OR', 'AN', 'AS', 'IS', 'IF', 'BY', 'DO', 'GO', 'NO', 'SO',
+    'UP', 'WE', 'HE', 'ME', 'MY', 'BE', 'AM', 'IM', 'ZU', 'UM', 'AB', 'OB', 'JA', 'HR',
+    'CV', 'AI', 'PM', 'QA', 'UX', 'UI', 'PR', 'OK', 'TV', 'ID', 'IP', 'IT',
+})
+_NON_PLACE_AFTER_IN = frozenset({
+    'the', 'this', 'that', 'our', 'your', 'my', 'any', 'all', 'full', 'part', 'time',
+    'person', 'office', 'advance', 'writing', 'order', 'case', 'future', 'total', 'detail',
+    'question', 'general', 'english', 'german', 'deutsch', 'englisch',
+})
+_UPPER_2_RE = re.compile(r'\b([A-Z]{2})\b')
+_IN_PLACE_RE = re.compile(r'\bin\s+(?:the\s+)?([A-Z][A-Za-z.\-]{1,24})(?=$|[\s?,.;:)!])')
 _COUNTRY_NAME_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ('US', re.compile(r'(?:\bU\.S\.A?\.?(?!\w)|\bin\s+the\s+us\b|\bUSA\b|(?-i:\bUS\b))', re.I)),
     ('GB', re.compile(r'(?:\bU\.K\.?(?!\w)|\bUK\b)', re.I)),
     ('EU', re.compile(r'(?:\bE\.U\.?(?!\w)|\bEU\b|\bEEA\b|\bEWR\b)', re.I)),
-    ('DE', re.compile(r'(?-i:\bDE\b)')),
-    ('CH', re.compile(r'(?-i:\bCH\b)')),
-    ('AT', re.compile(r'(?-i:\bAT\b)')),
-    ('CA', re.compile(r'(?-i:\bCA\b)')),
     *tuple(
         (code, re.compile(rf'\b{re.escape(name)}\b', re.I))
         for name, code in sorted(_COUNTRIES.items(), key=lambda item: -len(item[0]))
@@ -372,13 +401,13 @@ def _match_option(value: str, options: tuple[str, ...]) -> str | None:
 
 
 def _match_boolean_option(flag: bool, options: tuple[str, ...]) -> str | None:
-    yes_tokens = {'ja', 'yes', 'true', 'ja, gerne', 'yes, willing'}
-    no_tokens = {'nein', 'no', 'false'}
+    yes_tokens = {'ja', 'yes', 'true', 'ja, gerne', 'yes, willing', 'yes, i am', 'ja, bin ich'}
+    no_tokens = {'nein', 'no', 'false', 'no, i am not', 'nein, bin ich nicht'}
     targets = yes_tokens if flag else no_tokens
     matches = []
     for opt in options:
         norm = ' '.join(opt.casefold().split()).rstrip('.!')
-        if norm in targets or any(norm.startswith(tok + ',') or norm.startswith(tok + ' ') for tok in ('ja', 'yes') if flag) or any(norm.startswith(tok + ',') or norm.startswith(tok + ' ') for tok in ('nein', 'no') if not flag):
+        if norm in targets:
             matches.append(opt)
     return matches[0] if len(matches) == 1 else None
 
@@ -424,19 +453,33 @@ def _extract_mentioned_countries(text: str) -> set[str]:
     for code, pattern in _COUNTRY_NAME_PATTERNS:
         if pattern.search(text):
             found.add(code)
+    for match in _UPPER_2_RE.finditer(text):
+        code = match.group(1)
+        if code not in _NON_COUNTRY_2LETTER:
+            found.add('GB' if code == 'UK' else code)
+    for match in _IN_PLACE_RE.finditer(text):
+        token = match.group(1).strip('.')
+        lowered = token.casefold()
+        if lowered in _NON_PLACE_AFTER_IN:
+            continue
+        code = _normalize_country_code(token)
+        if code is not None:
+            found.add(code)
+        else:
+            found.add(f'__PLACE__:{lowered}')
     return found
 
 
 def _extract_asked_currencies(text: str) -> set[str]:
     found = {code for code, pattern in _CURRENCY_PATTERNS if pattern.search(text)}
-    for match in _ISO_CURRENCY_CODE_RE.finditer(text):
+    for match in _UPPER_3_RE.finditer(text):
         code = match.group(1)
-        if code in _ISO_CURRENCY_CODES:
+        if code not in _NON_CURRENCY_ACRONYMS:
             found.add(code)
-    for match in _IN_CURRENCY_RE.finditer(text):
-        code = match.group(1).upper()
-        if code in _ISO_CURRENCY_CODES:
-            found.add(code)
+    for match in _IN_3_RE.finditer(text):
+        raw = match.group(1).casefold()
+        if raw not in _NON_CURRENCY_LOWER_3:
+            found.add(raw.upper())
     return found
 
 
@@ -591,11 +634,15 @@ def _deterministic_fact_answer(
         if mentioned_countries and (saved_country is None or mentioned_countries != {saved_country}):
             return _result(None, 'Work authorization in your profile is not saved for the country requested here.')
         if matches_work_auth and matches_sponsorship:
-            auth = prefs.get('authorized_to_work')
-            sponsor = prefs.get('sponsorship_required')
-            if _WITHOUT_SPONSORSHIP_RE.search(haystack) and isinstance(auth, bool) and isinstance(sponsor, bool):
-                return _boolean_result(auth and not sponsor, 'work authorization without sponsorship')
+            remainder = _WITHOUT_SPONSORSHIP_RE.sub(' ', haystack)
+            if _WITHOUT_SPONSORSHIP_RE.search(haystack) and not _NEGATION_RE.search(remainder):
+                auth = prefs.get('authorized_to_work')
+                sponsor = prefs.get('sponsorship_required')
+                if isinstance(auth, bool) and isinstance(sponsor, bool):
+                    return _boolean_result(auth and not sponsor, 'work authorization without sponsorship')
             return _result(None, 'Confirm this combined work authorization and sponsorship question directly.')
+        if _NEGATION_RE.search(haystack):
+            return _result(None, 'Confirm this negated work authorization or sponsorship question directly.')
         if matches_work_auth:
             if _NEED_PERMIT_RE.search(haystack):
                 return _result(None, 'Confirm whether you need a work permit directly.')
@@ -603,22 +650,22 @@ def _deterministic_fact_answer(
             if not isinstance(auth, bool):
                 return _result(None, 'No work authorization status is saved in your profile.')
             return _boolean_result(auth, 'work authorization status')
-        if _NEGATED_SPONSORSHIP_RE.search(haystack):
-            return _result(None, 'Confirm this sponsorship question directly because of its wording.')
         sponsor = prefs.get('sponsorship_required')
         if not isinstance(sponsor, bool):
             return _result(None, 'No visa sponsorship requirement is saved in your profile.')
         return _boolean_result(sponsor, 'visa sponsorship requirement')
 
     if _RELOCATE_Q_RE.search(haystack):
-        if _RELOCATE_ASSISTANCE_RE.search(haystack):
-            return _result(None, 'Your profile stores willingness to relocate, not relocation assistance or reimbursement needs.')
+        if _RELOCATE_ASSISTANCE_RE.search(haystack) or _NEGATION_RE.search(haystack) or not _RELOCATE_WILLING_RE.search(haystack):
+            return _result(None, 'Your profile stores willingness to relocate, not relocation assistance or specific relocation terms.')
         val = prefs.get('willing_to_relocate')
         if not isinstance(val, bool):
             return _result(None, 'No relocation preference is saved in your profile.')
         return _boolean_result(val, 'relocation preference')
 
     if _ONSITE_Q_RE.search(haystack):
+        if _NEGATION_RE.search(haystack) or not _ONSITE_WILLING_RE.search(haystack):
+            return _result(None, 'Confirm this on-site question directly.')
         val = prefs.get('willing_to_work_onsite')
         if not isinstance(val, bool):
             return _result(None, 'No on-site work preference is saved in your profile.')
